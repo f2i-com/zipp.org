@@ -558,8 +558,8 @@ pub(crate) struct LiteState<'p> {
     /// Per function id the lite loop runs: the hand-overs it has left
     /// (`LITE_HANDOVER_BUDGET`).
     budget: Vec<u16>,
-    calls: Box<[LiteCall]>,
-    methods: Box<[LiteMethod]>,
+    calls: Vec<LiteCall>,
+    methods: Vec<LiteMethod>,
     /// Per function id: its class as a frameless leaf (`LEAF_*`).
     leaf: Vec<u8>,
     /// Per function id: the declines its leaf runs have had.
@@ -597,14 +597,23 @@ impl Default for LiteState<'_> {
             budget: Vec::new(),
             leaf: Vec::new(),
             leaf_bails: Vec::new(),
-            calls: vec![LiteCall::EMPTY; LITE_CALL_SLOTS].into_boxed_slice(),
-            methods: vec![LiteMethod::EMPTY; LITE_METHOD_SLOTS].into_boxed_slice(),
+            calls: Vec::new(),
+            methods: Vec::new(),
             loops: Default::default(),
         }
     }
 }
 
 impl<'p> Vm<'p> {
+    /// Materialize the lite loop's call/method cache tables lazily on first
+    /// non-JIT entry so JIT-enabled VMs never allocate or zero them on startup.
+    #[inline]
+    pub(super) fn lite_ensure_tables(&mut self) {
+        if self.lite.calls.is_empty() {
+            self.lite.calls = vec![LiteCall::EMPTY; LITE_CALL_SLOTS];
+            self.lite.methods = vec![LiteMethod::EMPTY; LITE_METHOD_SLOTS];
+        }
+    }
     /// Whether this VM may run frames in the lite loop now: no native tier
     /// to enter at a fresh frame, no recorder counting instructions, no
     /// per-frame statistics.
@@ -1656,8 +1665,10 @@ impl<'p> Vm<'p> {
     /// the lite loop (see the module doc): in the small copy while the
     /// functions are small-class, then in the full copy, which runs both
     /// classes, from the first full-class function on.
+    #[cfg_attr(feature = "jit", cold)]
     #[inline(never)]
     pub(crate) fn run_lite(&mut self, stop_depth: usize) -> Result<LiteExit, Thrown> {
+        self.lite_ensure_tables();
         // The entered function and the instructions this entry has run
         // (`LITE_MIN_ENTRY_STEPS`), across both copies.
         let entry_fid = self.frames[self.frames.len() - 1].func;
@@ -1678,6 +1689,7 @@ impl<'p> Vm<'p> {
     /// One copy of the lite loop: `FULL` runs every lite instruction, the
     /// small copy only `lite_small_instr`'s and returns `LiteStep::Full` at a
     /// call into or a return to a full-class function.
+    #[cfg_attr(feature = "jit", cold)]
     #[inline(never)]
     fn run_lite_in<const FULL: bool>(
         &mut self,

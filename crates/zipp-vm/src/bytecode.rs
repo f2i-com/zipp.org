@@ -11,7 +11,9 @@ pub(crate) trait FusedCodeExt {
     #[cfg(feature = "census")]
     fn census_bytes(&self) -> (usize, usize, usize);
     fn entered(&self, code: &[Instr], strings: &[String]) -> Option<&[Instr]>;
+    #[cfg(any(not(feature = "meter-only"), test))]
     fn str_switch(&self, f: &FuncProto, ip: usize) -> Option<&StrSwitch>;
+    #[cfg(any(not(feature = "meter-only"), test))]
     fn int_switch(&self, f: &FuncProto, ip: usize) -> Option<&IntSwitch>;
     fn step_site(&self, f: &FuncProto, ip: usize) -> bool;
 }
@@ -36,6 +38,7 @@ impl FusedCodeExt for FusedCode {
         }
     }
 
+    #[cfg(any(not(feature = "meter-only"), test))]
     #[inline]
     fn str_switch(&self, f: &FuncProto, ip: usize) -> Option<&StrSwitch> {
         let all = &switch_tables(self, f).strs;
@@ -44,6 +47,7 @@ impl FusedCodeExt for FusedCode {
             .map(|i| &all[i])
     }
 
+    #[cfg(any(not(feature = "meter-only"), test))]
     #[inline]
     fn int_switch(&self, f: &FuncProto, ip: usize) -> Option<&IntSwitch> {
         let all = &switch_tables(self, f).ints;
@@ -68,6 +72,7 @@ fn build_fused<'a>(fused: &'a FusedCode, code: &[Instr], strings: &[String]) -> 
     fused.get()
 }
 
+#[cfg(any(not(feature = "meter-only"), test))]
 #[inline]
 fn switch_tables<'a>(fused: &'a FusedCode, f: &FuncProto) -> &'a SwitchTables {
     fused.switches.get_or_init(|| {
@@ -161,6 +166,7 @@ pub(crate) fn step_call_sites(f: &FuncProto) -> Box<[u32]> {
 /// `f.code`. A case qualifies when its constant is a string literal stored as
 /// its own ASCII text (no lone-surrogate markers), so the text's bytes are
 /// the string's; one that does not leaves its position without an index.
+#[cfg(any(not(feature = "meter-only"), test))]
 fn str_switches(f: &FuncProto, fused: &[Instr]) -> Box<[StrSwitch]> {
     let literal = |idx: u32| -> Option<&str> {
         let raw = *f.constants.get(idx as usize)?;
@@ -217,6 +223,7 @@ fn str_switches(f: &FuncProto, fused: &[Instr]) -> Box<[StrSwitch]> {
 
 /// The tables of the `FuseIntSwitch` positions of `fused`, the copy of
 /// `f.code`: each case's literal and target from the original triples.
+#[cfg(any(not(feature = "meter-only"), test))]
 fn int_switches(code: &[Instr], fused: &[Instr]) -> Box<[IntSwitch]> {
     let mut out = Vec::new();
     for (ip, ins) in fused.iter().enumerate() {

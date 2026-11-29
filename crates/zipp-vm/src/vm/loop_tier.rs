@@ -6548,8 +6548,10 @@ impl<'p> Vm<'p> {
         }
     }
 
+    #[cfg_attr(feature = "jit", cold)]
     #[inline(never)]
     fn loop_run(&mut self, func_id: u32, base: usize, head: usize, code: &'p [Instr]) -> usize {
+        self.lite_ensure_tables();
         let i = func_id as usize;
         let epoch = self.global_route_epoch;
         // A loop the runner gave back stays the dispatch loop's: its every

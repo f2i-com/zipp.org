@@ -1434,9 +1434,10 @@ impl<'p> Vm<'p> {
     ) -> Option<(u64, u8, u32, u32)> {
         let head = self.private_memo_key(ctx)?;
         let slot = private_memo_index(head, site);
-        let e = &self.private_memo[slot];
-        if e.head == head && e.site == site {
-            return Some((e.brand, e.kind, e.owner, e.id));
+        if let Some(e) = self.private_memo.get(slot) {
+            if e.head == head && e.site == site {
+                return Some((e.brand, e.kind, e.owner, e.id));
+            }
         }
         self.resolve_private_site_miss(ctx, head, slot, site, key)
     }
@@ -1454,6 +1455,9 @@ impl<'p> Vm<'p> {
         self.private_brands_of(ctx)?.first()?;
         let (brand, kind, owner) = self.resolve_private_in(ctx, key)?;
         let id = self.private_name_id(key);
+        if self.private_memo.is_empty() {
+            self.private_memo = vec![PrivateMemo::EMPTY; PRIVATE_MEMO_SLOTS];
+        }
         self.private_memo[slot] = PrivateMemo {
             head,
             site,
@@ -1748,6 +1752,9 @@ impl<'p> Vm<'p> {
     /// the name, which only a miss needs.
     #[inline(never)]
     pub(crate) fn private_memo_hit(&self, ctx: Value, site: u64) -> Option<(u64, u8, u32, u32)> {
+        if self.private_memo.is_empty() {
+            return None;
+        }
         let head = self.private_memo_key(ctx)?;
         let e = self.private_memo[private_memo_index(head, site)];
         (e.head == head && e.site == site).then_some((e.brand, e.kind, e.owner, e.id))

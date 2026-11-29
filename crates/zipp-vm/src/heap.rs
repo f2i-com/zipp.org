@@ -13493,9 +13493,9 @@ impl Heap {
 
     /// Pop a pooled byte buffer if one is already warm for `cap`, without
     /// allocating or bumping demand when none is available.
+    #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn try_take_byte_buf_pooled(&mut self, cap: usize) -> Vec<u8> {
-        #[cfg(not(feature = "safe-sandbox"))]
         if cap > 0 && cap <= BYTE_POOL_MAX_CAP {
             let cls = byte_pool_take_class(cap);
             if let Some(mut v) = self.byte_pool[cls].pop() {
@@ -13504,7 +13504,6 @@ impl Heap {
                 return v;
             }
         }
-        let _ = cap;
         Vec::new()
     }
 

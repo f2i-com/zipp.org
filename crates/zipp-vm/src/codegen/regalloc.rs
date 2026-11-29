@@ -724,6 +724,36 @@ fn match_ta_mac_loop(
     })
 }
 
+/// Check that XMM home `h` holds an exact non-negative integer <= 2^40 and
+/// store it to `[rsp + slot]`, branching to `fallback` otherwise. Shared by
+/// `emit_ta_mac_loop_prefix` and `emit_ta_saxpy_loop_prefix`.
+fn emit_ta_int_check(
+    ops: &mut crate::codegen::X64Asm,
+    int_proven: &rustc_hash::FxHashSet<u16>,
+    reg: u16,
+    h: u8,
+    slot: i32,
+    fallback: dynasmrt::DynamicLabel,
+) {
+    dynasm!(ops
+        ; cvttsd2si rax, Rx(h)
+        ; test rax, rax
+        ; js => fallback
+        ; mov rcx, QWORD (1i64 << 40)
+        ; cmp rax, rcx
+        ; ja => fallback
+    );
+    if !int_proven.contains(&reg) {
+        dynasm!(ops
+            ; cvtsi2sd xmm0, rax
+            ; ucomisd xmm0, Rx(h)
+            ; jne => fallback
+            ; jp => fallback
+        );
+    }
+    dynasm!(ops ; mov [rsp + slot], rax);
+}
+
 /// Emit a pure-prefix, bit-identical counted Float32Array/Float64Array MAC loop
 /// using only scratch `rax/rcx/rdx/xmm0/xmm1` and Win64 shadow `[rsp + 0..32]`.
 fn emit_ta_mac_loop_prefix(
@@ -754,36 +784,14 @@ fn emit_ta_mac_loop_prefix(
         ; jae => after_loop
         ; jp => after_loop
     );
-    // Helper: check Xmm home is exact non-negative integer <= 2^40, store to `[rsp + slot]`.
-    // When `reg` is in `int_proven`, IEEE-754 closure guarantees it cannot hold a
-    // fractional value, and `js` / `ja (1 << 40)` reject negative/NaN/Inf/huge values.
-    let emit_int_check = |ops: &mut crate::codegen::X64Asm, reg: u16, h: u8, slot: i32| {
-        dynasm!(ops
-            ; cvttsd2si rax, Rx(h)
-            ; test rax, rax
-            ; js => fallback
-            ; mov rcx, QWORD (1i64 << 40)
-            ; cmp rax, rcx
-            ; ja => fallback
-        );
-        if !int_proven.contains(&reg) {
-            dynasm!(ops
-                ; cvtsi2sd xmm0, rax
-                ; ucomisd xmm0, Rx(h)
-                ; jne => fallback
-                ; jp => fallback
-            );
-        }
-        dynasm!(ops ; mov [rsp + slot], rax);
-    };
-    emit_int_check(ops, m.col, col_h, 0);
-    emit_int_check(ops, m.cols, cols_h, 8);
+    emit_ta_int_check(ops, int_proven, m.col, col_h, 0, fallback);
+    emit_ta_int_check(ops, int_proven, m.cols, cols_h, 8, fallback);
     match m.base1 {
-        Some(b1) => emit_int_check(ops, b1, xh(plan, b1), 16),
+        Some(b1) => emit_ta_int_check(ops, int_proven, b1, xh(plan, b1), 16, fallback),
         None => dynasm!(ops ; mov QWORD [rsp + 16], 0),
     }
     match m.base2 {
-        Some(b2) => emit_int_check(ops, b2, xh(plan, b2), 24),
+        Some(b2) => emit_ta_int_check(ops, int_proven, b2, xh(plan, b2), 24, fallback),
         None => dynasm!(ops ; mov QWORD [rsp + 24], 0),
     }
     // 2. Hoisted bounds checks: base1 + cols <= len1 && base2 + cols <= len2.
@@ -1245,33 +1253,14 @@ fn emit_ta_saxpy_loop_prefix(
         ; jae => after_loop
         ; jp => after_loop
     );
-    let emit_int_check = |ops: &mut crate::codegen::X64Asm, reg: u16, h: u8, slot: i32| {
-        dynasm!(ops
-            ; cvttsd2si rax, Rx(h)
-            ; test rax, rax
-            ; js => fallback
-            ; mov rcx, QWORD (1i64 << 40)
-            ; cmp rax, rcx
-            ; ja => fallback
-        );
-        if !int_proven.contains(&reg) {
-            dynasm!(ops
-                ; cvtsi2sd xmm0, rax
-                ; ucomisd xmm0, Rx(h)
-                ; jne => fallback
-                ; jp => fallback
-            );
-        }
-        dynasm!(ops ; mov [rsp + slot], rax);
-    };
-    emit_int_check(ops, m.k, k_h, 0);
-    emit_int_check(ops, m.width, width_h, 8);
+    emit_ta_int_check(ops, int_proven, m.k, k_h, 0, fallback);
+    emit_ta_int_check(ops, int_proven, m.width, width_h, 8, fallback);
     match m.out_base {
-        Some(b) => emit_int_check(ops, b, xh(plan, b), 16),
+        Some(b) => emit_ta_int_check(ops, int_proven, b, xh(plan, b), 16, fallback),
         None => dynasm!(ops ; mov QWORD [rsp + 16], 0),
     }
     match m.src_base {
-        Some(b) => emit_int_check(ops, b, xh(plan, b), 24),
+        Some(b) => emit_ta_int_check(ops, int_proven, b, xh(plan, b), 24, fallback),
         None => dynasm!(ops ; mov QWORD [rsp + 24], 0),
     }
     // 2. Hoisted bounds checks: out_base + width <= out_len && src_base + width <= src_len.

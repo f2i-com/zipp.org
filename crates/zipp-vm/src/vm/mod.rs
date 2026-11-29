@@ -3375,8 +3375,9 @@ pub struct Vm<'p> {
     brand_owner: rustc_hash::FxHashMap<u64, u32>,
     /// Remembered answers of `resolve_private_in`, keyed by the innermost
     /// brand of the accessing chain and the private name's id (see
-    /// `Vm::resolve_private_memo`).
-    private_memo: Box<[values::PrivateMemo]>,
+    /// `Vm::resolve_private_memo`). Lazily allocated on first private-member
+    /// resolution so programs without `#private` fields skip the 32 KiB init.
+    private_memo: Vec<values::PrivateMemo>,
     /// Bumped whenever the collector drops a `brand_owner` entry (a class
     /// with private names died), as it clears `private_memo`: the private
     /// method ways (`IcEntry::PrivateMethod`) filled before hold methods such

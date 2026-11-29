@@ -255,6 +255,13 @@ impl<'p> Vm<'p> {
         }
     }
 
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[cfg_attr(feature = "jit", cold)]
+    #[inline(never)]
+    fn dispatch_body_lite(&mut self, stop_depth: usize) -> Result<Value, Thrown> {
+        self.dispatch_body::<true, false>(stop_depth)
+    }
+
     fn run_loop_body(&mut self, stop_depth: usize) -> Result<Value, Thrown> {
         loop {
             // The main loop is specialized for:
@@ -263,7 +270,7 @@ impl<'p> Vm<'p> {
             // - metered/instrumented (`<false, true>`): per-op `step_hot` check
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             let body = if self.lite_entry_ok() {
-                self.dispatch_body::<true, false>(stop_depth)
+                self.dispatch_body_lite(stop_depth)
             } else if self.dispatch_needs_step_hook() {
                 self.dispatch_body::<false, true>(stop_depth)
             } else {

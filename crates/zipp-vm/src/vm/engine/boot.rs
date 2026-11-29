@@ -592,11 +592,7 @@ impl<'p> Vm<'p> {
             brand_private_names: rustc_hash::FxHashMap::default(),
             brand_names_pruned_len: 0,
             brand_owner: rustc_hash::FxHashMap::default(),
-            private_memo: vec![
-                crate::vm::values::PrivateMemo::EMPTY;
-                crate::vm::values::PRIVATE_MEMO_SLOTS
-            ]
-            .into_boxed_slice(),
+            private_memo: Vec::new(),
             private_epoch: 0,
             prototypes: crate::slot_table::SlotTable::default(),
             class_proto_owner: rustc_hash::FxHashMap::default(),
