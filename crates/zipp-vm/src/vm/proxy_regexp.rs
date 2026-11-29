@@ -3574,24 +3574,42 @@ impl<'p> Vm<'p> {
                 0,
             )
         };
-        // Pure-literal `.test()` fast path (`!build && !stateful`): searches
-        // the flat well-formed WTF-8/UTF-8 bytes directly via `memmem::Finder`
-        // without allocating a `Vec<u16>` or constructing a `BacktrackExecutor`.
+        // Pure-literal SIMD `memmem::Finder` fast path: avoids `Vec<u16>` decode
+        // and `BacktrackExecutor` for `.test()`, `.exec()`, and `.match()` on
+        // pure, non-empty, case-sensitive, surrogate-free literal regexes.
         #[cfg(not(feature = "safe-sandbox"))]
-        if !build && !stateful {
+        if !has_indices && (!stateful || is_ascii) {
             let lit_res = match (self.heap.get(re_idx), self.heap.get(s_idx)) {
                 (HeapObj::RegExp(re), HeapObj::Str(js))
                     if js.is_wellformed() && js.units() <= u32::MAX as usize =>
                 {
                     re.core.pure_literal_finder().map(|lit| {
                         let hay = js.as_bytes();
-                        lit.finder.find(hay).map(|byte_start| {
+                        let subj_units = js.units();
+                        if stateful && start > subj_units {
+                            return None;
+                        }
+                        let byte_start = if stateful { start } else { 0 };
+                        let found_byte = if sticky {
+                            hay[byte_start..]
+                                .starts_with(lit.finder.needle())
+                                .then_some(byte_start)
+                        } else {
+                            lit.finder.find(&hay[byte_start..]).map(|rel| byte_start + rel)
+                        };
+                        found_byte.map(|byte_pos| {
                             let mstart = if is_ascii {
-                                byte_start
+                                byte_pos
                             } else {
-                                utf16_len_of_utf8(&hay[..byte_start])
+                                utf16_len_of_utf8(&hay[..byte_pos])
                             };
-                            (mstart, mstart + lit.utf16_len, js.units())
+                            (
+                                mstart,
+                                mstart + lit.utf16_len,
+                                subj_units,
+                                byte_pos,
+                                byte_pos + lit.finder.needle().len(),
+                            )
                         })
                     })
                 }
@@ -3599,12 +3617,54 @@ impl<'p> Vm<'p> {
             };
             if let Some(found_lit) = lit_res {
                 return match found_lit {
-                    None => Ok(Value::NULL),
-                    Some((mstart, mend, subj_units)) => {
+                    None => {
+                        if stateful {
+                            self.regexp_write_last_index(re_idx, Value::int(0))?;
+                        }
+                        Ok(Value::NULL)
+                    }
+                    Some((mstart, mend, subj_units, bstart, bend)) => {
+                        if stateful {
+                            self.regexp_write_last_index(re_idx, Value::num(mend as f64))?;
+                        }
                         self.regexp_record_statics_literal(
                             input_val, s_idx, mstart, mend, subj_units, is_ascii,
                         );
-                        Ok(Value::TRUE)
+                        if !build {
+                            return Ok(Value::TRUE);
+                        }
+                        let whole = if is_ascii {
+                            self.ascii_slice_value(s_idx, bstart..bend)
+                        } else {
+                            let needle_js = match self.heap.get(s_idx) {
+                                HeapObj::Str(js) => {
+                                    crate::heap::JsStr::from_wtf8(js.as_bytes()[bstart..bend].to_vec())
+                                }
+                                _ => unreachable!(),
+                            };
+                            Value::heap(self.heap.alloc_js(needle_js))
+                        };
+                        let mut elems = self.heap.take_arr_buf(1);
+                        elems.push(whole);
+                        let arr_idx = self.alloc_array_current_realm(elems).heap_index();
+                        debug_assert!(!self.arr_props.contains_key(&arr_idx));
+                        debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
+                        self.regexp_result_props.insert_fresh(
+                            arr_idx,
+                            RegexpResultProps {
+                                values: [
+                                    Value::num(mstart as f64),
+                                    input_val,
+                                    Value::UNDEFINED,
+                                    Value::UNDEFINED,
+                                ],
+                            },
+                        );
+                        rxstats::count_compact();
+                        if !match_variant_enabled() {
+                            self.materialize_regexp_result_props(arr_idx);
+                        }
+                        Ok(Value::heap(arr_idx))
                     }
                 };
             }
@@ -7129,7 +7189,167 @@ impl<'p> Vm<'p> {
                             _ => (false, true, true),
                         };
                     if !repl_has_named {
-                        let mut out: Vec<u8> = self.heap.take_byte_buf(0);
+                        // Fast SIMD `memmem::Finder` path for pure-literal regexes:
+                        // skips `regress::classicalbacktrack` completely and takes a
+                        // pooled byte buffer only when at least one match is found.
+                        let lit_first = match (self.heap.get(s_idx), self.heap.get(re)) {
+                            (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
+                                r.core.pure_literal_finder().map(|lit| {
+                                    let subj_b = sj.as_bytes();
+                                    lit.finder.find(subj_b).map(|st| (st, st + lit.finder.needle().len()))
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(lit_found) = lit_first {
+                            let Some((first_st, first_en)) = lit_found else {
+                                return Ok(Value::heap(s_idx));
+                            };
+                            let want = subj_len_hint.saturating_add(16);
+                            let mut out: Vec<u8> = self.heap.take_byte_buf(want);
+                            let mut overflow = false;
+                            let mut last_span = (first_st, first_en);
+                            if let (HeapObj::Str(sj), HeapObj::Str(rj), HeapObj::RegExp(r)) = (
+                                self.heap.get(s_idx),
+                                self.heap.get(repl_idx),
+                                self.heap.get(re),
+                            ) {
+                                let subj_b = sj.as_bytes();
+                                let repl_bytes = rj.as_bytes();
+                                let lit = r.core.pure_literal_finder().expect("just matched");
+                                let nlen = lit.finder.needle().len();
+                                let mut last = 0usize;
+                                let push_slice = |out: &mut Vec<u8>, sl: &[u8], ascii: bool| -> bool {
+                                    if sl.is_empty() {
+                                        return true;
+                                    }
+                                    if sl.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                                        return false;
+                                    }
+                                    if ascii {
+                                        out.extend_from_slice(sl);
+                                    } else {
+                                        crate::heap::wtf8_push(out, sl);
+                                    }
+                                    true
+                                };
+                                let mut handle_span = |st: usize, en: usize| -> bool {
+                                    out.extend_from_slice(&subj_b[last..st]);
+                                    if !repl_has_dollar {
+                                        if !push_slice(&mut out, repl_bytes, repl_ascii) {
+                                            return false;
+                                        }
+                                    } else {
+                                        let mut i = 0usize;
+                                        let mut lit_start = 0usize;
+                                        while i < repl_bytes.len() {
+                                            if repl_bytes[i] != b'$' {
+                                                i += 1;
+                                                continue;
+                                            }
+                                            let Some(&next) = repl_bytes.get(i + 1) else {
+                                                i += 1;
+                                                continue;
+                                            };
+                                            let matched_sub: Option<(usize, &[u8])> = match next {
+                                                b'$' => Some((2, b"$")),
+                                                b'&' => Some((2, &subj_b[st..en])),
+                                                b'`' => Some((2, &subj_b[..st])),
+                                                b'\'' => Some((2, &subj_b[en..])),
+                                                _ => None,
+                                            };
+                                            if let Some((adv, sub_sl)) = matched_sub {
+                                                if i > lit_start
+                                                    && !push_slice(&mut out, &repl_bytes[lit_start..i], repl_ascii)
+                                                {
+                                                    return false;
+                                                }
+                                                if !push_slice(&mut out, sub_sl, true) {
+                                                    return false;
+                                                }
+                                                i += adv;
+                                                lit_start = i;
+                                            } else {
+                                                i += 1;
+                                            }
+                                        }
+                                        if lit_start < repl_bytes.len()
+                                            && !push_slice(&mut out, &repl_bytes[lit_start..], repl_ascii)
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    last = en;
+                                    last_span = (st, en);
+                                    true
+                                };
+                                if !handle_span(first_st, first_en) {
+                                    overflow = true;
+                                } else if global && first_en < subj_b.len() {
+                                    let mut base = first_en;
+                                    while let Some(rel) = lit.finder.find(&subj_b[base..]) {
+                                        let st = base + rel;
+                                        let en = st + nlen;
+                                        if !handle_span(st, en) {
+                                            overflow = true;
+                                            break;
+                                        }
+                                        base = en;
+                                        if base >= subj_b.len() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !overflow {
+                                    out.extend_from_slice(&subj_b[last..]);
+                                }
+                            }
+                            if overflow {
+                                self.heap.return_byte_buf(out);
+                                return Err(Thrown::from_static("RangeError: Invalid string length"));
+                            }
+                            let subj_len = self.heap_str_units(s_idx);
+                            if subj_len <= u32::MAX as usize {
+                                self.regexp_record_statics_literal(
+                                    Value::heap(s_idx),
+                                    s_idx,
+                                    last_span.0,
+                                    last_span.1,
+                                    subj_len,
+                                    true,
+                                );
+                            }
+                            if repl_ascii {
+                                let val = match out.len() {
+                                    0 => {
+                                        self.heap.return_byte_buf(out);
+                                        Value::heap(crate::heap::INTERN_EMPTY)
+                                    }
+                                    1 => {
+                                        let b = out[0] as u32;
+                                        self.heap.return_byte_buf(out);
+                                        Value::heap(b)
+                                    }
+                                    len if len <= crate::heap::STR_INLINE_CAP => {
+                                        let js = crate::heap::JsStr::from_ascii_slice(&out);
+                                        self.heap.return_byte_buf(out);
+                                        Value::heap(self.heap.alloc_str_settled(js))
+                                    }
+                                    _ => Value::heap(
+                                        self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(out)),
+                                    ),
+                                };
+                                return Ok(val);
+                            }
+                            return Ok(Value::heap(
+                                self.heap.alloc_str_settled(crate::heap::JsStr::from_wtf8(out)),
+                            ));
+                        }
+                        // General regex path: pop an already-warm pooled byte buffer
+                        // (zero allocs on no-match; returned to pool if unused) and run
+                        // ONE `find_from_ascii` iterator pass.
+                        let want = subj_len_hint.saturating_add(16);
+                        let mut out: Vec<u8> = self.heap.try_take_byte_buf_pooled(want);
                         let mut last_match: Option<regress::Match> = None;
                         let mut overflow = false;
                         if let (HeapObj::Str(sj), HeapObj::Str(rj), HeapObj::RegExp(r)) = (

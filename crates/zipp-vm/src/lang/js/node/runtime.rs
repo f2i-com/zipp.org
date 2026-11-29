@@ -80,7 +80,7 @@ impl<'p> Vm<'p> {
         }
         let bootstrap = decompress_part("bootstrap")
             .ok_or_else(|| Thrown("Error: failed to decompress Node bootstrap".into()))?;
-        let install = self.eval_script(&bootstrap)?;
+        let install = self.eval_cjs_module(&bootstrap)?;
         let host = self.node_host_object();
         self.node_host = host;
         self.call_value(install, Value::UNDEFINED, &[host, Value::bool(script)])?;
@@ -152,7 +152,7 @@ impl<'p> Vm<'p> {
     fn node_cjs_fn(&mut self, name: &str) -> Result<Value, Thrown> {
         if !self.node_cjs.is_heap() {
             let src = decompress_part("cjs").unwrap_or_default();
-            let make = self.eval_script(&src)?;
+            let make = self.eval_cjs_module(&src)?;
             let host = self.node_host;
             self.node_cjs = self.call_value(make, Value::UNDEFINED, &[host])?;
         }
@@ -461,7 +461,7 @@ impl<'p> Vm<'p> {
                         "Error: no such part of Node's globals: {name}"
                     )));
                 };
-                self.eval_script(&src)?
+                self.eval_cjs_module(&src)?
             }
             NODE_HOST_CJS => {
                 // The CommonJS loader: one for the main script's `require`
@@ -573,7 +573,7 @@ impl<'p> Vm<'p> {
                     "(function (exports, require, module, __filename, __dirname) {{{body}\n}})"
                 );
                 // A syntax error names the file it is in.
-                match self.eval_script(&wrapped) {
+                match self.eval_cjs_module(&wrapped) {
                     Ok(f) => f,
                     Err(Thrown(msg)) if msg.starts_with("SyntaxError") => {
                         let file = self.to_js_string(arg(1))?;

@@ -3889,6 +3889,11 @@ pub struct Vm<'p> {
     /// instead of EvalDeclarationInstantiation. Consumed (mem::take) by
     /// prepare_eval_program.
     eval_script_gdi: bool,
+    /// One-shot flag consumed by `prepare_eval_program`: this script is a
+    /// Node CommonJS module or builtin layer loaded from disk/bundle, so its
+    /// functions belong in `module_func_ranges` (immutable module code) and do
+    /// not pay throwaway `eval()` whole-function compile delays.
+    eval_cjs_module: bool,
     /// Realm slots bound as LEXICALS (let/const/class) by `$262.evalScript`
     /// scripts: collision SyntaxErrors + invisible to global-object property
     /// reflection (the main program's own lexicals live in
@@ -4432,6 +4437,10 @@ pub struct Vm<'p> {
     pub(crate) shape_prop_memo: Vec<ShapePropMemo>,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) shape_prop_memo_raw: u64,
+    /// 1-slot cache for `jit_array_push` 1-hop Array subclass prototypes (e.g.
+    /// DOM `NodeList extends Array`): `(first_proto_idx, proto_ver, chain_epoch)`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) arr_push_sub_cache: (u32, u32, u32),
     /// Direct-mapped `(class_id, key_id) -> value_bits` memo for class methods
     /// and proved-absent properties across all receiver shapes of a class,
     /// probed inline from `mega_get_prop_stub`.

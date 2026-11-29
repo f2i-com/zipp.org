@@ -106,6 +106,20 @@ pub(crate) enum Site {
         fid: u32,
         value: u64,
     },
+    /// Polymorphic same-callee class getter (2..=8 receiver `(shape, class, ver)`
+    /// ways in `Inputs::poly_getters`), dispatched via non-deopting `Op::IsClassPoly`.
+    ClassGetterPoly {
+        epoch: u32,
+        fid: u32,
+        value: u64,
+    },
+    /// Polymorphic same-callee class method (2..=8 receiver `(shape, class, ver)`
+    /// ways in `Inputs::poly_methods`), dispatched via non-deopting `Op::IsClassPoly`.
+    ClassMethodPoly {
+        epoch: u32,
+        fid: u32,
+        value: u64,
+    },
 }
 
 impl Site {
@@ -114,7 +128,9 @@ impl Site {
             Site::Call { fid }
             | Site::Method { fid, .. }
             | Site::ClassMethod { fid, .. }
-            | Site::ClassGetter { fid, .. } => Some(fid),
+            | Site::ClassGetter { fid, .. }
+            | Site::ClassGetterPoly { fid, .. }
+            | Site::ClassMethodPoly { fid, .. } => Some(fid),
             Site::PolyCall { .. } => None,
         }
     }
@@ -124,7 +140,9 @@ impl Site {
             Site::Call { fid }
             | Site::Method { fid, .. }
             | Site::ClassMethod { fid, .. }
-            | Site::ClassGetter { fid, .. } => f(fid),
+            | Site::ClassGetter { fid, .. }
+            | Site::ClassGetterPoly { fid, .. }
+            | Site::ClassMethodPoly { fid, .. } => f(fid),
             Site::PolyCall { fids, len } => {
                 for &fid in &fids[..usize::from(len)] {
                     f(fid);
@@ -176,6 +194,9 @@ pub(crate) struct Inputs<'a> {
     pub(crate) class_epoch: u32,
     /// `OptCallees::poly`.
     pub(crate) poly: &'a FxHashMap<usize, Vec<(u32, u32)>>,
+    /// Polymorphic same-FID class getters and methods (`OptCallees::poly_getters/poly_methods`).
+    pub(crate) poly_getters: &'a super::super::ClassPolyPlan,
+    pub(crate) poly_methods: &'a super::super::ClassPolyPlan,
     /// Constant own-data primitive properties on `const_watched_objs` (`ip -> (oidx, ver, bits)`).
     pub(crate) const_props: &'a FxHashMap<usize, (u32, u32, u64)>,
     /// Constant-key shaped `GetIndex` plans (`ip -> KeyedGetPlan`).
@@ -642,6 +663,14 @@ pub(crate) enum Op {
         ver: u32,
         epoch: u32,
     },
+    /// Pure non-deopting polymorphic class check: true iff `obj` is a heap
+    /// object matching one of `ways` `(recv_shape, class, ver)` while
+    /// `class_proto_epoch == epoch` (branch-fused into `Term::Branch`).
+    IsClassPoly {
+        obj: V,
+        ways: Vec<(u32, u32, u32)>,
+        epoch: u32,
+    },
     /// The op at `ip` through a native helper of the call protocol (`vm`,
     /// window, `(func_id << 32) | ip`, `packed`, `argc`), the frame state
     /// written first (`Inst::fs`): a call, `new`, a class value, a property
@@ -662,6 +691,16 @@ pub(crate) enum Op {
         val: V,
         shape: u32,
         slot: u32,
+        ip: u32,
+        packed: u64,
+    },
+    /// Polymorphic `obj.<key> = val` across up to 8 writable own-data shapes
+    /// (grouped by slot index), with shared nursery barrier and `SetPropSlow`
+    /// fallback on unseen shapes (never deopts).
+    SetPropPoly {
+        obj: V,
+        val: V,
+        ways: Vec<(u32, u32)>,
         ip: u32,
         packed: u64,
     },
@@ -921,6 +960,7 @@ impl Op {
             self,
             Op::CallOut { .. }
                 | Op::SetPropShape { .. }
+                | Op::SetPropPoly { .. }
                 | Op::AddT(..)
                 | Op::StrAppend(..)
                 | Op::UpvalSet(..)
@@ -1148,6 +1188,7 @@ impl Op {
             | Op::CalleeThis { callee: a }
             | Op::GuardConstObj { obj: a, .. }
             | Op::GuardClass { obj: a, .. }
+            | Op::IsClassPoly { obj: a, .. }
             | Op::NewEmptyColl { callee: a, .. } => f(a),
             Op::CallOut {
                 lane: CallLane::SetProp { obj_v: a, val_v: b, .. },
@@ -1155,6 +1196,7 @@ impl Op {
             }
             | Op::StrictEqAtom { a, atom_ok: b, .. }
             | Op::SetPropShape { obj: a, val: b, .. }
+            | Op::SetPropPoly { obj: a, val: b, .. }
             | Op::MathCall2(_, a, b)
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
@@ -1342,6 +1384,7 @@ impl Op {
             | Op::CalleeThis { callee: a }
             | Op::GuardConstObj { obj: a, .. }
             | Op::GuardClass { obj: a, .. }
+            | Op::IsClassPoly { obj: a, .. }
             | Op::NewEmptyColl { callee: a, .. } => {
                 *a = f(*a);
             }
@@ -1351,6 +1394,7 @@ impl Op {
             }
             | Op::StrictEqAtom { a, atom_ok: b, .. }
             | Op::SetPropShape { obj: a, val: b, .. }
+            | Op::SetPropPoly { obj: a, val: b, .. }
             | Op::MathCall2(_, a, b)
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
@@ -2981,7 +3025,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                     inline_at.insert(ip, InlinePlan::Poly(arms));
                 }
             }
-            Site::Method { fid, .. } | Site::ClassMethod { fid, .. } => {
+            Site::Method { fid, .. } => {
                 if deopted || !matches!(code.get(ip), Some(Instr::CallMethod { .. })) {
                     continue;
                 }
@@ -2995,8 +3039,15 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                     }
                 }
             }
-            Site::ClassGetter { fid, .. } => {
-                if deopted || !matches!(code.get(ip), Some(Instr::GetProp { .. })) {
+            Site::ClassMethod {
+                recv_shape,
+                class,
+                ver,
+                epoch,
+                fid,
+                value,
+            } => {
+                if deopted || all_generic || !matches!(code.get(ip), Some(Instr::CallMethod { .. })) {
                     continue;
                 }
                 let Some(callee) = inputs.callees.get(&fid) else {
@@ -3005,7 +3056,110 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                 if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
                     if inline_budget + cost <= MAX_INLINE_BUDGET {
                         inline_budget += cost;
-                        inline_at.insert(ip, InlinePlan::Single(callee, site));
+                        if deopted_fid {
+                            inline_at.insert(
+                                ip,
+                                InlinePlan::ClassPoly {
+                                    callee,
+                                    fid,
+                                    value,
+                                    epoch,
+                                    ways: vec![(recv_shape, class, ver)],
+                                    is_getter: false,
+                                },
+                            );
+                        } else {
+                            inline_at.insert(ip, InlinePlan::Single(callee, site));
+                        }
+                    }
+                }
+            }
+            Site::ClassMethodPoly { epoch, fid, value } => {
+                if deopted || all_generic || !matches!(code.get(ip), Some(Instr::CallMethod { .. })) {
+                    continue;
+                }
+                let Some(callee) = inputs.callees.get(&fid) else {
+                    continue;
+                };
+                let Some(lane) = inputs.poly_methods.get(&ip) else {
+                    continue;
+                };
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                    if inline_budget + cost <= MAX_INLINE_BUDGET {
+                        inline_budget += cost;
+                        inline_at.insert(
+                            ip,
+                            InlinePlan::ClassPoly {
+                                callee,
+                                fid,
+                                value,
+                                epoch,
+                                ways: lane.ways.clone(),
+                                is_getter: false,
+                            },
+                        );
+                    }
+                }
+            }
+            Site::ClassGetter {
+                recv_shape,
+                class,
+                ver,
+                epoch,
+                fid,
+                value,
+            } => {
+                if deopted || all_generic || !matches!(code.get(ip), Some(Instr::GetProp { .. })) {
+                    continue;
+                }
+                let Some(callee) = inputs.callees.get(&fid) else {
+                    continue;
+                };
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                    if inline_budget + cost <= MAX_INLINE_BUDGET {
+                        inline_budget += cost;
+                        if deopted_fid {
+                            inline_at.insert(
+                                ip,
+                                InlinePlan::ClassPoly {
+                                    callee,
+                                    fid,
+                                    value,
+                                    epoch,
+                                    ways: vec![(recv_shape, class, ver)],
+                                    is_getter: true,
+                                },
+                            );
+                        } else {
+                            inline_at.insert(ip, InlinePlan::Single(callee, site));
+                        }
+                    }
+                }
+            }
+            Site::ClassGetterPoly { epoch, fid, value } => {
+                if deopted || all_generic || !matches!(code.get(ip), Some(Instr::GetProp { .. })) {
+                    continue;
+                }
+                let Some(callee) = inputs.callees.get(&fid) else {
+                    continue;
+                };
+                let Some(lane) = inputs.poly_getters.get(&ip) else {
+                    continue;
+                };
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                    if inline_budget + cost <= MAX_INLINE_BUDGET {
+                        inline_budget += cost;
+                        inline_at.insert(
+                            ip,
+                            InlinePlan::ClassPoly {
+                                callee,
+                                fid,
+                                value,
+                                epoch,
+                                ways: lane.ways.clone(),
+                                is_getter: true,
+                            },
+                        );
                     }
                 }
             }
@@ -3561,7 +3715,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                         seen.clear();
                     }
                 }
-                Instr::SetProp { obj, .. } => {
+                Instr::SetProp { obj, .. } if !inputs.poly.contains_key(&ip) => {
                     if let Some(&(shape, _)) = inputs.prop_shape.get(&ip) {
                         if let Some(&(_, _, first)) = seen.iter().find(|&&(r, sh, _)| r == obj && sh == shape) {
                             multi_prop[first] = true;
@@ -3971,6 +4125,14 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
 enum InlinePlan<'a> {
     Single(&'a super::OptCallee<'a>, Site),
     Poly(Vec<(&'a super::OptCallee<'a>, u32)>),
+    ClassPoly {
+        callee: &'a super::OptCallee<'a>,
+        fid: u32,
+        value: u64,
+        epoch: u32,
+        ways: Vec<(u32, u32, u32)>,
+        is_getter: bool,
+    },
 }
 
 /// One op of `f` at `ip` into the current block. `inline`: the call site's
@@ -4059,48 +4221,64 @@ fn translate(
         Instr::SetProp { obj, name, val, .. } => {
             let s = fs.id(b, defs);
             let packed = ((name as u64) << 32) | ((obj as u64) << 16) | val as u64;
-            match f.plan.get(&ip) {
-                Some(&(shape, slot)) => {
-                    let o = b.tagged(defs[obj as usize]);
-                    let x = b.tagged(defs[val as usize]);
-                    if !f.generic(ip) && (f.multi_prop.get(ip).copied().unwrap_or(false) || b.has_shape_memo(o, shape)) {
-                        let vals = b.shape_vals(o, shape, s);
-                        b.push_out(Op::StoreSlot { vals, obj: o, val: x, slot }, Rep::Void, None);
-                    } else {
+            if let Some(ways) = f.poly.and_then(|m| m.get(&ip)) {
+                let o = b.tagged(defs[obj as usize]);
+                let x = b.tagged(defs[val as usize]);
+                b.push_out(
+                    Op::SetPropPoly {
+                        obj: o,
+                        val: x,
+                        ways: ways.clone(),
+                        ip: ip as u32,
+                        packed,
+                    },
+                    Rep::Void,
+                    Some(s),
+                );
+            } else {
+                match f.plan.get(&ip) {
+                    Some(&(shape, slot)) => {
+                        let o = b.tagged(defs[obj as usize]);
+                        let x = b.tagged(defs[val as usize]);
+                        if !f.generic(ip) && (f.multi_prop.get(ip).copied().unwrap_or(false) || b.has_shape_memo(o, shape)) {
+                            let vals = b.shape_vals(o, shape, s);
+                            b.push_out(Op::StoreSlot { vals, obj: o, val: x, slot }, Rep::Void, None);
+                        } else {
+                            b.push_out(
+                                Op::SetPropShape {
+                                    obj: o,
+                                    val: x,
+                                    shape,
+                                    slot,
+                                    ip: ip as u32,
+                                    packed,
+                                },
+                                Rep::Void,
+                                Some(s),
+                            );
+                        }
+                    }
+                    None => {
+                        let obj_v = defs[obj as usize];
+                        let val_v = defs[val as usize];
                         b.push_out(
-                            Op::SetPropShape {
-                                obj: o,
-                                val: x,
-                                shape,
-                                slot,
+                            Op::CallOut {
+                                helper: helper(crate::vm::jit_set_prop_slow as *const ()),
                                 ip: ip as u32,
                                 packed,
+                                argc: 0,
+                                lane: CallLane::SetProp {
+                                    obj,
+                                    obj_v,
+                                    val,
+                                    val_v,
+                                    name,
+                                },
                             },
                             Rep::Void,
                             Some(s),
                         );
                     }
-                }
-                None => {
-                    let obj_v = defs[obj as usize];
-                    let val_v = defs[val as usize];
-                    b.push_out(
-                        Op::CallOut {
-                            helper: helper(crate::vm::jit_set_prop_slow as *const ()),
-                            ip: ip as u32,
-                            packed,
-                            argc: 0,
-                            lane: CallLane::SetProp {
-                                obj,
-                                obj_v,
-                                val,
-                                val_v,
-                                name,
-                            },
-                        },
-                        Rep::Void,
-                        Some(s),
-                    );
                 }
             }
         }
@@ -4554,6 +4732,56 @@ fn translate(
         Instr::GetProp { dst, obj, name } => {
             let s = fs.id(b, defs);
             let inline_key_id = f.prop_key_ids.get(name as usize).copied().unwrap_or(0);
+            let make_top_prop_slow = |replan: bool| {
+                let obj_v = defs[obj as usize];
+                let prop_name = f.p.string_constants.get(name as usize).map(String::as_str);
+                let is_call = prop_name == Some("call");
+                let is_apply = prop_name == Some("apply");
+                let str_char_code_at = prop_name == Some("charCodeAt");
+                let str_slot_ptr = prop_name
+                    .filter(|_| !str_char_code_at && f.heap.str_proto_ver != u32::MAX)
+                    .and_then(super::super::emit_misc::str_proto_fast_index)
+                    .map(|k| f.heap.str_proto_slot_ptrs[k])
+                    .unwrap_or(0);
+                let arr_slot_ptr = prop_name
+                    .filter(|_| f.heap.arr_proto_ver != u32::MAX)
+                    .and_then(super::super::emit_misc::arr_proto_fast_index)
+                    .map(|k| f.heap.arr_proto_slot_ptrs[k])
+                    .unwrap_or(0);
+                let kind_idx = prop_name
+                    .and_then(super::super::emit_misc::kind_proto_fast_index)
+                    .filter(|&k| {
+                        super::super::emit_misc::kind_proto_has_arms(
+                            k,
+                            &f.heap.kind_proto_vers,
+                            &f.heap.kind_proto_slot_ptrs,
+                        )
+                    })
+                    .map(|k| k as u8);
+                let slow_fn = if replan {
+                    crate::vm::jit_opt_get_prop_slow as *const ()
+                } else {
+                    crate::vm::jit_get_prop_slow as *const ()
+                };
+                Op::CallOut {
+                    helper: helper(slow_fn),
+                    ip: ip as u32,
+                    packed: ((name as u64) << 32) | obj as u64,
+                    argc: 0,
+                    lane: CallLane::Prop {
+                        obj,
+                        obj_v,
+                        dst,
+                        name,
+                        is_call,
+                        is_apply,
+                        str_char_code_at,
+                        str_slot_ptr,
+                        arr_slot_ptr,
+                        kind_idx,
+                    },
+                }
+            };
             defs[dst as usize] = if let Some(&InlinePlan::Single(
                 callee,
                 Site::ClassGetter {
@@ -4568,6 +4796,11 @@ fn translate(
             {
                 // The class's getter, inlined behind the class-method guard.
                 let o = b.tagged(defs[obj as usize]);
+                let s_guard = if f.is_top {
+                    fs.id_why(b, defs, ip as u32 | GUARD_FID_BIT)
+                } else {
+                    s
+                };
                 b.push_out(
                     Op::GuardClass {
                         obj: o,
@@ -4577,10 +4810,22 @@ fn translate(
                         epoch,
                     },
                     Rep::Void,
-                    Some(s),
+                    Some(s_guard),
                 );
                 let cv = b.konst(Op::ConstTagged(value), Rep::Tagged);
                 b.inline_call(callee, fid, Some(cv), o, &[], s, f.callees, f.inline_depth + 1)?
+            } else if let Some(InlinePlan::ClassPoly {
+                callee,
+                fid,
+                value,
+                epoch,
+                ways,
+                is_getter: true,
+            }) = inline
+            {
+                let o = b.tagged(defs[obj as usize]);
+                let fb = make_top_prop_slow(false);
+                b.inline_class_poly(callee, *fid, *value, *epoch, ways, o, &[], s, fb, f.callees)?
             } else if let Some(&op) = f.math_reads.get(&ip) {
                 // `Math.<op>` for a `MathOp`: the receiver is the intrinsic
                 // `Math` holding its intrinsic method, a constant then.
@@ -4690,53 +4935,8 @@ fn translate(
                     Some(s),
                 )
             } else {
-                let obj_v = defs[obj as usize];
-                let prop_name = f.p.string_constants.get(name as usize).map(String::as_str);
-                let is_call = prop_name == Some("call");
-                let is_apply = prop_name == Some("apply");
-                let str_char_code_at = prop_name == Some("charCodeAt");
-                let str_slot_ptr = prop_name
-                    .filter(|_| !str_char_code_at && f.heap.str_proto_ver != u32::MAX)
-                    .and_then(super::super::emit_misc::str_proto_fast_index)
-                    .map(|k| f.heap.str_proto_slot_ptrs[k])
-                    .unwrap_or(0);
-                let arr_slot_ptr = prop_name
-                    .filter(|_| f.heap.arr_proto_ver != u32::MAX)
-                    .and_then(super::super::emit_misc::arr_proto_fast_index)
-                    .map(|k| f.heap.arr_proto_slot_ptrs[k])
-                    .unwrap_or(0);
-                let kind_idx = prop_name
-                    .and_then(super::super::emit_misc::kind_proto_fast_index)
-                    .filter(|&k| {
-                        super::super::emit_misc::kind_proto_has_arms(
-                            k,
-                            &f.heap.kind_proto_vers,
-                            &f.heap.kind_proto_slot_ptrs,
-                        )
-                    })
-                    .map(|k| k as u8);
-                b.push_out(
-                    Op::CallOut {
-                        helper: helper(crate::vm::jit_opt_get_prop_slow as *const ()),
-                        ip: ip as u32,
-                        packed: ((name as u64) << 32) | obj as u64,
-                        argc: 0,
-                        lane: CallLane::Prop {
-                            obj,
-                            obj_v,
-                            dst,
-                            name,
-                            is_call,
-                            is_apply,
-                            str_char_code_at,
-                            str_slot_ptr,
-                            arr_slot_ptr,
-                            kind_idx,
-                        },
-                    },
-                    Rep::Tagged,
-                    Some(s),
-                )
+                let fb = make_top_prop_slow(true);
+                b.push_out(fb, Rep::Tagged, Some(s))
             };
         }
         Instr::Call {
@@ -4837,13 +5037,109 @@ fn translate(
             } else {
                 None
             };
+            let make_top_method_slow = || -> Op {
+                let mut intr = f
+                    .p
+                    .string_constants
+                    .get(name as usize)
+                    .and_then(|k| method_intr(k, argc));
+                if matches!(intr, Some(MethodIntr::FnApply(2))) {
+                    if let Some(rreg) = f.p.rest_reg {
+                        if super::super::proto_mem::proto_rest_apply_only(f.p)
+                            && (arg_base + 1 == rreg
+                                || (ip > 0
+                                    && matches!(
+                                        f.p.code[ip - 1],
+                                        Instr::Move { dst, src }
+                                            if dst == arg_base + 1 && src == rreg
+                                    )))
+                        {
+                            intr = Some(MethodIntr::FnApplyRest(rreg));
+                        }
+                    }
+                }
+                let d3_probe = super::opt_d3_enabled()
+                    && argc <= 3
+                    && intr.is_none()
+                    && {
+                        let nd = f.opt_non_d3;
+                        let site = f.cross_plan.and_then(|m| m.get(&ip));
+                        let own_ok = site
+                            .and_then(|s| s.cross3m)
+                            .is_some_and(|mp| !nd.is_some_and(|n| n.contains(&mp.fid)));
+                        let class_ok = f
+                            .class_read
+                            .and_then(|m| m.get(&ip))
+                            .is_some_and(|cl| !nd.is_some_and(|n| n.contains(&cl.fid)));
+                        let cm_ok = site.is_some_and(|s| {
+                            s.class_method
+                                && (s.cross3.is_empty()
+                                    || s.cross3
+                                        .iter()
+                                        .any(|arm| !nd.is_some_and(|n| n.contains(&arm.fid))))
+                        });
+                        own_ok || class_ok || cm_ok
+                    };
+                Op::CallOut {
+                    helper: helper(crate::vm::jit_call_method_ic as *const ()),
+                    ip: ip as u32,
+                    packed: ((name as u64) << 32) | ((obj as u64) << 16) | arg_base as u64,
+                    argc,
+                    lane: CallLane::Method {
+                        obj,
+                        obj_v: defs[obj as usize],
+                        arg_base,
+                        args_v: [
+                            (argc >= 1).then(|| defs[arg_base as usize]),
+                            (argc >= 2 && (argc <= 3 || matches!(intr, Some(MethodIntr::FnCall(4)))))
+                                .then(|| defs[(arg_base + 1) as usize]),
+                            (argc == 3 || matches!(intr, Some(MethodIntr::FnCall(4))))
+                                .then(|| defs[(arg_base + 2) as usize]),
+                            matches!(intr, Some(MethodIntr::FnCall(4)))
+                                .then(|| defs[(arg_base + 3) as usize]),
+                        ],
+                        dst,
+                        intr,
+                        mega_ok: f.p.string_constants.get(name as usize).is_some_and(|k| {
+                            let s = k.as_str();
+                            !matches!(
+                                s,
+                                "call"
+                                    | "apply"
+                                    | "bind"
+                                    | "hasOwnProperty"
+                                    | "propertyIsEnumerable"
+                                    | "isPrototypeOf"
+                            ) && !crate::vm::is_private_key(s)
+                        }),
+                        d3_probe,
+                    },
+                }
+            };
+            let class_poly_method = match inline {
+                Some(InlinePlan::ClassPoly {
+                    callee,
+                    fid,
+                    value,
+                    epoch,
+                    ways,
+                    is_getter: false,
+                }) => Some((*callee, *fid, *value, *epoch, ways.as_slice())),
+                _ => None,
+            };
             let method_target = match inline {
                 Some(&InlinePlan::Single(callee_info, site @ (Site::Method { .. } | Site::ClassMethod { .. }))) => {
                     Some((callee_info, site))
                 }
                 _ => nested_method,
             };
-            defs[dst as usize] = match method_target {
+            defs[dst as usize] = if let Some((callee_info, fid, value, epoch, ways)) = class_poly_method {
+                let o = b.tagged(defs[obj as usize]);
+                let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                let fb = make_top_method_slow();
+                b.inline_class_poly(callee_info, fid, value, epoch, ways, o, &args, s, fb, f.callees)?
+            } else {
+            match method_target {
                 Some((callee_info, Site::Method { shape, slot, fid })) => {
                     let o = b.tagged(defs[obj as usize]);
                     let m = b.push_out(
@@ -4872,6 +5168,11 @@ fn translate(
                     },
                 )) => {
                     let o = b.tagged(defs[obj as usize]);
+                    let s_guard = if f.is_top {
+                        fs.id_why(b, defs, ip as u32 | GUARD_FID_BIT)
+                    } else {
+                        s
+                    };
                     b.push_out(
                         Op::GuardClass {
                             obj: o,
@@ -4881,7 +5182,7 @@ fn translate(
                             epoch,
                         },
                         Rep::Void,
-                        Some(s),
+                        Some(s_guard),
                     );
                     let cv = b.konst(Op::ConstTagged(value), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
@@ -4925,88 +5226,10 @@ fn translate(
                     if !f.is_top {
                         return None;
                     }
-                    let mut intr = f
-                        .p
-                        .string_constants
-                        .get(name as usize)
-                        .and_then(|k| method_intr(k, argc));
-                    if matches!(intr, Some(MethodIntr::FnApply(2))) {
-                        if let Some(rreg) = f.p.rest_reg {
-                            if super::super::proto_mem::proto_rest_apply_only(f.p)
-                                && (arg_base + 1 == rreg
-                                    || (ip > 0
-                                        && matches!(
-                                            f.p.code[ip - 1],
-                                            Instr::Move { dst, src }
-                                                if dst == arg_base + 1 && src == rreg
-                                        )))
-                            {
-                                intr = Some(MethodIntr::FnApplyRest(rreg));
-                            }
-                        }
-                    }
-                    let d3_probe = super::opt_d3_enabled()
-                        && argc <= 3
-                        && intr.is_none()
-                        && {
-                            let nd = f.opt_non_d3;
-                            let site = f.cross_plan.and_then(|m| m.get(&ip));
-                            let own_ok = site
-                                .and_then(|s| s.cross3m)
-                                .is_some_and(|mp| !nd.is_some_and(|n| n.contains(&mp.fid)));
-                            let class_ok = f
-                                .class_read
-                                .and_then(|m| m.get(&ip))
-                                .is_some_and(|cl| !nd.is_some_and(|n| n.contains(&cl.fid)));
-                            let cm_ok = site.is_some_and(|s| {
-                                s.class_method
-                                    && (s.cross3.is_empty()
-                                        || s.cross3
-                                            .iter()
-                                            .any(|arm| !nd.is_some_and(|n| n.contains(&arm.fid))))
-                            });
-                            own_ok || class_ok || cm_ok
-                        };
-                    b.push_out(
-                        Op::CallOut {
-                            helper: helper(crate::vm::jit_call_method_ic as *const ()),
-                            ip: ip as u32,
-                            packed: ((name as u64) << 32) | ((obj as u64) << 16) | arg_base as u64,
-                            argc,
-                            lane: CallLane::Method {
-                                obj,
-                                obj_v: defs[obj as usize],
-                                arg_base,
-                                args_v: [
-                                    (argc >= 1).then(|| defs[arg_base as usize]),
-                                    (argc >= 2 && (argc <= 3 || matches!(intr, Some(MethodIntr::FnCall(4)))))
-                                        .then(|| defs[(arg_base + 1) as usize]),
-                                    (argc == 3 || matches!(intr, Some(MethodIntr::FnCall(4))))
-                                        .then(|| defs[(arg_base + 2) as usize]),
-                                    matches!(intr, Some(MethodIntr::FnCall(4)))
-                                        .then(|| defs[(arg_base + 3) as usize]),
-                                ],
-                                dst,
-                                intr,
-                                mega_ok: f.p.string_constants.get(name as usize).is_some_and(|k| {
-                                    let s = k.as_str();
-                                    !matches!(
-                                        s,
-                                        "call"
-                                            | "apply"
-                                            | "bind"
-                                            | "hasOwnProperty"
-                                            | "propertyIsEnumerable"
-                                            | "isPrototypeOf"
-                                    ) && !crate::vm::is_private_key(s)
-                                }),
-                                d3_probe,
-                            },
-                        },
-                        Rep::Tagged,
-                        Some(s),
-                    )
+                    let fb = make_top_method_slow();
+                    b.push_out(fb, Rep::Tagged, Some(s))
                 }
+            }
             };
         }
         Instr::CallWithThis {
@@ -6304,6 +6527,104 @@ impl Builder {
         self.cur_preds = arm_exits.iter().map(|&(eb, _)| eb).collect();
         let phi_inputs = arm_exits.iter().map(|&(_, v)| v).collect();
         Some(self.push_out(Op::Phi(phi_inputs), Rep::Tagged, None))
+    }
+
+    /// Polymorphic non-deopting same-FID class getter/method inlining: emits
+    /// `Op::IsClassPoly` checking up to 8 `(recv_shape, class, ver)` receiver
+    /// guards sharing ONE inlined callee body on the true arm, with a
+    /// non-deopting `fallback_op` (`CallOut`) on the miss arm and a `Rep::Tagged`
+    /// `Op::Phi` at the merge continuation.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_class_poly(
+        &mut self,
+        callee_info: &super::OptCallee,
+        fid: u32,
+        value: u64,
+        epoch: u32,
+        ways: &[(u32, u32, u32)],
+        this: V,
+        args: &[V],
+        call_fs: u32,
+        fallback_op: Op,
+        callees: &FxHashMap<u32, super::OptCallee>,
+    ) -> Option<V> {
+        debug_assert!(!ways.is_empty());
+        debug_assert_eq!(self.cur_block as usize, self.blocks.len());
+        let entry_shapes = self.shape_memo.clone();
+        let entry_atoms = self.atom_memo.clone();
+        let entry_const_objs = self.const_obj_memo.clone();
+        let entry_globals = self.global_memo.clone();
+        let cond = self.emit(
+            Op::IsClassPoly {
+                obj: this,
+                ways: ways.to_vec(),
+                epoch,
+            },
+            Rep::Bool,
+        );
+        let check_blk = self.cur_block;
+        let arm_entry = check_blk + 1;
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        // True arm: shared inlined getter/method body.
+        self.cur_block = arm_entry;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo = entry_shapes.clone();
+        self.atom_memo = entry_atoms.clone();
+        self.const_obj_memo = entry_const_objs.clone();
+        self.global_memo = entry_globals.clone();
+        self.cur_preds = vec![check_blk];
+        let cv = self.konst(Op::ConstTagged(value), Rep::Tagged);
+        let rv = self.inline_call(callee_info, fid, Some(cv), this, args, call_fs, callees, 1)?;
+        let rv_t = self.tagged(rv);
+        let arm_exit = self.cur_block;
+        debug_assert_eq!(arm_exit as usize, self.blocks.len());
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        // False arm: non-deopting slow fallback.
+        let fb_blk = self.blocks.len() as B;
+        self.blocks[check_blk as usize].term = Term::Branch {
+            cond,
+            t: arm_entry,
+            f: fb_blk,
+        };
+        self.cur_block = fb_blk;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo = entry_shapes;
+        self.atom_memo = entry_atoms;
+        self.const_obj_memo = entry_const_objs;
+        self.global_memo = entry_globals;
+        self.cur_preds = vec![check_blk];
+        let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
+        self.blocks.push(Block {
+            insts: std::mem::take(&mut self.out),
+            term: Term::Exit,
+            preds: std::mem::take(&mut self.cur_preds),
+            entry_state: None,
+        });
+        // Merge continuation block.
+        let cont_id = self.blocks.len() as B;
+        self.blocks[arm_exit as usize].term = Term::Jump(cont_id);
+        self.blocks[fb_blk as usize].term = Term::Jump(cont_id);
+        self.cur_block = cont_id;
+        self.out.clear();
+        self.memo.clear();
+        self.shape_memo.clear();
+        self.atom_memo.clear();
+        self.const_obj_memo.clear();
+        self.global_memo.clear();
+        self.cur_preds = vec![arm_exit, fb_blk];
+        Some(self.push_out(Op::Phi(vec![rv_t, fb_v]), Rep::Tagged, None))
     }
 
     /// Straight-line inlining along `path` (`inline_path`): every guard takes

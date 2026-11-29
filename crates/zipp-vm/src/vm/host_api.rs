@@ -332,6 +332,12 @@ pub(crate) const JIT_ARR_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'st
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ARR_MIRROR_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, arr_mirror_len);
+/// Sticky protector byte (`Vm::array_proto_has_index`): 0 while neither
+/// `%Array.prototype%` nor `%Object.prototype%` carries an indexed property,
+/// licensing inline `undefined` on out-of-bounds plain dense Array reads.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARRAY_PROTO_HAS_INDEX_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, array_proto_has_index);
 
 /// B244: VM-relative offset of the saturating dense-Array snapshot epoch.
 /// Emitted code reads this scalar after a native cross call; equality with its
@@ -441,6 +447,10 @@ pub(crate) const JIT_D3_TABLE_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'stat
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_D3_TAINTED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, d3_tainted);
+/// Direct-mapped 256-slot partial-D3 consecutive miss streak bytes (`Jit::d3_partial_streak`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_D3_PARTIAL_STREAK_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, d3_partial_streak);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_GLOBAL_THIS_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_this_bits);

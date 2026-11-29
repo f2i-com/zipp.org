@@ -10,11 +10,11 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the C-ABI v1 plugin specification, 
 
 | Metric | Original `zipp.org` (JS+PHP) | **`zipp_redeveloped` (Default `release-s` PGO)** | vs Original / Node.js |
 |---|---:|---:|---|
-| **Core `zipp.exe` size** | 14.96 MB | **8.57 MB** (incl. ZLZ1 Node ESM/CJS runtime) | **-42.7% smaller** (and **-66%** vs full polyglot) |
-| **Cold startup** (`examples/hello.js`, 7-rep median) | 10.0 ms | **8.9 ms** (Node.js: 36.7 ms) | **4.10x faster than Node.js** |
-| **`bench/real`** (13 workloads, 5-rep interleaved) | 0.571x Node | **0.557x Node (13/13 wins)** | **1.80x faster than Node.js**, faster than `zipp.org` |
-| **`bench/hostile`** (15 workloads, 5-rep interleaved) | 0.655x Node | **0.636x Node (13/15 wins)** | **1.57x faster than Node.js**, faster than `zipp.org` |
-| **`bench/apps`** (3 unmodified npm apps, 7-rep) | 1.21–2.14x wall | **1.19–2.17x wall** (`release` PGO: **1.13–1.95x**) | 100% Node-identical output; `-O3` PGO beats `zipp.org` 9/9 |
+| **Core `zipp.exe` size** | 14.96 MB | **8.61 MB** (incl. ZLZ1 Node ESM/CJS runtime) | **-42.4% smaller** (and **-66%** vs full polyglot) |
+| **Cold startup** (`examples/hello.js`, paired) | 10.0 ms | **10.5 ms** (Node.js: 36.4 ms) | **3.5x faster than Node.js** |
+| **`bench/real`** (13 workloads, 5-rep interleaved) | 0.571x Node | **0.560x Node (13/13 wins)** | **1.79x faster than Node.js**, faster than `zipp.org` |
+| **`bench/hostile`** (17 workloads, 5-rep interleaved) | 0.655x Node | **0.630x Node (14/17 wins)** | **1.59x faster than Node.js**, faster than `zipp.org` |
+| **`bench/apps`** (3 unmodified npm apps, 7-rep) | 1.20–2.06x wall | **1.17–2.10x wall** (`release` PGSO: **1.11–1.90x**) | 100% Node-identical output; `-O3` PGSO beats `zipp.org` 9/9 by up to `-9%` |
 | **Test262 conformance** (`2e58f87d`, full `test/`) | 96,563 / 96,564 | **96,563 / 96,564 (99.999%)** | **0 unexpected failures, 0 skips** |
 | **Language & runtime modularity** | Monolithic compile-time features | **6 dynamic C-ABI v1 plugins (`.dll`/`.so`)** | Lazy per-language load; 0.0 ms cost on plain JS |
 
@@ -26,28 +26,28 @@ Unmodified npm packages (`linkedom 0.18.15`, `defuddle 0.19.6`, `webforai 5.1.0`
 
 | App | Engine | First | Warm | Wall | First/Node | Warm/Node | Wall/Node |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `linkedom` | Node.js v24.19.0 | 5.94 ms | 1.08 ms | 305.4 ms | 1.00x | 1.00x | 1.00x |
-| `linkedom` | Old `zipp.org` (14.96 MB) | 13.74 ms | 2.92 ms | 368.2 ms | 2.31x | 2.71x | 1.21x |
-| `linkedom` | **`zipp_redeveloped` (8.57 MB `-Os` PGO)** | 14.43 ms | 2.95 ms | 363.7 ms | 2.43x | 2.74x | **1.19x** |
-| `linkedom` | **`zipp_redeveloped` (11.65 MB `-O3` PGSO)** | 13.04 ms | 2.74 ms | 343.8 ms | **2.19x** | **2.54x** | **1.13x** |
-| `defuddle` | Node.js v24.19.0 | 69.14 ms | 22.35 ms | 690.7 ms | 1.00x | 1.00x | 1.00x |
-| `defuddle` | Old `zipp.org` (14.96 MB) | 128.10 ms | 59.04 ms | 1342.6 ms | 1.85x | 2.64x | 1.94x |
-| `defuddle` | **`zipp_redeveloped` (8.57 MB `-Os` PGO)** | 139.88 ms | 61.02 ms | 1393.3 ms | 2.02x | 2.73x | 2.02x |
-| `defuddle` | **`zipp_redeveloped` (11.65 MB `-O3` PGSO)** | 126.36 ms | 57.85 ms | 1296.7 ms | **1.83x** | **2.59x** | **1.88x** |
-| `webforai` | Node.js v24.19.0 | 58.22 ms | 16.15 ms | 596.6 ms | 1.00x | 1.00x | 1.00x |
-| `webforai` | Old `zipp.org` (14.96 MB) | 132.69 ms | 54.82 ms | 1278.1 ms | 2.28x | 3.40x | 2.14x |
-| `webforai` | **`zipp_redeveloped` (8.57 MB `-Os` PGO)** | 142.40 ms | 56.28 ms | 1293.6 ms | 2.45x | 3.49x | 2.17x |
-| `webforai` | **`zipp_redeveloped` (11.65 MB `-O3` PGSO)** | 123.03 ms | 49.85 ms | 1160.5 ms | **2.11x** | **3.09x** | **1.95x** |
+| `linkedom` | Node.js v24.19.0 | 5.57 ms | 1.00 ms | 299.1 ms | 1.00x | 1.00x | 1.00x |
+| `linkedom` | Old `zipp.org` (14.96 MB) | 13.37 ms | 2.93 ms | 359.0 ms | 2.40x | 2.95x | 1.20x |
+| `linkedom` | **`zipp_redeveloped` (8.61 MB `-Os` PGO)** | 14.16 ms | 2.86 ms | 350.6 ms | 2.54x | 2.87x | **1.17x** |
+| `linkedom` | **`zipp_redeveloped` (11.69 MB `-O3` PGSO)** | 12.38 ms | 2.70 ms | 330.8 ms | **2.22x** | **2.71x** | **1.11x** |
+| `defuddle` | Node.js v24.19.0 | 68.01 ms | 21.88 ms | 684.7 ms | 1.00x | 1.00x | 1.00x |
+| `defuddle` | Old `zipp.org` (14.96 MB) | 127.69 ms | 57.36 ms | 1316.6 ms | 1.88x | 2.62x | 1.92x |
+| `defuddle` | **`zipp_redeveloped` (8.61 MB `-Os` PGO)** | 141.63 ms | 58.97 ms | 1358.9 ms | 2.08x | 2.69x | 1.98x |
+| `defuddle` | **`zipp_redeveloped` (11.69 MB `-O3` PGSO)** | 124.68 ms | 54.34 ms | 1230.9 ms | **1.83x** | **2.48x** | **1.80x** |
+| `webforai` | Node.js v24.19.0 | 58.33 ms | 15.87 ms | 589.5 ms | 1.00x | 1.00x | 1.00x |
+| `webforai` | Old `zipp.org` (14.96 MB) | 127.77 ms | 52.55 ms | 1211.8 ms | 2.19x | 3.31x | 2.06x |
+| `webforai` | **`zipp_redeveloped` (8.61 MB `-Os` PGO)** | 137.18 ms | 54.00 ms | 1238.4 ms | 2.35x | 3.40x | 2.10x |
+| `webforai` | **`zipp_redeveloped` (11.69 MB `-O3` PGSO)** | 124.19 ms | 47.83 ms | 1120.5 ms | **2.13x** | **3.01x** | **1.90x** |
 
 ### Size / Speed Build Profile Frontier
 
 Choose the exact trade-off you want via [tools/pgo_build.ps1](./tools/pgo_build.ps1):
 
-| Profile | Size | `.text` / `.rdata` | `bench/real` (13) | `bench/hostile` (15) | Wins vs Node |
+| Profile | Size | `.text` / `.rdata` | `bench/real` (13) | `bench/hostile` (17) | Wins vs Node |
 |---|---:|---:|---:|---:|---:|
 | `release-small` + PGO (`-Oz`) | **7.11 MB** (-52.5%) | 5.93 MB / 1.03 MB | 0.630x | 0.681x | 23 / 28 |
-| **`release-s` + PGO (`-Os`, default)** | **8.57 MB (-42.7%)** | **~7.3 MB / ~1.1 MB** | **0.557x** | **0.636x** | **26 / 28** |
-| `release` + `--force-pgso` + PGO (`-O3`) | **11.65 MB** (-22.1%) | ~10.4 MB / ~1.1 MB | **0.506x** | **0.607x** | **27 / 28** |
+| **`release-s` + PGO (`-Os`, default)** | **8.61 MB (-42.4%)** | **~7.3 MB / ~1.1 MB** | **0.560x** | **0.630x** | **27 / 30** |
+| `release` + `--force-pgso` + PGO (`-O3`) | **11.69 MB** (-21.9%) | ~10.4 MB / ~1.1 MB | **0.506x** | **0.607x** | **27 / 28** |
 | `release` + PGO max-speed (`-O3`) | 14.17 MB (-5.3%) | 13.00 MB / 1.03 MB | **0.489x** | **0.583x** | **28 / 28** |
 
 ---

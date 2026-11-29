@@ -11312,6 +11312,23 @@ impl Heap {
         Vec::with_capacity(cap)
     }
 
+    /// Pop a pooled byte buffer if one is already warm for `cap`, without
+    /// allocating or bumping demand when none is available.
+    #[inline]
+    pub(crate) fn try_take_byte_buf_pooled(&mut self, cap: usize) -> Vec<u8> {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if cap > 0 && cap <= BYTE_POOL_MAX_CAP {
+            let cls = byte_pool_take_class(cap);
+            if let Some(mut v) = self.byte_pool[cls].pop() {
+                v.clear();
+                debug_assert!(v.capacity() >= cap);
+                return v;
+            }
+        }
+        let _ = cap;
+        Vec::new()
+    }
+
     /// Give back a buffer `take_byte_buf` handed out that was not used.
     #[cfg_attr(not(feature = "python"), allow(dead_code))]
     #[inline]
@@ -12910,6 +12927,34 @@ impl Heap {
                     }
                 }
             }
+        }
+    }
+
+    /// Flatten a `Cons` rope if needed and pin any flat ASCII string so
+    /// `Op::CharCodeStr` (hoisted in loop preheaders) gets a live ASCII pointer
+    /// or packed 1..=8B inline word on the very first iteration instead of
+    /// calling `jit_char_code_at` per character. Returns `0` for non-ASCII /
+    /// non-string values.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn pin_charcode_str_mirror(&mut self, idx: u32) -> u64 {
+        let i = idx as usize;
+        if i >= self.objs.len() {
+            return 0;
+        }
+        if matches!(self.objs[i], HeapObj::Cons { .. }) {
+            self.flatten(idx);
+        }
+        let promote_inline = match &self.objs[i] {
+            HeapObj::Str(s) if s.is_ascii() && s.units() > 8 => true,
+            HeapObj::Str(s) if s.is_ascii() && s.units() > 0 => false,
+            _ => return 0,
+        };
+        self.pin_ascii_str_mirror(idx, promote_inline);
+        let cur = self.upvals_mirror[i];
+        if (cur as i64) > 1 || (cur as i64) < 0 {
+            cur
+        } else {
+            0
         }
     }
 

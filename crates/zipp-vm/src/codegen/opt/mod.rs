@@ -70,6 +70,10 @@ pub(crate) struct OptCallees<'a> {
     /// The `GetProp` sites whose cache found a class getter
     /// (`Vm::ic_class_getter_read`), by position.
     pub(crate) getters: ClassReadPlan,
+    /// Polymorphic same-FID class getters (`Vm::ic_class_getter_poly`), by position.
+    pub(crate) poly_getters: super::ClassPolyPlan,
+    /// Polymorphic same-FID class methods (`Vm::ic_class_method_poly`), by position.
+    pub(crate) poly_methods: super::ClassPolyPlan,
     /// The class values `LoadClassValue` has while no class is evaluated
     /// again (`Vm::class_value_fixed`), by class id, and the
     /// `Vm::mi_class_epoch` that says so.
@@ -104,15 +108,43 @@ pub(crate) fn plan_sites(
     cross_plan: &CrossCallPlan,
     class_read: &ClassReadPlan,
     getters: &ClassReadPlan,
+    poly_getters: &super::ClassPolyPlan,
+    poly_methods: &super::ClassPolyPlan,
 ) -> FxHashMap<usize, build::Site> {
     let mut sites = FxHashMap::default();
+    for (&ip, lane) in poly_getters {
+        sites.insert(
+            ip,
+            build::Site::ClassGetterPoly {
+                epoch: lane.epoch,
+                fid: lane.fid,
+                value: lane.value,
+            },
+        );
+    }
     for (&ip, lane) in getters {
+        if sites.contains_key(&ip) {
+            continue;
+        }
         sites.insert(
             ip,
             build::Site::ClassGetter {
                 recv_shape: lane.recv_shape,
                 class: lane.class,
                 ver: lane.ver,
+                epoch: lane.epoch,
+                fid: lane.fid,
+                value: lane.value,
+            },
+        );
+    }
+    for (&ip, lane) in poly_methods {
+        if sites.contains_key(&ip) {
+            continue;
+        }
+        sites.insert(
+            ip,
+            build::Site::ClassMethodPoly {
                 epoch: lane.epoch,
                 fid: lane.fid,
                 value: lane.value,
@@ -174,9 +206,15 @@ pub(crate) fn plan_sites(
 }
 
 /// The callees `plan_sites` names, for the VM to supply (`OptCallees`).
-pub(crate) fn plan_callee_ids(cross_plan: &CrossCallPlan, class_read: &ClassReadPlan, getters: &ClassReadPlan) -> Vec<u32> {
+pub(crate) fn plan_callee_ids(
+    cross_plan: &CrossCallPlan,
+    class_read: &ClassReadPlan,
+    getters: &ClassReadPlan,
+    poly_getters: &super::ClassPolyPlan,
+    poly_methods: &super::ClassPolyPlan,
+) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
-    for s in plan_sites(cross_plan, class_read, getters).values() {
+    for s in plan_sites(cross_plan, class_read, getters, poly_getters, poly_methods).values() {
         s.for_each_fid(|fid| ids.push(fid));
     }
     ids.sort_unstable();
@@ -195,7 +233,8 @@ pub(crate) fn plan_nested_sites(
 ) -> (FxHashMap<usize, build::Site>, Vec<u32>) {
     use crate::bytecode::Instr;
     let empty_getters = ClassReadPlan::default();
-    let planned = plan_sites(cross_plan, class_read, &empty_getters);
+    let empty_poly = super::ClassPolyPlan::default();
+    let planned = plan_sites(cross_plan, class_read, &empty_getters, &empty_poly, &empty_poly);
     let mut sites = FxHashMap::default();
     let mut sub_fids = Vec::new();
     for (ip, site) in planned {
@@ -424,7 +463,13 @@ pub(crate) fn compile(
     if stress_every() != 0 && STRESS_COUNTDOWN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         STRESS_COUNTDOWN.store(stress_every(), std::sync::atomic::Ordering::Relaxed);
     }
-    let sites = plan_sites(cross_plan, class_read, &callees.getters);
+    let sites = plan_sites(
+        cross_plan,
+        class_read,
+        &callees.getters,
+        &callees.poly_getters,
+        &callees.poly_methods,
+    );
     let new_lanes: FxHashMap<usize, &'static super::NewLanePlan> =
         cross_plan.iter().filter_map(|(&ip, s)| s.new_lane.map(|l| (ip, l))).collect();
     let inputs = build::Inputs {
@@ -433,6 +478,8 @@ pub(crate) fn compile(
         super_parents: &callees.super_parents,
         class_epoch: callees.class_epoch,
         poly: &callees.poly,
+        poly_getters: &callees.poly_getters,
+        poly_methods: &callees.poly_methods,
         const_props: &callees.const_props,
         keyed_get: &callees.keyed_get,
         keyed_set: &callees.keyed_set,
@@ -495,15 +542,17 @@ pub(crate) fn compile(
     let (f, d3_entry) = emit::emit(&func, &alloc, env.prop_key_ids, &env.shared_stubs)?;
     // The reads built knowing nothing of their receivers: the ones a replan
     // may build better (`Jit::opt_slow_read_due`).
+    let opt_slow_helper = crate::vm::jit_opt_get_prop_slow as *const () as u64;
     let plain: rustc_hash::FxHashSet<u32> = func
         .insts
         .iter()
         .filter_map(|i| match i.op {
             build::Op::CallOut {
+                helper,
                 ip,
                 lane: build::CallLane::Prop { .. },
                 ..
-            } => Some(ip),
+            } if helper == opt_slow_helper => Some(ip),
             _ => None,
         })
         .collect();

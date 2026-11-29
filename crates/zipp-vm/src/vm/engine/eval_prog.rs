@@ -128,6 +128,7 @@ impl<'p> Vm<'p> {
         // for THIS program only (lexical-collision SyntaxErrors, realm-
         // persistent lexicals, non-configurable brandNew var/fn bindings).
         let script_gdi = std::mem::take(&mut self.eval_script_gdi);
+        let cjs_module = std::mem::take(&mut self.eval_cjs_module);
         // Runtime base ids: eval functions and classes are appended past the
         // compile-time tables (parallel to global slots).
         let base_func = (self.main_func_count + self.eval_funcs.len()) as u32;
@@ -358,13 +359,20 @@ impl<'p> Vm<'p> {
                     _ => {}
                 }
             }
-            // `eval` / `new Function` code (not a module's): when it and its
-            // loops compile (`Jit::note_runtime_code`).
+            // `eval` / `new Function` / CJS runtime code (not an ES module):
+            // when it and its loops compile (`Jit::note_runtime_code`). Keeping
+            // `RUNTIME_WAIT_IP` avoids eagerly compiling giant cold CJS bodies
+            // (e.g. >1000-op helpers) while `module_func_ranges` below still
+            // gives CJS modules first-class IC, const-cache, and Tier O inlining.
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             if !module {
                 self.jit.note_runtime_code(self.funcs.len() as u32, &r.code);
             }
             self.install_func(r);
+        }
+        if cjs_module {
+            let end = self.funcs.len() as u32;
+            self.push_module_func_range(base_func, end, u32::MAX);
         }
         // EvalDeclarationInstantiation step 5.a: a sloppy eval may not
         // var/function-declare a name that is a GLOBAL lexical (let/const) —
@@ -812,6 +820,18 @@ impl<'p> Vm<'p> {
     /// script's completion value, as ScriptEvaluation does.
     pub(crate) fn eval_script(&mut self, code: &str) -> Result<Value, Thrown> {
         self.eval_script_with(code, true)
+    }
+
+    /// Evaluate a Node CommonJS module or builtin layer script: identical script
+    /// semantics to [`Vm::eval_script`], but registers its installed functions in
+    /// `module_func_ranges` so Tier O/C inlining, constant caches, and leaf/method
+    /// guards treat CommonJS modules as first-class immutable module code.
+    #[cfg(feature = "node")]
+    pub(crate) fn eval_cjs_module(&mut self, code: &str) -> Result<Value, Thrown> {
+        self.eval_cjs_module = true;
+        let res = self.eval_script_with(code, true);
+        self.eval_cjs_module = false;
+        res
     }
 
     /// [`Vm::eval_script`], with `completion` choosing whether the script

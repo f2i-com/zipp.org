@@ -3453,7 +3453,16 @@ pub(crate) extern "win64" fn jit_get_index(
                 let i = key.as_int();
                 if i >= 0 {
                     return match s.as_bytes().get(i as usize) {
-                        Some(&b) => Value::heap(b as u32).bits(),
+                        Some(&b) => {
+                            let bits = Value::heap(b as u32).bits();
+                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            {
+                                // SAFETY: the shared `vm`/`s` view above is not used again.
+                                let vm_mut = unsafe { &mut *(raw as *mut Vm) };
+                                vm_mut.heap.pin_charcode_str_mirror(aidx);
+                            }
+                            bits
+                        }
                         None => Value::UNDEFINED.bits(),
                     };
                 }
@@ -5097,35 +5106,48 @@ pub(crate) extern "win64" fn jit_array_push(
         if !first_proto.is_heap() {
             return crate::codegen::SELF_CALL_DEOPT;
         }
-        let mut cur = first_proto.heap_index();
-        let mut reached = false;
-        for _ in 0..8 {
-            if cur == vm.arr_proto {
-                reached = true;
-                break;
-            }
-            let HeapObj::Object(map) = vm.heap.get(cur) else {
-                return crate::codegen::SELF_CALL_DEOPT;
-            };
-            if map.slot_len() > 16 || map.pos("push").is_some() {
-                return crate::codegen::SELF_CALL_DEOPT;
-            }
-            for s in 0..map.slot_len() {
-                let k = map.key_at(s);
-                if k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let fp_idx = first_proto.heap_index();
+        let fp_ver = vm.heap.version_of(fp_idx);
+        let ce = vm.heap.chain_epoch;
+        if !(vm.arr_push_sub_cache.0 == fp_idx
+            && vm.arr_push_sub_cache.1 == fp_ver
+            && vm.arr_push_sub_cache.2 == ce)
+        {
+            let mut cur = fp_idx;
+            let mut reached = false;
+            let mut hops = 0u32;
+            for _ in 0..8 {
+                if cur == vm.arr_proto {
+                    reached = true;
+                    break;
+                }
+                let HeapObj::Object(map) = vm.heap.get(cur) else {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                };
+                if map.slot_len() > 16 || map.pos("push").is_some() {
                     return crate::codegen::SELF_CALL_DEOPT;
                 }
+                for s in 0..map.slot_len() {
+                    let k = map.key_at(s);
+                    if k.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    }
+                }
+                let Some(&next) = vm.proto_of.get(&cur) else {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                };
+                if !next.is_heap() {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                }
+                cur = next.heap_index();
+                hops += 1;
             }
-            let Some(&next) = vm.proto_of.get(&cur) else {
-                return crate::codegen::SELF_CALL_DEOPT;
-            };
-            if !next.is_heap() {
+            if !reached {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
-            cur = next.heap_index();
-        }
-        if !reached {
-            return crate::codegen::SELF_CALL_DEOPT;
+            if hops == 1 {
+                vm.arr_push_sub_cache = (fp_idx, fp_ver, ce);
+            }
         }
     }
     // Nursery barrier: `arr.push(youngObj)` on a retained array is B119's
@@ -5610,6 +5632,25 @@ pub(crate) extern "win64" fn jit_char_code_at(
         }
         _ => crate::codegen::SELF_CALL_DEOPT, // non-string → interpreter
     }
+}
+
+/// Win64 helper for Tier O's loop-hoisted `Op::CharCodeStr`: flattens a `Cons`
+/// rope or promotes an unpinned/length-only ASCII string once before a
+/// `charCodeAt` loop so every iteration hits the 3-instruction inline fast path.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_pin_charcode_str(
+    vm: *mut core::ffi::c_void,
+    obj_bits: u64,
+) -> u64 {
+    let v = Value::from_bits(obj_bits);
+    if !v.is_heap() {
+        return 0;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    vm.heap.pin_charcode_str_mirror(v.heap_index())
 }
 
 /// Win64 helpers for a JIT'd `str.at(i)` / `str.charAt(i)`, the dedicated
@@ -8631,10 +8672,7 @@ pub(crate) extern "win64" fn jit_str_case_pure_pin(
     // allocates JS objects, triggers GC, or invokes user JS.
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let name = if upper != 0 { "toUpperCase" } else { "toLowerCase" };
-    if !vm.realm_global_objs.is_empty()
-        || !vm.string_case_method_is_intrinsic(name)
-        || !vm.string_method_is_intrinsic(name)
-    {
+    if !vm.realm_global_objs.is_empty() || !vm.string_case_method_is_intrinsic(name) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let idx = obj.heap_index();

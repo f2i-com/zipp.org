@@ -651,6 +651,20 @@ pub(crate) struct ClassReadLane {
 /// `CallMethod`'s class-method arms take it without the lookup's call.
 pub(crate) type ClassReadPlan = FxHashMap<usize, ClassReadLane>;
 
+/// Polymorphic same-callee class getter or method lane for Tier O: up to
+/// `IC_WAYS` (8) distinct `(recv_shape, class, ver)` receiver guards all
+/// resolving to the exact same `(fid, value)` under `epoch` (e.g. DOM element
+/// subclasses inheriting `Element.prototype.tagName` or `getAttribute`).
+#[derive(Clone, Debug)]
+pub(crate) struct ClassPolyLane {
+    pub ways: Vec<(u32, u32, u32)>,
+    pub epoch: u32,
+    pub value: u64,
+    pub fid: u32,
+}
+
+pub(crate) type ClassPolyPlan = FxHashMap<usize, ClassPolyLane>;
+
 env_off_switch!(
     /// `ZIPP_NO_CLASS_READ_LANE=1` compiles Tier C property reads without the
     /// class-method lane (`ClassReadPlan`).
@@ -4106,6 +4120,18 @@ impl Default for D3Tainted {
     }
 }
 
+/// Direct-mapped 256-slot consecutive cold-branch miss counters for partial D3
+/// bodies (`D3Kind::PartialPure`): reset to 0 on fast-path return, disarms
+/// `d3_table[func_id] = 0` after 12 consecutive misses in a row.
+#[repr(transparent)]
+pub(crate) struct D3PartialStreak(pub(crate) [u8; 256]);
+
+impl Default for D3PartialStreak {
+    fn default() -> Self {
+        Self([0; 256])
+    }
+}
+
 /// Per-function JIT state: call counts, compiled code, and a blacklist of
 /// functions that aren't eligible (so we don't re-attempt them every tick).
 /// The `region_*` maps mirror this for OSR loop regions, keyed by
@@ -4190,6 +4216,8 @@ pub struct Jit {
     pub(crate) d3_table_len: u32,
     /// Direct-mapped 256-slot tainted non-leaf D3 closure index table.
     pub(crate) d3_tainted: D3Tainted,
+    /// Direct-mapped 256-slot consecutive cold-branch miss counters for partial D3.
+    pub(crate) d3_partial_streak: D3PartialStreak,
     /// Functions already compiled to Tier O whose body is proven non-D3 (`d3_entry == 0`),
     /// so callers skip futile D3 probes at monomorphic/known non-D3 sites.
     pub(crate) opt_non_d3: FxHashSet<u32>,
@@ -4738,6 +4766,7 @@ impl Jit {
     /// for at most another [`JIT_THRESHOLD`] calls of the wait.
     pub fn runtime_fn_wait(&mut self, func_id: u32) -> bool {
         let key = (func_id, RUNTIME_WAIT_IP);
+        let thresh = self.fn_threshold_for(func_id);
         let Some(left) = self.region_counts.get_mut(&key) else {
             return false;
         };
@@ -4745,13 +4774,13 @@ impl Jit {
             self.region_counts.remove(&key);
             return false;
         }
-        let step = (*left).min(JIT_THRESHOLD);
+        let step = (*left).min(thresh);
         *left -= step;
         if *left == 0 {
             self.region_counts.remove(&key);
         }
         if let Some(c) = self.counts.get_mut(func_id as usize) {
-            *c = JIT_THRESHOLD - step;
+            *c = thresh - step;
         }
         true
     }
@@ -4883,6 +4912,7 @@ impl Jit {
             *e = 0;
         }
         self.d3_tainted.0.fill(0);
+        self.d3_partial_streak.0.fill(0);
         self.opt_non_d3.clear();
         self.opt_osr_runs.clear();
         self.cross_code_epoch = self.cross_code_epoch.wrapping_add(1);
@@ -5555,6 +5585,7 @@ impl Jit {
         // Clear any closures tainted before this callee gained a D3 entry so
         // callers compiled earlier (e.g. `or(a, b)` trees) re-engage D3.
         self.d3_tainted.0.fill(0);
+        self.d3_partial_streak.0.fill(0);
     }
 
     fn clear_cross_entry(&mut self, func_id: u32) {

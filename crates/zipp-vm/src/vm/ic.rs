@@ -107,21 +107,39 @@ pub(crate) const OWN_SLOT_CACHE_SLOTS: usize = 16384;
 #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
 pub(crate) const OWN_SLOT_CACHE_SLOTS: usize = 4096;
 
-/// One answer of [`Vm::own_pos`]: in an object of shape `shape`, the key of
-/// `len` bytes held zero-padded in `w0`/`w1` is at `slot`, or absent when
-/// `slot` is `u32::MAX`. `shape` is never `DICT`, so the empty entry (shape
-/// 0) matches nothing.
+/// One answer of [`Vm::own_pos`]: in an object of shape `shape` (< 2^27), the
+/// key of `len` (<= 24) bytes held zero-padded in `w0`/`w1`/`w2` is at `slot`,
+/// or absent when `slot` is `u32::MAX`. Packing `shape` (27 bits) and `len`
+/// (5 bits) into `shape_len` keeps `OwnSlot` at exactly 32 bytes while caching
+/// 17–24 byte DOM/AST property names (`firstElementChild`, `nextElementSibling`,
+/// `previousElementSibling`, `getElementsByTagName`, `getElementsByClassName`).
 #[derive(Clone, Copy)]
 pub(crate) struct OwnSlot {
-    shape: u32,
-    len: u32,
+    shape_len: u32,
     slot: u32,
     w0: u64,
     w1: u64,
+    w2: u64,
+}
+
+const OWN_SLOT_MAX_KEY_LEN: usize = 24;
+const OWN_SLOT_MAX_SHAPE: u32 = (1 << 27) - 1;
+const _: () = assert!(std::mem::size_of::<OwnSlot>() == 32);
+const _: () = assert!(crate::shape::DICT == 0);
+
+#[inline(always)]
+const fn pack_shape_len(shape: u32, len: usize) -> u32 {
+    shape | ((len as u32) << 27)
 }
 
 impl OwnSlot {
-    pub(crate) const EMPTY: OwnSlot = OwnSlot { shape: crate::shape::DICT, len: 0, slot: 0, w0: 0, w1: 0 };
+    pub(crate) const EMPTY: OwnSlot = OwnSlot {
+        shape_len: crate::shape::DICT,
+        slot: 0,
+        w0: 0,
+        w1: 0,
+        w2: 0,
+    };
     /// In `slot`: the property there is an accessor. A shape fixes its
     /// properties' attributes, so the bit holds as long as the answer does.
     const ACCESSOR: u32 = 1 << 31;
@@ -130,7 +148,31 @@ impl OwnSlot {
     const FLAGS: u32 = Self::ACCESSOR | Self::READONLY;
 }
 
-/// A key of at most 16 bytes as two little-endian words, zero-padded.
+/// A key of at most 24 bytes as three little-endian words, zero-padded.
+#[inline(always)]
+pub(crate) fn key_words3(b: &[u8]) -> (u64, u64, u64) {
+    let n = b.len();
+    if n <= 8 {
+        (load_le_short(b), 0, 0)
+    } else if n <= 16 {
+        let (lo, hi) = b.split_at(8);
+        (
+            u64::from_le_bytes(lo.try_into().expect("8 bytes")),
+            load_le_short(hi),
+            0,
+        )
+    } else {
+        let (w0, rest) = b.split_at(8);
+        let (w1, w2) = rest.split_at(8);
+        (
+            u64::from_le_bytes(w0.try_into().expect("8 bytes")),
+            u64::from_le_bytes(w1.try_into().expect("8 bytes")),
+            load_le_short(w2),
+        )
+    }
+}
+
+/// A key of at most 16 bytes as two little-endian words, zero-padded (still used by short-key callers).
 #[inline(always)]
 pub(crate) fn key_words(b: &[u8]) -> (u64, u64) {
     if b.len() > 8 {
@@ -164,9 +206,9 @@ fn load_le_short(b: &[u8]) -> u64 {
 }
 
 #[inline(always)]
-fn own_slot_index(shape: u32, w0: u64, len: usize) -> usize {
-    let h = (shape as u64 | (len as u64) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ w0.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+fn own_slot_index(shape_len: u32, w0: u64, w1: u64) -> usize {
+    let h = (shape_len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (w0 ^ w1.rotate_left(17)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     (h >> (64 - OWN_SLOT_CACHE_SLOTS.trailing_zeros())) as usize
 }
 #[cfg(all(feature = "meter-only", not(feature = "jit")))]
@@ -1268,6 +1310,76 @@ impl<'p> Vm<'p> {
         None
     }
 
+    /// Polymorphic same-callee class-method ways for Tier O: harvests up to
+    /// `IC_WAYS` distinct `(recv_shape, class, ver)` guards from `site.entries`
+    /// that all resolve to the same `(fid, callee.bits())`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn ic_class_method_poly(&self, func_id: u32, ip: usize) -> Option<crate::codegen::ClassPolyLane> {
+        let site = self.ic_site(func_id, ip)?;
+        if site.n < 2 {
+            return None;
+        }
+        let entries = &site.entries[..site.n as usize];
+        let proto = self.func(func_id as usize);
+        let name_idx = match proto.code.get(ip).copied()? {
+            Instr::CallMethod { name, .. } => name,
+            _ => return None,
+        };
+        let key = proto.string_constants.get(name_idx as usize)?.as_str();
+        let cur_epoch = self.class_proto_epoch;
+        let mut cands: Vec<(u32, u32, u32, u32, u64)> = Vec::new();
+        for e in entries {
+            if let IcEntry::ClassMethod {
+                class,
+                ver,
+                epoch,
+                callee,
+                recv_shape,
+                fid,
+                ..
+            } = *e
+            {
+                if recv_shape != crate::shape::DICT
+                    && crate::heap::class_mirror_fid(class) != crate::heap::FID_MIRROR_NONE
+                    && ver == self.heap.version_of(class)
+                    && (epoch == cur_epoch
+                        || self.class_chain_member_still_valid(class, key, callee.bits(), false))
+                    && !cands.iter().any(|&(sh, cl, _, _, _)| sh == recv_shape && cl == class)
+                {
+                    cands.push((recv_shape, class, ver, fid, callee.bits()));
+                }
+            }
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(u32, u64, usize)> = None;
+        for &(_, _, _, fid, val) in &cands {
+            if best.is_some_and(|(bf, bv, _)| bf == fid && bv == val) {
+                continue;
+            }
+            let cnt = cands
+                .iter()
+                .filter(|&&(_, _, _, f, v)| f == fid && v == val)
+                .count();
+            if cnt >= 2 && best.is_none_or(|(_, _, bc)| cnt > bc) {
+                best = Some((fid, val, cnt));
+            }
+        }
+        let (fid, value, _) = best?;
+        let ways: Vec<(u32, u32, u32)> = cands
+            .into_iter()
+            .filter(|&(_, _, _, f, v)| f == fid && v == value)
+            .map(|(sh, cl, ver, _, _)| (sh, cl, ver))
+            .collect();
+        Some(crate::codegen::ClassPolyLane {
+            ways,
+            epoch: cur_epoch,
+            value,
+            fid,
+        })
+    }
+
     /// The own data (and optionally proved-absent default-proto) properties the
     /// `GetProp` at `(func_id, ip)`'s interpreter cache and Tier-C/OSR 32-way
     /// native shape-pair IC hold, as `(receiver shape, slot)` pairs (with
@@ -1303,6 +1415,31 @@ impl<'p> Vm<'p> {
             );
         self.jit
             .harvest_ic_shape_pairs(func_id, ip as u32, allow_absent, &mut ways, MAX_POLY_WAYS);
+        ways
+    }
+
+    /// Up to 8 writable own-data `(shape, slot)` ways for an `Instr::SetProp`
+    /// site, harvested from both its interpreter IC and its direct-form native
+    /// shape-pair IC (both of which only admit writable own-data non-`class_proto`
+    /// slots on `SetProp` sites).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn ic_own_writable_ways(&self, func_id: u32, ip: usize) -> Vec<(u32, u32)> {
+        const MAX_POLY_WAYS: usize = 8;
+        let mut ways: Vec<(u32, u32)> = Vec::new();
+        if let Some(site) = self.ic_site(func_id, ip) {
+            for e in &site.entries[..site.n as usize] {
+                if let IcEntry::OwnData { shape, slot } = *e {
+                    if shape != crate::shape::DICT && !ways.iter().any(|&(sh, _)| sh == shape) {
+                        ways.push((shape, slot));
+                        if ways.len() >= MAX_POLY_WAYS {
+                            return ways;
+                        }
+                    }
+                }
+            }
+        }
+        self.jit
+            .harvest_ic_shape_pairs(func_id, ip as u32, false, &mut ways, MAX_POLY_WAYS);
         ways
     }
 
@@ -1465,6 +1602,76 @@ impl<'p> Vm<'p> {
             }
         }
         None
+    }
+
+    /// Polymorphic same-callee class-getter ways for Tier O: harvests up to
+    /// `IC_WAYS` distinct `(recv_shape, class, ver)` guards from `site.entries`
+    /// that all resolve to the same plain user getter `(fid, getter.bits())`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn ic_class_getter_poly(&self, func_id: u32, ip: usize) -> Option<crate::codegen::ClassPolyLane> {
+        let site = self.ic_site(func_id, ip)?;
+        if site.n < 2 {
+            return None;
+        }
+        let entries = &site.entries[..site.n as usize];
+        let proto = self.func(func_id as usize);
+        let name_idx = match proto.code.get(ip).copied()? {
+            Instr::GetProp { name, .. } => name,
+            _ => return None,
+        };
+        let key = proto.string_constants.get(name_idx as usize)?.as_str();
+        let cur_epoch = self.class_proto_epoch;
+        let mut cands: Vec<(u32, u32, u32, u32, u64)> = Vec::new();
+        for e in entries {
+            if let IcEntry::ClassGetter {
+                class,
+                ver,
+                epoch,
+                getter,
+                recv_shape,
+            } = *e
+            {
+                if recv_shape != crate::shape::DICT
+                    && crate::heap::class_mirror_fid(class) != crate::heap::FID_MIRROR_NONE
+                    && ver == self.heap.version_of(class)
+                    && (epoch == cur_epoch
+                        || self.class_chain_member_still_valid(class, key, getter.bits(), true))
+                    && !cands.iter().any(|&(sh, cl, _, _, _)| sh == recv_shape && cl == class)
+                {
+                    if let Some((fid, _)) = self.ic_plain_fn(getter) {
+                        cands.push((recv_shape, class, ver, fid, getter.bits()));
+                    }
+                }
+            }
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(u32, u64, usize)> = None;
+        for &(_, _, _, fid, val) in &cands {
+            if best.is_some_and(|(bf, bv, _)| bf == fid && bv == val) {
+                continue;
+            }
+            let cnt = cands
+                .iter()
+                .filter(|&&(_, _, _, f, v)| f == fid && v == val)
+                .count();
+            if cnt >= 2 && best.is_none_or(|(_, _, bc)| cnt > bc) {
+                best = Some((fid, val, cnt));
+            }
+        }
+        let (fid, value, _) = best?;
+        let ways: Vec<(u32, u32, u32)> = cands
+            .into_iter()
+            .filter(|&(_, _, _, f, v)| f == fid && v == value)
+            .map(|(sh, cl, ver, _, _)| (sh, cl, ver))
+            .collect();
+        Some(crate::codegen::ClassPolyLane {
+            ways,
+            epoch: cur_epoch,
+            value,
+            fid,
+        })
     }
 
     /// Remember that the key of the property instruction at `(func_id, ip)`
@@ -1706,36 +1913,35 @@ impl<'p> Vm<'p> {
     }
 }
 
-/// `m.pos(key)`, answered from `own_slot_cache` when `m` has a shape and
-/// `key` is at most 16 bytes.
+/// `m.pos(key)`, answered from `own_slot_cache` when `m` has a shape (< 2^27)
+/// and `key` is at most 24 bytes.
 ///
-/// A site that sees many layouts — Babel's `node.type`, `path.node`, the
-/// AST walkers of every bundled compiler — misses its shape-keyed ways on
-/// most reads, and each miss hashed the key and compared it against the
-/// object's heap-allocated key string (a quarter of a miss-heavy profile,
-/// and the set path asked twice). An object's shape fixes its key
-/// sequence, and shapes are never reissued, so one (shape, key) answer —
-/// a slot, or absent — holds for every object of that shape for the
-/// VM's life. Keys are compared by their bytes, not by address.
+/// A site that sees many layouts — Babel's `node.type`, `path.node`, DOM/AST
+/// walkers (`firstElementChild`, `nextElementSibling`, `getElementsByTagName`) —
+/// misses its shape-keyed ways on most reads, and each miss hashed the key and
+/// compared it against the object's heap-allocated key string. An object's
+/// shape fixes its key sequence, and shapes are never reissued, so one
+/// (shape, key) answer — a slot, or absent — holds for every object of that
+/// shape for the VM's life. Keys are compared by their bytes, not by address.
 #[inline]
 pub(crate) fn own_pos_in(cache: &[std::cell::Cell<OwnSlot>], m: &ObjMap, key: &str) -> Option<usize> {
     let sh = m.shape();
     let b = key.as_bytes();
-    if sh == crate::shape::DICT || b.len() > 16 {
+    if sh == crate::shape::DICT || sh > OWN_SLOT_MAX_SHAPE || b.len() > OWN_SLOT_MAX_KEY_LEN {
         return m.pos(key);
     }
-    let (w0, w1) = key_words(b);
-    let cell = &cache[own_slot_index(sh, w0, b.len())];
+    let sl = pack_shape_len(sh, b.len());
+    let (w0, w1, w2) = key_words3(b);
+    let cell = &cache[own_slot_index(sl, w0, w1)];
     let e = cell.get();
-    if e.shape == sh && e.len == b.len() as u32 && e.w0 == w0 && e.w1 == w1 {
+    if e.shape_len == sl && e.w0 == w0 && e.w1 == w1 && e.w2 == w2 {
         let r = (e.slot != u32::MAX).then_some((e.slot & !OwnSlot::FLAGS) as usize);
         debug_assert_eq!(r, m.pos(key), "own_slot_cache: a stale answer for {key:?}");
         return r;
     }
     let r = m.pos(key);
     cell.set(OwnSlot {
-        shape: sh,
-        len: b.len() as u32,
+        shape_len: sl,
         slot: r.map_or(u32::MAX, |s| {
             let a = m.attr_at(s);
             s as u32
@@ -1749,6 +1955,7 @@ pub(crate) fn own_pos_in(cache: &[std::cell::Cell<OwnSlot>], m: &ObjMap, key: &s
         }),
         w0,
         w1,
+        w2,
     });
     r
 }
@@ -1777,12 +1984,13 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn own_slot_probe(&self, sh: u32, key: &str) -> OwnSlotProbe {
         let b = key.as_bytes();
-        if sh == crate::shape::DICT || b.len() > 16 {
+        if sh == crate::shape::DICT || sh > OWN_SLOT_MAX_SHAPE || b.len() > OWN_SLOT_MAX_KEY_LEN {
             return OwnSlotProbe::Unknown;
         }
-        let (w0, w1) = key_words(b);
-        let e = self.own_slot_cache[own_slot_index(sh, w0, b.len())].get();
-        if e.shape == sh && e.len == b.len() as u32 && e.w0 == w0 && e.w1 == w1 {
+        let sl = pack_shape_len(sh, b.len());
+        let (w0, w1, w2) = key_words3(b);
+        let e = self.own_slot_cache[own_slot_index(sl, w0, w1)].get();
+        if e.shape_len == sl && e.w0 == w0 && e.w1 == w1 && e.w2 == w2 {
             if e.slot == u32::MAX {
                 OwnSlotProbe::Miss
             } else if e.slot & OwnSlot::ACCESSOR == 0 {
@@ -1822,12 +2030,17 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn own_writable_slot_cached(&self, sh: u32, key: &str) -> Option<u32> {
         let b = key.as_bytes();
-        if sh == crate::shape::DICT || b.len() > 16 {
+        if sh == crate::shape::DICT || sh > OWN_SLOT_MAX_SHAPE || b.len() > OWN_SLOT_MAX_KEY_LEN {
             return None;
         }
-        let (w0, w1) = key_words(b);
-        let e = self.own_slot_cache[own_slot_index(sh, w0, b.len())].get();
-        (e.shape == sh && e.len == b.len() as u32 && e.w0 == w0 && e.w1 == w1 && e.slot & OwnSlot::FLAGS == 0)
+        let sl = pack_shape_len(sh, b.len());
+        let (w0, w1, w2) = key_words3(b);
+        let e = self.own_slot_cache[own_slot_index(sl, w0, w1)].get();
+        (e.shape_len == sl
+            && e.w0 == w0
+            && e.w1 == w1
+            && e.w2 == w2
+            && e.slot & OwnSlot::FLAGS == 0)
             .then_some(e.slot)
     }
 
@@ -1880,15 +2093,16 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn own_data_slot_cached(&self, sh: u32, key: &str) -> Option<u32> {
         let b = key.as_bytes();
-        if sh == crate::shape::DICT || b.len() > 16 {
+        if sh == crate::shape::DICT || sh > OWN_SLOT_MAX_SHAPE || b.len() > OWN_SLOT_MAX_KEY_LEN {
             return None;
         }
-        let (w0, w1) = key_words(b);
-        let e = self.own_slot_cache[own_slot_index(sh, w0, b.len())].get();
-        (e.shape == sh
-            && e.len == b.len() as u32
+        let sl = pack_shape_len(sh, b.len());
+        let (w0, w1, w2) = key_words3(b);
+        let e = self.own_slot_cache[own_slot_index(sl, w0, w1)].get();
+        (e.shape_len == sl
             && e.w0 == w0
             && e.w1 == w1
+            && e.w2 == w2
             && e.slot & OwnSlot::ACCESSOR == 0)
             .then_some(e.slot & !OwnSlot::FLAGS)
     }
@@ -1942,11 +2156,15 @@ impl<'p> Vm<'p> {
             return None;
         }
         let mir = self.heap.hot_mirror_of(recv.heap_index());
-        if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
+        if mir.shape == crate::shape::DICT
+            || mir.shape > OWN_SLOT_MAX_SHAPE
+            || !crate::heap::fid_mirror_plain(mir.fid)
+        {
             return None;
         }
-        let e = self.own_slot_cache[own_slot_index(mir.shape, w0, len as usize)].get();
-        if e.shape != mir.shape || e.len != len || e.w0 != w0 || e.w1 != 0 || e.slot & OwnSlot::ACCESSOR != 0 {
+        let sl = pack_shape_len(mir.shape, len as usize);
+        let e = self.own_slot_cache[own_slot_index(sl, w0, 0)].get();
+        if e.shape_len != sl || e.w0 != w0 || e.w1 != 0 || e.w2 != 0 || e.slot & OwnSlot::ACCESSOR != 0 {
             return None;
         }
         // SAFETY: the mirror's shape proves `vals` is the map's live value

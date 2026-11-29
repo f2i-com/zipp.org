@@ -1897,7 +1897,7 @@ impl<'p> Vm<'p> {
                     let mkey = self
                         .module_func_ranges
                         .iter()
-                        .find(|&&(s, e, _)| fid >= s && fid < e)
+                        .find(|&&(s, e, k)| fid >= s && fid < e && k != u32::MAX)
                         .map(|&(_, _, k)| k);
                     match mkey {
                         Some(k) => match self.module_metas.get(&k) {
@@ -4664,7 +4664,9 @@ impl<'p> Vm<'p> {
                     for (ip, instr) in self.func(func_id as usize).code.iter().enumerate() {
                         match *instr {
                             Instr::GetProp { .. } => {
-                                if let Some(lane) = self.ic_class_getter_read(func_id, ip) {
+                                if let Some(lane) = self.ic_class_getter_poly(func_id, ip) {
+                                    opt_callees.poly_getters.insert(ip, lane);
+                                } else if let Some(lane) = self.ic_class_getter_read(func_id, ip) {
                                     opt_callees.getters.insert(ip, lane);
                                 } else {
                                     // Ahead of a one-shape plan too: a cache that
@@ -4680,6 +4682,19 @@ impl<'p> Vm<'p> {
                                     } else if let Some(&(sh, sl)) = ways.first() {
                                         prop_shape.entry(ip).or_insert((sh, sl));
                                     }
+                                }
+                            }
+                            Instr::CallMethod { .. } => {
+                                if let Some(lane) = self.ic_class_method_poly(func_id, ip) {
+                                    opt_callees.poly_methods.insert(ip, lane);
+                                }
+                            }
+                            Instr::SetProp { .. } => {
+                                let ways = self.ic_own_writable_ways(func_id, ip);
+                                if ways.len() >= 2 {
+                                    opt_callees.poly.insert(ip, ways);
+                                } else if let Some(&(sh, sl)) = ways.first() {
+                                    prop_shape.entry(ip).or_insert((sh, sl));
                                 }
                             }
                             Instr::LoadClassValue { class_id, .. } => {
@@ -4786,11 +4801,16 @@ impl<'p> Vm<'p> {
                         }
                     }
                     opt_callees.class_epoch = self.mi_class_epoch;
-                    let mut queue: Vec<(u32, u8)> =
-                        crate::codegen::opt_plan_callee_ids(&cross_plan, &class_read, &opt_callees.getters)
-                            .into_iter()
-                            .map(|fid| (fid, 0u8))
-                            .collect();
+                    let mut queue: Vec<(u32, u8)> = crate::codegen::opt_plan_callee_ids(
+                        &cross_plan,
+                        &class_read,
+                        &opt_callees.getters,
+                        &opt_callees.poly_getters,
+                        &opt_callees.poly_methods,
+                    )
+                    .into_iter()
+                    .map(|fid| (fid, 0u8))
+                    .collect();
                     while let Some((fid, depth)) = queue.pop() {
                         if opt_callees.bodies.contains_key(&fid) {
                             continue;

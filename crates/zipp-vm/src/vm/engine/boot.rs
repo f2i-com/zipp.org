@@ -177,6 +177,26 @@ impl<'p> Vm<'p> {
         module_func_range_contains(&self.module_func_ranges, func_id)
     }
 
+    /// Record an immutable module function id range `[start, end)` while
+    /// preserving sorted order for `module_func_range_contains`'s binary search.
+    pub(crate) fn push_module_func_range(&mut self, start: u32, end: u32, ns: u32) {
+        if start >= end {
+            return;
+        }
+        if self
+            .module_func_ranges
+            .last()
+            .is_none_or(|&(_, last_end, _)| last_end <= start)
+        {
+            self.module_func_ranges.push((start, end, ns));
+        } else {
+            let pos = self
+                .module_func_ranges
+                .partition_point(|&(s, _, _)| s < start);
+            self.module_func_ranges.insert(pos, (start, end, ns));
+        }
+    }
+
     /// Whether `func_id` belongs to the main program (either initially compiled
     /// under `main_func_count`, or a nested function of a pre-parser-skipped
     /// main-program body lazily installed at runtime).
@@ -784,6 +804,7 @@ impl<'p> Vm<'p> {
             pending_gen_callee: Value::UNDEFINED,
             gen_callee: crate::slot_table::SlotTable::default(),
             eval_script_gdi: false,
+            eval_cjs_module: false,
             eval_lexical_globals: Default::default(),
             eval_const_globals: Default::default(),
             eval_var_globals: Default::default(),
@@ -885,6 +906,8 @@ impl<'p> Vm<'p> {
             shape_prop_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             shape_prop_memo_raw: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            arr_push_sub_cache: (0, 0, 0),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             class_prop_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]

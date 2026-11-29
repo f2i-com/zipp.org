@@ -546,7 +546,7 @@ impl<'p> Vm<'p> {
             if let Some(&(_, _, ns)) = self
                 .module_func_ranges
                 .iter()
-                .find(|&&(s, e, _)| fid >= s && fid < e)
+                .find(|&&(s, e, ns)| fid >= s && fid < e && ns != u32::MAX)
             {
                 Some(Some(ns))
             } else if (fid as usize) < self.main_func_count {
@@ -1128,7 +1128,7 @@ impl<'p> Vm<'p> {
             match prepared {
                 Ok((gmap, base_func)) => {
                     let end = (self.main_func_count + self.eval_funcs.len()) as u32;
-                    self.module_func_ranges.push((base_func, end, ns_idx));
+                    self.push_module_func_range(base_func, end, ns_idx);
                     full = self.register_module_own(ns_idx, &path, &exports, &names, &gmap);
                     gmap_base = Some((gmap, base_func));
                 }
@@ -1436,7 +1436,7 @@ impl<'p> Vm<'p> {
                 match prepared {
                     Ok((gmap, base_func)) => {
                         let end = (self.main_func_count + self.eval_funcs.len()) as u32;
-                        self.module_func_ranges.push((base_func, end, ns_idx));
+                        self.push_module_func_range(base_func, end, ns_idx);
                         full = self.register_module_own(ns_idx, &path, &exports, &names, &gmap);
                         (gmap, base_func)
                     }
