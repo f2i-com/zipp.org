@@ -1175,7 +1175,7 @@ impl<'p> Vm<'p> {
     /// (`__proto__`/`caller`/`arguments`/`name`/`length`), cached against both
     /// prototype versions.
     #[inline]
-    fn fn_proto_chain_clean(&self) -> bool {
+    pub(crate) fn fn_proto_chain_clean(&self) -> bool {
         let fp = self.fn_proto;
         let op = self.obj_proto;
         if fp == 0 || op == 0 {
@@ -1336,6 +1336,121 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Fast plain-data property write onto a `HeapObj::Func` / `HeapObj::Closure`
+    /// `fn_props` side table when the function is extensible, main-realm, and
+    /// inherits from pristine `%Function.prototype% -> %Object.prototype%`.
+    /// Uses a borrowed 1-key `StaticKeyPlan` on first insert (avoiding `String`
+    /// cloning and `Vec<String>` allocation) and returns `Some((vals_ptr, slot,
+    /// version))` so JIT callers can immediately seed `dict_prop_memo`.
+    pub(crate) fn set_fn_prop_plain_fast(
+        &mut self,
+        oi: u32,
+        key: &str,
+        val: Value,
+    ) -> Option<(u64, u32, u32)> {
+        let fid = match self.heap.get(oi) {
+            HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => *fid,
+            _ => return None,
+        };
+        let fp_info = self.func(fid as usize);
+        if fp_info.is_async
+            || fp_info.is_generator
+            || self.active_realm.is_some()
+            || !self.obj_realm.is_empty()
+            || key.starts_with("@@")
+            || key.starts_with('#')
+            || matches!(
+                key,
+                "__proto__" | "prototype" | "name" | "length" | "caller" | "arguments"
+            )
+            || self.proto_of.has(oi)
+            || (!self.arr_props.is_empty() && self.arr_props.has(oi))
+            || !self.fn_proto_chain_clean()
+        {
+            return None;
+        }
+        if let Some(m) = self.fn_props.get_mut(&oi) {
+            if let Some(pos) = m.pos(key) {
+                let a = m.attr_at(pos);
+                if !a.accessor && a.writable {
+                    m.set_val_at(pos, val);
+                    let vals_ptr = m.vals_ptr_raw() as u64;
+                    self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                    return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
+                }
+                return None;
+            }
+            let pos = m.slot_len();
+            m.push_data(key.to_string(), val);
+            let vals_ptr = m.vals_ptr_raw() as u64;
+            self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+            match key {
+                "call" => self.fn_props_has_call = 1,
+                "apply" => self.fn_props_has_apply = 1,
+                "bind" => self.fn_props_has_bind = 1,
+                _ => {}
+            }
+            self.heap.bump_version(oi);
+            return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        let map = {
+            let slot = crate::vm::helpers_misc::init_prop_cache_slot(crate::shape::EMPTY, key);
+            let (cb, ca) = self.init_prop_cache[slot];
+            let borrow = crate::bytecode::plan_borrow_enabled();
+            let mut planned_map = None;
+            if cb == crate::shape::EMPTY && ca != 0 {
+                if let Some(plan) = self.shape_key_plans.get(ca as usize).and_then(Option::as_ref) {
+                    if plan.len() == 1
+                        && !plan.has_element_key()
+                        && plan.keys()[0].as_str() == key
+                    {
+                        // SAFETY: VM's shape plans outlive any access to `fn_props`.
+                        planned_map =
+                            Some(unsafe { ObjMap::side_table_single_planned(val, plan, borrow) });
+                    }
+                }
+            }
+            if let Some(m) = planned_map {
+                m
+            } else {
+                let after = crate::shape::add(
+                    crate::shape::EMPTY,
+                    key,
+                    crate::shape::attr_bits(true, true, true, false),
+                );
+                if after != crate::shape::DICT {
+                    if let Some(plan) = crate::vm::helpers_misc::shape_key_plan(self, after) {
+                        if plan.len() == 1 && !plan.has_element_key() {
+                            self.init_prop_cache[slot] = (crate::shape::EMPTY, after);
+                            // SAFETY: VM's shape plans outlive any access to `fn_props`.
+                            unsafe { ObjMap::side_table_single_planned(val, &plan, borrow) }
+                        } else {
+                            ObjMap::side_table_single(key.to_string(), val)
+                        }
+                    } else {
+                        ObjMap::side_table_single(key.to_string(), val)
+                    }
+                } else {
+                    ObjMap::side_table_single(key.to_string(), val)
+                }
+            }
+        };
+        #[cfg(feature = "safe-sandbox")]
+        let map = ObjMap::side_table_single(key.to_string(), val);
+        let vals_ptr = map.vals_ptr_raw() as u64;
+        self.fn_props.insert_fresh(oi, map);
+        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+        match key {
+            "call" => self.fn_props_has_call = 1,
+            "apply" => self.fn_props_has_apply = 1,
+            "bind" => self.fn_props_has_bind = 1,
+            _ => {}
+        }
+        self.heap.bump_version(oi);
+        Some((vals_ptr, 0, self.heap.version_of(oi)))
+    }
+
     pub(crate) fn set_prop(
         &mut self,
         obj: Value,
@@ -1381,57 +1496,8 @@ impl<'p> Vm<'p> {
                         }
                     }
                 }
-            } else if matches!(
-                self.heap.get(oi),
-                HeapObj::Func(_) | HeapObj::Closure { .. }
-            ) && self.active_realm.is_none()
-                && self.obj_realm.is_empty()
-                && !key.starts_with("@@")
-                && !matches!(
-                    key,
-                    "__proto__" | "prototype" | "name" | "length" | "caller" | "arguments"
-                )
-                && !self.proto_of.has(oi)
-                && (self.arr_props.is_empty() || !self.arr_props.has(oi))
-                && self.fn_proto_chain_clean()
-            {
-                // Ordinary property write on a plain JS function/closure whose
-                // prototype chain is pristine %Function.prototype% ->
-                // %Object.prototype%: skips has_own_property, proto_chain_set,
-                // and redundant triple fn_props lookups.
-                if let Some(m) = self.fn_props.get_mut(&oi) {
-                    if let Some(pos) = m.pos(key) {
-                        let a = m.attr_at(pos);
-                        if !a.accessor && a.writable {
-                            m.set_val_at(pos, val);
-                            self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
-                            return Ok(true);
-                        }
-                    } else {
-                        m.push_data(key.to_string(), val);
-                        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
-                        match key {
-                            "call" => self.fn_props_has_call = 1,
-                            "apply" => self.fn_props_has_apply = 1,
-                            "bind" => self.fn_props_has_bind = 1,
-                            _ => {}
-                        }
-                        self.heap.bump_version(oi);
-                        return Ok(true);
-                    }
-                } else {
-                    self.fn_props
-                        .insert_fresh(oi, ObjMap::side_table_single(key.to_string(), val));
-                    self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
-                    match key {
-                        "call" => self.fn_props_has_call = 1,
-                        "apply" => self.fn_props_has_apply = 1,
-                        "bind" => self.fn_props_has_bind = 1,
-                        _ => {}
-                    }
-                    self.heap.bump_version(oi);
-                    return Ok(true);
-                }
+            } else if self.set_fn_prop_plain_fast(oi, key, val).is_some() {
+                return Ok(true);
             }
         }
         if !obj.is_heap() {

@@ -5533,6 +5533,7 @@ impl<'p> Vm<'p> {
                         super::helpers_misc::shape_key_plan(self, after);
                     }
                     let borrow = crate::bytecode::plan_borrow_enabled();
+                    self.heap.ensure_slab_room_for_push(idx);
                     let plan = self.shape_key_plans.get(after as usize).and_then(Option::as_ref);
                     if let HeapObj::Object(m) = self.heap.get_mut(idx) {
                         match plan {

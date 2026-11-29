@@ -2311,7 +2311,7 @@ impl<'p> Vm<'p> {
     /// the interpreter's `CallWithThis` arm, it moved the profile-guided layout
     /// of the loop's hot code (parse-large-js 10% slower interpreted).
     #[inline(never)]
-    fn captured_own_call(
+    pub(crate) fn captured_own_call(
         &mut self,
         recv: Value,
         own: &'static str,
@@ -2381,7 +2381,7 @@ impl<'p> Vm<'p> {
     /// `Array.prototype.push` or a `PROTO_METHODS` row of the receiver's
     /// kind. `None` for anything else.
     #[inline(always)]
-    fn captured_own_method(&self, native_id: u16, is_arr: bool) -> Option<&'static str> {
+    pub(crate) fn captured_own_method(&self, native_id: u16, is_arr: bool) -> Option<&'static str> {
         if !self.realm_global_objs.is_empty() || !captured_own_enabled() {
             return None;
         }

@@ -112,7 +112,7 @@ pub(crate) struct RegExpPre {
     exact_bytes: Option<Vec<u8>>,
 }
 
-const REGEX_CORE_CACHE_LEN: usize = 256;
+const REGEX_CORE_CACHE_LEN: usize = 1024;
 
 #[inline]
 fn regex_core_cache_slot(source: &str, flags: &str) -> usize {
@@ -3363,6 +3363,15 @@ impl<'p> Vm<'p> {
             && !self.regex_core_cache.is_empty()
             && (!pattern_is_regexp || real_regexp.is_some())
         {
+            if real_regexp.is_none()
+                && p.is_heap()
+                && matches!(self.heap.get(p.heap_index()), HeapObj::Cons { .. })
+            {
+                self.heap.flatten(p.heap_index());
+            }
+            if f.is_heap() && matches!(self.heap.get(f.heap_index()), HeapObj::Cons { .. }) {
+                self.heap.flatten(f.heap_index());
+            }
             let borrowed_src: Option<&str> = if let Some(ref core) = real_regexp {
                 Some(&core.source)
             } else if p.is_undefined() {

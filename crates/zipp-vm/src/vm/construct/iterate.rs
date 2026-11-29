@@ -2105,6 +2105,189 @@ impl<'p> Vm<'p> {
         iterable: Value,
         pair: bool,
     ) -> Result<(), Thrown> {
+        // Bulk fast path for `new Set(denseArray|set)` and `new Map(densePairs|map)`
+        // when the receiver's `add`/`set` method and the source's iterator protocol
+        // are pristine: skips `get_member`, iterator allocation, `iterator_step`,
+        // `get_index`, and per-element `call_value`/`call_native`.
+        #[cfg(not(feature = "safe-sandbox"))]
+        if coll.is_heap() && iterable.is_heap() {
+            let cidx = coll.heap_index();
+            let sidx = iterable.heap_index();
+            if cidx != sidx {
+                if !pair
+                    && matches!(self.heap.get(cidx), HeapObj::Set(_))
+                    && self.collection_method_is_intrinsic_id(cidx, 3, "add", 3)
+                    && self.builtin_iter_fast(iterable, true)
+                {
+                    enum SetSrc {
+                        Arr(usize),
+                        Set(usize),
+                        Slow,
+                    }
+                    let src_kind = match self.heap.get(sidx) {
+                        HeapObj::Array(items)
+                            if (self.arguments_objs.is_empty()
+                                || !self.arguments_objs.has(sidx))
+                                && !items.iter().any(|v| v.is_hole()) =>
+                        {
+                            SetSrc::Arr(items.len())
+                        }
+                        HeapObj::Set(items) => SetSrc::Set(items.len()),
+                        _ => SetSrc::Slow,
+                    };
+                    match src_kind {
+                        SetSrc::Arr(len) => {
+                            if len > 0 {
+                                self.preflight_native_iteration_work(len as u64)?;
+                                if let HeapObj::Set(dst) = self.heap.get_mut(cidx) {
+                                    if dst.is_empty() && len > 4 {
+                                        dst.reserve(len);
+                                    }
+                                }
+                                for i in 0..len {
+                                    let v = match self.heap.get(sidx) {
+                                        HeapObj::Array(a) => a[i],
+                                        _ => break,
+                                    };
+                                    self.set_add_fast(
+                                        cidx,
+                                        crate::vm::helpers_num2::normalize_zero(v),
+                                    );
+                                }
+                            }
+                            return Ok(());
+                        }
+                        SetSrc::Set(len) => {
+                            if len > 0 {
+                                self.preflight_native_iteration_work(len as u64)?;
+                                if let HeapObj::Set(dst) = self.heap.get_mut(cidx) {
+                                    if dst.is_empty() && len > 4 {
+                                        dst.reserve(len);
+                                    }
+                                }
+                                for i in 0..len {
+                                    let v = match self.heap.get(sidx) {
+                                        HeapObj::Set(a) => a[i],
+                                        _ => break,
+                                    };
+                                    if !v.is_hole() {
+                                        self.set_add_fast(
+                                            cidx,
+                                            crate::vm::helpers_num2::normalize_zero(v),
+                                        );
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        SetSrc::Slow => {}
+                    }
+                } else if pair
+                    && matches!(self.heap.get(cidx), HeapObj::Map { .. })
+                    && self.collection_method_is_intrinsic_id(cidx, 1, "set", 4)
+                    && self.builtin_iter_fast(iterable, true)
+                {
+                    enum MapSrc {
+                        Arr(usize),
+                        Map(usize),
+                        Slow,
+                    }
+                    let arr_proto_bits = Value::heap(self.arr_proto).bits();
+                    let src_kind = match self.heap.get(sidx) {
+                        HeapObj::Array(items)
+                            if self.arguments_objs.is_empty()
+                                || !self.arguments_objs.has(sidx) =>
+                        {
+                            let all_pairs = items.iter().all(|&entry| {
+                                if !entry.is_heap() {
+                                    return false;
+                                }
+                                let eidx = entry.heap_index();
+                                if (!self.arr_props.is_empty() && self.arr_props.has(eidx))
+                                    || (!self.arguments_objs.is_empty()
+                                        && self.arguments_objs.has(eidx))
+                                {
+                                    return false;
+                                }
+                                if !self.proto_of.is_empty() {
+                                    let pb = self.proto_of.raw_bits(eidx);
+                                    if pb != 0 && pb != arr_proto_bits {
+                                        return false;
+                                    }
+                                }
+                                matches!(
+                                    self.heap.get(eidx),
+                                    HeapObj::Array(p)
+                                        if p.len() >= 2 && !p[0].is_hole() && !p[1].is_hole()
+                                )
+                            });
+                            if all_pairs {
+                                MapSrc::Arr(items.len())
+                            } else {
+                                MapSrc::Slow
+                            }
+                        }
+                        HeapObj::Map { keys, .. } => MapSrc::Map(keys.len()),
+                        _ => MapSrc::Slow,
+                    };
+                    match src_kind {
+                        MapSrc::Arr(len) => {
+                            if len > 0 {
+                                self.preflight_native_iteration_work(len as u64)?;
+                                if let HeapObj::Map { keys, vals } = self.heap.get_mut(cidx) {
+                                    if keys.is_empty() && len > 4 {
+                                        keys.reserve(len);
+                                        vals.reserve(len);
+                                    }
+                                }
+                                for i in 0..len {
+                                    let (k, v) = match self.heap.get(sidx) {
+                                        HeapObj::Array(a) => match self.heap.get(a[i].heap_index())
+                                        {
+                                            HeapObj::Array(p) => (p[0], p[1]),
+                                            _ => break,
+                                        },
+                                        _ => break,
+                                    };
+                                    self.map_set_fast(
+                                        cidx,
+                                        crate::vm::helpers_num2::normalize_zero(k),
+                                        v,
+                                    );
+                                }
+                            }
+                            return Ok(());
+                        }
+                        MapSrc::Map(len) => {
+                            if len > 0 {
+                                self.preflight_native_iteration_work(len as u64)?;
+                                if let HeapObj::Map { keys, vals } = self.heap.get_mut(cidx) {
+                                    if keys.is_empty() && len > 4 {
+                                        keys.reserve(len);
+                                        vals.reserve(len);
+                                    }
+                                }
+                                for i in 0..len {
+                                    let (k, v) = match self.heap.get(sidx) {
+                                        HeapObj::Map { keys, vals } => (keys[i], vals[i]),
+                                        _ => break,
+                                    };
+                                    if !k.is_hole() {
+                                        self.map_set_fast(
+                                            cidx,
+                                            crate::vm::helpers_num2::normalize_zero(k),
+                                            v,
+                                        );
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        MapSrc::Slow => {}
+                    }
+                }
+            }
+        }
         let adder_name = if pair { "set" } else { "add" };
         let adder = self.get_member(coll, adder_name, coll)?;
         if !self.is_callable(adder) {

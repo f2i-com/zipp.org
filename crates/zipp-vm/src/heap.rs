@@ -4549,6 +4549,39 @@ impl ObjMap {
         m
     }
 
+    /// Side table initialized with a single ordinary data property backed by a
+    /// shared `StaticKeyPlan`, avoiding both `String` cloning and `Vec<String>`
+    /// allocation on repeated single-property `fn_props` writes (e.g.
+    /// `query.shouldTestNextSiblings = ...`).
+    ///
+    /// # Safety
+    /// When `borrow` is true, `plan` must outlive this `ObjMap` (true for VM
+    /// `shape_key_plans`, which live until VM drop after heap drop).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) unsafe fn side_table_single_planned(
+        val: Value,
+        plan: &StaticKeyPlan,
+        borrow: bool,
+    ) -> ObjMap {
+        debug_assert!(plan.len() == 1 && !plan.has_element_key());
+        let mut m = ObjMap::new_side_table();
+        m.keys = PropKeys::Planned {
+            all: if borrow {
+                unsafe { PlanHandle::borrowed(plan) }
+            } else {
+                PlanHandle::owned(plan.clone())
+            },
+            visible_len: 1,
+        };
+        m.vals = ValStore::Vec(vec![val]);
+        if attrs_elide_enabled() {
+            m.attrs = PropAttrs::AllData { len: 1 };
+        } else {
+            m.attrs = PropAttrs::Mixed(vec![PropAttr::data()]);
+        }
+        m
+    }
+
     /// Fresh empty object ready for planned slab appends (`ready_refill` /
     /// `alloc_ctor_object_new`), initializing `PropKeys::Planned` and
     /// `OBJ_FLAG_INLINE_ADD` directly without a throwaway `ObjMap::new()` +
@@ -11324,6 +11357,11 @@ pub struct Heap {
     /// demand signal `courier_flush`'s trim sizes each bucket by.
     #[cfg(not(feature = "safe-sandbox"))]
     obj_pool_pops: [usize; OBJ_POOL_BUCKETS],
+    /// Cumulative pool pops per bucket across a full major-GC cycle so major-GC
+    /// trims keep the live working set instead of chopping active pools in half
+    /// right before the next document burst.
+    #[cfg(not(feature = "safe-sandbox"))]
+    obj_pool_pops_major: [usize; OBJ_POOL_BUCKETS],
     /// B196b: recycled dense-array element buffers bucketed by power-of-two
     /// capacity (`ARR_POOL_CAPS`: 4..=128) for O(1) exact-class pop and
     /// pool-backed small-array growth without `mi_theap_realloc`.
@@ -12159,6 +12197,8 @@ impl Heap {
             safe_pool_bytes: 0,
             #[cfg(not(feature = "safe-sandbox"))]
             obj_pool_pops: [0; OBJ_POOL_BUCKETS],
+            #[cfg(not(feature = "safe-sandbox"))]
+            obj_pool_pops_major: [0; OBJ_POOL_BUCKETS],
             #[cfg(not(feature = "safe-sandbox"))]
             obj_pool_addr_order: false,
             #[cfg(not(feature = "safe-sandbox"))]
@@ -13974,6 +14014,7 @@ impl Heap {
             let b = c as usize;
             if let Some(shell) = self.obj_pool[b].pop() {
                 self.obj_pool_pops[b] += 1;
+                self.obj_pool_pops_major[b] = self.obj_pool_pops_major[b].saturating_add(1);
                 if self.oracle {
                     self.obj_pool_stats[1] += 1;
                 }
@@ -13981,6 +14022,8 @@ impl Heap {
             }
             if let Some(shell) = self.obj_pool[OBJ_POOL_OTHER].pop() {
                 self.obj_pool_pops[OBJ_POOL_OTHER] += 1;
+                self.obj_pool_pops_major[OBJ_POOL_OTHER] =
+                    self.obj_pool_pops_major[OBJ_POOL_OTHER].saturating_add(1);
                 if self.oracle {
                     self.obj_pool_stats[1] += 1;
                 }
@@ -13990,6 +14033,8 @@ impl Heap {
         }
         if let Some(shell) = self.obj_pool[OBJ_POOL_OTHER].pop() {
             self.obj_pool_pops[OBJ_POOL_OTHER] += 1;
+            self.obj_pool_pops_major[OBJ_POOL_OTHER] =
+                self.obj_pool_pops_major[OBJ_POOL_OTHER].saturating_add(1);
             if self.oracle {
                 self.obj_pool_stats[1] += 1;
             }
@@ -14017,6 +14062,8 @@ impl Heap {
         if best_idx < OBJ_POOL_BUCKETS {
             let shell = self.obj_pool[best_idx].pop()?;
             self.obj_pool_pops[best_idx] += 1;
+            self.obj_pool_pops_major[best_idx] =
+                self.obj_pool_pops_major[best_idx].saturating_add(1);
             if self.oracle {
                 self.obj_pool_stats[1] += 1;
             }
@@ -14091,6 +14138,74 @@ impl Heap {
             None => Box::new(ObjMap::new_ready(vals, class, empty)),
         };
         self.alloc_object_settled_thin(boxed, crate::shape::EMPTY)
+    }
+
+    /// Upgrade a full `ValStore::Slab` (or empty `ValStore::Vec`) on ordinary
+    /// object `oi` to the next larger `ValSlabClass` (`<= 32` slots) before an
+    /// `append_data_planned` push, avoiding `mi_malloc` spill to `Vec`, keeping
+    /// `OBJ_FLAG_INLINE_ADD` alive, and keeping the shell pool-recyclable.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn ensure_slab_room_for_push(&mut self, oi: u32) {
+        if !self.thin_alloc || self.payload_accounting.get() {
+            return;
+        }
+        let next_cls = match &self.objs[oi as usize] {
+            HeapObj::Object(m) => match &m.vals {
+                ValStore::Slab { owner_and_len, .. } => {
+                    let len = *owner_and_len & VAL_SLAB_OWNER_LEN_MASK;
+                    // SAFETY: owner points to a live `ValSlabClass` in `self.val_slab`.
+                    let cap = unsafe {
+                        (*std::ptr::with_exposed_provenance::<ValSlabClass>(
+                            *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK,
+                        ))
+                        .cap
+                    };
+                    if len < cap {
+                        return;
+                    }
+                    let Some(cls) = val_slab_class((len * 2).min(32)) else {
+                        return;
+                    };
+                    if val_slab_class_cap(cls) <= len {
+                        return;
+                    }
+                    cls
+                }
+                ValStore::Vec(v) if v.is_empty() && v.capacity() == 0 => 0,
+                _ => return,
+            },
+            _ => return,
+        };
+        let cap = val_slab_class_cap(next_cls);
+        let slab = &mut self.val_slab[next_cls as usize];
+        let new_base = slab.alloc_cell(cap);
+        let owner_addr = std::ptr::from_mut::<ValSlabClass>(slab).expose_provenance();
+        if let HeapObj::Object(m) = &mut self.objs[oi as usize] {
+            let old_slice = m.vals.as_slice();
+            let len = old_slice.len();
+            debug_assert!(len < cap);
+            // SAFETY: `new_base` is a fresh slab cell of `cap > len` `Value`s.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    old_slice.as_ptr(),
+                    std::ptr::with_exposed_provenance_mut::<Value>(new_base),
+                    len,
+                );
+            }
+            let new_store = ValStore::Slab {
+                base: new_base,
+                owner_and_len: owner_addr | len,
+            };
+            let old = std::mem::replace(&mut m.vals, new_store);
+            if matches!(old, ValStore::Slab { .. }) {
+                ValStore::return_slab_cell(old);
+            }
+            #[cfg(feature = "jit")]
+            if self.hot_mirror[oi as usize].vals != 0 {
+                self.hot_mirror[oi as usize].vals = new_base as u64;
+            }
+        }
     }
 
     /// Allocate a `NewPlannedObject` empty shell backed by `plan`, reusing the
@@ -17626,14 +17741,18 @@ impl Heap {
                 let pops = self.obj_pool_pops[b];
                 self.obj_pool_pops[b] = 0;
                 let floor = if pops != 0 { OBJ_POOL_FLOOR / 2 } else { 0 };
-                let keep = pops
-                    .saturating_mul(2)
-                    .max(if is_major {
-                        self.obj_pool[b].len() / 2
-                    } else {
-                        self.obj_pool[b].len().min(16384)
-                    })
-                    .max(floor);
+                let keep = if is_major {
+                    let mpops = self.obj_pool_pops_major[b];
+                    self.obj_pool_pops_major[b] = 0;
+                    pops.saturating_mul(2)
+                        .max(mpops.min(24576))
+                        .max(self.obj_pool[b].len() / 2)
+                        .max(floor)
+                } else {
+                    pops.saturating_mul(2)
+                        .max(self.obj_pool[b].len().min(16384))
+                        .max(floor)
+                };
                 while self.obj_pool[b].len() > keep {
                     let mut m = self.obj_pool[b].pop().expect("len checked");
                     // B258: the courier never sees a slab cell (the raw-base

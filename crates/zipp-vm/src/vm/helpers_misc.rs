@@ -2256,7 +2256,7 @@ fn init_prop_cache_slot_hashed(before: u32, key_hash: u64) -> usize {
 }
 
 #[inline(always)]
-fn init_prop_cache_slot(before: u32, key: &str) -> usize {
+pub(crate) fn init_prop_cache_slot(before: u32, key: &str) -> usize {
     init_prop_cache_slot_hashed(before, crate::heap::seeded_bytes_hash(key.as_bytes()))
 }
 
@@ -2280,6 +2280,7 @@ impl<'p> Vm<'p> {
             if let Some(plan) = self.shape_key_plans.get(ca as usize).and_then(Option::as_ref) {
                 if plan.len() == old_len + 1 && plan.keys()[old_len].as_str() == key {
                     let pkey = plan.keys()[old_len].as_str();
+                    self.heap.ensure_slab_room_for_push(oi);
                     if let HeapObj::Object(map) = self.heap.get_mut(oi) {
                         if map.slot_len() == old_len {
                             let borrow = crate::bytecode::plan_borrow_enabled();
@@ -2330,6 +2331,8 @@ impl<'p> Vm<'p> {
         if let Some(plan) = shape_key_plan(self, after) {
             if plan.len() == old_len + 1 {
                 let pkey = plan.keys()[old_len].as_str();
+                #[cfg(not(feature = "safe-sandbox"))]
+                self.heap.ensure_slab_room_for_push(oi);
                 let committed = match self.heap.get_mut(oi) {
                     HeapObj::Object(map) if map.slot_len() == old_len => {
                         #[cfg(not(feature = "safe-sandbox"))]
@@ -2484,6 +2487,7 @@ impl<'p> Vm<'p> {
                 if let Some(plan) = self.shape_key_plans.get(after as usize).and_then(Option::as_ref)
                 {
                     let pkey = plan.keys()[old_len].as_str();
+                    self.heap.ensure_slab_room_for_push(oi);
                     if let HeapObj::Object(map) = self.heap.get_mut(oi) {
                         if map.slot_len() == old_len {
                             let borrow = crate::bytecode::plan_borrow_enabled();
@@ -2527,6 +2531,8 @@ impl<'p> Vm<'p> {
                 if let Some(plan) = shape_key_plan(self, after) {
                     if plan.len() == old_len + 1 {
                         let key = plan.keys()[old_len].as_str();
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        self.heap.ensure_slab_room_for_push(oi);
                         let committed = match self.heap.get_mut(oi) {
                             HeapObj::Object(map) if map.slot_len() == old_len => {
                                 #[cfg(not(feature = "safe-sandbox"))]
@@ -2595,6 +2601,7 @@ impl<'p> Vm<'p> {
                 if let Some(plan) = self.shape_key_plans.get(ca as usize).and_then(Option::as_ref) {
                     if plan.len() == old_len + 1 && plan.keys()[old_len].as_str() == key {
                         let pkey = plan.keys()[old_len].as_str();
+                        self.heap.ensure_slab_room_for_push(oi);
                         if let HeapObj::Object(map) = self.heap.get_mut(oi) {
                             if map.slot_len() == old_len {
                                 let borrow = crate::bytecode::plan_borrow_enabled();
@@ -3320,28 +3327,63 @@ pub(crate) extern "win64" fn jit_call_with_this_cross(
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
+        let this_reg = (packed_args >> 32) as u16 as usize;
+        let callee_reg = (packed_args >> 16) as u16 as usize;
+        let arg_base = packed_args as u16;
+        let this = Value::from_bits(*caller_base_ptr.add(this_reg));
+        let callee_bits = *caller_base_ptr.add(callee_reg);
+        let callee = Value::from_bits(callee_bits);
+        // Direct captured Array/String builtin fast path (`arr.map(fn)`,
+        // `arr.filter(fn)`, `arr.forEach(fn)`, `s.split(...)` called via
+        // `CallWithThis`): skips `note_call_fallback` + `jit_region_call_impl`
+        // dispatch cascade and enters `captured_own_call` directly.
+        if this.is_heap() && callee.is_heap() {
+            if let HeapObj::Native(nid) = *vm.heap.get(callee.heap_index()) {
+                let is_arr = match vm.heap.get(this.heap_index()) {
+                    HeapObj::Array(_) => Some(true),
+                    HeapObj::Str(_) => Some(false),
+                    _ => None,
+                };
+                if let Some(is_arr) = is_arr {
+                    if let Some(own) = vm.captured_own_method(nid, is_arr) {
+                        if vm.at_call_cap() {
+                            vm.osr_deopt_exempt = true;
+                            return crate::codegen::SELF_CALL_DEOPT;
+                        }
+                        vm.maybe_gc();
+                        let regs_base = vm.regs.as_ptr() as *const u64;
+                        let base = caller_base_ptr.offset_from(regs_base) as usize;
+                        match vm.captured_own_call(this, own, is_arr, base, arg_base, argc as u16) {
+                            Ok(Some(v)) => return v.bits(),
+                            Ok(None) => {}
+                            Err(t) => return vm.jit_thrown_to_sentinel(t),
+                        }
+                    }
+                }
+            }
+        }
         // The site's planned lanes missed: past a threshold the body is
         // recompiled from the cache as it is now.
         vm.jit.note_call_fallback((packed_fip >> 32) as u32, packed_fip as u32);
-        if crate::codegen::cwt_cross_enabled() {
-            let this_reg = (packed_args >> 32) as u16 as usize;
-            let callee_reg = (packed_args >> 16) as u16 as usize;
-            let arg_base = packed_args as u16 as usize;
-            let this = Value::from_bits(*caller_base_ptr.add(this_reg));
-            if this.is_heap() && matches!(vm.heap.get(this.heap_index()), HeapObj::Object(_)) {
-                let func_id = (packed_fip >> 32) as u32;
-                let caller_regs = u64::from(vm.func(func_id as usize).reg_count.max(1));
-                let packed = u64::from(argc) | (caller_regs << 16);
-                let r = vm.jit_cross_call_impl::<false>(
-                    caller_base_ptr,
-                    caller_base_ptr.add(arg_base),
-                    packed,
-                    *caller_base_ptr.add(callee_reg),
-                    Some(this),
-                );
-                if r != crate::codegen::SELF_CALL_DEOPT {
-                    return r;
-                }
+        if crate::codegen::cwt_cross_enabled()
+            && this.is_heap()
+            && matches!(
+                vm.heap.get(this.heap_index()),
+                HeapObj::Object(_) | HeapObj::Array(_)
+            )
+        {
+            let func_id = (packed_fip >> 32) as u32;
+            let caller_regs = u64::from(vm.func(func_id as usize).reg_count.max(1));
+            let packed = u64::from(argc) | (caller_regs << 16);
+            let r = vm.jit_cross_call_impl::<false>(
+                caller_base_ptr,
+                caller_base_ptr.add(arg_base as usize),
+                packed,
+                callee_bits,
+                Some(this),
+            );
+            if r != crate::codegen::SELF_CALL_DEOPT {
+                return r;
             }
         }
         vm.jit_region_call_impl(caller_base_ptr, packed_fip, packed_args, argc as u16, 2)
@@ -4453,6 +4495,7 @@ pub(crate) extern "win64" fn jit_set_index(
                 let used_plan = false;
                 #[cfg(not(feature = "safe-sandbox"))]
                 if let Some((pa, ref plan)) = sym_plan {
+                    vm.heap.ensure_slab_room_for_push(oidx);
                     if let HeapObj::Object(m) = vm.heap.get_mut(oidx) {
                         if plan.len() == m.slot_len() + 1 && !plan.has_element_key() {
                             let borrow = crate::bytecode::plan_borrow_enabled();
@@ -10811,6 +10854,57 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
                 None => crate::codegen::PROP_VIA_IC,
             };
         }
+        HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. }
+            if vm.deferred_ns_state.is_empty()
+                && vm.active_realm.is_none()
+                && vm.obj_realm.is_empty()
+                && !key.starts_with("@@")
+                && !key.starts_with('#')
+                && !matches!(
+                    key.as_str(),
+                    "__proto__" | "prototype" | "name" | "length" | "caller" | "arguments"
+                ) =>
+        {
+            let fid = *fid;
+            if let Some(m) = vm.fn_props.get(&idx) {
+                if let Some(pos) = m.pos(key) {
+                    let a = m.attr_at(pos);
+                    if !a.accessor {
+                        let v = m.val_at(pos);
+                        if !v.is_uninitialized() {
+                            let vals_ptr = m.vals_ptr_raw() as u64;
+                            let version = vm.heap.version_of(idx);
+                            dict_prop_memo_put(vm, idx, key_id, version, vals_ptr, pos as u32, a.writable);
+                            return v.bits();
+                        }
+                    }
+                    return crate::codegen::PROP_VIA_IC;
+                }
+            }
+            let fp_info = vm.func(fid as usize);
+            if !fp_info.is_async
+                && !fp_info.is_generator
+                && !vm.proto_of.has(idx)
+                && (vm.arr_props.is_empty() || !vm.arr_props.has(idx))
+                && vm.fn_proto_chain_clean()
+            {
+                let fp = vm.fn_proto;
+                let op = vm.obj_proto;
+                let absent_fp = match vm.heap.get(fp) {
+                    HeapObj::Object(m) => crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, key).is_none(),
+                    HeapObj::Native(_) => vm.fn_props.get(&fp).is_none_or(|m| m.pos(key).is_none()),
+                    _ => false,
+                };
+                let absent_op = matches!(
+                    vm.heap.get(op),
+                    HeapObj::Object(m) if crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, key).is_none()
+                );
+                if absent_fp && absent_op {
+                    return Value::UNDEFINED.bits();
+                }
+            }
+            return crate::codegen::PROP_VIA_IC;
+        }
         _ => return crate::codegen::PROP_VIA_IC, // no cache holds these
     };
     let version = vm.heap.version_of(idx);
@@ -11870,6 +11964,7 @@ pub(crate) fn sym_add_memo_hit(vm: &mut Vm, oidx: u32, kidx: u32, val_bits: u64)
     #[cfg(not(feature = "safe-sandbox"))]
     let slot = if let Some(p) = plan {
         let borrow = crate::bytecode::plan_borrow_enabled();
+        vm.heap.ensure_slab_room_for_push(oidx);
         match vm.heap.get_mut(oidx) {
             HeapObj::Object(map) if p.len() == map.slot_len() + 1 => {
                 let key = p.keys()[p.len() - 1].as_str();
@@ -11974,6 +12069,10 @@ impl Vm<'_> {
             };
             let mut new_slot = None;
             let mut after_shape = crate::shape::DICT;
+            #[cfg(not(feature = "safe-sandbox"))]
+            if sym_plan.is_some() {
+                self.heap.ensure_slab_room_for_push(oidx);
+            }
             if let HeapObj::Object(m) = self.heap.get_mut(oidx) {
                 #[cfg(not(feature = "safe-sandbox"))]
                 let used_plan = if let Some((pa, ref plan)) = sym_plan {
@@ -12245,6 +12344,10 @@ fn jit_add_way_hit(
         None
     };
     let borrow = crate::bytecode::plan_borrow_enabled();
+    #[cfg(not(feature = "safe-sandbox"))]
+    if plan.is_some() {
+        vm.heap.ensure_slab_room_for_push(idx);
+    }
     match vm.heap.get_mut(idx) {
         HeapObj::Object(map) => match plan {
             // SAFETY: the VM's shape plans are never removed or replaced, and
@@ -12310,6 +12413,20 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
         idx,
         Value::from_bits(val_bits),
     );
+    // Plain-data write onto a function/closure side table (`query.shouldTestNextSiblings = ...`):
+    // commits without `jit_set_prop_slow` / `set_prop` and immediately seeds
+    // `dict_prop_memo` so subsequent reads hit `<stub:mega_prop>` `check_fn_dict` inline.
+    if vm.deferred_ns_state.is_empty()
+        && matches!(vm.heap.get(idx), HeapObj::Func(_) | HeapObj::Closure { .. })
+    {
+        if let Some((vals_ptr, slot, version)) =
+            vm.set_fn_prop_plain_fast(idx, key, Value::from_bits(val_bits))
+        {
+            let key_id = vm.prop_key_id(func_id, name_idx);
+            dict_prop_memo_put(vm, idx, key_id, version, vals_ptr, slot, true);
+            return 0;
+        }
+    }
     if jit_add_way_hit(vm, site_idx, func_id, name_idx, idx, val_bits) {
         return 0;
     }
@@ -12618,6 +12735,10 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
     } else {
         None
     };
+    #[cfg(not(feature = "safe-sandbox"))]
+    if add_plan.is_some() && own.is_none() {
+        vm.heap.ensure_slab_room_for_push(idx);
+    }
     let (added, vals_ptr, slot) = match vm.heap.get_mut(idx) {
         HeapObj::Object(map) => match own {
             Some(s) => {
