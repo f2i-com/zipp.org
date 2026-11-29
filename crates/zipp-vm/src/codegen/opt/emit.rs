@@ -5805,12 +5805,8 @@ impl Em<'_> {
                 self.done_gpr(d, st);
             }
             Op::StrictEqBits(eq, a, bits) => {
-                let ra = self.gpr(a, RDX);
                 let (d, st) = self.dst_gpr(v);
-                dynasm!(self.ops
-                    ; mov rcx, QWORD bits as i64
-                    ; cmp Rq(ra), rcx
-                );
+                self.compare_primitive_const(a, bits);
                 if eq {
                     dynasm!(self.ops ; sete al);
                 } else {
@@ -8817,6 +8813,32 @@ impl Em<'_> {
         }
     }
 
+    /// Set ZF when the boxed operand strictly equals this primitive constant.
+    /// Every i32 is exactly representable as a double. Zero has two double
+    /// encodings, which agree after shifting out their sign bit.
+    fn compare_primitive_const(&mut self, operand: V, bits: u64) {
+        let reg = self.gpr(operand, RDX);
+        dynasm!(self.ops
+            ; mov rcx, QWORD bits as i64
+            ; cmp Rq(reg), rcx
+        );
+        let value = Value::from_bits(bits);
+        if value.is_int() {
+            let done = self.ops.new_dynamic_label();
+            dynasm!(self.ops ; je => done);
+            let n = value.as_int();
+            if n == 0 {
+                dynasm!(self.ops ; mov rcx, Rq(reg) ; add rcx, rcx);
+            } else {
+                dynasm!(self.ops
+                    ; mov rcx, QWORD (n as f64).to_bits() as i64
+                    ; cmp Rq(reg), rcx
+                );
+            }
+            dynasm!(self.ops ; => done);
+        }
+    }
+
     /// Emit `Op::StrictEqH(eq, x, y)` either producing a `0/1` boolean in `dst`
     /// or branching directly to `branch = Some((lt, lf))`. Fast-paths equal
     /// non-float bits, mixed non-float tags, and distinct interned string atoms
@@ -9469,11 +9491,7 @@ impl Em<'_> {
                         self.emit_strict_eq_h(eq, x, y, None, Some((lt, lf)));
                     }
                     &Op::StrictEqBits(eq, a, bits) => {
-                        let ra = self.gpr(a, RDX);
-                        dynasm!(self.ops
-                            ; mov rcx, QWORD bits as i64
-                            ; cmp Rq(ra), rcx
-                        );
+                        self.compare_primitive_const(a, bits);
                         if eq {
                             dynasm!(self.ops ; jne => lf);
                         } else {
@@ -10692,7 +10710,8 @@ pub(crate) fn emit(
                         d3_gpr_saves.push(r)
                     }
                     Loc::Xmm(r) if r >= 6 && !d3_xmm_saves.contains(&r) => d3_xmm_saves.push(r),
-                    Loc::Slot(s) => d3_slots = d3_slots.max(s + 1),
+                    // Void instructions have no allocation (the allocator's sentinel).
+                    Loc::Slot(s) if s != u32::MAX => d3_slots = d3_slots.max(s + 1),
                     _ => {}
                 }
             }

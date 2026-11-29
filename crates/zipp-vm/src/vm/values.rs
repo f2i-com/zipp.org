@@ -237,9 +237,9 @@ impl<'p> Vm<'p> {
         if !key.is_heap() {
             return None;
         }
-        match self.heap.str_wtf8_cow(key.heap_index()) {
-            Some(std::borrow::Cow::Borrowed(b)) if !b.starts_with(b"@@") => {
-                std::str::from_utf8(b).ok()
+        match self.heap.get(key.heap_index()) {
+            HeapObj::Str(s) if s.is_wellformed() && !s.as_bytes().starts_with(b"@@") => {
+                Some(s.as_str_wf())
             }
             _ => None,
         }

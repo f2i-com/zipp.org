@@ -3372,6 +3372,17 @@ impl<'p> Vm<'p> {
             let _ = write!(out, "{n}");
         } else if v.is_heap() {
             let idx = v.heap_index();
+            let obj = self.heap.get(idx);
+            if let HeapObj::Str(s) = obj {
+                if s.is_wellformed() {
+                    // A flat string needs neither cycle detection nor a rope
+                    // traversal stack. Charge the same leaf visit as a rope.
+                    if out.consume_node() {
+                        out.push_str(s.as_str_wf());
+                    }
+                    return;
+                }
+            }
             // Cycles through arrays/proxies/boxed values stringify as an empty
             // join element, matching the observable self-referential Array case.
             if out.active.contains(&idx) {
@@ -3383,7 +3394,7 @@ impl<'p> Vm<'p> {
             }
             out.active.push(idx);
 
-            match self.heap.get(idx) {
+            match obj {
                 HeapObj::Proxy { target, .. } => self.display_value_into(out, *target, depth + 1),
                 #[cfg(not(feature = "wasm-lite"))]
                 HeapObj::Temporal { kind: 0, fields } => {

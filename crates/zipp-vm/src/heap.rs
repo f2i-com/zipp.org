@@ -9690,6 +9690,10 @@ pub struct Heap {
     /// B253 weak suffix table, allocated only after the first eligible insert.
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     concat_suffix_memo: Option<Box<[ConcatSuffixMemoEntry; CONCAT_SUFFIX_MEMO_SLOTS]>>,
+    /// Weak hints for repeated short ASCII results. A hit requires the live
+    /// string's packed mirror (only published for immutable bytes).
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    packed_ascii_slots: Box<[u32; 256]>,
     /// B253 oracle telemetry: [hits, misses]. Printed at heap drop.
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     concat_suffix_memo_stats: [u64; 2],
@@ -10562,6 +10566,8 @@ impl Heap {
             concat_memo_stats: [0; 2],
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo: None,
+            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            packed_ascii_slots: Box::new([INTERN_EMPTY; 256]),
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo_stats: [0; 2],
             courier_small_mass: 0,
@@ -14505,9 +14511,10 @@ impl Heap {
                         + {
                             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                             {
-                                self.concat_suffix_memo
-                                    .as_ref()
-                                    .map_or(0, |memo| std::mem::size_of_val(memo.as_ref()))
+                                std::mem::size_of_val(self.packed_ascii_slots.as_ref())
+                                    + self.concat_suffix_memo.as_ref().map_or(0, |memo| {
+                                        std::mem::size_of_val(memo.as_ref())
+                                    })
                             }
                             #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
                             {
@@ -16283,24 +16290,40 @@ impl Heap {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
     pub(crate) fn alloc_str_settled_packed_ascii(&mut self, mut js: JsStr) -> u32 {
-        let packed = if js.is_ascii() && (1..=8).contains(&js.units()) {
-            js.freeze_shared();
-            let mut p = STR_MIRROR_INLINE_BIT;
-            for (k, &b) in js.as_bytes().iter().enumerate() {
-                p |= u64::from(b) << (k * 8);
-            }
-            (p, js.units() as u64)
-        } else {
-            (0, 0)
-        };
-        let idx = self.alloc_str_settled(js);
-        if packed.0 != 0 {
+        let len = js.units();
+        if !js.is_ascii() || !(1..=8).contains(&len) {
+            return self.alloc_str_settled(js);
+        }
+        let mut packed = STR_MIRROR_INLINE_BIT;
+        for (k, &b) in js.as_bytes().iter().enumerate() {
+            packed |= u64::from(b) << (k * 8);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let idx = self.packed_ascii_slots[slot];
             let i = idx as usize;
-            self.this_mirror[i] = packed.1;
-            self.upvals_mirror[i] = packed.0;
-            if self.nursery {
-                self.gen[i] |= GEN_STR_PINNED;
+            // The mirrors are cleared on death/replacement. A closure can
+            // also encode its captures in upvals_mirror, so check its kind.
+            if self.upvals_mirror[i] == packed
+                && self.this_mirror[i] == len as u64
+                && self.hot_mirror[i].fid == FID_MIRROR_STR
+            {
+                return idx;
             }
+        }
+        js.freeze_shared();
+        let idx = self.alloc_str_settled(js);
+        let i = idx as usize;
+        self.this_mirror[i] = len as u64;
+        self.upvals_mirror[i] = packed;
+        if self.nursery {
+            self.gen[i] |= GEN_STR_PINNED;
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            self.packed_ascii_slots[slot] = idx;
         }
         idx
     }
@@ -17148,6 +17171,31 @@ mod tests {
             u64::MAX,
             "MAX is a permanent fail-closed dirty state"
         );
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn repeated_packed_ascii_results_verify_contents_and_recycled_slots() {
+        let mut heap = Heap::new();
+        let string = |heap: &mut Heap, bytes: &[u8]| {
+            heap.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(bytes))
+        };
+        let first = string(&mut heap, b"tag");
+        assert_eq!(string(&mut heap, b"tag"), first);
+
+        // Padding the packed word with zeroes produces the same hash.
+        let padded = string(&mut heap, b"tag\0");
+        assert_ne!(padded, first);
+        assert!(matches!(heap.get(padded), HeapObj::Str(s) if s.as_bytes() == b"tag\0"));
+        assert_eq!(string(&mut heap, b"tag\0"), padded);
+
+        // A recycled slot holding identical bytes may be a mutable accumulator.
+        heap.free_slot(padded);
+        let mutable = heap.alloc_js(JsStr::from_ascii_slice(b"tag\0"));
+        assert_eq!(mutable, padded);
+        let fresh = string(&mut heap, b"tag\0");
+        assert_ne!(fresh, mutable);
+        assert!(matches!(heap.get(fresh), HeapObj::Str(s) if s.frozen()));
     }
 
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]

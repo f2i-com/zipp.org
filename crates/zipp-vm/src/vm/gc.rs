@@ -1783,6 +1783,11 @@ impl Vm<'_> {
         }
         prune_both!(self.private_fields);
         prune_both!(self.dispose_stacks);
+        // A derived Error or AsyncDisposableStack is an ordinary class
+        // instance whose empty slab can be recycled by ready_reset.
+        prune_both!(self.error_data);
+        prune_both!(self.error_stacks);
+        prune_both!(self.async_stacks);
         // Cell and closure side tables (needed for recycled ready cells/closures).
         prune_both!(self.fn_name_cells);
         prune_both!(self.const_cells);
@@ -1843,8 +1848,6 @@ impl Vm<'_> {
         prune_freed_only!(self.shared_buffers);
         prune_freed_only!(self.immutable_buffers);
         prune_freed_only!(self.pinned_buffers);
-        prune_freed_only!(self.error_data);
-        prune_freed_only!(self.error_stacks);
         if !self.notified_rejections.is_empty() {
             self.notified_rejections.retain(|&k| live_bits[k as usize]);
         }
@@ -1857,7 +1860,6 @@ impl Vm<'_> {
         prune_freed_only!(self.module_namespaces);
         prune_freed_only!(self.regexp_exact_source);
         prune_freed_only!(self.collection_index);
-        prune_freed_only!(self.async_stacks);
         prune_freed_only!(self.shadow_realms);
         prune_freed_only!(self.realm_globals);
         prune_freed_only!(self.weak_containers);

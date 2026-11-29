@@ -510,8 +510,8 @@ pub(crate) enum Op {
     /// `===` (true) or `!==` of two boxed values, two heap values compared
     /// by `jit_strict_eq`.
     StrictEqH(bool, V, V),
-    /// Exact 64-bit identity compare against a non-number, non-heap constant
-    /// (`undefined`, `null`, `true`, `false`): never calls a stub.
+    /// Strict equality to an integer, boolean, null or undefined constant.
+    /// Integers also match their equivalent IEEE-754 encoding.
     StrictEqBits(bool, V, u64),
     /// Pure boolean test: true iff `v` is NOT a heap value OR its `Heap::atoms`
     /// bit is set (so identity comparison against any interned string atom is
@@ -4706,7 +4706,7 @@ fn translate(
             let (va, vc) = (defs[a as usize], defs[c as usize]);
             let (ra, rc) = (b.rep(va), b.rep(vc));
             let num = |r: Rep| matches!(r, Rep::I32 | Rep::F64);
-            let exact_prim_bits = |b: &Builder, v: V| -> Option<u64> {
+            let primitive_const = |b: &Builder, v: V| -> Option<u64> {
                 match b.insts[v as usize].op {
                     Op::ConstTagged(bits)
                         if bits == Value::UNDEFINED.bits()
@@ -4717,6 +4717,7 @@ fn translate(
                         Some(bits)
                     }
                     Op::ConstBool(flag) => Some(if flag { Value::TRUE.bits() } else { Value::FALSE.bits() }),
+                    Op::ConstI32(n) => Some(Value::int(n).bits()),
                     _ => None,
                 }
             };
@@ -4726,8 +4727,8 @@ fn translate(
                     _ => None,
                 }
             };
-            defs[dst as usize] = if (num(ra) && exact_prim_bits(b, vc).is_some())
-                || (num(rc) && exact_prim_bits(b, va).is_some())
+            defs[dst as usize] = if (num(ra) && !num(rc) && primitive_const(b, vc).is_some())
+                || (num(rc) && !num(ra) && primitive_const(b, va).is_some())
                 || (num(ra) && atom_const(b, vc).is_some())
                 || (num(rc) && atom_const(b, va).is_some())
                 || (ra == Rep::Bool && atom_const(b, vc).is_some())
@@ -4745,10 +4746,10 @@ fn translate(
                 b.emit(Op::CmpB(eq, va, vc), Rep::Bool)
             } else if let (Some(ba), Some(bc)) = (atom_const(b, va), atom_const(b, vc)) {
                 b.konst(Op::ConstBool((ba == bc) == eq), Rep::Bool)
-            } else if let Some(bits) = exact_prim_bits(b, vc) {
+            } else if let Some(bits) = primitive_const(b, vc) {
                 let x = b.tagged(va);
                 b.emit(Op::StrictEqBits(eq, x, bits), Rep::Bool)
-            } else if let Some(bits) = exact_prim_bits(b, va) {
+            } else if let Some(bits) = primitive_const(b, va) {
                 let y = b.tagged(vc);
                 b.emit(Op::StrictEqBits(eq, y, bits), Rep::Bool)
             } else if let Some(atom_bits) = atom_const(b, vc) {

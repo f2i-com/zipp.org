@@ -6,17 +6,18 @@
     python bench/apps/bench.py --zipp head=old.exe --zipp new=new.exe --reps 9
     python bench/apps/bench.py --zipp target/release/zipp.exe --zipp-env nojit:ZIPP_NOJIT=1
 
-Every observation is a fresh process running `run.mjs`: one cold run of the
-workload, then `--iters` warm ones. Engines are interleaved and the order is
-reversed on alternate repetitions. Reported per application and engine, as
+Every observation is a fresh process running one cold iteration of the
+workload, then `--iters` warm ones. Engines alternate order across repetitions.
+With three or more engines, each pair of repetitions also rotates the starting
+engine so every build runs in each position. Reported per application and engine, as
 medians over the repetitions:
 
     first   the cold run, as the program timed it (module loading excluded)
     warm    the median warm iteration
     wall    the whole process, as this script timed it
 
-and each as a ratio to Node's. An engine whose output differs from Node's is
-flagged and its row is not a result.
+and each as a ratio to Node's. Output disagreement or a failed observation
+stops the benchmark.
 
 Node is given a whole 8-core die (`--mask`, default 0xFFFF), not one core: its
 compiler and collector run on helper threads, and one core triples its first
@@ -24,8 +25,10 @@ run. ZIPP runs on one thread either way. The code cache is off for ZIPP
 (`ZIPP_CACHE_DIR` empty) so a first run is a first run.
 """
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -34,30 +37,54 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 KINDS = ["linkedom", "defuddle", "webforai"]
 
+if os.name == "nt":
+    import ctypes
+
+    set_affinity = ctypes.WinDLL("kernel32", use_last_error=True).SetProcessAffinityMask
+    set_affinity.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+
+
+def binary_hash(executable):
+    digest = hashlib.sha256()
+    with open(executable, "rb") as binary:
+        for block in iter(lambda: binary.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def engine_order(engines, rep):
+    start = (rep // 2) % len(engines) if len(engines) > 2 else 0
+    order = engines[start:] + engines[:start]
+    return order if rep % 2 == 0 else reversed(order)
+
 
 def pin(process, mask):
     """Hold a child to `mask`'s logical processors (Windows; elsewhere use taskset)."""
     if os.name != "nt" or not mask:
         return
-    import ctypes
+    if not set_affinity(int(process._handle), mask):
+        raise ctypes.WinError(ctypes.get_last_error())
 
-    ctypes.windll.kernel32.SetProcessAffinityMask(int(process._handle), mask)
 
-
-def observe(cmd, env, mask):
+def observe(cmd, env, mask, context):
     start = time.perf_counter()
     process = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    pin(process, mask)
+    try:
+        pin(process, mask)
+    except OSError as error:
+        process.kill()
+        process.communicate()
+        sys.exit(f"{context}: could not apply CPU affinity mask {mask:#x}: {error}")
     out, err = process.communicate()
     wall = (time.perf_counter() - start) * 1000.0
-    line = None
-    for text in out.decode("utf-8", "replace").splitlines():
-        if text.startswith("{"):
-            line = text
+    line = next((line for line in reversed(out.split(b"\n")) if line.startswith(b"{")), None)
     if process.returncode != 0 or line is None:
         tail = (err or out).decode("utf-8", "replace").strip().replace("\n", " ")
-        return None, wall, tail[-200:]
-    return json.loads(line), wall, ""
+        sys.exit(f"{context}: process exited with {process.returncode}, no usable result. {tail[-200:]}")
+    try:
+        return json.loads(line.decode("utf-8")), wall
+    except ValueError as error:
+        sys.exit(f"{context}: invalid UTF-8 JSON result: {error}")
 
 
 def main():
@@ -70,6 +97,10 @@ def main():
     parser.add_argument("--kinds", default=",".join(KINDS))
     parser.add_argument("--reps", type=int, default=7)
     parser.add_argument("--iters", type=int, default=15)
+    parser.add_argument("--imports", choices=("all", "app"), default="all",
+                        help="load all benchmark packages (historical default) or just the chosen app's imports")
+    parser.add_argument("--verify-output", action="store_true",
+                        help="compare complete output with Node in separate untimed processes before measurement")
     parser.add_argument("--mask", type=lambda s: int(s, 0), default=0xFFFF,
                         help="processor affinity mask for every child, 0 for none (default 0xFFFF)")
     parser.add_argument("--json", help="write every observation here")
@@ -78,65 +109,91 @@ def main():
         sys.exit("bench/apps/node_modules is missing: run `npm ci` in bench/apps first")
     if not args.zipp:
         sys.exit("give at least one --zipp binary")
+    if args.reps < 1 or args.iters < 1:
+        parser.error("--reps and --iters must be positive")
+    if args.mask < 0 or (os.name == "nt" and args.mask.bit_length() > 8 * ctypes.sizeof(ctypes.c_size_t)):
+        parser.error("--mask must be a nonnegative processor affinity mask supported by this system")
+    kinds = args.kinds.split(",")
+    if any(kind not in KINDS for kind in kinds) or len(kinds) != len(set(kinds)):
+        parser.error("--kinds must name distinct workloads from " + ",".join(KINDS))
 
-    engines = [("node", [args.node], {})]
+    base_env = dict(os.environ, ZIPP_CACHE_DIR="")
+    node_exe = shutil.which(args.node)
+    if node_exe is None:
+        parser.error(f"Node executable could not be located: {args.node}")
+    engines = [("node", [os.path.abspath(node_exe)], base_env)]
     first_exe = None
     for spec in args.zipp:
         label, _, exe = spec.rpartition("=")
         exe = os.path.abspath(exe)
         first_exe = first_exe or exe
-        engines.append((label or "zipp", [exe, "run"], {}))
+        engines.append((label or "zipp", [exe, "run"], base_env))
     for spec in args.zipp_env:
         label, _, settings = spec.partition(":")
         env = dict(item.split("=", 1) for item in settings.split(",") if item)
-        engines.append((label, [first_exe, "run"], env))
+        engines.append((label, [first_exe, "run"], {**base_env, **env}))
+    labels = [label for label, _, _ in engines]
+    if not all(labels) or len(labels) != len(set(labels)):
+        parser.error("give each engine a unique, nonempty label (node is reserved)")
 
-    base_env = dict(os.environ)
-    base_env["ZIPP_CACHE_DIR"] = ""
-    kinds = [k for k in args.kinds.split(",") if k]
+    if args.json:
+        paths = {label: cmd[0] for label, cmd, _ in engines}
+        if not all(os.path.isfile(path) for path in paths.values()):
+            parser.error("an engine executable could not be located")
+        hashes = {path: binary_hash(path) for path in set(paths.values())}
+
     rows = {}
-    reference = {}
     raw = []
     for kind in kinds:
-        for rep in range(args.reps):
-            order = engines if rep % 2 == 0 else list(reversed(engines))
-            for label, cmd, extra in order:
-                env = dict(base_env)
-                env.update(extra)
-                line, wall, error = observe(cmd + ["run.mjs", kind, str(args.iters)], env, args.mask)
-                row = rows.setdefault((kind, label), {"first": [], "warm": [], "wall": [], "note": ""})
-                if line is None:
-                    row["note"] = "FAILED: " + error
-                    continue
-                shown = (line["outLen"], line["head"], line["tail"])
+        entry = ["run.mjs", kind] if args.imports == "all" else [f"run-{kind}.mjs"]
+        if args.verify_output:
+            for label, cmd, env in engines:
+                context = f"{kind}/{label} output verification"
+                line, _ = observe(cmd + entry + ["--output"], env, args.mask, context)
+                output = line.get("output")
+                if not isinstance(output, str):
+                    sys.exit(f"{context}: missing output string")
                 if label == "node":
-                    reference.setdefault(kind, shown)
-                elif kind in reference and reference[kind] != shown:
-                    row["note"] = "OUTPUT DIFFERS FROM NODE"
+                    full_reference = output
+                elif output != full_reference:
+                    sys.exit(f"{context}: complete output differs from Node")
+
+        for rep in range(args.reps):
+            for label, cmd, env in engine_order(engines, rep):
+                context = f"{kind}/{label} repetition {rep + 1}"
+                line, wall = observe(cmd + entry + [str(args.iters)], env, args.mask, context)
+                shown = (line["outLen"], line["head"], line["tail"])
+                if rep == 0 and label == "node":
+                    reference = shown
+                elif shown != reference:
+                    sys.exit(f"{context}: output signature differs from the first Node observation")
+                row = rows.setdefault((kind, label), {"first": [], "warm": [], "wall": []})
                 row["first"].append(line["firstMs"])
                 row["warm"].append(statistics.median(line["warm"]))
                 row["wall"].append(wall)
                 raw.append({"kind": kind, "engine": label, "rep": rep, "wall_ms": wall, **line})
 
     median = statistics.median
-    print(f"reps={args.reps} iters={args.iters} mask={args.mask:#x}  (ms; ratios are engine / node)")
-    print(f"{'app':10} {'engine':14} {'first':>9} {'warm':>9} {'wall':>9}   {'first/n':>8} {'warm/n':>8} {'wall/n':>8}  note")
+    print(f"reps={args.reps} iters={args.iters} mask={args.mask:#x} imports={args.imports} "
+          f"verify_output={args.verify_output}  (ms; ratios are engine / node)")
+    print(f"{'app':10} {'engine':14} {'first':>9} {'warm':>9} {'wall':>9}   {'first/n':>8} {'warm/n':>8} {'wall/n':>8}")
     for kind in kinds:
-        node = rows.get((kind, "node"))
+        node = rows[(kind, "node")]
         for label, _, _ in engines:
             row = rows[(kind, label)]
-            if not row["first"]:
-                print(f"{kind:10} {label:14} {row['note']}")
-                continue
             first, warm, wall = median(row["first"]), median(row["warm"]), median(row["wall"])
-            ratios = ""
-            if node and node["first"]:
-                ratios = (f"{first / median(node['first']):8.2f} {warm / median(node['warm']):8.2f} "
-                          f"{wall / median(node['wall']):8.2f}")
-            print(f"{kind:10} {label:14} {first:9.2f} {warm:9.2f} {wall:9.1f}   {ratios}  {row['note']}")
+            ratios = (f"{first / median(node['first']):8.2f} {warm / median(node['warm']):8.2f} "
+                      f"{wall / median(node['wall']):8.2f}")
+            print(f"{kind:10} {label:14} {first:9.2f} {warm:9.2f} {wall:9.1f}   {ratios}")
     if args.json:
+        for path, digest in hashes.items():
+            if binary_hash(path) != digest:
+                sys.exit(f"engine executable changed during measurement: {path}")
         with open(args.json, "w", encoding="utf-8") as out:
-            json.dump({"reps": args.reps, "iters": args.iters, "mask": args.mask, "observations": raw}, out, indent=1)
+            json.dump({"reps": args.reps, "iters": args.iters, "mask": args.mask, "imports": args.imports,
+                       "verify_output": args.verify_output,
+                       "engine_sha256": {label: hashes[path] for label, path in paths.items()},
+                       "observations": raw}, out, indent=1)
 
 
 if __name__ == "__main__":

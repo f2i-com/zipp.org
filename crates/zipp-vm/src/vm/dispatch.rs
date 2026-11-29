@@ -2378,12 +2378,16 @@ impl<'p> Vm<'p> {
                         ip += 1;
                     }
                     Instr::NewObject { dst, hint } => {
-                        let v = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(
-                            ObjMap::with_capacity(hint as usize),
-                        ))));
+                        let idx = match hint {
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            0 => self.heap.alloc_ctor_object(0, None),
+                            n => self.heap.alloc(HeapObj::Object(Box::new(
+                                ObjMap::with_capacity(n as usize),
+                            ))),
+                        };
                         // OrdinaryObjectCreate uses the CURRENT realm's %Object.prototype%.
-                        self.realm_born(v.heap_index(), self.obj_proto);
-                        self.set(base, dst, v);
+                        self.realm_born(idx, self.obj_proto);
+                        self.set(base, dst, Value::heap(idx));
                         ip += 1;
                     }
                     Instr::NewPlannedObject { dst, plan } => {
