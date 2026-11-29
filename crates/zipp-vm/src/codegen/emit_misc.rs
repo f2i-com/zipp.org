@@ -200,7 +200,9 @@ pub(crate) fn emit_ready_make_cell(
 ///
 /// Encoding (statically selected by `n_upvals = proto.upvalues.len()`):
 /// - `1..=2`: bit-63 packed `c0 | (c1 << 32)` → zero memory load!
-/// - `>= 3`: heap `Vec<u32>` pointer → 1-load `mov Rd(dst), [upvals_reg + idx*4]`
+/// - `3`: bits 63|62 packed `c0 | (c1 << 20) | (c2 << 40)` when all cells `< 2^20`
+///   → zero memory load, with branch fallback to heap `Vec<u32>` pointer (bit 63 == 0).
+/// - `>= 4`: heap `Vec<u32>` pointer → 1-load `mov Rd(dst), [upvals_reg + idx*4]`
 pub(crate) fn emit_load_upval_cell(
     ops: &mut crate::codegen::X64Asm,
     upvals_reg: u8,
@@ -208,7 +210,7 @@ pub(crate) fn emit_load_upval_cell(
     idx: u16,
     dst_reg: u8,
 ) {
-    if n_upvals <= crate::heap::INLINE_UPVALS_CAP {
+    if n_upvals <= 2 {
         if idx == 0 {
             dynasm!(ops ; mov Rd(dst_reg), Rd(upvals_reg));
             return;
@@ -217,11 +219,52 @@ pub(crate) fn emit_load_upval_cell(
                 dynasm!(ops ; mov Rq(dst_reg), Rq(upvals_reg));
             }
             dynasm!(ops
-                ; shl Rq(dst_reg), 1
-                ; shr Rq(dst_reg), 33
+                ; shl Rq(dst_reg), 2
+                ; shr Rq(dst_reg), 34
             );
             return;
         }
+    } else if n_upvals == 3 {
+        let heap_fb = ops.new_dynamic_label();
+        let done = ops.new_dynamic_label();
+        dynasm!(ops
+            ; test Rq(upvals_reg), Rq(upvals_reg)
+            ; jns =>heap_fb
+        );
+        match idx {
+            0 => {
+                if dst_reg != upvals_reg {
+                    dynasm!(ops ; mov Rd(dst_reg), Rd(upvals_reg));
+                }
+                dynasm!(ops ; and Rd(dst_reg), 0x000F_FFFF);
+            }
+            1 => {
+                if dst_reg != upvals_reg {
+                    dynasm!(ops ; mov Rq(dst_reg), Rq(upvals_reg));
+                }
+                dynasm!(ops
+                    ; shr Rq(dst_reg), 20
+                    ; and Rd(dst_reg), 0x000F_FFFF
+                );
+            }
+            2 => {
+                if dst_reg != upvals_reg {
+                    dynasm!(ops ; mov Rq(dst_reg), Rq(upvals_reg));
+                }
+                dynasm!(ops
+                    ; shl Rq(dst_reg), 4
+                    ; shr Rq(dst_reg), 44
+                );
+            }
+            _ => unreachable!("idx < n_upvals (3)"),
+        }
+        dynasm!(ops
+            ; jmp =>done
+            ; =>heap_fb
+            ; mov Rd(dst_reg), DWORD [Rq(upvals_reg) + (idx as i32) * 4]
+            ; =>done
+        );
+        return;
     }
     dynasm!(ops
         ; mov Rd(dst_reg), DWORD [Rq(upvals_reg) + (idx as i32) * 4]
@@ -308,6 +351,77 @@ pub(crate) fn emit_ready_make_closure(
             }
         }
     }
+    // Special pure-prefix path for 3 inline cell captures (`PACKED3`): resolve
+    // all 3 cells into registers (`rcx`, `rdx`, `r10`) and verify `< 2^20`
+    // BEFORE advancing `ready_closures.next`, then commit in one pass with
+    // zero memory reloads for `upvals_mirror`.
+    let n = plan.upvalues.len();
+    if !plan.is_vals && n == 3 {
+        let cell_regs: [u8; 3] = [1, 2, 10]; // rcx, rdx, r10
+        for (k, src) in plan.upvalues.iter().enumerate() {
+            let dst_r = cell_regs[k];
+            match *src {
+                UpvalSource::ParentLocal(reg) => {
+                    dynasm!(ops ; mov Rd(dst_r), DWORD [rbx + dreg(reg)]);
+                }
+                UpvalSource::ParentUpval(u) => {
+                    emit_load_upval_cell(ops, 11, plan.parent_upval_count as usize, u, dst_r);
+                }
+                UpvalSource::ParentLocalVal(_) | UpvalSource::ParentUpvalVal(_) => {
+                    unreachable!("cell PlainClosurePlan only allows cell sources")
+                }
+            }
+        }
+        dynasm!(ops
+            ; mov r8d, ecx
+            ; or r8d, edx
+            ; or r8d, r10d
+            ; test r8d, 0xFFF0_0000u32 as i32
+            ; jnz =>miss
+            ; mov rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32]
+            ; cmp rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32 + 8]
+            ; je =>miss
+            ; lea r9, [rax + 4]
+            ; mov [rdi + JIT_READY_CLOSURES_OFFSET as i32], r9
+            ; mov eax, DWORD [rax]
+            ; mov r9, rax
+            ; shl r9, 6
+            ; add r9, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+            ; mov DWORD [r9 + cl.func_off], plan.child as i32
+            ; mov BYTE [r9 + cl.inline_len_off], 3
+            ; mov DWORD [r9 + cl.inline_slots_off], ecx
+            ; mov DWORD [r9 + cl.inline_slots_off + 4], edx
+            ; mov DWORD [r9 + cl.inline_slots_off + 8], r10d
+            ; shl rdx, 20
+            ; shl r10, 40
+            ; or rcx, rdx
+            ; or rcx, r10
+            ; mov r8, QWORD crate::heap::UPVAL_MIRROR_PACKED3_BIT as i64
+            ; or rcx, r8
+            ; mov r8, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+            ; mov [r8 + rax * 8], rcx
+        );
+        if let Some(tr) = plan.this_reg {
+            dynasm!(ops
+                ; mov rdx, [rbx + dreg(tr)]
+                ; mov [r9 + cl.this_off], rdx
+                ; mov r8, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                ; mov [r8 + rax * 8], rdx
+            );
+        }
+        dynasm!(ops
+            ; mov r8, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; mov r10, rax
+            ; shl r10, 4
+            ; mov DWORD [r8 + r10 + JIT_HOT_FID_OFF as i32], plan.child as i32
+            ; mov r8, QWORD crate::value::Value::heap(0).bits() as i64
+            ; or rax, r8
+            ; mov [rbx + dreg(dst)], rax
+            ; jmp =>done
+            ; =>miss
+        );
+        return Some(done);
+    }
     dynasm!(ops
         ; mov rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32]
         ; cmp rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32 + 8]
@@ -321,7 +435,6 @@ pub(crate) fn emit_ready_make_closure(
         ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
     );
     // Step 2: write `func` and inline upvalues (`Upvals::Vals` or `Upvals::Inline`).
-    let n = plan.upvalues.len();
     if plan.is_vals {
         dynasm!(ops
             ; mov DWORD [rdx + cl.func_off], plan.child as i32

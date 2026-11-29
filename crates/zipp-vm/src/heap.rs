@@ -154,16 +154,28 @@ pub(crate) const FID_MIRROR_STR: u32 = FID_MIRROR_CTOR - 1;
 pub(crate) const STR_MIRROR_INLINE_BIT: u64 = 1u64 << 63;
 
 /// Bit 63 tag in `Heap::upvals_mirror[i]` for a closure with `1..=2` upvalues:
-/// cell 0 sits in bits `0..32`, cell 1 (when present) in bits `32..63`.
+/// cell 0 sits in bits `0..32`, cell 1 (when present) in bits `32..62`.
 #[cfg(feature = "jit")]
 pub(crate) const UPVAL_MIRROR_PACKED_BIT: u64 = 1u64 << 63;
 
+/// Bits 63|62 tag in `Heap::upvals_mirror[i]` for a closure with `3` inline
+/// cell upvalues when all three cell indices fit in 20 bits (`< 1 << 20`):
+/// `c0` in bits `0..20`, `c1` in bits `20..40`, `c2` in bits `40..60`.
+/// Gives zero-load `UpvalGet` and zero-FFI inline `MakeClosure` for 3-capture
+/// closures while falling back to `Upvals::Heap` (bit 63 == 0) above 1M slots.
+#[cfg(feature = "jit")]
+pub(crate) const UPVAL_MIRROR_PACKED3_BIT: u64 = (1u64 << 63) | (1u64 << 62);
+
+/// Exclusive upper bound on each cell index for 3-cell `UPVAL_MIRROR_PACKED3_BIT`
+/// packing (`2^20 = 1,048,576` heap slots).
+pub(crate) const PACKED3_CELL_LIMIT: u32 = 1u32 << 20;
+
 /// Maximum number of upvalue cell indices stored inline inside `HeapObj::Closure`
-/// with zero heap allocation (`2` on all targets).
-/// Closures with `1..=2` cell upvalues pack both cells directly into
-/// `upvals_mirror` (zero memory load on `UpvalGet`); larger cell closures
-/// (`>= 3`) use pooled `Upvals::Heap(Vec<u32>)` for 1-load `UpvalGet`.
-pub(crate) const INLINE_UPVALS_CAP: usize = 2;
+/// with zero heap allocation (`3` on all targets; `1..=2` pack into 32+30 bits
+/// and `3` pack into 20+20+20 bits of `upvals_mirror` for zero-load `UpvalGet`).
+/// Closures with `>= 4` cell upvalues (or 3 cells with any index `>= 1 << 20`)
+/// use pooled `Upvals::Heap(Vec<u32>)` for 1-load `UpvalGet`.
+pub(crate) const INLINE_UPVALS_CAP: usize = 3;
 
 /// Maximum number of direct immutable `Value` captures stored inline inside
 /// `HeapObj::Closure` (`Upvals::Vals`) with zero `HeapObj::Cell` allocation
@@ -171,12 +183,12 @@ pub(crate) const INLINE_UPVALS_CAP: usize = 2;
 pub(crate) const INLINE_VAL_UPVALS_CAP: usize = 3;
 
 /// Inline-first upvalue storage for `HeapObj::Closure`:
-/// - `Inline`: `0..=2` mutable cell indices inline (zero heap alloc)
+/// - `Inline`: `0..=3` mutable cell indices inline (zero heap alloc, zero-load `UpvalGet`)
 /// - `Vals`: `1..=3` direct immutable `Value`s inline (zero Cell alloc, zero `Vec` alloc)
-/// - `Heap`: `>= 3` mutable cell indices in a pooled `Vec<u32>`
+/// - `Heap`: `>= 4` mutable cell indices (or 3 cells with index `>= 2^20`) in a pooled `Vec<u32>`
 ///
 /// Every `FuncProto` is statically either all-`Vals` (`upvalues_are_vals()`) or
-/// all-cells (`Inline` for `<= 2`, `Heap` for `>= 3`).
+/// all-cells (`Inline` when `can_inline_cells`, else `Heap`).
 #[repr(u8)]
 #[derive(Clone, Debug)]
 pub(crate) enum Upvals {
@@ -191,7 +203,22 @@ pub(crate) enum Upvals {
     Heap(Vec<u32>) = 2,
 }
 
+const _: () = assert!(std::mem::size_of::<Upvals>() == 32);
+
 impl Upvals {
+    /// True iff cell slice `s` fits in `Upvals::Inline` AND its `upvals_mirror`
+    /// zero-load packed encoding (`0..=2` cells with `c1 < 2^30`, or `3` cells
+    /// all `< PACKED3_CELL_LIMIT`).
+    #[inline]
+    pub(crate) fn can_inline_cells(s: &[u32]) -> bool {
+        match s.len() {
+            0 | 1 => true,
+            2 => s[1] < 0x4000_0000,
+            3 => (s[0] | s[1] | s[2]) < PACKED3_CELL_LIMIT,
+            _ => false,
+        }
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub(crate) const fn empty() -> Self {
@@ -203,7 +230,7 @@ impl Upvals {
 
     #[inline]
     pub(crate) fn from_slice(s: &[u32]) -> Self {
-        if s.len() <= INLINE_UPVALS_CAP {
+        if Self::can_inline_cells(s) {
             let mut slots = [0u32; INLINE_UPVALS_CAP];
             slots[..s.len()].copy_from_slice(s);
             Self::Inline {
@@ -228,7 +255,7 @@ impl Upvals {
 
     #[inline]
     pub(crate) fn from_vec(v: Vec<u32>) -> Self {
-        if v.len() <= INLINE_UPVALS_CAP {
+        if Self::can_inline_cells(&v) {
             Self::from_slice(&v)
         } else {
             Self::Heap(v)
@@ -295,7 +322,10 @@ impl Upvals {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn clear_inline(&mut self) {
-        *self = Self::empty();
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            _ => *self = Self::empty(),
+        }
     }
 
     #[inline]
@@ -311,8 +341,9 @@ impl Upvals {
 /// closure at heap slot `idx`:
 /// - `0` captures → `0`
 /// - `1..=2` cell captures → `UPVAL_MIRROR_PACKED_BIT | c0 | (c1 << 32)`
+/// - `3` cell captures (all `< 2^20`) → `UPVAL_MIRROR_PACKED3_BIT | c0 | (c1 << 20) | (c2 << 40)`
 /// - `1..=3` direct value captures (`Upvals::Vals`) → `UPVAL_MIRROR_PACKED_BIT | idx`
-/// - `>= 3` cell captures → `Vec::as_ptr() as u64`
+/// - `>= 4` cell captures (or 3 cells `>= 2^20`) → `Vec::as_ptr() as u64`
 #[cfg(feature = "jit")]
 #[inline]
 pub(crate) fn encode_upvals_mirror(idx: u32, upvalues: &Upvals) -> u64 {
@@ -320,10 +351,17 @@ pub(crate) fn encode_upvals_mirror(idx: u32, upvalues: &Upvals) -> u64 {
         Upvals::Inline { len: 0, .. } | Upvals::Vals { len: 0, .. } => 0,
         Upvals::Inline { len: 1, slots } => UPVAL_MIRROR_PACKED_BIT | (slots[0] as u64),
         Upvals::Inline { len: 2, slots } => {
-            debug_assert!(slots[1] < 0x8000_0000);
+            debug_assert!(slots[1] < 0x4000_0000);
             UPVAL_MIRROR_PACKED_BIT | (slots[0] as u64) | ((slots[1] as u64) << 32)
         }
-        Upvals::Inline { .. } => unreachable!("INLINE_UPVALS_CAP == 2"),
+        Upvals::Inline { len: 3, slots } => {
+            debug_assert!((slots[0] | slots[1] | slots[2]) < PACKED3_CELL_LIMIT);
+            UPVAL_MIRROR_PACKED3_BIT
+                | (slots[0] as u64)
+                | ((slots[1] as u64) << 20)
+                | ((slots[2] as u64) << 40)
+        }
+        Upvals::Inline { .. } => unreachable!("INLINE_UPVALS_CAP == 3"),
         Upvals::Vals { .. } => UPVAL_MIRROR_PACKED_BIT | (idx as u64),
         Upvals::Heap(v) => {
             if v.is_empty() {
@@ -1638,7 +1676,9 @@ where
 
 /// Largest element-buffer CAPACITY the array pool retains: bounds both the
 /// per-entry memory and the waste when a pop's capacity exceeds the ask.
-pub(crate) const ARR_POOL_MAX_CAP: usize = 32;
+/// 64 covers common medium DOM/AST query results (e.g. 33..=64 elements)
+/// without spilling to `mi_malloc`/`mi_free`.
+pub(crate) const ARR_POOL_MAX_CAP: usize = 64;
 
 /// Largest string byte-buffer CAPACITY the byte pool retains (see
 /// `Heap::byte_pool`). Two size classes (`<=32`, `<=64`) eliminate
@@ -10700,7 +10740,10 @@ impl Heap {
     #[inline]
     fn clear_atom(&mut self, idx: u32) {
         if let Some(w) = self.atoms.get_mut((idx >> 6) as usize) {
-            *w &= !(1 << (idx & 63));
+            let mask = 1u64 << (idx & 63);
+            if (*w & mask) != 0 {
+                *w &= !mask;
+            }
         }
     }
 
@@ -11046,7 +11089,7 @@ impl Heap {
         this_val: Value,
     ) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
-        if cells.len() <= INLINE_UPVALS_CAP {
+        if Upvals::can_inline_cells(cells) {
             if let Some(idx) = self.ready_closures_take() {
                 let i = idx as usize;
                 let HeapObj::Closure {
@@ -11074,7 +11117,14 @@ impl Heap {
                 return idx;
             }
         }
-        self.alloc_closure_settled(func, Upvals::from_slice(cells), this_val)
+        let upvals = if Upvals::can_inline_cells(cells) {
+            Upvals::from_slice(cells)
+        } else {
+            let mut v = self.take_upval_buf(cells.len());
+            v.extend_from_slice(cells);
+            Upvals::Heap(v)
+        };
+        self.alloc_closure_settled(func, upvals, this_val)
     }
 
     /// Allocate a closure storing `1..=3` direct immutable `Value`s inline
@@ -11190,25 +11240,24 @@ impl Heap {
         if cap <= ARR_POOL_MAX_CAP {
             let len = self.arr_pool.len();
             if len > 0 {
-                let start = len.saturating_sub(4);
-                let mut pick = len - 1;
+                let start = len.saturating_sub(8);
+                let mut found = None;
                 for i in (start..len).rev() {
                     if self.arr_pool[i].capacity() >= cap {
-                        pick = i;
+                        found = Some(i);
                         break;
                     }
                 }
-                let mut v = if pick == len - 1 {
-                    self.arr_pool.pop().unwrap()
-                } else {
-                    self.arr_pool.swap_remove(pick)
-                };
-                self.arr_pool_pops += 1;
-                v.clear();
-                if v.capacity() < cap {
-                    v.reserve(cap.next_power_of_two().max(4));
+                if let Some(pick) = found {
+                    let mut v = if pick == len - 1 {
+                        self.arr_pool.pop().unwrap()
+                    } else {
+                        self.arr_pool.swap_remove(pick)
+                    };
+                    self.arr_pool_pops += 1;
+                    v.clear();
+                    return v;
                 }
-                return v;
             }
             if cap > 0 {
                 return Vec::with_capacity(cap.next_power_of_two().max(4));
@@ -12143,12 +12192,15 @@ impl Heap {
         if self.live >= self.gc_threshold {
             self.gc_requested = true;
         }
-        // The next reuse writes the next free slot and its mirror, both
-        // last touched by the sweep that freed them: ask for them now.
+        // The next reuse writes the next free slot, its mirror, version, and
+        // nursery gen byte — all last touched by the sweep that freed them.
         if let Some(&next) = self.free.last() {
-            prefetch_line(self.objs.as_ptr().wrapping_add(next as usize));
+            let n = next as usize;
+            prefetch_line(self.objs.as_ptr().wrapping_add(n));
+            prefetch_line(self.versions.as_ptr().wrapping_add(n));
+            prefetch_line(self.gen.as_ptr().wrapping_add(n));
             #[cfg(feature = "jit")]
-            prefetch_line(self.hot_mirror.as_ptr().wrapping_add(next as usize));
+            prefetch_line(self.hot_mirror.as_ptr().wrapping_add(n));
         }
         // The same look `alloc_settled` takes: these lanes are how compiled
         // code allocates, and a loop that pushes an array to a megabyte and
@@ -13768,8 +13820,21 @@ impl Heap {
                     let near_obj = unsafe { self.objs.get_unchecked(near) };
                     #[cfg(feature = "safe-sandbox")]
                     let near_obj = &self.objs[near];
-                    if let HeapObj::Object(m) = near_obj {
-                        prefetch_objmap(&**m);
+                    match near_obj {
+                        HeapObj::Object(m) => prefetch_objmap(&**m),
+                        #[cfg(feature = "jit")]
+                        HeapObj::Closure { .. } => {
+                            prefetch_line(self.this_mirror.as_ptr().wrapping_add(near));
+                            prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(near));
+                        }
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        HeapObj::Array(_) => {
+                            prefetch_line(self.arr_mirror.as_ptr().wrapping_add(near));
+                        }
+                        HeapObj::Cell => {
+                            prefetch_line(self.cell_vals_mirror.as_ptr().wrapping_add(near));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -15024,7 +15089,11 @@ impl Heap {
             let keep = self
                 .obj_pool_pops
                 .saturating_mul(2)
-                .max(self.obj_pool.len() / 2)
+                .max(if is_major {
+                    self.obj_pool.len() / 2
+                } else {
+                    self.obj_pool.len().min(16384)
+                })
                 .max(OBJ_POOL_FLOOR);
             self.obj_pool_pops = 0;
             while self.obj_pool.len() > keep {
@@ -15080,7 +15149,11 @@ impl Heap {
             let keep = self
                 .arr_pool_pops
                 .saturating_mul(2)
-                .max(self.arr_pool.len() / 2)
+                .max(if is_major {
+                    self.arr_pool.len() / 2
+                } else {
+                    self.arr_pool.len().min(16384)
+                })
                 .max(OBJ_POOL_FLOOR);
             self.arr_pool_pops = 0;
             let min = if self.courier_bulk {

@@ -13196,17 +13196,27 @@ fn jit_tierc_cell(vm: &Vm<'_>, idx: u32) -> Option<u32> {
     // B189 / Sprint 14B: the entry installed the activation's encoded
     // `upvals_mirror` word (`TiercActivationState::upvals_raw`):
     // - 0: no upvalues
+    // - bits 63|62 (`UPVAL_MIRROR_PACKED3_BIT`): 3 cells packed into 20+20+20 bits
     // - bit 63 (`UPVAL_MIRROR_PACKED_BIT`): 1..=2 cells packed into low/high halves
-    // - otherwise: live `Upvals::Heap` buffer pointer (>= 3 upvalues).
+    // - otherwise: live `Upvals::Heap` buffer pointer (>= 4 upvalues, or 3 >= 2^20).
     let raw = vm.jit_tierc_activation.upvals_raw;
     if raw == 0 {
         return None;
     }
-    let cell = if raw & crate::heap::UPVAL_MIRROR_PACKED_BIT != 0 {
+    let cell = if raw & crate::heap::UPVAL_MIRROR_PACKED3_BIT
+        == crate::heap::UPVAL_MIRROR_PACKED3_BIT
+    {
+        match idx {
+            0 => (raw & 0x000F_FFFF) as u32,
+            1 => ((raw >> 20) & 0x000F_FFFF) as u32,
+            2 => ((raw >> 40) & 0x000F_FFFF) as u32,
+            _ => return None,
+        }
+    } else if raw & crate::heap::UPVAL_MIRROR_PACKED_BIT != 0 {
         if idx == 0 {
             raw as u32
         } else if idx == 1 {
-            ((raw >> 32) & 0x7FFF_FFFF) as u32
+            ((raw >> 32) & 0x3FFF_FFFF) as u32
         } else {
             return None;
         }

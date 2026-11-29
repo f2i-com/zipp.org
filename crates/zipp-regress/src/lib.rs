@@ -267,6 +267,7 @@ mod ir;
 #[cfg(feature = "linear-ascii")]
 mod linear;
 mod matchers;
+mod multilit;
 mod optimizer;
 mod packed_intervals;
 mod packed_strings;

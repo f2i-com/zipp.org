@@ -2123,6 +2123,18 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     /// costs the attempt alone, where `find_from(..).next()` filtered for a
     /// start at `offset` ran an attempt at every later position first.
     pub(crate) fn match_at(&mut self, offset: usize) -> Option<Match> {
+        #[cfg(not(feature = "bounded-backtracking"))]
+        if Input::ASCII_ELEMENTS {
+            if let Some(af) = &self.matcher.re.ascii_fast {
+                if let Some(bytes) = self.input.start_bytes() {
+                    return af.find_first(bytes, offset, true).map(|range| Match {
+                        range,
+                        captures: Vec::new(),
+                        group_names: None,
+                    });
+                }
+            }
+        }
         let pos = self.input.try_move_right(self.input.left_end(), offset)?;
         self.matcher.skip_hint = None;
         let mut next_start = None;
@@ -2163,6 +2175,58 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                 };
                 if let Some(code) = code {
                     return crate::rxjit::with_session(code, bytes, |sess| {
+                        let origin = inp.left_end();
+                        let ngroups = re.groups as usize;
+                        // Fused native scan loop: advances across failed candidates inside
+                        // machine code (SSE2 ByteSet1/2/3, ByteBracket table, or Arbitrary)
+                        // with ONE Win64 ABI crossing for the entire search.
+                        if !suffix_active
+                            && code.has_scan_entry()
+                            && !rxstats::enabled()
+                        {
+                            loop {
+                                let groups = &mut self.matcher.s.groups;
+                                match sess.scan_first(inp.pos_to_offset(pos), |g, s, e| {
+                                    if groups.is_empty() {
+                                        groups.resize(ngroups, GroupData::new());
+                                    }
+                                    let gd = groups.mat(g);
+                                    gd.start = (s != u64::MAX).then(|| origin + s as usize);
+                                    gd.end = (e != u64::MAX).then(|| origin + e as usize);
+                                }) {
+                                    crate::rxjit::ScanOutcome::Match { start, end } => {
+                                        let mpos = origin + start;
+                                        let mend = origin + end;
+                                        if mend != mpos {
+                                            *next_start = Some(mend);
+                                        } else {
+                                            *next_start = inp.next_right_pos(mend);
+                                        }
+                                        return Some(self.successful_match(mpos, mend));
+                                    }
+                                    crate::rxjit::ScanOutcome::NoMatch => return None,
+                                    crate::rxjit::ScanOutcome::BailAt(cand) => {
+                                        pos = origin + cand;
+                                        self.matcher.skip_hint = None;
+                                        if let Some(end) = self.matcher.try_at_pos(inp, 0, pos) {
+                                            if end != pos {
+                                                *next_start = Some(end);
+                                            } else {
+                                                *next_start = inp.next_right_pos(end);
+                                            }
+                                            return Some(self.successful_match(pos, end));
+                                        }
+                                        let hint = self.matcher.skip_hint.take();
+                                        pos = inp.next_right_pos(pos)?;
+                                        if let Some(h) = hint {
+                                            if h > pos {
+                                                pos = h;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         loop {
                             let (candidate, suffix_fail_resume) =
                                 self.find_attempt_start(pos, prefix_search, &mut suffix_active)?;
@@ -2171,9 +2235,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                             // not observe a hint recorded by an earlier one.
                             self.matcher.skip_hint = None;
                             rxstat!(ATTEMPTS);
-                            let origin = inp.left_end();
                             let groups = &mut self.matcher.s.groups;
-                            let ngroups = re.groups as usize;
                             let outcome = sess.attempt(inp.pos_to_offset(pos), |g, s, e| {
                                 if groups.is_empty() {
                                     groups.resize(ngroups, GroupData::new());
@@ -2332,9 +2394,46 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
             .saturating_mul(core::mem::size_of::<Option<Range<usize>>>());
 
         let re: &CompiledRegex = self.matcher.re;
+        #[cfg(not(feature = "bounded-backtracking"))]
+        if Input::ASCII_ELEMENTS {
+            if let Some(af) = &re.ascii_fast {
+                if let Some(bytes) = self.input.start_bytes() {
+                    let mut cur = start;
+                    let mut emitted = 0usize;
+                    while emitted < cap {
+                        let Some(r) = af.find_first(bytes, cur, false) else {
+                            return true;
+                        };
+                        let is_empty = r.start == r.end;
+                        let end = r.end;
+                        sink(r, &[]);
+                        emitted += 1;
+                        if !is_empty {
+                            cur = end;
+                        } else if end < bytes.len() {
+                            cur = end + 1;
+                        } else {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
         let exhausted = match &re.start_pred {
             StartPredicate::StartAnchored => {
                 self.scan_drain_anchored(start, cap, sink, &mut caps_buf)
+            }
+            StartPredicate::StartAnchoredMultiLit(dfa) => {
+                if let Some(bytes) = self.input.start_bytes() {
+                    if start != 0 || !dfa.matches_at(bytes, 0) {
+                        true
+                    } else {
+                        self.scan_drain_anchored(start, cap, sink, &mut caps_buf)
+                    }
+                } else {
+                    self.scan_drain_anchored(start, cap, sink, &mut caps_buf)
+                }
             }
             search => self.scan_drain_with_prefix_search(start, cap, sink, search, &mut caps_buf),
         };
@@ -2424,6 +2523,77 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                 };
                 if let Some(code) = code {
                     return crate::rxjit::with_session(code, bytes, |sess| {
+                        let origin = inp.left_end();
+                        let ngroups = re.groups as usize;
+                        if !suffix_active
+                            && code.has_scan_entry()
+                            && !rxstats::enabled()
+                        {
+                            while emitted < cap {
+                                let groups = &mut self.matcher.s.groups;
+                                match sess.scan_first(inp.pos_to_offset(pos), |g, s, e| {
+                                    if groups.is_empty() {
+                                        groups.resize(ngroups, GroupData::new());
+                                    }
+                                    let gd = groups.mat(g);
+                                    gd.start = (s != u64::MAX).then(|| origin + s as usize);
+                                    gd.end = (e != u64::MAX).then(|| origin + e as usize);
+                                }) {
+                                    crate::rxjit::ScanOutcome::Match { start, end } => {
+                                        if !self.take_group_ranges(caps_buf) {
+                                            return true;
+                                        }
+                                        sink(start..end, caps_buf);
+                                        emitted += 1;
+                                        let mpos = origin + start;
+                                        let mend = origin + end;
+                                        pos = if mend != mpos {
+                                            mend
+                                        } else {
+                                            match inp.next_right_pos(mend) {
+                                                Some(p) => p,
+                                                None => return true,
+                                            }
+                                        };
+                                    }
+                                    crate::rxjit::ScanOutcome::NoMatch => return true,
+                                    crate::rxjit::ScanOutcome::BailAt(cand) => {
+                                        pos = origin + cand;
+                                        self.matcher.skip_hint = None;
+                                        if let Some(end) = self.matcher.try_at_pos(inp, 0, pos) {
+                                            if !self.take_group_ranges(caps_buf) {
+                                                return true;
+                                            }
+                                            sink(
+                                                inp.pos_to_offset(pos)..inp.pos_to_offset(end),
+                                                caps_buf,
+                                            );
+                                            emitted += 1;
+                                            pos = if end != pos {
+                                                end
+                                            } else {
+                                                match inp.next_right_pos(end) {
+                                                    Some(p) => p,
+                                                    None => return true,
+                                                }
+                                            };
+                                        } else {
+                                            let hint = self.matcher.skip_hint.take();
+                                            pos = match inp.next_right_pos(pos) {
+                                                Some(p) => p,
+                                                None => return true,
+                                            };
+                                            if let Some(h) = hint {
+                                                if h > pos {
+                                                    pos = h;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return false;
+                        }
                         'hits: while emitted < cap {
                             loop {
                                 let (candidate, suffix_fail_resume) = match self.find_attempt_start(
@@ -2439,9 +2609,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                                 // not observe a hint recorded by an earlier one.
                                 self.matcher.skip_hint = None;
                                 rxstat!(ATTEMPTS);
-                                let origin = inp.left_end();
                                 let groups = &mut self.matcher.s.groups;
-                                let ngroups = re.groups as usize;
                                 let outcome = sess.attempt(inp.pos_to_offset(pos), |g, s, e| {
                                     if groups.is_empty() {
                                         groups.resize(ngroups, GroupData::new());
@@ -2712,8 +2880,38 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         // `find_from`/`find_from_ascii` degraded to a try-at-every-position
         // scan whenever the feature was compiled in.
         let re: &CompiledRegex = self.matcher.re;
+        #[cfg(not(feature = "bounded-backtracking"))]
+        if Input::ASCII_ELEMENTS {
+            if let Some(af) = &re.ascii_fast {
+                if let Some(bytes) = self.input.start_bytes() {
+                    let start_off = self.input.pos_to_offset(pos);
+                    let r = af.find_first(bytes, start_off, false)?;
+                    let origin = self.input.left_end();
+                    let mpos = origin + r.start;
+                    let mend = origin + r.end;
+                    *next_start = if mend != mpos {
+                        Some(mend)
+                    } else {
+                        self.input.next_right_pos(mend)
+                    };
+                    return Some(Match {
+                        range: r,
+                        captures: Vec::new(),
+                        group_names: None,
+                    });
+                }
+            }
+        }
         match &re.start_pred {
             StartPredicate::StartAnchored => self.next_match_anchored(pos, next_start),
+            StartPredicate::StartAnchoredMultiLit(dfa) => {
+                if let Some(bytes) = self.input.start_bytes() {
+                    if pos != self.input.left_end() || !dfa.matches_at(bytes, 0) {
+                        return None;
+                    }
+                }
+                self.next_match_anchored(pos, next_start)
+            }
             search => self.next_match_with_prefix_search(pos, next_start, search),
         }
     }

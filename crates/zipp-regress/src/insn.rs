@@ -253,6 +253,14 @@ pub enum StartPredicate {
     /// Look for a byte which matches the bitmap.
     ByteBracket(ByteBitmap),
 
+    /// Look for any of several mandatory ASCII literal prefixes via a compact
+    /// Aho-Corasick DFA.
+    MultiLiteral(Arc<crate::multilit::MultiLitDfa>),
+
+    /// The regex is anchored to the start of the string AND every match must
+    /// begin at byte 0 with one of the mandatory ASCII literal prefixes in the DFA.
+    StartAnchoredMultiLit(Arc<crate::multilit::MultiLitDfa>),
+
     /// The regex is anchored to the start of the line/string.
     /// This avoids string searching entirely and only tries matching at the beginning.
     StartAnchored,
@@ -266,6 +274,7 @@ impl StartPredicate {
         match self {
             StartPredicate::Arbitrary => true,
             StartPredicate::StartAnchored => start == 0,
+            StartPredicate::StartAnchoredMultiLit(dfa) => start == 0 && dfa.matches_at(bytes, 0),
             StartPredicate::ByteSet1([b]) => bytes.get(start) == Some(b),
             StartPredicate::ByteSet2([a, b]) => {
                 bytes.get(start).is_some_and(|&x| x == *a || x == *b)
@@ -279,6 +288,7 @@ impl StartPredicate {
             StartPredicate::ByteBracket(bitmap) => {
                 bytes.get(start).is_some_and(|&x| bitmap.contains(x))
             }
+            StartPredicate::MultiLiteral(dfa) => dfa.matches_at(bytes, start),
         }
     }
 }
@@ -296,8 +306,122 @@ impl ByteSearcher for StartPredicate {
             StartPredicate::ByteSet3(set) => set.find_in(bytes),
             StartPredicate::ByteSeq(finder) => finder.find_in(bytes),
             StartPredicate::ByteBracket(bitmap) => bitmap.find_in(bytes),
+            StartPredicate::MultiLiteral(dfa) => dfa.find_in(bytes),
             // An anchored search makes one attempt and never searches.
-            StartPredicate::StartAnchored => Some(0),
+            StartPredicate::StartAnchored | StartPredicate::StartAnchoredMultiLit(_) => Some(0),
+        }
+    }
+}
+
+/// Direct ASCII-only matcher for trivial zero-capture, zero-general-loop
+/// patterns (e.g. `/\s/`, `/[A-Z]/`, `/^\s*$/`, `/^h[1-6]$/`, `/\s+/g`).
+///
+/// Only ever dispatched for `AsciiInput` subjects (byte elements, no captures,
+/// unmetered builds), avoiding `BacktrackExecutor` and `rxjit` TLS setup.
+#[derive(Debug, Clone)]
+pub enum AsciiFast {
+    /// Matches a single byte in `bm` anywhere (`/\s/`, `/[A-Z]/`, `/[<>&\xA0]/`).
+    SingleByte(ByteBitmap),
+    /// Matches a single byte in `bm` anchored at offset 0 (`^\s`, `^#`).
+    AnchoredSingle(ByteBitmap),
+    /// Matches `^C*$` (`min == 0`) or `^C+$` (`min == 1`) over the entire string.
+    AnchoredAll { bm: ByteBitmap, non_empty: bool },
+    /// Matches a fixed-length sequence of byte classes anchored at both ends
+    /// (`^h[1-6]$`, `^div$`i).
+    AnchoredSeq(Box<[ByteBitmap]>),
+    /// Matches a greedy run `C+` (`min >= 1`, unbounded) anywhere (`/\s+/`, `/\w+/`).
+    SingleByteRun { bm: ByteBitmap, min: usize },
+}
+
+impl AsciiFast {
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[inline]
+    pub(crate) fn find_first(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        sticky: bool,
+    ) -> Option<core::ops::Range<usize>> {
+        if start > bytes.len() {
+            return None;
+        }
+        match self {
+            AsciiFast::SingleByte(bm) => {
+                if sticky {
+                    bytes
+                        .get(start)
+                        .is_some_and(|&b| bm.contains(b))
+                        .then_some(start..(start + 1))
+                } else {
+                    bm.find_in(&bytes[start..])
+                        .map(|rel| (start + rel)..(start + rel + 1))
+                }
+            }
+            AsciiFast::AnchoredSingle(bm) => {
+                if start == 0 && bytes.first().is_some_and(|&b| bm.contains(b)) {
+                    Some(0..1)
+                } else {
+                    None
+                }
+            }
+            AsciiFast::AnchoredAll { bm, non_empty } => {
+                if start != 0 || (*non_empty && bytes.is_empty()) {
+                    return None;
+                }
+                if bytes.iter().all(|&b| bm.contains(b)) {
+                    Some(0..bytes.len())
+                } else {
+                    None
+                }
+            }
+            AsciiFast::AnchoredSeq(bms) => {
+                if start != 0 || bytes.len() != bms.len() {
+                    return None;
+                }
+                for (bm, &b) in bms.iter().zip(bytes.iter()) {
+                    if !bm.contains(b) {
+                        return None;
+                    }
+                }
+                Some(0..bytes.len())
+            }
+            AsciiFast::SingleByteRun { bm, min } => {
+                if sticky {
+                    let mut end = start;
+                    while end < bytes.len() && bm.contains(bytes[end]) {
+                        end += 1;
+                    }
+                    if end - start >= *min {
+                        Some(start..end)
+                    } else {
+                        None
+                    }
+                } else {
+                    let mut pos = start;
+                    while pos < bytes.len() {
+                        let rel = bm.find_in(&bytes[pos..])?;
+                        let s = pos + rel;
+                        let mut end = s + 1;
+                        while end < bytes.len() && bm.contains(bytes[end]) {
+                            end += 1;
+                        }
+                        if end - s >= *min {
+                            return Some(s..end);
+                        }
+                        pos = end;
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        match self {
+            AsciiFast::AnchoredSeq(bms) => {
+                bms.len().saturating_mul(core::mem::size_of::<ByteBitmap>())
+            }
+            _ => 0,
         }
     }
 }
@@ -312,6 +436,9 @@ pub struct CompiledRegex {
 
     // Predicate to rapidly find the first potential match.
     pub start_pred: StartPredicate,
+
+    // Direct ASCII-only matcher for trivial zero-capture patterns.
+    pub ascii_fast: Option<AsciiFast>,
 
     // PATCH (see suffix_start.rs): optional byte-element-only start search.
     // This is populated exclusively for the ASCII byteopt twin; ordinary
@@ -395,10 +522,19 @@ impl CompiledRegex {
                 bytes = bytes.saturating_add(name.len());
             }
         }
-        if let StartPredicate::ByteSeq(finder) = &self.start_pred {
-            bytes = bytes
-                .saturating_add(core::mem::size_of::<memmem::Finder<'static>>())
-                .saturating_add(finder.needle().len());
+        match &self.start_pred {
+            StartPredicate::ByteSeq(finder) => {
+                bytes = bytes
+                    .saturating_add(core::mem::size_of::<memmem::Finder<'static>>())
+                    .saturating_add(finder.needle().len());
+            }
+            StartPredicate::MultiLiteral(dfa) | StartPredicate::StartAnchoredMultiLit(dfa) => {
+                bytes = bytes.saturating_add(dfa.resident_bytes());
+            }
+            _ => {}
+        }
+        if let Some(af) = &self.ascii_fast {
+            bytes = bytes.saturating_add(af.resident_bytes());
         }
         if let Some(plan) = &self.suffix_start {
             bytes = bytes.saturating_add(plan.resident_bytes());

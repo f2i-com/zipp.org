@@ -1,11 +1,12 @@
 //! Regex compiler back-end: transforms IR into a CompiledRegex
 
-use crate::bytesearch::{AsciiBitmap, ByteArraySet};
+use crate::bytesearch::{AsciiBitmap, ByteArraySet, ByteBitmap, ByteSet, charset_contains};
 use crate::insn::{
-    ByteSeq, CompiledRegex, Insn, LoopFields, MAX_BYTE_SEQ_LENGTH, MAX_CHAR_SET_LENGTH,
+    AsciiFast, ByteSeq, CompiledRegex, Insn, LoopFields, MAX_BYTE_SEQ_LENGTH, MAX_CHAR_SET_LENGTH,
 };
 use crate::ir;
 use crate::ir::Node;
+use crate::matchers::{ASCIICharProperties, CharProperties};
 use crate::startpredicate;
 use crate::types::{BracketContents, CaptureGroupID, LoopID};
 use crate::unicode;
@@ -428,6 +429,213 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
     emit_limited(n, usize::MAX).expect("the optimizer keeps loops within MAX_LOOPS")
 }
 
+/// Build an ASCII byte bitmap matching the exact same set of bytes as `insn`
+/// under `AsciiInput` (`Element = u8`, `ASCIICharProperties`).
+fn insn_to_ascii_bitmap(re: &CompiledRegex, insn: &Insn) -> Option<ByteBitmap> {
+    let unicode = re.flags.unicode_mode();
+    let mut bm = ByteBitmap::default();
+    match insn {
+        &Insn::Char(c) => {
+            if let Ok(b) = u8::try_from(c) {
+                bm.set(b);
+            }
+        }
+        &Insn::CharICase(c) => {
+            if let Ok(cb) = u8::try_from(c) {
+                for b in 0..=255u8 {
+                    if b == cb || ASCIICharProperties::fold(b, unicode) == cb {
+                        bm.set(b);
+                    }
+                }
+            }
+        }
+        Insn::CharSet(chars) => {
+            for b in 0..=255u8 {
+                if charset_contains(chars, b as u32) {
+                    bm.set(b);
+                }
+            }
+        }
+        &Insn::Bracket(idx) => {
+            let bc = &re.brackets[idx];
+            for b in 0..=255u8 {
+                if ASCIICharProperties::bracket(bc, b) {
+                    bm.set(b);
+                }
+            }
+        }
+        Insn::AsciiBracket(ab) => {
+            for b in 0..128u8 {
+                if ab.contains(b) {
+                    bm.set(b);
+                }
+            }
+        }
+        &Insn::ByteSet2(s) => {
+            for b in 0..=255u8 {
+                if s.contains(b) {
+                    bm.set(b);
+                }
+            }
+        }
+        &Insn::ByteSet3(s) => {
+            for b in 0..=255u8 {
+                if s.contains(b) {
+                    bm.set(b);
+                }
+            }
+        }
+        &Insn::ByteSet4(s) => {
+            for b in 0..=255u8 {
+                if s.contains(b) {
+                    bm.set(b);
+                }
+            }
+        }
+        Insn::MatchAny => {
+            for b in 0..=255u8 {
+                bm.set(b);
+            }
+        }
+        Insn::MatchAnyExceptLineTerminator => {
+            for b in 0..=255u8 {
+                if !ASCIICharProperties::is_line_terminator(b) {
+                    bm.set(b);
+                }
+            }
+        }
+        Insn::ByteSeq(seq) if seq.bytes().len() == 1 => {
+            bm.set(seq.bytes()[0]);
+        }
+        _ => return None,
+    }
+    Some(bm)
+}
+
+/// Detect trivial zero-capture, zero-general-loop patterns that can run
+/// directly over ASCII byte slices without `BacktrackExecutor` or `rxjit`.
+fn detect_ascii_fast(re: &CompiledRegex) -> Option<AsciiFast> {
+    if re.groups != 0 || re.loops != 0 {
+        return None;
+    }
+    let insns = &re.insns;
+    match insns.as_slice() {
+        // Single byte class anywhere: /\s/, /[A-Z]/, /[<>&\xA0]/, /[#.]/.
+        [atom, Insn::Goal] => Some(AsciiFast::SingleByte(insn_to_ascii_bitmap(re, atom)?)),
+        // Single byte class anchored at start: /^\s/, /^#/.
+        [Insn::StartOfLine { multiline: false }, atom, Insn::Goal] => {
+            Some(AsciiFast::AnchoredSingle(insn_to_ascii_bitmap(re, atom)?))
+        }
+        // ^C*$ or ^C+$ (unrolled or rolled).
+        [
+            Insn::StartOfLine { multiline: false },
+            Insn::Loop1CharBody {
+                min_iters,
+                max_iters: usize::MAX,
+                ..
+            },
+            atom,
+            Insn::EndOfLine { multiline: false },
+            Insn::Goal,
+        ] if *min_iters <= 1 => Some(AsciiFast::AnchoredAll {
+            bm: insn_to_ascii_bitmap(re, atom)?,
+            non_empty: *min_iters == 1,
+        }),
+        [
+            Insn::StartOfLine { multiline: false },
+            atom1,
+            Insn::Loop1CharBody {
+                min_iters: 0,
+                max_iters: usize::MAX,
+                ..
+            },
+            atom2,
+            Insn::EndOfLine { multiline: false },
+            Insn::Goal,
+        ] => {
+            let bm1 = insn_to_ascii_bitmap(re, atom1)?;
+            let bm2 = insn_to_ascii_bitmap(re, atom2)?;
+            (bm1 == bm2).then_some(AsciiFast::AnchoredAll {
+                bm: bm1,
+                non_empty: true,
+            })
+        }
+        // C+ (greedy unbounded run of one byte class): /\s+/, /\w+/, /\d+/.
+        [
+            Insn::Loop1CharBody {
+                min_iters,
+                max_iters: usize::MAX,
+                greedy: true,
+                ..
+            },
+            atom,
+            Insn::Goal,
+        ] if *min_iters >= 1 => Some(AsciiFast::SingleByteRun {
+            bm: insn_to_ascii_bitmap(re, atom)?,
+            min: *min_iters,
+        }),
+        _ => {
+            // Unrolled C+ / C{k,}: [atom, ..., Loop1CharBody { min: 0, max: MAX, greedy: true }, atom, Goal].
+            if insns.len() >= 4
+                && insns.len() <= 8
+                && matches!(insns.last(), Some(Insn::Goal))
+                && matches!(
+                    insns[insns.len() - 3],
+                    Insn::Loop1CharBody {
+                        min_iters: 0,
+                        max_iters: usize::MAX,
+                        greedy: true,
+                        ..
+                    }
+                )
+            {
+                let loop_idx = insns.len() - 3;
+                if let Some(bm) = insn_to_ascii_bitmap(re, &insns[loop_idx + 1]) {
+                    let mut all_same = true;
+                    for atom in &insns[..loop_idx] {
+                        if insn_to_ascii_bitmap(re, atom) != Some(bm) {
+                            all_same = false;
+                            break;
+                        }
+                    }
+                    if all_same {
+                        return Some(AsciiFast::SingleByteRun { bm, min: loop_idx });
+                    }
+                }
+            }
+            // Anchored fixed-length sequence of 1..=8 byte classes: /^h[1-6]$/, /^div$/i.
+            if insns.len() >= 4
+                && insns.len() <= 11
+                && matches!(insns[0], Insn::StartOfLine { multiline: false })
+                && matches!(insns[insns.len() - 2], Insn::EndOfLine { multiline: false })
+                && matches!(insns[insns.len() - 1], Insn::Goal)
+            {
+                let mut bms = Vec::new();
+                for insn in &insns[1..insns.len() - 2] {
+                    if let Insn::ByteSeq(seq) = insn {
+                        for &b in seq.bytes() {
+                            let mut bm = ByteBitmap::default();
+                            bm.set(b);
+                            bms.push(bm);
+                        }
+                    } else if let Some(bm) = insn_to_ascii_bitmap(re, insn) {
+                        bms.push(bm);
+                    } else {
+                        return None;
+                    }
+                    if bms.len() > 8 {
+                        return None;
+                    }
+                }
+                if !bms.is_empty() {
+                    return Some(AsciiFast::AnchoredSeq(bms.into_boxed_slice()));
+                }
+            }
+            None
+        }
+    }
+}
+
 /// Compile the given IR to a CompiledRegex, giving up as soon as the program
 /// would retain more than `max_bytes` (as `CompiledRegex::resident_bytes`
 /// counts, before possessification and the lazily built tiers).
@@ -446,6 +654,7 @@ pub(crate) fn emit_limited(n: &ir::Regex, max_bytes: usize) -> Result<CompiledRe
             group_names: None,
             flags: n.flags,
             start_pred: startpredicate::predicate_for_re(n),
+            ascii_fast: None,
             suffix_start: None,
             #[cfg(feature = "utf16")]
             unit_start: startpredicate::unit_filter_for_re(n),
@@ -461,6 +670,7 @@ pub(crate) fn emit_limited(n: &ir::Regex, max_bytes: usize) -> Result<CompiledRe
     if crate::possessify::enabled() {
         crate::possessify::apply(&mut result);
     }
+    result.ascii_fast = detect_ascii_fast(&result);
     // Populate group names, unless all are empty.
     debug_assert!(
         result.group_names.is_none(),

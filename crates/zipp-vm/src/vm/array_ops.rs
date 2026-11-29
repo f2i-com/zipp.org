@@ -2052,7 +2052,7 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Some(match target {
                     Some(a) => a,
-                    None => Value::heap(self.heap.alloc(HeapObj::Array(out))),
+                    None => Value::heap(self.heap.alloc_array_settled(out)),
                 }))
             }
             "filter" => {
@@ -2080,7 +2080,7 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Some(match target {
                     Some(a) => a,
-                    None => Value::heap(self.heap.alloc(HeapObj::Array(out))),
+                    None => Value::heap(self.heap.alloc_array_settled(out)),
                 }))
             }
             "some" => {
@@ -3069,7 +3069,11 @@ impl<'p> Vm<'p> {
                     }
                     let len = len as usize;
                     self.preflight_materialized_array(len)?;
-                    let mut out = Vec::with_capacity(len);
+                    let mut out = if len > 0 {
+                    self.heap.take_arr_buf(len)
+                } else {
+                    Vec::new()
+                };
                     for k in 0..len {
                         let v =
                             self.get_index(Value::heap(idx), Value::num((len - 1 - k) as f64))?;
@@ -3332,7 +3336,7 @@ impl<'p> Vm<'p> {
                                 }
                                 kf += 1.0;
                             }
-                            Ok(Some(Value::heap(self.heap.alloc(HeapObj::Array(out)))))
+                            Ok(Some(Value::heap(self.heap.alloc_array_settled(out))))
                         }
                     };
                 }
@@ -4806,7 +4810,11 @@ impl<'p> Vm<'p> {
                     _ => 0,
                 };
                 let this = Value::heap(idx);
-                let mut out = Vec::with_capacity(len);
+                let mut out = if len > 0 {
+                    self.heap.take_arr_buf(len)
+                } else {
+                    Vec::new()
+                };
                 for k in 0..len {
                     let from = len - k - 1;
                     out.push(self.array_iter_get(this, from)?.unwrap_or(Value::UNDEFINED));
@@ -4935,7 +4943,11 @@ impl<'p> Vm<'p> {
                 }
                 let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let this = Value::heap(idx);
-                let mut out = Vec::with_capacity(len as usize);
+                let mut out = if len > 0 {
+                    self.heap.take_arr_buf(len as usize)
+                } else {
+                    Vec::new()
+                };
                 for k in 0..len as usize {
                     if k as i64 == actual {
                         out.push(value);

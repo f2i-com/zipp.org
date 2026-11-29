@@ -162,6 +162,26 @@ fn main() -> ExitCode {
             "[gc-nursery] minors {minors} ({mn_ms:.1}ms)  majors {majors} ({mj_ms:.1}ms)  swept-young {swept_young}  dirty peak {dirty_peak} swept-at-major {floated_swept}  peak slots {peak}  budget {budget_last} (peak {budget_peak})"
         );
     }
+    if std::env::var_os("ZIPP_RXSTATS").is_some() {
+        let (att, pushes, retries, elided, skips) = zipp_vm::rx_stats();
+        eprintln!(
+            "[rx-bt] attempts={att} pushes={pushes} retries={retries} elided={elided} skips={skips}"
+        );
+        let (comp, dec_unsup, dec_lim, nat_att, interp_att, bails) = zipp_vm::rx_jit_stats();
+        eprintln!(
+            "[rx-jit] compiled={comp} dec_unsup={dec_unsup} dec_lim={dec_lim} native_att={nat_att} interp_att={interp_att} bails={bails}"
+        );
+        let (shits, scands, scaps) = zipp_vm::rx_suffix_start_stats();
+        eprintln!("[rx-suffix] lit_hits={shits} cand_starts={scands} cap_fallbacks={scaps}");
+        let (compact, mat, mfused, mfall) = zipp_vm::regexp_result_stats();
+        eprintln!(
+            "[rx-res] compact={compact} materialized={mat} matchall_fused={mfused} matchall_fallback={mfall}"
+        );
+        let (it, ie, jt, je, gd) = zipp_vm::regexp_call_direct_stats();
+        eprintln!("[rx-direct] interp_test={it} interp_exec={ie} jit_test={jt} jit_exec={je} declines={gd}");
+        let (im, ir, jm, jr, sgd) = zipp_vm::regexp_string_call_direct_stats();
+        eprintln!("[rx-strdirect] interp_ma={im} interp_rep={ir} jit_ma={jm} jit_rep={jr} declines={sgd}");
+    }
     if bstats {
         let rows = zipp_vm::builtin_stats();
         let total: u64 = rows.iter().map(|(_, _, c)| *c).sum();

@@ -63,6 +63,13 @@ where
     /// UTF-8 is byte-addressed too, but must not use ASCII-twin-only plans.
     const ASCII_ELEMENTS: bool = false;
 
+    /// Raw subject bytes for byte-addressed inputs (`AsciiInput` and `Utf8Input`),
+    /// used by byte start predicates (`StartAnchoredMultiLit`, `AsciiFast`).
+    #[inline(always)]
+    fn start_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// PATCH (see rxjit.rs): the raw bytes when this input is byte-addressed
     /// with ASCII element semantics (`AsciiInput`) — the only input type the
     /// native regex code path may run over. Default: none.
@@ -300,6 +307,11 @@ impl<'a> InputIndexer for Utf8Input<'a> {
     type Element = char;
     type CharProps = matchers::UTF8CharProperties;
     const CODE_UNITS_ARE_BYTES: bool = true;
+
+    #[inline(always)]
+    fn start_bytes(&self) -> Option<&[u8]> {
+        Some(self.input.as_bytes())
+    }
 
     #[inline(always)]
     fn unicode(&self) -> bool {
@@ -670,6 +682,11 @@ impl<'a> InputIndexer for AsciiInput<'a> {
     type CharProps = matchers::ASCIICharProperties;
     const CODE_UNITS_ARE_BYTES: bool = true;
     const ASCII_ELEMENTS: bool = true;
+
+    #[inline(always)]
+    fn start_bytes(&self) -> Option<&[u8]> {
+        Some(self.input)
+    }
 
     /// PATCH (see rxjit.rs): AsciiInput is the byte-addressed input the
     /// native code path understands.

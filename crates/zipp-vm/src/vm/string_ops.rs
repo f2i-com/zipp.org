@@ -691,6 +691,23 @@ impl<'p> Vm<'p> {
 
     /// Allocate a WTF-8 buffer built by the appenders above as a guest string.
     pub(crate) fn alloc_wtf8(&mut self, out: Vec<u8>) -> Value {
+        match out.len() {
+            0 => {
+                self.heap.return_byte_buf(out);
+                return Value::heap(crate::heap::INTERN_EMPTY);
+            }
+            1 if out[0] < 128 => {
+                let b = out[0] as u32;
+                self.heap.return_byte_buf(out);
+                return Value::heap(b);
+            }
+            len if len <= crate::heap::STR_INLINE_CAP && out.is_ascii() => {
+                let js = crate::heap::JsStr::from_ascii_slice(&out);
+                self.heap.return_byte_buf(out);
+                return Value::heap(self.heap.alloc_str_settled(js));
+            }
+            _ => {}
+        }
         Value::heap(self.heap.alloc_js(crate::heap::JsStr::from_wtf8(out)))
     }
 

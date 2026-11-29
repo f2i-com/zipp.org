@@ -37,7 +37,7 @@
 //! native/interpreted counts (see `stats`).
 
 use crate::bytesearch::{ByteSet, charset_contains};
-use crate::insn::{CompiledRegex, Insn};
+use crate::insn::{CompiledRegex, Insn, StartPredicate};
 use crate::matchers::{ASCIICharProperties, CharProperties};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
@@ -331,21 +331,26 @@ impl JitSlot {
 struct JitCtx {
     input: *const u8,   // 0x00
     len: u64,           // 0x08
-    start: u64,         // 0x10
+    start: u64,         // 0x10: in = start offset; out (scan_mode=1) = match/overflow start
     groups: *mut u64,   // 0x18: 2 slots per group; u64::MAX = unset
     bt_base: *mut u64,  // 0x20: backtrack stack (32-byte entries)
     bt_limit: *mut u64, // 0x28: last allowed entry start
     skip_hint: u64,     // 0x30: out; u64::MAX = none
     loops: *mut u64,    // 0x38: 2 slots per loop: [iters, entry]
+    scan_mode: u64,     // 0x40: 0 = single attempt, 1 = fused forward scan
 }
 
 /// Compiled native code for one regex. The entry reproduces one forward
 /// `try_at_pos` attempt; returns end offset, -1 (no match) or -2 (backtrack
 /// buffer full — the caller grows it and reruns, or bails to the interpreter).
 pub(crate) struct JitCode {
-    /// Keeps the mapping alive; `entry` points into it.
+    /// Keeps the mapping alive; `entry` and optional `scan_entry` point into it.
     _buf: ExecutableBuffer,
     entry: unsafe extern "win64" fn(*mut JitCtx) -> i64,
+    /// Optional fused search-loop entry that advances `rbx` across failed
+    /// candidates natively (inlined SSE2 ByteSet1/2/3, ByteBracket table, or
+    /// Arbitrary) without returning across the Win64 ABI per candidate.
+    scan_entry: Option<unsafe extern "win64" fn(*mut JitCtx) -> i64>,
     groups: usize,
     loops: usize,
     /// Whether the emitted prologue sets all `2 * groups` capture slots to
@@ -356,6 +361,13 @@ pub(crate) struct JitCode {
     resets_groups: bool,
     /// Whether the emitted prologue zeroes all `2 * loops` loop slots on entry.
     resets_loops: bool,
+}
+
+impl JitCode {
+    #[inline(always)]
+    pub(crate) fn has_scan_entry(&self) -> bool {
+        self.scan_entry.is_some()
+    }
 }
 
 // ExecutableBuffer is an immutable mapped region after finalize; the entry
@@ -373,6 +385,17 @@ pub(crate) enum Outcome {
     },
     /// Native gave up (backtrack buffer cap); rerun the attempt interpreted.
     Bail,
+}
+
+pub(crate) enum ScanOutcome {
+    Match {
+        start: usize,
+        end: usize,
+    },
+    NoMatch,
+    /// Native gave up (backtrack buffer cap) while attempting at byte offset
+    /// `pos`; caller should resume interpreted from `pos`.
+    BailAt(usize),
 }
 
 struct Scratch {
@@ -432,6 +455,7 @@ pub(crate) fn run_attempt(
                 bt_limit: unsafe { s.bt.as_mut_ptr().add(s.bt.len() - 4) },
                 skip_hint: u64::MAX,
                 loops: s.loops.as_mut_ptr(),
+                scan_mode: 0,
             };
             // SAFETY: the code only reads `bytes[0..len)`, reads/writes the
             // scratch arrays within the bounds passed here, and follows the
@@ -559,6 +583,7 @@ impl<'s> Session<'s> {
             bt_limit: unsafe { bt.as_mut_ptr().add(bt.len() - 4) },
             skip_hint: u64::MAX,
             loops: loops.as_mut_ptr(),
+            scan_mode: 0,
         };
         Self {
             code,
@@ -595,6 +620,7 @@ impl<'s> Session<'s> {
             }
             self.ctx.start = start as u64;
             self.ctx.skip_hint = u64::MAX;
+            self.ctx.scan_mode = 0;
             // SAFETY: as in `run_attempt` — the code only reads the input
             // slice `with_session` was given (alive for the whole session)
             // and stays within the scratch bounds in `ctx`.
@@ -635,21 +661,73 @@ impl<'s> Session<'s> {
             }
         }
     }
+
+    /// Run a fused native search loop from byte offset `start` until the first
+    /// match or end of subject, crossing the Win64 ABI ONCE instead of once per
+    /// candidate position. Requires `self.code.scan_entry.is_some()`.
+    pub(crate) fn scan_first(
+        &mut self,
+        start: usize,
+        mut set_group: impl FnMut(usize, u64, u64),
+    ) -> ScanOutcome {
+        let scan_fn = self.code.scan_entry.expect("scan_first requires scan_entry");
+        self.ctx.start = start as u64;
+        self.ctx.skip_hint = u64::MAX;
+        self.ctx.scan_mode = 1;
+        loop {
+            let r = unsafe { scan_fn(&mut self.ctx) };
+            match r {
+                -2 => {
+                    let grown = self.bt.len() * 2;
+                    if grown > MAX_BT_U64S {
+                        BAILS.fetch_add(1, Ordering::Relaxed);
+                        return ScanOutcome::BailAt(self.ctx.start as usize);
+                    }
+                    self.bt.resize(grown, 0);
+                    self.ctx.bt_base = self.bt.as_mut_ptr();
+                    self.ctx.bt_limit = unsafe { self.bt.as_mut_ptr().add(self.bt.len() - 4) };
+                    // self.ctx.start still holds the exact candidate that overflowed.
+                    self.ctx.skip_hint = u64::MAX;
+                }
+                -1 => return ScanOutcome::NoMatch,
+                end => {
+                    for g in 0..self.code.groups {
+                        set_group(g, self.groups[g * 2], self.groups[g * 2 + 1]);
+                    }
+                    return ScanOutcome::Match {
+                        start: self.ctx.start as usize,
+                        end: end as usize,
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Direct zero-capture fused native scan without constructing a `BacktrackExecutor`.
+pub(crate) fn run_scan_first(code: &JitCode, bytes: &[u8], start: usize) -> ScanOutcome {
+    with_session(code, bytes, |sess| sess.scan_first(start, |_, _, _| {}))
 }
 
 // ---------------------------------------------------------------------------
 // Compile-time planning: classify the insn stream, or decline.
 // ---------------------------------------------------------------------------
 
-/// Caps chosen far above anything the hot row needs; past them the
-/// interpreter is fine and the code-size risk is not worth it.
-const MAX_INSNS: usize = 4096;
+/// Caps chosen far above anything hot real-world patterns need (e.g. large
+/// HTML/CSS selector alternations); past them the interpreter is fine.
+const MAX_INSNS: usize = 16384;
 const MAX_GROUPS: usize = 1024;
 const MAX_LOOPS: usize = 256;
 
 enum LookStep {
     Test(usize),
     Seq(Vec<u8>),
+    Sol { multiline: bool, lt: usize },
+    Eol { multiline: bool, lt: usize },
+    Wb { invert: bool, w: usize },
+    /// Provably backtrack-free one-char loop inside a forward lookahead
+    /// (followed by Goal, Eol, or a disjoint Test/Seq).
+    DisjointLoop { t: usize, min: u64, max: u64 },
 }
 
 enum Node {
@@ -736,52 +814,52 @@ fn build_table(tables: &mut Vec<[u8; 256]>, f: impl Fn(u8) -> bool) -> usize {
     intern(tables, t)
 }
 
+fn raw_table_for(re: &CompiledRegex, insn: &Insn) -> Option<[u8; 256]> {
+    let unicode = re.flags.unicode_mode();
+    let mut t = [0u8; 256];
+    let fill = |t: &mut [u8; 256], f: &dyn Fn(u8) -> bool| {
+        for b in 0..=255u8 {
+            t[b as usize] = f(b) as u8;
+        }
+    };
+    match insn {
+        &Insn::Char(c) => match u8::try_from(c) {
+            Ok(cb) => t[cb as usize] = 1,
+            Err(_) => {}
+        },
+        &Insn::CharICase(c) => match u8::try_from(c) {
+            Ok(cb) => fill(&mut t, &|b| {
+                b == cb || ASCIICharProperties::fold(b, unicode) == cb
+            }),
+            Err(_) => {}
+        },
+        Insn::CharSet(chars) => fill(&mut t, &|b| charset_contains(chars, b as u32)),
+        &Insn::Bracket(idx) => {
+            let bc = &re.brackets[idx];
+            fill(&mut t, &|b| ASCIICharProperties::bracket(bc, b));
+        }
+        Insn::AsciiBracket(bitmap) => fill(&mut t, &|b| bitmap.contains(b)),
+        &Insn::ByteSet2(set) => fill(&mut t, &|b| set.contains(b)),
+        &Insn::ByteSet3(set) => fill(&mut t, &|b| set.contains(b)),
+        &Insn::ByteSet4(set) => fill(&mut t, &|b| set.contains(b)),
+        Insn::MatchAny => t.fill(1),
+        Insn::MatchAnyExceptLineTerminator => {
+            fill(&mut t, &|b| !ASCIICharProperties::is_line_terminator(b));
+        }
+        Insn::ByteSeq(seq) if seq.bytes().len() == 1 => {
+            t[seq.bytes()[0] as usize] = 1;
+        }
+        _ => return None,
+    }
+    Some(t)
+}
+
 /// The 256-entry table for a single-character matcher insn, built by
 /// evaluating the same predicates the interpreter's `scm` matchers use for
 /// `AsciiInput` (Element = u8) on every byte value. `None` if the insn is not
 /// a supported one-byte matcher.
 fn table_for(re: &CompiledRegex, insn: &Insn, tables: &mut Vec<[u8; 256]>) -> Option<usize> {
-    let unicode = re.flags.unicode_mode();
-    Some(match insn {
-        // scm::Char — element compare after u8 narrowing (wide chars never
-        // match byte input).
-        &Insn::Char(c) => match u8::try_from(c) {
-            Ok(cb) => build_table(tables, |b| b == cb),
-            Err(_) => build_table(tables, |_| false),
-        },
-        // scm::CharICase — `c2 == c || fold(c2) == c`.
-        &Insn::CharICase(c) => match u8::try_from(c) {
-            Ok(cb) => build_table(tables, |b| {
-                b == cb || ASCIICharProperties::fold(b, unicode) == cb
-            }),
-            Err(_) => build_table(tables, |_| false),
-        },
-        // scm::CharSet.
-        Insn::CharSet(chars) => build_table(tables, |b| charset_contains(chars, b as u32)),
-        // scm::Bracket via ASCIICharProperties::bracket.
-        &Insn::Bracket(idx) => {
-            let bc = &re.brackets[idx];
-            build_table(tables, |b| ASCIICharProperties::bracket(bc, b))
-        }
-        // scm::MatchByteSet over the ASCII bitmap.
-        Insn::AsciiBracket(bitmap) => build_table(tables, |b| bitmap.contains(b)),
-        // scm::MatchByteArraySet.
-        &Insn::ByteSet2(set) => build_table(tables, |b| set.contains(b)),
-        &Insn::ByteSet3(set) => build_table(tables, |b| set.contains(b)),
-        &Insn::ByteSet4(set) => build_table(tables, |b| set.contains(b)),
-        // scm::MatchAny — any byte counts.
-        Insn::MatchAny => build_table(tables, |_| true),
-        // scm::MatchAnyExceptLineTerminator.
-        Insn::MatchAnyExceptLineTerminator => {
-            build_table(tables, |b| !ASCIICharProperties::is_line_terminator(b))
-        }
-        // A 1-byte literal consumes exactly one byte, so it is loop-safe.
-        Insn::ByteSeq(seq) if seq.bytes().len() == 1 => {
-            let b0 = seq.bytes()[0];
-            build_table(tables, |b| b == b0)
-        }
-        _ => return None,
-    })
+    raw_table_for(re, insn).map(|t| intern(tables, t))
 }
 
 fn plan(re: &CompiledRegex) -> Option<Plan> {
@@ -856,10 +934,56 @@ fn plan(re: &CompiledRegex) -> Option<Plan> {
             }
             let mut steps = Vec::new();
             let mut total_len = 0usize;
-            for body_insn in &insns[(i + 1)..(cont - 1)] {
+            let mut k = i + 1;
+            while k < cont - 1 {
+                let body_insn = &insns[k];
+                if !backward {
+                    if let &Insn::Loop1CharBody {
+                        min_iters,
+                        max_iters,
+                        ..
+                    } = body_insn
+                    {
+                        if k + 1 >= cont - 1 || min_iters as u64 > i32::MAX as u64 {
+                            return unsupported();
+                        }
+                        let Some(loop_tbl) = raw_table_for(re, &insns[k + 1]) else {
+                            return unsupported();
+                        };
+                        let follow = &insns[k + 2];
+                        let disjoint = match follow {
+                            Insn::Goal => true,
+                            Insn::EndOfLine { multiline: false } => true,
+                            Insn::EndOfLine { multiline: true } => (0..=255u8).all(|b| {
+                                loop_tbl[b as usize] == 0
+                                    || !ASCIICharProperties::is_line_terminator(b)
+                            }),
+                            Insn::ByteSeq(seq) if !seq.bytes().is_empty() => {
+                                loop_tbl[seq.bytes()[0] as usize] == 0
+                            }
+                            other => raw_table_for(re, other)
+                                .is_some_and(|nt| (0..256).all(|b| loop_tbl[b] == 0 || nt[b] == 0)),
+                        };
+                        if !disjoint {
+                            return unsupported();
+                        }
+                        let t = intern(&mut tables, loop_tbl);
+                        steps.push(LookStep::DisjointLoop {
+                            t,
+                            min: min_iters as u64,
+                            max: max_iters as u64,
+                        });
+                        k += 2;
+                        continue;
+                    }
+                }
                 let inner = if backward {
                     match body_insn {
                         Insn::Back(b) => b.as_ref(),
+                        Insn::StartOfLine { .. }
+                        | Insn::EndOfLine { .. }
+                        | Insn::WordBoundary { .. }
+                        | Insn::WordBoundaryUnicodeICase { .. } => body_insn,
                         _ => return unsupported(),
                     }
                 } else {
@@ -873,8 +997,31 @@ fn plan(re: &CompiledRegex) -> Option<Plan> {
                     total_len = total_len.checked_add(bytes.len())?;
                     steps.push(LookStep::Seq(bytes));
                 } else {
-                    return unsupported();
+                    match inner {
+                        &Insn::StartOfLine { multiline } => {
+                            let lt =
+                                build_table(&mut tables, ASCIICharProperties::is_line_terminator);
+                            steps.push(LookStep::Sol { multiline, lt });
+                        }
+                        &Insn::EndOfLine { multiline } => {
+                            let lt =
+                                build_table(&mut tables, ASCIICharProperties::is_line_terminator);
+                            steps.push(LookStep::Eol { multiline, lt });
+                        }
+                        &Insn::WordBoundary { invert } => {
+                            let w = build_table(&mut tables, ASCIICharProperties::is_word_char);
+                            steps.push(LookStep::Wb { invert, w });
+                        }
+                        &Insn::WordBoundaryUnicodeICase { invert } => {
+                            let w = build_table(&mut tables, |b| {
+                                ASCIICharProperties::is_word_char_unicode_icase(b)
+                            });
+                            steps.push(LookStep::Wb { invert, w });
+                        }
+                        _ => return unsupported(),
+                    }
                 }
+                k += 1;
             }
             if total_len > i32::MAX as usize {
                 DECLINED_LIMITS.fetch_add(1, Ordering::Relaxed);
@@ -1000,7 +1147,41 @@ fn plan(re: &CompiledRegex) -> Option<Plan> {
 ///   rsi = backtrack stack base   r14 = stack top   r15 = last valid entry
 ///   rdi = ctx pointer (for the skip-hint store)
 fn compile(re: &CompiledRegex) -> Option<JitCode> {
-    let plan = plan(re)?;
+    let mut plan = plan(re)?;
+    let ngroups = re.groups as usize;
+    let resets_groups = groupinit_enabled() && ngroups <= MAX_PROLOGUE_RESET_GROUPS;
+    let nloops = re.loops as usize;
+    let resets_loops = nloops <= MAX_PROLOGUE_RESET_GROUPS;
+
+    #[derive(Clone, Copy)]
+    enum ScanPred {
+        None,
+        Arbitrary,
+        Byte1(u8),
+        Byte2(u8, u8),
+        Byte3(u8, u8, u8),
+        Table(usize),
+    }
+
+    let scan_pred = if resets_groups && resets_loops {
+        match &re.start_pred {
+            StartPredicate::Arbitrary => ScanPred::Arbitrary,
+            &StartPredicate::ByteSet1([b0]) => ScanPred::Byte1(b0),
+            &StartPredicate::ByteSet2([b0, b1]) => ScanPred::Byte2(b0, b1),
+            &StartPredicate::ByteSet3([b0, b1, b2]) => ScanPred::Byte3(b0, b1, b2),
+            StartPredicate::ByteBracket(bm) => {
+                let t = build_table(&mut plan.tables, |b| bm.contains(b));
+                ScanPred::Table(t)
+            }
+            StartPredicate::ByteSeq(_)
+            | StartPredicate::MultiLiteral(_)
+            | StartPredicate::StartAnchored
+            | StartPredicate::StartAnchoredMultiLit(_) => ScanPred::None,
+        }
+    } else {
+        ScanPred::None
+    };
+
     let mut ops = dynasmrt::x64::Assembler::new().ok()?;
     let nodes = &plan.nodes;
     let labels: Vec<DynamicLabel> = nodes.iter().map(|_| ops.new_dynamic_label()).collect();
@@ -1047,22 +1228,16 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
         ; mov rsi, [rdi + 0x20]
         ; mov r14, rsi
         ; mov r15, [rdi + 0x28]
+        ; ->attempt_reset:
     );
 
     // PATCH (`ZIPP_NO_RX_GROUPINIT=1` reverts): the per-attempt capture-slot
     // reset, emitted here instead of run in Rust before every entry. The
     // group count is a compile-time constant, so this is an unrolled run of
     // 16-byte stores at the ONE true entry point — which is also the target
-    // the -2 backtrack-overflow retry re-enters through, so a retry re-clears
-    // exactly as the Rust fill did. xmm0 is volatile under win64 and the
-    // emitted program never uses SSE elsewhere.
-    //
-    // The placement is load-bearing in BOTH directions: it must be at or
-    // after the `rbp` load, and it must be BEFORE `labels[0]`, because a
-    // `Node::Jump` back to node 0 is an in-attempt branch that must NOT
-    // re-clear captures the attempt has already written.
-    let ngroups = re.groups as usize;
-    let resets_groups = groupinit_enabled() && ngroups <= MAX_PROLOGUE_RESET_GROUPS;
+    // the -2 backtrack-overflow retry and scan_entry loop re-enter through.
+    // xmm0 is volatile under win64 and scan_entry preserves xmm1..xmm3 across
+    // attempts (never clobbered here).
     if resets_groups && ngroups > 0 {
         dynasm!(ops ; pcmpeqd xmm0, xmm0);
         for g in 0..ngroups {
@@ -1070,8 +1245,6 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
             dynasm!(ops ; movdqu [rbp + off], xmm0);
         }
     }
-    let nloops = re.loops as usize;
-    let resets_loops = nloops <= MAX_PROLOGUE_RESET_GROUPS;
     if resets_loops && nloops > 0 {
         dynasm!(ops
             ; mov r10, [rdi + 0x38]
@@ -1281,6 +1454,59 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                 dynasm!(ops ; jmp =>labels[t]);
             }
             &Node::Alt(sec) => {
+                // Fast-fail primary first-byte peek: when the primary branch
+                // (past any leading Begin captures) starts with an immediate
+                // Test, Seq, or min>=1 Loop, reject non-matching bytes directly
+                // to `sec` without pushing a 32-byte backtrack entry or taking
+                // an indirect branch through `->bt`.
+                let mut peek_ip = ip + 1;
+                while peek_ip < nodes.len() && matches!(nodes[peek_ip], Node::Begin(_)) {
+                    peek_ip += 1;
+                }
+                match nodes.get(peek_ip) {
+                    Some(&Node::Test(t)) => {
+                        dynasm!(ops
+                            ; cmp rbx, r13
+                            ; jae =>labels[sec]
+                            ; movzx eax, BYTE [r12 + rbx]
+                            ; lea rcx, [=>tbl_labels[t]]
+                            ; cmp BYTE [rcx + rax], 0
+                            ; je =>labels[sec]
+                        );
+                    }
+                    Some(&Node::Loop { t, min, .. }) if min >= 1 => {
+                        dynasm!(ops
+                            ; cmp rbx, r13
+                            ; jae =>labels[sec]
+                            ; movzx eax, BYTE [r12 + rbx]
+                            ; lea rcx, [=>tbl_labels[t]]
+                            ; cmp BYTE [rcx + rax], 0
+                            ; je =>labels[sec]
+                        );
+                    }
+                    Some(Node::Seq(bytes)) if !bytes.is_empty() => {
+                        if bytes.len() == 1 {
+                            dynasm!(ops
+                                ; cmp rbx, r13
+                                ; jae =>labels[sec]
+                                ; cmp BYTE [r12 + rbx], bytes[0] as i8
+                                ; jne =>labels[sec]
+                            );
+                        } else {
+                            let len = bytes.len() as i32;
+                            let first2 = i16::from_le_bytes([bytes[0], bytes[1]]);
+                            dynasm!(ops
+                                ; mov rax, rbx
+                                ; add rax, len
+                                ; cmp rax, r13
+                                ; ja =>labels[sec]
+                                ; cmp WORD [r12 + rbx], first2
+                                ; jne =>labels[sec]
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 let h = ops.new_dynamic_label();
                 handlers.push(Handler::Alt(h, labels[sec]));
                 push_entry_header!(h);
@@ -1628,41 +1854,109 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                                         }
                                     }
                                 }
+                                &LookStep::Sol { multiline, lt } => {
+                                    dynasm!(ops
+                                        ; mov r10, rbx
+                                        ; sub r10, back_off
+                                        ; test r10, r10
+                                        ; je >sol_ok
+                                    );
+                                    if multiline {
+                                        dynasm!(ops
+                                            ; movzx eax, BYTE [r12 + r10 - 1]
+                                            ; lea rcx, [=>tbl_labels[lt]]
+                                            ; cmp BYTE [rcx + rax], 0
+                                            ; je =>fail_lbl
+                                        );
+                                    } else {
+                                        dynasm!(ops ; jmp =>fail_lbl);
+                                    }
+                                    dynasm!(ops ; sol_ok:);
+                                }
+                                &LookStep::Eol { multiline, lt } => {
+                                    dynasm!(ops
+                                        ; mov r10, rbx
+                                        ; sub r10, back_off
+                                        ; cmp r10, r13
+                                        ; jae >eol_ok
+                                    );
+                                    if multiline {
+                                        dynasm!(ops
+                                            ; movzx eax, BYTE [r12 + r10]
+                                            ; lea rcx, [=>tbl_labels[lt]]
+                                            ; cmp BYTE [rcx + rax], 0
+                                            ; je =>fail_lbl
+                                        );
+                                    } else {
+                                        dynasm!(ops ; jmp =>fail_lbl);
+                                    }
+                                    dynasm!(ops ; eol_ok:);
+                                }
+                                &LookStep::Wb { invert, w } => {
+                                    dynasm!(ops
+                                        ; mov r10, rbx
+                                        ; sub r10, back_off
+                                        ; lea rcx, [=>tbl_labels[w]]
+                                        ; xor eax, eax
+                                        ; test r10, r10
+                                        ; je >noleft
+                                        ; movzx edx, BYTE [r12 + r10 - 1]
+                                        ; movzx eax, BYTE [rcx + rdx]
+                                        ; noleft:
+                                        ; xor edx, edx
+                                        ; cmp r10, r13
+                                        ; jae >noright
+                                        ; movzx r8d, BYTE [r12 + r10]
+                                        ; movzx edx, BYTE [rcx + r8]
+                                        ; noright:
+                                        ; cmp eax, edx
+                                    );
+                                    if invert {
+                                        dynasm!(ops ; jne =>fail_lbl);
+                                    } else {
+                                        dynasm!(ops ; je =>fail_lbl);
+                                    }
+                                }
+                                LookStep::DisjointLoop { .. } => {
+                                    unreachable!("DisjointLoop only planned for forward Lookahead");
+                                }
                             }
                         }
                     } else {
-                        dynasm!(ops
-                            ; mov rax, rbx
-                            ; add rax, *total_len as i32
-                            ; cmp rax, r13
-                            ; ja =>fail_lbl
-                        );
-                        let mut fwd_off = 0i32;
+                        // Forward lookahead with dynamic cursor r10 = rbx.
+                        dynasm!(ops ; mov r10, rbx);
                         for step in steps {
                             match step {
                                 &LookStep::Test(t) => {
-                                    let disp = fwd_off;
                                     dynasm!(ops
-                                        ; movzx eax, BYTE [r12 + rbx + disp]
+                                        ; cmp r10, r13
+                                        ; jae =>fail_lbl
+                                        ; movzx eax, BYTE [r12 + r10]
                                         ; lea rcx, [=>tbl_labels[t]]
                                         ; cmp BYTE [rcx + rax], 0
                                         ; je =>fail_lbl
+                                        ; add r10, 1
                                     );
-                                    fwd_off += 1;
                                 }
                                 LookStep::Seq(bytes) => {
-                                    let base_disp = fwd_off;
+                                    let len = bytes.len() as i32;
+                                    dynasm!(ops
+                                        ; mov rax, r10
+                                        ; add rax, len
+                                        ; cmp rax, r13
+                                        ; ja =>fail_lbl
+                                    );
                                     let mut sub = 0usize;
                                     while sub < bytes.len() {
                                         let rem = bytes.len() - sub;
-                                        let disp = base_disp + sub as i32;
+                                        let disp = sub as i32;
                                         if rem >= 8 {
                                             let chunk = i64::from_le_bytes(
                                                 bytes[sub..sub + 8].try_into().unwrap(),
                                             );
                                             dynasm!(ops
                                                 ; mov rcx, QWORD chunk
-                                                ; mov rdx, [r12 + rbx + disp]
+                                                ; mov rdx, [r12 + r10 + disp]
                                                 ; cmp rdx, rcx
                                                 ; jne =>fail_lbl
                                             );
@@ -1672,7 +1966,7 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                                                 bytes[sub..sub + 4].try_into().unwrap(),
                                             );
                                             dynasm!(ops
-                                                ; cmp DWORD [r12 + rbx + disp], chunk
+                                                ; cmp DWORD [r12 + r10 + disp], chunk
                                                 ; jne =>fail_lbl
                                             );
                                             sub += 4;
@@ -1681,19 +1975,114 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                                                 bytes[sub..sub + 2].try_into().unwrap(),
                                             );
                                             dynasm!(ops
-                                                ; cmp WORD [r12 + rbx + disp], chunk
+                                                ; cmp WORD [r12 + r10 + disp], chunk
                                                 ; jne =>fail_lbl
                                             );
                                             sub += 2;
                                         } else {
                                             dynasm!(ops
-                                                ; cmp BYTE [r12 + rbx + disp], bytes[sub] as i8
+                                                ; cmp BYTE [r12 + r10 + disp], bytes[sub] as i8
                                                 ; jne =>fail_lbl
                                             );
                                             sub += 1;
                                         }
                                     }
-                                    fwd_off += bytes.len() as i32;
+                                    dynasm!(ops ; mov r10, rax);
+                                }
+                                &LookStep::Sol { multiline, lt } => {
+                                    dynasm!(ops
+                                        ; test r10, r10
+                                        ; je >sol_ok
+                                    );
+                                    if multiline {
+                                        dynasm!(ops
+                                            ; movzx eax, BYTE [r12 + r10 - 1]
+                                            ; lea rcx, [=>tbl_labels[lt]]
+                                            ; cmp BYTE [rcx + rax], 0
+                                            ; je =>fail_lbl
+                                        );
+                                    } else {
+                                        dynasm!(ops ; jmp =>fail_lbl);
+                                    }
+                                    dynasm!(ops ; sol_ok:);
+                                }
+                                &LookStep::Eol { multiline, lt } => {
+                                    dynasm!(ops
+                                        ; cmp r10, r13
+                                        ; jae >eol_ok
+                                    );
+                                    if multiline {
+                                        dynasm!(ops
+                                            ; movzx eax, BYTE [r12 + r10]
+                                            ; lea rcx, [=>tbl_labels[lt]]
+                                            ; cmp BYTE [rcx + rax], 0
+                                            ; je =>fail_lbl
+                                        );
+                                    } else {
+                                        dynasm!(ops ; jmp =>fail_lbl);
+                                    }
+                                    dynasm!(ops ; eol_ok:);
+                                }
+                                &LookStep::Wb { invert, w } => {
+                                    dynasm!(ops
+                                        ; lea rcx, [=>tbl_labels[w]]
+                                        ; xor eax, eax
+                                        ; test r10, r10
+                                        ; je >noleft
+                                        ; movzx edx, BYTE [r12 + r10 - 1]
+                                        ; movzx eax, BYTE [rcx + rdx]
+                                        ; noleft:
+                                        ; xor edx, edx
+                                        ; cmp r10, r13
+                                        ; jae >noright
+                                        ; movzx r8d, BYTE [r12 + r10]
+                                        ; movzx edx, BYTE [rcx + r8]
+                                        ; noright:
+                                        ; cmp eax, edx
+                                    );
+                                    if invert {
+                                        dynasm!(ops ; jne =>fail_lbl);
+                                    } else {
+                                        dynasm!(ops ; je =>fail_lbl);
+                                    }
+                                }
+                                &LookStep::DisjointLoop { t, min, max } => {
+                                    dynasm!(ops
+                                        ; lea r9, [=>tbl_labels[t]]
+                                        ; mov rax, r10
+                                    );
+                                    if max >= i32::MAX as u64 {
+                                        dynasm!(ops ; mov rcx, r13);
+                                    } else {
+                                        dynasm!(ops
+                                            ; mov rcx, r10
+                                            ; add rcx, max as i32
+                                            ; cmp rcx, r13
+                                            ; jbe >limok
+                                            ; mov rcx, r13
+                                            ; limok:
+                                        );
+                                    }
+                                    dynasm!(ops
+                                        ; lscan:
+                                        ; cmp rax, rcx
+                                        ; jae >lscandone
+                                        ; movzx edx, BYTE [r12 + rax]
+                                        ; cmp BYTE [r9 + rdx], 0
+                                        ; je >lscandone
+                                        ; add rax, 1
+                                        ; jmp <lscan
+                                        ; lscandone:
+                                    );
+                                    if min > 0 {
+                                        dynasm!(ops
+                                            ; mov rdx, r10
+                                            ; add rdx, min as i32
+                                            ; cmp rax, rdx
+                                            ; jb =>fail_lbl
+                                        );
+                                    }
+                                    dynasm!(ops ; mov r10, rax);
                                 }
                             }
                         }
@@ -1823,23 +2212,257 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
             }
         }
     }
-    dynasm!(ops
-        ; ->nomatch:
-        ; mov rax, -1
-        ; jmp ->fin
-        ; ->overflow:
-        ; mov rax, -2
-        ; ->fin:
-        ; pop r15
-        ; pop r14
-        ; pop r13
-        ; pop r12
-        ; pop rdi
-        ; pop rsi
-        ; pop rbp
-        ; pop rbx
-        ; ret
-    );
+    let scan_offset = if !matches!(scan_pred, ScanPred::None) {
+        let scan_next = ops.new_dynamic_label();
+        let scan_loop = ops.new_dynamic_label();
+        dynasm!(ops
+            ; ->nomatch:
+            ; cmp QWORD [rdi + 0x40], 0
+            ; jne =>scan_next
+            ; ->ret_nomatch:
+            ; mov rax, -1
+            ; jmp ->fin
+            ; ->overflow:
+            ; mov rax, -2
+            ; ->fin:
+            ; pop r15
+            ; pop r14
+            ; pop r13
+            ; pop r12
+            ; pop rdi
+            ; pop rsi
+            ; pop rbp
+            ; pop rbx
+            ; ret
+        );
+        let off = ops.offset();
+        dynasm!(ops
+            ; push rbx
+            ; push rbp
+            ; push rsi
+            ; push rdi
+            ; push r12
+            ; push r13
+            ; push r14
+            ; push r15
+            ; mov rdi, rcx
+            ; mov r12, [rdi + 0x00]
+            ; mov r13, [rdi + 0x08]
+            ; mov rbx, [rdi + 0x10]
+            ; mov rbp, [rdi + 0x18]
+            ; mov rsi, [rdi + 0x20]
+            ; mov r15, [rdi + 0x28]
+        );
+        // Preload SIMD needle constants into volatile xmm1..xmm3 ONCE for the
+        // entire scan (the regex body only ever touches xmm0).
+        match scan_pred {
+            ScanPred::Byte1(b0) => {
+                let s0 = u32::from_ne_bytes([b0, b0, b0, b0]) as i32;
+                dynasm!(ops
+                    ; mov eax, s0
+                    ; movd xmm1, eax
+                    ; pshufd xmm1, xmm1, 0
+                );
+            }
+            ScanPred::Byte2(b0, b1) => {
+                let s0 = u32::from_ne_bytes([b0, b0, b0, b0]) as i32;
+                let s1 = u32::from_ne_bytes([b1, b1, b1, b1]) as i32;
+                dynasm!(ops
+                    ; mov eax, s0
+                    ; movd xmm1, eax
+                    ; pshufd xmm1, xmm1, 0
+                    ; mov eax, s1
+                    ; movd xmm2, eax
+                    ; pshufd xmm2, xmm2, 0
+                );
+            }
+            ScanPred::Byte3(b0, b1, b2) => {
+                let s0 = u32::from_ne_bytes([b0, b0, b0, b0]) as i32;
+                let s1 = u32::from_ne_bytes([b1, b1, b1, b1]) as i32;
+                let s2 = u32::from_ne_bytes([b2, b2, b2, b2]) as i32;
+                dynasm!(ops
+                    ; mov eax, s0
+                    ; movd xmm1, eax
+                    ; pshufd xmm1, xmm1, 0
+                    ; mov eax, s1
+                    ; movd xmm2, eax
+                    ; pshufd xmm2, xmm2, 0
+                    ; mov eax, s2
+                    ; movd xmm3, eax
+                    ; pshufd xmm3, xmm3, 0
+                );
+            }
+            ScanPred::Arbitrary | ScanPred::Table(_) | ScanPred::None => {}
+        }
+        dynasm!(ops
+            ; jmp =>scan_loop
+            ; =>scan_next
+            ; mov rbx, [rdi + 0x10]
+            ; add rbx, 1
+            ; mov rax, [rdi + 0x30]
+            ; cmp rax, -1
+            ; je =>scan_loop
+            ; cmp rax, rbx
+            ; cmova rbx, rax
+            ; =>scan_loop
+        );
+        match scan_pred {
+            ScanPred::Arbitrary => {
+                dynasm!(ops
+                    ; cmp rbx, r13
+                    ; ja ->ret_nomatch
+                );
+            }
+            ScanPred::Byte1(b0) => {
+                dynasm!(ops
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; simd1:
+                    ; mov rax, r13
+                    ; sub rax, rbx
+                    ; cmp rax, 16
+                    ; jb >tail1
+                    ; movdqu xmm4, [r12 + rbx]
+                    ; pcmpeqb xmm4, xmm1
+                    ; pmovmskb eax, xmm4
+                    ; test eax, eax
+                    ; jnz >hit1
+                    ; add rbx, 16
+                    ; jmp <simd1
+                    ; hit1:
+                    ; bsf eax, eax
+                    ; add rbx, rax
+                    ; jmp >try_cand
+                    ; tail1:
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; cmp BYTE [r12 + rbx], b0 as i8
+                    ; je >try_cand
+                    ; add rbx, 1
+                    ; jmp <tail1
+                    ; try_cand:
+                );
+            }
+            ScanPred::Byte2(b0, b1) => {
+                dynasm!(ops
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; simd2:
+                    ; mov rax, r13
+                    ; sub rax, rbx
+                    ; cmp rax, 16
+                    ; jb >tail2
+                    ; movdqu xmm4, [r12 + rbx]
+                    ; movdqa xmm5, xmm4
+                    ; pcmpeqb xmm4, xmm1
+                    ; pcmpeqb xmm5, xmm2
+                    ; por xmm4, xmm5
+                    ; pmovmskb eax, xmm4
+                    ; test eax, eax
+                    ; jnz >hit2
+                    ; add rbx, 16
+                    ; jmp <simd2
+                    ; hit2:
+                    ; bsf eax, eax
+                    ; add rbx, rax
+                    ; jmp >try_cand
+                    ; tail2:
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; mov al, BYTE [r12 + rbx]
+                    ; cmp al, b0 as i8
+                    ; je >try_cand
+                    ; cmp al, b1 as i8
+                    ; je >try_cand
+                    ; add rbx, 1
+                    ; jmp <tail2
+                    ; try_cand:
+                );
+            }
+            ScanPred::Byte3(b0, b1, b2) => {
+                dynasm!(ops
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; simd3:
+                    ; mov rax, r13
+                    ; sub rax, rbx
+                    ; cmp rax, 16
+                    ; jb >tail3
+                    ; movdqu xmm4, [r12 + rbx]
+                    ; movdqa xmm5, xmm4
+                    ; movdqa xmm0, xmm4
+                    ; pcmpeqb xmm4, xmm1
+                    ; pcmpeqb xmm5, xmm2
+                    ; pcmpeqb xmm0, xmm3
+                    ; por xmm4, xmm5
+                    ; por xmm4, xmm0
+                    ; pmovmskb eax, xmm4
+                    ; test eax, eax
+                    ; jnz >hit3
+                    ; add rbx, 16
+                    ; jmp <simd3
+                    ; hit3:
+                    ; bsf eax, eax
+                    ; add rbx, rax
+                    ; jmp >try_cand
+                    ; tail3:
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; mov al, BYTE [r12 + rbx]
+                    ; cmp al, b0 as i8
+                    ; je >try_cand
+                    ; cmp al, b1 as i8
+                    ; je >try_cand
+                    ; cmp al, b2 as i8
+                    ; je >try_cand
+                    ; add rbx, 1
+                    ; jmp <tail3
+                    ; try_cand:
+                );
+            }
+            ScanPred::Table(t) => {
+                dynasm!(ops
+                    ; lea r8, [=>tbl_labels[t]]
+                    ; br_loop:
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; movzx eax, BYTE [r12 + rbx]
+                    ; cmp BYTE [r8 + rax], 0
+                    ; jne >try_cand
+                    ; add rbx, 1
+                    ; jmp <br_loop
+                    ; try_cand:
+                );
+            }
+            ScanPred::None => unreachable!(),
+        }
+        dynasm!(ops
+            ; mov [rdi + 0x10], rbx
+            ; mov QWORD [rdi + 0x30], -1
+            ; mov r14, rsi
+            ; jmp ->attempt_reset
+        );
+        Some(off)
+    } else {
+        dynasm!(ops
+            ; ->nomatch:
+            ; mov rax, -1
+            ; jmp ->fin
+            ; ->overflow:
+            ; mov rax, -2
+            ; ->fin:
+            ; pop r15
+            ; pop r14
+            ; pop r13
+            ; pop r12
+            ; pop rdi
+            ; pop rsi
+            ; pop rbp
+            ; pop rbx
+            ; ret
+        );
+        None
+    };
     // --- Data: the byte-class tables. ---
     for (i, tbl) in plan.tables.iter().enumerate() {
         dynasm!(ops ; =>tbl_labels[i]);
@@ -1854,10 +2477,14 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
             buf.ptr(dynasmrt::AssemblyOffset(0)),
         )
     };
+    let scan_entry = scan_offset.map(|off| unsafe {
+        core::mem::transmute::<*const u8, unsafe extern "win64" fn(*mut JitCtx) -> i64>(buf.ptr(off))
+    });
     COMPILED.fetch_add(1, Ordering::Relaxed);
     Some(JitCode {
         _buf: buf,
         entry,
+        scan_entry,
         groups: ngroups,
         loops: nloops,
         resets_groups,

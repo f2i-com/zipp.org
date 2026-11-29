@@ -928,6 +928,99 @@ impl Regex {
         .match_at(start)
     }
 
+    /// Zero-allocation first-match span for ASCII subjects when the caller does
+    /// not need capture groups (e.g. `capture_count() == 0`). Bypasses `Match`
+    /// and `BacktrackExecutor` construction for `AsciiFast`, `StartAnchored`,
+    /// `MultiLiteral`, `ByteSeq`, and compiled `rxjit` `scan_entry` patterns.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[inline]
+    pub fn find_first_ascii_range(&self, text: &str, start: usize, sticky: bool) -> Option<Range> {
+        use crate::insn::StartPredicate;
+        let bytes = text.as_bytes();
+        if start > bytes.len() {
+            return None;
+        }
+        if let Some(af) = &self.cr.ascii_fast {
+            return af.find_first(bytes, start, sticky);
+        }
+        let mut search_start = start;
+        if sticky {
+            if !self.cr.start_pred.matches_at(bytes, start) {
+                return None;
+            }
+            #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+            if let Some(code) = self.cr.rxjit.acquire_if_compiled() {
+                match crate::rxjit::run_attempt(code, bytes, start, |_, _, _| {}) {
+                    crate::rxjit::Outcome::Match { end, .. } => return Some(start..end),
+                    crate::rxjit::Outcome::NoMatch { .. } => return None,
+                    crate::rxjit::Outcome::Bail => {}
+                }
+            }
+            return self.match_at_ascii(text, start).map(|m| m.range);
+        }
+
+        match &self.cr.start_pred {
+            StartPredicate::StartAnchored => {
+                if start != 0 {
+                    return None;
+                }
+                #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+                if let Some(code) = self.cr.rxjit.acquire_if_compiled() {
+                    match crate::rxjit::run_attempt(code, bytes, 0, |_, _, _| {}) {
+                        crate::rxjit::Outcome::Match { end, .. } => return Some(0..end),
+                        crate::rxjit::Outcome::NoMatch { .. } => return None,
+                        crate::rxjit::Outcome::Bail => {}
+                    }
+                }
+            }
+            StartPredicate::StartAnchoredMultiLit(dfa) => {
+                if start != 0 || !dfa.matches_at(bytes, 0) {
+                    return None;
+                }
+                #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+                if let Some(code) = self.cr.rxjit.acquire_if_compiled() {
+                    match crate::rxjit::run_attempt(code, bytes, 0, |_, _, _| {}) {
+                        crate::rxjit::Outcome::Match { end, .. } => return Some(0..end),
+                        crate::rxjit::Outcome::NoMatch { .. } => return None,
+                        crate::rxjit::Outcome::Bail => {}
+                    }
+                }
+            }
+            StartPredicate::MultiLiteral(dfa) if self.cr.suffix_start.is_none() => {
+                let rel = dfa.find_first_start(&bytes[start..])?;
+                search_start = start + rel;
+            }
+            StartPredicate::ByteSeq(finder) if self.cr.suffix_start.is_none() => {
+                let rel = finder.find(&bytes[start..])?;
+                search_start = start + rel;
+            }
+            _ => {
+                #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+                if self.cr.suffix_start.is_none()
+                    && crate::rxjit::session_enabled()
+                    && !crate::classicalbacktrack::rxstats::enabled()
+                {
+                    if let Some(code) = self.cr.rxjit.acquire_if_compiled() {
+                        if code.has_scan_entry() {
+                            match crate::rxjit::run_scan_first(code, bytes, start) {
+                                crate::rxjit::ScanOutcome::Match { start: s, end: e } => {
+                                    return Some(s..e);
+                                }
+                                crate::rxjit::ScanOutcome::NoMatch => return None,
+                                crate::rxjit::ScanOutcome::BailAt(cand) => {
+                                    search_start = cand;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.find_from_ascii(text, search_start)
+            .next()
+            .map(|m| m.range)
+    }
+
     /// Metered form of [`Self::match_at_ascii`]; the usage report is the same
     /// one the limited iterators expose.
     #[cfg(feature = "bounded-backtracking")]

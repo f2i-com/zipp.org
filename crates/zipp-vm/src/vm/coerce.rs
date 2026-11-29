@@ -365,6 +365,11 @@ impl<'p> Vm<'p> {
         #[cfg(feature = "instrument")]
         self.instrument_preflight_heap_growth(grown.saturating_mul(std::mem::size_of::<Value>()))
             .map_err(|message| Thrown(message.into()))?;
+        #[cfg(not(feature = "safe-sandbox"))]
+        if out.capacity() == 0 && grown <= crate::heap::ARR_POOL_MAX_CAP {
+            *out = self.heap.take_arr_buf(grown);
+            return Ok(());
+        }
         out.try_reserve_exact(grown - out.len())
             .map_err(|_| Thrown::from_static("RangeError: array allocation failed"))
     }

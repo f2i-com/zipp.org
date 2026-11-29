@@ -338,12 +338,20 @@ fn unfold_interval(iv: Interval, unicode: bool, recv: &mut CodePointSet) {
 /// This is a linear search across all ranges.
 /// The result always contains c.
 pub fn unfold_char(c: u32) -> Vec<u32> {
+    if c < 0x80 {
+        return match c as u8 {
+            b'K' | b'k' => vec![u32::from(b'K'), u32::from(b'k'), 0x212A],
+            b'S' | b's' => vec![u32::from(b'S'), u32::from(b's'), 0x017F],
+            b'A'..=b'Z' => vec![c, c + 32],
+            b'a'..=b'z' => vec![c - 32, c],
+            _ => vec![c],
+        };
+    }
     let mut res = vec![c];
     let fcp = fold(c);
     if fcp != c {
         res.push(fcp);
     }
-    // TODO: optimize ASCII case.
     for tr in FOLDS.iter() {
         if !tr.transformed_to().contains(fcp) {
             continue;
@@ -362,6 +370,16 @@ pub fn unfold_char(c: u32) -> Vec<u32> {
 }
 
 pub(crate) fn unfold_uppercase_char(c: u32) -> Vec<u32> {
+    // Non-Unicode Canonicalize (ES 22.2.2.8.2 step 9) never maps a non-ASCII
+    // code point to an ASCII one, so ASCII equivalence classes are purely
+    // {upper, lower} for A-Z / a-z and {c} for all other ASCII bytes.
+    if c < 0x80 {
+        return match c as u8 {
+            b'A'..=b'Z' => vec![c, c + 32],
+            b'a'..=b'z' => vec![c - 32, c],
+            _ => vec![c],
+        };
+    }
     let mut res = vec![c];
     // Every step here goes through `fold_code_point`, never the raw table:
     // the equivalence class is the one Canonicalize induces, so U+017F stays

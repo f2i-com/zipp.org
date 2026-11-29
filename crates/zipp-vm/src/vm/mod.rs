@@ -3379,7 +3379,7 @@ pub struct Vm<'p> {
     /// from `arr_props`: the first operation that can change descriptors, key
     /// order, or extensibility moves the record there. Its Values are GC roots
     /// while the owning Array is live, just like an `arr_props` entry's values.
-    regexp_result_props: crate::slot_table::SlotTable<RegexpResultProps>,
+    regexp_result_props: crate::slot_table::SlotTable<RegexpResultProps, true>,
     /// Resizable ArrayBuffers: heap idx → maxByteLength. Presence marks a buffer
     /// as resizable (a side table avoids changing the ArrayBuffer heap variant).
     ab_max: rustc_hash::FxHashMap<u32, usize>,

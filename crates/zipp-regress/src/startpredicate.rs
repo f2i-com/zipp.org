@@ -4,10 +4,13 @@ use crate::codepointset;
 use crate::insn::StartPredicate;
 use crate::ir;
 use crate::ir::Node;
+use crate::unicode;
 use crate::util::{add_utf8_first_bytes_to_bitmap, utf8_first_byte};
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use memchr::memmem;
+#[cfg(feature = "std")]
+use std::sync::Arc;
 
 /// Check if a node is anchored to the start of the line/string.
 /// Returns true if the node begins with a StartOfLine anchor.
@@ -123,8 +126,44 @@ enum Pred {
     Always(AbstractStartPredicate),
 }
 
+/// Append case-sensitive literal bytes from `node` into `out`.
+/// Returns `true` iff the ENTIRE `node` was consumed (so following siblings
+/// in a `Cat` are immediately contiguous with `out`); returns `false` if we
+/// hit a non-literal node (partial prefix may still have been appended).
+fn coalesce_literal_bytes(node: &Node, out: &mut Vec<u8>) -> bool {
+    match node {
+        Node::Empty | Node::Anchor { .. } | Node::WordBoundary { .. } => true,
+        Node::LookaroundAssertion {
+            negate, backwards, ..
+        } => *backwards || *negate,
+        Node::ByteSequence(bv) => {
+            out.extend_from_slice(bv);
+            true
+        }
+        &Node::Char { c, icase: false } => {
+            if let Some(ch) = char::from_u32(c) {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                true
+            } else {
+                false
+            }
+        }
+        Node::CaptureGroup { contents, .. } => coalesce_literal_bytes(contents, out),
+        Node::Cat(children) => {
+            for ch in children {
+                if !coalesce_literal_bytes(ch, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Compute any start-predicate for a node.
-fn compute_start_predicate(n: &Node) -> Pred {
+fn compute_start_predicate(n: &Node, unicode_mode: bool) -> Pred {
     let arbitrary = Pred::Always(AbstractStartPredicate::Arbitrary);
     match n {
         Node::ByteSequence(bytevec) => {
@@ -163,43 +202,63 @@ fn compute_start_predicate(n: &Node) -> Pred {
                 arbitrary
             }
         }
-        Node::Char { icase: true, .. } => arbitrary,
+        &Node::Char { c, icase: true } => {
+            let unfolded = if unicode_mode {
+                unicode::unfold_char(c)
+            } else {
+                unicode::unfold_uppercase_char(c)
+            };
+            if unfolded.is_empty() {
+                arbitrary
+            } else {
+                let bytes = unfolded
+                    .iter()
+                    .map(|&u| utf8_first_byte(u))
+                    .collect::<Vec<_>>();
+                Pred::Always(AbstractStartPredicate::Set(Box::new(ByteBitmap::new(
+                    &bytes,
+                ))))
+            }
+        }
 
         // Walk Cat skipping zero-width nodes, merging optional prefixes with what follows,
-        // and coalescing adjacent literal Char / ByteSequence nodes into a longer sequence.
+        // and coalescing adjacent literal Char / ByteSequence / pure-literal CaptureGroup
+        // nodes into a longer sequence.
         Node::Cat(nodes) => {
             let mut acc: Option<AbstractStartPredicate> = None;
             let mut idx = 0usize;
             while idx < nodes.len() {
                 // Fast path: when no optional prefix precedes us, coalesce adjacent
-                // case-sensitive literal chars / byte sequences into one memmem needle.
+                // case-sensitive literal chars / byte sequences (looking through
+                // capture groups and zero-width assertions) into one memmem needle.
                 if acc.is_none() {
-                    let mut seq: Option<Vec<u8>> = None;
+                    let mut seq = Vec::new();
                     let mut j = idx;
                     while j < nodes.len() {
-                        match &nodes[j] {
-                            Node::ByteSequence(bv) if !bv.is_empty() => {
-                                seq.get_or_insert_with(Vec::new).extend_from_slice(bv);
-                                j += 1;
-                            }
-                            &Node::Char { c, icase: false } => {
-                                if let Some(ch) = char::from_u32(c) {
-                                    let mut buf = [0u8; 4];
-                                    seq.get_or_insert_with(Vec::new)
-                                        .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                                    j += 1;
-                                } else {
-                                    break;
+                        // Don't skip a leading positive lookahead before any bytes
+                        // have been collected so compute_start_predicate can inspect it.
+                        if seq.is_empty()
+                            && matches!(
+                                &nodes[j],
+                                Node::LookaroundAssertion {
+                                    negate: false,
+                                    backwards: false,
+                                    ..
                                 }
-                            }
-                            _ => break,
+                            )
+                        {
+                            break;
                         }
+                        if !coalesce_literal_bytes(&nodes[j], &mut seq) {
+                            break;
+                        }
+                        j += 1;
                     }
-                    if let Some(bytes) = seq {
-                        return Pred::Always(AbstractStartPredicate::Sequence(bytes));
+                    if !seq.is_empty() {
+                        return Pred::Always(AbstractStartPredicate::Sequence(seq));
                     }
                 }
-                match compute_start_predicate(&nodes[idx]) {
+                match compute_start_predicate(&nodes[idx], unicode_mode) {
                     Pred::Empty => {}
                     Pred::Optional(p) => {
                         acc = Some(match acc {
@@ -226,7 +285,7 @@ fn compute_start_predicate(n: &Node) -> Pred {
         Node::MatchAny | Node::MatchAnyExceptLineTerminator => arbitrary,
 
         // Capture groups delegate to their contents.
-        Node::CaptureGroup { contents, .. } => compute_start_predicate(contents),
+        Node::CaptureGroup { contents, .. } => compute_start_predicate(contents, unicode_mode),
 
         // Positive lookaheads constrain the bytes at the current position; other
         // lookarounds impose no byte predicate here.
@@ -235,7 +294,7 @@ fn compute_start_predicate(n: &Node) -> Pred {
             backwards: false,
             contents,
             ..
-        } => match compute_start_predicate(contents) {
+        } => match compute_start_predicate(contents, unicode_mode) {
             Pred::Always(p) => Pred::Always(p),
             _ => Pred::Empty,
         },
@@ -245,7 +304,7 @@ fn compute_start_predicate(n: &Node) -> Pred {
             if quant.max == Some(0) {
                 return Pred::Empty;
             }
-            match compute_start_predicate(loopee) {
+            match compute_start_predicate(loopee, unicode_mode) {
                 Pred::Empty => Pred::Empty,
                 Pred::Always(p) if quant.min == 0 => Pred::Optional(p),
                 Pred::Optional(p) => Pred::Optional(p),
@@ -254,7 +313,10 @@ fn compute_start_predicate(n: &Node) -> Pred {
         }
 
         // Disjunction of our two arms, preserving whether either arm can match empty.
-        Node::Alt(left, right) => match (compute_start_predicate(left), compute_start_predicate(right)) {
+        Node::Alt(left, right) => match (
+            compute_start_predicate(left, unicode_mode),
+            compute_start_predicate(right, unicode_mode),
+        ) {
             (Pred::Empty, Pred::Empty) => Pred::Empty,
             (Pred::Empty, Pred::Always(p) | Pred::Optional(p))
             | (Pred::Always(p) | Pred::Optional(p), Pred::Empty) => Pred::Optional(p),
@@ -481,16 +543,28 @@ pub fn unit_filter_for_re(re: &ir::Regex) -> Option<Box<UnitFilter>> {
 
 /// \return the start predicate for a Regex.
 pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
+    let unicode_mode = re.flags.unicode_mode();
     // Check if the regex is anchored to the start - if so, we can optimize
     // by avoiding string searching entirely. However, only do this when
     // multiline mode is disabled, since in multiline mode ^ can match
     // at the beginning of any line, not just the string start.
     if is_start_anchored(&re.node) && !re.flags.multiline {
+        if let Some(dfa) = crate::multilit::extract_multi_lit_dfa(&re.node, unicode_mode) {
+            return StartPredicate::StartAnchoredMultiLit(Arc::new(dfa));
+        }
         return StartPredicate::StartAnchored;
     }
 
-    match compute_start_predicate(&re.node) {
-        Pred::Always(p) => p.resolve_to_insn(),
+    match compute_start_predicate(&re.node, unicode_mode) {
+        Pred::Always(AbstractStartPredicate::Sequence(seq)) if seq.len() >= 2 => {
+            AbstractStartPredicate::Sequence(seq).resolve_to_insn()
+        }
+        Pred::Always(p) => {
+            if let Some(dfa) = crate::multilit::extract_multi_lit_dfa(&re.node, unicode_mode) {
+                return StartPredicate::MultiLiteral(Arc::new(dfa));
+            }
+            p.resolve_to_insn()
+        }
         Pred::Empty | Pred::Optional(_) => StartPredicate::Arbitrary,
     }
 }
