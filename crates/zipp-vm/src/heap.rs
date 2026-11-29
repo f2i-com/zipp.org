@@ -10981,7 +10981,11 @@ impl Heap {
         {
             self.versions_raw = self.versions.as_ptr() as u64;
             self.objs_raw = self.objs.as_ptr() as u64;
-            self.gen_raw = self.gen.as_ptr() as u64;
+            self.gen_raw = if self.nursery {
+                self.gen.as_ptr() as u64
+            } else {
+                0
+            };
         }
         #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
         {
@@ -11069,7 +11073,11 @@ impl Heap {
     fn recache_gen_raw(&mut self) {
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            self.gen_raw = self.gen.as_ptr() as u64;
+            self.gen_raw = if self.nursery {
+                self.gen.as_ptr() as u64
+            } else {
+                0
+            };
         }
     }
 

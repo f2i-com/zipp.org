@@ -15111,7 +15111,7 @@ impl SharedStubs {
         let o_arr_search = ops.offset();
         emit_arr_search_stub(&mut ops, l_arr_search);
         let o_arr_push = ops.offset();
-        emit_arr_push_stub(&mut ops, l_arr_push);
+        emit_arr_push_stub(&mut ops, l_arr_push, gen_lane);
         let o_arr_pop = ops.offset();
         emit_arr_pop_stub(&mut ops, l_arr_pop);
         let o_arr_at = ops.offset();
@@ -15612,6 +15612,7 @@ pub(crate) fn emit_arr_search_stub(
 pub(crate) fn emit_arr_push_stub(
     ops: &mut crate::codegen::X64Asm,
     stub: dynasmrt::DynamicLabel,
+    gen_lane: bool,
 ) {
     use crate::heap::{array_layout, GEN_OLD, GEN_STATE, GEN_VLOG};
     use crate::vm::host_api::{
@@ -15630,7 +15631,6 @@ pub(crate) fn emit_arr_push_stub(
         return;
     };
     let proto_ok = ops.new_dynamic_label();
-    let wb_ok = ops.new_dynamic_label();
     let decline = ops.new_dynamic_label();
     dynasm!(ops
         ; => stub
@@ -15676,23 +15676,30 @@ pub(crate) fn emit_arr_push_stub(
         ; jae => decline
         ; cmp rcx, i32::MAX
         ; jae => decline
-        // Nursery write barrier: only `GEN_OLD` (not `GEN_YOUNG` or already
-        // `GEN_DIRTY`) holding an unlogged `GEN_YOUNG` heap value declines.
-        ; mov r10, r8
-        ; shr r10, 48
-        ; cmp r10d, TAG_HEAP_HI as i32
-        ; jne => wb_ok
-        ; mov r10, [rdi + JIT_GEN_RAW_OFFSET as i32]
-        ; test r10, r10
-        ; jz => wb_ok
-        ; movzx eax, BYTE [r10 + rax]
-        ; and eax, GEN_STATE as i32
-        ; cmp eax, GEN_OLD as i32
-        ; jne => wb_ok
-        ; mov eax, r8d
-        ; test BYTE [r10 + rax], (GEN_STATE | GEN_VLOG) as i8
-        ; jz => decline
-        ; => wb_ok
+    );
+    if gen_lane {
+        let wb_ok = ops.new_dynamic_label();
+        dynasm!(ops
+            // Nursery write barrier: only `GEN_OLD` (not `GEN_YOUNG` or already
+            // `GEN_DIRTY`) holding an unlogged `GEN_YOUNG` heap value declines.
+            ; mov r10, r8
+            ; shr r10, 48
+            ; cmp r10d, TAG_HEAP_HI as i32
+            ; jne => wb_ok
+            ; mov r10, [rdi + JIT_GEN_RAW_OFFSET as i32]
+            ; test r10, r10
+            ; jz => wb_ok
+            ; movzx eax, BYTE [r10 + rax]
+            ; and eax, GEN_STATE as i32
+            ; cmp eax, GEN_OLD as i32
+            ; jne => wb_ok
+            ; mov eax, r8d
+            ; test BYTE [r10 + rax], (GEN_STATE | GEN_VLOG) as i8
+            ; jz => decline
+            ; => wb_ok
+        );
+    }
+    dynasm!(ops
         ; mov [r9 + rcx * 8], r8
         ; inc rcx
         ; mov [rdx + al.len_off], rcx

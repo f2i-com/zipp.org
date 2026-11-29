@@ -3738,6 +3738,11 @@ impl Em<'_> {
                 // the window's `dst` register.
                 let mut made: Vec<(DynamicLabel, u16)> = Vec::new();
                 let mut wrote_state_inline = false;
+                // When `arr_search_hit` is present, everything below runs ONLY
+                // on the miss branch and rejoins `=> hit` afterwards — any
+                // window stores below are conditional and MUST NOT mark
+                // `window_known` as unconditionally written for later GC polls!
+                let cond_fallback = arr_search_hit.is_some();
                 if pure_method {
                     if let CallLane::Method {
                         obj,
@@ -3749,9 +3754,22 @@ impl Em<'_> {
                         ..
                     } = lane
                     {
-                        self.ensure_window_reg(obj, obj_v);
-                        if let Some(a0) = args_v[0] {
-                            self.ensure_window_reg(arg_base, a0);
+                        if cond_fallback {
+                            if !self.window_known.contains(&(obj, obj_v)) {
+                                self.store_state_reg(obj, obj_v);
+                                self.invalidate_window_reg(obj);
+                            }
+                            if let Some(a0) = args_v[0] {
+                                if !self.window_known.contains(&(arg_base, a0)) {
+                                    self.store_state_reg(arg_base, a0);
+                                    self.invalidate_window_reg(arg_base);
+                                }
+                            }
+                        } else {
+                            self.ensure_window_reg(obj, obj_v);
+                            if let Some(a0) = args_v[0] {
+                                self.ensure_window_reg(arg_base, a0);
+                            }
                         }
                         if let Some(l) = self.method_intr(m, obj, arg_base, dst, ip) {
                             made.push((l, dst));
@@ -3778,7 +3796,11 @@ impl Em<'_> {
                         made.extend(self.cross_lanes(lane, ip, packed, argc, false));
                     }
                 } else {
-                    self.write_state(s);
+                    if cond_fallback {
+                        self.write_state_cond(s);
+                    } else {
+                        self.write_state(s);
+                    }
                     wrote_state_inline = true;
                     if let CallLane::Method {
                         obj,
@@ -3844,7 +3866,11 @@ impl Em<'_> {
                     self.invalidate_window_reg(dst);
                 } else {
                     if !wrote_state_inline {
-                        self.write_state(s);
+                        if cond_fallback {
+                            self.write_state_cond(s);
+                        } else {
+                            self.write_state(s);
+                        }
                     }
                     self.call_written(helper, ip, packed, argc);
                 }
