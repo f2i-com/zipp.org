@@ -1,0 +1,741 @@
+//! Tier O: the optimizing tier.
+//!
+//! Every other tier translates bytecode straight to machine code: Tier C
+//! keeps each value boxed in the VM register window, and only loop regions
+//! keep unboxed values in machine registers. Tier O builds an IR first: the
+//! function's control-flow graph in SSA form over the VM registers
+//! (`build`), with each value in one representation (an unboxed `f64`, an
+//! `i32`, a boolean or a NaN-boxed value), then allocates machine registers
+//! by linear scan (`alloc`) and emits x86-64 (`emit`).
+//!
+//! A body has Tier C's ABI (`extern "win64" fn(regs, *mut u32 bail, vm)`):
+//! it installs as the function's compiled body and cross entry, and the
+//! interpreter enters it wherever it enters Tier C's. Every speculation is a
+//! guard that carries a frame state: the bytecode position and, for each VM
+//! register live there, the SSA value it holds. A failed guard boxes those
+//! values into the register window and leaves through the bail word at that
+//! position, where the interpreter goes on exactly as after a Tier C bail.
+//! A body that deopts `DEOPT_LIMIT` times is evicted and its function never
+//! takes Tier O again (`Jit::note_opt_deopt`).
+//!
+//! First slice: Number arithmetic, comparisons, strict equality, bitwise
+//! ops, branches and loops, own-data property reads behind the receiver's
+//! shape (the interpreter cache's `PropShapePlan` pair), returns. On by
+//! default (`ZIPP_NO_OPT=1` turns it off); `ZIPP_OPT_DEOPT_EVERY=N` fails
+//! every Nth guard check for testing.
+
+mod alloc;
+mod build;
+mod emit;
+mod hoist;
+
+use rustc_hash::FxHashMap;
+
+use super::{ClassReadPlan, CrossCallPlan, FuncProto, JitFn, MathIntrinsicGuard, PropShapePlan};
+
+/// Inline constant-key shaped property read plan for a `GetIndex` site
+/// (`ownerDocument[MIME]`, `this[NEXT]`, etc.), gathered from `Vm::keyed_get_ic`.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyedGetPlan {
+    pub(crate) key_bits: u64,
+    pub(crate) key_idx: u32,
+    pub(crate) key_ver: u32,
+    pub(crate) ways: Vec<(u32, u32)>,
+}
+
+/// One inlinable callee's bytecode and cached feedback (`OptCallees::bodies`).
+pub(crate) struct OptCallee<'a> {
+    pub(crate) fid: u32,
+    pub(crate) proto: &'a FuncProto,
+    pub(crate) prop_shape: PropShapePlan,
+    pub(crate) const_strs: FxHashMap<u32, u64>,
+    pub(crate) poly: FxHashMap<usize, Vec<(u32, u32)>>,
+    /// Constant own-data primitive properties on `const_watched_objs` (`ip -> (oidx, ver, bits)`).
+    pub(crate) const_props: FxHashMap<usize, (u32, u32, u64)>,
+    /// Canonical VM-wide property key IDs indexed by `name_idx` in `proto.string_constants`.
+    pub(crate) prop_key_ids: Vec<u32>,
+    /// Constant-key shaped `GetIndex` plans for this callee (`ip -> KeyedGetPlan`).
+    pub(crate) keyed_get: FxHashMap<usize, KeyedGetPlan>,
+    /// Monomorphic `Call` / `CallWithThis` / `CallMethod` sites inside this callee
+    /// for depth-2 inlining (`ip -> Site`).
+    pub(crate) sites: FxHashMap<usize, build::Site>,
+}
+
+/// What the VM supplies for Tier O's inlining, from the caches.
+#[derive(Default)]
+pub(crate) struct OptCallees<'a> {
+    /// The bodies Tier O may inline, by function id, each with its own
+    /// property plan, rooted string constants, and polymorphic read ways.
+    pub(crate) bodies: FxHashMap<u32, OptCallee<'a>>,
+    /// The `GetProp` sites whose cache found a class getter
+    /// (`Vm::ic_class_getter_read`), by position.
+    pub(crate) getters: ClassReadPlan,
+    /// The class values `LoadClassValue` has while no class is evaluated
+    /// again (`Vm::class_value_fixed`), by class id, and the
+    /// `Vm::mi_class_epoch` that says so.
+    pub(crate) class_values: FxHashMap<u32, u64>,
+    /// For `SuperCtorFetch { home_class_id }`: `(home_heap_idx, parent_bits)`
+    /// for classes evaluated once (`Vm::class_value_fixed`, undecorated), valid
+    /// while `Vm::mi_class_epoch == class_epoch` (and `proto_of[home_heap_idx]`
+    /// checked live inline).
+    pub(crate) super_parents: FxHashMap<u32, (u32, u64)>,
+    pub(crate) class_epoch: u32,
+    /// The `GetProp` sites with no single-shape plan whose cache holds own
+    /// data properties of several shapes (`Vm::ic_own_data_ways`).
+    pub(crate) poly: FxHashMap<usize, Vec<(u32, u32)>>,
+    /// Constant own-data primitive properties on `const_watched_objs` for the
+    /// top-level function (`ip -> (oidx, ver, bits)`).
+    pub(crate) const_props: FxHashMap<usize, (u32, u32, u64)>,
+    /// Constant-key shaped `GetIndex` plans for the top-level function (`ip -> KeyedGetPlan`).
+    pub(crate) keyed_get: FxHashMap<usize, KeyedGetPlan>,
+    /// Constant-key shaped writable `SetIndex` plans for the top-level function (`ip -> KeyedGetPlan`).
+    pub(crate) keyed_set: FxHashMap<usize, KeyedGetPlan>,
+    /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
+    pub(crate) new_empty_colls: FxHashMap<usize, (u64, bool)>,
+    /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
+    pub(crate) super_ctors: FxHashMap<usize, &'static super::SuperCtorPlan>,
+}
+
+/// The call sites with one or more plain user-function callees: a `CallMethod`
+/// site's class method (the class-method lane's plan), else its own data
+/// method by shape, a `Call` site's single or polymorphic (up to 4) cross-call
+/// arms, and a `GetProp` site's class getter.
+pub(crate) fn plan_sites(
+    cross_plan: &CrossCallPlan,
+    class_read: &ClassReadPlan,
+    getters: &ClassReadPlan,
+) -> FxHashMap<usize, build::Site> {
+    let mut sites = FxHashMap::default();
+    for (&ip, lane) in getters {
+        sites.insert(
+            ip,
+            build::Site::ClassGetter {
+                recv_shape: lane.recv_shape,
+                class: lane.class,
+                ver: lane.ver,
+                epoch: lane.epoch,
+                fid: lane.fid,
+                value: lane.value,
+            },
+        );
+    }
+    for (&ip, lane) in class_read {
+        if sites.contains_key(&ip) {
+            continue;
+        }
+        sites.insert(
+            ip,
+            build::Site::ClassMethod {
+                recv_shape: lane.recv_shape,
+                class: lane.class,
+                ver: lane.ver,
+                epoch: lane.epoch,
+                fid: lane.fid,
+                value: lane.value,
+            },
+        );
+    }
+    for (&ip, site) in cross_plan {
+        if sites.contains_key(&ip) {
+            continue;
+        }
+        if let Some(m) = site.cross3m {
+            sites.insert(
+                ip,
+                build::Site::Method {
+                    shape: m.shape,
+                    slot: m.slot,
+                    fid: m.fid,
+                },
+            );
+        } else if !site.cross3.is_empty() && !site.class_getter && !site.class_method {
+            let mut fids = [0u32; build::MAX_POLY_INLINE_ARMS];
+            let mut len = 0usize;
+            for arm in site.cross3.iter() {
+                if !fids[..len].contains(&arm.fid) && len < build::MAX_POLY_INLINE_ARMS {
+                    fids[len] = arm.fid;
+                    len += 1;
+                }
+            }
+            if len == 1 {
+                sites.insert(ip, build::Site::Call { fid: fids[0] });
+            } else if len >= 2 {
+                sites.insert(
+                    ip,
+                    build::Site::PolyCall {
+                        fids,
+                        len: len as u8,
+                    },
+                );
+            }
+        }
+    }
+    sites
+}
+
+/// The callees `plan_sites` names, for the VM to supply (`OptCallees`).
+pub(crate) fn plan_callee_ids(cross_plan: &CrossCallPlan, class_read: &ClassReadPlan, getters: &ClassReadPlan) -> Vec<u32> {
+    let mut ids: Vec<u32> = Vec::new();
+    for s in plan_sites(cross_plan, class_read, getters).values() {
+        s.for_each_fid(|fid| ids.push(fid));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Depth-1 nested monomorphic call/method sites inside a callee (`OptCallee::sites`),
+/// excluding recursion (`self_fid` / `top_fid`) and polymorphic sites.
+pub(crate) fn plan_nested_sites(
+    proto: &FuncProto,
+    cross_plan: &CrossCallPlan,
+    class_read: &ClassReadPlan,
+    self_fid: u32,
+    top_fid: u32,
+) -> (FxHashMap<usize, build::Site>, Vec<u32>) {
+    use crate::bytecode::Instr;
+    let empty_getters = ClassReadPlan::default();
+    let planned = plan_sites(cross_plan, class_read, &empty_getters);
+    let mut sites = FxHashMap::default();
+    let mut sub_fids = Vec::new();
+    for (ip, site) in planned {
+        let Some(sub_fid) = site.single_fid() else {
+            continue;
+        };
+        if sub_fid == self_fid || sub_fid == top_fid {
+            continue;
+        }
+        let ok = match (proto.code.get(ip), site) {
+            (Some(Instr::Call { .. } | Instr::CallWithThis { .. }), build::Site::Call { .. }) => true,
+            (
+                Some(Instr::CallMethod { .. }),
+                build::Site::Method { .. } | build::Site::ClassMethod { .. },
+            ) => true,
+            _ => false,
+        };
+        if ok {
+            sites.insert(ip, site);
+            if !sub_fids.contains(&sub_fid) {
+                sub_fids.push(sub_fid);
+            }
+        }
+    }
+    (sites, sub_fids)
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT=1`: disable Tier O (functions stay on Tier C).
+    #[inline]
+    fn opt_enabled() = "ZIPP_NO_OPT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
+    /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
+    fn opt_ic_on() = "ZIPP_NO_OPT_IC"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_TIER_UP=1`: Tier O takes a function at its first compile,
+    /// with what eight interpreted calls taught the caches, instead of after
+    /// `TIER_UP_ENTRIES` entries of its Tier C body.
+    fn tier_up_on() = "ZIPP_NO_OPT_TIER_UP"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_D3=1`: disables direct Tier-O-to-Tier-O register calls
+    /// (`d3_fast_entry` and caller D3 probes), for same-binary A/B.
+    fn opt_d3_on() = "ZIPP_NO_OPT_D3"
+}
+
+/// `opt_d3_on`, for `build` and `emit`.
+#[inline]
+pub(crate) fn opt_d3_enabled() -> bool {
+    opt_d3_on()
+}
+
+/// `tier_up_on`, for `Jit::compile`.
+pub(crate) fn tier_up_enabled() -> bool {
+    tier_up_on()
+}
+
+/// Entries of a function's Tier C body before it asks for Tier O.
+pub(crate) const TIER_UP_ENTRIES: u32 = 256;
+
+/// Weight of one function entry relative to one loop back-edge in Tier C's
+/// `opt_tier_up` countdown (`TIER_UP_ENTRIES * TIER_UP_SCALE = 16,384`):
+/// loop-free functions tier up after the exact same 256 entries, while a
+/// single-entry hot loop tiers up after ~16K iterations with warm ICs.
+pub(crate) const TIER_UP_SCALE: u32 = 64;
+
+/// Runtime override for `TIER_UP_ENTRIES` (`ZIPP_OPT_TIER_UP=N`).
+pub(crate) fn tier_up_entries() -> u32 {
+    use std::sync::OnceLock;
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        crate::env_var("ZIPP_OPT_TIER_UP")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(TIER_UP_ENTRIES)
+    })
+}
+
+/// Whether Tier O would admit `proto` (`build::admits`): only then does its
+/// Tier C body count toward Tier O.
+pub(crate) fn admits(proto: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Option<&MathIntrinsicGuard>) -> bool {
+    build::admits(proto, const_strs, math)
+}
+
+/// `opt_ic_on`, for the compile that reserves the sites.
+pub(crate) fn opt_ic_enabled() -> bool {
+    opt_ic_on()
+}
+
+/// Whether the property op at `ip` keys its inline cache site by its
+/// receiver's identity (Tier C's ways) rather than by its shape (the
+/// direct form's shape ways): a receiver a captured or global binding holds
+/// is most often one object (a module's Map, a cache) of no shape the ways
+/// could key, any other most often one of many objects of a shape (fresh
+/// records a call makes). Read off the few ops before it; a guess either
+/// way stays exact, the other kind only misses.
+pub(crate) fn ic_identity_keyed(code: &[crate::bytecode::Instr], ip: usize) -> bool {
+    use crate::bytecode::Instr;
+    let obj = match code.get(ip) {
+        Some(&Instr::GetProp { obj, .. }) | Some(&Instr::SetProp { obj, .. }) => obj,
+        _ => return false,
+    };
+    for i in code[..ip].iter().rev().take(8) {
+        match *i {
+            Instr::UpvalGet { dst, .. } | Instr::LoadGlobal { dst, .. } if dst == obj => return true,
+            _ if super::fn_int::writes_reg(i) == Some(obj) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Deopts after which a Tier O body is evicted for good.
+pub(crate) const DEOPT_LIMIT: u32 = 64;
+
+/// `ZIPP_OPT_DEOPT_EVERY=N`: every Nth guard check deopts (0: off).
+pub(crate) fn stress_every() -> u32 {
+    use std::sync::OnceLock;
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        crate::env_var("ZIPP_OPT_DEOPT_EVERY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// `ZIPP_OPT_ONLY=3,7`: only these functions take Tier O (a diagnostic,
+/// to weigh one body at a time).
+fn only_fns() -> Option<&'static [u32]> {
+    use std::sync::OnceLock;
+    static ONLY: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    ONLY.get_or_init(|| {
+        let s = crate::env_var("ZIPP_OPT_ONLY").ok()?;
+        Some(s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+    })
+    .as_deref()
+}
+
+/// The stress countdown the emitted guards decrement (`stress_every`).
+pub(crate) static STRESS_COUNTDOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What a compile knows of the running VM.
+pub(crate) struct Env<'a> {
+    /// The function's string constants, rooted (`Vm::jit_build_const_strs`).
+    pub(crate) const_strs: &'a FxHashMap<u32, u64>,
+    /// The intrinsic `Math` and its methods.
+    pub(crate) math: Option<MathIntrinsicGuard>,
+    /// The nursery barrier may test generation bytes.
+    pub(crate) gen_lane: bool,
+    /// The body's number (`Func::body_gen`).
+    pub(crate) body_gen: u32,
+    /// The inline cache sites reserved for the body (`Func::ic_sites`).
+    pub(crate) ic_base: Option<u32>,
+    /// The sites earlier bodies deopted at (`OptFeedback::generic`).
+    pub(crate) generic: Option<&'a rustc_hash::FxHashSet<u32>>,
+    /// The helpers Tier C's emitted cross-call lanes call.
+    pub(crate) heap: super::HeapHelpers,
+    /// Canonical VM-wide property key IDs indexed by `name_idx`.
+    pub(crate) prop_key_ids: &'a [u32],
+    /// Tier C per-IP arithmetic type feedback (`ARITH_FB_DOUBLE` / `ARITH_FB_OTHER`).
+    pub(crate) arith_fb: Option<&'a [u8]>,
+    /// Statically proven plain closure / MakeFunc plans (`ReadyClosures`).
+    pub(crate) callable_make: &'a super::CallableMakePlan,
+    /// Constant enum-object switch jump-table plans keyed by chain start ip.
+    pub(crate) enum_switches: &'a FxHashMap<usize, super::EnumSwitchPlan>,
+    /// Global slots not directly routable at compile time, emitted via pure helpers.
+    pub(crate) slow_global_loads: &'a rustc_hash::FxHashSet<u32>,
+    /// VM-wide shared JIT helper stub addresses.
+    pub(crate) shared_stubs: super::proto_mem::SharedStubAddrs,
+    /// Validated `Vm::global_route_epoch` at compile time, guarded by D3 entries
+    /// that read direct globals.
+    pub(crate) route_epoch: u32,
+    /// Functions already compiled to Tier O and proven non-D3 (`d3_entry == 0`).
+    pub(crate) opt_non_d3: &'a rustc_hash::FxHashSet<u32>,
+}
+
+/// What a function's Tier O bodies learned by deopting.
+#[derive(Default)]
+pub(crate) struct OptFeedback {
+    /// Deopts of the current body.
+    deopts: u32,
+    /// Its deopt sites (`FrameState::why`).
+    sites: rustc_hash::FxHashSet<u32>,
+    /// The sites the next body builds without the speculation that failed:
+    /// a property read with its slow path, `+` as the whole operator, `===`
+    /// with the string compare, a call not inlined, parameters left boxed.
+    pub(crate) generic: rustc_hash::FxHashSet<u32>,
+    /// Bodies evicted so far.
+    rounds: u32,
+}
+
+/// Bodies a function may have evicted (each recompiled with what the last
+/// one learned) before it takes Tier C for good.
+const MAX_ROUNDS: u32 = 4;
+
+/// Slow property reads at one site before its function asks for a replan
+/// (`Jit::opt_slow_read_due`), and the replans a function may have.
+const SLOW_READS_REPLAN: u32 = 1024;
+const MAX_REPLANS: u8 = 2;
+
+/// `finally` routings a function's Tier O bodies may leave for before it
+/// takes Tier C (`Jit::note_opt_route_exit`).
+const ROUTE_EXITS_LIMIT: u32 = 64;
+
+/// Tier O's body for `proto`, or `None` when it admits none, the ips of
+/// the reads it built knowing nothing of their receivers, and the exact
+/// callee function IDs actually inlined into the body.
+#[cold]
+pub(crate) fn compile(
+    proto: &FuncProto,
+    func_id: u32,
+    prop_shape: &PropShapePlan,
+    cross_plan: &CrossCallPlan,
+    class_read: &ClassReadPlan,
+    callees: &OptCallees,
+    env: &Env,
+) -> Option<(JitFn, u64, rustc_hash::FxHashSet<u32>, Vec<u32>)> {
+    if stress_every() != 0 && STRESS_COUNTDOWN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        STRESS_COUNTDOWN.store(stress_every(), std::sync::atomic::Ordering::Relaxed);
+    }
+    let sites = plan_sites(cross_plan, class_read, &callees.getters);
+    let new_lanes: FxHashMap<usize, &'static super::NewLanePlan> =
+        cross_plan.iter().filter_map(|(&ip, s)| s.new_lane.map(|l| (ip, l))).collect();
+    let inputs = build::Inputs {
+        new_lanes: &new_lanes,
+        class_values: &callees.class_values,
+        super_parents: &callees.super_parents,
+        class_epoch: callees.class_epoch,
+        poly: &callees.poly,
+        const_props: &callees.const_props,
+        keyed_get: &callees.keyed_get,
+        keyed_set: &callees.keyed_set,
+        new_empty_colls: &callees.new_empty_colls,
+        super_ctors: &callees.super_ctors,
+        enum_switches: env.enum_switches,
+        slow_global_loads: env.slow_global_loads,
+        prop_shape,
+        sites: &sites,
+        callees: &callees.bodies,
+        const_strs: env.const_strs,
+        math: env.math,
+        generic: env.generic,
+        arith_fb: env.arith_fb,
+        plain_closures: &env.callable_make.plain_closures,
+        heap: &env.heap,
+        cross_plan,
+        class_read,
+        opt_non_d3: env.opt_non_d3,
+    };
+    let mut func = build::build(proto, func_id, &inputs)?;
+    hoist::optimize(&mut func);
+    func.gen_lane = env.gen_lane;
+    func.body_gen = env.body_gen;
+    func.route_epoch = env.route_epoch;
+    func.heap = Some(env.heap);
+    func.cross = cross_plan
+        .iter()
+        .filter(|(_, s)| !s.cross3.is_empty() || s.cross3m.is_some() || s.proto_read.is_some() || s.class_method)
+        .map(|(&ip, &s)| (ip as u32, s))
+        .collect();
+    func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
+    func.captured = proto
+        .code
+        .iter()
+        .enumerate()
+        .filter_map(|(ip, i)| match *i {
+            crate::bytecode::Instr::CallWithThis { callee, argc, .. } => {
+                super::inline::captured_builtin_lane(proto, ip, callee, argc, &env.heap).map(|l| (ip as u32, l))
+            }
+            _ => None,
+        })
+        .collect();
+    if let Some(base) = env.ic_base {
+        let mut k = base;
+        let direct_on = super::direct_ic_miss_enabled();
+        for (ip, i) in proto.code.iter().enumerate() {
+            match i {
+                crate::bytecode::Instr::GetProp { .. }
+                | crate::bytecode::Instr::SetProp { .. } => {
+                    let direct = direct_on && !ic_identity_keyed(&proto.code, ip);
+                    func.ic_sites.insert(ip as u32, (k, direct));
+                    k += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let alloc = alloc::allocate(&func, false);
+    let (f, d3_entry) = emit::emit(&func, &alloc, env.prop_key_ids, &env.shared_stubs)?;
+    // The reads built knowing nothing of their receivers: the ones a replan
+    // may build better (`Jit::opt_slow_read_due`).
+    let plain: rustc_hash::FxHashSet<u32> = func
+        .insts
+        .iter()
+        .filter_map(|i| match i.op {
+            build::Op::CallOut {
+                ip,
+                lane: build::CallLane::Prop { .. },
+                ..
+            } => Some(ip),
+            _ => None,
+        })
+        .collect();
+    if crate::jitlog_enabled() {
+        let d3_tag = if d3_entry != 0 {
+            if (d3_entry & 1) != 0 {
+                ", d3-mut".to_string()
+            } else {
+                ", d3".to_string()
+            }
+        } else {
+            format!(", no-d3({})", emit::d3_reject_reason(&func))
+        };
+        eprintln!(
+            "[jit] Tier O fn{func_id} compiled ({} ops, {} blocks, {} values, {} guards, {} spills, {} inlined{d3_tag})",
+            proto.code.len(),
+            func.blocks.len(),
+            func.insts.len(),
+            func.states.len(),
+            alloc.slots,
+            func.inlined,
+        );
+    }
+    Some((f, d3_entry, plain, func.inlined_callees))
+}
+
+impl super::Jit {
+    /// Whether `func_id` may take Tier O.
+    pub(crate) fn opt_may_compile(&self, func_id: u32) -> bool {
+        opt_enabled()
+            && self.meter.is_none()
+            && !self.opt_blacklist.contains(&func_id)
+            && only_fns().is_none_or(|only| only.contains(&func_id))
+    }
+
+    /// A Tier O body of `func_id` deopted, blaming site `why`
+    /// (`FrameState::why`): after `DEOPT_LIMIT` deopts the body is evicted
+    /// (parked, never freed under itself) and the function compiles again,
+    /// building every site that deopted without its speculation; after
+    /// `MAX_ROUNDS` bodies it takes Tier C. Under the stress switch every
+    /// guard deopts in turn, and nothing is evicted.
+    pub(crate) fn note_opt_deopt(&mut self, func_id: u32, why: u32, body_gen: u32) {
+        let every = stress_every();
+        if every != 0 {
+            STRESS_COUNTDOWN.store(every, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if !self.opt_body_current(func_id, body_gen) {
+            return;
+        }
+        let fb = self.opt_feedback.entry(func_id).or_default();
+        fb.deopts += 1;
+        fb.sites.insert(why);
+        if fb.deopts < DEOPT_LIMIT {
+            return;
+        }
+        fb.deopts = 0;
+        fb.rounds += 1;
+        let sites = std::mem::take(&mut fb.sites);
+        fb.generic.extend(sites.iter().copied());
+        // A second body that deopted as often learned too slowly site by
+        // site (a comparator's every compare met strings): every site.
+        if fb.rounds >= 2 {
+            fb.generic.insert(build::ALL_SITES);
+        }
+        let round = fb.rounds;
+        if round >= MAX_ROUNDS {
+            self.opt_blacklist.insert(func_id);
+        }
+        if crate::jitlog_enabled() && self.compiled.contains_key(&func_id) {
+            let mut s: Vec<u32> = sites.into_iter().collect();
+            s.sort_unstable();
+            eprintln!("[jit] Tier O fn{func_id} EVICTED ({DEOPT_LIMIT} deopts, round {round}, sites {s:?})");
+        }
+        self.evict_opt(func_id);
+    }
+
+    /// Whether `func_id`'s next compile is Tier O's: a function it may take,
+    /// once its Tier C body has asked (`opt_tier_up`).
+    pub(crate) fn opt_compiles_now(&self, func_id: u32) -> bool {
+        self.opt_may_compile(func_id) && (self.opt_ready.contains(&func_id) || !tier_up_enabled())
+    }
+
+    /// `func_id`'s Tier C body counted `TIER_UP_ENTRIES` entries: it is parked
+    /// (it may be the one running, which runs on) and the function's next
+    /// entry compiles it again, for Tier O this time, from the caches and
+    /// callee entries the Tier C body's runs filled.
+    pub(crate) fn opt_tier_up(&mut self, func_id: u32) {
+        if let Some(c) = self.opt_counters.get_mut(&func_id) {
+            // Clamp high so a still-running Tier C loop back-edge does not
+            // re-enter `jit_opt_tier_up` on every subsequent iteration.
+            **c = i32::MAX as u32;
+        }
+        if !self.opt_ready.insert(func_id) {
+            return;
+        }
+        let Some(f) = self.take_tier_c_body(func_id) else {
+            return;
+        };
+        if crate::jitlog_enabled() {
+            eprintln!("[jit] Tier C fn{func_id} tiers up ({TIER_UP_ENTRIES} entries)");
+        }
+        self.retired_fns.push(f);
+        let rearm = self.fn_threshold().saturating_sub(1);
+        self.set_count(func_id, rearm);
+        self.set_fn_state(func_id, super::FN_COLD);
+        self.clear_cross_entry(func_id);
+        if self.self_cache.is_some_and(|(id, _)| id == func_id) {
+            self.self_cache = None;
+        }
+    }
+
+    /// Count clean completions of a cold function's `MEM` OSR loop region.
+    /// Returns `true` on the 2nd completion so the caller can promote a hot
+    /// low-entry loop function (e.g. HTML tokenizer `parse()`) straight to
+    /// Tier O without waiting for `large_fn_threshold` (256) function entries.
+    pub(crate) fn note_mem_region_exit_for_opt(&mut self, func_id: u32) -> bool {
+        let n = self.opt_osr_runs.entry(func_id).or_insert(0);
+        if *n >= 2 {
+            return false;
+        }
+        *n += 1;
+        *n == 2
+    }
+
+    /// Arm a cold function whose `MEM` OSR region has warmed its ICs to compile
+    /// directly to Tier O on its next entry.
+    pub(crate) fn opt_tier_up_osr(&mut self, func_id: u32) {
+        if !self.opt_ready.insert(func_id) {
+            return;
+        }
+        if crate::jitlog_enabled() {
+            eprintln!("[jit] OSR MEM fn{func_id} promotes to Tier O");
+        }
+        let rearm = self.fn_threshold().saturating_sub(1);
+        self.set_count(func_id, rearm);
+    }
+
+    /// Whether body `body_gen` is `func_id`'s installed Tier O body, not a
+    /// parked one an array builtin still runs from the entry it took.
+    fn opt_body_current(&self, func_id: u32, body_gen: u32) -> bool {
+        self.opt_gen.get(&func_id) == Some(&body_gen)
+    }
+
+    /// The number the next Tier O body of any function takes.
+    pub(crate) fn opt_next_gen(&mut self) -> u32 {
+        self.opt_gen_next = self.opt_gen_next.wrapping_add(1);
+        self.opt_gen_next
+    }
+
+    /// Whether this is the first deopt Tier O makes at `(func_id, why)`,
+    /// for the log.
+    pub(crate) fn opt_first_deopt(&mut self, func_id: u32, why: u32) -> bool {
+        self.opt_deopt_logged.insert((func_id, why))
+    }
+
+    /// A Tier O body of `func_id` left for the interpreter to route a
+    /// `break` or a return through a `finally`, which Tier C does natively:
+    /// after `ROUTE_EXITS_LIMIT` such exits the function takes Tier C.
+    pub(crate) fn note_opt_route_exit(&mut self, func_id: u32, body_gen: u32) {
+        if !self.opt_body_current(func_id, body_gen) {
+            return;
+        }
+        let n = self.opt_route_exits.entry(func_id).or_insert(0);
+        *n += 1;
+        if *n < ROUTE_EXITS_LIMIT {
+            return;
+        }
+        self.opt_blacklist.insert(func_id);
+        if crate::jitlog_enabled() && self.opt_bodies.contains(&func_id) {
+            eprintln!("[jit] Tier O fn{func_id} EVICTED ({ROUTE_EXITS_LIMIT} finally routings)");
+        }
+        self.evict_opt(func_id);
+    }
+
+    /// Whether the `GetProp` at `(func_id, ip)` of a Tier O body has gone
+    /// through its slow helper `SLOW_READS_REPLAN` times since the last ask
+    /// (`vm::jit_opt_get_prop_slow`), with a replan still allowed.
+    pub(crate) fn opt_slow_read_due(&mut self, func_id: u32, ip: u32) -> bool {
+        // One lookup per read; the rest only at the count.
+        let n = self.opt_slow_reads.entry((func_id, ip)).or_insert(0);
+        *n += 1;
+        if *n < SLOW_READS_REPLAN {
+            return false;
+        }
+        *n = 0;
+        if self.opt_replans.get(&func_id).copied().unwrap_or(0) >= MAX_REPLANS {
+            return false;
+        }
+        // A read built with its shapes (a poly read's miss) would build alike.
+        if !self.opt_plain_reads.get(&func_id).is_some_and(|s| s.contains(&ip)) {
+            return false;
+        }
+        // A site made generic by its deopts reads slowly on purpose.
+        !self
+            .opt_feedback
+            .get(&func_id)
+            .is_some_and(|fb| fb.generic.contains(&ip) || fb.generic.contains(&build::ALL_SITES))
+    }
+
+    /// Compile `func_id` again from its caches as they are now: the
+    /// interpreter's cache knows the shapes of the read at `ip`, which the
+    /// body was compiled without (`MAX_REPLANS` per function).
+    pub(crate) fn opt_replan(&mut self, func_id: u32, ip: u32) {
+        *self.opt_replans.entry(func_id).or_insert(0) += 1;
+        if crate::jitlog_enabled() && self.compiled.contains_key(&func_id) {
+            eprintln!("[jit] Tier O fn{func_id} EVICTED (replan: read at ip {ip} now has shapes)");
+        }
+        self.evict_opt(func_id);
+    }
+
+    /// Park `func_id`'s Tier O body (never freed under itself) and re-arm
+    /// its counter so its next call compiles it again.
+    fn evict_opt(&mut self, func_id: u32) {
+        // A parked body still running may ask after another tier's took over.
+        if !self.opt_bodies.contains(&func_id) {
+            return;
+        }
+        let Some(f) = self.compiled.remove(&func_id) else {
+            return;
+        };
+        self.set_fn_entry(func_id, 0);
+        self.retired_fns.push(f);
+        self.opt_gen.remove(&func_id);
+        self.opt_inlined_callees.remove(&func_id);
+        self.opt_non_d3.remove(&func_id);
+        let rearm = self.fn_threshold().saturating_sub(1);
+        self.set_count(func_id, rearm);
+        self.set_fn_state(func_id, super::FN_COLD);
+        self.clear_cross_entry(func_id);
+        if self.self_cache.is_some_and(|(id, _)| id == func_id) {
+            self.self_cache = None;
+        }
+    }
+}

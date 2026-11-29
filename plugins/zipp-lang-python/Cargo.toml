@@ -1,0 +1,23 @@
+[package]
+name = "zipp-lang-python"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Python 3.13 dynamic language plugin for ZIPP (async/await, 23 stdlib modules, torch, native x86-64 JIT)."
+
+[workspace]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
+zipp-vm = { path = "../../crates/zipp-vm", default-features = false, features = ["jit", "python"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,95 @@
+[package]
+name = "zipp-wasm"
+version = "0.0.43"
+edition = "2021"
+license = "Apache-2.0"
+description = "WebAssembly embedding of the zipp JavaScript engine: a persistent VM a browser host can keep alive across re-entries."
+
+# Keep this package in a separate feature-resolution domain from the native
+# workspace. See the root workspace's `exclude` rationale.
+#
+# `rust/` is excluded for the same reason once more. Those crates are `no_std`
+# with `panic = "abort"` and their own profile; unifying features between a
+# freestanding SIMD kernel module and the engine embedding would mean neither
+# gets the settings it was measured with.
+[workspace]
+resolver = "2"
+exclude = ["rust"]
+
+[profile.release]
+# Integer-wrap bugs in VM bookkeeping should terminate the disposable Worker,
+# never silently become an index/limit bypass in the hardened artifact.
+overflow-checks = true
+panic = "abort"
+# MEASURED 2026-09-05 on tests/node/bench.cjs, the artifact post-processed as
+# shipped (wasm-opt -O3): fat LTO with one codegen unit runs the integer
+# arithmetic workloads 18-22% faster (arith-int 9.87 -> 7.67 ms, arith-mod
+# 12.44 -> 10.17) and is 280 KB smaller, for ~45 s more build time. The
+# interpreter's hot path spans zipp-vm, the regress fork and the allocator, so
+# cross-crate inlining is what pays; wasm-opt alone did not recover it. The
+# earlier codegen-units measurement (four units 1.8% smaller than one, no
+# throughput change) was made without LTO.
+#
+# Also measured: turning `overflow-checks` off on top of LTO gains nothing
+# the bench can see (arith-int 8.01 vs 7.67, within noise), so the hardening
+# stays.
+lto = "fat"
+codegen-units = 1
+
+# BigInt arithmetic is cold next to the engine's own code (the interpreter
+# never runs through it for Numbers), so the full variants build it for size,
+# as Lite builds everything. MEASURED 2026-11-04 on the javascript module:
+# num-bigint 85.7 -> 50.5 KB of code, the module 15.3 KB smaller raw and
+# 2.1 KB after Brotli; a BigInt-heavy section (64-256-bit add/mul/div/shift,
+# toString) runs 5-10% slower in it. Nothing outside BigInt changes.
+[profile.release.package.num-bigint]
+opt-level = "z"
+
+# Lite explicitly prioritizes download size. Full variants retain the measured
+# throughput-oriented release profile; the feature flag alone does not change it.
+[profile.lite]
+inherits = "release"
+opt-level = "z"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The engine, interpreter-only: the JIT tiers emit x86-64/ARM64 native code and
+# have no meaning on wasm (see zipp-vm's `jit` feature).
+zipp-vm = { path = "../zipp-vm", default-features = false, features = ["safe-sandbox", "meter-only", "wasm-no-fs-loader", "wasm-single-agent", "wasm-compact-regex"] }
+wasm-bindgen = "=0.2.126"
+# Keep the Function type/call bindings, but do not compile js-sys's
+# `unsafe-eval` constructors into the trusted host surface.
+js-sys = { version = "=0.3.103", default-features = false, features = ["std"] }
+console_error_panic_hook = "=0.1.7"
+
+# Several artifacts come out of this one crate. JavaScript is always present (the
+# engine IS the JavaScript VM, and the Python runtime is itself JavaScript the
+# engine compiles); `python` adds the Python parser and the lowering code,
+# which is the whole size difference, so it stays off the default artifact.
+# `typescript` adds the TypeScript grammar the same way.
+#
+#   JavaScript only (the shipped default): cargo build --release --target wasm32-unknown-unknown
+#   JavaScript + TypeScript:               cargo build --release --target wasm32-unknown-unknown --features typescript
+#   JavaScript + Python:                   cargo build --release --target wasm32-unknown-unknown --features python
+#
+# `build-variants.sh` builds selected variants and prints sizes, including Lite.
+[features]
+default = []
+# ZIPP Lite: JavaScript core without Intl, Temporal, Python or Torch.
+lite = ["zipp-vm/wasm-lite"]
+# `Engine.initSource(source, "typescript")`: TypeScript, its types read and
+# dropped (the `javascript-typescript` artifact).
+typescript = ["zipp-vm/typescript"]
+# `Engine.initSource(source, "python")`: the experimental Python-subset
+# frontend (docs/python/FRONTEND.md).
+python = ["zipp-vm/python"]
+python-js-interop = ["python", "zipp-vm/python-js-interop"]
+# The Python frontend without the torch package (the `python` artifact): a
+# host adds torch at run time with zipp_torch.wasm (`addPythonPackage`).
+python-base = ["python", "zipp-vm/python-no-torch"]
+# `Engine.initSource(source, "php")`: the PHP 8.x frontend (`lang/php`).
+php = ["zipp-vm/php"]
+# `Engine.initSource(source, "rust")`: the Rust frontend (`lang/rust`).
+rust = ["zipp-vm/rust"]

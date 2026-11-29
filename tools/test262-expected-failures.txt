@@ -1,0 +1,9 @@
+# Expected failures of the pinned Test262 corpus (tc39/test262
+# 2e58f87d8350ad51224617a041c6e041d52f8444, test/ including staging, without
+# intl402). Each entry still RUNS; `run_test262.py --expected-failures` fails on
+# any other failure, on an entry that passes, and on a skip.
+#
+# Superseded ES2017 expectation (tc39/test262 issue 5113): the test's final
+# assertion is ES2017 wording that ES2018 deleted; current Node fails it too.
+# Local regression tests cover the current semantics.
+annexB/language/function-code/block-decl-func-skip-arguments.js [sloppy]

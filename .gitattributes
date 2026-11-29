@@ -1,0 +1,49 @@
+*.sh text eol=lf
+docs/validation/*.patch text eol=lf
+bench/pgo-training/** text eol=lf
+
+# The Python frontend's library and runtime, and the embedding's JavaScript
+# preamble, are compiled into the engine as text. A CRLF checkout puts one
+# carriage return per source line into every artifact built from it (60 KB in
+# the complete WebAssembly module), so a Windows build was larger than the
+# Linux release build of the same commit and embedded different text.
+crates/zipp-vm/src/lang/python/lib/** text eol=lf
+crates/zipp-vm/src/lang/python/runtime/** text eol=lf
+crates/zipp-wasm/src/preamble.js text eol=lf
+# The embed-kit loader is copied byte for byte into the hash-pinned served
+# sandbox asset; keep its checkout bytes stable across Windows and Linux.
+crates/zipp-wasm/embed-kit/zipp.mjs text eol=lf
+
+# The WASM engine pairs are hash-checked against their manifests; never convert line endings.
+landing/public/playground-runtime/** -text
+landing/public/wasm/** -text
+
+# Model-plugin Python sources are hashed byte for byte by their plugin.json, and
+# each model.json pins that manifest again, so a CRLF checkout would make every
+# bundled fixture refuse to load. Keep this tree LF, and the checkpoints exact.
+crates/zipp-wasm/model-plugins/** text eol=lf
+crates/zipp-wasm/model-plugins/**/*.safetensors -text
+
+# Compiled WebAssembly: build output of crates/zipp-wasm/rust, committed the way
+# gpu-lab/wasm/kernels.wasm always has been. A line-ending conversion silently
+# corrupts the module, and the rule above would otherwise claim the ones under
+# model-plugins. The wasm-bindgen .js and .d.ts beside them are text and stay
+# text, so they still diff.
+crates/zipp-wasm/**/*.wasm -text
+
+# Reference logit vectors: raw little-endian float32, checked against a stored
+# sha256. Bytes that happen to be 0x0D 0x0A are data, so these must never be
+# line-ending converted -- the digest would fail on the first Windows checkout
+# and it would look like the model had changed.
+*.f32 binary
+
+# A GGUF is a container of packed blocks and f16 scales. Bytes that happen to be
+# 0x0D 0x0A are data, and this repository sets `text` on everything by default.
+*.gguf binary
+
+# Pickles and checkpoints are bytes: a protocol-0 pickle is ASCII, and
+# line-ending conversion on checkout would corrupt it.
+*.pkl binary
+*.pt binary
+# Brotli-compressed engines (.wasm.br).
+*.br binary

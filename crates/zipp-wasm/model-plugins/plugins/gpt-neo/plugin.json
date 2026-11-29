@@ -1,0 +1,32 @@
+{
+  "format": "zipp.python-model-plugin",
+  "version": 1,
+  "id": "org.zipp.gpt-neo",
+  "plugin_version": "0.1.0",
+  "entry": "architecture",
+  "capabilities": [
+    "graph-v2"
+  ],
+  "checkpoint_format": "hf.gpt-neo-v1",
+  "tokenizer_formats": [
+    "gpt2-byte-bpe-v1"
+  ],
+  "native": {
+    "config": "config.json",
+    "assets": {
+      "vocab": {
+        "path": "vocab.json",
+        "form": "json-pairs"
+      },
+      "merges": {
+        "path": "merges.txt",
+        "form": "lines"
+      }
+    }
+  },
+  "sources": {
+    "architecture.py": "9cc836522638da00823d20f310245a92052d3cb423f8a0faad1be987b779a3d7",
+    "graph.py": "ad0035d455e59cf794e502785bc5c318966b160eebf41cdb734351afa4d35cff",
+    "tokenizer.py": "b5c62f3249196aa70f6cecb586221195a3f0f1c08e5f77786957697946e51485"
+  }
+}

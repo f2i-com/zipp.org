@@ -1,0 +1,35 @@
+[package]
+name = "zipp-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-lean ZIPP command-line runtime with dynamic language plugin loading."
+
+[[bin]]
+name = "zipp"
+path = "src/main.rs"
+
+[dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+libmimalloc-sys = { version = "0.1.49", default-features = false }
+# Core lean ECMAScript VM + JIT + C-ABI plugin host.
+# Deliberately excludes `instrument` (avoids compiling a 3rd monomorphized copy
+# of the 7,376-line dispatch loop into the core binary), Python, PHP, Rust,
+# TypeScript, Node polyfills, WebAssembly (`wasmi`), and GPU (`wgpu`).
+zipp-vm = { path = "../zipp-vm" }
+zipp-plugin-api = { path = "../zipp-plugin-api" }
+
+[features]
+default = []
+# Optional static bundling features (for all-in-one single-file builds when desired).
+static-typescript = ["zipp-vm/typescript"]
+static-python = ["zipp-vm/python"]
+static-php = ["zipp-vm/php"]
+static-rust = ["zipp-vm/rust"]
+static-node = ["zipp-vm/node"]
+static-webassembly = ["zipp-vm/webassembly"]
+dev-switches = ["zipp-vm/dev-switches"]
+secure-allocator = ["mimalloc/secure"]
+
+[build-dependencies]
+sha2 = "0.11.0"

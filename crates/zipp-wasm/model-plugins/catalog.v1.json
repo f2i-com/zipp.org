@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "plugins": [
+    {
+      "id": "org.zipp.tiny-causal",
+      "version": "0.2.0",
+      "manifest": "plugins/tiny-causal/plugin.json",
+      "sha256": "845441475c74ef6dd20f9ec13f23b077ebaa69ec80fe41462de76d7f3624ec2f",
+      "checkpoint_format": "zipp.tiny-causal-v1",
+      "tokenizer_formats": [
+        "character-v1"
+      ]
+    },
+    {
+      "id": "org.zipp.bigram",
+      "version": "0.2.0",
+      "manifest": "plugins/bigram/plugin.json",
+      "sha256": "131f321bcbd7eab9a1d55bc9f33c0b6529b479c30d5e42c672d40d814d9c4ef6",
+      "checkpoint_format": "zipp.bigram-v1",
+      "tokenizer_formats": [
+        "character-v1"
+      ]
+    },
+    {
+      "id": "org.zipp.gpt-neo",
+      "version": "0.1.0",
+      "manifest": "plugins/gpt-neo/plugin.json",
+      "sha256": "8b8b8e379dfce06cebc3a1fa189fa0c3b949d44d3b93cee6820e17bcd35679dc",
+      "checkpoint_format": "hf.gpt-neo-v1",
+      "tokenizer_formats": [
+        "gpt2-byte-bpe-v1"
+      ]
+    },
+    {
+      "id": "org.zipp.qwen3",
+      "version": "0.1.0",
+      "manifest": "plugins/qwen3/plugin.json",
+      "sha256": "8fcb3381e7380e4951206506f8bee3d436e711905ee07983a10e33478bcd5d75",
+      "checkpoint_format": "gguf.qwen3-v1",
+      "tokenizer_formats": [
+        "qwen2-byte-bpe-v1"
+      ]
+    }
+  ]
+}

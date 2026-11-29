@@ -1,0 +1,510 @@
+//! `zipp` — ultra-lean, modular, plugin-extensible polyglot VM CLI.
+//!
+//! Core binary ships ONLY the ECMAScript ES2025 VM + native JIT + C-ABI plugin
+//! loader. Additional languages (`ts`, `py`, `php`, `rs`, `lua`, or any custom
+//! language) and runtime capabilities (`node`, `wasm`, `gpu`) load dynamically
+//! on demand from `plugins/`.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+mod plugins;
+
+/// mimalloc global allocator with plain-entry fast path for <=8-byte alignment
+/// and large-block reporting to the GC.
+struct ReportingAlloc;
+
+#[global_allocator]
+static GLOBAL: ReportingAlloc = ReportingAlloc;
+
+const PLAIN_ALIGN: usize = 8;
+
+unsafe impl std::alloc::GlobalAlloc for ReportingAlloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = if layout.align() <= PLAIN_ALIGN {
+            unsafe { libmimalloc_sys::mi_malloc(layout.size()) as *mut u8 }
+        } else {
+            unsafe { mimalloc::MiMalloc.alloc(layout) }
+        };
+        if layout.size() >= zipp_vm::LARGE_BLOCK_BYTES && !p.is_null() {
+            zipp_vm::note_large_block(0, layout.size());
+        }
+        p
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = if layout.align() <= PLAIN_ALIGN {
+            unsafe { libmimalloc_sys::mi_zalloc(layout.size()) as *mut u8 }
+        } else {
+            unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+        };
+        if layout.size() >= zipp_vm::LARGE_BLOCK_BYTES && !p.is_null() {
+            zipp_vm::note_large_block(0, layout.size());
+        }
+        p
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        if layout.size() >= zipp_vm::LARGE_BLOCK_BYTES {
+            zipp_vm::note_large_block(layout.size(), 0);
+        }
+        unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(
+        &self,
+        ptr: *mut u8,
+        layout: std::alloc::Layout,
+        new_size: usize,
+    ) -> *mut u8 {
+        let p = if layout.align() <= PLAIN_ALIGN {
+            unsafe { libmimalloc_sys::mi_realloc(ptr.cast(), new_size) as *mut u8 }
+        } else {
+            unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+        };
+        if (layout.size() >= zipp_vm::LARGE_BLOCK_BYTES || new_size >= zipp_vm::LARGE_BLOCK_BYTES)
+            && !p.is_null()
+        {
+            zipp_vm::note_large_block(layout.size(), new_size);
+        }
+        p
+    }
+}
+
+static REQUESTED_EXIT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+static NODE_RUNTIME_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn request_exit(status: u8) {
+    let _ = REQUESTED_EXIT.set(status);
+}
+
+/// Enable Node.js globals + npm ESM/CJS resolution for file runs (disabled
+/// automatically when `ZIPP_NO_NODE=1` or when a Test262 harness is supplied).
+pub(crate) fn enable_node_runtime(path: &str, program_args: &[String]) {
+    if NODE_RUNTIME_SET.swap(true, std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("ZIPP_NO_NODE").is_some_and(|v| v != "0")
+    {
+        return;
+    }
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "zipp".into());
+    let script = std::path::absolute(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    let mut argv = vec![exe, script];
+    argv.extend(program_args.iter().cloned());
+    zipp_vm::set_node_runtime(true, argv);
+    zipp_vm::set_node_live_output(true);
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    zipp_vm::set_unhandled_rejections_fatal(true);
+
+    let stats = std::env::var_os("ZIPP_SHAPESTATS").is_some();
+    let bstats = std::env::var_os("ZIPP_BUILTINSTATS").is_some();
+    let istats = std::env::var_os("ZIPP_INTERPSTATS").is_some();
+
+    #[cfg(windows)]
+    let (r, shape) = {
+        zipp_vm::set_native_stack_bytes(256 * 1024 * 1024);
+        (run(&args), stats.then(zipp_vm::shape_stats))
+    };
+
+    #[cfg(not(windows))]
+    let (r, shape) = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            zipp_vm::set_native_stack_bytes(256 * 1024 * 1024);
+            (run(&args), stats.then(zipp_vm::shape_stats))
+        })
+        .expect("spawn zipp worker thread")
+        .join()
+        .expect("zipp worker thread panicked");
+
+    if let Some((n, mx, tot)) = shape {
+        eprintln!("[shape] nodes={n} max_fanout={mx} edges={tot}");
+    }
+    if std::env::var_os("ZIPP_PROF").is_some() {
+        let (rows, total) = zipp_vm::prof_stats();
+        eprintln!("[prof] {total} samples @200us");
+        for (name, n, pct) in &rows {
+            eprintln!("[prof] {n:>8}  {pct:>5.1}%  {name}");
+        }
+    }
+    if std::env::var_os("ZIPP_PROF_PC").is_some() {
+        let (rows, total) = zipp_vm::prof_pc_stats();
+        eprintln!("[profpc] {total} instruction-pointer samples");
+        let shown = std::env::var("ZIPP_PROF_PC_ROWS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(25);
+        for (name, n, pct) in rows.iter().take(shown) {
+            eprintln!("[profpc] {n:>8}  {pct:>5.1}%  {name}");
+        }
+    }
+    if std::env::var_os("ZIPP_GCSTATS").is_some() {
+        let (c, r, t, sw, re, slots, live, swept) = zipp_vm::gc_stats();
+        eprintln!(
+            "[gc] {c} collections  roots {r:.1}ms  trace {t:.1}ms  sweep {sw:.1}ms  retain {re:.1}ms  (total {:.1}ms)",
+            r + t + sw + re
+        );
+        eprintln!("[gc] avg slots/collection {slots}  avg live {live}  total swept {swept}");
+        let (minors, majors, mn_ms, mj_ms, swept_young, floated_swept, dirty_peak, peak) =
+            zipp_vm::gc_nursery_stats();
+        let (budget_last, budget_peak) = zipp_vm::gc_young_budget_stats();
+        eprintln!(
+            "[gc-nursery] minors {minors} ({mn_ms:.1}ms)  majors {majors} ({mj_ms:.1}ms)  swept-young {swept_young}  dirty peak {dirty_peak} swept-at-major {floated_swept}  peak slots {peak}  budget {budget_last} (peak {budget_peak})"
+        );
+    }
+    if bstats {
+        let rows = zipp_vm::builtin_stats();
+        let total: u64 = rows.iter().map(|(_, _, c)| *c).sum();
+        eprintln!("[builtin] {} distinct pairs, {total} calls", rows.len());
+        for (kind, name, calls) in rows.iter().take(30) {
+            let pct = if total == 0 {
+                0.0
+            } else {
+                *calls as f64 * 100.0 / total as f64
+            };
+            eprintln!("[builtin] {calls:>10}  {pct:>5.1}%  {kind}.{name}");
+        }
+    }
+    if istats {
+        let rows = zipp_vm::interp_stats();
+        let (entries, resumes) = rows
+            .iter()
+            .fold((0u64, 0u64), |(e, r), row| (e + row.2, r + row.3));
+        eprintln!(
+            "[interp] {} functions: {entries} entries, {resumes} resumes",
+            rows.len()
+        );
+        for (id, name, e, r) in rows.iter().take(25) {
+            let shown = if name.is_empty() {
+                "<anonymous>"
+            } else {
+                name.as_str()
+            };
+            eprintln!("[interp] {e:>10} entries {r:>10} resumes  fn{id} {shown}");
+        }
+    }
+
+    match r {
+        Ok(()) => REQUESTED_EXIT.get().map_or_else(
+            || match zipp_vm::node_exit_code() {
+                0 => ExitCode::SUCCESS,
+                code => ExitCode::from(code as u8),
+            },
+            |&status| ExitCode::from(status),
+        ),
+        Err(e) => {
+            eprintln!("zipp: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn emit(outcome: zipp_vm::Outcome) -> Result<(), String> {
+    for line in &outcome.output {
+        println!("{line}");
+    }
+    for line in &outcome.errput {
+        eprintln!("{line}");
+    }
+    match outcome.error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn code_cache_dir() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("ZIPP_CACHE_DIR") {
+        return if v.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(v))
+        };
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .map(|d| PathBuf::from(d).join("zipp").join("cache"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".cache").join("zipp"))
+        })
+}
+
+fn run_js_file(path: &str, harness: Option<&str>, pgo_training: bool) -> Result<(), String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+    let base_dir = Path::new(path).parent().map(|p| {
+        if p.as_os_str().is_empty() {
+            Path::new(".").to_path_buf()
+        } else {
+            p.to_path_buf()
+        }
+    });
+    match harness {
+        None if pgo_training => emit(zipp_vm::run_for_pgo_training(&src, base_dir)?),
+        None => {
+            enable_node_runtime(path, &[]);
+            let name = std::path::absolute(path).unwrap_or_else(|_| path.into());
+            let name = name.to_string_lossy();
+            zipp_vm::set_code_cache(code_cache_dir());
+            emit(zipp_vm::run_file_then_exit(&src, base_dir, &name)?)
+        }
+        Some(_) if pgo_training => Err("--pgo-training does not accept a harness prelude".into()),
+        Some(h) => {
+            let hsrc =
+                std::fs::read_to_string(h).map_err(|e| format!("cannot read harness '{h}': {e}"))?;
+            emit(zipp_vm::run_with_harness(&src, &hsrc, base_dir)?)
+        }
+    }
+}
+
+fn run_sandbox_delegate(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate zipp binary: {e}"))?;
+    let name = if cfg!(windows) {
+        "zipp-sandbox.exe"
+    } else {
+        "zipp-sandbox"
+    };
+    let candidate = exe
+        .parent()
+        .map(|d| d.join(name))
+        .unwrap_or_else(|| PathBuf::from(name));
+    let bin = if candidate.is_file() {
+        candidate
+    } else {
+        PathBuf::from(name)
+    };
+    let status = std::process::Command::new(&bin)
+        .args(args)
+        .status()
+        .map_err(|e| {
+            format!(
+                "cannot launch hardened sandbox runner `{}`: {e} (build crates/zipp-sandbox)",
+                bin.display()
+            )
+        })?;
+    if !status.success() {
+        request_exit(status.code().unwrap_or(1) as u8);
+    }
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        print_help();
+        return Ok(());
+    };
+    let rest = &args[1..];
+
+    match first {
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "-V" | "--version" => {
+            print_version(rest.first().map(String::as_str) == Some("--json"));
+            Ok(())
+        }
+        "plugin" | "plugins" => plugins::handle_plugin_cmd(rest),
+        "sandbox" => run_sandbox_delegate(rest),
+        "js" | "js-vm" => {
+            if rest.first().map(String::as_str) == Some("--sandbox") {
+                return run_sandbox_delegate(&rest[1..]);
+            }
+            let mut path = None;
+            let mut pgo_training = false;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx].as_str() {
+                    "--script-goal" => zipp_vm::set_pure_script_goal(true),
+                    "--pgo-training" => pgo_training = true,
+                    other => {
+                        path = Some(other);
+                        idx += 1;
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+            let path = path.ok_or("usage: zipp js [--script-goal] <file.js> [harness.js]")?;
+            let harness = rest.get(idx).map(String::as_str);
+            run_js_file(path, harness, pgo_training)
+        }
+        "mjs" => {
+            let path = rest.first().ok_or("usage: zipp mjs <file.mjs> [harness.js]")?;
+            let harness = rest.get(1).map(String::as_str);
+            if harness.is_none() {
+                enable_node_runtime(path, &[]);
+            }
+            emit(zipp_vm::run_module_file(Path::new(path), harness)?)
+        }
+        "bc" => {
+            let mut path = None;
+            let mut module = false;
+            for a in rest {
+                match a.as_str() {
+                    "--module" => module = true,
+                    other => path = Some(other),
+                }
+            }
+            let path = path.ok_or("usage: zipp bc <file.js> [--module]")?;
+            let src =
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            println!("{}", zipp_vm::compile_to_text(&src, module)?);
+            Ok(())
+        }
+        "ast" => {
+            let mut path = None;
+            let mut module = false;
+            for a in rest {
+                match a.as_str() {
+                    "--module" => module = true,
+                    other => path = Some(other),
+                }
+            }
+            let path = path.ok_or("usage: zipp ast <file.js> [--module]")?;
+            let src =
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            println!("{}", zipp_vm::parse_to_text(&src, module)?);
+            Ok(())
+        }
+        "run" => {
+            let mut lang: Option<String> = None;
+            let mut idx = 0;
+            while idx < rest.len() {
+                let a = rest[idx].as_str();
+                if let Some(v) = a.strip_prefix("--lang=") {
+                    lang = Some(v.to_owned());
+                    idx += 1;
+                } else if a == "--lang" {
+                    let v = rest
+                        .get(idx + 1)
+                        .ok_or("usage: zipp run [--lang=<name>] <file> [args...]")?;
+                    lang = Some(v.clone());
+                    idx += 2;
+                } else {
+                    break;
+                }
+            }
+            let file = rest
+                .get(idx)
+                .ok_or("usage: zipp run [--lang=<name>] <file> [args...]")?;
+            let extra = &rest[idx + 1..];
+            dispatch_file(lang.as_deref(), file, extra)
+        }
+        // Known language/runtime plugin commands — lazily load ONLY the requested plugin DLL!
+        "ts" | "typescript" | "py" | "python" | "php" | "rs" | "rust" | "lua" | "node" | "nodejs" => {
+            plugins::run_plugin_by_name(first, rest)
+        }
+        other => {
+            // If `other` is an existing file path, auto-dispatch by extension/shebang.
+            let p = Path::new(other);
+            if p.is_file() {
+                return dispatch_file(None, other, rest);
+            }
+            // Otherwise check if an installed third-party language plugin matches `other`!
+            if let Ok(()) = plugins::run_plugin_by_name(other, rest) {
+                return Ok(());
+            }
+            Err(format!(
+                "unknown command or file `{other}` (run `zipp --help` or `zipp plugin list`)"
+            ))
+        }
+    }
+}
+
+fn dispatch_file(explicit_lang: Option<&str>, file: &str, extra: &[String]) -> Result<(), String> {
+    if let Some(lang) = explicit_lang {
+        match lang.trim().to_ascii_lowercase().as_str() {
+            "js" | "javascript" | "cjs" => {
+                enable_node_runtime(file, extra);
+                return run_js_file(file, None, false);
+            }
+            "mjs" | "esm" => {
+                enable_node_runtime(file, extra);
+                return emit(zipp_vm::run_module_file(Path::new(file), None)?);
+            }
+            _ => return plugins::run_file_with_plugin(Some(lang), Path::new(file), extra),
+        }
+    }
+    let p = Path::new(file);
+    match p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("js" | "cjs") => {
+            enable_node_runtime(file, extra);
+            run_js_file(file, None, false)
+        }
+        Some("mjs") => {
+            enable_node_runtime(file, extra);
+            emit(zipp_vm::run_module_file(p, None)?)
+        }
+        _ => plugins::run_file_with_plugin(None, p, extra),
+    }
+}
+
+fn print_version(json: bool) {
+    let ver = env!("CARGO_PKG_VERSION");
+    let commit = option_env!("ZIPP_BUILD_COMMIT").unwrap_or("unknown");
+    let target = option_env!("ZIPP_BUILD_TARGET").unwrap_or("unknown");
+    let profile = option_env!("ZIPP_BUILD_PROFILE").unwrap_or("release");
+    let opt = option_env!("ZIPP_BUILD_OPT_LEVEL").unwrap_or("3");
+    let rustc = option_env!("ZIPP_BUILD_RUSTC").unwrap_or("unknown");
+    let jit = if cfg!(all(target_arch = "x86_64", feature = "default")) || cfg!(target_arch = "x86_64") {
+        "x86-64 native"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64 native"
+    } else {
+        "interpreter"
+    };
+    if json {
+        println!(
+            "{{\"version\":\"{ver}\",\"commit\":\"{commit}\",\"target\":\"{target}\",\"profile\":\"{profile}\",\"opt_level\":\"{opt}\",\"jit\":\"{jit}\",\"architecture\":\"modular-plugin-vm\"}}"
+        );
+    } else {
+        println!("zipp {ver} (modular plugin VM)");
+        println!("commit:    {commit}");
+        println!("rustc:     {rustc}");
+        println!("target:    {target}");
+        println!("profile:   {profile} (opt-level {opt})");
+        println!("jit:       {jit}");
+        println!("plugins:   dynamic C-ABI v{}", zipp_plugin_api::ZIPP_PLUGIN_ABI_VERSION);
+    }
+}
+
+fn print_help() {
+    println!(
+        "zipp {} — lightweight, modular polyglot VM (ES2025 core + dynamic language plugins)\n\
+\n\
+usage:\n\
+  zipp js  <file.js> [harness]    run a JavaScript script (zero plugin overhead)\n\
+  zipp mjs <file.mjs> [harness]   run an ES module\n\
+  zipp <lang> <file> [args...]    run via language plugin (ts, py, php, rs, lua, ...)\n\
+  zipp run [--lang=L] <file>      auto-detect language by extension, shebang, or directive\n\
+  zipp plugin list                list discovered language & runtime plugins\n\
+  zipp plugin info <name>         inspect plugin ABI, capabilities, and size\n\
+  zipp plugin dirs                show plugin search paths\n\
+  zipp sandbox [limits] <file>    run untrusted code via hardened zipp-sandbox\n\
+  zipp bc  <file.js> [--module]   compile to register bytecode and print\n\
+  zipp ast <file.js> [--module]   parse and print AST\n\
+  zipp --version [--json]         build identity\n\
+\n\
+environment:\n\
+  ZIPP_PLUGIN_DIR=<dirs>          extra plugin search directories\n\
+  ZIPP_NOJIT=1                    disable native JIT (interpreter only)\n\
+  ZIPP_GC_STRESS=1                collect on every allocation\n\
+  ZIPP_CACHE_DIR=<dir>            bytecode cache directory (empty: disabled)",
+        env!("CARGO_PKG_VERSION")
+    );
+}
