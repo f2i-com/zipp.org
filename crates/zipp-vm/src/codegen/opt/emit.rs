@@ -255,6 +255,7 @@ enum ColdTask {
         ip: u32,
         packed: u64,
         pure_deopt: bool,
+        is_i32: bool,
     },
     GetIndexSlow {
         lbl: DynamicLabel,
@@ -5045,6 +5046,7 @@ impl Em<'_> {
             }
             Op::Length { obj, ip, packed, pure_deopt } => {
                 let s = i.fs.expect("a read has a frame state");
+                let is_i32 = self.rep(v) == Rep::I32;
                 let ro = self.gpr(obj, RDX);
                 let (d, st) = self.dst_gpr(v);
                 let arr_raw = crate::vm::host_api::JIT_ARR_MIRROR_RAW_OFFSET as i32;
@@ -5080,10 +5082,21 @@ impl Em<'_> {
                     ; mov r10, [r10 + 8]
                     ; cmp r10, i32::MAX
                     ; ja => slow
-                    ; mov rax, QWORD TAG_INT as i64
-                    ; or rax, r10
-                    ; mov Rq(d), rax
-                    ; jmp => done
+                );
+                if is_i32 {
+                    dynasm!(self.ops
+                        ; mov Rd(d), r10d
+                        ; jmp => done
+                    );
+                } else {
+                    dynasm!(self.ops
+                        ; mov rax, QWORD TAG_INT as i64
+                        ; or rax, r10
+                        ; mov Rq(d), rax
+                        ; jmp => done
+                    );
+                }
+                dynasm!(self.ops
                     ; => str_chk
                     ; cmp ecx, crate::heap::INTERN_EMPTY as i32
                     ; je => empty_str
@@ -5099,14 +5112,28 @@ impl Em<'_> {
                     ; je => slow
                     ; mov r10, [rdi + this_raw]
                     ; mov r10, [r10 + rcx * 8]
-                    ; mov rax, QWORD TAG_INT as i64
-                    ; or rax, r10
-                    ; mov Rq(d), rax
-                    ; jmp => done
-                    ; => empty_str
-                    ; mov Rq(d), QWORD TAG_INT as i64
-                    ; => done
                 );
+                if is_i32 {
+                    dynasm!(self.ops
+                        ; cmp r10, i32::MAX
+                        ; ja => slow
+                        ; mov Rd(d), r10d
+                        ; jmp => done
+                        ; => empty_str
+                        ; xor Rd(d), Rd(d)
+                        ; => done
+                    );
+                } else {
+                    dynasm!(self.ops
+                        ; mov rax, QWORD TAG_INT as i64
+                        ; or rax, r10
+                        ; mov Rq(d), rax
+                        ; jmp => done
+                        ; => empty_str
+                        ; mov Rq(d), QWORD TAG_INT as i64
+                        ; => done
+                    );
+                }
                 let pure_deopt = pure_deopt || self.d3_deopt.is_some();
                 self.deferred_cold.push(ColdTask::LengthSlow {
                     lbl: slow,
@@ -5117,6 +5144,7 @@ impl Em<'_> {
                     ip,
                     packed,
                     pure_deopt,
+                    is_i32,
                 });
                 if !pure_deopt {
                     self.invalidate_window_state(s);
@@ -8657,6 +8685,7 @@ impl Em<'_> {
                 ip,
                 packed,
                 pure_deopt,
+                is_i32,
             } => {
                 let heap = f.heap.expect("Tier O bodies have their helpers");
                 let got = self.ops.new_dynamic_label();
@@ -8668,10 +8697,23 @@ impl Em<'_> {
                     ; mov rcx, rdi
                     ; mov rax, QWORD heap.quick_len as i64
                     ; call rax
-                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; jne => got
                 );
+                if is_i32 {
+                    // Reject both `SELF_CALL_DEOPT` (`0x7FFE`) and non-Int lengths
+                    // (e.g. mutated `arguments.length` or array length >= 2^31).
+                    dynasm!(self.ops
+                        ; mov r10, rax
+                        ; shr r10, 48
+                        ; cmp r10d, 0x7FF9
+                        ; je => got
+                    );
+                } else {
+                    dynasm!(self.ops
+                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                        ; cmp rax, r10
+                        ; jne => got
+                    );
+                }
                 self.restore_vol();
                 if pure_deopt {
                     let stub = self.use_stub(Some(s));
@@ -8682,10 +8724,17 @@ impl Em<'_> {
                 }
                 dynasm!(self.ops ; => got);
                 self.restore_vol();
-                dynasm!(self.ops
-                    ; mov Rq(d), rax
-                    ; jmp => done
-                );
+                if is_i32 {
+                    dynasm!(self.ops
+                        ; mov Rd(d), eax
+                        ; jmp => done
+                    );
+                } else {
+                    dynasm!(self.ops
+                        ; mov Rq(d), rax
+                        ; jmp => done
+                    );
+                }
             }
             ColdTask::GetIndexSlow {
                 lbl,

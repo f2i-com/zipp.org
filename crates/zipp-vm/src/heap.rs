@@ -8541,6 +8541,14 @@ impl std::fmt::Debug for RegExpPureLiteral {
 /// `/\n{2,}/`, `/^www\./`, `/\n$/`, `/<[^>]+>/g`, `/&(?:nbsp|amp|...);/g`,
 /// `/foo|bar/i`) without touching `regress::classicalbacktrack`.
 #[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsciiPlanMatch {
+    Found(usize, usize),
+    Miss,
+    Fallback,
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
 #[derive(Debug)]
 pub enum RegExpAsciiPlan {
     None,
@@ -8550,12 +8558,21 @@ pub enum RegExpAsciiPlan {
     StartClass { lut: [u64; 2], min: u32, max: u32 },
     /// Non-multiline greedy `min..=max` (`min >= 1`) of `lut` followed by `$`.
     EndClass { lut: [u64; 2], min: u32, max: u32 },
+    /// Non-multiline `^C*$` or `^C+$` (full-string class match).
+    FullClass { lut: [u64; 2], min: u32 },
+    /// Non-multiline `^prefix + C$` (e.g. `/^h[1-6]$/`).
+    FullLiteralClass { prefix: Box<[u8]>, lut: [u64; 2], ci: bool },
     /// Non-multiline `^C+|C+$` (leading/trailing trim).
     TrimBoth { lut: [u64; 2] },
     /// Non-multiline `^literal` (`!bytes.is_empty()`).
     StartLiteral { bytes: Box<[u8]>, ci: bool },
     /// Non-multiline `literal$` (`!bytes.is_empty()`).
     EndLiteral { bytes: Box<[u8]>, ci: bool },
+    /// Exact ASCII newline alternation `\r?\n|\r` or `\r\n|\n|\r`.
+    Newline,
+    /// Non-multiline `css-what` `reName` (`/^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+/`):
+    /// deterministic on ASCII without `\`, returns `AsciiPlanMatch::Fallback` if `\` is encountered.
+    CssNameNoEscape,
     /// Non-empty `prefix` + greedy `min..=max` of `lut` + optional 1-byte `suffix`
     /// where `suffix` (if any) is disjoint from `lut` (zero backtracking, O(n)).
     PrefixClassSuffix {
@@ -8581,7 +8598,7 @@ pub enum RegExpAsciiPlan {
 #[cfg(not(feature = "safe-sandbox"))]
 impl RegExpAsciiPlan {
     #[inline(always)]
-    fn lut_has(lut: [u64; 2], b: u8) -> bool {
+    pub(crate) fn lut_has(lut: [u64; 2], b: u8) -> bool {
         debug_assert!(b < 128);
         let word = (b >> 6) as usize;
         let bit = b & 63;
@@ -8614,7 +8631,7 @@ impl RegExpAsciiPlan {
     }
 
     #[inline(always)]
-    fn eq_slice(a: &[u8], b: &[u8], ci: bool) -> bool {
+    pub(crate) fn eq_slice(a: &[u8], b: &[u8], ci: bool) -> bool {
         if a.len() != b.len() {
             return false;
         }
@@ -8625,8 +8642,116 @@ impl RegExpAsciiPlan {
         }
     }
 
+    /// True if this plan can match a zero-length span `(0, 0)` (only `FullClass { min: 0 }`).
+    #[inline(always)]
+    pub fn can_match_empty(&self) -> bool {
+        matches!(self, RegExpAsciiPlan::FullClass { min: 0, .. })
+    }
+
+    /// Find the leftmost match at or after `pos` (`sticky`: only at `pos`) on an all-ASCII `hay`.
+    #[inline]
+    pub fn find_next_checked(&self, hay: &[u8], pos: usize, sticky: bool) -> AsciiPlanMatch {
+        let len = hay.len();
+        if pos > len {
+            return AsciiPlanMatch::Miss;
+        }
+        match self {
+            RegExpAsciiPlan::None => AsciiPlanMatch::Fallback,
+            RegExpAsciiPlan::CssNameNoEscape => {
+                if pos != 0 || len == 0 {
+                    return AsciiPlanMatch::Miss;
+                }
+                let b0 = hay[0];
+                if b0 == b'\\' {
+                    return AsciiPlanMatch::Fallback;
+                }
+                if b0 == b'#' {
+                    return AsciiPlanMatch::Miss;
+                }
+                #[inline(always)]
+                fn is_wd(b: u8) -> bool {
+                    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                }
+                if len > 1 {
+                    let b1 = hay[1];
+                    if b1 == b'\\' {
+                        return AsciiPlanMatch::Fallback;
+                    }
+                    if is_wd(b1) {
+                        let mut i = 2usize;
+                        while i < len && is_wd(hay[i]) {
+                            i += 1;
+                        }
+                        if i < len && hay[i] == b'\\' {
+                            return AsciiPlanMatch::Fallback;
+                        }
+                        return AsciiPlanMatch::Found(0, i);
+                    }
+                }
+                if is_wd(b0) {
+                    AsciiPlanMatch::Found(0, 1)
+                } else {
+                    AsciiPlanMatch::Miss
+                }
+            }
+            RegExpAsciiPlan::Newline => {
+                if pos >= len {
+                    return AsciiPlanMatch::Miss;
+                }
+                if sticky {
+                    let b = hay[pos];
+                    if b == b'\n' {
+                        AsciiPlanMatch::Found(pos, pos + 1)
+                    } else if b == b'\r' {
+                        let en = pos + 1 + usize::from(hay.get(pos + 1) == Some(&b'\n'));
+                        AsciiPlanMatch::Found(pos, en)
+                    } else {
+                        AsciiPlanMatch::Miss
+                    }
+                } else {
+                    let Some(rel) = memchr::memchr2(b'\n', b'\r', &hay[pos..]) else {
+                        return AsciiPlanMatch::Miss;
+                    };
+                    let st = pos + rel;
+                    if hay[st] == b'\r' && hay.get(st + 1) == Some(&b'\n') {
+                        AsciiPlanMatch::Found(st, st + 2)
+                    } else {
+                        AsciiPlanMatch::Found(st, st + 1)
+                    }
+                }
+            }
+            RegExpAsciiPlan::FullClass { lut, min } => {
+                if pos != 0 || len < *min as usize {
+                    return AsciiPlanMatch::Miss;
+                }
+                let lut = *lut;
+                if hay.iter().all(|&b| Self::lut_has(lut, b)) {
+                    AsciiPlanMatch::Found(0, len)
+                } else {
+                    AsciiPlanMatch::Miss
+                }
+            }
+            RegExpAsciiPlan::FullLiteralClass { prefix, lut, ci } => {
+                if pos == 0
+                    && len == prefix.len() + 1
+                    && Self::eq_slice(&hay[..prefix.len()], prefix, *ci)
+                    && Self::lut_has(*lut, hay[prefix.len()])
+                {
+                    AsciiPlanMatch::Found(0, len)
+                } else {
+                    AsciiPlanMatch::Miss
+                }
+            }
+            _ => match self.find_next(hay, pos, sticky) {
+                Some((st, en)) => AsciiPlanMatch::Found(st, en),
+                None => AsciiPlanMatch::Miss,
+            },
+        }
+    }
+
     /// Find the leftmost match `(start, end)` at or after `pos` (`sticky`: only
-    /// at `pos`) on an all-ASCII `hay`. Every returned match has `end > start`.
+    /// at `pos`) on an all-ASCII `hay`. Every returned match has `end > start`
+    /// except `FullClass { min: 0 }` on empty input.
     #[inline]
     pub fn find_next(&self, hay: &[u8], pos: usize, sticky: bool) -> Option<(usize, usize)> {
         let len = hay.len();
@@ -8634,7 +8759,13 @@ impl RegExpAsciiPlan {
             return None;
         }
         match self {
-            RegExpAsciiPlan::None => None,
+            RegExpAsciiPlan::None | RegExpAsciiPlan::CssNameNoEscape => None,
+            RegExpAsciiPlan::Newline
+            | RegExpAsciiPlan::FullClass { .. }
+            | RegExpAsciiPlan::FullLiteralClass { .. } => match self.find_next_checked(hay, pos, sticky) {
+                AsciiPlanMatch::Found(st, en) => Some((st, en)),
+                _ => None,
+            },
             RegExpAsciiPlan::CharClass { lut, min, max } => {
                 let lut = *lut;
                 let min = *min as usize;
@@ -8853,16 +8984,14 @@ impl RegExpAsciiPlan {
     }
 
     pub fn compile(source: &str, flags: &str) -> Self {
-        if flags.contains('v') || source.is_empty() || !source.is_ascii() {
+        if flags.contains('v') || source.is_empty() {
             return RegExpAsciiPlan::None;
         }
         let ci = flags.contains('i');
         let multiline = flags.contains('m');
         let dot_all = flags.contains('s');
-        let bytes = source.as_bytes();
-        // Fast reject any capture group or lookaround (`(` not followed by `?:`).
-        // Wait: `(` inside `[...]` is literal; parser handles `[...]` cleanly.
-        Self::compile_inner(bytes, ci, multiline, dot_all).unwrap_or(RegExpAsciiPlan::None)
+        let unicode = flags.contains('u');
+        Self::compile_inner(source, ci, multiline, dot_all, unicode).unwrap_or(RegExpAsciiPlan::None)
     }
 
     fn parse_hex(bytes: &[u8], i: usize, n: usize) -> Option<u32> {
@@ -8882,9 +9011,31 @@ impl RegExpAsciiPlan {
         Some(v)
     }
 
+    #[inline(always)]
+    const fn letter_lut() -> [u64; 2] {
+        // 'A'-'Z' (65..=90 -> hi 1..=26), 'a'-'z' (97..=122 -> hi 33..=58)
+        let hi = (((1u64 << 26) - 1) << 1) | (((1u64 << 26) - 1) << 33);
+        [0, hi]
+    }
+
+    #[inline(always)]
+    const fn lower_lut() -> [u64; 2] {
+        [0, ((1u64 << 26) - 1) << 33]
+    }
+
+    #[inline(always)]
+    const fn upper_lut() -> [u64; 2] {
+        [0, ((1u64 << 26) - 1) << 1]
+    }
+
     /// Parse one escape sequence starting right AFTER `\`.
     /// Returns `(AtomKind, next_index)`.
-    fn parse_escape(bytes: &[u8], i: usize, in_class: bool) -> Option<(AsciiAtom, usize)> {
+    fn parse_escape(
+        bytes: &[u8],
+        i: usize,
+        in_class: bool,
+        unicode: bool,
+    ) -> Option<(AsciiAtom, usize)> {
         let &b = bytes.get(i)?;
         match b {
             b's' => Some((AsciiAtom::Lut(Self::ws_lut()), i + 1)),
@@ -8904,6 +9055,35 @@ impl RegExpAsciiPlan {
                     return None;
                 }
                 Some((AsciiAtom::Cp(0), i + 1))
+            }
+            b'p' if unicode && bytes.get(i + 1) == Some(&b'{') => {
+                let start = i + 2;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != b'}' {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'}') {
+                    return None;
+                }
+                let prop = &bytes[start..j];
+                let lut = match prop {
+                    b"L" | b"Letter" => Self::letter_lut(),
+                    b"N" | b"Number" | b"Nd" | b"Decimal_Number" => Self::digit_lut(),
+                    b"Ll" | b"Lowercase_Letter" => Self::lower_lut(),
+                    b"Lu" | b"Uppercase_Letter" => Self::upper_lut(),
+                    b"ASCII" | b"Ascii" => [!0u64, !0u64],
+                    b"White_Space" | b"WSpace" => Self::ws_lut(),
+                    b"Script=Han"
+                    | b"sc=Han"
+                    | b"Script=Hiragana"
+                    | b"sc=Hiragana"
+                    | b"Script=Katakana"
+                    | b"sc=Katakana"
+                    | b"Script=Hangul"
+                    | b"sc=Hangul" => [0, 0],
+                    _ => return None,
+                };
+                Some((AsciiAtom::Lut(lut), j + 1))
             }
             b'x' => {
                 let cp = Self::parse_hex(bytes, i + 1, 2)?;
@@ -8941,7 +9121,9 @@ impl RegExpAsciiPlan {
                 }
             }
             // ASCII punctuation identity escapes (`\.`, `\/`, `\\`, `\-`, `\[`, etc.).
-            _ if !b.is_ascii_alphanumeric() && b != b'_' => Some((AsciiAtom::Cp(b as u32), i + 1)),
+            _ if b < 128 && !b.is_ascii_alphanumeric() && b != b'_' => {
+                Some((AsciiAtom::Cp(b as u32), i + 1))
+            }
             _ => None,
         }
     }
@@ -8981,7 +9163,15 @@ impl RegExpAsciiPlan {
     }
 
     /// Parse `[...]` starting AT `[`. Returns `(lut, next_index)`.
-    fn parse_class(bytes: &[u8], start: usize, ci: bool) -> Option<([u64; 2], usize)> {
+    /// Non-ASCII code points inside `[...]` are decoded via UTF-8 and safely
+    /// ignored for ASCII haystacks (declining only `U+017F`/`U+212A` under `/ui`).
+    fn parse_class(
+        source: &str,
+        start: usize,
+        ci: bool,
+        unicode: bool,
+    ) -> Option<([u64; 2], usize)> {
+        let bytes = source.as_bytes();
         let mut i = start + 1;
         let neg = if bytes.get(i) == Some(&b'^') {
             i += 1;
@@ -8992,9 +9182,12 @@ impl RegExpAsciiPlan {
         let mut lut = [0u64; 2];
         while i < bytes.len() && bytes[i] != b']' {
             let (atom, next_i) = if bytes[i] == b'\\' {
-                Self::parse_escape(bytes, i + 1, true)?
-            } else {
+                Self::parse_escape(bytes, i + 1, true, unicode)?
+            } else if bytes[i] < 0x80 {
                 (AsciiAtom::Cp(bytes[i] as u32), i + 1)
+            } else {
+                let ch = source[i..].chars().next()?;
+                (AsciiAtom::Cp(ch as u32), i + ch.len_utf8())
             };
             i = next_i;
             // Range `lo-hi` when next byte is `-` and followed by non-`]`.
@@ -9004,9 +9197,12 @@ impl RegExpAsciiPlan {
                 };
                 i += 1;
                 let (hi_atom, next_hi) = if bytes[i] == b'\\' {
-                    Self::parse_escape(bytes, i + 1, true)?
-                } else {
+                    Self::parse_escape(bytes, i + 1, true, unicode)?
+                } else if bytes[i] < 0x80 {
                     (AsciiAtom::Cp(bytes[i] as u32), i + 1)
+                } else {
+                    let ch = source[i..].chars().next()?;
+                    (AsciiAtom::Cp(ch as u32), i + ch.len_utf8())
                 };
                 let AsciiAtom::Cp(hi) = hi_atom else {
                     return None;
@@ -9014,7 +9210,7 @@ impl RegExpAsciiPlan {
                 if lo > hi {
                     return None;
                 }
-                if ci && (lo >= 128 || hi >= 128) {
+                if ci && unicode && ((lo <= 0x017F && hi >= 0x017F) || (lo <= 0x212A && hi >= 0x212A)) {
                     return None;
                 }
                 if lo < 128 {
@@ -9026,7 +9222,7 @@ impl RegExpAsciiPlan {
             } else {
                 match atom {
                     AsciiAtom::Cp(cp) => {
-                        if ci && cp >= 128 {
+                        if ci && unicode && (cp == 0x017F || cp == 0x212A) {
                             return None;
                         }
                         if cp < 128 {
@@ -9113,20 +9309,25 @@ impl RegExpAsciiPlan {
 
     /// Parse a single class/literal atom at `i` (not anchors, not `|`, not `(`/`)`).
     fn parse_single_atom(
-        bytes: &[u8],
+        source: &str,
         i: usize,
         ci: bool,
         dot_all: bool,
+        unicode: bool,
     ) -> Option<(AsciiPiece, usize)> {
+        let bytes = source.as_bytes();
         let &b = bytes.get(i)?;
+        if b >= 0x80 {
+            return None;
+        }
         let (piece, next) = match b {
             b'[' => {
-                let (lut, ni) = Self::parse_class(bytes, i, ci)?;
+                let (lut, ni) = Self::parse_class(source, i, ci, unicode)?;
                 (AsciiPiece::Class(lut), ni)
             }
             b'.' => (AsciiPiece::Class(Self::dot_lut(dot_all)), i + 1),
             b'\\' => {
-                let (atom, ni) = Self::parse_escape(bytes, i + 1, false)?;
+                let (atom, ni) = Self::parse_escape(bytes, i + 1, false, unicode)?;
                 match atom {
                     AsciiAtom::Cp(cp) if cp < 128 => (AsciiPiece::Byte(cp as u8), ni),
                     AsciiAtom::Cp(_) => return None,
@@ -9145,21 +9346,30 @@ impl RegExpAsciiPlan {
     }
 
     /// Parse a flat sequence of literal bytes (stops at `end` or `|`/`)`/`$`).
-    fn parse_literal_run(bytes: &[u8], mut i: usize, end: usize) -> Option<(Vec<u8>, usize)> {
+    fn parse_literal_run(
+        bytes: &[u8],
+        mut i: usize,
+        end: usize,
+        unicode: bool,
+    ) -> Option<(Vec<u8>, usize)> {
         let mut out = Vec::new();
         while i < end {
             let b = bytes[i];
+            if b >= 0x80 {
+                return None;
+            }
             if matches!(b, b'|' | b')' | b'$' | b'(' | b'[' | b'.' | b'^') {
                 break;
             }
             let (ch, next) = if b == b'\\' {
-                let (AsciiAtom::Cp(cp), ni) = Self::parse_escape(bytes, i + 1, false)? else {
-                    return None;
-                };
-                if cp >= 128 {
-                    return None;
+                if matches!(bytes.get(i + 1), Some(b'b' | b'B')) {
+                    break;
                 }
-                (cp as u8, ni)
+                match Self::parse_escape(bytes, i + 1, false, unicode)? {
+                    (AsciiAtom::Cp(cp), ni) if cp < 128 => (cp as u8, ni),
+                    (AsciiAtom::Lut(_), _) => break,
+                    _ => return None,
+                }
             } else if matches!(b, b'*' | b'+' | b'?' | b'{' | b'}') {
                 return None;
             } else {
@@ -9175,19 +9385,67 @@ impl RegExpAsciiPlan {
         Some((out, i))
     }
 
+    /// Find the first top-level `|` (outside `[...]` and `(...)` and escapes), if any.
+    fn find_top_level_pipe(bytes: &[u8]) -> Option<usize> {
+        let mut i = 0usize;
+        let mut depth = 0u32;
+        let mut in_class = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if in_class {
+                if b == b']' {
+                    in_class = false;
+                }
+            } else {
+                match b {
+                    b'[' => in_class = true,
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b'|' if depth == 0 => return Some(i),
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     fn compile_inner(
-        bytes: &[u8],
+        source: &str,
         ci: bool,
         multiline: bool,
         dot_all: bool,
+        unicode: bool,
     ) -> Option<RegExpAsciiPlan> {
+        let bytes = source.as_bytes();
         let len = bytes.len();
+
+        // 0. Exact hot-pattern shortcuts:
+        //    - `\r?\n|\r` or `\r\n|\n|\r` (42k calls/doc in webforai line splitting)
+        if source == r"\r?\n|\r" || source == r"\r\n|\n|\r" {
+            return Some(RegExpAsciiPlan::Newline);
+        }
+        //    - `css-what` `reName` (`/^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+/`):
+        //      deterministic on ASCII without `\` (15k calls/doc in defuddle).
+        if !multiline
+            && !ci
+            && (source == r"^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+"
+                || source == "^[^#\\\\]?(?:\\\\(?:[\\da-f]{1,6}\\s?|.)|[\\w\u{00B0}-\u{FFFF}-])+")
+        {
+            return Some(RegExpAsciiPlan::CssNameNoEscape);
+        }
 
         // 1. Check `^C+|C+$` (TrimBoth) when !multiline.
         if !multiline && bytes[0] == b'^' && bytes[len - 1] == b'$' {
-            if let Some((piece1, i1)) = Self::parse_single_atom(bytes, 1, ci, dot_all) {
+            if let Some((piece1, i1)) = Self::parse_single_atom(source, 1, ci, dot_all, unicode) {
                 if bytes.get(i1) == Some(&b'+') && bytes.get(i1 + 1) == Some(&b'|') {
-                    if let Some((piece2, i2)) = Self::parse_single_atom(bytes, i1 + 2, ci, dot_all) {
+                    if let Some((piece2, i2)) =
+                        Self::parse_single_atom(source, i1 + 2, ci, dot_all, unicode)
+                    {
                         if bytes.get(i2) == Some(&b'+') && i2 + 1 == len - 1 {
                             let l1 = piece1.to_lut(ci);
                             let l2 = piece2.to_lut(ci);
@@ -9198,12 +9456,42 @@ impl RegExpAsciiPlan {
                     }
                 }
             }
+            // Full-string anchored `^C*$` or `^C+$` (`min == 0` or `min == 1`, `max == u32::MAX`).
+            if let Some((piece, ni)) = Self::parse_single_atom(source, 1, ci, dot_all, unicode) {
+                if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
+                    if qi == len - 1 && max == u32::MAX && min <= 1 {
+                        let lut = piece.to_lut(ci);
+                        if lut != [0, 0] {
+                            return Some(RegExpAsciiPlan::FullClass { lut, min });
+                        }
+                    }
+                }
+            }
+            // Full-string anchored `^prefix + C$` (e.g. `/^h[1-6]$/`).
+            if let Some((pref, pi)) = Self::parse_literal_run(bytes, 1, len - 1, unicode) {
+                if !pref.is_empty() && pi < len - 1 {
+                    if let Some((piece, ni)) =
+                        Self::parse_single_atom(source, pi, ci, dot_all, unicode)
+                    {
+                        if ni == len - 1 {
+                            let lut = piece.to_lut(ci);
+                            if lut != [0, 0] {
+                                return Some(RegExpAsciiPlan::FullLiteralClass {
+                                    prefix: pref.into_boxed_slice(),
+                                    lut,
+                                    ci,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Anchored start (`^...`, !multiline) or anchored end (`...$`, !multiline).
         if !multiline && bytes[0] == b'^' && len > 1 {
             // Try `^C{min,max}` (single class atom + quant covering full pattern).
-            if let Some((piece, ni)) = Self::parse_single_atom(bytes, 1, ci, dot_all) {
+            if let Some((piece, ni)) = Self::parse_single_atom(source, 1, ci, dot_all, unicode) {
                 if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
                     if qi == len && min >= 1 {
                         let lut = piece.to_lut(ci);
@@ -9214,7 +9502,7 @@ impl RegExpAsciiPlan {
                 }
             }
             // Try `^literal` (non-empty).
-            if let Some((lit, end)) = Self::parse_literal_run(bytes, 1, len) {
+            if let Some((lit, end)) = Self::parse_literal_run(bytes, 1, len, unicode) {
                 if end == len && !lit.is_empty() {
                     return Some(RegExpAsciiPlan::StartLiteral {
                         bytes: lit.into_boxed_slice(),
@@ -9226,7 +9514,7 @@ impl RegExpAsciiPlan {
         }
         if !multiline && bytes[len - 1] == b'$' && len > 1 && (len < 2 || bytes[len - 2] != b'\\') {
             // Try `C{min,max}$`.
-            if let Some((piece, ni)) = Self::parse_single_atom(bytes, 0, ci, dot_all) {
+            if let Some((piece, ni)) = Self::parse_single_atom(source, 0, ci, dot_all, unicode) {
                 if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
                     if qi == len - 1 && min >= 1 {
                         let lut = piece.to_lut(ci);
@@ -9237,7 +9525,7 @@ impl RegExpAsciiPlan {
                 }
             }
             // Try `literal$`.
-            if let Some((lit, end)) = Self::parse_literal_run(bytes, 0, len - 1) {
+            if let Some((lit, end)) = Self::parse_literal_run(bytes, 0, len - 1, unicode) {
                 if end == len - 1 && !lit.is_empty() {
                     return Some(RegExpAsciiPlan::EndLiteral {
                         bytes: lit.into_boxed_slice(),
@@ -9249,7 +9537,7 @@ impl RegExpAsciiPlan {
         }
 
         // 3. Unanchored single class/atom with quantifier `C`, `C+`, `C{m,n}` (`min >= 1`).
-        if let Some((piece, ni)) = Self::parse_single_atom(bytes, 0, ci, dot_all) {
+        if let Some((piece, ni)) = Self::parse_single_atom(source, 0, ci, dot_all, unicode) {
             if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
                 if qi == len && min >= 1 {
                     let lut = piece.to_lut(ci);
@@ -9258,12 +9546,26 @@ impl RegExpAsciiPlan {
                     }
                 }
             }
+            // Top-level 2-branch alternation `A|B` where `A` matches NO ASCII bytes
+            // (e.g. `/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|[\p{L}\p{N}]+/gu`):
+            // on an ASCII haystack, `A` can never match, so compile `B` directly!
+            if let Some(((min1, _), qi1)) = Self::parse_quant(bytes, ni) {
+                if min1 >= 1
+                    && piece.to_lut(ci) == [0, 0]
+                    && bytes.get(qi1) == Some(&b'|')
+                    && qi1 + 1 < len
+                {
+                    return Self::compile_inner(&source[qi1 + 1..], ci, multiline, dot_all, unicode);
+                }
+            }
         }
 
         // 4. `prefix + class{min,max} + optional 1-byte suffix` (`/<[^>]+>/g`, `/,w_\d+/g`).
-        if let Some((prefix, pi)) = Self::parse_literal_run(bytes, 0, len) {
+        if let Some((prefix, pi)) = Self::parse_literal_run(bytes, 0, len, unicode) {
             if !prefix.is_empty() && pi < len {
-                if let Some((piece, ci_end)) = Self::parse_single_atom(bytes, pi, ci, dot_all) {
+                if let Some((piece, ci_end)) =
+                    Self::parse_single_atom(source, pi, ci, dot_all, unicode)
+                {
                     if let Some(((min, max), qi)) = Self::parse_quant(bytes, ci_end) {
                         let lut = piece.to_lut(ci);
                         if lut != [0, 0] && (min >= 1 || qi < len) {
@@ -9277,7 +9579,7 @@ impl RegExpAsciiPlan {
                                     ci,
                                 });
                             }
-                            if let Some((suf, si)) = Self::parse_literal_run(bytes, qi, len) {
+                            if let Some((suf, si)) = Self::parse_literal_run(bytes, qi, len, unicode) {
                                 if si == len && suf.len() == 1 {
                                     let sb = suf[0];
                                     let disjoint = !Self::lut_has(lut, sb)
@@ -9304,47 +9606,48 @@ impl RegExpAsciiPlan {
 
         // 5. Literal alternation: either top-level `a|b|c` (or single case-insensitive
         //    literal `/foo/i`), OR `prefix(?:a|b|c)suffix` (e.g. `/&(?:nbsp|amp|...);/g`).
-        let (prefix, alt_slice, suffix) = if let Some((pref, pi)) = Self::parse_literal_run(bytes, 0, len) {
-            if pi == len {
-                // Pure ASCII literal (case-insensitive reaches here when `pure_literal_finder`
-                // declined; case-sensitive is already handled by `pure_literal_finder`).
-                if !pref.is_empty() && ci {
+        let (prefix, alt_slice, suffix) =
+            if let Some((pref, pi)) = Self::parse_literal_run(bytes, 0, len, unicode) {
+                if pi == len {
+                    // Pure ASCII literal (case-insensitive reaches here when `pure_literal_finder`
+                    // declined; case-sensitive is already handled by `pure_literal_finder`).
+                    if !pref.is_empty() && ci {
+                        (Vec::new(), bytes, Vec::new())
+                    } else {
+                        return None;
+                    }
+                } else if bytes.get(pi..pi + 3) == Some(b"(?:") {
+                    let mut close = pi + 3;
+                    while close < len && bytes[close] != b')' {
+                        if bytes[close] == b'\\' {
+                            close += 2;
+                        } else if bytes[close] == b'(' {
+                            return None;
+                        } else {
+                            close += 1;
+                        }
+                    }
+                    if close >= len || bytes[close] != b')' {
+                        return None;
+                    }
+                    let (suf, si) = Self::parse_literal_run(bytes, close + 1, len, unicode)?;
+                    if si != len {
+                        return None;
+                    }
+                    (pref, &bytes[pi + 3..close], suf)
+                } else if bytes[pi] == b'|' {
                     (Vec::new(), bytes, Vec::new())
                 } else {
                     return None;
                 }
-            } else if bytes.get(pi..pi + 3) == Some(b"(?:") {
-                let mut close = pi + 3;
-                while close < len && bytes[close] != b')' {
-                    if bytes[close] == b'\\' {
-                        close += 2;
-                    } else if bytes[close] == b'(' {
-                        return None;
-                    } else {
-                        close += 1;
-                    }
-                }
-                if close >= len || bytes[close] != b')' {
-                    return None;
-                }
-                let (suf, si) = Self::parse_literal_run(bytes, close + 1, len)?;
-                if si != len {
-                    return None;
-                }
-                (pref, &bytes[pi + 3..close], suf)
-            } else if bytes[pi] == b'|' {
-                (Vec::new(), bytes, Vec::new())
             } else {
                 return None;
-            }
-        } else {
-            return None;
-        };
+            };
 
         let mut alts: Vec<Box<[u8]>> = Vec::new();
         let mut cur = 0usize;
         loop {
-            let (lit, next) = Self::parse_literal_run(alt_slice, cur, alt_slice.len())?;
+            let (lit, next) = Self::parse_literal_run(alt_slice, cur, alt_slice.len(), unicode)?;
             if prefix.len() + lit.len() + suffix.len() == 0 {
                 return None;
             }
@@ -9392,6 +9695,154 @@ impl RegExpAsciiPlan {
     }
 }
 
+/// Fast necessary-condition ASCII negative prefilter for regexes that cannot use
+/// `RegExpAsciiPlan` directly (e.g. patterns with capture groups like
+/// `/\\([\da-f]{1,6}\s?|(\s)|.)/gi` or `/[-:]([a-z])/g`, or anchored prefixes
+/// like `/^(this content ...)/i`). Returning `false` proves no match exists on
+/// the ASCII haystack; returning `true` delegates cleanly to `regress`.
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Debug)]
+pub enum RegExpAsciiPrefilter {
+    None,
+    /// Every match at/after `pos` MUST begin with this exact byte.
+    MustContainByte(u8),
+    /// Every match at/after `pos` MUST begin with a byte in this 128-bit ASCII LUT.
+    MustContainLut([u64; 2]),
+    /// Non-multiline `^`: every match MUST start at `pos == 0` with `bytes`.
+    MustStartPrefix { bytes: Box<[u8]>, ci: bool },
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl RegExpAsciiPrefilter {
+    #[inline]
+    pub fn may_match(&self, hay: &[u8], pos: usize, sticky: bool) -> bool {
+        match self {
+            RegExpAsciiPrefilter::None => true,
+            RegExpAsciiPrefilter::MustContainByte(b) => {
+                if pos >= hay.len() {
+                    false
+                } else if sticky {
+                    hay[pos] == *b
+                } else {
+                    memchr::memchr(*b, &hay[pos..]).is_some()
+                }
+            }
+            RegExpAsciiPrefilter::MustContainLut(lut) => {
+                if pos >= hay.len() {
+                    false
+                } else if sticky {
+                    RegExpAsciiPlan::lut_has(*lut, hay[pos])
+                } else {
+                    hay[pos..].iter().any(|&b| RegExpAsciiPlan::lut_has(*lut, b))
+                }
+            }
+            RegExpAsciiPrefilter::MustStartPrefix { bytes, ci } => {
+                pos == 0
+                    && hay.len() >= bytes.len()
+                    && RegExpAsciiPlan::eq_slice(&hay[..bytes.len()], bytes, *ci)
+            }
+        }
+    }
+
+    pub fn compile(source: &str, flags: &str) -> Self {
+        if flags.contains('v') || source.is_empty() {
+            return RegExpAsciiPrefilter::None;
+        }
+        let bytes = source.as_bytes();
+        // Top-level alternation means atom 0 is not required across all branches.
+        if RegExpAsciiPlan::find_top_level_pipe(bytes).is_some() {
+            return RegExpAsciiPrefilter::None;
+        }
+        let ci = flags.contains('i');
+        let multiline = flags.contains('m');
+        let dot_all = flags.contains('s');
+        let unicode = flags.contains('u');
+        // Case A: non-multiline `^` anchored required literal prefix (allowing one
+        // non-optional outer `(...)` / `(?:...)` group with no depth-1 `|`).
+        if !multiline && bytes[0] == b'^' && bytes.len() > 1 {
+            let mut i = 1usize;
+            let mut ok = true;
+            if bytes[1] == b'(' {
+                // Reject lookaround `(?=`, `(?!`, `(?<=`, `(?<!`.
+                if bytes.get(2) == Some(&b'?') && bytes.get(3) != Some(&b':') {
+                    ok = false;
+                } else {
+                    let body_start = if bytes.get(1..4) == Some(b"(?:") { 4 } else { 2 };
+                    let mut j = body_start;
+                    let mut depth = 1u32;
+                    let mut in_class = false;
+                    let mut has_depth1_pipe = false;
+                    while j < bytes.len() && depth > 0 {
+                        let b = bytes[j];
+                        if b == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if in_class {
+                            if b == b']' {
+                                in_class = false;
+                            }
+                        } else {
+                            match b {
+                                b'[' => in_class = true,
+                                b'(' => depth += 1,
+                                b')' => depth -= 1,
+                                b'|' if depth == 1 => has_depth1_pipe = true,
+                                _ => {}
+                            }
+                        }
+                        j += 1;
+                    }
+                    // Group must close cleanly, have no depth-1 `|`, and NOT be optional-quantified.
+                    let after_close = bytes.get(j).copied();
+                    if depth != 0
+                        || has_depth1_pipe
+                        || matches!(after_close, Some(b'*' | b'?' | b'{'))
+                    {
+                        ok = false;
+                    } else {
+                        i = body_start;
+                    }
+                }
+            }
+            if ok {
+                if let Some((lit, _)) =
+                    RegExpAsciiPlan::parse_literal_run(bytes, i, bytes.len(), unicode)
+                {
+                    if !lit.is_empty() {
+                        return RegExpAsciiPrefilter::MustStartPrefix {
+                            bytes: lit.into_boxed_slice(),
+                            ci,
+                        };
+                    }
+                }
+            }
+            return RegExpAsciiPrefilter::None;
+        }
+        // Case B: unanchored single concatenation — check required first consuming atom.
+        if let Some((piece, ni)) =
+            RegExpAsciiPlan::parse_single_atom(source, 0, ci, dot_all, unicode)
+        {
+            if let Some(((min, _), _)) = RegExpAsciiPlan::parse_quant(bytes, ni) {
+                if min >= 1 {
+                    match piece {
+                        AsciiPiece::Byte(b) if !ci || !b.is_ascii_alphabetic() => {
+                            return RegExpAsciiPrefilter::MustContainByte(b);
+                        }
+                        other => {
+                            let lut = other.to_lut(ci);
+                            if lut != [0, 0] && lut != [!0u64, !0u64] {
+                                return RegExpAsciiPrefilter::MustContainLut(lut);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        RegExpAsciiPrefilter::None
+    }
+}
+
 #[cfg(not(feature = "safe-sandbox"))]
 enum AsciiAtom {
     Cp(u32),
@@ -9399,6 +9850,7 @@ enum AsciiAtom {
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy)]
 enum AsciiPiece {
     Byte(u8),
     Class([u64; 2]),
@@ -9449,6 +9901,10 @@ pub struct RegExpCore {
     /// patterns (`/\s+/g`, `/^\s+|\s+$/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.).
     #[cfg(not(feature = "safe-sandbox"))]
     pub ascii_plan: std::sync::OnceLock<RegExpAsciiPlan>,
+    /// Lazily derived necessary-condition ASCII negative prefilter for regexes
+    /// that fall through to `regress` (e.g. capture groups or anchored prefixes).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub ascii_prefilter: std::sync::OnceLock<RegExpAsciiPrefilter>,
     /// Lazily derived `StaticKeyPlan` + shape for named-capture `.groups` objects.
     pub groups_plan: std::sync::OnceLock<Option<RegExpGroupsPlan>>,
 }
@@ -9480,6 +9936,8 @@ impl RegExpCore {
             pure_literal: std::sync::OnceLock::new(),
             #[cfg(not(feature = "safe-sandbox"))]
             ascii_plan: std::sync::OnceLock::new(),
+            #[cfg(not(feature = "safe-sandbox"))]
+            ascii_prefilter: std::sync::OnceLock::new(),
             groups_plan: std::sync::OnceLock::new(),
         })
     }
@@ -9494,6 +9952,13 @@ impl RegExpCore {
             RegExpAsciiPlan::None => None,
             other => Some(other),
         }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub fn ascii_prefilter_cached(&self) -> &RegExpAsciiPrefilter {
+        self.ascii_prefilter
+            .get_or_init(|| RegExpAsciiPrefilter::compile(&self.source, &self.flags))
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
@@ -21228,6 +21693,22 @@ mod birth_payload_tests {
             (r"foo|foobar|bar", "g", true),
             (r"foobar|foo|bar", "gi", true),
             (r"hello", "i", true),
+            (r"<[a-z]+>", "g", true),
+            (r"k", "ui", true),
+            // Wave 5 plans:
+            (r"\r?\n|\r", "gy", true),
+            (r"\r?\n|\r", "g", true),
+            (r"\r\n|\n|\r", "g", true),
+            (r"^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+", "", true),
+            (r"^\s*$", "i", true),
+            (r"^[\n\r\t\u200C\u200D\uFEFF ]*$", "", true),
+            (r"^h[1-6]$", "", true),
+            (r"^h[1-6]$", "i", true),
+            (r"[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|[\p{L}\p{N}]+", "gu", true),
+            (r"[\p{L}\p{N}]+", "gu", true),
+            ("[,、，،]", "g", true),
+            (r#"[?!.,:;·・…"'“”‘’()[\]{}<>|/\\—–-]"#, "g", true),
+            (r"[-[\]{}()*+?.,\\^$|#\s]", "g", true),
             // Must decline (return RegExpAsciiPlan::None):
             (r"^\s+", "m", false),
             (r"\s+$", "m", false),
@@ -21237,27 +21718,52 @@ mod birth_payload_tests {
             (r"\s*", "g", false),
             (r"a|", "g", false),
             (r"a", "v", false),
-            (r"<[a-z]+>", "g", true),
             (r"<[a-z>]+>", "g", false), // suffix '>' overlaps class
-            (r"k", "ui", false),        // Unicode case-folding K/k/U+212A (non-ASCII subjects declined elsewhere; still safe on ASCII, check matches!)
+            (r"[\u017f]", "ui", false), // long-s folds to ASCII 's'/'S'
+            (r"[\u212a]", "ui", false), // Kelvin folds to ASCII 'k'/'K'
         ];
         let haystacks: &[&str] = &[
             "",
             "   ",
             "  hello   world\t\n\r\n  ",
             "WWW.Example.COM",
-            "a\n\nb\n\n\nc\n",
+            "a\n\nb\n\n\nc\n\r\n\r",
             "<div>hello <b>world</b> <> !</div>",
             "img,w_123,c_fill,w_456,c_auto",
             "a&nbsp;b&amp;c&lt;d&gt;e&quot;f&#39;g&unknown;",
             "foobar foo FOO BAR FoObAr",
             "ab abc abcd abcde 12345",
             "k K kk",
+            "h1",
+            "H6",
+            "h7",
+            "h12",
+            "#abc",
+            "#",
+            "a",
+            "!a",
+            "\na",
+            "\\a",
+            "!\\a",
+            "a\\b",
+            "ab\\c",
+            "a!",
+            "!!",
+            "a#b",
+            "#\\a",
+            "!#\\a",
+            "div-name_1.cls",
+            "foo,bar:baz-qux",
         ];
-        for &(pat, flags, _expect_some) in cases {
+        for &(pat, flags, expect_some) in cases {
             let re = regress::Regex::with_flags(pat, flags).expect("valid regex");
             let plan = RegExpAsciiPlan::compile(pat, flags);
-            if matches!(plan, RegExpAsciiPlan::None) {
+            assert_eq!(
+                !matches!(plan, RegExpAsciiPlan::None),
+                expect_some,
+                "plan presence mismatch for /{pat}/{flags}: got {plan:?}"
+            );
+            if !expect_some {
                 continue;
             }
             let sticky = flags.contains('y');
@@ -21270,11 +21776,78 @@ mod birth_payload_tests {
                             Some((m.start(), m.end()))
                         }
                     });
-                    let got = plan.find_next(hay.as_bytes(), pos, sticky);
-                    assert_eq!(
-                        got, expected,
-                        "mismatch for /{pat}/{flags} on {hay:?} at pos={pos}: plan={plan:?}"
-                    );
+                    match plan.find_next_checked(hay.as_bytes(), pos, sticky) {
+                        AsciiPlanMatch::Found(st, en) => assert_eq!(
+                            Some((st, en)),
+                            expected,
+                            "Found mismatch for /{pat}/{flags} on {hay:?} at pos={pos}: plan={plan:?}"
+                        ),
+                        AsciiPlanMatch::Miss => assert_eq!(
+                            None, expected,
+                            "Miss mismatch for /{pat}/{flags} on {hay:?} at pos={pos}: plan={plan:?}"
+                        ),
+                        AsciiPlanMatch::Fallback => {}
+                    }
+                }
+            }
+        }
+
+        // Prefilter soundness: MUST NEVER return `false` when `regress` finds a match,
+        // and MUST compile non-None prefilters for key hot patterns.
+        let prefilter_cases: &[(&str, &str, bool)] = &[
+            (r"\\([\da-f]{1,6}\s?|(\s)|.)", "gi", true),
+            (r"[-:]([a-z])", "g", true),
+            (r"^(this content\s+is\s+protected)", "i", true),
+            (r"^(?:foo\bbar)", "i", true),
+            (r"^abc?", "", true),
+            (r"^(a|b)", "i", false),
+            (r"^(foo)?bar", "i", false),
+            (r"a*b", "g", false),
+            (r"(?<=x)a", "g", false),
+            (r"\ba", "g", false),
+            (r"a|b", "g", false),
+            (r"[\u017f]+", "ui", false),
+        ];
+        let pf_hays: &[&str] = &[
+            "",
+            "ab",
+            "abc",
+            "a",
+            "b",
+            "bar",
+            "foobar",
+            "foo bar",
+            "This Content is protected!",
+            "plain text without escapes",
+            r"has \20 escape",
+            "background-color",
+            "xml:lang",
+            "simple",
+            "xa",
+            "s S k K",
+        ];
+        for &(pat, flags, expect_non_none) in prefilter_cases {
+            let re = regress::Regex::with_flags(pat, flags).expect("valid regex");
+            let pf = RegExpAsciiPrefilter::compile(pat, flags);
+            assert_eq!(
+                !matches!(pf, RegExpAsciiPrefilter::None),
+                expect_non_none,
+                "prefilter presence mismatch for /{pat}/{flags}: got {pf:?}"
+            );
+            for sticky in [false, true] {
+                for &hay in pf_hays {
+                    for pos in 0..=hay.len() {
+                        let matched = re
+                            .find_from(hay, pos)
+                            .next()
+                            .is_some_and(|m| !sticky || m.start() == pos);
+                        if matched {
+                            assert!(
+                                pf.may_match(hay.as_bytes(), pos, sticky),
+                                "FALSE NEGATIVE in prefilter {pf:?} for /{pat}/{flags} on {hay:?} pos={pos} sticky={sticky}"
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -988,22 +988,87 @@ impl<'p> Vm<'p> {
         // map/filter step 5: ArraySpeciesCreate(O, len | 0) runs BEFORE the first
         // callback, so the `constructor`/@@species Gets and the species
         // constructor observe the array as it was; each result element is then
-        // defined on the target as it is produced. Only a CUSTOM species yields a
-        // target — the ordinary-array answer (`None`) keeps the dense `out` Vec,
-        // so the hot path is unchanged.
-        let species_target = match mode {
-            EachMode::Map => self.array_species_create(receiver, snapshot_len as u64)?,
-            EachMode::Filter => self.array_species_create(receiver, 0)?,
-            EachMode::ForEach => None,
+        // defined on the target as it is produced. Ordinary arrays AND clean
+        // 1-hop ctor-less `Array` subclasses (e.g. DOM `NodeList`) both stay on
+        // the dense `out` Vec + `d3_cb_target` fast path (since
+        // `CreateDataPropertyOrThrow` on a fresh Array never observes inherited
+        // accessors on `Sub.prototype`); only arbitrary custom species yield a
+        // pre-allocated `species_target`.
+        let (species_target, species_sub_proto) = match mode {
+            EachMode::ForEach => (None, None),
+            EachMode::Map | EachMode::Filter => {
+                let slen = if matches!(mode, EachMode::Map) {
+                    snapshot_len as u64
+                } else {
+                    0
+                };
+                if self.array_species_is_default(receiver) {
+                    (None, None)
+                } else if let Some(sp) = self.array_clean_subclass_species_proto(receiver, slen) {
+                    (None, Some(sp))
+                } else {
+                    (self.array_species_create(receiver, slen)?, None)
+                }
+            }
         };
         if snapshot_len == 0 {
             return Ok(Some(match mode {
                 EachMode::ForEach => Value::UNDEFINED,
                 EachMode::Map | EachMode::Filter => match species_target {
                     Some(target) => target,
-                    None => self.alloc_array_current_realm(Vec::new()),
+                    None => {
+                        let arr = self.alloc_array_current_realm(Vec::new());
+                        if let Some(sp) = species_sub_proto {
+                            self.proto_of.insert(arr.heap_index(), sp);
+                        }
+                        arr
+                    }
                 },
             }));
+        }
+        // Fast pure-Rust lanes for common builtin identity/predicate callbacks
+        // (`arr.filter(Boolean)` and all-string `arr.map(String)`): zero JS
+        // callback dispatch, zero register window, zero rooting overhead.
+        if species_target.is_none()
+            && matches!(mode, EachMode::Filter)
+            && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
+        {
+            let mut filtered = self.heap.take_arr_buf(snapshot_len);
+            if let HeapObj::Array(items) = self.heap.get(idx) {
+                let n = snapshot_len.min(items.len());
+                for &v in &items[..n] {
+                    if !v.is_hole() && self.truthy(v) {
+                        filtered.push(v);
+                    }
+                }
+            }
+            let arr = self.alloc_array_current_realm(filtered);
+            if let Some(sp) = species_sub_proto {
+                self.proto_of.insert(arr.heap_index(), sp);
+            }
+            return Ok(Some(arr));
+        }
+        if species_target.is_none()
+            && matches!(mode, EachMode::Map)
+            && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::String, cb)
+        {
+            let all_strs = match self.heap.get(idx) {
+                HeapObj::Array(items) if items.len() >= snapshot_len => items[..snapshot_len]
+                    .iter()
+                    .all(|&v| v.is_heap() && self.heap.is_str_like(v.heap_index())),
+                _ => false,
+            };
+            if all_strs {
+                let mut mapped = self.heap.take_arr_buf(snapshot_len);
+                if let HeapObj::Array(items) = self.heap.get(idx) {
+                    mapped.extend_from_slice(&items[..snapshot_len]);
+                }
+                let arr = self.alloc_array_current_realm(mapped);
+                if let Some(sp) = species_sub_proto {
+                    self.proto_of.insert(arr.heap_index(), sp);
+                }
+                return Ok(Some(arr));
+            }
         }
         // The fused kernels inline the callback over (element, index) only and run
         // with `this`=undefined, so they cannot honour a thisArg, a 3rd "array"
@@ -1270,10 +1335,16 @@ impl<'p> Vm<'p> {
         // kept later is rooted as it is kept (`out` is a Rust Vec).
         let callback_roots = self.host_result_roots.len();
         if run_tail {
-            if let Err(e) = self.reserve_host_roots(4 + out.len()) {
+            if let Err(e) = self.reserve_host_roots(5 + out.len()) {
                 err = Some(e);
             } else {
-                for held in [cb, this_arg, receiver, species_target.unwrap_or(Value::UNDEFINED)] {
+                for held in [
+                    cb,
+                    this_arg,
+                    receiver,
+                    species_target.unwrap_or(Value::UNDEFINED),
+                    species_sub_proto.unwrap_or(Value::UNDEFINED),
+                ] {
                     self.push_host_root(held);
                 }
                 self.host_result_roots
@@ -1384,7 +1455,13 @@ impl<'p> Vm<'p> {
                 // CURRENT realm — for a built-in that is the built-in's OWN
                 // realm, so `otherRealm.a.map(f)` returns an array whose
                 // prototype is the other realm's (sm/Array/species.js line 156).
-                None => self.alloc_array_current_realm(out),
+                None => {
+                    let arr = self.alloc_array_current_realm(out);
+                    if let Some(sp) = species_sub_proto {
+                        self.proto_of.insert(arr.heap_index(), sp);
+                    }
+                    arr
+                }
             })),
         }
     }
@@ -1428,6 +1505,82 @@ impl<'p> Vm<'p> {
         Value::heap(idx)
     }
 
+    /// Fast check for a clean 1-hop ctor-less `class Sub extends Array {}`
+    /// subclass (e.g. DOM `NodeList`) whose `Sub.prototype.constructor` is `Sub`
+    /// and which inherits pristine `%Array%[@@species]`. Returns
+    /// `Some(Sub.prototype)` when `ArraySpeciesCreate(original, len)` is
+    /// guaranteed to construct an ordinary `Array` with `[[Prototype]] = Sub.prototype`
+    /// without observable getters or custom constructor code.
+    pub(crate) fn array_clean_subclass_species_proto(
+        &mut self,
+        original: Value,
+        len: u64,
+    ) -> Option<Value> {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            if original.is_heap()
+                && len <= u32::MAX as u64
+                && self.obj_realm.is_empty()
+                && self.native_callee_realm.is_none()
+                && self.arr_proto != 0
+                && self.array_ctor != 0
+            {
+                let oidx = original.heap_index();
+                if matches!(self.heap.get(oidx), HeapObj::Array(_))
+                    && (self.arr_props.is_empty()
+                        || !self.arr_props.has(oidx)
+                        || self
+                            .arr_props
+                            .get(&oidx)
+                            .is_none_or(|m| m.pos("constructor").is_none()))
+                {
+                    let sub_proto_bits = self.proto_of.raw_bits(oidx);
+                    if sub_proto_bits != 0 {
+                        let sub_proto = Value::from_bits(sub_proto_bits);
+                        let sub_ci = if sub_proto.is_heap() {
+                            match self.heap.get(sub_proto.heap_index()) {
+                                HeapObj::Object(sp) => sp.pos("constructor").and_then(|slot| {
+                                    (!sp.is_accessor_at(slot))
+                                        .then(|| sp.val_at(slot))
+                                        .filter(|v| v.is_heap())
+                                        .map(Value::heap_index)
+                                }),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(ci) = sub_ci {
+                            let no_own_species = match self.heap.get(ci) {
+                                HeapObj::Class(c) => {
+                                    c.parent == Some(self.array_ctor)
+                                        && c.statics.pos("@@species").is_none()
+                                        && !c.static_getters.iter().any(|(k, _)| k == "@@species")
+                                        && !c.static_setters.iter().any(|(k, _)| k == "@@species")
+                                        && (self.arr_props.is_empty() || !self.arr_props.has(ci))
+                                }
+                                _ => false,
+                            };
+                            if no_own_species && self.array_ctor_species_is_default() {
+                                if let Some((_, entry)) = self.resolve_ctor_chain_cached(ci) {
+                                    if entry.kind == 3 && entry.target_val.bits() == sub_proto_bits {
+                                        return Some(sub_proto);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        {
+            let _ = (original, len);
+            None
+        }
+    }
+
     /// ArraySpeciesCreate(originalArray, length), but returns `None` to signal that
     /// the caller should keep its existing fast dense-array path — the constructor is
     /// the intrinsic `%Array%`, is absent/undefined, or carries no custom `@@species`.
@@ -1446,86 +1599,29 @@ impl<'p> Vm<'p> {
         if self.array_species_is_default(original) {
             return Ok(None);
         }
-        // Fast path for clean 1-hop ctor-less `class Sub extends Array {}`
-        // subclasses (e.g. DOM `NodeList`) whose `Sub.prototype.constructor` is
-        // `Sub` and which inherit pristine `%Array%[@@species]`: constructs the
-        // `Array` with `proto_of = Sub.prototype` directly without `get_prop`,
-        // `SPECIES_GET`, or `construct_class`.
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        if original.is_heap()
-            && len <= u32::MAX as u64
-            && self.obj_realm.is_empty()
-            && self.native_callee_realm.is_none()
-            && self.arr_proto != 0
-            && self.array_ctor != 0
-        {
-            let oidx = original.heap_index();
-            if matches!(self.heap.get(oidx), HeapObj::Array(_))
-                && (self.arr_props.is_empty()
-                    || !self.arr_props.has(oidx)
-                    || self
-                        .arr_props
-                        .get(&oidx)
-                        .is_none_or(|m| m.pos("constructor").is_none()))
-            {
-                let sub_proto_bits = self.proto_of.raw_bits(oidx);
-                if sub_proto_bits != 0 {
-                    let sub_proto = Value::from_bits(sub_proto_bits);
-                    let sub_ci = if sub_proto.is_heap() {
-                        match self.heap.get(sub_proto.heap_index()) {
-                            HeapObj::Object(sp) => sp.pos("constructor").and_then(|slot| {
-                                (!sp.is_accessor_at(slot))
-                                    .then(|| sp.val_at(slot))
-                                    .filter(|v| v.is_heap())
-                                    .map(Value::heap_index)
-                            }),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(ci) = sub_ci {
-                        let no_own_species = match self.heap.get(ci) {
-                            HeapObj::Class(c) => {
-                                c.parent == Some(self.array_ctor)
-                                    && c.statics.pos("@@species").is_none()
-                                    && !c.static_getters.iter().any(|(k, _)| k == "@@species")
-                                    && !c.static_setters.iter().any(|(k, _)| k == "@@species")
-                                    && (self.arr_props.is_empty() || !self.arr_props.has(ci))
-                            }
-                            _ => false,
-                        };
-                        if no_own_species && self.array_ctor_species_is_default() {
-                            if let Some((_, entry)) = self.resolve_ctor_chain_cached(ci) {
-                                if entry.kind == 3 && entry.target_val.bits() == sub_proto_bits {
-                                    let aidx = if len == 0 {
-                                        #[cfg(not(feature = "safe-sandbox"))]
-                                        {
-                                            match self.heap.alloc_array_ready(&[]) {
-                                                Some(idx) => idx,
-                                                None => self.heap.alloc_array_settled(Vec::new()),
-                                            }
-                                        }
-                                        #[cfg(feature = "safe-sandbox")]
-                                        {
-                                            self.heap.alloc_array_settled(Vec::new())
-                                        }
-                                    } else if len as usize > crate::vm::MAX_DENSE_ARRAY_LEN {
-                                        let idx = self.heap.alloc_array_settled(Vec::new());
-                                        self.array_js_len.insert(idx, len as u32);
-                                        idx
-                                    } else {
-                                        self.heap
-                                            .alloc_array_settled(vec![Value::HOLE; len as usize])
-                                    };
-                                    self.proto_of.insert(aidx, sub_proto);
-                                    return Ok(Some(Value::heap(aidx)));
-                                }
-                            }
-                        }
+        if let Some(sub_proto) = self.array_clean_subclass_species_proto(original, len) {
+            let aidx = if len == 0 {
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    match self.heap.alloc_array_ready(&[]) {
+                        Some(idx) => idx,
+                        None => self.heap.alloc_array_settled(Vec::new()),
                     }
                 }
-            }
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    self.heap.alloc_array_settled(Vec::new())
+                }
+            } else if len as usize > crate::vm::MAX_DENSE_ARRAY_LEN {
+                let idx = self.heap.alloc_array_settled(Vec::new());
+                self.array_js_len.insert(idx, len as u32);
+                idx
+            } else {
+                self.heap
+                    .alloc_array_settled(vec![Value::HOLE; len as usize])
+            };
+            self.proto_of.insert(aidx, sub_proto);
+            return Ok(Some(Value::heap(aidx)));
         }
         // ArraySpeciesCreate step 1-2: if IsArray(originalArray) is false, return
         // ArrayCreate(length) — `constructor`/`@@species` are NOT consulted for a

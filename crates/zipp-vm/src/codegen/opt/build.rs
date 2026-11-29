@@ -3715,6 +3715,27 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                     && inputs.const_props.contains_key(&ip)
                 {
                     Some(const_prop_rep(inputs.const_props[&ip].2))
+                } else if !generic(ip)
+                    && !inline_at.contains_key(&ip)
+                    && !top_reads.contains_key(&ip)
+                    && !inputs.const_props.contains_key(&ip)
+                    && !(inputs.prop_shape.contains_key(&ip) && !inputs.poly.contains_key(&ip))
+                    && matches!(
+                        code[ip],
+                        Instr::GetProp { name, .. }
+                            if p.string_constants.get(name as usize).is_some_and(|k| k == "length")
+                    )
+                {
+                    Some(Rep::I32)
+                } else if !generic(ip)
+                    && !inline_at.contains_key(&ip)
+                    && matches!(
+                        code[ip],
+                        Instr::CallMethod { name, argc: 1, .. }
+                            if p.string_constants.get(name as usize).is_some_and(|k| k == "charCodeAt")
+                    )
+                {
+                    Some(Rep::I32)
                 } else if (generic(ip) || fb_dbl)
                     && matches!(code[ip], Instr::Add { .. } | Instr::Sub { .. } | Instr::AddInt { .. })
                 {
@@ -5000,14 +5021,15 @@ fn translate(
                 }
             } else if f.p.string_constants.get(name as usize).is_some_and(|k| k == "length") {
                 let o = b.tagged(defs[obj as usize]);
+                let pure_deopt = !f.is_top || !f.generic(ip);
                 b.push_out(
                     Op::Length {
                         obj: o,
                         ip: if f.is_top { ip as u32 } else { 0 },
                         packed: if f.is_top { ((name as u64) << 32) | obj as u64 } else { 0 },
-                        pure_deopt: !f.is_top || !f.generic(ip),
+                        pure_deopt,
                     },
-                    Rep::Tagged,
+                    if pure_deopt { Rep::I32 } else { Rep::Tagged },
                     Some(s),
                 )
             } else if let Some(ways) = f.poly.and_then(|m| m.get(&ip)) {

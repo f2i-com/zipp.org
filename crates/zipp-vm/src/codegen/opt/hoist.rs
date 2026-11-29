@@ -17,13 +17,103 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::build::{Block, FrameState, Func, Inst, Op, Term, B, V};
 
-/// Run LICM and dominance-based GVN in place on `f`.
+/// Run trivial-phi elimination, LICM, and dominance-based GVN in place on `f`.
 pub(crate) fn optimize(f: &mut Func) {
     if f.blocks.is_empty() || f.insts.len() < 2 {
         return;
     }
+    simplify_phis(f);
     licm(f);
     dom_gvn(f);
+    simplify_phis(f);
+}
+
+/// Eliminate trivial phis (`Phi(x, x, ...)` and self-looping invariant phis
+/// `Phi(x, phi)` created by `build.rs` for unmodified live registers at merge
+/// blocks and loop headers).
+///
+/// Running this before `licm` exposes true loop-invariant operands (`Param`,
+/// preheader defs) so `Op::Length`, `Op::CharCodeStr`, `ShapeVals`, `LoadSlot`,
+/// `GuardClass`, etc. actually hoist; running it again after `dom_gvn` cleans
+/// up any phis whose inputs became identical after GVN.
+fn simplify_phis(f: &mut Func) {
+    let nv = f.insts.len();
+    if nv == 0 {
+        return;
+    }
+    let mut subst: Vec<V> = (0..nv as V).collect();
+    let mut dead = vec![false; nv];
+    let mut any_changed = false;
+    loop {
+        let mut progress = false;
+        for b in 0..f.blocks.len() {
+            for &v in &f.blocks[b].insts {
+                let vi = v as usize;
+                if dead[vi] {
+                    continue;
+                }
+                let Op::Phi(ref ins) = f.insts[vi].op else {
+                    break;
+                };
+                let mut unique: Option<V> = None;
+                let mut trivial = true;
+                for &raw in ins {
+                    let u = resolve(&subst, raw);
+                    if u == v {
+                        continue;
+                    }
+                    match unique {
+                        None => unique = Some(u),
+                        Some(prev) if prev == u => {}
+                        Some(_) => {
+                            trivial = false;
+                            break;
+                        }
+                    }
+                }
+                if trivial {
+                    if let Some(u) = unique {
+                        if f.insts[u as usize].rep == f.insts[vi].rep {
+                            subst[vi] = u;
+                            dead[vi] = true;
+                            progress = true;
+                            any_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    if !any_changed {
+        return;
+    }
+    for blk in &mut f.blocks {
+        blk.insts.retain(|&v| !dead[v as usize]);
+        match &mut blk.term {
+            Term::Branch { cond, .. } => *cond = resolve(&subst, *cond),
+            Term::Switch { val, .. } => *val = resolve(&subst, *val),
+            Term::Return(v) => *v = resolve(&subst, *v),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &mut blk.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = resolve(&subst, *u);
+            }
+        }
+    }
+    for (vi, inst) in f.insts.iter_mut().enumerate() {
+        if !dead[vi] {
+            inst.op.map_operands(|u| resolve(&subst, u));
+        }
+    }
+    for st in &mut f.states {
+        for (_, u) in &mut st.regs {
+            *u = resolve(&subst, *u);
+        }
+    }
 }
 
 // ── Dominators & RPO ────────────────────────────────────────────────────────

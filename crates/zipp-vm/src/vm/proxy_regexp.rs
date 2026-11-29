@@ -2884,26 +2884,55 @@ impl<'p> Vm<'p> {
                 );
                 return Ok(Some(Value::heap(self.heap.alloc_array_settled(elems))));
             }
-            // Deterministic zero-capture ASCII plan (`/\s+/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.).
+            // Deterministic zero-capture ASCII plan (`/\s+/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.)
+            // and necessary-condition ASCII prefilter (`RegExpAsciiPrefilter`).
             if is_ascii {
+                let mut prefilter_miss = false;
                 let plan_spans = match (self.heap.get(re), self.heap.get(s_idx)) {
-                    (HeapObj::RegExp(r), HeapObj::Str(js)) if r.regex.capture_count() == 0 => {
-                        r.core.ascii_plan_cached().map(|plan| {
-                            let hay = js.as_bytes();
-                            let mut spans: Vec<(usize, usize)> = Vec::new();
-                            let mut pos = 0usize;
-                            while pos < hay.len() {
-                                let Some((st, en)) = plan.find_next(hay, pos, false) else {
-                                    break;
-                                };
-                                spans.push((st, en));
-                                pos = en;
+                    (HeapObj::RegExp(r), HeapObj::Str(js)) => {
+                        let hay = js.as_bytes();
+                        if r.regex.capture_count() == 0 {
+                            if let Some(plan) = r.core.ascii_plan_cached() {
+                                let mut spans: Vec<(usize, usize)> = Vec::new();
+                                let mut pos = 0usize;
+                                let mut ok = true;
+                                let allow_empty = plan.can_match_empty();
+                                while if allow_empty {
+                                    pos <= hay.len()
+                                } else {
+                                    pos < hay.len()
+                                } {
+                                    match plan.find_next_checked(hay, pos, false) {
+                                        crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                            spans.push((st, en));
+                                            pos = if en == st { st + 1 } else { en };
+                                        }
+                                        crate::heap::AsciiPlanMatch::Miss => break,
+                                        crate::heap::AsciiPlanMatch::Fallback => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                ok.then_some(spans)
+                            } else if !r.core.ascii_prefilter_cached().may_match(hay, 0, false) {
+                                prefilter_miss = true;
+                                None
+                            } else {
+                                None
                             }
-                            spans
-                        })
+                        } else if !r.core.ascii_prefilter_cached().may_match(hay, 0, false) {
+                            prefilter_miss = true;
+                            None
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 };
+                if prefilter_miss {
+                    return Ok(Some(Value::NULL));
+                }
                 if let Some(spans) = plan_spans {
                     self.preflight_native_iteration_work(spans.len() as u64 + 1)?;
                     if spans.is_empty() {
@@ -3104,24 +3133,33 @@ impl<'p> Vm<'p> {
                                 Some((spans, hit_lim))
                             }
                         } else if let Some(plan) = r.core.ascii_plan_cached() {
-                            if ascii_units == 0 {
+                            if plan.can_match_empty() {
+                                None
+                            } else if ascii_units == 0 {
                                 Some((Vec::new(), false))
                             } else {
                                 let mut spans = Vec::new();
                                 let mut p = 0usize;
                                 let mut hit_lim = false;
+                                let mut ok = true;
                                 while p < ascii_units {
-                                    let Some((st, en)) = plan.find_next(hay, p, false) else {
-                                        break;
-                                    };
-                                    spans.push((st, en));
-                                    if spans.len() as u64 == lim {
-                                        hit_lim = true;
-                                        break;
+                                    match plan.find_next_checked(hay, p, false) {
+                                        crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                            spans.push((st, en));
+                                            if spans.len() as u64 == lim {
+                                                hit_lim = true;
+                                                break;
+                                            }
+                                            p = en;
+                                        }
+                                        crate::heap::AsciiPlanMatch::Miss => break,
+                                        crate::heap::AsciiPlanMatch::Fallback => {
+                                            ok = false;
+                                            break;
+                                        }
                                     }
-                                    p = en;
                                 }
-                                Some((spans, hit_lim))
+                                ok.then_some((spans, hit_lim))
                             }
                         } else {
                             None
@@ -3788,17 +3826,41 @@ impl<'p> Vm<'p> {
                                 byte_pos + lit.finder.needle().len(),
                             )
                         }))
-                    } else if is_ascii && re.regex.capture_count() == 0 {
-                        re.core.ascii_plan_cached().map(|plan| {
-                            let hay = js.as_bytes();
-                            let subj_units = hay.len();
-                            if stateful && start > subj_units {
-                                return None;
-                            }
+                    } else if is_ascii {
+                        let hay = js.as_bytes();
+                        let subj_units = hay.len();
+                        if stateful && start > subj_units {
+                            Some(None)
+                        } else {
                             let byte_start = if stateful { start } else { 0 };
-                            plan.find_next(hay, byte_start, sticky)
-                                .map(|(st, en)| (st, en, subj_units, st, en))
-                        })
+                            if re.regex.capture_count() == 0 {
+                                if let Some(plan) = re.core.ascii_plan_cached() {
+                                    match plan.find_next_checked(hay, byte_start, sticky) {
+                                        crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                            Some(Some((st, en, subj_units, st, en)))
+                                        }
+                                        crate::heap::AsciiPlanMatch::Miss => Some(None),
+                                        crate::heap::AsciiPlanMatch::Fallback => None,
+                                    }
+                                } else if !re
+                                    .core
+                                    .ascii_prefilter_cached()
+                                    .may_match(hay, byte_start, sticky)
+                                {
+                                    Some(None)
+                                } else {
+                                    None
+                                }
+                            } else if !re
+                                .core
+                                .ascii_prefilter_cached()
+                                .may_match(hay, byte_start, sticky)
+                            {
+                                Some(None)
+                            } else {
+                                None
+                            }
+                        }
                     } else {
                         None
                     }
@@ -5012,6 +5074,7 @@ impl<'p> Vm<'p> {
     /// full set_prop runs (a non-writable lastIndex must throw).
     pub(crate) fn regexp_write_last_index(&mut self, re_idx: u32, v: Value) -> Result<(), Thrown> {
         let fast = self.arr_props.is_empty()
+            || !self.arr_props.has(re_idx)
             || match self.arr_props.get(&re_idx) {
                 None => true,
                 Some(m) => !m.frozen && m.pos("lastIndex").is_none(),
@@ -5020,7 +5083,9 @@ impl<'p> Vm<'p> {
             if let HeapObj::RegExp(re) = self.heap.get_mut(re_idx) {
                 re.last_index = v;
             }
-            self.heap.write_barrier_val(re_idx, v);
+            if v.is_heap() {
+                self.heap.write_barrier_val(re_idx, v);
+            }
             Ok(())
         } else {
             self.set_prop(Value::heap(re_idx), "lastIndex", v, true)?;
@@ -7475,6 +7540,35 @@ impl<'p> Vm<'p> {
         };
         #[cfg(not(feature = "safe-sandbox"))]
         {
+            // Fast no-match skip for callable replacers (`str.replace(/\\.../gi, fn)`,
+            // `str.replace(/[-:]([a-z])/g, fn)`): `ToString(repl)` is never called for
+            // functions, so proving 0 matches via `pure_literal_finder`, `ascii_plan`,
+            // or `ascii_prefilter` returns `s_idx` immediately without touching `regress`.
+            if self.is_callable(repl) {
+                let no_match = match (self.heap.get(s_idx), self.heap.get(re)) {
+                    (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
+                        let subj_b = sj.as_bytes();
+                        if let Some(lit) = r.core.pure_literal_finder() {
+                            lit.finder.find(subj_b).is_none()
+                        } else if r.regex.capture_count() == 0 {
+                            if let Some(plan) = r.core.ascii_plan_cached() {
+                                matches!(
+                                    plan.find_next_checked(subj_b, 0, false),
+                                    crate::heap::AsciiPlanMatch::Miss
+                                )
+                            } else {
+                                !r.core.ascii_prefilter_cached().may_match(subj_b, 0, false)
+                            }
+                        } else {
+                            !r.core.ascii_prefilter_cached().may_match(subj_b, 0, false)
+                        }
+                    }
+                    _ => false,
+                };
+                if no_match {
+                    return Ok(Value::heap(s_idx));
+                }
+            }
             // Fast streaming path for non-callable string replacements:
             // `ToString(repl)` is an exact no-op for `HeapObj::Str`/`Cons`.
             // Handles both literal templates (no `$`) and standard `$`
@@ -7512,9 +7606,10 @@ impl<'p> Vm<'p> {
                             _ => (false, true, true),
                         };
                     if !repl_has_named {
-                        // Fast non-backtracking path for pure-literal (`memmem::Finder`)
-                        // AND deterministic zero-capture `RegExpAsciiPlan` regexes
-                        // (`/\s+/g`, `/^\s+|\s+$/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.):
+                        // Fast non-backtracking path for pure-literal (`memmem::Finder`),
+                        // deterministic zero-capture `RegExpAsciiPlan` regexes
+                        // (`/\s+/g`, `/^\s+|\s+$/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.),
+                        // and `RegExpAsciiPrefilter` negative-match skips:
                         // skips `regress::classicalbacktrack` and `ascii_twin` completely
                         // and takes a pooled byte buffer only when at least one match exists.
                         let fast_first: Option<(bool, Option<(usize, usize)>)> =
@@ -7529,9 +7624,31 @@ impl<'p> Vm<'p> {
                                                 .map(|st| (st, st + lit.finder.needle().len())),
                                         ))
                                     } else if r.regex.capture_count() == 0 {
-                                        r.core
-                                            .ascii_plan_cached()
-                                            .map(|plan| (false, plan.find_next(subj_b, 0, false)))
+                                        if let Some(plan) = r.core.ascii_plan_cached() {
+                                            match plan.find_next_checked(subj_b, 0, false) {
+                                                crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                                    Some((false, Some((st, en))))
+                                                }
+                                                crate::heap::AsciiPlanMatch::Miss => {
+                                                    Some((false, None))
+                                                }
+                                                crate::heap::AsciiPlanMatch::Fallback => None,
+                                            }
+                                        } else if !r
+                                            .core
+                                            .ascii_prefilter_cached()
+                                            .may_match(subj_b, 0, false)
+                                        {
+                                            Some((false, None))
+                                        } else {
+                                            None
+                                        }
+                                    } else if !r
+                                        .core
+                                        .ascii_prefilter_cached()
+                                        .may_match(subj_b, 0, false)
+                                    {
+                                        Some((false, None))
                                     } else {
                                         None
                                     }
@@ -7639,12 +7756,14 @@ impl<'p> Vm<'p> {
                                         }
                                     } else {
                                         let plan = r.core.ascii_plan_cached().expect("just matched");
-                                        while let Some((st, en)) = plan.find_next(subj_b, base, false) {
+                                        while let crate::heap::AsciiPlanMatch::Found(st, en) =
+                                            plan.find_next_checked(subj_b, base, false)
+                                        {
                                             if !handle_span(st, en) {
                                                 overflow = true;
                                                 break;
                                             }
-                                            base = en;
+                                            base = if en == st { st + 1 } else { en };
                                             if base >= subj_b.len() {
                                                 break;
                                             }
