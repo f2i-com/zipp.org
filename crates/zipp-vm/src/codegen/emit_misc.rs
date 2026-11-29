@@ -2742,6 +2742,7 @@ pub(crate) fn emit_arr_mirror_get(
         ; jmp => done
         // Frozen flat ASCII string `s[i]`: single-ASCII chars are interned at
         // heap slot == byte value (`Heap::new`), so no allocation or FFI needed.
+        // Handles both heap pointers (`> 1`) and packed 1..=8B inline words (`< 0`).
         ; => try_str
         ; mov ecx, eax
         ; cmp ecx, [rdi + hot_len]
@@ -2750,14 +2751,24 @@ pub(crate) fn emit_arr_mirror_get(
         ; lea r9, [r9 + rcx*8]
         ; cmp DWORD [r9 + rcx*8 + hot_fid], crate::heap::FID_MIRROR_STR as i32
         ; jne => slow
-        ; mov r9, [rdi + upvals_raw]
-        ; mov r9, [r9 + rcx*8]
-        ; cmp r9, 1
-        ; jle => slow
         ; mov r10, [rdi + this_raw]
         ; cmp rdx, [r10 + rcx*8]
         ; jae => slow
+        ; mov r9, [rdi + upvals_raw]
+        ; mov r9, [r9 + rcx*8]
+        ; cmp r9, 1
+        ; jg >str_ptr
+        ; test r9, r9
+        ; jns => slow
+        ; mov ecx, edx
+        ; shl ecx, 3
+        ; shr r9, cl
+        ; movzx eax, r9b
+        ; and eax, 0x7F
+        ; jmp >str_box
+        ; str_ptr:
         ; movzx eax, BYTE [r9 + rdx]
+        ; str_box:
         ; mov r10, QWORD Value::heap(0).bits() as i64
         ; or rax, r10
         ; mov [rbx + dreg(dst)], rax
@@ -2817,9 +2828,9 @@ pub(crate) fn emit_arr_mirror_has(
 
 /// Inline frozen flat-ASCII `str.charCodeAt(i)` fast path (zero FFI).
 /// Checks main realm + pristine `%String.prototype%.charCodeAt`, receiver
-/// `HotMirror::STR` + non-zero `upvals_mirror[idx]` byte pointer, and in-bounds
-/// non-negative Int index `i < this_mirror[idx]`. Jumps to `done_lbl` on hit
-/// with `dst` written; falls through on any miss (unpinned/non-ASCII/OOB/etc.).
+/// `HotMirror::STR` + pinned `upvals_mirror[idx]` (heap pointer or packed
+/// 1..=8B inline word), and in-bounds non-negative Int index `i < this_mirror[idx]`.
+/// Jumps to `done_lbl` on hit with `dst` written; falls through on any miss.
 pub(crate) fn emit_inline_ascii_char_code_at(
     ops: &mut crate::codegen::X64Asm,
     dst: u16,
@@ -2864,15 +2875,25 @@ pub(crate) fn emit_inline_ascii_char_code_at(
         ; cmp DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32],
             crate::heap::FID_MIRROR_STR as i32
         ; jne => cca_slow
-        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-        ; mov r11, [r11 + rcx * 8]
-        ; cmp r11, 1
-        ; jle => cca_slow
         ; mov eax, r8d
         ; mov r10, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
         ; cmp rax, [r10 + rcx * 8]
         ; jae => cca_slow
+        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, [r11 + rcx * 8]
+        ; cmp r11, 1
+        ; jg >cca_ptr
+        ; test r11, r11
+        ; jns => cca_slow
+        ; mov ecx, eax
+        ; shl ecx, 3
+        ; shr r11, cl
+        ; movzx eax, r11b
+        ; and eax, 0x7F
+        ; jmp >cca_box
+        ; cca_ptr:
         ; movzx eax, BYTE [r11 + rax]
+        ; cca_box:
         ; mov r10, QWORD Value::int(0).bits() as i64
         ; or rax, r10
         ; mov [rbx + dreg(dst)], rax
@@ -2914,15 +2935,25 @@ pub(crate) fn emit_inline_ascii_char_code_at_captured(
         ; cmp DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32],
             crate::heap::FID_MIRROR_STR as i32
         ; jne => cca_slow
-        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-        ; mov r11, [r11 + rcx * 8]
-        ; cmp r11, 1
-        ; jle => cca_slow
         ; mov eax, r8d
         ; mov r10, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
         ; cmp rax, [r10 + rcx * 8]
         ; jae => cca_slow
+        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, [r11 + rcx * 8]
+        ; cmp r11, 1
+        ; jg >cca_ptr
+        ; test r11, r11
+        ; jns => cca_slow
+        ; mov ecx, eax
+        ; shl ecx, 3
+        ; shr r11, cl
+        ; movzx eax, r11b
+        ; and eax, 0x7F
+        ; jmp >cca_box
+        ; cca_ptr:
         ; movzx eax, BYTE [r11 + rax]
+        ; cca_box:
         ; mov r10, QWORD Value::int(0).bits() as i64
         ; or rax, r10
         ; mov [rbx + dreg(dst)], rax

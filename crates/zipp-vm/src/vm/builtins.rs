@@ -4264,7 +4264,7 @@ impl<'p> Vm<'p> {
                 if !is_big {
                     // `v` is a Number: storing it runs no user code.
                     let f = v.as_f64();
-                    self.ta_store_numbers(idx, start, (start..end).map(|_| f));
+                    self.ta_fill_number(idx, start, end, f);
                 } else {
                     for i in start..end {
                         self.ta_element_set(idx, i, v)?;

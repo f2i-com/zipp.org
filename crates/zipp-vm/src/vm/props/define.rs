@@ -879,13 +879,29 @@ impl<'p> Vm<'p> {
             && matches!(key, "name" | "length")
             && self.callable_has_intrinsic(obj, key)
         {
-            if let Some(v) = self.callable_intrinsic_value(obj, key) {
-                // Configurable unless the callable was sealed/frozen — the same
-                // arr_props flags object_get_own_property_descriptor reports.
-                let locked = self
+            // Configurable unless the callable was sealed/frozen — the same
+            // arr_props flags object_get_own_property_descriptor reports.
+            let locked = !self.arr_props.is_empty()
+                && self
                     .arr_props
                     .get(&idx)
                     .map_or(false, |m| m.frozen || m.sealed);
+            // When redefining a configurable JS Func/Closure's `name`/`length`
+            // with an explicit data `value`, `merge_property_descriptor` never
+            // reads the old synthesized value — skip allocating a throwaway
+            // JS string for the previous function name.
+            let old_val = if !locked
+                && target == 1
+                && value.is_some()
+                && get.is_none()
+                && set.is_none()
+                && matches!(self.heap.get(idx), HeapObj::Func(_) | HeapObj::Closure { .. })
+            {
+                Some(Value::UNDEFINED)
+            } else {
+                self.callable_intrinsic_value(obj, key)
+            };
+            if let Some(v) = old_val {
                 existing = Some((
                     PropAttr {
                         writable: false,
@@ -990,10 +1006,28 @@ impl<'p> Vm<'p> {
                     "bind" => self.fn_props_has_bind = 1,
                     _ => {}
                 }
-                self.fn_props
-                    .entry(idx)
-                    .or_insert_with(ObjMap::new_side_table)
-                    .define(key, stored, attr);
+                if let Some(m) = self.fn_props.get_mut(&idx) {
+                    m.define(key, stored, attr);
+                } else if matches!(key, "name" | "length") {
+                    use std::sync::OnceLock;
+                    static NAME_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
+                    static LEN_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
+                    let plan = if key == "name" {
+                        NAME_PLAN.get_or_init(|| {
+                            crate::bytecode::StaticKeyPlan::new(vec!["name".into()])
+                        })
+                    } else {
+                        LEN_PLAN.get_or_init(|| {
+                            crate::bytecode::StaticKeyPlan::new(vec!["length".into()])
+                        })
+                    };
+                    let m = ObjMap::side_table_single_planned_with_attr(stored, attr, plan);
+                    self.fn_props.insert(idx, m);
+                } else {
+                    let mut m = ObjMap::new_side_table();
+                    m.define(key, stored, attr);
+                    self.fn_props.insert(idx, m);
+                }
             }
         }
         // Write a defined `lastIndex` VALUE through to the RegExp slot (the

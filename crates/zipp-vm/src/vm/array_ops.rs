@@ -1114,10 +1114,15 @@ impl<'p> Vm<'p> {
         let mut start = 0usize;
         #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
         let start = 0usize;
+        // Fused `map_kernel` and `filter_kernel` only process leading `is_int()`
+        // runs: skip kernel probing immediately on object/string/DOM arrays.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let first_is_int = kernel_ok
+            && snapshot_len >= 2
+            && matches!(self.heap.get(idx), HeapObj::Array(items) if items.first().is_some_and(|v| v.is_int()));
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if matches!(mode, EachMode::Map)
-            && kernel_ok
-            && snapshot_len >= 2
+            && first_is_int
             && self.jit_fused_ok()
             && self.jit_recurse_depth == 0
             && cb.is_heap()
@@ -1187,8 +1192,7 @@ impl<'p> Vm<'p> {
         // that element to the per-element tail (which evaluates JS truthiness).
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if matches!(mode, EachMode::Filter)
-            && kernel_ok
-            && snapshot_len >= 2
+            && first_is_int
             && self.jit_fused_ok()
             && self.jit_recurse_depth == 0
             && cb.is_heap()

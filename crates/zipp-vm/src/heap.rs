@@ -4582,6 +4582,35 @@ impl ObjMap {
         m
     }
 
+    /// Single-property planned side-table `ObjMap` with custom `PropAttr`
+    /// (e.g. `Object.defineProperty(fn, "name", { value: ... })`), avoiding
+    /// `Vec<String>` + `String` key heap allocations.
+    #[inline]
+    pub(crate) fn side_table_single_planned_with_attr(
+        val: Value,
+        attr: PropAttr,
+        plan: &'static StaticKeyPlan,
+    ) -> ObjMap {
+        debug_assert!(plan.len() == 1 && !plan.has_element_key());
+        let mut m = ObjMap::new_side_table();
+        m.keys = PropKeys::Planned {
+            all: PlanHandle::of_static(plan),
+            visible_len: 1,
+        };
+        m.vals = ValStore::Vec(vec![val]);
+        if attrs_elide_enabled()
+            && attr.writable
+            && attr.enumerable
+            && attr.configurable
+            && !attr.accessor
+        {
+            m.attrs = PropAttrs::AllData { len: 1 };
+        } else {
+            m.attrs = PropAttrs::Mixed(vec![attr]);
+        }
+        m
+    }
+
     /// Fresh empty object ready for planned slab appends (`ready_refill` /
     /// `alloc_ctor_object_new`), initializing `PropKeys::Planned` and
     /// `OBJ_FLAG_INLINE_ADD` directly without a throwaway `ObjMap::new()` +
@@ -15114,25 +15143,38 @@ impl Heap {
             return;
         }
         let cur = self.upvals_mirror[i];
-        if (cur as i64) > 1 || (!promote_inline && cur != 0) {
+        // Already pinned as a heap pointer (`> 1`), already packed inline (`< 0`,
+        // `STR_MIRROR_INLINE_BIT`), or length-only (`1`) when promotion isn't requested.
+        if (cur as i64) > 1 || (cur as i64) < 0 || (!promote_inline && cur != 0) {
             return;
         }
         if let HeapObj::Str(s) = &mut self.objs[i] {
             let n = s.units();
             if n > 0 && n <= i32::MAX as usize {
-                if !promote_inline && (!s.is_ascii() || s.is_inline() || n <= 8) {
+                // Always pack 1..=8B ASCII strings inline into `upvals_mirror`
+                // without promoting SSO bytes to a heap `Vec<u8>` (`mi_malloc`),
+                // even when `promote_inline == true` — every JIT string reader
+                // (`GetIndex`, `CharCodeAt`, `StrCase`, `StrictEq`) decodes
+                // `STR_MIRROR_INLINE_BIT` directly.
+                if s.is_ascii() && n <= 8 {
                     s.freeze_shared();
                     self.hot_mirror[i] = HotMirror::STR;
                     self.this_mirror[i] = n as u64;
-                    self.upvals_mirror[i] = if s.is_ascii() && n <= 8 {
-                        let mut packed = STR_MIRROR_INLINE_BIT;
-                        for (k, &b) in s.as_bytes().iter().enumerate() {
-                            packed |= u64::from(b) << (k * 8);
-                        }
-                        packed
-                    } else {
-                        1
-                    };
+                    let mut packed = STR_MIRROR_INLINE_BIT;
+                    for (k, &b) in s.as_bytes().iter().enumerate() {
+                        packed |= u64::from(b) << (k * 8);
+                    }
+                    self.upvals_mirror[i] = packed;
+                    if self.nursery {
+                        self.gen[i] |= GEN_STR_PINNED;
+                    }
+                    return;
+                }
+                if !promote_inline && (!s.is_ascii() || s.is_inline()) {
+                    s.freeze_shared();
+                    self.hot_mirror[i] = HotMirror::STR;
+                    self.this_mirror[i] = n as u64;
+                    self.upvals_mirror[i] = 1;
                     if self.nursery {
                         self.gen[i] |= GEN_STR_PINNED;
                     }

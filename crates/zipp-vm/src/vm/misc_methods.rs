@@ -35,6 +35,10 @@ pub(crate) struct NativeCb {
     /// The JIT's evictions when `entry` was taken (`Jit::retired_count`):
     /// after one, `entry` may be a parked body its function has replaced.
     retired: usize,
+    /// `Vm::global_route_epoch` when `jit_globals_still_routable(fid)` was last
+    /// proven `true` in `native_cb_entry`: lets `invoke_cb_windowed` verify
+    /// global routes in one integer compare per element.
+    route_epoch: u32,
 }
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -402,6 +406,7 @@ impl<'p> Vm<'p> {
                 self_binding,
                 upvals_raw,
                 retired: cached.retired,
+                route_epoch: cached.global_epoch,
             });
         }
         if frameless && !(!capturing && self.jit.int_body(fid).is_some()) {
@@ -652,6 +657,7 @@ impl<'p> Vm<'p> {
             self_binding,
             upvals_raw,
             retired,
+            route_epoch: self.global_route_epoch,
         })
     }
 
@@ -701,7 +707,7 @@ impl<'p> Vm<'p> {
             fid,
             ..
         } = *native;
-        if self.global_route_epoch != 0 && !self.jit_globals_still_routable(fid) {
+        if self.global_route_epoch != native.route_epoch && !self.jit_globals_still_routable(fid) {
             return self.call_value(cb, this_val, args);
         }
         // Still compiled (an evicted body is parked, never freed, so `entry`

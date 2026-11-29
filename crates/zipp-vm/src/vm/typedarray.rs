@@ -2845,6 +2845,52 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Constant-value fill for `TypedArray.prototype.fill` (non-BigInt views):
+    /// encodes `f` once and uses `memset` (`slice.fill`) for zero / single-byte
+    /// patterns, avoiding per-element `ta_encode` + bounds checks.
+    pub(crate) fn ta_fill_number(&mut self, ta_idx: u32, start: usize, end: usize, f: f64) {
+        if start >= end {
+            return;
+        }
+        let (buffer, kind, byte_offset) = match self.heap.get(ta_idx) {
+            HeapObj::TypedArray {
+                buffer,
+                kind,
+                byte_offset,
+                ..
+            } => (*buffer, *kind, *byte_offset),
+            _ => return,
+        };
+        debug_assert!(!native::TA_KINDS[kind as usize].2, "a BigInt view stores BigInts");
+        let size = native::TA_KINDS[kind as usize].1;
+        let len = self.ta_effective_len(ta_idx).unwrap_or(0);
+        let hi = end.min(len);
+        if start >= hi {
+            return;
+        }
+        let HeapObj::ArrayBuffer { data, detached } = self.heap.get_mut(buffer) else {
+            return;
+        };
+        if *detached {
+            return;
+        }
+        let b_start = byte_offset + start * size;
+        let b_end = (byte_offset + hi * size).min(data.len());
+        if b_start >= b_end {
+            return;
+        }
+        let slice = &mut data[b_start..b_end];
+        let enc = ta_encode(kind, f);
+        let pat = &enc[..size];
+        if size == 1 || pat.iter().all(|&b| b == pat[0]) {
+            slice.fill(pat[0]);
+        } else {
+            for chunk in slice.chunks_exact_mut(size) {
+                chunk.copy_from_slice(pat);
+            }
+        }
+    }
+
     /// The ArrayBuffer/SharedArrayBuffer constructor's observable argument
     /// coercions, split from allocation so the ctor can run them BEFORE
     /// OrdinaryCreateFromConstructor reads newTarget.prototype: ToIndex(length)

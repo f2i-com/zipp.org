@@ -1441,6 +1441,604 @@ fn emit_ta_saxpy_loop_prefix(
     );
 }
 
+/// Matched counted GBDT tree-ensemble loop:
+/// ```js
+/// for (let tree = 0; tree < trees; tree++) {
+///   const offset = tree * internal;
+///   let node = 0;
+///   while (node < internal) {
+///     const feature = splitFeatures[offset + node];
+///     node = feature < 0 || features[row + feature] <= thresholds[offset + node]
+///       ? 2 * node + 1 : 2 * node + 2;
+///   }
+///   sum += leaves[tree * leafCount + node - internal];
+/// }
+/// ```
+struct GbdtTreeLoop {
+    tree: u16,
+    trees: u16,
+    internal: u16,
+    leaf_count: u16,
+    row: u16,
+    sum: u16,
+    split_pin: usize,
+    feat_pin: usize,
+    feat_kind: u8,
+    thr_pin: usize,
+    leaves_pin: usize,
+    exit_target: u32,
+}
+
+fn match_gbdt_tree_loop(
+    proto: &FuncProto,
+    ip: usize,
+    end: usize,
+    plan: &RegionPlan,
+    ta_plan: &TaPinPlan,
+) -> Option<GbdtTreeLoop> {
+    let code = &proto.code;
+    // Exact 30-instruction structure `ip..=ip+29` (`exit_target == ip + 30`).
+    let exit_ip = ip + 30;
+    if exit_ip - 1 > end {
+        return None;
+    }
+    let Instr::JumpIfNotLt {
+        a: tree,
+        b: trees,
+        target: exit_target,
+    } = code[ip]
+    else {
+        return None;
+    };
+    if exit_target as usize != exit_ip {
+        return None;
+    }
+    let loop_end = ip + 29;
+    // ip+1: Mul(offset = tree * internal)
+    let Instr::Mul { dst: offset, a: ma, b: mb } = code[ip + 1] else {
+        return None;
+    };
+    let internal = if ma == tree {
+        mb
+    } else if mb == tree {
+        ma
+    } else {
+        return None;
+    };
+    // ip+2: LoadInt(node = 0)
+    let Instr::LoadInt { dst: node, val: 0 } = code[ip + 2] else {
+        return None;
+    };
+    // ip+3: JumpIfNotLt(node < internal -> ip+23)
+    let Instr::JumpIfNotLt {
+        a: na,
+        b: nb,
+        target: inner_exit,
+    } = code[ip + 3]
+    else {
+        return None;
+    };
+    if na != node || nb != internal || inner_exit as usize != ip + 23 {
+        return None;
+    }
+    // ip+4: Add(idx1 = offset + node)
+    let Instr::Add { dst: idx1, a: a1, b: b1 } = code[ip + 4] else {
+        return None;
+    };
+    if !((a1 == offset && b1 == node) || (a1 == node && b1 == offset)) {
+        return None;
+    }
+    // ip+5: GetIndex(feat_idx = splitFeatures[idx1])
+    let Instr::GetIndex { dst: feat_idx, key: k1, .. } = code[ip + 5] else {
+        return None;
+    };
+    if k1 != idx1 {
+        return None;
+    }
+    let split_pin = *ta_plan.access.get(&(ip + 5))? as usize;
+    if !plan.hoist_pins.contains(&(split_pin as u8)) || !is_arr_pin(ta_plan.pins[split_pin].kind) {
+        return None;
+    }
+    // ip+6: LoadInt(z0 = 0), ip+7: Lt(cond = feat_idx < z0), ip+8: JumpIfTrue(cond -> ip+14)
+    let Instr::LoadInt { dst: z0, val: 0 } = code[ip + 6] else {
+        return None;
+    };
+    let Instr::Lt { dst: cond, a: lta, b: ltb } = code[ip + 7] else {
+        return None;
+    };
+    if lta != feat_idx || ltb != z0 {
+        return None;
+    }
+    let Instr::JumpIfTrue { cond: jc1, target: t1 } = code[ip + 8] else {
+        return None;
+    };
+    if jc1 != cond || t1 as usize != ip + 14 {
+        return None;
+    }
+    // ip+9: Add(idx2 = row + feat_idx)
+    let Instr::Add { dst: idx2, a: a2, b: b2 } = code[ip + 9] else {
+        return None;
+    };
+    let row = if a2 == feat_idx {
+        b2
+    } else if b2 == feat_idx {
+        a2
+    } else {
+        return None;
+    };
+    // ip+10: GetIndex(feat_val = features[idx2])
+    let Instr::GetIndex { dst: feat_val, key: k2, .. } = code[ip + 10] else {
+        return None;
+    };
+    if k2 != idx2 {
+        return None;
+    }
+    let feat_pin = *ta_plan.access.get(&(ip + 10))? as usize;
+    if !plan.hoist_pins.contains(&(feat_pin as u8)) {
+        return None;
+    }
+    let feat_kind = ta_plan.pins[feat_pin].kind;
+    if feat_kind != 7 && feat_kind != 8 {
+        return None;
+    }
+    // ip+11: Add(idx3 = offset + node)
+    let Instr::Add { dst: idx3, a: a3, b: b3 } = code[ip + 11] else {
+        return None;
+    };
+    if !((a3 == offset && b3 == node) || (a3 == node && b3 == offset)) {
+        return None;
+    }
+    // ip+12: GetIndex(thr_val = thresholds[idx3])
+    let Instr::GetIndex { dst: thr_val, key: k3, .. } = code[ip + 12] else {
+        return None;
+    };
+    if k3 != idx3 {
+        return None;
+    }
+    let thr_pin = *ta_plan.access.get(&(ip + 12))? as usize;
+    if !plan.hoist_pins.contains(&(thr_pin as u8)) || !is_arr_pin(ta_plan.pins[thr_pin].kind) {
+        return None;
+    }
+    // ip+13: Le(cond = feat_val <= thr_val), ip+14: JumpIfFalse(cond -> ip+19)
+    let Instr::Le { dst: cond2, a: lea, b: leb } = code[ip + 13] else {
+        return None;
+    };
+    if cond2 != cond || lea != feat_val || leb != thr_val {
+        return None;
+    }
+    let Instr::JumpIfFalse { cond: jc2, target: t2 } = code[ip + 14] else {
+        return None;
+    };
+    if jc2 != cond || t2 as usize != ip + 19 {
+        return None;
+    }
+    // ip+15..18: node = 2 * node + 1; Jump(ip+22)
+    let Instr::LoadInt { dst: c2a, val: 2 } = code[ip + 15] else {
+        return None;
+    };
+    let Instr::Mul { dst: m2a, a: m2aa, b: m2ab } = code[ip + 16] else {
+        return None;
+    };
+    if !((m2aa == c2a && m2ab == node) || (m2ab == c2a && m2aa == node)) {
+        return None;
+    }
+    let Instr::AddInt { dst: ad1, a: aa1, imm: 1, .. } = code[ip + 17] else {
+        return None;
+    };
+    if ad1 != node || aa1 != m2a {
+        return None;
+    }
+    let Instr::Jump { target: j_latch } = code[ip + 18] else {
+        return None;
+    };
+    if j_latch as usize != ip + 22 {
+        return None;
+    }
+    // ip+19..22: node = 2 * node + 2; Jump(ip+3)
+    let Instr::LoadInt { dst: c2b, val: 2 } = code[ip + 19] else {
+        return None;
+    };
+    let Instr::Mul { dst: m2b, a: m2ba, b: m2bb } = code[ip + 20] else {
+        return None;
+    };
+    if !((m2ba == c2b && m2bb == node) || (m2bb == c2b && m2ba == node)) {
+        return None;
+    }
+    let Instr::AddInt { dst: ad2, a: aa2, imm: 2, .. } = code[ip + 21] else {
+        return None;
+    };
+    if ad2 != node || aa2 != m2b {
+        return None;
+    }
+    let Instr::Jump { target: j_inner } = code[ip + 22] else {
+        return None;
+    };
+    if j_inner as usize != ip + 3 {
+        return None;
+    }
+    // ip+23..29: sum += leaves[tree * leafCount + node - internal]; tree++; Jump(ip)
+    let Instr::Mul { dst: tlc, a: lma, b: lmb } = code[ip + 23] else {
+        return None;
+    };
+    let leaf_count = if lma == tree {
+        lmb
+    } else if lmb == tree {
+        lma
+    } else {
+        return None;
+    };
+    let Instr::Add { dst: lsum, a: lsa, b: lsb } = code[ip + 24] else {
+        return None;
+    };
+    if !((lsa == tlc && lsb == node) || (lsb == tlc && lsa == node)) {
+        return None;
+    }
+    let Instr::Sub { dst: lidx, a: sba, b: sbb } = code[ip + 25] else {
+        return None;
+    };
+    if sba != lsum || sbb != internal {
+        return None;
+    }
+    let Instr::GetIndex { dst: leaf_val, key: lk, .. } = code[ip + 26] else {
+        return None;
+    };
+    if lk != lidx {
+        return None;
+    }
+    let leaves_pin = *ta_plan.access.get(&(ip + 26))? as usize;
+    if !plan.hoist_pins.contains(&(leaves_pin as u8)) || !is_arr_pin(ta_plan.pins[leaves_pin].kind) {
+        return None;
+    }
+    let Instr::Add { dst: sum, a: suma, b: sumb } = code[ip + 27] else {
+        return None;
+    };
+    if !((suma == sum && sumb == leaf_val) || (sumb == sum && suma == leaf_val)) {
+        return None;
+    }
+    let Instr::AddInt { dst: td, a: ta, imm: 1, .. } = code[ip + 28] else {
+        return None;
+    };
+    if td != tree || ta != tree {
+        return None;
+    }
+    let Instr::Jump { target: j_outer } = code[ip + 29] else {
+        return None;
+    };
+    if j_outer as usize != ip {
+        return None;
+    }
+    // Only the expected internal branch targets may be jump targets inside `ip+1..=loop_end`.
+    for j in (ip + 1)..=loop_end {
+        if plan.jump_targets.contains(&j)
+            && !matches!(j - ip, 3 | 14 | 19 | 22 | 23)
+        {
+            return None;
+        }
+    }
+    // All outer live regs must have distinct XMM homes and no write-through/split-recv aliasing.
+    let live_regs = [tree, trees, internal, leaf_count, row, sum];
+    let mut live_homes = [0u8; 6];
+    for (k, &r) in live_regs.iter().enumerate() {
+        live_homes[k] = match plan.reg_home.get(&r)? {
+            Home::Xmm(h) => *h,
+            _ => return None,
+        };
+    }
+    if tree == sum
+        || tree == trees
+        || sum == trees
+        || live_homes[0] == live_homes[5]
+        || live_homes[0] == live_homes[1]
+        || live_homes[5] == live_homes[1]
+        || plan.write_through.contains(&tree)
+        || plan.write_through.contains(&sum)
+        || plan.split_recvs.contains(&tree)
+        || plan.split_recvs.contains(&sum)
+    {
+        return None;
+    }
+    let temps = [
+        offset, node, idx1, feat_idx, z0, cond, idx2, feat_val, idx3, thr_val, c2a, m2a, c2b, m2b,
+        tlc, lsum, lidx, leaf_val,
+    ];
+    for &t in &temps {
+        if live_regs.contains(&t) || plan.split_recvs.contains(&t) {
+            return None;
+        }
+        // Each temp is defined before use on every iteration of `ip..=loop_end`.
+        // Skipping writes to `t` in the GBDT prefix is sound iff `t` is dead at
+        // `exit_ip` (no path from `exit_ip` reads `t` before overwriting it).
+        if !reg_dead_at(proto, exit_ip, t) {
+            return None;
+        }
+    }
+    Some(GbdtTreeLoop {
+        tree,
+        trees,
+        internal,
+        leaf_count,
+        row,
+        sum,
+        split_pin,
+        feat_pin,
+        feat_kind,
+        thr_pin,
+        leaves_pin,
+        exit_target,
+    })
+}
+
+/// True if register `reg` is provably dead at `start_ip` — i.e., no control-flow
+/// path from `start_ip` reads `reg` before unconditionally overwriting it.
+/// Fails closed on async/generator/eval/handler/fused ops.
+fn reg_dead_at(proto: &FuncProto, start_ip: usize, reg: u16) -> bool {
+    if proto.is_async
+        || proto.is_generator
+        || !proto.eval_sites.is_empty()
+        || proto.arguments_reg == Some(reg)
+        || proto.rest_reg == Some(reg)
+        || proto.val_capture_regs.contains(&reg)
+        || crate::codegen::proto_has_handler_ops(proto)
+    {
+        return false;
+    }
+    let code = &proto.code;
+    let n = code.len();
+    let mut visited = vec![false; n];
+    let mut work = Vec::with_capacity(16);
+    let mut uses = Vec::with_capacity(8);
+    work.push(start_ip);
+    while let Some(pc) = work.pop() {
+        if pc >= n || visited[pc] {
+            continue;
+        }
+        visited[pc] = true;
+        let ins = &code[pc];
+        uses.clear();
+        crate::codegen::instr_uses_into(ins, &mut uses);
+        if uses.contains(&reg) {
+            return false;
+        }
+        if crate::codegen::writes_reg(ins) == Some(reg) {
+            continue;
+        }
+        match *ins {
+            Instr::Return { .. }
+            | Instr::ReturnUndefined
+            | Instr::Throw { .. }
+            | Instr::TailCall { .. }
+            | Instr::TailCallWithThis { .. } => {}
+            Instr::Jump { target } => work.push(target as usize),
+            Instr::JumpIfFalse { target, .. }
+            | Instr::JumpIfTrue { target, .. }
+            | Instr::JumpIfNotLt { target, .. }
+            | Instr::JumpIfNotLe { target, .. } => {
+                work.push(pc + 1);
+                work.push(target as usize);
+            }
+            Instr::Yield { .. }
+            | Instr::YieldDelegate { .. }
+            | Instr::Await { .. }
+            | Instr::JumpFinally { .. }
+            | Instr::PushHandler { .. }
+            | Instr::PushFinally { .. }
+            | Instr::EndFinally { .. }
+            | Instr::FuseEqJump { .. }
+            | Instr::FuseIntEqJump { .. }
+            | Instr::FuseIntNeJump { .. }
+            | Instr::FuseConstEqJump { .. }
+            | Instr::FuseStrSwitch { .. }
+            | Instr::FuseIntSwitch { .. }
+            | Instr::FuseTypeOfJump { .. }
+            | Instr::FuseNotJump { .. }
+            | Instr::FuseNullJump { .. }
+            | Instr::FuseIntCmpJump { .. }
+            | Instr::FuseGlobalCmpJump { .. }
+            | Instr::FuseAddIntJump { .. }
+            | Instr::FusePopHandlerJump { .. }
+            | Instr::FuseGlobalIntCmpJump { .. }
+            | Instr::FuseGlobalIncJump { .. } => return false,
+            _ => work.push(pc + 1),
+        }
+    }
+    true
+}
+
+/// Emit a pure-prefix, branchless integer-register GBDT tree-ensemble loop
+/// using only scratch `rax/rcx/rdx/xmm0/xmm1` and Win64 shadow `[rsp + 0..32]`.
+/// Falls back mid-loop at tree boundary (`tree_h = current_tree`) if any array
+/// element is non-numeric or out-of-bounds, preserving 100% JS bit-exactness.
+fn emit_gbdt_tree_loop_prefix(
+    ops: &mut crate::codegen::X64Asm,
+    m: &GbdtTreeLoop,
+    plan: &RegionPlan,
+    int_proven: &rustc_hash::FxHashSet<u16>,
+    ta_base: i32,
+    after_loop: dynasmrt::DynamicLabel,
+) {
+    let tree_h = xh(plan, m.tree);
+    let trees_h = xh(plan, m.trees);
+    let internal_h = xh(plan, m.internal);
+    let leaf_count_h = xh(plan, m.leaf_count);
+    let row_h = xh(plan, m.row);
+    let sum_h = xh(plan, m.sum);
+    let split_off = ta_base + 32 * m.split_pin as i32;
+    let feat_off = ta_base + 32 * m.feat_pin as i32;
+    let thr_off = ta_base + 32 * m.thr_pin as i32;
+    let leaves_off = ta_base + 32 * m.leaves_pin as i32;
+
+    let fallback = ops.new_dynamic_label();
+    let mid_fallback = ops.new_dynamic_label();
+    let tree_loop = ops.new_dynamic_label();
+    let node_loop = ops.new_dynamic_label();
+    let take_left = ops.new_dynamic_label();
+    let node_step_done = ops.new_dynamic_label();
+    let sum_ok = ops.new_dynamic_label();
+
+    // 1. Empty-trip check: if !(tree < trees) (including NaN), exit directly.
+    dynasm!(ops
+        ; ucomisd Rx(tree_h), Rx(trees_h)
+        ; jae => after_loop
+        ; jp => after_loop
+    );
+    // Helper: check exact non-negative integer <= 2^30 - 1, store 32-bit at `[rsp + slot]`
+    // (or validate only when `slot < 0`).
+    let emit_u30_check = |ops: &mut crate::codegen::X64Asm, reg: u16, h: u8, slot: i32| {
+        dynasm!(ops
+            ; cvttsd2si rax, Rx(h)
+            ; cmp rax, 0x3FFF_FFFFi32
+            ; ja => fallback
+        );
+        if !int_proven.contains(&reg) {
+            dynasm!(ops
+                ; cvtsi2sd xmm0, rax
+                ; ucomisd xmm0, Rx(h)
+                ; jne => fallback
+                ; jp => fallback
+            );
+        }
+        if slot >= 0 {
+            dynasm!(ops ; mov DWORD [rsp + slot], eax);
+        }
+    };
+    // Stack scratch `[rsp+0..32]`:
+    //   [rsp+0..4]   = tree (u32)
+    //   [rsp+4..8]   = internal (u32)
+    //   [rsp+8..12]  = row (u32)
+    //   [rsp+12..16] = trees (u32)
+    //   [rsp+16..24] = split_cur = split_ptr + offset * 8 (u64)
+    //   [rsp+24..32] = thr_cur   = thr_ptr   + offset * 8 (u64)
+    emit_u30_check(ops, m.tree, tree_h, 0);
+    emit_u30_check(ops, m.internal, internal_h, 4);
+    emit_u30_check(ops, m.row, row_h, 8);
+    emit_u30_check(ops, m.trees, trees_h, 12);
+    emit_u30_check(ops, m.leaf_count, leaf_count_h, -1);
+    // 2. Hoisted bounds & overflow checks:
+    //    internal >= 1, trees * internal <= split_len & thr_len & 2^30-1.
+    dynasm!(ops
+        ; mov eax, DWORD [rsp + 4]        // internal
+        ; test eax, eax
+        ; jz => fallback
+        ; mov ecx, DWORD [rsp + 12]       // trees
+        ; imul rax, rcx                   // trees * internal (64-bit, exact)
+        ; mov rdx, 0x3FFF_FFFFi32
+        ; cmp rax, rdx
+        ; ja => fallback
+        ; cmp rax, [rsp + split_off + 16]
+        ; ja => fallback
+        ; cmp rax, [rsp + thr_off + 16]
+        ; ja => fallback
+        // Pre-advance split_cur and thr_cur by initial `offset = tree * internal`.
+        ; mov eax, DWORD [rsp + 0]
+        ; mov ecx, DWORD [rsp + 4]
+        ; imul rax, rcx
+        ; shl rax, 3
+        ; mov rdx, [rsp + split_off + 8]
+        ; add rdx, rax
+        ; mov [rsp + 16], rdx
+        ; mov rdx, [rsp + thr_off + 8]
+        ; add rdx, rax
+        ; mov [rsp + 24], rdx
+    );
+    // 3. Outer tree loop: `for (tree; tree < trees; tree++)`.
+    dynasm!(ops
+        ; => tree_loop
+        ; xor eax, eax                    // node = 0
+        ; => node_loop
+        // Load splitFeatures[offset + node] directly via pre-advanced `split_cur`.
+        ; mov rdx, [rsp + 16]
+        ; mov rcx, [rdx + rax * 8]
+        ; mov rdx, rcx
+        ; shr rdx, 48
+        ; cmp edx, INT_TAG_HI as i32
+        ; jne => mid_fallback
+        ; movsxd rcx, ecx                 // feature = i32 (sign-extended)
+        ; test ecx, ecx
+        ; js => take_left
+        // feature >= 0: load features[row + feature] into xmm0.
+        ; mov edx, DWORD [rsp + 8]        // row
+        ; add rcx, rdx                    // row + feature
+        ; cmp rcx, [rsp + feat_off + 16]
+        ; jae => mid_fallback
+        ; mov rdx, [rsp + feat_off + 8]
+    );
+    if m.feat_kind == 7 {
+        dynasm!(ops
+            ; movss xmm0, [rdx + rcx * 4]
+            ; cvtss2sd xmm0, xmm0
+        );
+    } else {
+        dynasm!(ops ; movsd xmm0, [rdx + rcx * 8]);
+    }
+    // Load thresholds[offset + node] directly via pre-advanced `thr_cur` into xmm1.
+    dynasm!(ops
+        ; mov rdx, [rsp + 24]
+        ; mov rcx, [rdx + rax * 8]
+        ; mov rdx, rcx
+        ; shr rdx, 48
+        ; cmp edx, INT_TAG_HI as i32
+        ; je > thr_is_int
+        ; sub edx, (INT_TAG_HI + 1) as i32
+        ; cmp edx, 3
+        ; jbe => mid_fallback
+        ; movq xmm1, rcx
+        ; jmp > thr_ready
+        ; thr_is_int:
+        ; cvtsi2sd xmm1, ecx
+        ; thr_ready:
+        // Branchless split: ucomisd(thresh, feat) sets CF=1 iff feat > thresh OR either NaN!
+        ; ucomisd xmm1, xmm0
+        ; setb cl
+        ; movzx ecx, cl
+        ; lea rax, [rax + rax + 1]
+        ; add rax, rcx
+        ; jmp => node_step_done
+        ; => take_left
+        ; lea rax, [rax + rax + 1]
+        ; => node_step_done
+        ; mov ecx, DWORD [rsp + 4]        // internal
+        ; cmp rax, rcx
+        ; jb => node_loop
+        // 4. Leaf read: leaves[tree * leafCount + node - internal].
+        ; mov edx, DWORD [rsp + 0]        // tree
+        ; cvttsd2si rcx, Rx(leaf_count_h) // leafCount (validated u30 in prologue)
+        ; imul rdx, rcx
+        ; add rdx, rax                    // tree * leafCount + node
+        ; mov ecx, DWORD [rsp + 4]        // internal
+        ; sub rdx, rcx                    // leaf_idx
+        ; cmp rdx, [rsp + leaves_off + 16]
+        ; jae => mid_fallback
+        ; mov rcx, [rsp + leaves_off + 8]
+        ; mov rax, [rcx + rdx * 8]
+    );
+    emit_box_to_home(ops, 0, mid_fallback);
+    dynasm!(ops
+        ; addsd Rx(sum_h), xmm0
+        // Advance split_cur & thr_cur by `internal * 8`, and `tree += 1`.
+        ; mov ecx, DWORD [rsp + 4]        // internal
+        ; shl rcx, 3
+        ; add [rsp + 16], rcx
+        ; add [rsp + 24], rcx
+        ; mov eax, DWORD [rsp + 0]
+        ; inc eax
+        ; mov DWORD [rsp + 0], eax
+        ; cmp eax, DWORD [rsp + 12]       // trees
+        ; jb => tree_loop
+        // Canonicalize sum once if any leaf produced NaN.
+        ; ucomisd Rx(sum_h), Rx(sum_h)
+        ; jnp => sum_ok
+        ; mov rax, QWORD QNAN_BITS as i64
+        ; movq Rx(sum_h), rax
+        ; => sum_ok
+        ; movaps Rx(tree_h), Rx(trees_h)
+        ; jmp => after_loop
+        ; => mid_fallback
+        ; mov eax, DWORD [rsp + 0]
+        ; cvtsi2sd Rx(tree_h), rax
+        ; => fallback
+    );
+}
+
 /// Restore only the callee-saved `xmm6..15` homes actually used by this region,
 /// pop the saved gprs, and `ret`.
 fn emit_region_restore_used(
@@ -2036,6 +2634,24 @@ pub(crate) fn compile_region_regalloc(
                     eprintln!(
                         "[jit] DOUBLE region [{start},{end}] ta-saxpy prefix at ip={ip}..{}",
                         saxpy.exit_target - 1
+                    );
+                }
+                flag_cmp = None;
+                lc = None;
+            } else if let Some(gbdt) = match_gbdt_tree_loop(proto, ip, e, &plan, ta_plan) {
+                let after = region_target(
+                    gbdt.exit_target,
+                    start,
+                    end,
+                    &in_region,
+                    &mut exit_stubs,
+                    &mut ops,
+                );
+                emit_gbdt_tree_loop_prefix(&mut ops, &gbdt, &plan, &int_proven, ta_base, after);
+                if crate::jitlog_enabled() {
+                    eprintln!(
+                        "[jit] DOUBLE region [{start},{end}] gbdt-tree prefix at ip={ip}..{}",
+                        gbdt.exit_target - 1
                     );
                 }
                 flag_cmp = None;
