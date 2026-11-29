@@ -1,18 +1,22 @@
-//! C-ABI v1 contract between the core ZIPP VM host and dynamic language/runtime
+//! C-ABI v2 contract between the core ZIPP VM host and dynamic language/runtime
 //! plugins (`.dll` / `.so` / `.dylib`).
 //!
-//! Design invariants:
+//! Design invariants (normative spec in `docs/PLUGIN_ABI_STABILITY.md`):
+//! - Both [`ZippHostVtable`] and [`ZippPluginV1`] carry `(abi_version, struct_size)`
+//!   headers checked during plugin handshake.
 //! - Every buffer allocated across a DLL boundary carries its own `free_fn`,
 //!   preventing allocator/CRT mismatches on Windows.
 //! - Guest JS/VM values pass as raw 64-bit NaN-boxed [`ZippVal`] bit patterns,
-//!   zero-copy and identical to `zipp_vm::value::Value::to_bits()`.
+//!   zero-copy and identical to `zipp_vm::value::Value::bits()`.
+//! - Explicit GC rooting (`vm_root_push`/`vm_root_pop` and traced per-VM state
+//!   via `vm_plugin_state_set_rooted`) keeps heap values live across safepoints.
 //! - Plugins that compile to ZIPP's shared register bytecode (`ZBC`) execute
 //!   directly on the host VM and native JIT with zero VM duplication.
 
 use std::ffi::c_void;
 
 /// Current C-ABI version negotiated at `zipp_plugin_entry(abi_version)`.
-pub const ZIPP_PLUGIN_ABI_VERSION: u32 = 1;
+pub const ZIPP_PLUGIN_ABI_VERSION: u32 = 2;
 
 /// Symbol name exported by every dynamic ZIPP plugin shared library.
 pub const ZIPP_PLUGIN_ENTRY_SYMBOL: &[u8] = b"zipp_plugin_entry\0";
@@ -308,14 +312,24 @@ pub struct ZippNativeDecl {
     pub user_data: *mut c_void,
 }
 
+/// GC mark callback passed by the host VM to a plugin's [`ZippGcTraceFn`].
+/// Plugins MUST call this for every live guest [`ZippVal`] stored in rooted
+/// per-VM state and MUST NOT allocate or re-enter the VM inside `trace_fn`.
+pub type ZippGcMarkFn = extern "C" fn(ctx: *mut c_void, val: ZippVal);
+
+/// GC root-visitor callback registered with [`ZippHostVtable::vm_plugin_state_set_rooted`].
+pub type ZippGcTraceFn = extern "C" fn(state: *mut c_void, mark: ZippGcMarkFn, ctx: *mut c_void);
+
 /// Function table provided by the core ZIPP VM host to every loaded plugin.
 ///
-/// Plugins use this vtable to manipulate guest VM values, invoke guest functions,
-/// register plugin native functions, compile JS runtime seeds to ZBC, and execute
-/// compiled ZBC programs directly on the core VM + native JIT.
+/// Plugins use this vtable to manipulate guest VM values, root heap handles
+/// across GC safepoints, invoke guest functions, register plugin native
+/// functions, compile JS runtime seeds to ZBC, and execute compiled ZBC
+/// programs directly on the core VM + native JIT.
 #[repr(C)]
 pub struct ZippHostVtable {
     pub abi_version: u32,
+    pub struct_size: u32,
 
     // ---- Value / String / BigInt helpers ----
     pub vm_alloc_str: extern "C" fn(vm: *mut c_void, ptr: *const u8, len: usize) -> ZippVal,
@@ -442,12 +456,35 @@ pub struct ZippHostVtable {
         ptr: *mut c_void,
         drop_fn: Option<extern "C" fn(*mut c_void)>,
     ),
+
+    // ---- ABI v2: GC Rooting & Shared-VM Bytecode/Output Helpers ----
+    /// Push a guest value onto the VM's GC-traced root stack.
+    /// Returns the previous root-stack depth token (`u32::MAX` on overflow).
+    pub vm_root_push: extern "C" fn(vm: *mut c_void, val: ZippVal) -> u32,
+    /// Restore the VM's GC-traced root stack to `prev_depth` (LIFO with `vm_root_push`).
+    pub vm_root_pop: extern "C" fn(vm: *mut c_void, prev_depth: u32),
+    /// Attach per-VM plugin state with both a destructor and a GC root tracer.
+    pub vm_plugin_state_set_rooted: extern "C" fn(
+        vm: *mut c_void,
+        key: u64,
+        ptr: *mut c_void,
+        drop_fn: Option<extern "C" fn(*mut c_void)>,
+        trace_fn: Option<ZippGcTraceFn>,
+    ),
+    /// Current total function count (`main + eval`) in the VM, for dynamic ZBC compilation.
+    pub vm_func_count: extern "C" fn(vm: *mut c_void) -> u32,
+    /// Global slot index of `name` in `vm.program.global_names`, or `-1` if absent.
+    pub vm_global_slot:
+        extern "C" fn(vm: *mut c_void, name_ptr: *const u8, name_len: usize) -> i32,
+    /// Write guest output bytes respecting the VM's stdout streaming vs buffered mode.
+    pub vm_write_output: extern "C" fn(vm: *mut c_void, ptr: *const u8, len: usize),
 }
 
 /// Static plugin descriptor returned by `zipp_plugin_entry(abi_version)`.
 #[repr(C)]
 pub struct ZippPluginV1 {
     pub abi_version: u32,
+    pub struct_size: u32,
     pub kind: ZippPluginKind,
     /// Canonical lowercase identifier (e.g. `"typescript"`, `"php"`, `"rust"`, `"python"`, `"lua"`).
     pub id: ZippSlice,
@@ -524,5 +561,58 @@ pub struct ZippPluginV1 {
 
 unsafe impl Sync for ZippPluginV1 {}
 
+impl ZippHostVtable {
+    /// Expected byte size of [`ZippHostVtable`] for [`ZIPP_PLUGIN_ABI_VERSION`].
+    pub const STRUCT_SIZE: u32 = std::mem::size_of::<Self>() as u32;
+
+    /// Validate that a host vtable passed across the C-ABI matches the compiled ABI.
+    #[inline]
+    pub fn is_compatible(&self) -> bool {
+        self.abi_version == ZIPP_PLUGIN_ABI_VERSION && self.struct_size >= Self::STRUCT_SIZE
+    }
+}
+
+impl ZippPluginV1 {
+    /// Expected byte size of [`ZippPluginV1`] for [`ZIPP_PLUGIN_ABI_VERSION`].
+    pub const STRUCT_SIZE: u32 = std::mem::size_of::<Self>() as u32;
+}
+
 /// Signature of every plugin library's single exported symbol `zipp_plugin_entry`.
 pub type ZippPluginEntryFn = extern "C" fn(abi_version: u32) -> *const ZippPluginV1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_header_offsets_and_sizes() {
+        assert_eq!(core::mem::offset_of!(ZippHostVtable, abi_version), 0);
+        assert_eq!(core::mem::offset_of!(ZippHostVtable, struct_size), 4);
+        assert_eq!(core::mem::offset_of!(ZippPluginV1, abi_version), 0);
+        assert_eq!(core::mem::offset_of!(ZippPluginV1, struct_size), 4);
+        assert!(ZippHostVtable::STRUCT_SIZE as usize >= 32 * core::mem::size_of::<usize>());
+        assert!(ZippPluginV1::STRUCT_SIZE as usize >= 10 * core::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn zipp_val_encoding_roundtrip() {
+        assert!(zipp_val_is_undefined(ZIPP_VAL_UNDEFINED));
+        assert!(zipp_val_is_null(ZIPP_VAL_NULL));
+        assert_eq!(zipp_val_as_bool(zipp_val_bool(true)), Some(true));
+        assert_eq!(zipp_val_as_bool(zipp_val_bool(false)), Some(false));
+        assert_eq!(zipp_val_as_int(zipp_val_int(-42)), Some(-42));
+        assert_eq!(zipp_val_as_int(zipp_val_int(0)), Some(0));
+        assert_eq!(zipp_val_as_f64(zipp_val_f64(3.25)), Some(3.25));
+        assert!(zipp_val_as_f64(zipp_val_f64(f64::NAN)).unwrap().is_nan());
+        assert_eq!(zipp_val_as_f64(zipp_val_f64(-0.0)).unwrap().is_sign_negative(), true);
+        assert!(zipp_val_is_heap(TAG_HEAP | 123));
+        assert!(!zipp_val_is_number(TAG_HEAP | 123));
+    }
+
+    #[test]
+    fn owned_buf_frees_cleanly() {
+        let b = ZippOwnedBuf::from_string("hello-abi".into());
+        assert_eq!(b.as_bytes(), b"hello-abi");
+        assert_eq!(b.to_string_and_free(), "hello-abi");
+    }
+}

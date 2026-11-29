@@ -267,6 +267,7 @@ mod ir;
 #[cfg(feature = "linear-ascii")]
 mod linear;
 mod matchers;
+#[cfg(not(feature = "compact-utf16"))]
 mod multilit;
 mod optimizer;
 mod packed_intervals;

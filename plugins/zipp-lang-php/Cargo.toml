@@ -1,23 +1,17 @@
 [package]
 name = "zipp-lang-php"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
-description = "PHP 8.x dynamic language plugin for ZIPP (dual-mode HTML/PHP, OOP, GD, AES, OPcache, native JIT)."
-
-[workspace]
-resolver = "2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-VM-duplication PHP 8.x language plugin for ZIPP (dual-mode HTML/PHP, OOP, SPL, AES, OPcache, executing directly on core zipp.exe VM + JIT)."
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
-zipp-vm = { path = "../../crates/zipp-vm", default-features = false, features = ["jit", "php"] }
+zipp-bytecode = { path = "../../crates/zipp-bytecode", features = ["php"] }
+zipp-phpparse = { path = "../../crates/zipp-vm/src/lang/php/parser" }
 
-[profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = "symbols"
+[build-dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }

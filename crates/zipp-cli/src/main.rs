@@ -303,6 +303,8 @@ fn run_sandbox_delegate(args: &[String]) -> Result<(), String> {
         PathBuf::from(name)
     };
     let status = std::process::Command::new(&bin)
+        .env("ZIPP_NO_PLUGINS", "1")
+        .env("ZIPP_PLUGIN_STRICT", "1")
         .args(args)
         .status()
         .map_err(|e| {
@@ -317,7 +319,48 @@ fn run_sandbox_delegate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_global_plugin_flags(args: &[String]) -> Result<(zipp_plugin_api::PluginPolicy, usize), String> {
+    let mut policy = zipp_plugin_api::PluginPolicy::from_env();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--no-plugins" {
+            policy.disabled = true;
+            i += 1;
+        } else if a == "--strict-plugins" {
+            policy.set_strict(true);
+            i += 1;
+        } else if a == "--allow-cwd-plugins" {
+            policy.allow_cwd = true;
+            i += 1;
+        } else if let Some(csv) = a.strip_prefix("--allow-plugins=") {
+            policy.allowlist = Some(zipp_plugin_api::loader::parse_allowlist_csv(csv));
+            i += 1;
+        } else if a == "--allow-plugins" {
+            let csv = args
+                .get(i + 1)
+                .ok_or("usage: --allow-plugins=<id1,id2,...>")?;
+            policy.allowlist = Some(zipp_plugin_api::loader::parse_allowlist_csv(csv));
+            i += 2;
+        } else if let Some(dir) = a.strip_prefix("--plugin-dir=") {
+            policy.extra_dirs.push(PathBuf::from(dir));
+            i += 1;
+        } else if a == "--plugin-dir" {
+            let dir = args
+                .get(i + 1)
+                .ok_or("usage: --plugin-dir=<directory>")?;
+            policy.extra_dirs.push(PathBuf::from(dir));
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    Ok((policy, i))
+}
+
 fn run(args: &[String]) -> Result<(), String> {
+    let (policy, start_idx) = parse_global_plugin_flags(args)?;
+    let args = &args[start_idx..];
     let Some(first) = args.first().map(String::as_str) else {
         print_help();
         return Ok(());
@@ -333,7 +376,7 @@ fn run(args: &[String]) -> Result<(), String> {
             print_version(rest.first().map(String::as_str) == Some("--json"));
             Ok(())
         }
-        "plugin" | "plugins" => plugins::handle_plugin_cmd(rest),
+        "plugin" | "plugins" => plugins::handle_plugin_cmd(rest, &policy),
         "sandbox" => run_sandbox_delegate(rest),
         "js" | "js-vm" => {
             if rest.first().map(String::as_str) == Some("--sandbox") {
@@ -418,21 +461,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 .get(idx)
                 .ok_or("usage: zipp run [--lang=<name>] <file> [args...]")?;
             let extra = &rest[idx + 1..];
-            dispatch_file(lang.as_deref(), file, extra)
+            dispatch_file(lang.as_deref(), file, extra, &policy)
         }
         // Known language/runtime plugin commands — lazily load ONLY the requested plugin DLL!
         "ts" | "typescript" | "py" | "python" | "php" | "rs" | "rust" | "lua" | "node" | "nodejs" => {
-            plugins::run_plugin_by_name(first, rest)
+            plugins::run_plugin_by_name(first, rest, &policy)
         }
         other => {
             // If `other` is an existing file path, auto-dispatch by extension/shebang.
             let p = Path::new(other);
             if p.is_file() {
-                return dispatch_file(None, other, rest);
+                return dispatch_file(None, other, rest, &policy);
             }
             // Otherwise check if an installed third-party language plugin matches `other`!
-            if let Ok(()) = plugins::run_plugin_by_name(other, rest) {
-                return Ok(());
+            if !policy.disabled {
+                if let Ok(()) = plugins::run_plugin_by_name(other, rest, &policy) {
+                    return Ok(());
+                }
             }
             Err(format!(
                 "unknown command or file `{other}` (run `zipp --help` or `zipp plugin list`)"
@@ -441,7 +486,12 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn dispatch_file(explicit_lang: Option<&str>, file: &str, extra: &[String]) -> Result<(), String> {
+fn dispatch_file(
+    explicit_lang: Option<&str>,
+    file: &str,
+    extra: &[String],
+    policy: &zipp_plugin_api::PluginPolicy,
+) -> Result<(), String> {
     if let Some(lang) = explicit_lang {
         match lang.trim().to_ascii_lowercase().as_str() {
             "js" | "javascript" | "cjs" => {
@@ -452,7 +502,7 @@ fn dispatch_file(explicit_lang: Option<&str>, file: &str, extra: &[String]) -> R
                 enable_node_runtime(file, extra);
                 return emit(zipp_vm::run_module_file(Path::new(file), None)?);
             }
-            _ => return plugins::run_file_with_plugin(Some(lang), Path::new(file), extra),
+            _ => return plugins::run_file_with_plugin(Some(lang), Path::new(file), extra, policy),
         }
     }
     let p = Path::new(file);
@@ -470,7 +520,7 @@ fn dispatch_file(explicit_lang: Option<&str>, file: &str, extra: &[String]) -> R
             enable_node_runtime(file, extra);
             emit(zipp_vm::run_module_file(p, None)?)
         }
-        _ => plugins::run_file_with_plugin(None, p, extra),
+        _ => plugins::run_file_with_plugin(None, p, extra, policy),
     }
 }
 
@@ -508,23 +558,35 @@ fn print_help() {
         "zipp {} — lightweight, modular polyglot VM (ES2025 core + dynamic language plugins)\n\
 \n\
 usage:\n\
-  zipp js  <file.js> [harness]    run a JavaScript script (zero plugin overhead)\n\
-  zipp mjs <file.mjs> [harness]   run an ES module\n\
-  zipp <lang> <file> [args...]    run via language plugin (ts, py, php, rs, lua, ...)\n\
-  zipp run [--lang=L] <file>      auto-detect language by extension, shebang, or directive\n\
-  zipp plugin list                list discovered language & runtime plugins\n\
-  zipp plugin info <name>         inspect plugin ABI, capabilities, and size\n\
-  zipp plugin dirs                show plugin search paths\n\
-  zipp sandbox [limits] <file>    run untrusted code via hardened zipp-sandbox\n\
-  zipp bc  <file.js> [--module]   compile to register bytecode and print\n\
-  zipp ast <file.js> [--module]   parse and print AST\n\
-  zipp --version [--json]         build identity\n\
+  zipp [flags] js  <file.js> [harness]    run a JavaScript script (zero plugin overhead)\n\
+  zipp [flags] mjs <file.mjs> [harness]   run an ES module\n\
+  zipp [flags] <lang> <file> [args...]    run via language plugin (ts, py, php, rs, lua, ...)\n\
+  zipp [flags] run [--lang=L] <file>      auto-detect language by extension, shebang, or directive\n\
+  zipp plugin list                        list discovered language & runtime plugins\n\
+  zipp plugin info <name>                 inspect plugin ABI, SHA-256, capabilities, and size\n\
+  zipp plugin dirs                        show active plugin search paths\n\
+  zipp plugin policy                      inspect active plugin security & discovery policy\n\
+  zipp plugin manifest [dir]              generate plugins.sha256 integrity manifest\n\
+  zipp sandbox [limits] <file>            run untrusted code via hardened zipp-sandbox (plugins disabled)\n\
+  zipp bc  <file.js> [--module]           compile to register bytecode and print\n\
+  zipp ast <file.js> [--module]           parse and print AST\n\
+  zipp --version [--json]                 build identity\n\
+\n\
+plugin security flags:\n\
+  --no-plugins                            disable all native plugin discovery & loading\n\
+  --strict-plugins                        require verified plugins.sha256 manifest; exe/plugins only\n\
+  --allow-plugins=<id1,id2>               only allow listed plugin IDs to load\n\
+  --plugin-dir=<dir>                      add an explicit trusted plugin directory\n\
+  --allow-cwd-plugins                     opt-in to searching ./plugins in CWD (off by default)\n\
 \n\
 environment:\n\
-  ZIPP_PLUGIN_DIR=<dirs>          extra plugin search directories\n\
-  ZIPP_NOJIT=1                    disable native JIT (interpreter only)\n\
-  ZIPP_GC_STRESS=1                collect on every allocation\n\
-  ZIPP_CACHE_DIR=<dir>            bytecode cache directory (empty: disabled)",
+  ZIPP_NO_PLUGINS=1                       disable native plugins completely (hard-set in sandbox)\n\
+  ZIPP_PLUGIN_STRICT=1                    require plugins.sha256 manifest verification\n\
+  ZIPP_ALLOW_PLUGINS=<id1,id2>            comma-separated plugin ID allowlist\n\
+  ZIPP_PLUGIN_DIR=<dirs>                  extra plugin search directories\n\
+  ZIPP_NOJIT=1                            disable native JIT (interpreter only)\n\
+  ZIPP_GC_STRESS=1                        collect on every allocation\n\
+  ZIPP_CACHE_DIR=<dir>                    bytecode cache directory (empty: disabled)",
         env!("CARGO_PKG_VERSION")
     );
 }

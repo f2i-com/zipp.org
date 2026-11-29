@@ -14317,7 +14317,7 @@ impl Heap {
     /// Ask for the next collection to be a major one (and for one to run at
     /// the next safe point): what a heap ceiling's conviction waits for, since
     /// only a major reclaims old garbage.
-    #[cfg(feature = "instrument")]
+    #[cfg(any(feature = "instrument", test))]
     pub(crate) fn request_major(&mut self) {
         #[cfg(feature = "safe-sandbox")]
         {
@@ -14744,7 +14744,7 @@ impl Heap {
             }
             #[cfg(not(feature = "safe-sandbox"))]
             HeapObj::Object(_) => {
-                self.free_slot_object(idx);
+                self.free_slot_object(idx, accounting);
                 false
             }
             #[cfg(feature = "safe-sandbox")]
@@ -14776,7 +14776,7 @@ impl Heap {
                 self.free_slot_tail(idx);
                 false
             }
-            _ => self.free_slot_cold(idx),
+            _ => self.free_slot_cold(idx, accounting),
         }
     }
 
@@ -14816,7 +14816,7 @@ impl Heap {
 
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(never)]
-    fn free_slot_object(&mut self, idx: u32) {
+    fn free_slot_object(&mut self, idx: u32, accounting: bool) {
         let i = idx as usize;
         #[cfg(feature = "jit")]
         let was_settled = self.hot_mirror[i].shape != crate::shape::DICT;
@@ -14824,7 +14824,9 @@ impl Heap {
         {
             self.hot_mirror[i] = HotMirror::CLEAR;
         }
-        self.clear_payload_charge(idx);
+        if accounting {
+            self.clear_payload_charge(idx);
+        }
         let HeapObj::Object(mut m) =
             std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
         else {
@@ -14880,7 +14882,7 @@ impl Heap {
     /// `Class`, large `Str`, `PyAttrs`, `safe-sandbox` objects).
     #[cold]
     #[inline(never)]
-    fn free_slot_cold(&mut self, idx: u32) -> bool {
+    fn free_slot_cold(&mut self, idx: u32, accounting: bool) -> bool {
         let i = idx as usize;
         // Fast path for dead Python layout-mode attribute storage: recycles
         // small value buffers directly into `arr_pool`.
@@ -14890,7 +14892,9 @@ impl Heap {
             {
                 self.hot_mirror[i] = HotMirror::CLEAR;
             }
-            self.clear_payload_charge(idx);
+            if accounting {
+                self.clear_payload_charge(idx);
+            }
             let HeapObj::PyAttrs { vals, .. } =
                 std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
             else {
@@ -14913,7 +14917,9 @@ impl Heap {
         {
             self.hot_mirror[i] = HotMirror::CLEAR;
         }
-        self.clear_payload_charge(idx);
+        if accounting {
+            self.clear_payload_charge(idx);
+        }
         let dead = std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN));
         let is_class = matches!(&dead, HeapObj::Class(_));
         match &dead {

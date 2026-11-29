@@ -17,9 +17,10 @@
 pub mod abi;
 pub mod loader;
 pub mod lz;
+pub mod sha256;
 
 pub use abi::{
-    ZippHostVtable, ZippNativeDecl, ZippNativeFn, ZippOwnedBuf, ZippPluginKind, ZippPluginV1,
-    ZippSlice, ZippStatus, ZippVal, ZIPP_PLUGIN_ABI_VERSION,
+    ZippGcMarkFn, ZippGcTraceFn, ZippHostVtable, ZippNativeDecl, ZippNativeFn, ZippOwnedBuf,
+    ZippPluginKind, ZippPluginV1, ZippSlice, ZippStatus, ZippVal, ZIPP_PLUGIN_ABI_VERSION,
 };
-pub use loader::{LoadedPlugin, PluginManager};
+pub use loader::{LoadedPlugin, PluginManager, PluginPolicy};

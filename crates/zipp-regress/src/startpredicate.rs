@@ -6,10 +6,12 @@ use crate::ir;
 use crate::ir::Node;
 use crate::unicode;
 use crate::util::{add_utf8_first_bytes_to_bitmap, utf8_first_byte};
+#[cfg(all(not(feature = "std"), not(feature = "compact-utf16")))]
+use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use memchr::memmem;
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(feature = "compact-utf16")))]
 use std::sync::Arc;
 
 /// Check if a node is anchored to the start of the line/string.
@@ -549,6 +551,7 @@ pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
     // multiline mode is disabled, since in multiline mode ^ can match
     // at the beginning of any line, not just the string start.
     if is_start_anchored(&re.node) && !re.flags.multiline {
+        #[cfg(not(feature = "compact-utf16"))]
         if let Some(dfa) = crate::multilit::extract_multi_lit_dfa(&re.node, unicode_mode) {
             return StartPredicate::StartAnchoredMultiLit(Arc::new(dfa));
         }
@@ -560,6 +563,7 @@ pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
             AbstractStartPredicate::Sequence(seq).resolve_to_insn()
         }
         Pred::Always(p) => {
+            #[cfg(not(feature = "compact-utf16"))]
             if let Some(dfa) = crate::multilit::extract_multi_lit_dfa(&re.node, unicode_mode) {
                 return StartPredicate::MultiLiteral(Arc::new(dfa));
             }

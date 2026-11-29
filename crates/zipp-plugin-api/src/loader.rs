@@ -1,17 +1,34 @@
-//! Zero-dependency dynamic shared library loader (`LoadLibraryW`/`dlopen`)
-//! and plugin manager for ZIPP.
+//! Zero-dependency dynamic shared library loader (`LoadLibraryW`/`dlopen`),
+//! security policy enforcement, and plugin manager for ZIPP.
 //!
-//! Core `zipp` NEVER scans or loads plugins when running plain JavaScript
-//! (`zipp js file.js`), keeping JS startup overhead strictly 0.0 ms. Plugins
-//! are discovered and loaded lazily only when a non-JS language or capability
-//! is requested, or when `zipp plugin list/info` is invoked.
+//! Security & lifetime invariants:
+//! - Native plugins are trusted native machine code, NOT sandboxed guest apps.
+//! - Core `zipp` NEVER scans or loads plugins when running plain JavaScript
+//!   (`zipp js file.js`), keeping JS startup overhead strictly 0.0 ms.
+//! - Auto-discovery from the current working directory (`./plugins`) and raw
+//!   `<exe_dir>` is **disabled by default** to prevent CWD DLL hijacking.
+//! - `--no-plugins` / `ZIPP_NO_PLUGINS=1` (and `zipp sandbox`) blocks all
+//!   dynamic library loading unconditionally.
+//! - `--strict-plugins` / `ZIPP_PLUGIN_STRICT=1` enforces production mode:
+//!   ignores env/user-home paths, restricts discovery to explicit trusted
+//!   directories, and requires SHA-256 verification against `plugins.sha256`
+//!   before `LoadLibraryW`/`dlopen`.
+//! - Even outside strict mode, whenever a `plugins.sha256` manifest exists
+//!   in a plugin directory, every plugin loaded from that directory MUST match
+//!   its recorded SHA-256 digest before `os_dlopen`.
+//! - Once any executable hook on a [`LoadedPlugin`] is invoked, callers MUST
+//!   call [`LoadedPlugin::pin_for_process`] so `Drop` never unmaps code pages
+//!   referenced by VM callbacks, destructors, or GC tracers.
 
 use crate::abi::{
     ZippPluginEntryFn, ZippPluginKind, ZippPluginV1, ZIPP_PLUGIN_ABI_VERSION,
     ZIPP_PLUGIN_ENTRY_SYMBOL,
 };
+use crate::sha256;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Platform shared library file extension (`dll` / `so` / `dylib`).
 pub const PLUGIN_EXT: &str = if cfg!(windows) {
@@ -22,20 +39,355 @@ pub const PLUGIN_EXT: &str = if cfg!(windows) {
     "so"
 };
 
-/// A dynamically loaded plugin shared library kept alive for the host's lifetime.
+/// Canonical SHA-256 manifest filename checked inside each plugin directory.
+pub const PLUGIN_MANIFEST_FILE: &str = "plugins.sha256";
+
+/// Security and discovery policy governing dynamic native plugin loading.
+#[derive(Debug, Clone)]
+pub struct PluginPolicy {
+    /// Disable ALL native plugin loading (`--no-plugins` / `ZIPP_NO_PLUGINS=1`).
+    pub disabled: bool,
+    /// Production strict mode (`--strict-plugins` / `ZIPP_PLUGIN_STRICT=1`):
+    /// disables env/home/CWD search paths, requires SHA-256 manifest verification,
+    /// and disables wildcard `discover_all()` unless plugins are manifest-verified
+    /// and allowlisted.
+    pub strict: bool,
+    /// Allow loading from `./plugins` in the current working directory (default `false`).
+    pub allow_cwd: bool,
+    /// Allow loading directly from `<exe_dir>` alongside `zipp.exe` (default `false`).
+    pub allow_exe_dir_root: bool,
+    /// Allow directories from `ZIPP_PLUGIN_DIR` (default `!strict`).
+    pub allow_env_dirs: bool,
+    /// Allow `~/.zipp/plugins` (default `!strict`).
+    pub allow_user_home: bool,
+    /// Require a valid `plugins.sha256` manifest entry for every loaded plugin (default `strict`).
+    pub require_manifest: bool,
+    /// Additional explicitly trusted directories (`--plugin-dir=<dir>`).
+    pub extra_dirs: Vec<PathBuf>,
+    /// Optional explicit allowlist of plugin IDs or stems (`--allow-plugins=ts,lua`).
+    pub allowlist: Option<Vec<String>>,
+}
+
+impl Default for PluginPolicy {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            strict: false,
+            allow_cwd: false,
+            allow_exe_dir_root: false,
+            allow_env_dirs: true,
+            allow_user_home: true,
+            require_manifest: false,
+            extra_dirs: Vec::new(),
+            allowlist: None,
+        }
+    }
+}
+
+impl PluginPolicy {
+    /// Construct a policy initialized from environment variables:
+    /// - `ZIPP_NO_PLUGINS=1` -> `disabled = true`
+    /// - `ZIPP_PLUGIN_STRICT=1` -> `strict = true`, `require_manifest = true`,
+    ///   `allow_env_dirs = false`, `allow_user_home = false`, `allow_cwd = false`
+    /// - `ZIPP_ALLOW_PLUGINS=id1,id2` -> explicit allowlist
+    pub fn from_env() -> Self {
+        let disabled = env_truthy("ZIPP_NO_PLUGINS");
+        let strict = env_truthy("ZIPP_PLUGIN_STRICT");
+        let allowlist = std::env::var("ZIPP_ALLOW_PLUGINS")
+            .ok()
+            .map(|csv| parse_allowlist_csv(&csv))
+            .filter(|v| !v.is_empty());
+        Self {
+            disabled,
+            strict,
+            allow_cwd: false,
+            allow_exe_dir_root: false,
+            allow_env_dirs: !strict,
+            allow_user_home: !strict,
+            require_manifest: strict,
+            extra_dirs: Vec::new(),
+            allowlist,
+        }
+    }
+
+    /// Policy that blocks all native plugin loading (used by `zipp sandbox` and `--no-plugins`).
+    pub fn disabled_policy() -> Self {
+        Self {
+            disabled: true,
+            strict: true,
+            allow_cwd: false,
+            allow_exe_dir_root: false,
+            allow_env_dirs: false,
+            allow_user_home: false,
+            require_manifest: true,
+            extra_dirs: Vec::new(),
+            allowlist: Some(Vec::new()),
+        }
+    }
+
+    /// Strict production policy: only `<exe_dir>/plugins` and explicit `extra_dirs`,
+    /// mandatory `plugins.sha256` digest verification before `dlopen`.
+    pub fn strict_policy() -> Self {
+        Self {
+            disabled: false,
+            strict: true,
+            allow_cwd: false,
+            allow_exe_dir_root: false,
+            allow_env_dirs: false,
+            allow_user_home: false,
+            require_manifest: true,
+            extra_dirs: Vec::new(),
+            allowlist: None,
+        }
+    }
+
+    /// Enable strict mode on an existing policy, disabling untrusted search paths.
+    pub fn set_strict(&mut self, strict: bool) {
+        self.strict = strict;
+        if strict {
+            self.allow_cwd = false;
+            self.allow_exe_dir_root = false;
+            self.allow_env_dirs = false;
+            self.allow_user_home = false;
+            self.require_manifest = true;
+        }
+    }
+
+    /// Compute deduplicated plugin search directories according to this policy.
+    pub fn resolve_dirs(&self) -> Vec<PathBuf> {
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut dirs = Vec::new();
+        for d in &self.extra_dirs {
+            dirs.push(d.clone());
+        }
+        if self.allow_env_dirs && !self.strict {
+            if let Ok(env_dirs) = std::env::var("ZIPP_PLUGIN_DIR") {
+                let sep = if cfg!(windows) { ';' } else { ':' };
+                for part in env_dirs.split(sep) {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        dirs.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                dirs.push(exe_dir.join("plugins"));
+                if self.allow_exe_dir_root && !self.strict {
+                    dirs.push(exe_dir.to_path_buf());
+                }
+            }
+        }
+        if self.allow_cwd && !self.strict {
+            if let Ok(cwd) = std::env::current_dir() {
+                dirs.push(cwd.join("plugins"));
+            }
+        }
+        if self.allow_user_home && !self.strict {
+            if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+            {
+                dirs.push(PathBuf::from(home).join(".zipp").join("plugins"));
+            }
+        }
+        let mut unique = Vec::new();
+        for d in dirs {
+            if !unique.contains(&d) {
+                unique.push(d);
+            }
+        }
+        unique
+    }
+
+    /// Pre-`dlopen` check: whether a candidate library filename stem (e.g. `"zipp_lang_lua"`)
+    /// is permitted by `allowlist`.
+    pub fn is_stem_allowed(&self, stem: &str) -> bool {
+        if self.disabled {
+            return false;
+        }
+        let Some(ref list) = self.allowlist else {
+            return true;
+        };
+        let norm = stem.strip_prefix("lib").unwrap_or(stem).to_ascii_lowercase();
+        let short = norm
+            .strip_prefix("zipp_lang_")
+            .or_else(|| norm.strip_prefix("zipp_plugin_"))
+            .unwrap_or(&norm);
+        list.iter().any(|entry| {
+            let e = entry.to_ascii_lowercase();
+            e == norm
+                || e == short
+                || canonical_stem_for_alias(&e).is_some_and(|s| s == norm)
+        })
+    }
+
+    /// Post-`dlopen` check against the plugin's declared `id` and alias `names`.
+    pub fn is_plugin_allowed(&self, id: &str, names: &[&str], path: &Path) -> bool {
+        if self.disabled {
+            return false;
+        }
+        let Some(ref list) = self.allowlist else {
+            return true;
+        };
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.strip_prefix("lib").unwrap_or(s).to_ascii_lowercase())
+            .unwrap_or_default();
+        list.iter().any(|entry| {
+            let e = entry.to_ascii_lowercase();
+            id.eq_ignore_ascii_case(&e)
+                || names.iter().any(|n| n.eq_ignore_ascii_case(&e))
+                || (!stem.is_empty() && stem == e)
+        })
+    }
+}
+
+/// Parse a comma-separated allowlist string (`"ts,lua,php"`).
+pub fn parse_allowlist_csv(csv: &str) -> Vec<String> {
+    csv.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn canonical_stem_for_alias(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ts" | "typescript" | "tsx" | "jsx" => Some("zipp_lang_ts"),
+        "php" | "phtml" => Some("zipp_lang_php"),
+        "rs" | "rust" => Some("zipp_lang_rust"),
+        "py" | "python" | "pyw" => Some("zipp_lang_python"),
+        "lua" | "lua5.4" => Some("zipp_lang_lua"),
+        "node" | "nodejs" => Some("zipp_plugin_node"),
+        "wasm" | "webassembly" => Some("zipp_plugin_wasm"),
+        "gpu" => Some("zipp_plugin_gpu"),
+        _ => None,
+    }
+}
+
+/// Verify `path` against `<parent>/plugins.sha256` (if present, or mandatory when `require_manifest`).
+/// Returns the computed lowercase hex SHA-256 digest of `path`.
+pub fn verify_plugin_integrity(path: &Path, require_manifest: bool) -> Result<String, String> {
+    let digest = sha256::sha256_file_hex(path)?;
+    let Some(dir) = path.parent() else {
+        if require_manifest {
+            return Err(format!(
+                "strict plugin policy requires {PLUGIN_MANIFEST_FILE} next to {}",
+                path.display()
+            ));
+        }
+        return Ok(digest);
+    };
+    let manifest_path = dir.join(PLUGIN_MANIFEST_FILE);
+    if !manifest_path.is_file() {
+        if require_manifest {
+            return Err(format!(
+                "strict plugin policy rejected {}: missing integrity manifest {}",
+                path.display(),
+                manifest_path.display()
+            ));
+        }
+        return Ok(digest);
+    }
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+    let map = sha256::parse_manifest(&text)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid plugin filename: {}", path.display()))?;
+    let key = if cfg!(windows) {
+        fname.to_ascii_lowercase()
+    } else {
+        fname.to_owned()
+    };
+    let Some(expected) = map.get(&key) else {
+        return Err(format!(
+            "plugin integrity check failed: `{fname}` is not listed in {}",
+            manifest_path.display()
+        ));
+    };
+    if !sha256::digest_eq(&digest, expected) {
+        return Err(format!(
+            "plugin integrity check failed for `{fname}`: SHA-256 mismatch (expected {expected}, got {digest})"
+        ));
+    }
+    Ok(digest)
+}
+
+/// Generate a `plugins.sha256` manifest string for every plugin file in `dir`.
+pub fn generate_manifest_for_dir(dir: &Path) -> Result<String, String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read plugin directory {}: {e}", dir.display()))?;
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_plugin_filename(p))
+        .collect();
+    paths.sort();
+    let mut out = String::from("# ZIPP native plugin SHA-256 integrity manifest\n");
+    for p in paths {
+        let digest = sha256::sha256_file_hex(&p)?;
+        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+            out.push_str(&format!("{digest}  {fname}\n"));
+        }
+    }
+    Ok(out)
+}
+
+/// A dynamically loaded plugin shared library.
+///
+/// Metadata-only probing may drop and unload the shared library cleanly.
+/// Before invoking ANY executable hook (`attach_vm`, `compile_to_*`,
+/// `run_source`, `run_cli`), callers MUST call [`Self::pin_for_process`] so
+/// `Drop` never unmaps code pages referenced by VM callbacks or destructors.
 pub struct LoadedPlugin {
     handle: *mut c_void,
     descriptor: *const ZippPluginV1,
     path: PathBuf,
     file_size: u64,
+    sha256: String,
+    pinned: AtomicBool,
 }
 
 unsafe impl Send for LoadedPlugin {}
 unsafe impl Sync for LoadedPlugin {}
 
 impl LoadedPlugin {
-    /// Load a single plugin shared library from `path` and verify its ABI version.
+    /// Load a single plugin shared library from `path` with integrity & ABI v2 verification.
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::load_with_policy(path, &PluginPolicy::default())
+    }
+
+    /// Load a single plugin shared library from `path` enforcing `policy` BEFORE `os_dlopen`.
+    pub fn load_with_policy(path: &Path, policy: &PluginPolicy) -> Result<Self, String> {
+        if policy.disabled {
+            return Err(
+                "native plugins are disabled by policy (--no-plugins / ZIPP_NO_PLUGINS=1)".into(),
+            );
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if !policy.is_stem_allowed(stem) {
+            return Err(format!(
+                "plugin `{}` is blocked by allowlist policy",
+                path.display()
+            ));
+        }
+        // Verify SHA-256 BEFORE mapping/executing DllMain or ELF constructors!
+        let digest = verify_plugin_integrity(path, policy.require_manifest)?;
+
         let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let handle = unsafe { os_dlopen(path)? };
         let sym = unsafe { os_dlsym(handle, ZIPP_PLUGIN_ENTRY_SYMBOL) };
@@ -55,7 +407,7 @@ impl LoadedPlugin {
                 path.display()
             ));
         }
-        let abi = unsafe { (*desc).abi_version };
+        let (abi, struct_size) = unsafe { ((*desc).abi_version, (*desc).struct_size) };
         if abi != ZIPP_PLUGIN_ABI_VERSION {
             unsafe { os_dlclose(handle) };
             return Err(format!(
@@ -63,12 +415,45 @@ impl LoadedPlugin {
                 path.display()
             ));
         }
-        Ok(Self {
+        if struct_size != ZippPluginV1::STRUCT_SIZE {
+            unsafe { os_dlclose(handle) };
+            return Err(format!(
+                "plugin {} has ZippPluginV1 size {struct_size}B, expected {}B",
+                path.display(),
+                ZippPluginV1::STRUCT_SIZE
+            ));
+        }
+        let loaded = Self {
             handle,
             descriptor: desc,
             path: path.to_path_buf(),
             file_size,
-        })
+            sha256: digest,
+            pinned: AtomicBool::new(false),
+        };
+        let names = loaded.names();
+        if !policy.is_plugin_allowed(loaded.id(), &names, path) {
+            return Err(format!(
+                "plugin `{}` ({}) is blocked by allowlist policy",
+                loaded.id(),
+                path.display()
+            ));
+        }
+        Ok(loaded)
+    }
+
+    /// Permanently pin this shared library in the host process address space so
+    /// [`Drop`] will never call `FreeLibrary`/`dlclose`. MUST be called before
+    /// invoking any executable plugin hook (`attach_vm`, `compile_to_*`,
+    /// `run_source`, `run_cli`).
+    #[inline]
+    pub fn pin_for_process(&self) {
+        self.pinned.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_pinned(&self) -> bool {
+        self.pinned.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -84,6 +469,11 @@ impl LoadedPlugin {
     #[inline]
     pub fn file_size(&self) -> u64 {
         self.file_size
+    }
+
+    #[inline]
+    pub fn sha256(&self) -> &str {
+        &self.sha256
     }
 
     pub fn id(&self) -> &str {
@@ -124,7 +514,8 @@ impl LoadedPlugin {
 
     pub fn matches_name(&self, query: &str) -> bool {
         let q = query.trim().to_ascii_lowercase();
-        self.id().eq_ignore_ascii_case(&q) || self.names().iter().any(|n| n.eq_ignore_ascii_case(&q))
+        self.id().eq_ignore_ascii_case(&q)
+            || self.names().iter().any(|n| n.eq_ignore_ascii_case(&q))
     }
 
     pub fn matches_extension(&self, ext: &str) -> bool {
@@ -144,15 +535,16 @@ impl LoadedPlugin {
 
 impl Drop for LoadedPlugin {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if !self.handle.is_null() && !self.pinned.load(Ordering::Acquire) {
             unsafe { os_dlclose(self.handle) };
-            self.handle = std::ptr::null_mut();
         }
+        self.handle = std::ptr::null_mut();
     }
 }
 
-/// Discovers and caches dynamic ZIPP plugins from standard plugin directories.
+/// Discovers and caches dynamic ZIPP plugins under an explicit [`PluginPolicy`].
 pub struct PluginManager {
+    policy: PluginPolicy,
     search_dirs: Vec<PathBuf>,
     loaded: Vec<LoadedPlugin>,
 }
@@ -165,19 +557,36 @@ impl Default for PluginManager {
 
 impl PluginManager {
     pub fn new() -> Self {
+        Self::with_policy(PluginPolicy::from_env())
+    }
+
+    pub fn with_policy(policy: PluginPolicy) -> Self {
+        let search_dirs = policy.resolve_dirs();
         Self {
-            search_dirs: default_plugin_dirs(),
+            policy,
+            search_dirs,
             loaded: Vec::new(),
         }
+    }
+
+    pub fn policy(&self) -> &PluginPolicy {
+        &self.policy
     }
 
     pub fn search_dirs(&self) -> &[PathBuf] {
         &self.search_dirs
     }
 
-    /// Fast direct lookup by canonical plugin library stem without scanning all DLLs.
-    /// E.g. `try_load_stem("zipp_lang_php")` tries `<dir>/zipp_lang_php.dll` (and `lib...so`).
+    /// Fast direct lookup by canonical plugin library stem without scanning unrelated DLLs.
     pub fn load_by_stem(&mut self, stem: &str) -> Result<&LoadedPlugin, String> {
+        if self.policy.disabled {
+            return Err(
+                "native plugins are disabled by policy (--no-plugins / ZIPP_NO_PLUGINS=1)".into(),
+            );
+        }
+        if !self.policy.is_stem_allowed(stem) {
+            return Err(format!("plugin `{stem}` is blocked by allowlist policy"));
+        }
         if let Some(idx) = self.loaded.iter().position(|p| {
             p.path()
                 .file_stem()
@@ -196,16 +605,14 @@ impl PluginManager {
             ]
         };
 
-        let mut tried = Vec::new();
         for dir in &self.search_dirs {
             for fname in &candidates {
                 let p = dir.join(fname);
                 if p.is_file() {
-                    let plugin = LoadedPlugin::load(&p)?;
+                    let plugin = LoadedPlugin::load_with_policy(&p, &self.policy)?;
                     self.loaded.push(plugin);
                     return Ok(self.loaded.last().unwrap());
                 }
-                tried.push(p);
             }
         }
 
@@ -220,9 +627,14 @@ impl PluginManager {
         ))
     }
 
-    /// Discover and load every `zipp_lang_*` and `zipp_plugin_*` shared library
-    /// across all configured plugin search directories.
+    /// Discover and load `zipp_lang_*` and `zipp_plugin_*` shared libraries
+    /// permitted by `self.policy`.
     pub fn discover_all(&mut self) -> Vec<String> {
+        if self.policy.disabled {
+            return vec![
+                "native plugins are disabled by policy (--no-plugins / ZIPP_NO_PLUGINS=1)".into(),
+            ];
+        }
         let mut warnings = Vec::new();
         let dirs = self.search_dirs.clone();
         for dir in dirs {
@@ -235,6 +647,13 @@ impl PluginManager {
                 if !is_plugin_filename(&path) {
                     continue;
                 }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if !self.policy.is_stem_allowed(stem) {
+                    continue;
+                }
                 let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 if self.loaded.iter().any(|p| {
                     std::fs::canonicalize(p.path()).unwrap_or_else(|_| p.path().to_path_buf())
@@ -242,7 +661,7 @@ impl PluginManager {
                 }) {
                     continue;
                 }
-                match LoadedPlugin::load(&path) {
+                match LoadedPlugin::load_with_policy(&path, &self.policy) {
                     Ok(plugin) => {
                         if !self.loaded.iter().any(|p| p.id() == plugin.id()) {
                             self.loaded.push(plugin);
@@ -261,63 +680,87 @@ impl PluginManager {
 
     /// Resolve a language plugin by `--lang` name (`"ts"`, `"php"`, `"rust"`, `"py"`, `"lua"`, ...).
     pub fn find_by_name(&mut self, name: &str) -> Result<&LoadedPlugin, String> {
-        // Fast path: map well-known short names directly to stem to avoid scanning unrelated DLLs.
-        let fast_stem = match name.trim().to_ascii_lowercase().as_str() {
-            "ts" | "typescript" | "tsx" | "jsx" => Some("zipp_lang_ts"),
-            "php" => Some("zipp_lang_php"),
-            "rs" | "rust" => Some("zipp_lang_rust"),
-            "py" | "python" => Some("zipp_lang_python"),
-            "lua" => Some("zipp_lang_lua"),
-            "node" => Some("zipp_plugin_node"),
-            "wasm" | "webassembly" => Some("zipp_plugin_wasm"),
-            "gpu" => Some("zipp_plugin_gpu"),
-            _ => None,
-        };
-        if let Some(stem) = fast_stem {
-            if let Ok(idx) = self.load_by_stem_idx(stem) {
-                return Ok(&self.loaded[idx]);
+        if self.policy.disabled {
+            return Err(
+                "native plugins are disabled by policy (--no-plugins / ZIPP_NO_PLUGINS=1)".into(),
+            );
+        }
+        if let Some(stem) = canonical_stem_for_alias(name) {
+            match self.load_by_stem_idx(stem) {
+                Ok(idx) => return Ok(&self.loaded[idx]),
+                Err(e)
+                    if e.contains("blocked by allowlist")
+                        || e.contains("integrity check failed")
+                        || e.contains("strict plugin policy") =>
+                {
+                    return Err(e);
+                }
+                Err(_) => {}
             }
         }
-        // Fallback: discover all installed plugins (supports any 3rd-party plugin!).
+        // In strict mode, refuse wildcard directory scanning unless an explicit allowlist is set.
+        if self.policy.strict && self.policy.allowlist.is_none() {
+            return Err(format!(
+                "strict plugin policy blocked wildcard discovery for `{name}`; place its verified library in `<zipp>/plugins/` with `{PLUGIN_MANIFEST_FILE}` or pass `--allow-plugins`"
+            ));
+        }
         let _ = self.discover_all();
         if let Some(idx) = self.loaded.iter().position(|p| p.matches_name(name)) {
             return Ok(&self.loaded[idx]);
         }
         Err(format!(
-            "no ZIPP plugin found for language `{name}`. Place its plugin library in `<zipp>/plugins/` or set `ZIPP_PLUGIN_DIR`."
+            "no ZIPP plugin found for language `{name}`. Place its plugin library in `<zipp>/plugins/` or pass `--plugin-dir`."
         ))
     }
 
     /// Resolve a language plugin by file extension (e.g. `"php"`, `"rs"`, `"py"`, `"ts"`, `"lua"`).
-    pub fn find_by_extension(&mut self, ext: &str) -> Option<&LoadedPlugin> {
+    pub fn find_by_extension(&mut self, ext: &str) -> Result<Option<&LoadedPlugin>, String> {
+        if self.policy.disabled {
+            return Err(
+                "native plugins are disabled by policy (--no-plugins / ZIPP_NO_PLUGINS=1)".into(),
+            );
+        }
         let e = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-        let fast_stem = match e.as_str() {
-            "ts" | "mts" | "cts" | "tsx" | "jsx" => Some("zipp_lang_ts"),
-            "php" | "phtml" => Some("zipp_lang_php"),
-            "rs" => Some("zipp_lang_rust"),
-            "py" | "pyw" => Some("zipp_lang_python"),
-            "lua" => Some("zipp_lang_lua"),
-            _ => None,
-        };
-        if let Some(stem) = fast_stem {
-            if let Ok(idx) = self.load_by_stem_idx(stem) {
-                return Some(&self.loaded[idx]);
+        if let Some(stem) = canonical_stem_for_alias(&e) {
+            match self.load_by_stem_idx(stem) {
+                Ok(idx) => return Ok(Some(&self.loaded[idx])),
+                Err(err)
+                    if err.contains("blocked by allowlist")
+                        || err.contains("integrity check failed")
+                        || err.contains("strict plugin policy") =>
+                {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
+        if self.policy.strict && self.policy.allowlist.is_none() {
+            return Ok(None);
+        }
         let _ = self.discover_all();
-        self.loaded
+        Ok(self
+            .loaded
             .iter()
             .position(|p| p.matches_extension(&e))
-            .map(|i| &self.loaded[i])
+            .map(|i| &self.loaded[i]))
     }
 
     /// Resolve a language plugin by shebang command basename.
-    pub fn find_by_shebang(&mut self, cmd: &str) -> Option<&LoadedPlugin> {
+    pub fn find_by_shebang(&mut self, cmd: &str) -> Result<Option<&LoadedPlugin>, String> {
+        if self.policy.disabled {
+            return Err(
+                "native plugins are disabled by policy (--no-plugins / ZIPP_NO_PLUGINS=1)".into(),
+            );
+        }
+        if self.policy.strict && self.policy.allowlist.is_none() {
+            return Ok(None);
+        }
         let _ = self.discover_all();
-        self.loaded
+        Ok(self
+            .loaded
             .iter()
             .position(|p| p.matches_shebang(cmd))
-            .map(|i| &self.loaded[i])
+            .map(|i| &self.loaded[i]))
     }
 
     fn load_by_stem_idx(&mut self, stem: &str) -> Result<usize, String> {
@@ -334,7 +777,7 @@ impl PluginManager {
     }
 }
 
-fn is_plugin_filename(path: &Path) -> bool {
+pub fn is_plugin_filename(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
@@ -352,38 +795,8 @@ fn is_plugin_filename(path: &Path) -> bool {
     s.starts_with("zipp_lang_") || s.starts_with("zipp_plugin_")
 }
 
-fn default_plugin_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(env_dirs) = std::env::var("ZIPP_PLUGIN_DIR") {
-        let sep = if cfg!(windows) { ';' } else { ':' };
-        for part in env_dirs.split(sep) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                dirs.push(PathBuf::from(trimmed));
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            dirs.push(exe_dir.join("plugins"));
-            dirs.push(exe_dir.to_path_buf());
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("plugins"));
-    }
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        dirs.push(PathBuf::from(home).join(".zipp").join("plugins"));
-    }
-    // Deduplicate preserving priority order.
-    let mut unique = Vec::new();
-    for d in dirs {
-        if !unique.contains(&d) {
-            unique.push(d);
-        }
-    }
-    unique
-}
+#[allow(dead_code)]
+fn _unused_manifest_map(_: HashMap<String, String>) {}
 
 // ---- Platform OS dynamic library bindings (zero external dependencies) ----
 
@@ -484,5 +897,72 @@ unsafe fn os_dlclose(handle: *mut c_void) {
     }
     unsafe {
         let _ = dlclose(handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_excludes_cwd_and_exe_root() {
+        let p = PluginPolicy::default();
+        assert!(!p.allow_cwd);
+        assert!(!p.allow_exe_dir_root);
+        let cwd_plugins = std::env::current_dir().unwrap().join("plugins");
+        let dirs = p.resolve_dirs();
+        assert!(
+            !dirs.contains(&cwd_plugins),
+            "default policy must never auto-discover ./plugins from CWD"
+        );
+    }
+
+    #[test]
+    fn disabled_policy_blocks_everything() {
+        let mut mgr = PluginManager::with_policy(PluginPolicy::disabled_policy());
+        assert!(mgr.search_dirs().is_empty());
+        assert!(mgr.load_by_stem("zipp_lang_lua").is_err());
+        assert!(mgr.find_by_name("lua").is_err());
+        assert!(mgr.find_by_extension("lua").is_err());
+        assert!(!mgr.discover_all().is_empty());
+    }
+
+    #[test]
+    fn allowlist_filters_stems_before_dlopen() {
+        let mut p = PluginPolicy::default();
+        p.allowlist = Some(vec!["lua".into(), "ts".into()]);
+        assert!(p.is_stem_allowed("zipp_lang_lua"));
+        assert!(p.is_stem_allowed("zipp_lang_ts"));
+        assert!(!p.is_stem_allowed("zipp_lang_php"));
+        assert!(!p.is_stem_allowed("zipp_lang_python"));
+        assert!(!p.is_stem_allowed("zipp_plugin_evil"));
+    }
+
+    #[test]
+    fn sha256_manifest_verifies_and_rejects_tampering() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zipp_plugin_sec_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let plugin_file = tmp.join(format!("zipp_lang_fake.{PLUGIN_EXT}"));
+        std::fs::write(&plugin_file, b"trusted-plugin-bytes-v1").unwrap();
+
+        // Strict mode without manifest must reject.
+        assert!(verify_plugin_integrity(&plugin_file, true).is_err());
+
+        // Generate valid manifest -> must pass in both strict and default modes.
+        let manifest = generate_manifest_for_dir(&tmp).unwrap();
+        std::fs::write(tmp.join(PLUGIN_MANIFEST_FILE), &manifest).unwrap();
+        assert!(verify_plugin_integrity(&plugin_file, true).is_ok());
+        assert!(verify_plugin_integrity(&plugin_file, false).is_ok());
+
+        // Tamper with plugin bytes -> must reject even in non-strict mode!
+        std::fs::write(&plugin_file, b"tampered-plugin-bytes!!").unwrap();
+        let err = verify_plugin_integrity(&plugin_file, false).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

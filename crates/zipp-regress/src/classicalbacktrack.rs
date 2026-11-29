@@ -2424,6 +2424,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
             StartPredicate::StartAnchored => {
                 self.scan_drain_anchored(start, cap, sink, &mut caps_buf)
             }
+            #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::StartAnchoredMultiLit(dfa) => {
                 if let Some(bytes) = self.input.start_bytes() {
                     if start != 0 || !dfa.matches_at(bytes, 0) {
@@ -2904,6 +2905,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         }
         match &re.start_pred {
             StartPredicate::StartAnchored => self.next_match_anchored(pos, next_start),
+            #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::StartAnchoredMultiLit(dfa) => {
                 if let Some(bytes) = self.input.start_bytes() {
                     if pos != self.input.left_end() || !dfa.matches_at(bytes, 0) {

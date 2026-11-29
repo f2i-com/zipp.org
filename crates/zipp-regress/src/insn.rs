@@ -255,10 +255,12 @@ pub enum StartPredicate {
 
     /// Look for any of several mandatory ASCII literal prefixes via a compact
     /// Aho-Corasick DFA.
+    #[cfg(not(feature = "compact-utf16"))]
     MultiLiteral(Arc<crate::multilit::MultiLitDfa>),
 
     /// The regex is anchored to the start of the string AND every match must
     /// begin at byte 0 with one of the mandatory ASCII literal prefixes in the DFA.
+    #[cfg(not(feature = "compact-utf16"))]
     StartAnchoredMultiLit(Arc<crate::multilit::MultiLitDfa>),
 
     /// The regex is anchored to the start of the line/string.
@@ -274,6 +276,7 @@ impl StartPredicate {
         match self {
             StartPredicate::Arbitrary => true,
             StartPredicate::StartAnchored => start == 0,
+            #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::StartAnchoredMultiLit(dfa) => start == 0 && dfa.matches_at(bytes, 0),
             StartPredicate::ByteSet1([b]) => bytes.get(start) == Some(b),
             StartPredicate::ByteSet2([a, b]) => {
@@ -288,6 +291,7 @@ impl StartPredicate {
             StartPredicate::ByteBracket(bitmap) => {
                 bytes.get(start).is_some_and(|&x| bitmap.contains(x))
             }
+            #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::MultiLiteral(dfa) => dfa.matches_at(bytes, start),
         }
     }
@@ -306,9 +310,12 @@ impl ByteSearcher for StartPredicate {
             StartPredicate::ByteSet3(set) => set.find_in(bytes),
             StartPredicate::ByteSeq(finder) => finder.find_in(bytes),
             StartPredicate::ByteBracket(bitmap) => bitmap.find_in(bytes),
+            #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::MultiLiteral(dfa) => dfa.find_in(bytes),
             // An anchored search makes one attempt and never searches.
-            StartPredicate::StartAnchored | StartPredicate::StartAnchoredMultiLit(_) => Some(0),
+            StartPredicate::StartAnchored => Some(0),
+            #[cfg(not(feature = "compact-utf16"))]
+            StartPredicate::StartAnchoredMultiLit(_) => Some(0),
         }
     }
 }
@@ -318,6 +325,7 @@ impl ByteSearcher for StartPredicate {
 ///
 /// Only ever dispatched for `AsciiInput` subjects (byte elements, no captures,
 /// unmetered builds), avoiding `BacktrackExecutor` and `rxjit` TLS setup.
+#[cfg(not(feature = "bounded-backtracking"))]
 #[derive(Debug, Clone)]
 pub enum AsciiFast {
     /// Matches a single byte in `bm` anywhere (`/\s/`, `/[A-Z]/`, `/[<>&\xA0]/`).
@@ -333,6 +341,7 @@ pub enum AsciiFast {
     SingleByteRun { bm: ByteBitmap, min: usize },
 }
 
+#[cfg(not(feature = "bounded-backtracking"))]
 impl AsciiFast {
     #[cfg(not(feature = "bounded-backtracking"))]
     #[inline]
@@ -438,6 +447,7 @@ pub struct CompiledRegex {
     pub start_pred: StartPredicate,
 
     // Direct ASCII-only matcher for trivial zero-capture patterns.
+    #[cfg(not(feature = "bounded-backtracking"))]
     pub ascii_fast: Option<AsciiFast>,
 
     // PATCH (see suffix_start.rs): optional byte-element-only start search.
@@ -528,11 +538,13 @@ impl CompiledRegex {
                     .saturating_add(core::mem::size_of::<memmem::Finder<'static>>())
                     .saturating_add(finder.needle().len());
             }
+            #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::MultiLiteral(dfa) | StartPredicate::StartAnchoredMultiLit(dfa) => {
                 bytes = bytes.saturating_add(dfa.resident_bytes());
             }
             _ => {}
         }
+        #[cfg(not(feature = "bounded-backtracking"))]
         if let Some(af) = &self.ascii_fast {
             bytes = bytes.saturating_add(af.resident_bytes());
         }

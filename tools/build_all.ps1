@@ -1,15 +1,15 @@
 <#
 .SYNOPSIS
-  Builds the core `zipp.exe` runtime and all modular dynamic plugins
-  (`lua`, `typescript`, `node`, `php`, `rust`, `python`) into `target\release\`.
+  Builds the core `zipp.exe` runtime and all 6 zero-VM-duplication modular
+  dynamic plugins (`lua`, `typescript`, `node`, `php`, `rust`, `python`) into
+  `target\release\` and generates the verified `plugins\plugins.sha256` manifest.
 
 .EXAMPLE
-  .\tools\build_all.ps1            # Fast build (core + all plugins)
-  .\tools\build_all.ps1 -Pgo       # PGO+PGSO core build + all plugins
+  .\tools\build_all.ps1            # Fast build (core + all 6 plugins + manifest)
+  .\tools\build_all.ps1 -Pgo       # PGO+PGSO core build + all 6 plugins + manifest
 #>
 param(
     [switch]$Pgo,
-    [switch]$SkipHeavyPlugins,
     [string]$TargetDir = ""
 )
 
@@ -42,31 +42,37 @@ try {
         }
     }
 
-    Write-Output "=== Building zero-VM-duplication plugins (lua, typescript, node) ==="
+    Write-Output "=== Building all 6 zero-VM-duplication plugins (lua, ts, node, rust, php, python) ==="
     Push-Location $RepoRoot
     try {
-        cargo build --release -p zipp-lang-lua -p zipp-lang-ts -p zipp-plugin-node
-        if ($LASTEXITCODE -ne 0) { throw "Core plugins build failed" }
+        cargo build --release `
+            -p zipp-lang-lua `
+            -p zipp-lang-ts `
+            -p zipp-plugin-node `
+            -p zipp-lang-rust `
+            -p zipp-lang-php `
+            -p zipp-lang-python
+        if ($LASTEXITCODE -ne 0) { throw "Plugins build failed" }
     } finally { Pop-Location }
-    foreach ($dll in @("zipp_lang_lua.dll", "zipp_lang_ts.dll", "zipp_plugin_node.dll")) {
+
+    foreach ($dll in @(
+        "zipp_lang_lua.dll",
+        "zipp_lang_ts.dll",
+        "zipp_plugin_node.dll",
+        "zipp_lang_rust.dll",
+        "zipp_lang_php.dll",
+        "zipp_lang_python.dll"
+    )) {
         Copy-Item (Join-Path $effectiveTarget "release\$dll") (Join-Path $OutPlugins $dll) -Force
     }
 
-    if (-not $SkipHeavyPlugins) {
-        Write-Output "=== Building full language frontend plugins (php, rust, python) ==="
-        foreach ($pkg in @("zipp-lang-php", "zipp-lang-rust", "zipp-lang-python")) {
-            $manifest = Join-Path $RepoRoot "plugins\$pkg\Cargo.toml"
-            Copy-Item (Join-Path $RepoRoot "Cargo.lock") (Join-Path $RepoRoot "plugins\$pkg\Cargo.lock") -Force
-            Write-Output "  -> $pkg"
-            cargo build --release --manifest-path $manifest
-            if ($LASTEXITCODE -ne 0) { throw "Failed building $pkg" }
-            $dll = $pkg.Replace("-", "_") + ".dll"
-            Copy-Item (Join-Path $effectiveTarget "release\$dll") (Join-Path $OutPlugins $dll) -Force
-        }
-    }
+    Write-Output "=== Generating plugins\plugins.sha256 manifest ==="
+    $zippExe = Join-Path $OutRelease "zipp.exe"
+    & $zippExe plugin manifest $OutPlugins
+    if ($LASTEXITCODE -ne 0) { throw "Manifest generation failed" }
 
     Write-Output "`n=== Installed Artifacts ==="
-    $coreSz = (Get-Item (Join-Path $OutRelease "zipp.exe")).Length
+    $coreSz = (Get-Item $zippExe).Length
     Write-Output ("  zipp.exe : {0:N2} MB" -f ($coreSz / 1MB))
     Get-ChildItem $OutPlugins -Filter *.dll | Sort-Object Name | ForEach-Object {
         Write-Output ("  plugins\{0,-22} : {1,8:N1} KB" -f $_.Name, ($_.Length / 1KB))

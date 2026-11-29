@@ -23,7 +23,7 @@
 // Lite shares internal types and Date's ISO helpers with the full engine.
 // Unreachable Intl/Temporal helpers are intentionally discarded by LTO.
 #![cfg_attr(feature = "wasm-lite", allow(dead_code))]
-use crate::bytecode::{Instr, Program, UpvalSource};
+use crate::bytecode::{FusedCodeExt, Instr, Program, UpvalSource};
 use crate::heap::{
     AsyncGenState, AsyncStateData, ClassData, GenState, Handler, Heap, HeapObj, ObjMap,
     PromiseState, PropAttr, ReactionPair, Reactions,
@@ -4933,6 +4933,9 @@ pub struct Vm<'p> {
     /// Last error string recorded by a plugin callback via `vm_throw_error`.
     #[cfg(feature = "plugin-host")]
     pub(crate) plugin_last_error: Option<String>,
+    /// Raw stdout buffer populated by `vm_write_output` when `console_sink` is None.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) plugin_raw_output: String,
 }
 
 /// B191 memo widths (hot names; anything else takes the full per-call proof).

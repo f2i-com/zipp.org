@@ -23,6 +23,7 @@ argon2 = { version = "0.5", features = ["std"], optional = true }
 # Decimal text to f64 without core's 10 KB power-of-five table (`num_parse`).
 # A crate of its own because zipp-pyparse uses it too.
 zipp-numparse = { path = "../zipp-numparse" }
+zipp-bytecode = { path = "../zipp-bytecode" }
 rustc-hash = { workspace = true }
 # Substring search over a string's own WTF-8 bytes (`indexOf` and friends on a
 # string holding a lone surrogate). Already in the graph through the regex and
@@ -89,7 +90,7 @@ wat = "1"
 # Artifact-internal, subtractive profile for the standalone ZIPP Lite WASM.
 # Retains ECMAScript core; omits ECMA-402 and Temporal. Do not feature-unify
 # with full embedders. Python and JIT are deliberately incompatible.
-wasm-lite = ["safe-sandbox", "wasm-no-fs-loader", "wasm-single-agent", "regress/compact-utf16"]
+wasm-lite = ["safe-sandbox", "wasm-no-fs-loader", "wasm-single-agent", "regress/compact-utf16", "zipp-bytecode/wasm-lite"]
 # The full WebAssembly artifacts share the UTF-16 and UCS-2 matcher bodies
 # too. The ASCII matcher, which serves every ASCII subject, stays its own.
 wasm-compact-regex = ["regress/compact-utf16"]
@@ -99,13 +100,13 @@ wasm-compact-regex = ["regress/compact-utf16"]
 # `zipp py`/`zipp run`, turns on its Python loop tier with
 # `ScriptState::enable_vm_jit`). Off by default so the JavaScript engine is
 # unchanged.
-python = ["dep:zipp-pyparse", "instrument"]
+python = ["dep:zipp-pyparse", "instrument", "zipp-bytecode/python"]
 # Experimental PHP 8.x frontend & HTTP SAPI runtime (`lang/php`).
 # Off by default so the JavaScript engine is unchanged.
-php = ["dep:zipp-phpparse", "instrument"]
+php = ["dep:zipp-phpparse", "instrument", "zipp-bytecode/php"]
 # Experimental Rust language frontend & backend runtime (`lang/rust`).
 # Off by default so the JavaScript engine is unchanged.
-rust = ["dep:zipp-rsparse", "instrument"]
+rust = ["dep:zipp-rsparse", "instrument", "zipp-bytecode/rust"]
 # Pure safe Rust Argon2id password hashing for `zipp rs` backend apps.
 rust-argon2 = ["rust", "dep:argon2"]
 # Optional bundled C SQLite (FTS5/R-Tree/JSON1) fallback for `zipp rs` backend
@@ -136,7 +137,7 @@ python-native-gpu = ["python"]
 # may be opted in statically via Cargo features for single-binary/WASM builds.
 default = ["jit", "plugin-host", "node"]
 # C-ABI dynamic plugin host bridge (`vm/plugin_host.rs`).
-plugin-host = ["dep:zipp-plugin-api"]
+plugin-host = ["dep:zipp-plugin-api", "zipp-bytecode/plugin-host"]
 # Keep all ~340 historical B001-B279 same-binary A/B `ZIPP_NO_*` switches
 # runtime-readable. Off by default in production builds so LLVM dead-code-
 # eliminates legacy fallback paths and removes atomic loads from hot paths.
@@ -183,7 +184,7 @@ meter-only = ["instrument"]
 # ScriptState has no filesystem-module-loader host surface, so retaining that
 # unreachable loader only enlarges the artifact and its interpreter dispatch.
 # Like `meter-only`, keep this out of feature-unified general zipp-vm graphs.
-wasm-no-fs-loader = ["meter-only"]
+wasm-no-fs-loader = ["meter-only", "zipp-bytecode/wasm-no-fs-loader"]
 # Artifact-internal specialization for the standalone zipp-wasm build. Browser
 # Workers provide the process/isolation boundary, so the embedded VM never
 # creates test262 `$262.agent.start` threads. The Atomics waiter machinery is
@@ -195,6 +196,7 @@ wasm-single-agent = ["meter-only"]
 # its index-based/safe implementations.
 safe-sandbox = [
     "instrument",
+    "zipp-bytecode/safe-sandbox",
     "regress/prohibit-unsafe",
     "regress/bounded-backtracking",
 ]

@@ -1173,10 +1173,11 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                 let t = build_table(&mut plan.tables, |b| bm.contains(b));
                 ScanPred::Table(t)
             }
-            StartPredicate::ByteSeq(_)
-            | StartPredicate::MultiLiteral(_)
-            | StartPredicate::StartAnchored
-            | StartPredicate::StartAnchoredMultiLit(_) => ScanPred::None,
+            StartPredicate::ByteSeq(_) | StartPredicate::StartAnchored => ScanPred::None,
+            #[cfg(not(feature = "compact-utf16"))]
+            StartPredicate::MultiLiteral(_) | StartPredicate::StartAnchoredMultiLit(_) => {
+                ScanPred::None
+            }
         }
     } else {
         ScanPred::None

@@ -397,7 +397,7 @@ impl Vm<'_> {
     /// Whether a collection may run once the next safe point is reached: setup
     /// has pinned the built-ins (`gc_floor`) and no native scope holds the
     /// collector off (`gc_lock`). The same test `maybe_gc` applies.
-    #[cfg(feature = "instrument")]
+    #[cfg(any(feature = "instrument", test))]
     pub(crate) fn gc_can_run_now(&self) -> bool {
         #[cfg(feature = "safe-sandbox")]
         let unlocked = self.gc_lock.get() == 0;
@@ -409,10 +409,17 @@ impl Vm<'_> {
     /// Run a MAJOR collection now. Only for callers at a safe point with no
     /// frame running, such as an embedder re-arming the heap ceiling between
     /// entries (`ScriptState::set_heap_limit`).
-    #[cfg(feature = "instrument")]
+    #[cfg(any(feature = "instrument", test))]
     pub(crate) fn collect_major_now(&mut self) {
         if self.frames.is_empty() && self.gc_can_run_now() {
             self.heap.request_major();
+            self.gc();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_minor_now(&mut self) {
+        if self.frames.is_empty() && self.gc_can_run_now() {
             self.gc();
         }
     }
@@ -706,6 +713,24 @@ impl Vm<'_> {
         // values across result rendering or the microtask drain (ZA-05).
         for &v in &self.host_result_roots {
             root_val!(v);
+        }
+        // Rooted per-VM native plugin state (registered via `vm_plugin_state_set_rooted`).
+        #[cfg(feature = "plugin-host")]
+        if !self.plugin_states.is_empty() {
+            extern "C" fn mark_plugin_val(
+                ctx: *mut core::ffi::c_void,
+                val: zipp_plugin_api::ZippVal,
+            ) {
+                // SAFETY: `ctx` points to `rm: RootMark` on the current stack frame.
+                let rm = unsafe { &mut *(ctx as *mut RootMark<'_>) };
+                rm.val(Value::from_bits(val));
+            }
+            let ctx_ptr = (&mut rm as *mut RootMark<'_>).cast::<core::ffi::c_void>();
+            for entry in self.plugin_states.values() {
+                if let Some(trace_fn) = entry.trace_fn {
+                    trace_fn(entry.ptr, mark_plugin_val, ctx_ptr);
+                }
+            }
         }
         // The hidden RegExp a literal's fused `test` runs on.
         if self.regexp_vehicle != 0 {

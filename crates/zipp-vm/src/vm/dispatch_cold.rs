@@ -4654,275 +4654,12 @@ impl<'p> Vm<'p> {
                 let mut prop_shape = self.build_prop_shape_plan(func_id);
                 let class_read = self.build_class_read_plan(func_id);
                 let enum_switches = self.build_enum_switch_plan(func_id);
-                // Tier O's inlinable callees, with their own property plans.
-                let mut opt_callees = crate::codegen::OptCallees::default();
-                if self.jit.opt_compiles_now(func_id) {
-                    opt_callees.const_props = self.build_const_prop_plan(func_id);
-                    opt_callees.keyed_get = self.build_keyed_get_plan(func_id);
-                    opt_callees.keyed_set = self.build_keyed_set_plan(func_id);
-                    let mut super_ctor_sites: Vec<(usize, u32)> = Vec::new();
-                    for (ip, instr) in self.func(func_id as usize).code.iter().enumerate() {
-                        match *instr {
-                            Instr::GetProp { .. } => {
-                                if let Some(lane) = self.ic_class_getter_poly(func_id, ip) {
-                                    opt_callees.poly_getters.insert(ip, lane);
-                                } else if let Some(lane) = self.ic_class_getter_read(func_id, ip) {
-                                    opt_callees.getters.insert(ip, lane);
-                                } else {
-                                    // Ahead of a one-shape plan too: a cache that
-                                    // has met two shapes (or a proved-absent shape)
-                                    // takes `GetPropPoly`. Also seed single-shape
-                                    // Tier-C discoveries missing from interpreter IC.
-                                    let ways = self.ic_own_data_ways(func_id, ip);
-                                    let has_absent = ways
-                                        .iter()
-                                        .any(|&(_, s)| s == crate::codegen::SHAPE_PAIR_ABSENT_SLOT);
-                                    if ways.len() >= 2 || has_absent {
-                                        opt_callees.poly.insert(ip, ways);
-                                    } else if let Some(&(sh, sl)) = ways.first() {
-                                        prop_shape.entry(ip).or_insert((sh, sl));
-                                    }
-                                }
-                            }
-                            Instr::CallMethod { .. } => {
-                                if let Some(lane) = self.ic_class_method_poly(func_id, ip) {
-                                    opt_callees.poly_methods.insert(ip, lane);
-                                }
-                            }
-                            Instr::SetProp { .. } => {
-                                let ways = self.ic_own_writable_ways(func_id, ip);
-                                if ways.len() >= 2 {
-                                    opt_callees.poly.insert(ip, ways);
-                                } else if let Some(&(sh, sl)) = ways.first() {
-                                    prop_shape.entry(ip).or_insert((sh, sl));
-                                }
-                            }
-                            Instr::LoadClassValue { class_id, .. } => {
-                                if let Some(v) = self.class_value_fixed(class_id) {
-                                    opt_callees.class_values.insert(class_id, v.bits());
-                                }
-                            }
-                            Instr::SuperCtorFetch { home_class_id, .. } => {
-                                if let Some(v) = self.class_value_fixed(home_class_id) {
-                                    let hi = v.heap_index();
-                                    if let HeapObj::Class(c) = self.heap.get(hi) {
-                                        if c.dec.is_none() {
-                                            let pbits = c
-                                                .parent
-                                                .map_or(Value::UNDEFINED.bits(), |p| Value::heap(p).bits());
-                                            opt_callees.super_parents.insert(home_class_id, (hi, pbits));
-                                        }
-                                    }
-                                }
-                            }
-                            Instr::SuperCtor { home_class_id, argc, .. } if argc <= 255 => {
-                                super_ctor_sites.push((ip, home_class_id));
-                            }
-                            Instr::New { callee, argc: 0, .. } if ip > 0 => {
-                                let prev = self.func(func_id as usize).code[ip - 1];
-                                if let Instr::LoadGlobal { dst, idx }
-                                | Instr::LoadGlobalOrUndefined { dst, idx } = prev
-                                {
-                                    if dst == callee {
-                                        let gv = self.globals.get(idx as usize).copied();
-                                        if self.map_ctor != 0 && gv == Some(Value::heap(self.map_ctor)) {
-                                            opt_callees
-                                                .new_empty_colls
-                                                .insert(ip, (Value::heap(self.map_ctor).bits(), false));
-                                        } else if self.set_ctor != 0 && gv == Some(Value::heap(self.set_ctor)) {
-                                            opt_callees
-                                                .new_empty_colls
-                                                .insert(ip, (Value::heap(self.set_ctor).bits(), true));
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !super_ctor_sites.is_empty() && self.ctor_derived_ff(func_id) == 1 {
-                        for (ip, home_class_id) in super_ctor_sites {
-                            let Some(home_v) = self.class_value_fixed(home_class_id) else {
-                                continue;
-                            };
-                            let parent_ci = match self.heap.get(home_v.heap_index()) {
-                                HeapObj::Class(dc)
-                                    if dc.dec.is_none()
-                                        && !dc.has_private_names
-                                        && dc.field_thunk.is_none() =>
-                                {
-                                    match dc.parent {
-                                        Some(p) => p,
-                                        None => continue,
-                                    }
-                                }
-                                _ => continue,
-                            };
-                            let Some((_, entry)) = self.resolve_ctor_chain_cached(parent_ci) else {
-                                continue;
-                            };
-                            if (entry.kind != 1 && entry.kind != 2)
-                                || entry.has_private_names
-                                || entry.has_field_thunk
-                                || !entry.ctor_fn.is_heap()
-                            {
-                                continue;
-                            }
-                            let parent_fid = entry.ctor_fid;
-                            let parent_ok = {
-                                let p = self.func(parent_fid as usize);
-                                p.rest_reg.is_none() && p.arguments_reg.is_none()
-                            };
-                            if !parent_ok {
-                                continue;
-                            }
-                            let is_derived = entry.kind == 2;
-                            if is_derived {
-                                if self.ctor_derived_ff(parent_fid) != 1 {
-                                    continue;
-                                }
-                            } else if !self.ctor_body_framefree(parent_fid) {
-                                continue;
-                            }
-                            let plan = Box::leak(Box::new(crate::codegen::SuperCtorPlan {
-                                parent_bits: Value::heap(parent_ci).bits(),
-                                target_val_bits: entry.target_val.bits(),
-                                ctor_fn_bits: entry.ctor_fn.bits(),
-                                parent_idx: parent_ci,
-                                parent_ver: entry.start_ver,
-                                chain_epoch: entry.chain_epoch,
-                                parent_fid,
-                                parent_closure: entry.closure,
-                                parent_callee_idx: entry.ctor_fn.heap_index(),
-                                is_derived: u8::from(is_derived),
-                                _pad: [0; 7],
-                            }));
-                            opt_callees.super_ctors.insert(ip, plan);
-                        }
-                    }
-                    opt_callees.class_epoch = self.mi_class_epoch;
-                    let mut queue: Vec<(u32, u8)> = crate::codegen::opt_plan_callee_ids(
-                        &cross_plan,
-                        &class_read,
-                        &opt_callees.getters,
-                        &opt_callees.poly_getters,
-                        &opt_callees.poly_methods,
-                    )
-                    .into_iter()
-                    .map(|fid| (fid, 0u8))
-                    .collect();
-                    while let Some((fid, depth)) = queue.pop() {
-                        if opt_callees.bodies.contains_key(&fid) {
-                            continue;
-                        }
-                        if !(self.is_main_func(fid) || self.loader_module_func(fid)) {
-                            continue;
-                        }
-                        let callee: &'p crate::bytecode::FuncProto = self.func(fid as usize);
-                        if callee.code.len() <= 64
-                            && !callee.is_generator
-                            && !callee.is_async
-                            && callee.rest_reg.is_none()
-                            && callee.arguments_reg.is_none()
-                            && callee.eval_sites.is_empty()
-                            && callee.code.iter().all(|ci| match *ci {
-                                Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } => {
-                                    self.global_slot_directly_routable(idx)
-                                }
-                                _ => true,
-                            })
-                        {
-                            let mut c_prop = self.build_prop_shape_plan(fid);
-                            let c_strs = self.jit_build_const_strs(fid);
-                            let c_const_props = self.build_const_prop_plan(fid);
-                            let c_prop_key_ids = self.build_prop_key_ids(fid);
-                            let c_keyed_get = self.build_keyed_get_plan(fid);
-                            let mut c_poly = rustc_hash::FxHashMap::default();
-                            let mut has_call = false;
-                            for (cip, cinstr) in callee.code.iter().enumerate() {
-                                match cinstr {
-                                    Instr::GetProp { .. } => {
-                                        let ways = self.ic_own_data_ways(fid, cip);
-                                        let has_absent = ways
-                                            .iter()
-                                            .any(|&(_, s)| s == crate::codegen::SHAPE_PAIR_ABSENT_SLOT);
-                                        if ways.len() >= 2 || has_absent {
-                                            c_poly.insert(cip, ways);
-                                        } else if let Some(&(sh, sl)) = ways.first() {
-                                            c_prop.entry(cip).or_insert((sh, sl));
-                                        }
-                                    }
-                                    Instr::Call { .. }
-                                    | Instr::CallWithThis { .. }
-                                    | Instr::CallMethod { .. } => has_call = true,
-                                    _ => {}
-                                }
-                            }
-                            let c_sites = if depth == 0 && has_call {
-                                let (c_cross, _, _) = self.build_cross_call_plan(fid, None, false);
-                                let c_class_read = self.build_class_read_plan(fid);
-                                let (sites, sub_fids) = crate::codegen::opt_plan_nested_sites(
-                                    callee,
-                                    &c_cross,
-                                    &c_class_read,
-                                    fid,
-                                    func_id,
-                                );
-                                for sub_fid in sub_fids {
-                                    if !opt_callees.bodies.contains_key(&sub_fid) {
-                                        queue.push((sub_fid, 1));
-                                    }
-                                }
-                                sites
-                            } else {
-                                rustc_hash::FxHashMap::default()
-                            };
-                            opt_callees.bodies.insert(
-                                fid,
-                                crate::codegen::OptCallee {
-                                    fid,
-                                    proto: callee,
-                                    prop_shape: c_prop,
-                                    const_strs: c_strs,
-                                    poly: c_poly,
-                                    const_props: c_const_props,
-                                    prop_key_ids: c_prop_key_ids,
-                                    keyed_get: c_keyed_get,
-                                    sites: c_sites,
-                                },
-                            );
-                        }
-                    }
-                } else if crate::codegen::tierc_class_const_enabled() {
-                    // Tier C bakes them too: a method naming its own class
-                    // (`return new Vec(…)`) or fetching its superclass in a
-                    // derived ctor reads a constant behind the epoch guard
-                    // instead of calling the runtime helper.
-                    for instr in self.func(func_id as usize).code.iter() {
-                        match *instr {
-                            Instr::LoadClassValue { class_id, .. } => {
-                                if let Some(v) = self.class_value_fixed(class_id) {
-                                    opt_callees.class_values.insert(class_id, v.bits());
-                                }
-                            }
-                            Instr::SuperCtorFetch { home_class_id, .. } => {
-                                if let Some(v) = self.class_value_fixed(home_class_id) {
-                                    let hi = v.heap_index();
-                                    if let HeapObj::Class(c) = self.heap.get(hi) {
-                                        if c.dec.is_none() {
-                                            let pbits = c
-                                                .parent
-                                                .map_or(Value::UNDEFINED.bits(), |p| Value::heap(p).bits());
-                                            opt_callees.super_parents.insert(home_class_id, (hi, pbits));
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    opt_callees.class_epoch = self.mi_class_epoch;
-                }
+                let opt_callees = self.build_opt_callees_for_compile(
+                    func_id,
+                    &mut prop_shape,
+                    &cross_plan,
+                    &class_read,
+                );
                 if !self.jit.metered() {
                     let direct_on = crate::codegen::direct_ic_miss_enabled();
                     for (ip, instr) in proto_ref.code.iter().enumerate() {
@@ -6594,5 +6331,288 @@ impl<'p> Vm<'p> {
             }
             _ => Ok(ColdFlow::Next(ip + 1)),
         }
+    }
+
+    /// Build Tier-O inlining, polymorphic IC, getter, and class-constant plans
+    /// for `func_id` (shared between `try_run_jit` and `native_cb_entry` so
+    /// array-builtin callbacks receive the same Tier-O optimizations).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn build_opt_callees_for_compile(
+        &mut self,
+        func_id: u32,
+        prop_shape: &mut crate::codegen::PropShapePlan,
+        cross_plan: &crate::codegen::CrossCallPlan,
+        class_read: &crate::codegen::ClassReadPlan,
+    ) -> crate::codegen::OptCallees<'p> {
+        let mut opt_callees = crate::codegen::OptCallees::default();
+        if self.jit.opt_compiles_now(func_id) {
+            opt_callees.const_props = self.build_const_prop_plan(func_id);
+            opt_callees.keyed_get = self.build_keyed_get_plan(func_id);
+            opt_callees.keyed_set = self.build_keyed_set_plan(func_id);
+            let mut super_ctor_sites: Vec<(usize, u32)> = Vec::new();
+            for (ip, instr) in self.func(func_id as usize).code.iter().enumerate() {
+                match *instr {
+                    Instr::GetProp { .. } => {
+                        if let Some(lane) = self.ic_class_getter_poly(func_id, ip) {
+                            opt_callees.poly_getters.insert(ip, lane);
+                        } else if let Some(lane) = self.ic_class_getter_read(func_id, ip) {
+                            opt_callees.getters.insert(ip, lane);
+                        } else {
+                            let ways = self.ic_own_data_ways(func_id, ip);
+                            let has_absent = ways
+                                .iter()
+                                .any(|&(_, s)| s == crate::codegen::SHAPE_PAIR_ABSENT_SLOT);
+                            if ways.len() >= 2 || has_absent {
+                                opt_callees.poly.insert(ip, ways);
+                            } else if let Some(&(sh, sl)) = ways.first() {
+                                prop_shape.entry(ip).or_insert((sh, sl));
+                            }
+                        }
+                    }
+                    Instr::CallMethod { .. } => {
+                        if let Some(lane) = self.ic_class_method_poly(func_id, ip) {
+                            opt_callees.poly_methods.insert(ip, lane);
+                        }
+                    }
+                    Instr::SetProp { .. } => {
+                        let ways = self.ic_own_writable_ways(func_id, ip);
+                        if ways.len() >= 2 {
+                            opt_callees.poly.insert(ip, ways);
+                        } else if let Some(&(sh, sl)) = ways.first() {
+                            prop_shape.entry(ip).or_insert((sh, sl));
+                        }
+                    }
+                    Instr::LoadClassValue { class_id, .. } => {
+                        if let Some(v) = self.class_value_fixed(class_id) {
+                            opt_callees.class_values.insert(class_id, v.bits());
+                        }
+                    }
+                    Instr::SuperCtorFetch { home_class_id, .. } => {
+                        if let Some(v) = self.class_value_fixed(home_class_id) {
+                            let hi = v.heap_index();
+                            if let HeapObj::Class(c) = self.heap.get(hi) {
+                                if c.dec.is_none() {
+                                    let pbits = c
+                                        .parent
+                                        .map_or(Value::UNDEFINED.bits(), |p| Value::heap(p).bits());
+                                    opt_callees.super_parents.insert(home_class_id, (hi, pbits));
+                                }
+                            }
+                        }
+                    }
+                    Instr::SuperCtor {
+                        home_class_id,
+                        argc,
+                        ..
+                    } if argc <= 255 => {
+                        super_ctor_sites.push((ip, home_class_id));
+                    }
+                    Instr::New {
+                        callee, argc: 0, ..
+                    } if ip > 0 => {
+                        let prev = self.func(func_id as usize).code[ip - 1];
+                        if let Instr::LoadGlobal { dst, idx }
+                        | Instr::LoadGlobalOrUndefined { dst, idx } = prev
+                        {
+                            if dst == callee {
+                                let gv = self.globals.get(idx as usize).copied();
+                                if self.map_ctor != 0 && gv == Some(Value::heap(self.map_ctor)) {
+                                    opt_callees
+                                        .new_empty_colls
+                                        .insert(ip, (Value::heap(self.map_ctor).bits(), false));
+                                } else if self.set_ctor != 0
+                                    && gv == Some(Value::heap(self.set_ctor))
+                                {
+                                    opt_callees
+                                        .new_empty_colls
+                                        .insert(ip, (Value::heap(self.set_ctor).bits(), true));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !super_ctor_sites.is_empty() && self.ctor_derived_ff(func_id) == 1 {
+                for (ip, home_class_id) in super_ctor_sites {
+                    let Some(home_v) = self.class_value_fixed(home_class_id) else {
+                        continue;
+                    };
+                    let parent_ci = match self.heap.get(home_v.heap_index()) {
+                        HeapObj::Class(dc)
+                            if dc.dec.is_none()
+                                && !dc.has_private_names
+                                && dc.field_thunk.is_none() =>
+                        {
+                            match dc.parent {
+                                Some(p) => p,
+                                None => continue,
+                            }
+                        }
+                        _ => continue,
+                    };
+                    let Some((_, entry)) = self.resolve_ctor_chain_cached(parent_ci) else {
+                        continue;
+                    };
+                    if (entry.kind != 1 && entry.kind != 2)
+                        || entry.has_private_names
+                        || entry.has_field_thunk
+                        || !entry.ctor_fn.is_heap()
+                    {
+                        continue;
+                    }
+                    let parent_fid = entry.ctor_fid;
+                    let parent_ok = {
+                        let p = self.func(parent_fid as usize);
+                        p.rest_reg.is_none() && p.arguments_reg.is_none()
+                    };
+                    if !parent_ok {
+                        continue;
+                    }
+                    let is_derived = entry.kind == 2;
+                    if is_derived {
+                        if self.ctor_derived_ff(parent_fid) != 1 {
+                            continue;
+                        }
+                    } else if !self.ctor_body_framefree(parent_fid) {
+                        continue;
+                    }
+                    let plan = Box::leak(Box::new(crate::codegen::SuperCtorPlan {
+                        parent_bits: Value::heap(parent_ci).bits(),
+                        target_val_bits: entry.target_val.bits(),
+                        ctor_fn_bits: entry.ctor_fn.bits(),
+                        parent_idx: parent_ci,
+                        parent_ver: entry.start_ver,
+                        chain_epoch: entry.chain_epoch,
+                        parent_fid,
+                        parent_closure: entry.closure,
+                        parent_callee_idx: entry.ctor_fn.heap_index(),
+                        is_derived: u8::from(is_derived),
+                        _pad: [0; 7],
+                    }));
+                    opt_callees.super_ctors.insert(ip, plan);
+                }
+            }
+            opt_callees.class_epoch = self.mi_class_epoch;
+            let mut queue: Vec<(u32, u8)> = crate::codegen::opt_plan_callee_ids(
+                cross_plan,
+                class_read,
+                &opt_callees.getters,
+                &opt_callees.poly_getters,
+                &opt_callees.poly_methods,
+            )
+            .into_iter()
+            .map(|fid| (fid, 0u8))
+            .collect();
+            while let Some((fid, depth)) = queue.pop() {
+                if opt_callees.bodies.contains_key(&fid) {
+                    continue;
+                }
+                if !(self.is_main_func(fid) || self.loader_module_func(fid)) {
+                    continue;
+                }
+                let callee: &'p crate::bytecode::FuncProto = self.func(fid as usize);
+                if callee.code.len() <= 64
+                    && !callee.is_generator
+                    && !callee.is_async
+                    && callee.rest_reg.is_none()
+                    && callee.arguments_reg.is_none()
+                    && callee.eval_sites.is_empty()
+                    && callee.code.iter().all(|ci| match *ci {
+                        Instr::LoadGlobal { idx, .. }
+                        | Instr::LoadGlobalOrUndefined { idx, .. } => {
+                            self.global_slot_directly_routable(idx)
+                        }
+                        _ => true,
+                    })
+                {
+                    let mut c_prop = self.build_prop_shape_plan(fid);
+                    let c_strs = self.jit_build_const_strs(fid);
+                    let c_const_props = self.build_const_prop_plan(fid);
+                    let c_prop_key_ids = self.build_prop_key_ids(fid);
+                    let c_keyed_get = self.build_keyed_get_plan(fid);
+                    let mut c_poly = rustc_hash::FxHashMap::default();
+                    let mut has_call = false;
+                    for (cip, cinstr) in callee.code.iter().enumerate() {
+                        match cinstr {
+                            Instr::GetProp { .. } => {
+                                let ways = self.ic_own_data_ways(fid, cip);
+                                let has_absent = ways
+                                    .iter()
+                                    .any(|&(_, s)| s == crate::codegen::SHAPE_PAIR_ABSENT_SLOT);
+                                if ways.len() >= 2 || has_absent {
+                                    c_poly.insert(cip, ways);
+                                } else if let Some(&(sh, sl)) = ways.first() {
+                                    c_prop.entry(cip).or_insert((sh, sl));
+                                }
+                            }
+                            Instr::Call { .. }
+                            | Instr::CallWithThis { .. }
+                            | Instr::CallMethod { .. } => has_call = true,
+                            _ => {}
+                        }
+                    }
+                    let c_sites = if depth == 0 && has_call {
+                        let (c_cross, _, _) = self.build_cross_call_plan(fid, None, false);
+                        let c_class_read = self.build_class_read_plan(fid);
+                        let (sites, sub_fids) = crate::codegen::opt_plan_nested_sites(
+                            callee,
+                            &c_cross,
+                            &c_class_read,
+                            fid,
+                            func_id,
+                        );
+                        for sub_fid in sub_fids {
+                            if !opt_callees.bodies.contains_key(&sub_fid) {
+                                queue.push((sub_fid, 1));
+                            }
+                        }
+                        sites
+                    } else {
+                        rustc_hash::FxHashMap::default()
+                    };
+                    opt_callees.bodies.insert(
+                        fid,
+                        crate::codegen::OptCallee {
+                            fid,
+                            proto: callee,
+                            prop_shape: c_prop,
+                            const_strs: c_strs,
+                            poly: c_poly,
+                            const_props: c_const_props,
+                            prop_key_ids: c_prop_key_ids,
+                            keyed_get: c_keyed_get,
+                            sites: c_sites,
+                        },
+                    );
+                }
+            }
+        } else if crate::codegen::tierc_class_const_enabled() {
+            for instr in self.func(func_id as usize).code.iter() {
+                match *instr {
+                    Instr::LoadClassValue { class_id, .. } => {
+                        if let Some(v) = self.class_value_fixed(class_id) {
+                            opt_callees.class_values.insert(class_id, v.bits());
+                        }
+                    }
+                    Instr::SuperCtorFetch { home_class_id, .. } => {
+                        if let Some(v) = self.class_value_fixed(home_class_id) {
+                            let hi = v.heap_index();
+                            if let HeapObj::Class(c) = self.heap.get(hi) {
+                                if c.dec.is_none() {
+                                    let pbits = c
+                                        .parent
+                                        .map_or(Value::UNDEFINED.bits(), |p| Value::heap(p).bits());
+                                    opt_callees.super_parents.insert(home_class_id, (hi, pbits));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            opt_callees.class_epoch = self.mi_class_epoch;
+        }
+        opt_callees
     }
 }

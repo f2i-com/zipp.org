@@ -1,11 +1,16 @@
 //! Regex compiler back-end: transforms IR into a CompiledRegex
 
-use crate::bytesearch::{AsciiBitmap, ByteArraySet, ByteBitmap, ByteSet, charset_contains};
+#[cfg(not(feature = "bounded-backtracking"))]
+use crate::bytesearch::{ByteBitmap, ByteSet, charset_contains};
+use crate::bytesearch::{AsciiBitmap, ByteArraySet};
+#[cfg(not(feature = "bounded-backtracking"))]
+use crate::insn::AsciiFast;
 use crate::insn::{
-    AsciiFast, ByteSeq, CompiledRegex, Insn, LoopFields, MAX_BYTE_SEQ_LENGTH, MAX_CHAR_SET_LENGTH,
+    ByteSeq, CompiledRegex, Insn, LoopFields, MAX_BYTE_SEQ_LENGTH, MAX_CHAR_SET_LENGTH,
 };
 use crate::ir;
 use crate::ir::Node;
+#[cfg(not(feature = "bounded-backtracking"))]
 use crate::matchers::{ASCIICharProperties, CharProperties};
 use crate::startpredicate;
 use crate::types::{BracketContents, CaptureGroupID, LoopID};
@@ -431,6 +436,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
 
 /// Build an ASCII byte bitmap matching the exact same set of bytes as `insn`
 /// under `AsciiInput` (`Element = u8`, `ASCIICharProperties`).
+#[cfg(not(feature = "bounded-backtracking"))]
 fn insn_to_ascii_bitmap(re: &CompiledRegex, insn: &Insn) -> Option<ByteBitmap> {
     let unicode = re.flags.unicode_mode();
     let mut bm = ByteBitmap::default();
@@ -514,6 +520,7 @@ fn insn_to_ascii_bitmap(re: &CompiledRegex, insn: &Insn) -> Option<ByteBitmap> {
 
 /// Detect trivial zero-capture, zero-general-loop patterns that can run
 /// directly over ASCII byte slices without `BacktrackExecutor` or `rxjit`.
+#[cfg(not(feature = "bounded-backtracking"))]
 fn detect_ascii_fast(re: &CompiledRegex) -> Option<AsciiFast> {
     if re.groups != 0 || re.loops != 0 {
         return None;
@@ -654,6 +661,7 @@ pub(crate) fn emit_limited(n: &ir::Regex, max_bytes: usize) -> Result<CompiledRe
             group_names: None,
             flags: n.flags,
             start_pred: startpredicate::predicate_for_re(n),
+            #[cfg(not(feature = "bounded-backtracking"))]
             ascii_fast: None,
             suffix_start: None,
             #[cfg(feature = "utf16")]
@@ -670,7 +678,10 @@ pub(crate) fn emit_limited(n: &ir::Regex, max_bytes: usize) -> Result<CompiledRe
     if crate::possessify::enabled() {
         crate::possessify::apply(&mut result);
     }
-    result.ascii_fast = detect_ascii_fast(&result);
+    #[cfg(not(feature = "bounded-backtracking"))]
+    {
+        result.ascii_fast = detect_ascii_fast(&result);
+    }
     // Populate group names, unless all are empty.
     debug_assert!(
         result.group_names.is_none(),

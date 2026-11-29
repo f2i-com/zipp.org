@@ -749,6 +749,7 @@ extern "C" fn node_run_source(
         if rc != 0 {
             return rc;
         }
+        let zbc_bytes = zbc.to_vec_and_free();
         let native_decl = ZippNativeDecl {
             name: ZippSlice::from_static_str("__zipp_node_op"),
             arity: 5,
@@ -756,8 +757,8 @@ extern "C" fn node_run_source(
             user_data: std::ptr::null_mut(),
         };
         (host.run_zbc_program)(
-            zbc.ptr,
-            zbc.len,
+            zbc_bytes.as_ptr(),
+            zbc_bytes.len(),
             &native_decl,
             1,
             stream_stdout,
@@ -769,6 +770,7 @@ extern "C" fn node_run_source(
 
 static PLUGIN: ZippPluginV1 = ZippPluginV1 {
     abi_version: ZIPP_PLUGIN_ABI_VERSION,
+    struct_size: ZippPluginV1::STRUCT_SIZE,
     kind: ZippPluginKind::Runtime,
     id: ZippSlice::from_static_str("node"),
     display_name: ZippSlice::from_static_str("Node.js Compatibility Runtime"),

@@ -1,20 +1,26 @@
-//! Dynamic plugin discovery, inspection, and dispatch for `zipp-cli`.
+//! Dynamic plugin discovery, security policy enforcement, inspection, and
+//! dispatch for `zipp-cli`.
 //!
 //! Never touched when running plain JavaScript (`zipp js file.js`), keeping JS
 //! startup overhead strictly 0.0 ms. Loaded lazily on demand for any plugin
 //! language (`ts`, `php`, `rs`, `py`, `lua`, or third-party plugins) or via
-//! `zipp plugin list/info`.
+//! `zipp plugin list/info/policy/manifest`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zipp_plugin_api::abi::{ZippOwnedBuf, ZippPluginKind, ZippSlice, ZippStatus};
-use zipp_plugin_api::{LoadedPlugin, PluginManager};
+use zipp_plugin_api::loader::{generate_manifest_for_dir, PLUGIN_MANIFEST_FILE};
+use zipp_plugin_api::{LoadedPlugin, PluginManager, PluginPolicy};
 
-/// Handle `zipp plugin [list|info <name>|dirs]`.
-pub fn handle_plugin_cmd(args: &[String]) -> Result<(), String> {
+/// Handle `zipp plugin [list|info <name>|dirs|policy|manifest [dir]]`.
+pub fn handle_plugin_cmd(args: &[String], policy: &PluginPolicy) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
-    let mut mgr = PluginManager::new();
+    let mut mgr = PluginManager::with_policy(policy.clone());
     match sub {
         "list" | "ls" => {
+            if policy.disabled {
+                println!("Native plugins are DISABLED by security policy (--no-plugins / ZIPP_NO_PLUGINS=1).");
+                return Ok(());
+            }
             let warnings = mgr.discover_all();
             let plugins = mgr.loaded();
             if plugins.is_empty() {
@@ -63,12 +69,13 @@ pub fn handle_plugin_cmd(args: &[String]) -> Result<(), String> {
             println!("id:          {}", p.id());
             println!("name:        {}", p.display_name());
             println!("version:     {}", p.version());
-            println!("abi:         v{}", d.abi_version);
+            println!("abi:         v{} ({}B descriptor)", d.abi_version, d.struct_size);
             println!("kind:        {:?}", p.kind());
             println!("names:       {}", p.names().join(", "));
             println!("extensions:  {}", p.extensions().join(", "));
             println!("description: {}", p.description());
             println!("path:        {}", p.path().display());
+            println!("sha256:      {}", p.sha256());
             println!(
                 "size:        {} bytes ({:.1} KB)",
                 p.file_size(),
@@ -94,22 +101,76 @@ pub fn handle_plugin_cmd(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "dirs" => {
+            if policy.disabled {
+                println!("(plugins disabled)");
+                return Ok(());
+            }
             for d in mgr.search_dirs() {
                 let exists = if d.is_dir() { "exists" } else { "absent" };
-                println!("{:<8} {}", exists, d.display());
+                let manifest = if d.join(PLUGIN_MANIFEST_FILE).is_file() {
+                    " [sha256 manifest]"
+                } else {
+                    ""
+                };
+                println!("{:<8} {}{}", exists, d.display(), manifest);
             }
             Ok(())
         }
+        "policy" => {
+            println!("disabled:         {}", policy.disabled);
+            println!("strict:           {}", policy.strict);
+            println!("require_manifest: {}", policy.require_manifest);
+            println!("allow_cwd:        {}", policy.allow_cwd);
+            println!("allow_env_dirs:   {}", policy.allow_env_dirs);
+            println!("allow_user_home:  {}", policy.allow_user_home);
+            println!(
+                "allowlist:        {}",
+                match &policy.allowlist {
+                    Some(v) if v.is_empty() => "(deny all)".to_owned(),
+                    Some(v) => v.join(", "),
+                    None => "(unrestricted)".to_owned(),
+                }
+            );
+            println!("search_dirs:");
+            for d in mgr.search_dirs() {
+                let has_manifest = d.join(PLUGIN_MANIFEST_FILE).is_file();
+                println!(
+                    "  {} ({}{})",
+                    d.display(),
+                    if d.is_dir() { "exists" } else { "absent" },
+                    if has_manifest { ", plugins.sha256 present" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        "manifest" => {
+            let dir = if let Some(d) = args.get(1) {
+                PathBuf::from(d)
+            } else {
+                mgr.search_dirs()
+                    .iter()
+                    .find(|d| d.is_dir())
+                    .cloned()
+                    .ok_or("no existing plugin directory found; specify `zipp plugin manifest <dir>`")?
+            };
+            let text = generate_manifest_for_dir(&dir)?;
+            print!("{text}");
+            Ok(())
+        }
         other => Err(format!(
-            "unknown plugin subcommand `{other}`; expected `list`, `info <name>`, or `dirs`"
+            "unknown plugin subcommand `{other}`; expected `list`, `info <name>`, `dirs`, `policy`, or `manifest`"
         )),
     }
 }
 
 /// Dispatch an explicit language command (`zipp ts ...`, `zipp php ...`,
 /// `zipp rs ...`, `zipp py ...`, `zipp lua ...`, or any installed plugin name).
-pub fn run_plugin_by_name(lang_name: &str, args: &[String]) -> Result<(), String> {
-    let mut mgr = PluginManager::new();
+pub fn run_plugin_by_name(
+    lang_name: &str,
+    args: &[String],
+    policy: &PluginPolicy,
+) -> Result<(), String> {
+    let mut mgr = PluginManager::with_policy(policy.clone());
     let plugin = mgr.find_by_name(lang_name)?;
     invoke_plugin_cli_or_file(plugin, args)
 }
@@ -120,14 +181,15 @@ pub fn run_file_with_plugin(
     explicit_lang: Option<&str>,
     file: &Path,
     extra_args: &[String],
+    policy: &PluginPolicy,
 ) -> Result<(), String> {
-    let mut mgr = PluginManager::new();
+    let mut mgr = PluginManager::with_policy(policy.clone());
     if let Some(lang) = explicit_lang {
         let plugin = mgr.find_by_name(lang)?;
         return run_plugin_file(plugin, file, extra_args);
     }
     if let Some(ext) = file.extension().and_then(|e| e.to_str()) {
-        if let Some(plugin) = mgr.find_by_extension(ext) {
+        if let Some(plugin) = mgr.find_by_extension(ext)? {
             return run_plugin_file(plugin, file, extra_args);
         }
     }
@@ -146,7 +208,7 @@ pub fn run_file_with_plugin(
                 None => None,
             };
             if let Some(cmd) = cmd {
-                if let Some(plugin) = mgr.find_by_shebang(&cmd) {
+                if let Some(plugin) = mgr.find_by_shebang(&cmd)? {
                     return run_plugin_file(plugin, file, extra_args);
                 }
             }
@@ -179,6 +241,8 @@ fn invoke_plugin_cli_or_file(plugin: &LoadedPlugin, args: &[String]) -> Result<(
 
     // Prefer plugin's full CLI entrypoint if provided (supports language-specific flags).
     if let Some(run_cli) = desc.run_cli {
+        // ABI contract: pin code pages for process lifetime before executing plugin code.
+        plugin.pin_for_process();
         let slices: Vec<ZippSlice> = args
             .iter()
             .map(|a| ZippSlice::from_borrowed(a.as_bytes()))
@@ -209,8 +273,9 @@ fn run_plugin_file(
     let src = std::fs::read_to_string(file)
         .map_err(|e| format!("cannot read '{}': {e}", file.display()))?;
 
-    // Path 1: Plugin has `run_source` (executes on host VM via ZBC/natives or language VM).
+    // Path 1: Plugin has `run_source` (executes on host VM via ZBC/natives).
     if let Some(run_source) = desc.run_source {
+        plugin.pin_for_process();
         let slices: Vec<ZippSlice> = extra_args
             .iter()
             .map(|a| ZippSlice::from_borrowed(a.as_bytes()))
@@ -246,6 +311,7 @@ fn run_plugin_file(
 
     // Path 2: Plugin compiles directly to ZIPP register bytecode (ZBC) and runs on core VM + JIT!
     if let Some(compile_to_zbc) = desc.compile_to_zbc {
+        plugin.pin_for_process();
         let mut out_zbc = ZippOwnedBuf::empty();
         let mut out_err = ZippOwnedBuf::empty();
         let status = compile_to_zbc(
@@ -285,6 +351,7 @@ fn run_plugin_file(
 
     // Path 3: Plugin lowers source to JS, executed directly on core VM + JIT!
     if let Some(compile_to_js) = desc.compile_to_js {
+        plugin.pin_for_process();
         let mut out_js = ZippOwnedBuf::empty();
         let mut out_err = ZippOwnedBuf::empty();
         let status = compile_to_js(

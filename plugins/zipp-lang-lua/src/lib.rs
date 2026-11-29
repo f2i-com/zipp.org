@@ -19,6 +19,7 @@ mod compiler;
 
 static LUA_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     abi_version: ZIPP_PLUGIN_ABI_VERSION,
+    struct_size: ZippPluginV1::STRUCT_SIZE,
     kind: ZippPluginKind::Language,
     id: ZippSlice::from_static_str("lua"),
     display_name: ZippSlice::from_static_str("Lua 5.4 (ZIPP Plugin)"),

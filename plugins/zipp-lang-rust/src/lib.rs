@@ -1,31 +1,202 @@
-//! Modular Rust dynamic language plugin (`zipp_lang_rust.dll` / `.so`).
+//! Zero-VM-duplication Rust language plugin (`zipp_lang_rust.dll` / `.so`).
 //!
-//! Exports `zipp_plugin_entry` (`ZippPluginV1`) so core `zipp.exe` stays pure JS
-//! and loads Rust support (`zipp rs`, `#[test]`, Cargo projects) dynamically on demand.
+//! Links ZERO `zipp-vm` code! Compiles Rust scripts, Cargo projects, `mod` trees,
+//! `macro_rules!`, and `#[test]` suites directly into standard ZIPP register
+//! bytecode (`ZBC`) via shared `zipp-bytecode`, compiles the ZLZ1-compressed
+//! Rust runtime seed once through `host.compile_js_to_zbc`, and runs natively on
+//! core `zipp.exe`'s shared PGO VM + x86-64 JIT via `host.run_zbc_program`.
 
+#![allow(dead_code, unused_imports, unused_variables, unexpected_cfgs)]
+
+use std::cell::Cell;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
 use zipp_plugin_api::abi::{
     ZippHostVtable, ZippOwnedBuf, ZippPluginKind, ZippPluginV1, ZippSlice, ZippStatus,
     ZIPP_PLUGIN_ABI_VERSION,
 };
-use zipp_vm::lang::{
-    compile_rust_program, compile_source_to_text, set_rust_runtime_cache, set_rust_runtime_memo,
-    Frontend, RustMode, RustProgramConfig,
+
+mod natives;
+
+// ---- Shims so `crates/zipp-vm/src/lang/rust/frontend/` compiles unchanged with ZERO `zipp-vm` ----
+
+pub(crate) use zipp_bytecode::bytecode;
+pub(crate) use zipp_bytecode::value;
+
+pub(crate) mod vm {
+    pub const STRING_CONST_BIT: u32 = zipp_bytecode::STRING_CONST_BIT;
+}
+
+pub(crate) mod compile {
+    pub use zipp_bytecode::bytecode::placeholder;
+}
+
+static RUST_RUNTIME_ZLZ1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rust_runtime.zlz1"));
+static RUST_RUNTIME_TEXT: OnceLock<String> = OnceLock::new();
+
+pub(crate) fn runtime_js_text() -> &'static str {
+    RUST_RUNTIME_TEXT
+        .get_or_init(|| {
+            let raw = zipp_plugin_api::lz::decompress(RUST_RUNTIME_ZLZ1)
+                .expect("decompress embedded rust_runtime.zlz1");
+            String::from_utf8(raw).expect("rust_runtime UTF-8")
+        })
+        .as_str()
+}
+
+thread_local! {
+    static ACTIVE_HOST: Cell<*const ZippHostVtable> = const { Cell::new(std::ptr::null()) };
+}
+
+fn with_host<R>(host: *const ZippHostVtable, f: impl FnOnce() -> R) -> R {
+    ACTIVE_HOST.with(|c| {
+        let prev = c.replace(host);
+        let res = f();
+        c.set(prev);
+        res
+    })
+}
+
+pub(crate) fn compile_only(source: &str, is_module: bool) -> Result<bytecode::Program, String> {
+    let real_src = if source.trim().is_empty() {
+        runtime_js_text()
+    } else {
+        source
+    };
+    let host_ptr = ACTIVE_HOST.with(|c| c.get());
+    if host_ptr.is_null() {
+        return Err("zipp-lang-rust: missing host vtable".to_owned());
+    }
+    let host = unsafe { &*host_ptr };
+    let mut zbc = ZippOwnedBuf::empty();
+    let mut err = ZippOwnedBuf::empty();
+    let rc = (host.compile_js_to_zbc)(
+        real_src.as_ptr(),
+        real_src.len(),
+        is_module as u8,
+        &mut zbc,
+        &mut err,
+    );
+    if rc != ZippStatus::Ok as i32 {
+        return Err(err.to_string_and_free());
+    }
+    let bytes = zbc.to_vec_and_free();
+    zipp_bytecode::codec::decode(&bytes, Some(real_src))
+}
+
+pub(crate) mod bytecode_codec {
+    pub fn decode(bytes: &[u8], source: Option<&str>) -> Result<crate::bytecode::Program, String> {
+        let src = source.map(|s| {
+            if s.trim().is_empty() {
+                crate::runtime_js_text()
+            } else {
+                s
+            }
+        });
+        zipp_bytecode::codec::decode(bytes, src)
+    }
+    pub fn encode(prog: &crate::bytecode::Program, source: Option<&str>) -> Option<Vec<u8>> {
+        let src = source.map(|s| {
+            if s.trim().is_empty() {
+                crate::runtime_js_text()
+            } else {
+                s
+            }
+        });
+        zipp_bytecode::codec::encode(prog, src)
+    }
+}
+
+pub(crate) mod code_cache {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static CACHE_DIR_LEAK: Mutex<Vec<&'static Path>> = Mutex::new(Vec::new());
+
+    pub fn set_dir(dir: Option<PathBuf>) {
+        if let Ok(mut g) = CACHE_DIR.lock() {
+            *g = dir;
+        }
+    }
+
+    pub fn key(parts: &[&[u8]]) -> Option<(&'static Path, u64)> {
+        let dir = CACHE_DIR.lock().ok()?.clone()?;
+        let leaked: &'static Path = {
+            let mut pool = CACHE_DIR_LEAK.lock().ok()?;
+            if let Some(&p) = pool.iter().find(|&&p| p == dir.as_path()) {
+                p
+            } else {
+                let b: &'static Path = Box::leak(dir.into_boxed_path());
+                pool.push(b);
+                b
+            }
+        };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"zipp-plugin-rs-zbc-v2:");
+        buf.extend_from_slice(&zipp_bytecode::codec::FORMAT.to_le_bytes());
+        buf.extend_from_slice(crate::RUST_RUNTIME_ZLZ1);
+        for p in parts {
+            buf.extend_from_slice(p);
+        }
+        let mut h = zipp_plugin_api::sha256::Sha256::new();
+        h.update(&buf);
+        let digest = h.finalize();
+        let k = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        Some((leaked, k))
+    }
+
+    pub fn touch(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    pub fn load(dir: &Path, name: &str, expected_key: u64) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(dir.join(name)).ok()?;
+        if bytes.len() < 8 {
+            return None;
+        }
+        let stored = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+        if stored != expected_key {
+            return None;
+        }
+        Some(bytes[8..].to_vec())
+    }
+
+    pub fn store(dir: &Path, name: &str, key_val: u64, payload: &[u8]) {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&key_val.to_le_bytes());
+        out.extend_from_slice(payload);
+        let _ = std::fs::write(dir.join(name), &out);
+    }
+}
+
+pub(crate) mod lang {
+    #[path = "../../../../crates/zipp-vm/src/lang/rust/frontend/mod.rs"]
+    pub(crate) mod rust_frontend;
+}
+
+use lang::rust_frontend::{
+    compile_program, set_runtime_cache, set_runtime_memo, RustProgramConfig,
 };
+
+// ---- C-ABI v2 Plugin Descriptor ----
 
 static RUST_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     abi_version: ZIPP_PLUGIN_ABI_VERSION,
+    struct_size: ZippPluginV1::STRUCT_SIZE,
     kind: ZippPluginKind::Language,
     id: ZippSlice::from_static_str("rust"),
-    display_name: ZippSlice::from_static_str("Rust (ZIPP VM)"),
+    display_name: ZippSlice::from_static_str("Rust (Shared ZIPP VM)"),
     version: ZippSlice::from_static_str("0.1.0"),
     description: ZippSlice::from_static_str(
-        "Rust script, Cargo project & #[test] frontend plugin running directly on ZIPP bytecode + JIT",
+        "Zero-VM-duplication Rust script, Cargo project & #[test] frontend running on core VM + JIT",
     ),
     names_csv: ZippSlice::from_static_str("rust,rs"),
     extensions_csv: ZippSlice::from_static_str("rs"),
     shebang_match: Some(rust_shebang),
-    compile_to_zbc: None,
+    compile_to_zbc: Some(rust_compile_to_zbc),
     compile_to_js: None,
     attach_vm: None,
     run_source: Some(rust_run_source),
@@ -94,15 +265,16 @@ fn strip_verbatim(p: &Path) -> String {
     }
 }
 
-fn execute_rust(
+fn compile_rust_zbc_and_ctx(
+    host: *const ZippHostVtable,
     src: &str,
     file: &str,
     argv: Vec<String>,
     mode: &str,
     stream_stdout: bool,
-) -> Result<Vec<u8>, String> {
-    set_rust_runtime_memo(false);
-    set_rust_runtime_cache(cache_dir());
+) -> Result<(Vec<u8>, bytecode::RustCtx), String> {
+    set_runtime_memo(true);
+    set_runtime_cache(cache_dir());
     let p = Path::new(file);
     let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let abs_str = strip_verbatim(&abs);
@@ -122,17 +294,74 @@ fn execute_rust(
         mode: mode.to_owned(),
         ..Default::default()
     };
-    let mut compiled = compile_rust_program(src, config)?;
-    let state = compiled.state_mut();
-    state.enable_vm_jit();
-    let res = state.run_init();
-    let out = state.take_rust_output();
-    res?;
-    Ok(out)
+    let mut prog = with_host(host, || compile_program(src, config))?;
+    let ctx = prog
+        .rust_ctx
+        .take()
+        .map(|b| *b)
+        .unwrap_or_else(|| bytecode::RustCtx {
+            file: file.to_owned(),
+            base_dir: ".".to_owned(),
+            argv: Vec::new(),
+            vfs: None,
+            allow_vfs_write: false,
+            allow_native_fs: true,
+            allow_net: true,
+            stream_stdout,
+            mode: mode.to_owned(),
+            pkg_env: Vec::new(),
+        });
+    // Natives are registered dynamically via ZippNativeDecl on core zipp.exe!
+    prog.rust_natives = false;
+    let zbc = zipp_bytecode::codec::encode(&prog, None)
+        .ok_or_else(|| "zipp-lang-rust: failed to encode ZBC".to_owned())?;
+    Ok((zbc, ctx))
+}
+
+extern "C" fn rust_compile_to_zbc(
+    host: *const ZippHostVtable,
+    src_ptr: *const u8,
+    src_len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+    out_zbc: *mut ZippOwnedBuf,
+    out_err: *mut ZippOwnedBuf,
+) -> i32 {
+    if host.is_null() || !unsafe { (&*host).is_compatible() } {
+        return ZippStatus::InternalError as i32;
+    }
+    let src = unsafe {
+        if src_ptr.is_null() || src_len == 0 {
+            ""
+        } else {
+            std::str::from_utf8(std::slice::from_raw_parts(src_ptr, src_len)).unwrap_or("")
+        }
+    };
+    let file = unsafe {
+        if file_ptr.is_null() || file_len == 0 {
+            "<rust>"
+        } else {
+            std::str::from_utf8(std::slice::from_raw_parts(file_ptr, file_len)).unwrap_or("<rust>")
+        }
+    };
+    match compile_rust_zbc_and_ctx(host, src, file, Vec::new(), "run", false) {
+        Ok((zbc, _)) => {
+            if !out_zbc.is_null() {
+                unsafe { *out_zbc = ZippOwnedBuf::from_vec(zbc) };
+            }
+            ZippStatus::Ok as i32
+        }
+        Err(e) => {
+            if !out_err.is_null() {
+                unsafe { *out_err = ZippOwnedBuf::from_string(e) };
+            }
+            ZippStatus::CompileError as i32
+        }
+    }
 }
 
 extern "C" fn rust_run_source(
-    _host: *const ZippHostVtable,
+    host: *const ZippHostVtable,
     src_ptr: *const u8,
     src_len: usize,
     file_ptr: *const u8,
@@ -143,6 +372,9 @@ extern "C" fn rust_run_source(
     out_stdout: *mut ZippOwnedBuf,
     out_err: *mut ZippOwnedBuf,
 ) -> i32 {
+    if host.is_null() || !unsafe { (&*host).is_compatible() } {
+        return ZippStatus::InternalError as i32;
+    }
     let src = unsafe {
         if src_ptr.is_null() || src_len == 0 {
             ""
@@ -164,27 +396,38 @@ extern "C" fn rust_run_source(
             args_vec.push(unsafe { s.as_str() }.to_owned());
         }
     }
-    match execute_rust(src, file, args_vec, "run", stream_stdout != 0) {
-        Ok(bytes) => {
-            if !out_stdout.is_null() && stream_stdout == 0 {
-                unsafe { *out_stdout = ZippOwnedBuf::from_vec(bytes) };
+    let (zbc, mut ctx) =
+        match compile_rust_zbc_and_ctx(host, src, file, args_vec, "run", stream_stdout != 0) {
+            Ok(v) => v,
+            Err(e) => {
+                if !out_err.is_null() {
+                    unsafe { *out_err = ZippOwnedBuf::from_string(e) };
+                }
+                return ZippStatus::CompileError as i32;
             }
-            ZippStatus::Ok as i32
-        }
-        Err(e) => {
-            if !out_err.is_null() {
-                unsafe { *out_err = ZippOwnedBuf::from_string(e) };
-            }
-            ZippStatus::RuntimeError as i32
-        }
-    }
+        };
+    let decls = natives::native_decls(&mut ctx as *mut bytecode::RustCtx as *mut c_void);
+    let host_ref = unsafe { &*host };
+    (host_ref.run_zbc_program)(
+        zbc.as_ptr(),
+        zbc.len(),
+        decls.as_ptr(),
+        decls.len(),
+        stream_stdout,
+        out_stdout,
+        out_err,
+    )
 }
 
 extern "C" fn rust_run_cli(
-    _host: *const ZippHostVtable,
+    host: *const ZippHostVtable,
     argc: u32,
     argv: *const ZippSlice,
 ) -> i32 {
+    if host.is_null() || !unsafe { (&*host).is_compatible() } {
+        eprintln!("zipp rs: plugin host ABI mismatch");
+        return 1;
+    }
     let mut args = Vec::new();
     if !argv.is_null() && argc > 0 {
         let slice = unsafe { std::slice::from_raw_parts(argv, argc as usize) };
@@ -226,10 +469,13 @@ extern "C" fn rust_run_cli(
             return 1;
         }
     };
+    let mode = if test_mode { "test" } else { "run" };
     if print_bc {
-        match compile_source_to_text(&src, Frontend::Rust { mode: RustMode::Script }) {
-            Ok(txt) => {
-                println!("{txt}");
+        match compile_rust_zbc_and_ctx(host, &src, &entry.to_string_lossy(), Vec::new(), mode, false) {
+            Ok((zbc, _)) => {
+                if let Ok(prog) = zipp_bytecode::codec::decode(&zbc, None) {
+                    println!("{prog:#?}");
+                }
                 return 0;
             }
             Err(e) => {
@@ -238,18 +484,41 @@ extern "C" fn rust_run_cli(
             }
         }
     }
-    let mode = if test_mode { "test" } else { "run" };
-    match execute_rust(
+    let (zbc, mut ctx) = match compile_rust_zbc_and_ctx(
+        host,
         &src,
         &entry.to_string_lossy(),
         args[idx + 1..].to_vec(),
         mode,
         true,
     ) {
-        Ok(_) => 0,
+        Ok(v) => v,
         Err(e) => {
             eprintln!("zipp rs: {e}");
-            1
+            return 1;
         }
+    };
+    let decls = natives::native_decls(&mut ctx as *mut bytecode::RustCtx as *mut c_void);
+    let host_ref = unsafe { &*host };
+    let mut out = ZippOwnedBuf::empty();
+    let mut err = ZippOwnedBuf::empty();
+    let rc = (host_ref.run_zbc_program)(
+        zbc.as_ptr(),
+        zbc.len(),
+        decls.as_ptr(),
+        decls.len(),
+        1,
+        &mut out,
+        &mut err,
+    );
+    let _ = out.to_vec_and_free();
+    if rc != ZippStatus::Ok as i32 {
+        let msg = err.to_string_and_free();
+        if !msg.is_empty() {
+            eprintln!("zipp rs: {msg}");
+        }
+        return 1;
     }
+    let _ = err.to_vec_and_free();
+    0
 }

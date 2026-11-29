@@ -16,7 +16,7 @@ use crate::heap::{HeapObj, JsStr, ObjMap, PropAttr};
 use crate::value::Value;
 use std::ffi::c_void;
 use zipp_plugin_api::abi::{
-    ZippHostVtable, ZippNativeDecl, ZippNativeFn, ZippOwnedBuf, ZippStatus, ZippVal,
+    ZippGcTraceFn, ZippHostVtable, ZippNativeDecl, ZippNativeFn, ZippOwnedBuf, ZippStatus, ZippVal,
     ZIPP_PLUGIN_ABI_VERSION, ZIPP_VAL_UNDEFINED,
 };
 
@@ -32,10 +32,12 @@ pub(crate) struct PluginNativeEntry {
     pub(crate) user_data: *mut c_void,
 }
 
-/// Opaque per-VM state owned by a plugin, dropped automatically when the VM drops.
+/// Opaque per-VM state owned by a plugin, dropped automatically when the VM drops
+/// and optionally traced by every minor & major GC mark pass.
 pub(crate) struct PluginStateEntry {
     pub(crate) ptr: *mut c_void,
     pub(crate) drop_fn: Option<extern "C" fn(*mut c_void)>,
+    pub(crate) trace_fn: Option<ZippGcTraceFn>,
 }
 
 impl Drop for PluginStateEntry {
@@ -762,6 +764,9 @@ extern "C" fn host_run_zbc_program(
                             out.push_str(line);
                             out.push('\n');
                         }
+                        if !vm.plugin_raw_output.is_empty() {
+                            out.push_str(&vm.plugin_raw_output);
+                        }
                         out
                     } else {
                         String::new()
@@ -985,13 +990,101 @@ extern "C" fn host_vm_plugin_state_set(
     if ptr.is_null() {
         vm.plugin_states.remove(&key);
     } else {
-        vm.plugin_states
-            .insert(key, PluginStateEntry { ptr, drop_fn });
+        vm.plugin_states.insert(
+            key,
+            PluginStateEntry {
+                ptr,
+                drop_fn,
+                trace_fn: None,
+            },
+        );
+    }
+}
+
+extern "C" fn host_vm_plugin_state_set_rooted(
+    vm: *mut c_void,
+    key: u64,
+    ptr: *mut c_void,
+    drop_fn: Option<extern "C" fn(*mut c_void)>,
+    trace_fn: Option<ZippGcTraceFn>,
+) {
+    let vm = unsafe { vm_mut(vm) };
+    if ptr.is_null() {
+        vm.plugin_states.remove(&key);
+    } else {
+        vm.plugin_states.insert(
+            key,
+            PluginStateEntry {
+                ptr,
+                drop_fn,
+                trace_fn,
+            },
+        );
+    }
+}
+
+extern "C" fn host_vm_root_push(vm: *mut c_void, val: ZippVal) -> u32 {
+    let vm = unsafe { vm_mut(vm) };
+    let prev = vm.host_result_roots.len();
+    if prev >= u32::MAX as usize - 1 {
+        return u32::MAX;
+    }
+    let v = Value::from_bits(val);
+    if v.is_heap() {
+        vm.host_result_roots.push(v);
+    }
+    prev as u32
+}
+
+extern "C" fn host_vm_root_pop(vm: *mut c_void, prev_depth: u32) {
+    let vm = unsafe { vm_mut(vm) };
+    let target = prev_depth as usize;
+    if target < vm.host_result_roots.len() {
+        vm.host_result_roots.truncate(target);
+    }
+}
+
+extern "C" fn host_vm_func_count(vm: *mut c_void) -> u32 {
+    let vm = unsafe { vm_mut(vm) };
+    (vm.main_func_count + vm.eval_funcs.len()) as u32
+}
+
+extern "C" fn host_vm_global_slot(
+    vm: *mut c_void,
+    name_ptr: *const u8,
+    name_len: usize,
+) -> i32 {
+    let vm = unsafe { vm_mut(vm) };
+    let name = if name_ptr.is_null() || name_len == 0 {
+        ""
+    } else {
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(name_ptr, name_len) }).unwrap_or("")
+    };
+    vm.program
+        .global_names
+        .iter()
+        .position(|n| n == name)
+        .map_or(-1, |idx| idx as i32)
+}
+
+extern "C" fn host_vm_write_output(vm: *mut c_void, ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let vm = unsafe { vm_mut(vm) };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    if vm.console_sink.is_some() {
+        use std::io::Write;
+        let _ = std::io::stdout().lock().write_all(bytes);
+    } else {
+        vm.plugin_raw_output
+            .push_str(&String::from_utf8_lossy(bytes));
     }
 }
 
 static HOST_VTABLE: ZippHostVtable = ZippHostVtable {
     abi_version: ZIPP_PLUGIN_ABI_VERSION,
+    struct_size: ZippHostVtable::STRUCT_SIZE,
     vm_alloc_str: host_vm_alloc_str,
     vm_alloc_latin1: host_vm_alloc_latin1,
     vm_str_to_utf8: host_vm_str_to_utf8,
@@ -1029,4 +1122,200 @@ static HOST_VTABLE: ZippHostVtable = ZippHostVtable {
     vm_is_sandbox: host_vm_is_sandbox,
     vm_plugin_state_get: host_vm_plugin_state_get,
     vm_plugin_state_set: host_vm_plugin_state_set,
+    vm_root_push: host_vm_root_push,
+    vm_root_pop: host_vm_root_pop,
+    vm_plugin_state_set_rooted: host_vm_plugin_state_set_rooted,
+    vm_func_count: host_vm_func_count,
+    vm_global_slot: host_vm_global_slot,
+    vm_write_output: host_vm_write_output,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zipp_plugin_api::abi::{ZippGcMarkFn, ZippNativeDecl, ZippOwnedBuf, ZippSlice};
+
+    #[test]
+    fn host_vtable_abi_v2_header_compatible() {
+        let vt = host_vtable();
+        assert_eq!(vt.abi_version, ZIPP_PLUGIN_ABI_VERSION);
+        assert_eq!(vt.struct_size, ZippHostVtable::STRUCT_SIZE);
+        assert!(vt.is_compatible());
+    }
+
+    fn compile_js_for_test(src: &str) -> crate::bytecode::Program {
+        let ast = crate::front::parse_auto(src).unwrap();
+        crate::compile::compile_program(&ast, src).unwrap()
+    }
+
+    #[test]
+    fn root_push_pop_preserves_young_object_across_gc() {
+        let prog = compile_js_for_test("var anchor = 1;");
+        let arena = crate::vm::eval_arena::EvalArena::default();
+        let mut vm = Vm::new_with_arena(&prog, &arena);
+        let vm_ptr = (&mut vm as *mut Vm) as *mut c_void;
+        let vt = host_vtable();
+
+        // Allocate an object with a property; root it via vm_root_push.
+        let obj = (vt.vm_alloc_object)(vm_ptr);
+        let depth = (vt.vm_root_push)(vm_ptr, obj);
+        let msg = "survives-gc";
+        let s = (vt.vm_alloc_str)(vm_ptr, msg.as_ptr(), msg.len());
+        let key = "tag";
+        assert_eq!(
+            (vt.vm_set_prop)(vm_ptr, obj, key.as_ptr(), key.len(), s),
+            ZippStatus::Ok as i32
+        );
+
+        // Force both minor and full major GC cycles while the handle is rooted.
+        vm.collect_minor_now();
+        vm.collect_major_now();
+
+        // Verify the rooted object and its string property are still intact.
+        let mut out_val: ZippVal = ZIPP_VAL_UNDEFINED;
+        assert_eq!(
+            (vt.vm_get_prop)(vm_ptr, obj, key.as_ptr(), key.len(), &mut out_val),
+            ZippStatus::Ok as i32
+        );
+        let mut buf = ZippOwnedBuf::empty();
+        assert_eq!(
+            (vt.vm_str_to_utf8)(vm_ptr, out_val, &mut buf),
+            ZippStatus::Ok as i32
+        );
+        assert_eq!(buf.to_string_and_free(), "survives-gc");
+
+        (vt.vm_root_pop)(vm_ptr, depth);
+        assert_eq!(vm.host_result_roots.len(), depth as usize);
+    }
+
+    struct RootedPluginBox {
+        cached: ZippVal,
+        drops: *const AtomicUsize,
+    }
+
+    extern "C" fn trace_rooted_box(ptr: *mut c_void, mark: ZippGcMarkFn, ctx: *mut c_void) {
+        let st = unsafe { &*(ptr as *const RootedPluginBox) };
+        mark(ctx, st.cached);
+    }
+
+    extern "C" fn drop_rooted_box(ptr: *mut c_void) {
+        let boxed = unsafe { Box::from_raw(ptr as *mut RootedPluginBox) };
+        unsafe { (*boxed.drops).fetch_add(1, Ordering::SeqCst) };
+    }
+
+    #[test]
+    fn rooted_plugin_state_survives_gc_and_drops_on_vm_drop() {
+        let drops = AtomicUsize::new(0);
+        {
+            let prog = compile_js_for_test("var g = 42;");
+            let arena = crate::vm::eval_arena::EvalArena::default();
+            let mut vm = Vm::new_with_arena(&prog, &arena);
+            let vm_ptr = (&mut vm as *mut Vm) as *mut c_void;
+            let vt = host_vtable();
+
+            let cached = (vt.vm_alloc_object)(vm_ptr);
+            let depth = (vt.vm_root_push)(vm_ptr, cached);
+            let s = (vt.vm_alloc_str)(vm_ptr, b"plugin-state".as_ptr(), 12);
+            assert_eq!(
+                (vt.vm_set_prop)(vm_ptr, cached, b"k".as_ptr(), 1, s),
+                ZippStatus::Ok as i32
+            );
+
+            let state = Box::into_raw(Box::new(RootedPluginBox {
+                cached,
+                drops: &drops as *const AtomicUsize,
+            })) as *mut c_void;
+            (vt.vm_plugin_state_set_rooted)(
+                vm_ptr,
+                0xABCD_1234,
+                state,
+                Some(drop_rooted_box),
+                Some(trace_rooted_box),
+            );
+            // Pop temporary stack root: object is now ONLY reachable via trace_rooted_box!
+            (vt.vm_root_pop)(vm_ptr, depth);
+
+            // Trigger both minor and major GC.
+            vm.collect_minor_now();
+            vm.collect_major_now();
+
+            // Verify cached object is still alive and readable.
+            let got_ptr = (vt.vm_plugin_state_get)(vm_ptr, 0xABCD_1234);
+            assert_eq!(got_ptr, state);
+            let st_ref = unsafe { &*(got_ptr as *const RootedPluginBox) };
+            let mut out_val = ZIPP_VAL_UNDEFINED;
+            assert_eq!(
+                (vt.vm_get_prop)(vm_ptr, st_ref.cached, b"k".as_ptr(), 1, &mut out_val),
+                ZippStatus::Ok as i32
+            );
+            let mut buf = ZippOwnedBuf::empty();
+            assert_eq!(
+                (vt.vm_str_to_utf8)(vm_ptr, out_val, &mut buf),
+                ZippStatus::Ok as i32
+            );
+            assert_eq!(buf.to_string_and_free(), "plugin-state");
+
+            // Check vm_func_count & vm_global_slot helpers.
+            assert!((vt.vm_func_count)(vm_ptr) >= 1);
+            assert!((vt.vm_global_slot)(vm_ptr, b"g".as_ptr(), 1) >= 0);
+            assert_eq!(
+                (vt.vm_global_slot)(vm_ptr, b"does_not_exist_xyz".as_ptr(), 18),
+                -1
+            );
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    extern "C" fn raw_write_native(
+        host: *const ZippHostVtable,
+        vm: *mut c_void,
+        _user_data: *mut c_void,
+        argc: u32,
+        argv: *const ZippVal,
+        out_ret: *mut ZippVal,
+    ) -> i32 {
+        let host = unsafe { &*host };
+        if argc >= 1 {
+            let v = unsafe { *argv };
+            let mut buf = ZippOwnedBuf::empty();
+            if (host.vm_to_string)(vm, v, &mut buf) == 0 {
+                let s = buf.to_string_and_free();
+                (host.vm_write_output)(vm, s.as_ptr(), s.len());
+            }
+        }
+        unsafe { *out_ret = ZIPP_VAL_UNDEFINED };
+        ZippStatus::Ok as i32
+    }
+
+    #[test]
+    fn write_output_preserves_exact_bytes_in_captured_mode() {
+        let vt = host_vtable();
+        let src = "__raw('hello'); __raw(' world');";
+        let mut zbc = ZippOwnedBuf::empty();
+        let mut err = ZippOwnedBuf::empty();
+        assert_eq!(
+            (vt.compile_js_to_zbc)(src.as_ptr(), src.len(), 0, &mut zbc, &mut err),
+            ZippStatus::Ok as i32
+        );
+        let zbc_bytes = zbc.to_vec_and_free();
+        let decl = ZippNativeDecl {
+            name: ZippSlice::from_static_str("__raw"),
+            arity: 1,
+            func: raw_write_native,
+            user_data: std::ptr::null_mut(),
+        };
+        let mut out = ZippOwnedBuf::empty();
+        let rc = (vt.run_zbc_program)(
+            zbc_bytes.as_ptr(),
+            zbc_bytes.len(),
+            &decl,
+            1,
+            0,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, ZippStatus::Ok as i32, "err={}", err.to_string_and_free());
+        assert_eq!(out.to_string_and_free(), "hello world");
+    }
+}

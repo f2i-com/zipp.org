@@ -973,6 +973,7 @@ impl Regex {
                     }
                 }
             }
+            #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::StartAnchoredMultiLit(dfa) => {
                 if start != 0 || !dfa.matches_at(bytes, 0) {
                     return None;
@@ -986,6 +987,7 @@ impl Regex {
                     }
                 }
             }
+            #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::MultiLiteral(dfa) if self.cr.suffix_start.is_none() => {
                 let rel = dfa.find_first_start(&bytes[start..])?;
                 search_start = start + rel;

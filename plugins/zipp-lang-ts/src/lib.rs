@@ -158,6 +158,7 @@ pub(crate) mod front {
 
 static TS_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     abi_version: ZIPP_PLUGIN_ABI_VERSION,
+    struct_size: ZippPluginV1::STRUCT_SIZE,
     kind: ZippPluginKind::Language,
     id: ZippSlice::from_static_str("typescript"),
     display_name: ZippSlice::from_static_str("TypeScript / TSX / JSX"),

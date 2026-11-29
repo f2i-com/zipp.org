@@ -1192,6 +1192,57 @@ impl<'p> Vm<'p> {
             }
         }
 
+        // Zero-window D3 direct callback fast path for `map` / `filter` / `forEach`
+        // when `cb` is already a D3-compiled Tier-O body: skips `open_cb_window`,
+        // register-window resize/clear, activation push/pop, and per-element GC
+        // unlock/re-rooting. On any deopt (`SELF_CALL_DEOPT`), GC request, or hole,
+        // stops cleanly at `start = i` and lets the windowed tail finish `[i, len)`.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if start < snapshot_len && species_target.is_none() && snapshot_len <= i32::MAX as usize {
+            if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                let this_bits = this_arg.bits();
+                let recv_bits = receiver.bits();
+                let mut i = start;
+                while i < snapshot_len {
+                    if self.heap.gc_requested {
+                        break;
+                    }
+                    let v = match self.heap.get(idx) {
+                        HeapObj::Array(items) => match items.get(i) {
+                            Some(&elem) if !elem.is_hole() => elem,
+                            _ => break,
+                        },
+                        _ => break,
+                    };
+                    let r_bits = bridge(
+                        d3_entry,
+                        vm_ptr,
+                        this_bits,
+                        cb_idx,
+                        v.bits(),
+                        Value::int(i as i32).bits(),
+                        recv_bits,
+                    );
+                    if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                        break;
+                    }
+                    let r = Value::from_bits(r_bits);
+                    match mode {
+                        EachMode::Map => out.push(r),
+                        EachMode::Filter => {
+                            if self.truthy(r) {
+                                out.push(v);
+                            }
+                        }
+                        EachMode::ForEach => {}
+                    }
+                    i += 1;
+                }
+                start = i;
+            }
+        }
+
         // Per-element path for `[start, len)` — the whole array when no kernel
         // ran, or just the tail after a kernel bail (or nothing if it completed).
         let run_tail = start < snapshot_len;
@@ -4276,6 +4327,61 @@ impl<'p> Vm<'p> {
                     ScanRun::Answer(v) => return Ok(Some(v)),
                     ScanRun::From(i) => i,
                 };
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                let start = if start < len && len <= i32::MAX as usize {
+                    if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                        let this_bits = this_arg.bits();
+                        let recv_bits = receiver.bits();
+                        let mut i = start;
+                        while i < len {
+                            if self.heap.gc_requested {
+                                break;
+                            }
+                            let v = match self.heap.get(idx) {
+                                HeapObj::Array(items) => match items.get(i) {
+                                    Some(&elem) if !elem.is_hole() => elem,
+                                    _ => break,
+                                },
+                                _ => break,
+                            };
+                            let r_bits = bridge(
+                                d3_entry,
+                                vm_ptr,
+                                this_bits,
+                                cb_idx,
+                                v.bits(),
+                                Value::int(i as i32).bits(),
+                                recv_bits,
+                            );
+                            if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                                break;
+                            }
+                            let t = self.truthy(Value::from_bits(r_bits));
+                            match name {
+                                "find" if t => return Ok(Some(v)),
+                                "findIndex" if t => return Ok(Some(Value::int(i as i32))),
+                                "some" if t => return Ok(Some(Value::bool(true))),
+                                "every" if !t => return Ok(Some(Value::bool(false))),
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        if i == len {
+                            return Ok(Some(match name {
+                                "find" => Value::UNDEFINED,
+                                "findIndex" => Value::int(-1),
+                                "some" => Value::bool(false),
+                                _ => Value::bool(true),
+                            }));
+                        }
+                        i
+                    } else {
+                        start
+                    }
+                } else {
+                    start
+                };
                 #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
                 let start = 0usize;
                 // A compiled predicate runs over one reused window, as the
@@ -4458,6 +4564,45 @@ impl<'p> Vm<'p> {
                                 }
                             }
                         }
+                    }
+                }
+
+                // Zero-window D3 direct reducer loop (`d3_proto_ok` already requires
+                // `param_count <= 3`, `rest_reg.is_none()`, and `arguments_reg.is_none()`,
+                // so a D3 reducer can never observe the 4th `array` argument).
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                if start < snapshot_len && snapshot_len <= i32::MAX as usize {
+                    if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                        let undef_bits = Value::UNDEFINED.bits();
+                        let mut i = start;
+                        while i < snapshot_len {
+                            if self.heap.gc_requested {
+                                break;
+                            }
+                            let v = match self.heap.get(idx) {
+                                HeapObj::Array(items) => match items.get(i) {
+                                    Some(&elem) if !elem.is_hole() => elem,
+                                    _ => break,
+                                },
+                                _ => break,
+                            };
+                            let r_bits = bridge(
+                                d3_entry,
+                                vm_ptr,
+                                undef_bits,
+                                cb_idx,
+                                acc.bits(),
+                                v.bits(),
+                                Value::int(i as i32).bits(),
+                            );
+                            if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                                break;
+                            }
+                            acc = Value::from_bits(r_bits);
+                            i += 1;
+                        }
+                        start = i;
                     }
                 }
 

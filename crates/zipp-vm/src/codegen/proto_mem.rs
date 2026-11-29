@@ -14952,6 +14952,7 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) fn_apply_dyn: usize,
     pub(crate) fn_apply_arr: usize,
     pub(crate) super_ctor: usize,
+    pub(crate) d3_call_bridge: usize,
 }
 
 pub(crate) struct SharedStubs {
@@ -14984,6 +14985,7 @@ impl SharedStubs {
         let l_fn_apply_dyn = ops.new_dynamic_label();
         let l_fn_apply_arr = ops.new_dynamic_label();
         let l_super_ctor = ops.new_dynamic_label();
+        let l_d3_call_bridge = ops.new_dynamic_label();
 
         let o_ta_read = ops.offset();
         emit_ta_read_stub(&mut ops, l_ta_read);
@@ -15031,11 +15033,31 @@ impl SharedStubs {
         emit_cross3_dyn_stub(&mut ops, l_cross3_dyn, 0, heap, None, true);
         let o_super_ctor = ops.offset();
         emit_super_ctor_stub(&mut ops, l_super_ctor);
+        let o_d3_call_bridge = ops.offset();
+        // Win64-to-D3 direct register-call bridge for Rust HOF loops (`array.map`,
+        // `some`, `filter`, `forEach`, `find`, `findIndex`, `every`, `reduce`):
+        // Win64 args: rcx = d3_entry (bit 0 cleared), rdx = vm, r8 = this_bits,
+        // r9d = callee_idx, [rsp+40] = arg0, [rsp+48] = arg1, [rsp+56] = arg2.
+        // D3 ABI: rdi = vm, rdx = this_bits, ecx = callee_idx, r8/r9/r10 = arg0..2.
+        dynasm!(ops
+            ; => l_d3_call_bridge
+            ; push rdi
+            ; mov rdi, rdx
+            ; mov rax, rcx
+            ; mov rdx, r8
+            ; mov ecx, r9d
+            ; mov r8, [rsp + 48]
+            ; mov r9, [rsp + 56]
+            ; mov r10, [rsp + 64]
+            ; call rax
+            ; pop rdi
+            ; ret
+        );
 
         let buf = crate::codegen::finalize_code(ops)?;
         let base = buf.ptr(dynasmrt::AssemblyOffset(0)) as u64;
         #[cfg(not(feature = "safe-sandbox"))]
-        let stub_spans: [(&str, usize); 19] = [
+        let stub_spans: [(&str, usize); 20] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15055,9 +15077,10 @@ impl SharedStubs {
             ("<stub:fn_apply_dyn>", o_fn_apply_dyn.0),
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
             ("<stub:super_ctor>", o_super_ctor.0),
+            ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
         ];
         #[cfg(feature = "safe-sandbox")]
-        let stub_spans: [(&str, usize); 18] = [
+        let stub_spans: [(&str, usize); 19] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15076,6 +15099,7 @@ impl SharedStubs {
             ("<stub:fn_apply_dyn>", o_fn_apply_dyn.0),
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
             ("<stub:super_ctor>", o_super_ctor.0),
+            ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
         ];
         for i in 0..stub_spans.len() {
             let (name, start) = stub_spans[i];
@@ -15111,6 +15135,7 @@ impl SharedStubs {
             fn_apply_dyn: buf.ptr(o_fn_apply_dyn) as usize,
             fn_apply_arr: buf.ptr(o_fn_apply_arr) as usize,
             super_ctor: buf.ptr(o_super_ctor) as usize,
+            d3_call_bridge: buf.ptr(o_d3_call_bridge) as usize,
         };
         Some(Self { _buf: buf, addrs })
     }

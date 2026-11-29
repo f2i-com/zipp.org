@@ -1140,6 +1140,8 @@ impl<'p> Vm<'p> {
             plugin_states: rustc_hash::FxHashMap::default(),
             #[cfg(feature = "plugin-host")]
             plugin_last_error: None,
+            #[cfg(feature = "plugin-host")]
+            plugin_raw_output: String::new(),
         };
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {

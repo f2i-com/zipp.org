@@ -5588,6 +5588,13 @@ impl Jit {
         self.d3_partial_streak.0.fill(0);
     }
 
+    #[inline]
+    pub(crate) fn d3_call_bridge(&self) -> Option<usize> {
+        self.shared_stubs
+            .as_ref()
+            .map(|(_, s)| s.addrs.d3_call_bridge)
+    }
+
     fn clear_cross_entry(&mut self, func_id: u32) {
         self.set_d3_entry(func_id, 0);
         self.state_epoch = self.state_epoch.wrapping_add(1);
