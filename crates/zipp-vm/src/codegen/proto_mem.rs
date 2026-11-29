@@ -15705,6 +15705,21 @@ pub(crate) fn emit_arr_push_stub(
             ; jz => decline
             ; => wb_ok
         );
+    } else {
+        let wb_ok = ops.new_dynamic_label();
+        dynasm!(ops
+            // `!gen_lane` means either nursery is off (`gen_raw == 0`: no
+            // barrier needed) or the GC oracle (`ZIPP_GCSTATS=1`) is on
+            // (`gen_raw != 0`: must decline heap stores to Rust so both the
+            // write barrier and the B6 oracle observe the store).
+            ; mov r10, r8
+            ; shr r10, 48
+            ; cmp r10d, TAG_HEAP_HI as i32
+            ; jne => wb_ok
+            ; cmp QWORD [rdi + JIT_GEN_RAW_OFFSET as i32], 0
+            ; jne => decline
+            ; => wb_ok
+        );
     }
     dynasm!(ops
         ; mov [r9 + rcx * 8], r8
