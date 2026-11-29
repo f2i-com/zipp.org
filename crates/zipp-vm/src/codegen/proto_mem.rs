@@ -13200,9 +13200,7 @@ pub(crate) fn emit_mega_get_prop_stub(
     let check_fn_dict = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
     let dict_special = ops.new_dynamic_label();
-    let shape_way1 = ops.new_dynamic_label();
     let shape_hit = ops.new_dynamic_label();
-    let dict_shape_way1 = ops.new_dynamic_label();
     let dict_shape_hit = ops.new_dynamic_label();
     let shape_special = ops.new_dynamic_label();
     let class_prop = ops.new_dynamic_label();
@@ -13238,16 +13236,13 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
+        ; shl rcx, 32
         ; mov eax, DWORD [r10]
-        ; cmp DWORD [r11], eax
-        ; jne => shape_way1
-        ; cmp DWORD [r11 + 4], ecx
+        ; or rax, rcx
+        ; cmp QWORD [r11], rax
         ; je => shape_hit
-        ; => shape_way1
         ; add r11, 16
-        ; cmp DWORD [r11], eax
-        ; jne => slow
-        ; cmp DWORD [r11 + 4], ecx
+        ; cmp QWORD [r11], rax
         ; jne => slow
         ; => shape_hit
         ; mov eax, DWORD [r11 + 8]
@@ -13258,6 +13253,7 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; ret
 
         ; => shape_special
+        ; shr rcx, 32
         ; mov r10d, DWORD [r10 + JIT_HOT_FID_OFF as i32]
         ; cmp r10d, crate::heap::FID_MIRROR_NONE as i32
         ; jne => class_prop
@@ -13298,15 +13294,13 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; cmp DWORD [r11], r10d
-        ; jne > class_way1
-        ; cmp DWORD [r11 + 4], ecx
+        ; shl rcx, 32
+        ; mov eax, r10d
+        ; or rax, rcx
+        ; cmp QWORD [r11], rax
         ; je > class_way_hit
-        ; class_way1:
         ; add r11, 32
-        ; cmp DWORD [r11], r10d
-        ; jne => slow
-        ; cmp DWORD [r11 + 4], ecx
+        ; cmp QWORD [r11], rax
         ; jne => slow
         ; class_way_hit:
         ; mov eax, DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32]
@@ -13365,9 +13359,10 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; cmp DWORD [r11], r10d
-        ; jne => slow
-        ; cmp DWORD [r11 + 4], ecx
+        ; shl rcx, 32
+        ; mov eax, r10d
+        ; or rax, rcx
+        ; cmp QWORD [r11], rax
         ; jne => slow
         ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
         ; cmp DWORD [r11 + 8], eax
@@ -13427,16 +13422,13 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
+        ; shl rcx, 32
         ; mov eax, DWORD [r10]
-        ; cmp DWORD [r11], eax
-        ; jne => dict_shape_way1
-        ; cmp DWORD [r11 + 4], ecx
+        ; or rax, rcx
+        ; cmp QWORD [r11], rax
         ; je => dict_shape_hit
-        ; => dict_shape_way1
         ; add r11, 16
-        ; cmp DWORD [r11], eax
-        ; jne => slow
-        ; cmp DWORD [r11 + 4], ecx
+        ; cmp QWORD [r11], rax
         ; jne => slow
         ; => dict_shape_hit
         ; mov eax, DWORD [r11 + 8]
@@ -13461,9 +13453,10 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; cmp DWORD [r11], edx
-        ; jne => slow
-        ; cmp DWORD [r11 + 4], ecx
+        ; shl rcx, 32
+        ; mov eax, edx
+        ; or rax, rcx
+        ; cmp QWORD [r11], rax
         ; jne => slow
         ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; mov eax, edx
@@ -13519,14 +13512,16 @@ pub(crate) fn emit_mega_set_prop_stub(
 ) {
     use crate::vm::host_api::{
         JIT_ADD_MEMO_RAW_OFFSET, JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
-        JIT_DEFERRED_NS_NONEMPTY_OFFSET, JIT_DICT_PROP_MEMO_RAW_OFFSET, JIT_GEN_RAW_OFFSET,
-        JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF,
-        JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
-        JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SHAPE_PROP_MEMO_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        JIT_DEFERRED_NS_NONEMPTY_OFFSET, JIT_DICT_PROP_MEMO_RAW_OFFSET,
+        JIT_FN_PROPS_GEN_OFFSET, JIT_GEN_RAW_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF,
+        JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET,
+        JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+        JIT_SHAPE_PROP_MEMO_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
     };
     let rl = crate::heap::ready_layout();
+    let check_fn_dict = ops.new_dynamic_label();
+    let fn_dict_body = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
-    let set_shape_way1 = ops.new_dynamic_label();
     let set_shape_hit = ops.new_dynamic_label();
     let add_way_try = ops.new_dynamic_label();
     let barrier = ops.new_dynamic_label();
@@ -13545,7 +13540,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; lea r10, [r10 + rax * 8]
         ; lea r10, [r10 + rax * 8]
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
-        ; jz => slow
+        ; jz => check_fn_dict
         ; mov eax, DWORD [r10]
         ; test eax, eax
         ; jz => dict_body
@@ -13558,16 +13553,14 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; test r11, r11
         ; jz => add_way_try
         ; add r11, rax
+        ; shl rcx, 32
         ; mov eax, DWORD [r10]
-        ; cmp DWORD [r11], eax
-        ; jne => set_shape_way1
-        ; cmp DWORD [r11 + 4], ecx
+        ; or rax, rcx
+        ; shr rcx, 32
+        ; cmp QWORD [r11], rax
         ; je => set_shape_hit
-        ; => set_shape_way1
         ; add r11, 16
-        ; cmp DWORD [r11], eax
-        ; jne => add_way_try
-        ; cmp DWORD [r11 + 4], ecx
+        ; cmp QWORD [r11], rax
         ; jne => add_way_try
         ; => set_shape_hit
         ; cmp DWORD [r11 + 12], 1
@@ -13589,7 +13582,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; lea r10, [r10 + rax * 8]
         ; lea r10, [r10 + rax * 8]
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
-        ; jz => slow
+        ; jz => check_fn_dict
         ; cmp DWORD [r10], 0
         ; jne => add_way_try
 
@@ -13603,9 +13596,10 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; cmp DWORD [r11], edx
-        ; jne => slow
-        ; cmp DWORD [r11 + 4], ecx
+        ; shl rcx, 32
+        ; mov eax, edx
+        ; or rax, rcx
+        ; cmp QWORD [r11], rax
         ; jne => slow
         ; cmp QWORD [r11 + 24], 1
         ; jne => slow
@@ -13617,6 +13611,37 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; mov r10, [r11 + 16]
         ; mov ecx, DWORD [r11 + 12]
         ; mov [r10 + rcx * 8], r8
+        ; jmp => barrier
+
+        ; => check_fn_dict
+        ; cmp DWORD [r10 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_FUNC_MAX as i32
+        ; jae => slow
+        ; => fn_dict_body
+        ; imul eax, edx, 0x9E37_79B1u32 as i32
+        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
+        ; xor eax, r11d
+        ; shr eax, 20
+        ; shl rax, 5
+        ; mov r11, [rdi + JIT_DICT_PROP_MEMO_RAW_OFFSET as i32]
+        ; test r11, r11
+        ; jz => slow
+        ; add r11, rax
+        ; shl rcx, 32
+        ; mov eax, edx
+        ; or rax, rcx
+        ; cmp QWORD [r11], rax
+        ; jne => slow
+        ; cmp QWORD [r11 + 24], 1
+        ; jne => slow
+        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; mov eax, edx
+        ; mov eax, DWORD [r10 + rax * 4]
+        ; cmp DWORD [r11 + 8], eax
+        ; jne => slow
+        ; mov r10, [r11 + 16]
+        ; mov ecx, DWORD [r11 + 12]
+        ; mov [r10 + rcx * 8], r8
+        ; inc DWORD [rdi + JIT_FN_PROPS_GEN_OFFSET as i32]
         ; jmp => barrier
 
         // Zero-FFI inline property append (`AddWay`) via 4096 × 64B `jit_add_memo`.

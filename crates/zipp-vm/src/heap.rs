@@ -10328,7 +10328,7 @@ fn concat_suffix_memo_slot(li: u32, ri: u32) -> usize {
 
 /// B220: caps on the recycled key-buffer pool.
 #[cfg(not(feature = "safe-sandbox"))]
-const KEY_POOL_MAX: usize = 4096;
+const KEY_POOL_MAX: usize = 16384;
 #[cfg(not(feature = "safe-sandbox"))]
 const KEY_POOL_MAX_CAP: usize = 64;
 
@@ -11299,7 +11299,7 @@ pub struct Heap {
     /// Weak hints for repeated short ASCII results. A hit requires the live
     /// string's packed mirror (only published for immutable bytes).
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
-    packed_ascii_slots: Box<[u32; 256]>,
+    packed_ascii_slots: Box<[u32; 1024]>,
     /// B253 oracle telemetry: [hits, misses]. Printed at heap drop.
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     concat_suffix_memo_stats: [u64; 2],
@@ -11819,9 +11819,10 @@ const GC_GROWTH: usize = 3;
 /// the schedule off garbage they merely failed to sweep).
 /// Allocations between minor collections (initial default).
 const NURSERY_YOUNG_BUDGET: usize = 1 << 14;
-/// L2-friendly lower floor for ultra-low-survival workloads (<5% survival) so
-/// short-lived young allocations and recycled `ready_*` slots stay hot in L2 cache.
-const NURSERY_BUDGET_MIN: usize = 1 << 12;
+/// Lower floor for the survival-adaptive young budget. Staying at 16k prevents
+/// low-survival phases from collapsing to 4k (which caused ~70 minor GCs/doc
+/// and premature promotion of medium-lived DOM/selector objects into old gen).
+const NURSERY_BUDGET_MIN: usize = 1 << 14;
 
 /// Default backstop: run a major after 256 consecutive minors even if the
 /// occupied count never crosses `major_at`, so major-only hygiene (the
@@ -12172,7 +12173,7 @@ impl Heap {
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo: None,
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
-            packed_ascii_slots: Box::new([INTERN_EMPTY; 256]),
+            packed_ascii_slots: Box::new([INTERN_EMPTY; 1024]),
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo_stats: [0; 2],
             courier_small_mass: 0,
@@ -12257,8 +12258,13 @@ impl Heap {
                 #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut tm = vec![Value::UNDEFINED.bits(); versions.len()];
                 #[cfg(target_arch = "x86_64")]
-                for b in 0..128usize {
-                    tm[b] = 1;
+                {
+                    for b in 0..128usize {
+                        tm[b] = 1;
+                    }
+                    for n in 0..100usize {
+                        tm[INTERN_PAD2_START as usize + n] = 2;
+                    }
                 }
                 tm
             },
@@ -12267,8 +12273,16 @@ impl Heap {
                 #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut um = vec![0u64; versions.len()];
                 #[cfg(target_arch = "x86_64")]
-                for b in 0..128usize {
-                    um[b] = STR_MIRROR_INLINE_BIT | (b as u64);
+                {
+                    for b in 0..128usize {
+                        um[b] = STR_MIRROR_INLINE_BIT | (b as u64);
+                    }
+                    for n in 0..100usize {
+                        let d0 = u64::from(b'0' + (n / 10) as u8);
+                        let d1 = u64::from(b'0' + (n % 10) as u8);
+                        um[INTERN_PAD2_START as usize + n] =
+                            STR_MIRROR_INLINE_BIT | d0 | (d1 << 8);
+                    }
                 }
                 um
             },
@@ -12409,7 +12423,17 @@ impl Heap {
             self.gen[idx as usize] |= GEN_ATOM;
         }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        self.pin_ascii_str_mirror(idx, false);
+        {
+            self.pin_ascii_str_mirror(idx, false);
+            #[cfg(not(feature = "safe-sandbox"))]
+            {
+                let packed = self.upvals_mirror[idx as usize];
+                if (packed & STR_MIRROR_INLINE_BIT) != 0 && idx > INTERN_PINNED_END {
+                    let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+                    self.packed_ascii_slots[slot] = idx;
+                }
+            }
+        }
     }
 
     /// Whether the slot `idx` holds an atom ([`Heap::atoms`]).
@@ -16368,7 +16392,7 @@ impl Heap {
             return;
         }
         if !nursery_marginal_enabled() {
-            if survivors * 4 > log_len {
+            if survivors * 5 > log_len * 2 {
                 self.young_budget = (self.young_budget * 2).min(NURSERY_BUDGET_MAX);
             } else if survivors * 20 < log_len {
                 self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
@@ -16376,7 +16400,7 @@ impl Heap {
             return;
         }
         let survival = (survivors * 1000 / log_len) as u32;
-        if survivors * 4 > log_len {
+        if survivors * 5 > log_len * 2 {
             if self.grew_from_survival != 0 && survival * 5 > self.grew_from_survival * 4 {
                 self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
                 self.grew_from_survival = 0;
@@ -17745,7 +17769,7 @@ impl Heap {
                     let mpops = self.obj_pool_pops_major[b];
                     self.obj_pool_pops_major[b] = 0;
                     pops.saturating_mul(2)
-                        .max(mpops.min(24576))
+                        .max(mpops.min(16384))
                         .max(self.obj_pool[b].len() / 2)
                         .max(floor)
                 } else {
@@ -18415,7 +18439,7 @@ impl Heap {
             packed |= u64::from(b) << (k * 8);
         }
         #[cfg(not(feature = "safe-sandbox"))]
-        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
         #[cfg(not(feature = "safe-sandbox"))]
         {
             let idx = self.packed_ascii_slots[slot];

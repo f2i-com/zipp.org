@@ -81,6 +81,18 @@ enum ProtoSet {
     NonWritable,
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) enum FnPropFastRead {
+    Own {
+        bits: u64,
+        vals_ptr: u64,
+        slot: u32,
+        writable: bool,
+    },
+    Absent,
+    Slow,
+}
+
 impl<'p> Vm<'p> {
     /// Whether `idx` is the engine's singleton `[[IsHTMLDDA]]` exotic.
     ///
@@ -1449,6 +1461,77 @@ impl<'p> Vm<'p> {
         }
         self.heap.bump_version(oi);
         Some((vals_ptr, 0, self.heap.version_of(oi)))
+    }
+
+    /// Fast own-data read or clean-chain absent proof for a plain `Func` /
+    /// `Closure` property (e.g. `query.shouldTestNextSiblings`). Avoids
+    /// `PROP_VIA_IC` -> `jit_opt_get_prop_slow` -> `get_member_slow` on both
+    /// present and absent `fn_props` reads.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn fn_prop_read_or_absent_fast(
+        &self,
+        oi: u32,
+        key: &str,
+    ) -> FnPropFastRead {
+        let fid = match self.heap.get(oi) {
+            HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => *fid,
+            _ => return FnPropFastRead::Slow,
+        };
+        if key.starts_with("@@")
+            || key.starts_with('#')
+            || matches!(
+                key,
+                "__proto__" | "prototype" | "name" | "length" | "caller" | "arguments"
+            )
+        {
+            return FnPropFastRead::Slow;
+        }
+        if let Some(m) = self.fn_props.get(&oi) {
+            if let Some(pos) = m.pos(key) {
+                let a = m.attr_at(pos);
+                if !a.accessor {
+                    let v = m.val_at(pos);
+                    if !v.is_uninitialized() {
+                        return FnPropFastRead::Own {
+                            bits: v.bits(),
+                            vals_ptr: m.vals_ptr_raw() as u64,
+                            slot: pos as u32,
+                            writable: a.writable,
+                        };
+                    }
+                }
+                return FnPropFastRead::Slow;
+            }
+        }
+        let fp_info = self.func(fid as usize);
+        if !fp_info.is_async
+            && !fp_info.is_generator
+            && self.active_realm.is_none()
+            && self.obj_realm.is_empty()
+            && !self.proto_of.has(oi)
+            && (self.arr_props.is_empty() || !self.arr_props.has(oi))
+            && self.fn_proto_chain_clean()
+        {
+            let fp = self.fn_proto;
+            let op = self.obj_proto;
+            let absent_fp = match self.heap.get(fp) {
+                HeapObj::Object(m) => {
+                    crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key).is_none()
+                }
+                HeapObj::Native(_) => self.fn_props.get(&fp).is_none_or(|m| m.pos(key).is_none()),
+                _ => false,
+            };
+            let absent_op = matches!(
+                self.heap.get(op),
+                HeapObj::Object(m)
+                    if crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key).is_none()
+            );
+            if absent_fp && absent_op {
+                return FnPropFastRead::Absent;
+            }
+        }
+        FnPropFastRead::Slow
     }
 
     pub(crate) fn set_prop(

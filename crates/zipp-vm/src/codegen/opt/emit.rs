@@ -2663,6 +2663,67 @@ impl Em<'_> {
                                             }
                                         }
                                     }
+                                    CapturedLane::Proved { op }
+                                        if matches!(op & 0xFF, cop::SUBSTRING | cop::SLICE)
+                                            && (argc == 1 || argc == 2) =>
+                                    {
+                                        if let (Some(tv), Some(a0)) = (this_v, args_v[0]) {
+                                            if self.rep(callee_v) == Rep::Tagged && self.rep(tv) == Rep::Tagged {
+                                                let try_user = self.ops.new_dynamic_label();
+                                                let rt = self.gpr(tv, RDX);
+                                                dynasm!(self.ops
+                                                    ; mov rax, Rq(rt)
+                                                    ; shr rax, 48
+                                                    ; cmp eax, 0x7FFD
+                                                    ; jne => try_user
+                                                );
+                                                self.save_vol();
+                                                self.emit_d3_load_arg_non_f64(Some(tv), RDX);
+                                                dynasm!(self.ops ; mov [rsp + 0], rdx);
+                                                if self.rep(a0) == Rep::F64 {
+                                                    let xa = self.xmm(a0, X1);
+                                                    self.box_f64(xa, RDX);
+                                                } else {
+                                                    self.emit_d3_load_arg_non_f64(Some(a0), RDX);
+                                                }
+                                                dynasm!(self.ops ; mov [rsp + 8], rdx);
+                                                if argc == 2 {
+                                                    if let Some(a1) = args_v[1] {
+                                                        if self.rep(a1) == Rep::F64 {
+                                                            let xa = self.xmm(a1, X1);
+                                                            self.box_f64(xa, RDX);
+                                                        } else {
+                                                            self.emit_d3_load_arg_non_f64(Some(a1), RDX);
+                                                        }
+                                                    } else {
+                                                        dynasm!(self.ops ; mov rdx, QWORD Value::UNDEFINED.bits() as i64);
+                                                    }
+                                                } else {
+                                                    dynasm!(self.ops ; mov rdx, QWORD Value::UNDEFINED.bits() as i64);
+                                                }
+                                                dynasm!(self.ops ; mov [rsp + 16], rdx);
+                                                self.emit_d3_load_arg_non_f64(Some(callee_v), RDX);
+                                                let mode: i32 = if (op & 0xFF) == cop::SLICE { 1 } else { 0 };
+                                                dynasm!(self.ops
+                                                    ; mov [rsp + 32], rdx
+                                                    ; mov DWORD [rsp + 40], mode
+                                                    ; mov rdx, [rsp + 0]
+                                                    ; mov r8, [rsp + 8]
+                                                    ; mov r9, [rsp + 16]
+                                                    ; mov rcx, rdi
+                                                    ; mov rax, QWORD crate::vm::jit_d3_captured_str_slice as *const () as i64
+                                                    ; call rax
+                                                );
+                                                self.restore_vol();
+                                                dynasm!(self.ops
+                                                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                                    ; cmp rax, r10
+                                                    ; jne => call_done
+                                                    ; => try_user
+                                                );
+                                            }
+                                        }
+                                    }
                                     CapturedLane::Proved { op } if (op & 0xFF) != cop::CALL => {
                                         if let (Some(tv), Some(a0)) = (this_v, args_v[0]) {
                                             if self.rep(callee_v) == Rep::Tagged && self.rep(tv) == Rep::Tagged {
@@ -9581,7 +9642,7 @@ impl Em<'_> {
             ; mov r9, [r10 + r9 * 8]
             ; mov r11, r8
             ; and r11, r9
-            ; jns => chk_atoms
+            ; jns > chk_shape
             ; cmp r8, r9
             ; jne => ne_lbl
             ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
@@ -9590,6 +9651,14 @@ impl Em<'_> {
             ; cmp r11, [r10 + r8 * 8]
             ; je => eq_lbl
             ; jmp => ne_lbl
+            // Compact 4-instruction check: any distinct shaped object (DOM
+            // nodes, plain JS objects) has `hot_mirror[a].shape != 0` and is
+            // guaranteed `!==` without calling `<stub:strict_eq>`.
+            ; chk_shape:
+            ; mov r10, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; lea r11, [r10 + rdx * 8]
+            ; cmp DWORD [r11 + rdx * 8], 0
+            ; jne => ne_lbl
             // Otherwise if both are interned string atoms (`Heap::atoms`), they
             // are guaranteed unequal.
             ; => chk_atoms
@@ -10571,6 +10640,7 @@ fn d3_captured_ok(cl: super::super::inline::CapturedLane, argc: u16) -> bool {
         CapturedLane::Direct { is_char_code_at: true, .. } => argc == 1,
         CapturedLane::Proved { op } => match op & 0xFF {
             cop::GET | cop::HAS | cop::INDEX_OF => argc == 1,
+            cop::SUBSTRING | cop::SLICE => argc == 1 || argc == 2,
             cop::CALL => argc == 2,
             cop::LANE => {
                 argc == 1 && {

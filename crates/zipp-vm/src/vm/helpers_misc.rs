@@ -6764,6 +6764,93 @@ pub(crate) extern "win64" fn jit_d3_captured_pure(
     }
 }
 
+/// Pure D3 helper for captured `String.prototype.slice` / `substring`
+/// (`GetProp` + `CallWithThis` with 1 or 2 args). Never runs GC or user JS;
+/// declines via `SELF_CALL_DEOPT` when GC is pending, receiver is non-ASCII,
+/// arguments are non-integral, or `callee_bits` is not the pristine intrinsic.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_d3_captured_str_slice(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    callee_bits: u64,
+    mode: u32,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    let r = Value::from_bits(recv_bits);
+    if !r.is_heap() {
+        return SELF_CALL_DEOPT;
+    }
+    let idx = r.heap_index();
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if idx as usize >= vm.heap.len()
+        || !vm.realm_global_objs.is_empty()
+        || vm.heap.gc_requested()
+        || vm.gc_stress
+    {
+        return SELF_CALL_DEOPT;
+    }
+    let name = if mode & 1 != 0 { "slice" } else { "substring" };
+    if vm.proto_intrinsic_bits(name, false) != Some(callee_bits) {
+        return SELF_CALL_DEOPT;
+    }
+    let as_i64 = |v: Value| -> Option<i64> {
+        if v.is_int() {
+            Some(v.as_int() as i64)
+        } else if v.is_number() {
+            let d = v.as_f64();
+            (d.fract() == 0.0 && d.abs() < 9.007_199_254_740_992e15).then_some(d as i64)
+        } else {
+            None
+        }
+    };
+    let a = Value::from_bits(arg0_bits);
+    let Some(ax) = (if a == Value::UNDEFINED { Some(0) } else { as_i64(a) }) else {
+        return SELF_CALL_DEOPT;
+    };
+    let b = Value::from_bits(arg1_bits);
+    let bx = if b == Value::UNDEFINED {
+        None
+    } else {
+        let Some(v) = as_i64(b) else {
+            return SELF_CALL_DEOPT;
+        };
+        Some(v)
+    };
+    if matches!(vm.heap.get(idx), HeapObj::Cons { .. }) {
+        vm.heap.flatten(idx);
+    }
+    let len = match vm.heap.get(idx) {
+        HeapObj::Str(js) if js.is_ascii() => js.units() as i64,
+        _ => return SELF_CALL_DEOPT,
+    };
+    let (mut x, mut y) = (ax, bx.unwrap_or(len));
+    if mode & 1 != 0 {
+        if x < 0 {
+            x += len;
+        }
+        if y < 0 {
+            y += len;
+        }
+        x = x.clamp(0, len);
+        y = y.clamp(0, len);
+        if x >= y {
+            return Value::heap(crate::heap::INTERN_EMPTY).bits();
+        }
+    } else {
+        x = x.clamp(0, len);
+        y = y.clamp(0, len);
+        if x > y {
+            core::mem::swap(&mut x, &mut y);
+        }
+    }
+    if x == 0 && y == len {
+        return recv_bits;
+    }
+    vm.ascii_slice_value(idx, x as usize..y as usize).bits()
+}
+
 /// [`jit_str_at`] for `charAt`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_str_char_at(vm: *mut core::ffi::c_void, str_bits: u64, i_bits: u64) -> u64 {
@@ -8239,7 +8326,7 @@ static UNDEFINED_BITS_SLOT: u64 = Value::UNDEFINED.bits();
 /// inline overwrite via `mega_set_prop_stub`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline(always)]
-fn is_plain_set_key(key: &str) -> bool {
+pub(crate) fn is_plain_set_key(key: &str) -> bool {
     key != "__proto__"
         && key != "caller"
         && key != "arguments"
@@ -8392,7 +8479,7 @@ fn dict_prop_memo_get(vm: &Vm, idx: u32, key_id: u32) -> Option<u64> {
 /// `!class_proto`, non-accessor) into `Vm::dict_prop_memo`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline]
-fn dict_prop_memo_put(
+pub(crate) fn dict_prop_memo_put(
     vm: &mut Vm,
     idx: u32,
     key_id: u32,
@@ -9969,6 +10056,7 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
             UnsettledShaped(u32),
             ClassMiss,
             PlainMiss,
+            Absent,
             Str,
             RegExpLastIndex(u64),
             Other,
@@ -9997,9 +10085,43 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
                     }
                 }
             }
+            HeapObj::Func(_) | HeapObj::Closure { .. } => {
+                match vm.fn_prop_read_or_absent_fast(idx, key) {
+                    crate::vm::access::FnPropFastRead::Own {
+                        bits,
+                        vals_ptr,
+                        slot,
+                        writable,
+                    } => DictRead::Hit {
+                        bits,
+                        vals_ptr,
+                        slot,
+                        cacheable: true,
+                        writable: writable && plain_set_key,
+                    },
+                    crate::vm::access::FnPropFastRead::Absent => DictRead::Absent,
+                    crate::vm::access::FnPropFastRead::Slow => {
+                        match vm.callable_or_class_ic_read(idx, key) {
+                            Some((bits, vals_ptr, slot, 0, _)) => DictRead::Hit {
+                                bits,
+                                vals_ptr,
+                                slot,
+                                cacheable: true,
+                                writable: false,
+                            },
+                            Some((bits, vals_ptr, slot, n_hops, hops)) => DictRead::ChainHit {
+                                bits,
+                                vals_ptr,
+                                slot,
+                                n_hops,
+                                hops,
+                            },
+                            None => DictRead::Other,
+                        }
+                    }
+                }
+            }
             HeapObj::Class(_)
-            | HeapObj::Func(_)
-            | HeapObj::Closure { .. }
             | HeapObj::Bound { .. }
             | HeapObj::Wrapped { .. }
             | HeapObj::Native(_)
@@ -10145,6 +10267,7 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
                     }
                 }
             }
+            DictRead::Absent => return Value::UNDEFINED.bits(),
             DictRead::Str => {
                 if let Some(bits) = vm.str_proto_method_memo_bits(key) {
                     return bits;
@@ -10853,57 +10976,6 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
                 Some(bits) => bits,
                 None => crate::codegen::PROP_VIA_IC,
             };
-        }
-        HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. }
-            if vm.deferred_ns_state.is_empty()
-                && vm.active_realm.is_none()
-                && vm.obj_realm.is_empty()
-                && !key.starts_with("@@")
-                && !key.starts_with('#')
-                && !matches!(
-                    key.as_str(),
-                    "__proto__" | "prototype" | "name" | "length" | "caller" | "arguments"
-                ) =>
-        {
-            let fid = *fid;
-            if let Some(m) = vm.fn_props.get(&idx) {
-                if let Some(pos) = m.pos(key) {
-                    let a = m.attr_at(pos);
-                    if !a.accessor {
-                        let v = m.val_at(pos);
-                        if !v.is_uninitialized() {
-                            let vals_ptr = m.vals_ptr_raw() as u64;
-                            let version = vm.heap.version_of(idx);
-                            dict_prop_memo_put(vm, idx, key_id, version, vals_ptr, pos as u32, a.writable);
-                            return v.bits();
-                        }
-                    }
-                    return crate::codegen::PROP_VIA_IC;
-                }
-            }
-            let fp_info = vm.func(fid as usize);
-            if !fp_info.is_async
-                && !fp_info.is_generator
-                && !vm.proto_of.has(idx)
-                && (vm.arr_props.is_empty() || !vm.arr_props.has(idx))
-                && vm.fn_proto_chain_clean()
-            {
-                let fp = vm.fn_proto;
-                let op = vm.obj_proto;
-                let absent_fp = match vm.heap.get(fp) {
-                    HeapObj::Object(m) => crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, key).is_none(),
-                    HeapObj::Native(_) => vm.fn_props.get(&fp).is_none_or(|m| m.pos(key).is_none()),
-                    _ => false,
-                };
-                let absent_op = matches!(
-                    vm.heap.get(op),
-                    HeapObj::Object(m) if crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, key).is_none()
-                );
-                if absent_fp && absent_op {
-                    return Value::UNDEFINED.bits();
-                }
-            }
-            return crate::codegen::PROP_VIA_IC;
         }
         _ => return crate::codegen::PROP_VIA_IC, // no cache holds these
     };
@@ -12423,7 +12495,15 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
             vm.set_fn_prop_plain_fast(idx, key, Value::from_bits(val_bits))
         {
             let key_id = vm.prop_key_id(func_id, name_idx);
-            dict_prop_memo_put(vm, idx, key_id, version, vals_ptr, slot, true);
+            dict_prop_memo_put(
+                vm,
+                idx,
+                key_id,
+                version,
+                vals_ptr,
+                slot,
+                is_plain_set_key(key),
+            );
             return 0;
         }
     }
