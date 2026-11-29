@@ -2790,6 +2790,25 @@ impl<'p> Vm<'p> {
                         return Ok(Value::heap(dst));
                     }
                 }
+                #[cfg(not(feature = "safe-sandbox"))]
+                HeapObj::Str(_) | HeapObj::Cons { .. } => {
+                    self.heap.flatten(sidx);
+                    let ascii_len = match self.heap.get(sidx) {
+                        HeapObj::Str(js) if js.is_ascii() => Some(js.as_bytes().len()),
+                        _ => None,
+                    };
+                    if let Some(len) = ascii_len {
+                        let mut elems = if len <= crate::heap::ARR_POOL_MAX_CAP {
+                            self.heap.take_arr_buf(len)
+                        } else {
+                            Vec::with_capacity(len)
+                        };
+                        if let HeapObj::Str(js) = self.heap.get(sidx) {
+                            elems.extend(js.as_bytes().iter().map(|&b| Value::heap(b as u32)));
+                        }
+                        return Ok(Value::heap(self.heap.alloc_array_settled(elems)));
+                    }
+                }
                 _ => {}
             }
         }

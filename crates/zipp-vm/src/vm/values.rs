@@ -42,13 +42,15 @@ enum PlainHas {
     Own(usize),
     /// Found on an ancestor prototype or class member table in the chain.
     Proto,
+    /// Found on a class instance's default prototype/class chain (`hops[..nhops]`
+    /// are the visited prototype heap slots past the receiver to guard).
+    ClassProto([u32; 8], u8),
     /// Proved absent along an ordinary (non-class) prototype chain; eligible
     /// for `keyed_memo_put_absent`.
     Absent,
-    /// Proved absent along a chain that passed through at least one class
-    /// instance; do NOT cache in `keyed_slot_memo` (which does not track
-    /// `class_proto_epoch`).
-    ClassAbsent,
+    /// Proved absent along a class instance's prototype chain; eligible for
+    /// `keyed_memo_put_class_has` when `nhops <= 8`.
+    ClassAbsent([u32; 8], u8),
 }
 
 /// `Vm::private_memo`'s size, a power of two. Keyed by callee, a class's
@@ -292,6 +294,10 @@ impl<'p> Vm<'p> {
     }
 
     pub(crate) fn has_property(&self, mut obj: Value, key: Value) -> bool {
+        // Borrow a flat string key once before walking the prototype chain so
+        // ordinary/class objects never allocate a Rust `String` per chain hop.
+        let mut owned_k: Option<String> = None;
+        let flat_k: Option<&str> = self.flat_key_str(key);
         // The infallible/internal variant cannot surface the shared RangeError,
         // so keep its ordinary (non-Proxy) prototype traversal iterative. The
         // public `in`/Reflect.has path below is fallible and depth-guards every
@@ -303,8 +309,11 @@ impl<'p> Vm<'p> {
             let idx = obj.heap_index();
             match self.heap.get(idx) {
                 HeapObj::Object(map) => {
-                    let k = self.key_of(key);
-                    if map.get(&k).is_some() {
+                    let k: &str = match flat_k {
+                        Some(s) => s,
+                        None => owned_k.get_or_insert_with(|| self.key_of(key)).as_str(),
+                    };
+                    if map.get(k).is_some() {
                         return true;
                     }
                     // %Array.prototype% is an Array exotic: its `length` is a real
@@ -321,7 +330,7 @@ impl<'p> Vm<'p> {
                     // (staging/sm/Reflect/set.js line 126).
                     if idx == self.global_this
                         && self.global_this != 0
-                        && self.global_by_name(&k).is_some()
+                        && self.global_by_name(k).is_some()
                     {
                         return true;
                     }
@@ -330,7 +339,7 @@ impl<'p> Vm<'p> {
                     // them (or for a key no table declares) the live chain does —
                     // `C.prototype.z = 1` / `delete C.prototype.m` are visible.
                     if let Some(cidx) = map.class {
-                        let next = match self.class_member_lookup(idx, cidx, &k) {
+                        let next = match self.class_member_lookup(idx, cidx, k) {
                             ClassLookup::Method(_) | ClassLookup::Accessor { .. } => return true,
                             ClassLookup::Live(p) => p,
                             ClassLookup::Miss => self.class_instance_live_proto(idx, cidx),
@@ -1993,12 +2002,23 @@ impl<'p> Vm<'p> {
         // the receiver, its prototype and %Object.prototype% in turn.
         let mut tag = None;
         let mut saw_class = false;
+        let mut recv_clean_class = false;
+        let mut hops = [0u32; 8];
+        let mut nhops: u8 = 0;
         let mut cur = idx;
         for depth in 0..64 {
             if (cur == self.global_this && self.global_this != 0)
                 || (cur == self.arr_proto && self.arr_proto != 0)
             {
                 return None;
+            }
+            if depth > 0 {
+                if (nhops as usize) < hops.len() {
+                    hops[nhops as usize] = cur;
+                    nhops += 1;
+                } else {
+                    nhops = u8::MAX;
+                }
             }
             let HeapObj::Object(m) = self.heap.get(cur) else {
                 return None;
@@ -2015,15 +2035,24 @@ impl<'p> Vm<'p> {
             if let Some(slot) = at {
                 return Some(if depth == 0 {
                     PlainHas::Own(slot)
+                } else if recv_clean_class && nhops <= 8 {
+                    PlainHas::ClassProto(hops, nhops)
                 } else {
                     PlainHas::Proto
                 });
             }
             if let Some(cidx) = m.class {
                 saw_class = true;
+                if depth == 0 && !m.is_ctor && !self.proto_of.has(cur) {
+                    recv_clean_class = true;
+                }
                 let next = match self.class_member_lookup(cur, cidx, key) {
                     ClassLookup::Method(_) | ClassLookup::Accessor { .. } => {
-                        return Some(PlainHas::Proto);
+                        return Some(if recv_clean_class && nhops <= 8 {
+                            PlainHas::ClassProto(hops, nhops)
+                        } else {
+                            PlainHas::Proto
+                        });
                     }
                     ClassLookup::Live(p) => p,
                     ClassLookup::Miss => self.class_instance_live_proto(cur, cidx),
@@ -2032,13 +2061,21 @@ impl<'p> Vm<'p> {
                     cur = next.heap_index();
                     continue;
                 }
-                return Some(PlainHas::ClassAbsent);
+                return Some(if recv_clean_class && nhops <= 8 {
+                    PlainHas::ClassAbsent(hops, nhops)
+                } else {
+                    PlainHas::ClassAbsent([0; 8], u8::MAX)
+                });
             }
             cur = match self.proto_of.get_copied(cur) {
                 Some(p) if p.is_heap() => p.heap_index(),
                 Some(_) => {
                     return Some(if saw_class {
-                        PlainHas::ClassAbsent
+                        if recv_clean_class && nhops <= 8 {
+                            PlainHas::ClassAbsent(hops, nhops)
+                        } else {
+                            PlainHas::ClassAbsent([0; 8], u8::MAX)
+                        }
                     } else {
                         PlainHas::Absent
                     });
@@ -2046,7 +2083,11 @@ impl<'p> Vm<'p> {
                 None if self.obj_proto != 0 && cur != self.obj_proto => self.obj_proto,
                 None => {
                     return Some(if saw_class {
-                        PlainHas::ClassAbsent
+                        if recv_clean_class && nhops <= 8 {
+                            PlainHas::ClassAbsent(hops, nhops)
+                        } else {
+                            PlainHas::ClassAbsent([0; 8], u8::MAX)
+                        }
                     } else {
                         PlainHas::Absent
                     });
@@ -2059,7 +2100,7 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     fn plain_string_key_has(&self, idx: u32, key: Value) -> Option<bool> {
         self.plain_string_key_has_detail(idx, key)
-            .map(|r| !matches!(r, PlainHas::Absent | PlainHas::ClassAbsent))
+            .map(|r| !matches!(r, PlainHas::Absent | PlainHas::ClassAbsent(..)))
     }
 
     /// Plain-object + flat-string `key in obj` with `keyed_slot_memo` lookup
@@ -2082,11 +2123,22 @@ impl<'p> Vm<'p> {
                 true
             }
             PlainHas::Proto => true,
+            PlainHas::ClassProto(hops, nhops) => {
+                if (nhops as usize) <= hops.len() {
+                    self.keyed_memo_put_class_has(idx, kidx, &hops[..nhops as usize], true);
+                }
+                true
+            }
             PlainHas::Absent => {
                 self.keyed_memo_put_absent(idx, kidx);
                 false
             }
-            PlainHas::ClassAbsent => false,
+            PlainHas::ClassAbsent(hops, nhops) => {
+                if (nhops as usize) <= hops.len() {
+                    self.keyed_memo_put_class_has(idx, kidx, &hops[..nhops as usize], false);
+                }
+                false
+            }
         })
     }
 

@@ -64,60 +64,86 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
         block_pos.push((start, p));
         p += 2;
     }
-    // ── SSA liveness ──
+    // ── SSA liveness ── flat bitsets + precomputed block summaries so the
+    // fixed-point loop executes pure `u64` bitwise ops without re-walking
+    // instructions, frame states, or phi predecessor lists on every iteration.
     let nb = f.blocks.len();
     let words = nv.div_ceil(64).max(1);
-    let mut live_in = vec![vec![0u64; words]; nb];
-    let mut live_out = vec![vec![0u64; words]; nb];
-    let mut live = vec![0u64; words];
+    let total_words = nb * words;
+    let mut block_use = vec![0u64; total_words];
+    let mut block_def = vec![0u64; total_words];
+    let mut succ_phi_use = vec![0u64; total_words];
     let set = |s: &mut [u64], v: V| s[v as usize / 64] |= 1 << (v % 64);
     let clr = |s: &mut [u64], v: V| s[v as usize / 64] &= !(1 << (v % 64));
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in (0..nb).rev() {
-            let b = &f.blocks[bi];
-            live.fill(0);
-            for s in b.term.succs() {
-                let sb = &f.blocks[s as usize];
-                for (w, x) in live.iter_mut().zip(&live_in[s as usize]) {
-                    *w |= x;
-                }
-                // This block's input to each of the successor's phis.
-                let k = sb.preds.iter().position(|&q| q as usize == bi).expect("a successor lists its predecessor");
-                for &phi in &sb.insts {
-                    if let Op::Phi(ins) = &f.insts[phi as usize].op {
-                        set(&mut live, ins[k]);
-                    }
-                }
-            }
-            if live != live_out[bi] {
-                live_out[bi].copy_from_slice(&live);
-                changed = true;
-            }
-            match b.term {
-                super::build::Term::Branch { cond, .. } => set(&mut live, cond),
-                super::build::Term::Switch { val, .. } => set(&mut live, val),
-                super::build::Term::Return(v) => set(&mut live, v),
-                super::build::Term::Jump(_) | super::build::Term::Exit => {}
-            }
-            for &v in b.insts.iter().rev() {
-                clr(&mut live, v);
-                let i = &f.insts[v as usize];
-                if !matches!(i.op, Op::Phi(_)) {
-                    i.op.for_each_operand(|u| set(&mut live, u));
-                    if !d3_mode {
-                        if let Some(s) = i.fs {
-                            for &(_, u) in &f.states[s as usize].regs {
-                                set(&mut live, u);
-                            }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let base = bi * words;
+        let use_b = &mut block_use[base..base + words];
+        let def_b = &mut block_def[base..base + words];
+        match b.term {
+            super::build::Term::Branch { cond, .. } => set(use_b, cond),
+            super::build::Term::Switch { val, .. } => set(use_b, val),
+            super::build::Term::Return(v) => set(use_b, v),
+            super::build::Term::Jump(_) | super::build::Term::Exit => {}
+        }
+        for &v in b.insts.iter().rev() {
+            clr(use_b, v);
+            set(def_b, v);
+            let i = &f.insts[v as usize];
+            if !matches!(i.op, Op::Phi(_)) {
+                i.op.for_each_operand(|u| set(use_b, u));
+                if !d3_mode {
+                    if let Some(s) = i.fs {
+                        for &(_, u) in &f.states[s as usize].regs {
+                            set(use_b, u);
                         }
                     }
                 }
             }
-            if live != live_in[bi] {
-                live_in[bi].copy_from_slice(&live);
+        }
+        let phi_b = &mut succ_phi_use[base..base + words];
+        for s in b.term.succs() {
+            let sb = &f.blocks[s as usize];
+            let k = sb
+                .preds
+                .iter()
+                .position(|&q| q as usize == bi)
+                .expect("a successor lists its predecessor");
+            for &phi in &sb.insts {
+                if let Op::Phi(ins) = &f.insts[phi as usize].op {
+                    set(phi_b, ins[k]);
+                }
+            }
+        }
+    }
+    let mut live_in = block_use.clone();
+    let mut live_out = vec![0u64; total_words];
+    let mut live = vec![0u64; words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..nb).rev() {
+            let base = bi * words;
+            live.copy_from_slice(&succ_phi_use[base..base + words]);
+            for s in f.blocks[bi].term.succs() {
+                let sbase = s as usize * words;
+                for wi in 0..words {
+                    live[wi] |= live_in[sbase + wi];
+                }
+            }
+            let out_b = &mut live_out[base..base + words];
+            if live.as_slice() != out_b {
+                out_b.copy_from_slice(&live);
                 changed = true;
+            }
+            let use_b = &block_use[base..base + words];
+            let def_b = &block_def[base..base + words];
+            let in_b = &mut live_in[base..base + words];
+            for wi in 0..words {
+                let new_in = use_b[wi] | (live[wi] & !def_b[wi]);
+                if new_in != in_b[wi] {
+                    in_b[wi] = new_in;
+                    changed = true;
+                }
             }
         }
     }
@@ -144,8 +170,9 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
     }
     for (bi, b) in f.blocks.iter().enumerate() {
         let (bs, be) = block_pos[bi];
-        extend_bitset(&live_in[bi], bs, &mut start, &mut end);
-        extend_bitset(&live_out[bi], be, &mut start, &mut end);
+        let base = bi * words;
+        extend_bitset(&live_in[base..base + words], bs, &mut start, &mut end);
+        extend_bitset(&live_out[base..base + words], be, &mut start, &mut end);
         for &v in &b.insts {
             let i = &f.insts[v as usize];
             if !matches!(i.op, Op::Phi(_)) {

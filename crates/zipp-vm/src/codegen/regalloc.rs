@@ -943,6 +943,515 @@ fn emit_ta_mac_loop_prefix(
     );
 }
 
+/// Matched counted Float32Array/Float64Array SAXPY loop:
+/// `for (let k = k0; k < width; k++) out[off_out + k] += (obj.prop|src)[off_src + k] * scale;`
+struct TaSaxpyLoop {
+    k: u16,
+    width: u16,
+    scale: u16,
+    out_base: Option<u16>,
+    src_base: Option<u16>,
+    out_pin: usize,
+    out_kind: u8,
+    src_pin: usize,
+    src_kind: u8,
+    prop_dst: Option<u16>,
+    exit_target: u32,
+}
+
+fn match_ta_saxpy_loop(
+    proto: &FuncProto,
+    ip: usize,
+    end: usize,
+    plan: &RegionPlan,
+    ta_plan: &TaPinPlan,
+) -> Option<TaSaxpyLoop> {
+    let code = &proto.code;
+    let Instr::JumpIfNotLt {
+        a: k_reg,
+        b: width_reg,
+        target: exit_target,
+    } = code[ip]
+    else {
+        return None;
+    };
+    let exit_ip = exit_target as usize;
+    if exit_ip < ip + 8 || exit_ip > ip + 13 || exit_ip - 1 > end {
+        return None;
+    }
+    let loop_end = exit_ip - 1;
+    if !matches!(code[loop_end], Instr::Jump { target } if target as usize == ip) {
+        return None;
+    }
+    for j in (ip + 1)..=loop_end {
+        if plan.jump_targets.contains(&j) {
+            return None;
+        }
+    }
+    let mut cur = ip + 1;
+    let mut temps = [u16::MAX; 8];
+    let mut ntemps = 0usize;
+    let mut push_temp = |r: u16| {
+        if ntemps < temps.len() {
+            temps[ntemps] = r;
+            ntemps += 1;
+        }
+    };
+    // Optional `Add(idx_out = out_base + k)` then optional `ToPropKey(key_out = idx_out)`.
+    let mut out_base = None;
+    let mut out_key = k_reg;
+    if let Instr::Add { dst, a, b } = code.get(cur).copied()? {
+        if a == k_reg && b != k_reg {
+            out_base = Some(b);
+            out_key = dst;
+            push_temp(dst);
+            cur += 1;
+        } else if b == k_reg && a != k_reg {
+            out_base = Some(a);
+            out_key = dst;
+            push_temp(dst);
+            cur += 1;
+        }
+    }
+    if let Instr::ToPropKey { dst, src, .. } = code.get(cur).copied()? {
+        if src == out_key {
+            out_key = dst;
+            push_temp(dst);
+            cur += 1;
+        }
+    }
+    // `GetIndex { dst: cur_out, obj: out_obj, key: out_key }` (hoisted f32/f64 pin).
+    let Instr::GetIndex {
+        dst: cur_out,
+        obj: out_obj,
+        key: gk_out,
+    } = code.get(cur).copied()?
+    else {
+        return None;
+    };
+    if gk_out != out_key {
+        return None;
+    }
+    let out_pin = *ta_plan.access.get(&cur)? as usize;
+    if !plan.hoist_pins.contains(&(out_pin as u8)) {
+        return None;
+    }
+    let out_kind = ta_plan.pins[out_pin].kind;
+    if out_kind != 7 && out_kind != 8 {
+        return None;
+    }
+    push_temp(cur_out);
+    cur += 1;
+    // Optional loop-invariant hoisted `GetProp { dst: prop_dst, .. }` feeding `src_pin`.
+    let mut prop_dst = None;
+    let mut prop_pin = None;
+    if let Instr::GetProp { dst, .. } = code.get(cur).copied()? {
+        if (plan.ta_recv_regs.contains(&dst) || plan.split_recv_lg.contains(&cur))
+            && ta_plan
+                .prop_defs
+                .get(&cur)
+                .is_some_and(|&j| plan.hoist_pins.contains(&j))
+        {
+            prop_dst = Some(dst);
+            prop_pin = Some(ta_plan.prop_defs[&cur] as usize);
+            cur += 1;
+        }
+    }
+    // Optional `Add(idx_src = src_base + k)` then `GetIndex { dst: v_src, key: src_key }`.
+    let mut src_base = None;
+    let mut src_key = k_reg;
+    if let Instr::Add { dst, a, b } = code.get(cur).copied()? {
+        if a == k_reg && b != k_reg {
+            src_base = Some(b);
+            src_key = dst;
+            push_temp(dst);
+            cur += 1;
+        } else if b == k_reg && a != k_reg {
+            src_base = Some(a);
+            src_key = dst;
+            push_temp(dst);
+            cur += 1;
+        }
+    }
+    let Instr::GetIndex {
+        dst: v_src,
+        key: gk_src,
+        ..
+    } = code.get(cur).copied()?
+    else {
+        return None;
+    };
+    if gk_src != src_key {
+        return None;
+    }
+    let src_pin = *ta_plan.access.get(&cur)? as usize;
+    if !plan.hoist_pins.contains(&(src_pin as u8)) {
+        return None;
+    }
+    if let Some(pp) = prop_pin {
+        if pp != src_pin {
+            return None;
+        }
+    }
+    let src_kind = ta_plan.pins[src_pin].kind;
+    if src_kind != 7 && src_kind != 8 {
+        return None;
+    }
+    push_temp(v_src);
+    cur += 1;
+    // `Mul { dst: prod, a, b }` multiplying `v_src` by loop-invariant `scale`.
+    let Instr::Mul { dst: prod, a: ma, b: mb } = code.get(cur).copied()? else {
+        return None;
+    };
+    let scale_reg = if ma == v_src {
+        mb
+    } else if mb == v_src {
+        ma
+    } else {
+        return None;
+    };
+    push_temp(prod);
+    cur += 1;
+    // `Add { dst: sum_reg, a, b }` adding `cur_out + prod`.
+    let Instr::Add { dst: sum_reg, a: aa, b: ab } = code.get(cur).copied()? else {
+        return None;
+    };
+    if !((aa == cur_out && ab == prod) || (ab == cur_out && aa == prod)) {
+        return None;
+    }
+    push_temp(sum_reg);
+    cur += 1;
+    // `SetIndex { obj, key, val }` writing `sum_reg` back to `(out_obj, out_key)` at `out_pin`.
+    let Instr::SetIndex {
+        obj: s_obj,
+        key: s_key,
+        val: s_val,
+    } = code.get(cur).copied()?
+    else {
+        return None;
+    };
+    if s_obj != out_obj
+        || s_key != out_key
+        || s_val != sum_reg
+        || *ta_plan.access.get(&cur)? as usize != out_pin
+    {
+        return None;
+    }
+    cur += 1;
+    // `AddInt { dst: k, a: k, imm: 1 }` then `Jump { target: ip }`.
+    let Instr::AddInt { dst: ci_dst, a: ci_a, imm: 1, .. } = code.get(cur).copied()? else {
+        return None;
+    };
+    if ci_dst != k_reg || ci_a != k_reg || cur + 1 != loop_end {
+        return None;
+    }
+    // Check distinct XMM homes and ensure `k_reg` / `scale_reg` / bases are unaliased.
+    let k_h = match plan.reg_home.get(&k_reg)? {
+        Home::Xmm(h) => *h,
+        _ => return None,
+    };
+    let width_h = match plan.reg_home.get(&width_reg)? {
+        Home::Xmm(h) => *h,
+        _ => return None,
+    };
+    let scale_h = match plan.reg_home.get(&scale_reg)? {
+        Home::Xmm(h) => *h,
+        _ => return None,
+    };
+    if k_reg == width_reg
+        || k_reg == scale_reg
+        || k_h == width_h
+        || k_h == scale_h
+        || plan.write_through.contains(&k_reg)
+        || plan.split_recvs.contains(&k_reg)
+    {
+        return None;
+    }
+    for b_opt in [out_base, src_base] {
+        if let Some(br) = b_opt {
+            let bh = match plan.reg_home.get(&br)? {
+                Home::Xmm(h) => *h,
+                _ => return None,
+            };
+            if br == k_reg || bh == k_h {
+                return None;
+            }
+        }
+    }
+    let temp_slice = &temps[..ntemps];
+    for &t in temp_slice {
+        if t == k_reg
+            || t == width_reg
+            || t == scale_reg
+            || Some(t) == out_base
+            || Some(t) == src_base
+        {
+            return None;
+        }
+        if plan.write_through.contains(&t) || plan.split_recvs.contains(&t) {
+            return None;
+        }
+    }
+    for (j, instr) in code.iter().enumerate() {
+        if j >= ip && j <= loop_end {
+            continue;
+        }
+        for u in crate::codegen::instr_uses(instr) {
+            if temp_slice.contains(&u) {
+                return None;
+            }
+        }
+    }
+    Some(TaSaxpyLoop {
+        k: k_reg,
+        width: width_reg,
+        scale: scale_reg,
+        out_base,
+        src_base,
+        out_pin,
+        out_kind,
+        src_pin,
+        src_kind,
+        prop_dst,
+        exit_target,
+    })
+}
+
+/// Emit a pure-prefix, bit-identical counted Float32Array/Float64Array SAXPY loop
+/// using only scratch `rax/rcx/rdx/xmm0/xmm1` and 16-byte-aligned `[rsp + 0..32]`.
+fn emit_ta_saxpy_loop_prefix(
+    ops: &mut crate::codegen::X64Asm,
+    m: &TaSaxpyLoop,
+    plan: &RegionPlan,
+    int_proven: &rustc_hash::FxHashSet<u16>,
+    ta_base: i32,
+    after_loop: dynasmrt::DynamicLabel,
+) {
+    let k_h = xh(plan, m.k);
+    let width_h = xh(plan, m.width);
+    let scale_h = xh(plan, m.scale);
+    let out_off = ta_base + 32 * m.out_pin as i32;
+    let src_off = ta_base + 32 * m.src_pin as i32;
+    let fallback = ops.new_dynamic_label();
+    let no_overlap = ops.new_dynamic_label();
+    let loop4 = ops.new_dynamic_label();
+    let tail = ops.new_dynamic_label();
+    let loop1 = ops.new_dynamic_label();
+    let done_saxpy = ops.new_dynamic_label();
+
+    // 1. Empty-trip check: if !(k < width) (including NaN), exit directly.
+    dynasm!(ops
+        ; ucomisd Rx(k_h), Rx(width_h)
+        ; jae => after_loop
+        ; jp => after_loop
+    );
+    let emit_int_check = |ops: &mut crate::codegen::X64Asm, reg: u16, h: u8, slot: i32| {
+        dynasm!(ops
+            ; cvttsd2si rax, Rx(h)
+            ; test rax, rax
+            ; js => fallback
+            ; mov rcx, QWORD (1i64 << 40)
+            ; cmp rax, rcx
+            ; ja => fallback
+        );
+        if !int_proven.contains(&reg) {
+            dynasm!(ops
+                ; cvtsi2sd xmm0, rax
+                ; ucomisd xmm0, Rx(h)
+                ; jne => fallback
+                ; jp => fallback
+            );
+        }
+        dynasm!(ops ; mov [rsp + slot], rax);
+    };
+    emit_int_check(ops, m.k, k_h, 0);
+    emit_int_check(ops, m.width, width_h, 8);
+    match m.out_base {
+        Some(b) => emit_int_check(ops, b, xh(plan, b), 16),
+        None => dynasm!(ops ; mov QWORD [rsp + 16], 0),
+    }
+    match m.src_base {
+        Some(b) => emit_int_check(ops, b, xh(plan, b), 24),
+        None => dynasm!(ops ; mov QWORD [rsp + 24], 0),
+    }
+    // 2. Hoisted bounds checks: out_base + width <= out_len && src_base + width <= src_len.
+    dynasm!(ops
+        ; mov rax, [rsp + 16]
+        ; add rax, [rsp + 8]
+        ; cmp rax, [rsp + out_off + 16]
+        ; ja => fallback
+        ; mov rax, [rsp + 24]
+        ; add rax, [rsp + 8]
+        ; cmp rax, [rsp + src_off + 16]
+        ; ja => fallback
+    );
+    // 3. Element pointers `rax` (out) and `rdx` (src), trip count `rcx = width - k`.
+    dynasm!(ops
+        ; mov rcx, [rsp + 16]
+        ; add rcx, [rsp + 0]
+        ; mov rax, [rsp + out_off + 8]
+    );
+    if m.out_kind == 7 {
+        dynasm!(ops ; lea rax, [rax + rcx * 4]);
+    } else {
+        dynasm!(ops ; lea rax, [rax + rcx * 8]);
+    }
+    dynasm!(ops
+        ; mov rcx, [rsp + 24]
+        ; add rcx, [rsp + 0]
+        ; mov rdx, [rsp + src_off + 8]
+    );
+    if m.src_kind == 7 {
+        dynasm!(ops ; lea rdx, [rdx + rcx * 4]);
+    } else {
+        dynasm!(ops ; lea rdx, [rdx + rcx * 8]);
+    }
+    dynasm!(ops
+        ; mov rcx, [rsp + 8]
+        ; sub rcx, [rsp + 0]
+    );
+    let s_out = if m.out_kind == 7 { 4i32 } else { 8i32 };
+    let s_src = if m.src_kind == 7 { 4i32 } else { 8i32 };
+    // 4. Disjointness check (byte ranges [out, out + count*s_out) and [src, src + count*s_src)).
+    dynasm!(ops
+        ; mov [rsp + 0], rax
+        ; mov [rsp + 8], rdx
+        ; mov [rsp + 16], rcx
+        ; mov rax, rcx
+    );
+    if m.out_kind == 7 {
+        dynasm!(ops ; shl rax, 2);
+    } else {
+        dynasm!(ops ; shl rax, 3);
+    }
+    dynasm!(ops
+        ; add rax, [rsp + 0]
+        ; cmp rax, [rsp + 8]
+        ; jbe => no_overlap
+        ; mov rax, [rsp + 16]
+    );
+    if m.src_kind == 7 {
+        dynasm!(ops ; shl rax, 2);
+    } else {
+        dynasm!(ops ; shl rax, 3);
+    }
+    dynasm!(ops
+        ; add rax, [rsp + 8]
+        ; cmp rax, [rsp + 0]
+        ; ja => fallback
+        ; => no_overlap
+        ; mov rax, [rsp + 0]
+        ; mov rdx, [rsp + 8]
+        ; mov rcx, [rsp + 16]
+        // Splat `scale` into 16-byte-aligned `[rsp + 0..16]`.
+        ; movsd [rsp + 0], Rx(scale_h)
+        ; movsd [rsp + 8], Rx(scale_h)
+        ; cmp rcx, 4
+        ; jb => tail
+        ; => loop4
+    );
+    if m.out_kind == 7 && m.src_kind == 7 {
+        for pair in 0..2i32 {
+            let off = pair * 8;
+            dynasm!(ops
+                ; cvtps2pd xmm1, QWORD [rdx + off]
+                ; mulpd xmm1, [rsp + 0]
+                ; cvtps2pd xmm0, QWORD [rax + off]
+                ; addpd xmm0, xmm1
+                ; cvtpd2ps xmm0, xmm0
+                ; movsd QWORD [rax + off], xmm0
+            );
+        }
+    } else if m.out_kind == 8 && m.src_kind == 8 {
+        for pair in 0..2i32 {
+            let off = pair * 16;
+            dynasm!(ops
+                ; movupd xmm1, [rdx + off]
+                ; mulpd xmm1, [rsp + 0]
+                ; movupd xmm0, [rax + off]
+                ; addpd xmm0, xmm1
+                ; movupd [rax + off], xmm0
+            );
+        }
+    } else {
+        for lane in 0..4i32 {
+            let oo = lane * s_out;
+            let os = lane * s_src;
+            if m.src_kind == 7 {
+                dynasm!(ops ; movss xmm1, [rdx + os] ; cvtss2sd xmm1, xmm1);
+            } else {
+                dynasm!(ops ; movsd xmm1, [rdx + os]);
+            }
+            dynasm!(ops ; mulsd xmm1, Rx(scale_h));
+            if m.out_kind == 7 {
+                dynasm!(ops
+                    ; movss xmm0, [rax + oo]
+                    ; cvtss2sd xmm0, xmm0
+                    ; addsd xmm0, xmm1
+                    ; cvtsd2ss xmm0, xmm0
+                    ; movss [rax + oo], xmm0
+                );
+            } else {
+                dynasm!(ops
+                    ; movsd xmm0, [rax + oo]
+                    ; addsd xmm0, xmm1
+                    ; movsd [rax + oo], xmm0
+                );
+            }
+        }
+    }
+    dynasm!(ops
+        ; add rax, 4 * s_out
+        ; add rdx, 4 * s_src
+        ; sub rcx, 4
+        ; cmp rcx, 4
+        ; jae => loop4
+        ; => tail
+        ; test rcx, rcx
+        ; jz => done_saxpy
+        ; => loop1
+    );
+    if m.src_kind == 7 {
+        dynasm!(ops ; movss xmm1, [rdx] ; cvtss2sd xmm1, xmm1);
+    } else {
+        dynasm!(ops ; movsd xmm1, [rdx]);
+    }
+    dynasm!(ops ; mulsd xmm1, Rx(scale_h));
+    if m.out_kind == 7 {
+        dynasm!(ops
+            ; movss xmm0, [rax]
+            ; cvtss2sd xmm0, xmm0
+            ; addsd xmm0, xmm1
+            ; cvtsd2ss xmm0, xmm0
+            ; movss [rax], xmm0
+        );
+    } else {
+        dynasm!(ops
+            ; movsd xmm0, [rax]
+            ; addsd xmm0, xmm1
+            ; movsd [rax], xmm0
+        );
+    }
+    dynasm!(ops
+        ; add rax, s_out
+        ; add rdx, s_src
+        ; dec rcx
+        ; jnz => loop1
+        ; => done_saxpy
+    );
+    if let Some(pd) = m.prop_dst {
+        dynasm!(ops
+            ; mov rax, [rsp + src_off]
+            ; mov [rbx + dreg(pd)], rax
+        );
+    }
+    dynasm!(ops
+        ; movaps Rx(k_h), Rx(width_h)
+        ; jmp => after_loop
+        ; => fallback
+    );
+}
+
 /// Restore only the callee-saved `xmm6..15` homes actually used by this region,
 /// pop the saved gprs, and `ret`.
 fn emit_region_restore_used(
@@ -1520,6 +2029,24 @@ pub(crate) fn compile_region_regalloc(
                     eprintln!(
                         "[jit] DOUBLE region [{start},{end}] ta-mac prefix at ip={ip}..{}",
                         mac.exit_target - 1
+                    );
+                }
+                flag_cmp = None;
+                lc = None;
+            } else if let Some(saxpy) = match_ta_saxpy_loop(proto, ip, e, &plan, ta_plan) {
+                let after = region_target(
+                    saxpy.exit_target,
+                    start,
+                    end,
+                    &in_region,
+                    &mut exit_stubs,
+                    &mut ops,
+                );
+                emit_ta_saxpy_loop_prefix(&mut ops, &saxpy, &plan, &int_proven, ta_base, after);
+                if crate::jitlog_enabled() {
+                    eprintln!(
+                        "[jit] DOUBLE region [{start},{end}] ta-saxpy prefix at ip={ip}..{}",
+                        saxpy.exit_target - 1
                     );
                 }
                 flag_cmp = None;

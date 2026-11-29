@@ -18554,6 +18554,34 @@ impl Heap {
         small_limit: usize,
         max_units: usize,
     ) -> Option<u32> {
+        // 1-char + 1-char ASCII bigram fast path (e.g. `compact[i] + compact[i + 1]`):
+        // zero-alloc hit for `"00".."99"` and 1024-slot `packed_ascii_slots`
+        // deduplication with inline mirror seeding for downstream `charCodeAt`/`length`.
+        if left < 128 && right < 128 && max_units >= 2 {
+            let b0 = left as u8;
+            let b1 = right as u8;
+            if b0.is_ascii_digit() && b1.is_ascii_digit() {
+                return Some(
+                    INTERN_PAD2_START + (b0 - b'0') as u32 * 10 + (b1 - b'0') as u32,
+                );
+            }
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            {
+                let packed = STR_MIRROR_INLINE_BIT | u64::from(b0) | (u64::from(b1) << 8);
+                let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+                let idx = self.packed_ascii_slots[slot];
+                let i = idx as usize;
+                if self.upvals_mirror[i] == packed
+                    && self.this_mirror[i] == 2
+                    && self.hot_mirror[i].fid == FID_MIRROR_STR
+                {
+                    return Some(idx);
+                }
+            }
+            return Some(
+                self.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(&[b0, b1])),
+            );
+        }
         let (HeapObj::Str(l), HeapObj::Str(r)) =
             (&self.objs[left as usize], &self.objs[right as usize])
         else {

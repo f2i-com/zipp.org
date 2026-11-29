@@ -12700,14 +12700,19 @@ pub(crate) fn emit_keyed_memo_has_stub(
 ) {
     use crate::vm::host_api::{
         JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_ARR_PROTO_IDX_OFFSET,
+        JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET, JIT_DEFERRED_NS_NONEMPTY_OFFSET,
         JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF,
         JIT_KEYED_MEMO_RAW_OFFSET, JIT_OBJ_PROTO_IDX_OFFSET, JIT_PROTO_LEN_OFFSET,
         JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
     };
-    use crate::vm::{KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_IMMUTABLE_KEY, KSM_PURE_SHAPE};
+    use crate::vm::{
+        KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_CLASS_MASK, KSM_CLASS_PRESENT,
+        KSM_IMMUTABLE_KEY, KSM_PURE_SHAPE,
+    };
     let check_int_key = ops.new_dynamic_label();
     let dict_path = ops.new_dynamic_label();
     let shaped_absent = ops.new_dynamic_label();
+    let shaped_class_has = ops.new_dynamic_label();
     let dict_absent = ops.new_dynamic_label();
     let absent_default_proto = ops.new_dynamic_label();
     let check_oidx_proto_default = ops.new_dynamic_label();
@@ -12757,7 +12762,7 @@ pub(crate) fn emit_keyed_memo_has_stub(
         ; jne => slow
         ; movzx ecx, BYTE [r9 + 21]
         ; test ecx, KSM_PURE_SHAPE as i32
-        ; jz => slow
+        ; jz => shaped_class_has
         ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; mov eax, edx
         ; mov eax, DWORD [r11 + rax * 4]
@@ -12771,6 +12776,44 @@ pub(crate) fn emit_keyed_memo_has_stub(
         ; mov r11, QWORD Value::UNINITIALIZED.bits() as i64
         ; cmp rax, r11
         ; je => slow
+        ; mov rax, QWORD Value::TRUE.bits() as i64
+        ; ret
+
+        ; => shaped_class_has
+        ; test ecx, KSM_CLASS_MASK as i32
+        ; jz => slow
+        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+        ; jne => slow
+        ; cmp BYTE [rdi + JIT_DEFERRED_NS_NONEMPTY_OFFSET as i32], 0
+        ; jne => slow
+        ; mov eax, DWORD [r10 + JIT_HOT_FID_OFF as i32]
+        ; cmp eax, DWORD [r9 + 24]
+        ; jne => slow
+        ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; mov eax, edx
+        ; mov eax, DWORD [r11 + rax * 4]
+        ; cmp eax, DWORD [r9 + 12]
+        ; jne => slow
+        ; mov eax, DWORD [r9 + 24]
+        ; and eax, 0x7FFF_FFFF
+        ; mov eax, DWORD [r11 + rax * 4]
+        ; cmp eax, DWORD [r9 + 8]
+        ; jne => slow
+        ; mov eax, DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32]
+        ; cmp eax, DWORD [r9 + 16]
+        ; jne => slow
+        ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
+        ; cmp eax, DWORD [r9 + 28]
+        ; jne => slow
+        ; mov eax, r8d
+        ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+        ; jae > class_has_proto_ok
+        ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+        ; cmp QWORD [r10 + rax * 8], 0
+        ; jne => slow
+        ; class_has_proto_ok:
+        ; test ecx, KSM_CLASS_PRESENT as i32
+        ; jz => ret_false
         ; mov rax, QWORD Value::TRUE.bits() as i64
         ; ret
 

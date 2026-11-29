@@ -6060,7 +6060,10 @@ impl Jit {
                 && opt::admits(proto, const_strs, heap_helpers.math_imul_guard.as_ref())
             {
                 let c = self.opt_counters.entry(func_id).or_insert_with(|| {
-                    Box::new(opt::tier_up_entries().saturating_mul(opt::TIER_UP_SCALE))
+                    Box::new(
+                        opt::tier_up_entries_for(proto.code.len())
+                            .saturating_mul(opt::TIER_UP_SCALE),
+                    )
                 });
                 helpers.opt_tier_up = &mut **c as *mut u32 as u64;
             }

@@ -308,16 +308,33 @@ pub(crate) const TIER_UP_ENTRIES: u32 = 256;
 pub(crate) const TIER_UP_SCALE: u32 = 64;
 
 /// Runtime override for `TIER_UP_ENTRIES` (`ZIPP_OPT_TIER_UP=N`).
-pub(crate) fn tier_up_entries() -> u32 {
+fn tier_up_override() -> Option<u32> {
     use std::sync::OnceLock;
-    static N: OnceLock<u32> = OnceLock::new();
+    static N: OnceLock<Option<u32>> = OnceLock::new();
     *N.get_or_init(|| {
         crate::env_var("ZIPP_OPT_TIER_UP")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(TIER_UP_ENTRIES)
     })
+}
+
+/// Size-weighted Tier C -> Tier O entry threshold for a function of `code_len`
+/// bytecode ops (unless `ZIPP_OPT_TIER_UP` overrides it explicitly). Large
+/// functions (160–700 ops) spend milliseconds compiling in Tier O, so deferring
+/// them avoids cold/first-run compile stalls while hot loops inside them still
+/// tier up promptly via the back-edge countdown (`TIER_UP_SCALE = 64`).
+pub(crate) fn tier_up_entries_for(code_len: usize) -> u32 {
+    if let Some(n) = tier_up_override() {
+        return n;
+    }
+    if code_len <= 64 {
+        TIER_UP_ENTRIES
+    } else if code_len <= 160 {
+        TIER_UP_ENTRIES * 2
+    } else {
+        TIER_UP_ENTRIES * 4
+    }
 }
 
 /// Whether Tier O would admit `proto` (`build::admits`): only then does its

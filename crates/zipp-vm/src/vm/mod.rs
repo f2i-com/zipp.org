@@ -5169,7 +5169,8 @@ mod indexing_date;
 pub(crate) use construct::instanceof_memo_on as instanceof_memo_enabled;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use indexing_date::{
-    KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_IMMUTABLE_KEY, KSM_PURE_SHAPE, KSM_WRITABLE_DATA,
+    KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_CLASS_MASK, KSM_CLASS_PRESENT, KSM_IMMUTABLE_KEY,
+    KSM_PURE_SHAPE, KSM_WRITABLE_DATA,
 };
 /// Step budget, cooperative abort, and the optional execution trace. Off by
 /// default: the hook it adds to the inner dispatch loop is not something a

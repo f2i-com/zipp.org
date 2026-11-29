@@ -5739,54 +5739,85 @@ impl Em<'_> {
                 }
             }
             Op::UpvalSet(idx, x) => {
-                let s = i.fs.expect("a captured write has a frame state");
                 let rx = self.gpr(x, R11);
-                let slow = self.ops.new_dynamic_label();
-                let done = self.ops.new_dynamic_label();
-                let act = crate::vm::host_api::JIT_ACT_UPVALS_OFFSET as i32;
                 let mirror = crate::vm::host_api::JIT_CELL_MIRROR_RAW_OFFSET as i32;
                 let const_ne = crate::vm::host_api::JIT_CONST_CELLS_NE_OFFSET as i32;
                 let fn_name_ne = crate::vm::host_api::JIT_FN_NAME_CELLS_NE_OFFSET as i32;
-                dynasm!(self.ops
-                    // A primitive into a cell that is neither const nor in
-                    // its TDZ, through the cell-value mirror (Tier C's lane);
-                    // anything else through out-of-line `jit_tierc_upval_set`.
-                    ; mov rax, [rdi + act]
-                    ; test rax, rax
-                    ; jz => slow
-                );
-                super::super::emit_misc::emit_load_upval_cell(
-                    &mut self.ops,
-                    0,
-                    f.upval_count as usize,
-                    idx,
-                    1,
-                );
-                dynasm!(self.ops
-                    ; cmp BYTE [rdi + const_ne], 0
-                    ; jne => slow
-                    ; cmp BYTE [rdi + fn_name_ne], 0
-                    ; jne => slow
-                    ; mov rax, Rq(rx)
-                    ; mov rdx, rax
-                    ; shr rdx, 48
-                    ; cmp edx, 0x7FFD
-                    ; je => slow
-                    ; mov r10, [rdi + mirror]
-                    ; mov rdx, QWORD Value::UNINITIALIZED.bits() as i64
-                    ; cmp [r10 + rcx * 8], rdx
-                    ; je => slow
-                    ; mov [r10 + rcx * 8], rax
-                    ; => done
-                );
-                self.deferred_cold.push(ColdTask::UpvalSetSlow {
-                    lbl: slow,
-                    done,
-                    idx,
-                    x,
-                    s,
-                });
-                self.invalidate_window_state(s);
+                if let Some(deopt) = self.d3_deopt {
+                    // D3 `CommitTailMut` mode: `rbx` holds the callee's encoded
+                    // `upvals_mirror` word. All guards (and `stress_check`, run
+                    // before `match i.op`) exit cleanly to `deopt` BEFORE the
+                    // single primitive cell write so a failed guard has zero
+                    // side effects.
+                    super::super::emit_misc::emit_load_upval_cell(
+                        &mut self.ops,
+                        3,
+                        f.upval_count as usize,
+                        idx,
+                        1,
+                    );
+                    dynasm!(self.ops
+                        ; cmp BYTE [rdi + const_ne], 0
+                        ; jne => deopt
+                        ; cmp BYTE [rdi + fn_name_ne], 0
+                        ; jne => deopt
+                        ; mov rax, Rq(rx)
+                        ; mov rdx, rax
+                        ; shr rdx, 48
+                        ; cmp edx, 0x7FFD
+                        ; je => deopt
+                        ; mov r10, [rdi + mirror]
+                        ; mov rdx, QWORD Value::UNINITIALIZED.bits() as i64
+                        ; cmp [r10 + rcx * 8], rdx
+                        ; je => deopt
+                        ; mov [r10 + rcx * 8], rax
+                    );
+                } else {
+                    let s = i.fs.expect("a captured write has a frame state");
+                    let slow = self.ops.new_dynamic_label();
+                    let done = self.ops.new_dynamic_label();
+                    let act = crate::vm::host_api::JIT_ACT_UPVALS_OFFSET as i32;
+                    dynasm!(self.ops
+                        // A primitive into a cell that is neither const nor in
+                        // its TDZ, through the cell-value mirror (Tier C's lane);
+                        // anything else through out-of-line `jit_tierc_upval_set`.
+                        ; mov rax, [rdi + act]
+                        ; test rax, rax
+                        ; jz => slow
+                    );
+                    super::super::emit_misc::emit_load_upval_cell(
+                        &mut self.ops,
+                        0,
+                        f.upval_count as usize,
+                        idx,
+                        1,
+                    );
+                    dynasm!(self.ops
+                        ; cmp BYTE [rdi + const_ne], 0
+                        ; jne => slow
+                        ; cmp BYTE [rdi + fn_name_ne], 0
+                        ; jne => slow
+                        ; mov rax, Rq(rx)
+                        ; mov rdx, rax
+                        ; shr rdx, 48
+                        ; cmp edx, 0x7FFD
+                        ; je => slow
+                        ; mov r10, [rdi + mirror]
+                        ; mov rdx, QWORD Value::UNINITIALIZED.bits() as i64
+                        ; cmp [r10 + rcx * 8], rdx
+                        ; je => slow
+                        ; mov [r10 + rcx * 8], rax
+                        ; => done
+                    );
+                    self.deferred_cold.push(ColdTask::UpvalSetSlow {
+                        lbl: slow,
+                        done,
+                        idx,
+                        x,
+                        s,
+                    });
+                    self.invalidate_window_state(s);
+                }
             }
             Op::GetIndex {
                 obj,
@@ -10983,6 +11014,9 @@ fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>) {
     if !can_ret[0] {
         return (D3Kind::None, Vec::new());
     }
+    let is_mut_op = |op: &Op| {
+        matches!(op, Op::StoreSlot { .. }) || (!f.upval_vals && matches!(op, Op::UpvalSet(..)))
+    };
     let mut has_store_slot = false;
     let mut has_unsupported = false;
     let mut has_callout = false;
@@ -10992,7 +11026,7 @@ fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>) {
         }
         for &v in &b.insts {
             let op = &f.insts[v as usize].op;
-            if matches!(op, Op::StoreSlot { .. }) {
+            if is_mut_op(op) {
                 has_store_slot = true;
             } else if !d3_op_ok(f, op) {
                 has_unsupported = true;
@@ -11049,7 +11083,7 @@ fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>) {
             if let Some(pos) = b
                 .insts
                 .iter()
-                .position(|&v| matches!(f.insts[v as usize].op, Op::StoreSlot { .. }))
+                .position(|&v| is_mut_op(&f.insts[v as usize].op))
             {
                 if b.insts[pos + 1..].iter().any(|&v| inst_may_deopt(v))
                     || succ_deopts(&b.term, &can_deopt)
@@ -11092,6 +11126,9 @@ pub(crate) fn d3_reject_reason(f: &Func) -> String {
     if can_ret.is_empty() || !can_ret[0] {
         return "no-return".to_string();
     }
+    let is_mut_op = |op: &Op| {
+        matches!(op, Op::StoreSlot { .. }) || (!f.upval_vals && matches!(op, Op::UpvalSet(..)))
+    };
     let mut saw_store_slot = false;
     for (bi, b) in f.blocks.iter().enumerate() {
         if !can_ret[bi] {
@@ -11099,7 +11136,7 @@ pub(crate) fn d3_reject_reason(f: &Func) -> String {
         }
         for &v in &b.insts {
             let inst = &f.insts[v as usize];
-            if matches!(inst.op, Op::StoreSlot { .. }) {
+            if is_mut_op(&inst.op) {
                 saw_store_slot = true;
                 continue;
             }
@@ -11536,7 +11573,7 @@ pub(crate) fn emit(
             d3_epilogue
         };
         let d3_needs_upvals = d3_live_any(&|op| match op {
-            Op::UpvalGet(_) => true,
+            Op::UpvalGet(_) | Op::UpvalSet(..) => true,
             Op::MakeClosure { ip, .. } => f.plain_closures.get(ip).is_some_and(|p| {
                 p.upvalues
                     .iter()
