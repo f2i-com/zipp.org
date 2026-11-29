@@ -4065,6 +4065,18 @@ impl<'p> Vm<'p> {
             // B191's baseline tables hold only heap Values, so a real entry is
             // never 0; an absent one (pre-boot, a stripped prototype) is.
             push_intrinsic_bits: self.arr_proto_baseline.get("push").copied().unwrap_or(0),
+            arr_includes_intrinsic_bits: self.arr_proto_baseline.get("includes").copied().unwrap_or(0),
+            arr_index_of_intrinsic_bits: self.arr_proto_baseline.get("indexOf").copied().unwrap_or(0),
+            arr_iter_witness: {
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    self.array_iter_witness_snap()
+                }
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    None
+                }
+            },
             coll_boot_bits: self.coll_boot_bits(),
             coll_lookup_direct: crate::vm::helpers_misc::jit_coll_lookup_direct as *const () as usize,
             coll_mutate_direct: crate::vm::helpers_misc::jit_coll_mutate_direct as *const () as usize,

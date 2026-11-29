@@ -2082,6 +2082,22 @@ pub(crate) struct EnumSwitchPlan {
     pub(crate) targets: Vec<Option<u32>>,
 }
 
+/// Compile-time snapshot of `Vm::array_iter_witness` for zero-FFI inline
+/// `GetIterator` on plain dense Arrays in Tier O.
+#[derive(Clone, Copy)]
+pub struct ArrayIterWitnessSnap {
+    pub arr_proto: u32,
+    pub array_iter_proto: u32,
+    pub holder_ver: u32,
+    pub proto_ver: u32,
+    pub chain: [(u32, u32); 3],
+    pub chain_len: u8,
+    pub iter_slot: u64,
+    pub iter_bits: u64,
+    pub next_slot: u64,
+    pub next_bits: u64,
+}
+
 #[derive(Clone, Copy)]
 pub struct HeapHelperAddrs {
     pub get_prop_miss: usize,
@@ -2144,6 +2160,9 @@ pub struct HeapHelperAddrs {
     /// intrinsic lane (`emit_captured_builtin_lane`): a `CallWithThis` whose
     /// captured callee IS that native runs the dedicated helper.
     pub push_intrinsic_bits: u64,
+    pub arr_includes_intrinsic_bits: u64,
+    pub arr_index_of_intrinsic_bits: u64,
+    pub arr_iter_witness: Option<ArrayIterWitnessSnap>,
     pub char_code_at_intrinsic_bits: u64,
     pub str_to_lower_intrinsic_bits: u64,
     pub str_to_upper_intrinsic_bits: u64,
@@ -2367,6 +2386,9 @@ impl HeapHelperAddrs {
             cross3_unroot: self.cross3_unroot,
             cross3_finish: self.cross3_finish,
             push_intrinsic_bits: self.push_intrinsic_bits,
+            arr_includes_intrinsic_bits: self.arr_includes_intrinsic_bits,
+            arr_index_of_intrinsic_bits: self.arr_index_of_intrinsic_bits,
+            arr_iter_witness: self.arr_iter_witness,
             char_code_at_intrinsic_bits: self.char_code_at_intrinsic_bits,
             str_to_lower_intrinsic_bits: self.str_to_lower_intrinsic_bits,
             str_to_upper_intrinsic_bits: self.str_to_upper_intrinsic_bits,
@@ -5914,11 +5936,14 @@ impl Jit {
                         });
                         self.int_bodies.insert(func_id, a);
                     }
-                    // A body with handler ops mutates its frame's handler stack:
-                    // as Tier C's, its entry is flagged frame-backed and takes the
-                    // full zero-fill (a `catch` may read what the `try` never set).
-                    let needs_frame = proto_has_handler_ops(proto);
-                    if needs_frame && !cross_framed_entry_enabled() {
+                    // A body with handler ops mutates its frame's handler stack
+                    // unless every bracket is lazy (`lazy_frame_free_opt`): in
+                    // that case it runs frame-free (`cross_lazy_ff`) and its
+                    // exit stubs defer handler pushes via `jit_lazy_push`.
+                    let has_handlers = proto_has_handler_ops(proto);
+                    let lazy_ff = has_handlers && proto_mem::lazy_frame_free_opt(proto);
+                    let needs_frame = has_handlers && !lazy_ff;
+                    if has_handlers && !cross_framed_entry_enabled() {
                         self.clear_cross_entry(func_id);
                         return;
                     }
@@ -5952,7 +5977,7 @@ impl Jit {
                         None,
                         None,
                         needs_frame,
-                        false,
+                        lazy_ff,
                         route_epoch,
                         has_globals,
                     );

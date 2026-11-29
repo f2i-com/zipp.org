@@ -47,14 +47,14 @@ pub(crate) struct IterProtoProof {
 #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ArrayIterWitness {
-    holder_ver: u32,
-    proto_ver: u32,
-    chain: [(u32, u32); 3],
-    chain_len: u8,
-    iter_slot: usize,
-    iter_bits: u64,
-    next_slot: usize,
-    next_bits: u64,
+    pub(crate) holder_ver: u32,
+    pub(crate) proto_ver: u32,
+    pub(crate) chain: [(u32, u32); 3],
+    pub(crate) chain_len: u8,
+    pub(crate) iter_slot: usize,
+    pub(crate) iter_bits: u64,
+    pub(crate) next_slot: usize,
+    pub(crate) next_bits: u64,
 }
 
 env_off_switch! {
@@ -1382,6 +1382,41 @@ impl<'p> Vm<'p> {
         });
     }
 
+    /// Snapshot the current [`ArrayIterWitness`] for inline JIT `GetIterator`
+    /// fast paths when the boot `%Array.prototype%` / `%ArrayIteratorPrototype%`
+    /// iterator protocol is pristine.
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    pub(crate) fn array_iter_witness_snap(&self) -> Option<crate::codegen::ArrayIterWitnessSnap> {
+        if !self.realm_global_objs.is_empty() || self.arr_proto == 0 || self.array_iter_proto == 0 {
+            return None;
+        }
+        if !self.array_iter_witness_holds() {
+            if !self.iter_holder_pristine(0, self.arr_proto, self.default_array_iter, true) {
+                return None;
+            }
+            self.record_array_iter_witness();
+            if !self.array_iter_witness_holds() {
+                return None;
+            }
+        }
+        let w = self.array_iter_witness.get();
+        if w.iter_slot == 0 || w.next_slot == 0 || w.chain_len as usize > w.chain.len() {
+            return None;
+        }
+        Some(crate::codegen::ArrayIterWitnessSnap {
+            arr_proto: self.arr_proto,
+            array_iter_proto: self.array_iter_proto,
+            holder_ver: w.holder_ver,
+            proto_ver: w.proto_ver,
+            chain: w.chain,
+            chain_len: w.chain_len,
+            iter_slot: w.iter_slot as u64,
+            iter_bits: w.iter_bits,
+            next_slot: w.next_slot as u64,
+            next_bits: w.next_bits,
+        })
+    }
+
     pub(crate) fn builtin_iter_fast(&self, v: Value, closes: bool) -> bool {
         if !v.is_heap() || !self.realm_global_objs.is_empty() {
             return false;
@@ -1407,29 +1442,55 @@ impl<'p> Vm<'p> {
                 if !first_proto.is_heap() {
                     return false;
                 }
-                let mut cur = first_proto.heap_index();
+                let first_idx = first_proto.heap_index();
                 let mut reached = false;
-                for _ in 0..8 {
-                    if cur == holder {
-                        reached = true;
-                        break;
+                if first_idx == holder {
+                    reached = true;
+                } else {
+                    let first_ver = self.heap.version_of(first_idx);
+                    for cell in &self.array_subproto_iter_memo {
+                        let (p_idx, p_ver, p_holder) = cell.get();
+                        if p_idx == first_idx
+                            && p_ver == first_ver
+                            && p_holder == holder
+                            && self.proto_of.get(&first_idx) == Some(&Value::heap(holder))
+                        {
+                            reached = true;
+                            break;
+                        }
                     }
-                    let HeapObj::Object(map) = self.heap.get(cur) else {
-                        return false;
-                    };
-                    if map.pos("@@iterator").is_some() {
-                        return false;
-                    }
-                    let Some(&next) = self.proto_of.get(&cur) else {
-                        return false;
-                    };
-                    if !next.is_heap() {
-                        return false;
-                    }
-                    cur = next.heap_index();
                 }
                 if !reached {
-                    return false;
+                    let mut cur = first_idx;
+                    let mut hops = 0u32;
+                    for _ in 0..8 {
+                        if cur == holder {
+                            reached = true;
+                            break;
+                        }
+                        let HeapObj::Object(map) = self.heap.get(cur) else {
+                            return false;
+                        };
+                        if map.pos("@@iterator").is_some() {
+                            return false;
+                        }
+                        let Some(&next) = self.proto_of.get(&cur) else {
+                            return false;
+                        };
+                        if !next.is_heap() {
+                            return false;
+                        }
+                        cur = next.heap_index();
+                        hops += 1;
+                    }
+                    if !reached {
+                        return false;
+                    }
+                    if hops == 1 {
+                        let first_ver = self.heap.version_of(first_idx);
+                        let slot_i = (first_idx as usize) & 3;
+                        self.array_subproto_iter_memo[slot_i].set((first_idx, first_ver, holder));
+                    }
                 }
             }
         }

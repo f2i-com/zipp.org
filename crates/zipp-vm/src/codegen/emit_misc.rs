@@ -3488,7 +3488,8 @@ pub(crate) fn emit_arr_mirror_set(
 /// element is the step's value, `done` false and the cursor one further; at
 /// the length the step writes `done` true alone, as the helper's exhaustion
 /// does. A hole, a dead entry and everything else fall through to the
-/// helper with rax, rcx, rdx, r8, r9 and r10 clobbered.
+/// helper with rax, rcx, rdx, r10 and r11 clobbered (preserving r8, r9, xmm4..5
+/// so Tier O can defer `write_state_full(s)` onto the slow path).
 pub(crate) fn emit_arr_mirror_iter_step(
     ops: &mut crate::codegen::X64Asm,
     value_dst: u16,
@@ -3523,15 +3524,15 @@ pub(crate) fn emit_arr_mirror_iter_step(
         ; mov ecx, eax                        // heap idx (low 32)
         ; cmp ecx, [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
         ; jae => miss
-        ; mov r9, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
         ; shl rcx, 4
-        ; add r9, rcx                         // the slot's [base, len]
-        ; mov r8, [r9]
-        ; test r8, r8
+        ; add r11, rcx                        // the slot's [base, len]
+        ; mov r10, [r11]
+        ; test r10, r10
         ; jz => miss                          // a dead entry ([0, 0])
-        ; cmp rdx, [r9 + 8]
+        ; cmp rdx, [r11 + 8]
         ; jae => exhausted
-        ; mov rax, [r8 + rdx * 8]
+        ; mov rax, [r10 + rdx * 8]
         ; mov r10, QWORD ARR_HOLE_BITS as i64
         ; cmp rax, r10
         ; je => miss                          // a hole reads the chain

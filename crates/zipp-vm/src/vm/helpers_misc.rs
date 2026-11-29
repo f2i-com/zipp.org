@@ -4247,7 +4247,7 @@ pub(crate) extern "win64" fn jit_set_index(
         settle_arr_mirror_after_store(vm, arr.heap_index());
         return 0;
     }
-    if i == 0 && matches!(vm.heap.get(arr.heap_index()), HeapObj::Array(items) if items.capacity() == 0) {
+    if matches!(vm.heap.get(arr.heap_index()), HeapObj::Array(items) if i == items.len()) {
         if vm
             .heap
             .array_push_val(arr.heap_index(), Value::from_bits(val_bits))
@@ -14204,10 +14204,70 @@ pub(crate) extern "win64" fn jit_iter_next(
         iterstats::native_step();
         return 0;
     }
-    // ── pristine RegExpStringIterator (`s.matchAll(re)`) ── steps directly
-    // through `regexp_string_iter_step` (which uses the fused drained batch
-    // path on flat ASCII subjects) without deopting out of Tier C.
-    if !vm.regexp_string_iters.is_empty() && vm.regexp_string_iters.contains_key(&it_heap_idx) {
+    // ── plain Map positional walk ── skips tombstones (`Value::HOLE`) and builds
+    // `[k, v]` via the pooled array allocator without requiring a frame.
+    if let HeapObj::Map { keys, vals } = vm.heap.get(it_heap_idx) {
+        let idx_reg = idx_reg as usize;
+        let mut cur = crate::vm::helpers_numeric::array_index(Value::from_bits(unsafe {
+            *regs.add(idx_reg)
+        }))
+        .unwrap_or(0);
+        while cur < keys.len() && keys[cur].is_hole() {
+            cur += 1;
+        }
+        if cur < keys.len() {
+            let k = keys[cur];
+            let v = vals[cur];
+            let mut pair = vm.heap.take_arr_buf(2);
+            pair.push(k);
+            pair.push(v);
+            let arr = Value::heap(vm.heap.alloc_array_settled(pair));
+            unsafe {
+                *regs.add(value_dst) = arr.bits();
+                *regs.add(done_dst) = Value::bool(false).bits();
+                *regs.add(idx_reg) = Value::int((cur + 1) as i32).bits();
+            }
+        } else {
+            unsafe {
+                *regs.add(done_dst) = Value::bool(true).bits();
+                *regs.add(idx_reg) = Value::int(cur as i32).bits();
+            }
+        }
+        iterstats::native_step();
+        return 0;
+    }
+    // ── plain flat-ASCII String positional walk ── yields interned 1-byte
+    // strings (`0..128`) without allocation or requiring a frame.
+    if let HeapObj::Str(js) = vm.heap.get(it_heap_idx) {
+        if js.is_ascii() {
+            let idx_reg = idx_reg as usize;
+            let cur = crate::vm::helpers_numeric::array_index(Value::from_bits(unsafe {
+                *regs.add(idx_reg)
+            }))
+            .unwrap_or(0);
+            let bytes = js.as_bytes();
+            if cur < bytes.len() {
+                let ch = bytes[cur] as u32;
+                unsafe {
+                    *regs.add(value_dst) = Value::heap(ch).bits();
+                    *regs.add(done_dst) = Value::bool(false).bits();
+                    *regs.add(idx_reg) = Value::int((cur + 1) as i32).bits();
+                }
+            } else {
+                unsafe {
+                    *regs.add(done_dst) = Value::bool(true).bits();
+                }
+            }
+            iterstats::native_step();
+            return 0;
+        }
+    }
+    // ── pristine native iterators (`s.matchAll(re)`, `arr.values()`/
+    // `entries()`/`keys()`, `map.keys()`/`values()`/`entries()`, `set.values()`,
+    // snapshot iterators) ── step directly without materializing `{value, done}`
+    // and without requiring a frame on `vm.frames` (so frame-free `lazy_ff`
+    // Tier O bodies stay native).
+    {
         let next_v = Value::from_bits(unsafe { *regs.add(next_reg) });
         if next_v.is_heap()
             && matches!(
@@ -14215,10 +14275,7 @@ pub(crate) extern "win64" fn jit_iter_next(
                 HeapObj::Native(crate::vm::native::ITER_NEXT)
             )
         {
-            let base =
-                unsafe { (regs as *const u64).offset_from(vm.regs.as_ptr() as *const u64) }
-                    as usize;
-            if vm.frames.last().is_some_and(|f| f.base == base) {
+            if !vm.regexp_string_iters.is_empty() && vm.regexp_string_iters.contains_key(&it_heap_idx) {
                 return catch_effectful_jit_u64(|| match vm.regexp_string_iter_step(it_heap_idx) {
                     Some(Ok((v, false))) => {
                         unsafe {
@@ -14237,6 +14294,49 @@ pub(crate) extern "win64" fn jit_iter_next(
                     }
                     Some(Err(t)) => vm.jit_thrown_to_sentinel(t),
                     None => crate::codegen::SELF_CALL_DEOPT,
+                });
+            }
+            if matches!(vm.heap.get(it_heap_idx), HeapObj::Iterator { .. }) {
+                return catch_effectful_jit_u64(|| {
+                    if let Some(step) = vm.array_iter_step(it_heap_idx) {
+                        return match step {
+                            Ok((v, false)) => {
+                                unsafe {
+                                    *regs.add(value_dst) = v.bits();
+                                    *regs.add(done_dst) = Value::bool(false).bits();
+                                }
+                                iterstats::native_step();
+                                0
+                            }
+                            Ok((_, true)) => {
+                                unsafe {
+                                    *regs.add(done_dst) = Value::bool(true).bits();
+                                }
+                                iterstats::native_step();
+                                0
+                            }
+                            Err(t) => vm.jit_thrown_to_sentinel(t),
+                        };
+                    }
+                    match vm.collection_iter_step(it_heap_idx) {
+                        Ok(Some((v, false))) => {
+                            unsafe {
+                                *regs.add(value_dst) = v.bits();
+                                *regs.add(done_dst) = Value::bool(false).bits();
+                            }
+                            iterstats::native_step();
+                            0
+                        }
+                        Ok(Some((_, true))) => {
+                            unsafe {
+                                *regs.add(done_dst) = Value::bool(true).bits();
+                            }
+                            iterstats::native_step();
+                            0
+                        }
+                        Ok(None) => crate::codegen::SELF_CALL_DEOPT,
+                        Err(t) => vm.jit_thrown_to_sentinel(t),
+                    }
                 });
             }
         }

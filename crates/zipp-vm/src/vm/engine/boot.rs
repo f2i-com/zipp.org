@@ -1005,6 +1005,7 @@ impl<'p> Vm<'p> {
             iter_method_memo: Default::default(),
             #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
             array_iter_witness: Default::default(),
+            array_subproto_iter_memo: Default::default(),
             regexp_proto_slots: Default::default(),
             throw_type_error: Value::UNDEFINED,
             iterator_ctor: 0,

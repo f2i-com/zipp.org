@@ -157,7 +157,7 @@ pub(crate) const FINALLY_JUMP_DIRECT: u64 = u64::MAX - 2;
 /// return its `iter` register.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline]
-fn for_of_close_iter_reg(
+pub(crate) fn for_of_close_iter_reg(
     code: &[crate::bytecode::Instr],
     target: u32,
     kind_reg: u16,
@@ -193,6 +193,22 @@ fn iter_close_is_noop(vm: &Vm, iter: Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Win64 helper for Tier O lazy `for-of` early `return`: returns `1` iff
+/// closing `iter_bits` is an observable no-op (no user `return()` method),
+/// without touching `vm.frames` so frame-free lazy bodies stay native.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_iter_close_is_noop(
+    vm: *mut core::ffi::c_void,
+    iter_bits: u64,
+) -> u64 {
+    if vm.is_null() {
+        return 0;
+    }
+    // SAFETY: read-only check; no allocation, no user code, no frame access.
+    let vm = unsafe { &*(vm as *const Vm) };
+    u64::from(iter_close_is_noop(vm, Value::from_bits(iter_bits)))
 }
 
 /// A `return` in a `try` of a Tier C body, or one resumed at `EndFinally`: the

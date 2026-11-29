@@ -625,9 +625,20 @@ pub(crate) enum Op {
     /// (every register written): `JumpFinally` routing (`target`, `floor`),
     /// `Throw` of `v`, or a return of `v` that a `finally` intercepts
     /// (`jit_return_finally_opt`; none, and the return goes on).
-    JumpFinally { target: u32, floor: u16, back: bool },
+    JumpFinally {
+        target: u32,
+        floor: u16,
+        back: bool,
+        mode: JumpFinallyMode,
+    },
     Throw { v: V, ip: u32 },
-    ReturnFinally { v: V },
+    ReturnFinally {
+        v: V,
+        ip: u32,
+        lazy_iters: Vec<V>,
+        must_bail: bool,
+        has_pushed: bool,
+    },
     /// A global's slot; a binding in its TDZ fails.
     LoadGlobal(u32),
     /// Non-directly-routable `LoadGlobal` via `jit_load_global_slow`; plain bail on decline.
@@ -913,9 +924,9 @@ impl Op {
                 | Op::Handler { .. }
                 | Op::EndFinally { .. }
                 | Op::IterCloseFin { .. }
-                | Op::JumpFinally { .. }
+                | Op::JumpFinally { mode: JumpFinallyMode::Helper, .. }
                 | Op::Throw { .. }
-                | Op::ReturnFinally { .. }
+                | Op::ReturnFinally { must_bail: false, .. }
                 | Op::LooseEq { .. }
                 | Op::IsArray { .. }
                 | Op::InstanceOf { .. }
@@ -1044,6 +1055,7 @@ impl Op {
                 | Op::HasProp { .. }
                 | Op::RegExpLitProbe { .. }
                 | Op::IterToArray { .. }
+                | Op::ReturnFinally { .. }
         )
     }
 }
@@ -1173,7 +1185,6 @@ impl Op {
             | Op::ShapeVals { obj: a, .. }
             | Op::IterPure { src: a, .. }
             | Op::Throw { v: a, .. }
-            | Op::ReturnFinally { v: a }
             | Op::LoadSlot { vals: a, .. }
             | Op::GetPropPoly { obj: a, .. }
             | Op::InlineMegaGetProp { obj: a, .. }
@@ -1239,6 +1250,12 @@ impl Op {
                 f(a);
                 f(b);
                 f(c);
+            }
+            Op::ReturnFinally { v, ref lazy_iters, .. } => {
+                f(v);
+                for &u in lazy_iters {
+                    f(u);
+                }
             }
         }
     }
@@ -1369,7 +1386,6 @@ impl Op {
             | Op::ShapeVals { obj: a, .. }
             | Op::IterPure { src: a, .. }
             | Op::Throw { v: a, .. }
-            | Op::ReturnFinally { v: a }
             | Op::LoadSlot { vals: a, .. }
             | Op::GetPropPoly { obj: a, .. }
             | Op::InlineMegaGetProp { obj: a, .. }
@@ -1438,8 +1454,27 @@ impl Op {
                 *b = f(*b);
                 *c = f(*c);
             }
+            Op::ReturnFinally { v, lazy_iters, .. } => {
+                *v = f(*v);
+                for u in lazy_iters.iter_mut() {
+                    *u = f(*u);
+                }
+            }
         }
     }
+}
+
+/// How `Op::JumpFinally` handles brackets left by a `break`/`continue` jump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JumpFinallyMode {
+    /// Call `jit_jump_finally_opt` to unwind non-lazy handlers on `vm.frames`.
+    Helper,
+    /// All left brackets are lazy `Catch` or `for..of` stubs and `back == true`:
+    /// only check GC poll, bailing at `target` through `exit_for_ip(target)`.
+    LazyBackPoll,
+    /// A left lazy bracket is a real user `finally`: bail at `ip` through
+    /// `exit_for_ip(ip)` so the interpreter pushes lazy handlers and runs it.
+    LazyBail { ip: u32 },
 }
 
 pub(crate) struct Inst {
@@ -1585,6 +1620,10 @@ pub(crate) struct Func {
     pub(crate) lexical_this: bool,
     pub(crate) d3_proto_ok: bool,
     pub(crate) route_epoch: u32,
+    /// Whole-function-entry lazy handler plan (`proto_mem::lazy_tries_opt`).
+    pub(crate) lazy_plan: super::super::proto_mem::LazyPlan,
+    /// Whether this body may run frame-free (`proto_mem::lazy_frame_free_opt`).
+    pub(crate) lazy_ff: bool,
 }
 
 /// The typed-array records a body keeps, as Tier C's `ta_cache_regs`.
@@ -1934,6 +1973,32 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             this_v,
             args: a_reg,
         } if top => (vec![callee, this_v, a_reg], Some(dst)),
+        Instr::MathSpread {
+            dst,
+            callee,
+            this_v,
+            args: a_reg,
+            ..
+        } if top => (vec![callee, this_v, a_reg], Some(dst)),
+        Instr::NewMap { dst, src } | Instr::NewSet { dst, src } if top => {
+            (src.into_iter().collect(), Some(dst))
+        }
+        Instr::CallMethodSpread {
+            dst,
+            obj,
+            args: a_reg,
+            ..
+        } if top => (vec![obj, a_reg], Some(dst)),
+        Instr::NewSpread {
+            dst,
+            callee,
+            args: a_reg,
+        }
+        | Instr::CallSpread {
+            dst,
+            callee,
+            args: a_reg,
+        } if top => (vec![callee, a_reg], Some(dst)),
         Instr::ArrayFrom {
             dst,
             src,
@@ -2187,6 +2252,12 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         | Instr::JsonStringify { .. }
         | Instr::JsonParse { .. }
         | Instr::CallWithThisSpread { .. }
+        | Instr::MathSpread { .. }
+        | Instr::NewMap { .. }
+        | Instr::NewSet { .. }
+        | Instr::CallMethodSpread { .. }
+        | Instr::NewSpread { .. }
+        | Instr::CallSpread { .. }
         | Instr::ArrayFrom { .. }
         | Instr::Pow { .. } => Rep::Tagged,
         Instr::Mod { .. } => Rep::F64,
@@ -2708,6 +2779,12 @@ fn dst_of(i: &Instr) -> Option<u16> {
         | Instr::JsonStringify { dst, .. }
         | Instr::JsonParse { dst, .. }
         | Instr::CallWithThisSpread { dst, .. }
+        | Instr::MathSpread { dst, .. }
+        | Instr::NewMap { dst, .. }
+        | Instr::NewSet { dst, .. }
+        | Instr::CallMethodSpread { dst, .. }
+        | Instr::NewSpread { dst, .. }
+        | Instr::CallSpread { dst, .. }
         | Instr::ArrayFrom { dst, .. }
         | Instr::Pow { dst, .. } => Some(dst),
         Instr::SuperCtor { .. } | Instr::SuperCtorSpread { .. } => Some(0),
@@ -2788,6 +2865,8 @@ struct Fn<'a> {
     /// The body has handler ops (`proto_has_handler_ops`): a return may
     /// route through a `finally` (`Op::ReturnFinally`).
     handlers: bool,
+    /// Top-level lazy handler plan (`proto_mem::lazy_tries_opt`), None for inlined callees.
+    lazy_plan: Option<&'a super::super::proto_mem::LazyPlan>,
     plan: &'a PropShapePlan,
     /// The top level's string constants (`Inputs::const_strs`).
     strs: Option<&'a FxHashMap<u32, u64>>,
@@ -3764,12 +3843,20 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         }
     }
     let top_ta = ta_regs(code);
+    let top_handlers = super::super::proto_has_handler_ops(p);
+    let lazy_plan = if top_handlers {
+        super::super::proto_mem::lazy_tries_opt(code)
+    } else {
+        super::super::proto_mem::LazyPlan::empty()
+    };
+    let lazy_ff = top_handlers && super::super::proto_mem::lazy_frame_free_opt(p);
     let top = Fn {
         p,
         is_top: true,
         func_id: func_id as u64,
         trunc: super::super::emit_misc::trunc_only_arith_ips(p),
-        handlers: super::super::proto_has_handler_ops(p),
+        handlers: top_handlers,
+        lazy_plan: Some(&lazy_plan),
         plan: inputs.prop_shape,
         strs: Some(inputs.const_strs),
         math,
@@ -4118,6 +4205,8 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         lexical_this: p.lexical_this,
         d3_proto_ok,
         route_epoch: 0,
+        lazy_plan,
+        lazy_ff,
     })
 }
 
@@ -5339,13 +5428,69 @@ fn translate(
             });
         }
         Instr::Return { .. } | Instr::ReturnUndefined if f.handlers => {
-            // A `finally` the return passes through runs in the interpreter.
+            // A `finally` the return passes through runs in the interpreter,
+            // except lazy `for-of` close stubs whose iterables need no close.
             let v = match *ins {
                 Instr::Return { src } => b.tagged(defs[src as usize]),
                 _ => b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged),
             };
+            let (lazy_iters, must_bail, has_pushed) = if let Some(lp) = f.lazy_plan {
+                let mut enc: Vec<_> = lp
+                    .tries
+                    .iter()
+                    .filter(|t| t.push < ip && ip < t.pop)
+                    .collect();
+                enc.sort_by_key(|t| std::cmp::Reverse(t.push));
+                let mut iters = Vec::new();
+                let mut must_bail = false;
+                for t in enc {
+                    if let Some((ft, kr, vr)) = t.finally {
+                        if let Some(iter_reg) =
+                            crate::vm::for_of_close_iter_reg(&f.p.code, ft, kr, vr)
+                        {
+                            if (iter_reg as usize) < defs.len() && defs[iter_reg as usize] != V::MAX
+                            {
+                                iters.push(b.tagged(defs[iter_reg as usize]));
+                                continue;
+                            }
+                        }
+                        must_bail = true;
+                        break;
+                    }
+                }
+                (iters, must_bail, lp.is_pushed(ip))
+            } else {
+                (Vec::new(), false, true)
+            };
+            if !must_bail && lazy_iters.is_empty() && !has_pushed {
+                return Some(Flow::Ret(v));
+            }
             let s = fs.id(b, defs);
-            b.push_out(Op::ReturnFinally { v }, Rep::Void, Some(s));
+            if must_bail {
+                b.push_out(
+                    Op::ReturnFinally {
+                        v,
+                        ip: ip as u32,
+                        lazy_iters: Vec::new(),
+                        must_bail: true,
+                        has_pushed,
+                    },
+                    Rep::Void,
+                    Some(s),
+                );
+                return Some(Flow::Exit);
+            }
+            b.push_out(
+                Op::ReturnFinally {
+                    v,
+                    ip: ip as u32,
+                    lazy_iters,
+                    must_bail: false,
+                    has_pushed,
+                },
+                Rep::Void,
+                Some(s),
+            );
             return Some(Flow::Ret(v));
         }
         Instr::Return { src } => return Some(Flow::Ret(defs[src as usize])),
@@ -5355,6 +5500,11 @@ fn translate(
             kind_reg,
             val_reg,
         } => {
+            if f.lazy_plan
+                .is_some_and(|lp| lp.tries.iter().any(|t| t.push == ip))
+            {
+                return Some(Flow::Next);
+            }
             let packed = (target as u64) << 32 | (kind_reg as u64) << 16 | val_reg as u64;
             b.push_out(
                 Op::Handler {
@@ -5366,6 +5516,11 @@ fn translate(
             );
         }
         Instr::PushHandler { catch_target, catch_reg } => {
+            if f.lazy_plan
+                .is_some_and(|lp| lp.tries.iter().any(|t| t.push == ip))
+            {
+                return Some(Flow::Next);
+            }
             b.push_out(
                 Op::Handler {
                     helper: helper(crate::vm::jit_push_catch as *const ()),
@@ -5376,6 +5531,11 @@ fn translate(
             );
         }
         Instr::PopFinally | Instr::PopHandler => {
+            if f.lazy_plan
+                .is_some_and(|lp| lp.tries.iter().any(|t| t.pops.contains(&ip)))
+            {
+                return Some(Flow::Next);
+            }
             b.push_out(
                 Op::Handler {
                     helper: helper(crate::vm::jit_pop_finally as *const ()),
@@ -5426,9 +5586,55 @@ fn translate(
             );
         }
         Instr::JumpFinally { target, floor } => {
-            let s = fs.id(b, defs);
             let back = (target as usize) <= ip;
-            b.push_out(Op::JumpFinally { target, floor, back }, Rep::Void, Some(s));
+            let mut mode = JumpFinallyMode::Helper;
+            if let Some(lp) = f.lazy_plan {
+                if !lp.brackets.is_empty() {
+                    let mut left: Vec<_> = lp
+                        .brackets
+                        .iter()
+                        .filter(|br| {
+                            br.push < ip
+                                && ip < br.pop
+                                && !(br.push < target as usize && target as usize <= br.pop)
+                        })
+                        .collect();
+                    left.sort_by_key(|br| std::cmp::Reverse(br.push));
+                    let mut hit_pushed = false;
+                    let mut hit_real_finally = false;
+                    for br in left {
+                        if !br.lazy {
+                            hit_pushed = true;
+                            break;
+                        }
+                        if let Some((ft, kr, vr)) = br.finally {
+                            if crate::vm::for_of_close_iter_reg(&f.p.code, ft, kr, vr).is_none() {
+                                hit_real_finally = true;
+                                break;
+                            }
+                        }
+                    }
+                    if hit_real_finally {
+                        mode = JumpFinallyMode::LazyBail { ip: ip as u32 };
+                    } else if !hit_pushed {
+                        if !back {
+                            return Some(Flow::Jump(target as usize));
+                        }
+                        mode = JumpFinallyMode::LazyBackPoll;
+                    }
+                }
+            }
+            let s = fs.id(b, defs);
+            b.push_out(
+                Op::JumpFinally {
+                    target,
+                    floor,
+                    back,
+                    mode,
+                },
+                Rep::Void,
+                Some(s),
+            );
             return Some(Flow::Jump(target as usize));
         }
         Instr::Throw { src } => {
@@ -6173,20 +6379,42 @@ fn translate(
             );
         }
         Instr::ArrayFrom { dst, .. }
+        | Instr::MathSpread { dst, .. }
+        | Instr::NewMap { dst, .. }
+        | Instr::NewSet { dst, .. }
+        | Instr::CallMethodSpread { dst, .. }
         | Instr::CallWithThisSpread { dst, .. }
+        | Instr::NewSpread { dst, .. }
         | Instr::DeleteIndex { dst, .. }
         | Instr::JsonStringify { dst, .. }
         | Instr::JsonParse { dst, .. }
         | Instr::ArrayRest { dst, .. }
         | Instr::GetIndexConcat { dst, .. } => {
-            let cold_op: u16 = match *ins {
-                Instr::ArrayFrom { .. } => 2,
-                Instr::CallWithThisSpread { .. } => 6,
-                Instr::DeleteIndex { .. } => 8,
-                Instr::JsonStringify { .. } => 9,
-                Instr::JsonParse { .. } => 10,
-                Instr::ArrayRest { .. } => 16,
-                Instr::GetIndexConcat { .. } => 18,
+            let (cold_op, packed): (u16, u64) = match *ins {
+                Instr::MathSpread {
+                    op,
+                    callee,
+                    this_v,
+                    args,
+                    ..
+                } => (
+                    1,
+                    callee as u64
+                        | (this_v as u64) << 16
+                        | (args as u64) << 32
+                        | (op as u64) << 48,
+                ),
+                Instr::ArrayFrom { .. } => (2, 0),
+                Instr::NewMap { .. } => (3, 0),
+                Instr::NewSet { .. } => (4, 0),
+                Instr::CallMethodSpread { .. } => (5, 0),
+                Instr::CallWithThisSpread { .. } => (6, 0),
+                Instr::NewSpread { .. } => (7, 0),
+                Instr::DeleteIndex { .. } => (8, 0),
+                Instr::JsonStringify { .. } => (9, 0),
+                Instr::JsonParse { .. } => (10, 0),
+                Instr::ArrayRest { .. } => (16, 0),
+                Instr::GetIndexConcat { .. } => (18, 0),
                 _ => unreachable!(),
             };
             let s = fs.id(b, defs);
@@ -6194,7 +6422,7 @@ fn translate(
                 Op::CallOut {
                     helper: helper(crate::vm::jit_cold_op_ic as *const ()),
                     ip: ip as u32,
-                    packed: 0,
+                    packed,
                     argc: cold_op,
                     lane: CallLane::None,
                 },
@@ -6202,7 +6430,9 @@ fn translate(
                 Some(s),
             );
         }
-        Instr::DeleteProp { dst, .. } | Instr::Pow { dst, .. } => {
+        Instr::DeleteProp { dst, .. }
+        | Instr::Pow { dst, .. }
+        | Instr::CallSpread { dst, .. } => {
             let s = fs.id(b, defs);
             b.push_out(Op::BailOnly { ip: ip as u32 }, Rep::Void, Some(s));
             defs[dst as usize] = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
@@ -6661,6 +6891,7 @@ impl Builder {
             func_id: u64::from(callee_info.fid),
             trunc: super::super::emit_misc::trunc_only_arith_ips(c),
             handlers: false,
+            lazy_plan: None,
             plan: &callee_info.prop_shape,
             strs: Some(&callee_info.const_strs),
             math: math.as_ref(),
@@ -6798,6 +7029,7 @@ impl Builder {
             func_id: u64::from(callee_info.fid),
             trunc: super::super::emit_misc::trunc_only_arith_ips(c),
             handlers: false,
+            lazy_plan: None,
             plan: &callee_info.prop_shape,
             strs: Some(&callee_info.const_strs),
             math: math.as_ref(),

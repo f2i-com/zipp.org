@@ -1676,32 +1676,53 @@ where
 
 /// Largest element-buffer CAPACITY the array pool retains: bounds both the
 /// per-entry memory and the waste when a pop's capacity exceeds the ask.
-/// 64 covers common medium DOM/AST query results (e.g. 33..=64 elements)
-/// without spilling to `mi_malloc`/`mi_free`.
-pub(crate) const ARR_POOL_MAX_CAP: usize = 64;
+/// 128 covers common medium DOM/AST query results without spilling to
+/// `mi_malloc`/`mi_free`.
+pub(crate) const ARR_POOL_MAX_CAP: usize = 128;
+
+#[cfg(not(feature = "safe-sandbox"))]
+const ARR_POOL_CLASSES: usize = 6;
+
+#[cfg(not(feature = "safe-sandbox"))]
+const ARR_POOL_CAPS: [usize; ARR_POOL_CLASSES] = [4, 8, 16, 32, 64, 128];
+
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline(always)]
+fn arr_pool_take_class(cap: usize) -> usize {
+    debug_assert!((1..=ARR_POOL_MAX_CAP).contains(&cap));
+    ((cap.saturating_sub(1) | 3).ilog2() - 1) as usize
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline(always)]
+fn arr_pool_push_class(cap: usize) -> usize {
+    debug_assert!((ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap));
+    (cap.ilog2() - 2) as usize
+}
 
 /// Largest string byte-buffer CAPACITY the byte pool retains (see
-/// `Heap::byte_pool`). Two size classes (`<=32`, `<=64`) eliminate
-/// `mi_theap_realloc` churn from mixed-capacity recycling without rounding
-/// larger surviving strings up to 128/256 bytes.
-pub(crate) const BYTE_POOL_MAX_CAP: usize = 64;
+/// `Heap::byte_pool`). Five power-of-two size classes (`32..=512`) cover
+/// medium HTML/text/selector strings while remaining demand-gated per class.
+pub(crate) const BYTE_POOL_MAX_CAP: usize = 512;
 
 #[cfg(not(feature = "safe-sandbox"))]
-const BYTE_POOL_CLASSES: usize = 2;
+const BYTE_POOL_CLASSES: usize = 5;
 
 #[cfg(not(feature = "safe-sandbox"))]
-const BYTE_POOL_CAPS: [usize; BYTE_POOL_CLASSES] = [32, 64];
+const BYTE_POOL_CAPS: [usize; BYTE_POOL_CLASSES] = [32, 64, 128, 256, 512];
 
 #[cfg(not(feature = "safe-sandbox"))]
 #[inline(always)]
 fn byte_pool_take_class(cap: usize) -> usize {
-    usize::from(cap > 32)
+    debug_assert!((1..=BYTE_POOL_MAX_CAP).contains(&cap));
+    ((cap.saturating_sub(1) | 31).ilog2() - 4) as usize
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
 #[inline(always)]
 fn byte_pool_push_class(cap: usize) -> usize {
-    usize::from(cap >= 64)
+    debug_assert!((BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap));
+    (cap.ilog2() - 5) as usize
 }
 
 /// Largest closure upvalue-cell buffer CAPACITY `upval_pool` retains (for `3..=16` upvalues).
@@ -2530,6 +2551,15 @@ impl Default for ValStore {
 #[cfg(not(feature = "safe-sandbox"))]
 const VAL_SLAB_CLASS_COUNT: usize = 7;
 
+/// Bucket index in `Heap::obj_pool` for recycled shells carrying no slab cell.
+#[cfg(not(feature = "safe-sandbox"))]
+const OBJ_POOL_OTHER: usize = VAL_SLAB_CLASS_COUNT;
+
+/// Total buckets in `Heap::obj_pool`: one per `ValSlabClass` (0..7) so shells
+/// reuse their attached slab cells with zero class mismatch, plus `OBJ_POOL_OTHER`.
+#[cfg(not(feature = "safe-sandbox"))]
+const OBJ_POOL_BUCKETS: usize = VAL_SLAB_CLASS_COUNT + 1;
+
 /// Keep the small literal classes close to their actual length, plus 24- and
 /// 32-slot classes so constructor instances with 17..=32 fields (e.g., Babel's
 /// 17-field `NodePath`, `Scope`, TypeScript AST nodes) use contiguous slab
@@ -2586,6 +2616,8 @@ struct ValSlabClass {
 // being zero. Keep this compile-time proof next to the type that supplies it.
 #[cfg(not(feature = "safe-sandbox"))]
 const _: () = assert!(std::mem::align_of::<ValSlabClass>() >= (1 << VAL_SLAB_OWNER_LEN_BITS));
+#[cfg(not(feature = "safe-sandbox"))]
+const _: () = assert!(std::mem::size_of::<ValSlabClass>().is_power_of_two());
 
 /// Values per chunk box (32 KiB of `Value`s): big enough that chunk
 /// allocation is rare, small enough that a mostly-dead slab is not a large
@@ -6748,6 +6780,34 @@ impl JsStr {
         }
     }
 
+    /// [`JsStr::with_ascii_affixes`] writing into a caller-supplied recycled
+    /// byte buffer (`Heap::byte_pool`), avoiding per-concat `mi_malloc`.
+    #[inline]
+    fn with_ascii_affixes_in_buf(&self, head: &[u8], tail: &[u8], mut buf: Vec<u8>) -> JsStr {
+        debug_assert!(head.is_ascii() && tail.is_ascii());
+        if !head.is_empty() {
+            buf.extend_from_slice(head);
+        }
+        buf.extend_from_slice(self.as_bytes());
+        if !tail.is_empty() {
+            buf.extend_from_slice(tail);
+        }
+        let bytes = if self.wellformed {
+            StrBytes::from_utf8(buf)
+        } else {
+            StrBytes::from_wtf8(buf)
+        };
+        JsStr {
+            units: (head.len() + self.units() + tail.len()) as u32,
+            ascii: self.ascii,
+            wellformed: bytes.is_text_or(self.wellformed),
+            bytes,
+            memo_state: self.memo_state & STR_MEMO_HAS_SURROGATE,
+            cursor: Cell::new(0),
+            marks: std::cell::OnceCell::new(),
+        }
+    }
+
     /// A 1-code-point string (`cp` may be a lone surrogate).
     pub fn from_code_point(cp: u32) -> JsStr {
         let mut buf = [0u8; 4];
@@ -9664,8 +9724,11 @@ pub struct Heap {
     /// a popped shell is REFITTED in place, and keeps its plan Arc when the
     /// next literal uses the same plan (the common case at a hot site) —
     /// otherwise the Arc is swapped for the new plan's at the refit.
+    /// Shells bucketed by attached `ValSlabClass` (0..`VAL_SLAB_CLASS_COUNT`)
+    /// plus `OBJ_POOL_OTHER` for shells without a slab cell: pops hit exact
+    /// slab-class matches in O(1) without stripping or reallocating cells.
     #[cfg(not(feature = "safe-sandbox"))]
-    obj_pool: Vec<Box<ObjMap>>,
+    obj_pool: [Vec<Box<ObjMap>>; OBJ_POOL_BUCKETS],
     /// Bounded 100% safe-Rust `Box<ObjMap>` + `Vec<Value>` recycle pool for
     /// `safe-sandbox` (`zipp-wasm`), counted in `resident_table_bytes()` in
     /// O(1) via `safe_pool_bytes` and drained on `request_major()`.
@@ -9680,21 +9743,18 @@ pub struct Heap {
     /// `safe_arr_pool` (excluding the two outer `Vec` headers/capacities).
     #[cfg(feature = "safe-sandbox")]
     safe_pool_bytes: usize,
-    /// Pool pops served since the last collection-done note — the demand
-    /// signal `courier_flush`'s trim sizes the pool by.
+    /// Pool pops served per bucket since the last collection-done note — the
+    /// demand signal `courier_flush`'s trim sizes each bucket by.
     #[cfg(not(feature = "safe-sandbox"))]
-    obj_pool_pops: usize,
-    /// B196b: recycled dense-array element buffers (small-capacity class,
-    /// <= ARR_POOL_MAX_CAP), the array twin of `obj_pool`: the sweep pushes
-    /// a dying array's Vec here instead of couriering it, and the NewArray
-    /// paths pop one (cleared at pop; the retained stale bits are plain
-    /// `Value` words nobody dereferences). Demand-trimmed and addr-ordered
-    /// by the same notes and flag as the shell pool.
+    obj_pool_pops: [usize; OBJ_POOL_BUCKETS],
+    /// B196b: recycled dense-array element buffers bucketed by power-of-two
+    /// capacity (`ARR_POOL_CAPS`: 4..=128) for O(1) exact-class pop and
+    /// pool-backed small-array growth without `mi_theap_realloc`.
     #[cfg(not(feature = "safe-sandbox"))]
-    arr_pool: Vec<Vec<Value>>,
-    /// Recycled string byte buffers (capacity 1..=`BYTE_POOL_MAX_CAP`), split
-    /// into 2 size classes (`<=32`, `<=64`): a minor's sweep keeps a dying
-    /// small string's buffer in the largest bucket its capacity satisfies, and
+    arr_pool: [Vec<Vec<Value>>; ARR_POOL_CLASSES],
+    /// Recycled string byte buffers (capacity `32..=BYTE_POOL_MAX_CAP`), split
+    /// into power-of-two size classes (`32..=512`): a minor's sweep keeps a
+    /// dying string's buffer in the largest bucket its capacity satisfies, and
     /// `take_byte_buf` pops from the bucket matching `cap` so recycled buffers
     /// never realloc. Demand-trimmed per class at each collection-done note;
     /// never traced (plain bytes).
@@ -9732,7 +9792,7 @@ pub struct Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     key_pool_stats: [u64; 3],
     #[cfg(not(feature = "safe-sandbox"))]
-    arr_pool_pops: usize,
+    arr_pool_pops: [usize; ARR_POOL_CLASSES],
     /// Serve order: false = LIFO push order (recently-swept shells first,
     /// cache-warm — what a warm server's fast turnover wants; the address
     /// sort measured +2.5% on the router purely by breaking it), true =
@@ -9747,9 +9807,9 @@ pub struct Heap {
     /// ascending; intervening allocations pop only its tail, so these lengths
     /// delimit the still-sorted prefixes from the new sweep runs.
     #[cfg(not(feature = "safe-sandbox"))]
-    obj_pool_refill_start: usize,
+    obj_pool_refill_start: [usize; OBJ_POOL_BUCKETS],
     #[cfg(not(feature = "safe-sandbox"))]
-    arr_pool_refill_start: usize,
+    arr_pool_refill_start: [usize; ARR_POOL_CLASSES],
     /// Whether the captured prefixes came from an earlier address-ordered
     /// flush. False for the first major; the helper also validates the prefix
     /// itself, so stale bookkeeping can only force the full-sort fallback.
@@ -10070,6 +10130,11 @@ const GEN_STR_PINNED: u8 = 0b10_0000;
 /// return absent in O(1) and lets fresh-key inserts skip probing/updating the
 /// hash index until the first lookup or duplicate-key insert.
 const GEN_WEAK_KEY: u8 = 0b100_0000;
+/// Sticky bit 7: set when `Heap::mark_atom(idx)` sets slot `idx`'s bit in
+/// `Heap::atoms`. Lets `free_slot` test `GEN_STR_PINNED | GEN_ATOM` from the
+/// already-prefetched `gen[i]` byte instead of touching `self.atoms` on every
+/// dying string.
+const GEN_ATOM: u8 = 0b1000_0000;
 
 #[inline(always)]
 fn is_obj_leaf(obj: &HeapObj) -> bool {
@@ -10512,7 +10577,7 @@ impl Heap {
                 ValSlabClass::with_cap(32),
             ]),
             #[cfg(not(feature = "safe-sandbox"))]
-            obj_pool: Vec::new(),
+            obj_pool: std::array::from_fn(|_| Vec::new()),
             #[cfg(feature = "safe-sandbox")]
             safe_obj_pool: Vec::new(),
             #[cfg(feature = "safe-sandbox")]
@@ -10520,17 +10585,17 @@ impl Heap {
             #[cfg(feature = "safe-sandbox")]
             safe_pool_bytes: 0,
             #[cfg(not(feature = "safe-sandbox"))]
-            obj_pool_pops: 0,
+            obj_pool_pops: [0; OBJ_POOL_BUCKETS],
             #[cfg(not(feature = "safe-sandbox"))]
             obj_pool_addr_order: false,
             #[cfg(not(feature = "safe-sandbox"))]
-            obj_pool_refill_start: 0,
+            obj_pool_refill_start: [0; OBJ_POOL_BUCKETS],
             #[cfg(not(feature = "safe-sandbox"))]
-            arr_pool_refill_start: 0,
+            arr_pool_refill_start: [0; ARR_POOL_CLASSES],
             #[cfg(not(feature = "safe-sandbox"))]
             pool_refill_prefixes_sorted: false,
             #[cfg(not(feature = "safe-sandbox"))]
-            arr_pool: Vec::new(),
+            arr_pool: std::array::from_fn(|_| Vec::new()),
             #[cfg(not(feature = "safe-sandbox"))]
             byte_pool: std::array::from_fn(|_| Vec::new()),
             #[cfg(not(feature = "safe-sandbox"))]
@@ -10548,7 +10613,7 @@ impl Heap {
             #[cfg(not(feature = "safe-sandbox"))]
             key_pool_stats: [0; 3],
             #[cfg(not(feature = "safe-sandbox"))]
-            arr_pool_pops: 0,
+            arr_pool_pops: [0; ARR_POOL_CLASSES],
             #[cfg(not(feature = "safe-sandbox"))]
             obj_pool_refill: false,
             #[cfg(not(feature = "safe-sandbox"))]
@@ -10725,6 +10790,9 @@ impl Heap {
             }
         }
         self.atoms[w] |= 1 << (idx & 63);
+        if self.nursery {
+            self.gen[idx as usize] |= GEN_ATOM;
+        }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         self.pin_ascii_str_mirror(idx, false);
     }
@@ -11232,36 +11300,23 @@ impl Heap {
     }
 
     /// B196b: an element buffer for a small dense array being built —
-    /// recycled when the pool has one (cleared here; capacity retained),
-    /// fresh otherwise. Callers push up to `cap` elements.
+    /// recycled in O(1) from the matching power-of-two bucket when warm
+    /// (cleared here; capacity retained), fresh otherwise.
     #[inline]
     pub fn take_arr_buf(&mut self, cap: usize) -> Vec<Value> {
+        if cap == 0 {
+            return Vec::new();
+        }
         #[cfg(not(feature = "safe-sandbox"))]
         if cap <= ARR_POOL_MAX_CAP {
-            let len = self.arr_pool.len();
-            if len > 0 {
-                let start = len.saturating_sub(8);
-                let mut found = None;
-                for i in (start..len).rev() {
-                    if self.arr_pool[i].capacity() >= cap {
-                        found = Some(i);
-                        break;
-                    }
-                }
-                if let Some(pick) = found {
-                    let mut v = if pick == len - 1 {
-                        self.arr_pool.pop().unwrap()
-                    } else {
-                        self.arr_pool.swap_remove(pick)
-                    };
-                    self.arr_pool_pops += 1;
-                    v.clear();
-                    return v;
-                }
+            let cls = arr_pool_take_class(cap);
+            if let Some(mut v) = self.arr_pool[cls].pop() {
+                self.arr_pool_pops[cls] += 1;
+                v.clear();
+                debug_assert!(v.capacity() >= cap);
+                return v;
             }
-            if cap > 0 {
-                return Vec::with_capacity(cap.next_power_of_two().max(4));
-            }
+            return Vec::with_capacity(ARR_POOL_CAPS[cls]);
         }
         #[cfg(feature = "safe-sandbox")]
         if cap <= 32 {
@@ -11272,9 +11327,7 @@ impl Heap {
                 }
                 return v;
             }
-            if cap > 0 {
-                return Vec::with_capacity(cap.next_power_of_two().max(4));
-            }
+            return Vec::with_capacity(cap.next_power_of_two().max(4));
         }
         Vec::with_capacity(cap)
     }
@@ -11292,10 +11345,39 @@ impl Heap {
     }
 
     /// Push a single element onto dense array `idx`, taking a recycled buffer
-    /// from `arr_pool` when `items.capacity() == 0` so `const a = []; a.push(x)`
-    /// avoids a cold `mi_malloc` + `inline-gated` drop round-trip.
+    /// from `arr_pool` when `items` needs to grow within `ARR_POOL_MAX_CAP`
+    /// and returning the old buffer to its bucket, avoiding `mi_theap_realloc`.
     #[inline]
     pub(crate) fn array_push_val(&mut self, idx: u32, v: Value) -> Option<usize> {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if let HeapObj::Array(items) = &self.objs[idx as usize] {
+            let len = items.len();
+            let cap = items.capacity();
+            if len == cap && cap < ARR_POOL_MAX_CAP {
+                let want = if cap == 0 {
+                    ARR_POOL_CAPS[0]
+                } else {
+                    (cap * 2).min(ARR_POOL_MAX_CAP)
+                };
+                let mut fresh = self.take_arr_buf(want);
+                if let HeapObj::Array(items) = self.get_mut(idx) {
+                    if !items.is_empty() {
+                        fresh.extend_from_slice(items);
+                    }
+                    fresh.push(v);
+                    let new_len = fresh.len();
+                    let old = std::mem::replace(items, fresh);
+                    let old_cap = old.capacity();
+                    if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&old_cap)
+                        && obj_pool_enabled()
+                    {
+                        self.arr_pool[arr_pool_push_class(old_cap)].push(old);
+                    }
+                    return Some(new_len);
+                }
+            }
+        }
+        #[cfg(feature = "safe-sandbox")]
         if matches!(&self.objs[idx as usize], HeapObj::Array(items) if items.capacity() == 0) {
             let mut fresh = self.take_arr_buf(4);
             fresh.push(v);
@@ -11314,19 +11396,38 @@ impl Heap {
     }
 
     /// Push a slice of elements onto dense array `idx`, recycling from `arr_pool`
-    /// when `items.capacity() == 0` and `vals` is non-empty.
+    /// when growth stays within `ARR_POOL_MAX_CAP`.
     #[inline]
     pub(crate) fn array_push_slice(&mut self, idx: u32, vals: &[Value]) -> Option<usize> {
         #[cfg(not(feature = "safe-sandbox"))]
-        if !vals.is_empty()
-            && matches!(&self.objs[idx as usize], HeapObj::Array(items) if items.capacity() == 0)
-        {
-            let mut fresh = self.take_arr_buf(vals.len().max(4));
-            fresh.extend_from_slice(vals);
-            let n = fresh.len();
-            if let HeapObj::Array(items) = self.get_mut(idx) {
-                *items = fresh;
-                return Some(n);
+        if !vals.is_empty() {
+            if let HeapObj::Array(items) = &self.objs[idx as usize] {
+                let len = items.len();
+                let cap = items.capacity();
+                let need = len.saturating_add(vals.len());
+                if need > cap && need <= ARR_POOL_MAX_CAP {
+                    let want = if cap == 0 {
+                        need.max(ARR_POOL_CAPS[0])
+                    } else {
+                        need.max((cap * 2).min(ARR_POOL_MAX_CAP))
+                    };
+                    let mut fresh = self.take_arr_buf(want);
+                    if let HeapObj::Array(items) = self.get_mut(idx) {
+                        if !items.is_empty() {
+                            fresh.extend_from_slice(items);
+                        }
+                        fresh.extend_from_slice(vals);
+                        let n = fresh.len();
+                        let old = std::mem::replace(items, fresh);
+                        let old_cap = old.capacity();
+                        if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&old_cap)
+                            && obj_pool_enabled()
+                        {
+                            self.arr_pool[arr_pool_push_class(old_cap)].push(old);
+                        }
+                        return Some(n);
+                    }
+                }
             }
         }
         match self.get_mut(idx) {
@@ -11391,6 +11492,21 @@ impl Heap {
         drop(v);
     }
 
+    /// Record demand for a byte-pool size class when a caller allocated or used
+    /// a pooled buffer via `try_take_byte_buf_pooled` (e.g. a matching RegExp
+    /// replace) so subsequent minor sweeps retain buffers for that class.
+    #[cfg_attr(feature = "safe-sandbox", allow(dead_code))]
+    #[inline]
+    pub(crate) fn note_byte_buf_demand(&mut self, cap: usize) {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) {
+            let cls = byte_pool_push_class(cap);
+            self.byte_pool_asks[cls] += 1;
+        }
+        #[cfg(feature = "safe-sandbox")]
+        let _ = cap;
+    }
+
     /// B187 stage 2: allocate a FINALIZE-BORN literal with its values in the
     /// slab — one call fusing cell allocation, map construction and the
     /// ordinary slot allocation (whose bookkeeping, mirrors included, stays
@@ -11440,12 +11556,8 @@ impl Heap {
         // sweep has stocked it and REFIT it in place — same plan, same Arc,
         // no allocator round-trip and no refcount traffic on the hot path.
         #[cfg(not(feature = "safe-sandbox"))]
-        let boxed = match self.obj_pool.pop() {
+        let boxed = match self.pop_obj_shell_for_class(None) {
             Some(mut b) => {
-                self.obj_pool_pops += 1;
-                if self.oracle {
-                    self.obj_pool_stats[1] += 1;
-                }
                 // B258: only the thin path fills an attached slab cell in
                 // place; this path returns it first (a no-op for a stripped
                 // shell), so neither refit form below can drop a live cell.
@@ -11577,16 +11689,18 @@ impl Heap {
         // collection), so neither `shell` nor `reuse_base` can be stale.
         let wanted_owner = class
             .map(|c| std::ptr::from_ref(&self.val_slab[c as usize]).expose_provenance());
-        let mut shell = self.pop_obj_shell_for_owner(wanted_owner);
+        let mut shell = self.pop_obj_shell_for_class(class);
         // The pool is the last sweep's dead shells, long cold by the time a
         // literal pops one. Ask for the shell after next now, and for the
         // value cell of the next one, whose map that request brought in at
         // the previous pop.
-        let pooled = self.obj_pool.len();
+        let prefetch_bucket = class.map_or(OBJ_POOL_OTHER, |c| c as usize);
+        let pool = &self.obj_pool[prefetch_bucket];
+        let pooled = pool.len();
         if pooled >= 2 {
-            prefetch_line::<ObjMap>(&*self.obj_pool[pooled - 2]);
+            prefetch_line::<ObjMap>(&*pool[pooled - 2]);
         }
-        if let Some(next) = self.obj_pool.last() {
+        if let Some(next) = pool.last() {
             if let ValStore::Slab { base, .. } = &next.vals {
                 prefetch_line(std::ptr::with_exposed_provenance::<Value>(*base));
             }
@@ -11669,10 +11783,6 @@ impl Heap {
         };
         let boxed = match shell {
             Some(mut b) => {
-                self.obj_pool_pops += 1;
-                if self.oracle {
-                    self.obj_pool_stats[1] += 1;
-                }
                 // SAFETY: this function's contract.
                 unsafe { b.refit_finalized_no_stats(plan, store, shape, borrow) };
                 b
@@ -11781,84 +11891,6 @@ impl Heap {
         true
     }
 
-    /// Slot `idx`'s occupant is dead: recycle in place into `ready`,
-    /// `ready_cells`, or `ready_closures` if the matching pool wants more.
-    #[cfg(not(feature = "safe-sandbox"))]
-    #[inline(always)]
-    fn ready_recycle_any(
-        &mut self,
-        idx: u32,
-        empty: &'static StaticKeyPlan,
-        empty_borrow: bool,
-        obj_want: &mut usize,
-        cell_want: &mut usize,
-        clo_want: &mut usize,
-    ) -> bool {
-        let i = idx as usize;
-        match &mut self.objs[i] {
-            HeapObj::Object(m) if *obj_want > 0 => {
-                let slab = self.val_slab.as_ptr().expose_provenance();
-                let (base, owner) = match &m.vals {
-                    ValStore::Slab { base, owner_and_len } => {
-                        (*base, *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK)
-                    }
-                    ValStore::Vec(_) => return false,
-                };
-                let class = (owner - slab) / std::mem::size_of::<ValSlabClass>();
-                let r = &mut self.ready[class];
-                if r.buf.len() >= r.demand || !m.ready_reset(empty, empty_borrow) {
-                    return false;
-                }
-                r.buf.push(ReadyObj {
-                    map: std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance(),
-                    vals: base,
-                    idx,
-                });
-                #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror {
-                        shape: crate::shape::EMPTY,
-                        fid: FID_MIRROR_NONE,
-                        vals: base as u64,
-                    };
-                }
-                self.version_retire(idx);
-                self.gen[i] = GEN_YOUNG;
-                *obj_want -= 1;
-                true
-            }
-            HeapObj::Cell if *cell_want > 0 => {
-                self.cell_vals_mirror[i] = Value::UNDEFINED.bits();
-                self.ready_cells.buf.push(idx);
-                self.version_retire(idx);
-                self.gen[i] = GEN_YOUNG;
-                *cell_want -= 1;
-                true
-            }
-            HeapObj::Closure {
-                func,
-                upvalues,
-                this_val,
-            } if *clo_want > 0 && upvalues.is_inline() => {
-                upvalues.clear_inline();
-                *func = 0;
-                *this_val = Value::UNDEFINED;
-                #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
-                    self.this_mirror[i] = Value::UNDEFINED.bits();
-                    self.upvals_mirror[i] = 0;
-                }
-                self.ready_closures.buf.push(idx);
-                self.version_retire(idx);
-                self.gen[i] = GEN_YOUNG;
-                *clo_want -= 1;
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// After a minor's sweep: open the windows it filled.
     #[cfg(not(feature = "safe-sandbox"))]
     fn ready_recycle_end(&mut self) {
@@ -11947,31 +11979,67 @@ impl Heap {
         self.alloc_ctor_object_new(hint, class)
     }
 
-    /// Pop a shell from `obj_pool`, peeking the last 4 entries for a slab cell
-    /// owned by `wanted_owner` so mixed-size object workloads reuse attached
-    /// cells instead of stripping and reallocating.
+    /// Pop a shell from the exact `ValSlabClass` bucket when `class` is `Some`,
+    /// guaranteeing attached-cell reuse in O(1) without scanning or stripping.
+    /// Falls back to `OBJ_POOL_OTHER` (non-slab shells), then steals from the
+    /// largest non-empty bucket out of line to avoid a `Box<ObjMap>` malloc.
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
-    fn pop_obj_shell_for_owner(&mut self, wanted_owner: Option<usize>) -> Option<Box<ObjMap>> {
-        let len = self.obj_pool.len();
-        if len == 0 {
-            return None;
-        }
-        if let Some(wanted) = wanted_owner {
-            let start = len.saturating_sub(4);
-            for i in (start..len).rev() {
-                if let ValStore::Slab { owner_and_len, .. } = &self.obj_pool[i].vals {
-                    if (*owner_and_len & !VAL_SLAB_OWNER_LEN_MASK) == wanted {
-                        return Some(if i == len - 1 {
-                            self.obj_pool.pop().unwrap()
-                        } else {
-                            self.obj_pool.swap_remove(i)
-                        });
-                    }
+    fn pop_obj_shell_for_class(&mut self, class: Option<u8>) -> Option<Box<ObjMap>> {
+        if let Some(c) = class {
+            let b = c as usize;
+            if let Some(shell) = self.obj_pool[b].pop() {
+                self.obj_pool_pops[b] += 1;
+                if self.oracle {
+                    self.obj_pool_stats[1] += 1;
                 }
+                return Some(shell);
+            }
+            if let Some(shell) = self.obj_pool[OBJ_POOL_OTHER].pop() {
+                self.obj_pool_pops[OBJ_POOL_OTHER] += 1;
+                if self.oracle {
+                    self.obj_pool_stats[1] += 1;
+                }
+                return Some(shell);
+            }
+            return self.pop_obj_shell_steal(b);
+        }
+        if let Some(shell) = self.obj_pool[OBJ_POOL_OTHER].pop() {
+            self.obj_pool_pops[OBJ_POOL_OTHER] += 1;
+            if self.oracle {
+                self.obj_pool_stats[1] += 1;
+            }
+            return Some(shell);
+        }
+        self.pop_obj_shell_steal(OBJ_POOL_OTHER)
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
+    #[inline(never)]
+    fn pop_obj_shell_steal(&mut self, skip: usize) -> Option<Box<ObjMap>> {
+        let mut best_idx = OBJ_POOL_BUCKETS;
+        let mut best_len = 0usize;
+        for b in 0..VAL_SLAB_CLASS_COUNT {
+            if b == skip {
+                continue;
+            }
+            let len = self.obj_pool[b].len();
+            if len > best_len {
+                best_len = len;
+                best_idx = b;
             }
         }
-        self.obj_pool.pop()
+        if best_idx < OBJ_POOL_BUCKETS {
+            let shell = self.obj_pool[best_idx].pop()?;
+            self.obj_pool_pops[best_idx] += 1;
+            if self.oracle {
+                self.obj_pool_stats[1] += 1;
+            }
+            Some(shell)
+        } else {
+            None
+        }
     }
 
     /// Pop a pooled shell (if any) and acquire an empty `ValStore::Slab` cell
@@ -11980,7 +12048,7 @@ impl Heap {
     #[inline]
     fn take_shell_and_empty_slab(&mut self, sc: u8) -> (Option<Box<ObjMap>>, ValStore) {
         let owner_addr = std::ptr::from_mut(&mut self.val_slab[sc as usize]).expose_provenance();
-        let mut shell = self.pop_obj_shell_for_owner(Some(owner_addr));
+        let mut shell = self.pop_obj_shell_for_class(Some(sc));
         let mut reuse_base = None;
         if let Some(b) = shell.as_deref_mut() {
             if let ValStore::Slab {
@@ -12033,7 +12101,6 @@ impl Heap {
         let (shell, vals) = self.take_shell_and_empty_slab(sc);
         let boxed = match shell {
             Some(mut b) => {
-                self.obj_pool_pops += 1;
                 b.reset_for_ready(vals, class, empty);
                 b
             }
@@ -12054,10 +12121,6 @@ impl Heap {
                 let (shell, vals) = self.take_shell_and_empty_slab(sc);
                 let boxed = match shell {
                     Some(mut b) => {
-                        self.obj_pool_pops += 1;
-                        if self.oracle {
-                            self.obj_pool_stats[1] += 1;
-                        }
                         *b = ObjMap {
                             keys: PropKeys::planned(plan),
                             vals,
@@ -12074,12 +12137,8 @@ impl Heap {
                 return self.alloc_object_settled_thin(boxed, crate::shape::EMPTY);
             }
         }
-        let boxed = match self.obj_pool.pop() {
+        let boxed = match self.pop_obj_shell_for_class(None) {
             Some(mut b) => {
-                self.obj_pool_pops += 1;
-                if self.oracle {
-                    self.obj_pool_stats[1] += 1;
-                }
                 b.vals.strip_slab();
                 *b = ObjMap::with_static_key_plan(plan);
                 b
@@ -13593,6 +13652,11 @@ impl Heap {
         self.nursery = on;
         if on && self.gen.len() != self.objs.len() {
             self.gen = vec![GEN_OLD; self.objs.len()];
+            for (idx, g) in self.gen.iter_mut().enumerate() {
+                if self.atoms.get(idx >> 6).is_some_and(|w| (w >> (idx & 63)) & 1 != 0) {
+                    *g |= GEN_ATOM;
+                }
+            }
         }
         self.recache_gen_raw();
         self.invalidate_nonyoung_cache();
@@ -13695,8 +13759,9 @@ impl Heap {
         #[cfg(not(feature = "safe-sandbox"))]
         self.ready_abandon();
         for &i in &self.young {
-            self.gen[i as usize] =
-                (self.gen[i as usize] & (GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY)) | GEN_OLD;
+            self.gen[i as usize] = (self.gen[i as usize]
+                & (GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY | GEN_ATOM))
+                | GEN_OLD;
         }
         self.young.clear();
         self.invalidate_nonyoung_cache();
@@ -13715,8 +13780,12 @@ impl Heap {
         // enabled scope, the true -> false close deliberately preserves the
         // pre-sweep boundary recorded here.
         if on || !self.obj_pool_refill {
-            self.obj_pool_refill_start = self.obj_pool.len();
-            self.arr_pool_refill_start = self.arr_pool.len();
+            for b in 0..OBJ_POOL_BUCKETS {
+                self.obj_pool_refill_start[b] = self.obj_pool[b].len();
+            }
+            for cls in 0..ARR_POOL_CLASSES {
+                self.arr_pool_refill_start[cls] = self.arr_pool[cls].len();
+            }
             self.pool_refill_prefixes_sorted = self.obj_pool_addr_order;
         }
         self.obj_pool_refill = on;
@@ -13760,8 +13829,14 @@ impl Heap {
         #[cfg(not(feature = "safe-sandbox"))]
         let empty_borrow = crate::bytecode::plan_borrow_enabled();
         #[cfg(not(feature = "safe-sandbox"))]
-        let mut ready_obj_want: usize = if recycle.is_some() {
-            self.ready.iter().map(|r| r.demand).sum()
+        let mut ready_obj_mask: u8 = if recycle.is_some() {
+            let mut m = 0u8;
+            for c in 0..VAL_SLAB_CLASS_COUNT {
+                if self.ready[c].demand > 0 {
+                    m |= 1u8 << c;
+                }
+            }
+            m
         } else {
             0
         };
@@ -13782,8 +13857,13 @@ impl Heap {
         #[cfg(not(feature = "safe-sandbox"))]
         let mut kept = 0;
         #[cfg(not(feature = "safe-sandbox"))]
-        let mut want_ready =
-            recycle.is_some() && ready_cap > 0 && (ready_obj_want | ready_cell_want | ready_clo_want) != 0;
+        let pool_ok = self.obj_pool_refill && obj_pool_enabled();
+        #[cfg(not(feature = "safe-sandbox"))]
+        let slab_base = self.val_slab.as_ptr().expose_provenance();
+        #[cfg(not(feature = "safe-sandbox"))]
+        let nursery = self.nursery;
+        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+        let mut swept_any_array = false;
         self.free.reserve(log.len());
         let n_objs = self.len();
         assert!(marks.len() >= n_objs && self.objs.len() >= n_objs && self.gen.len() >= n_objs);
@@ -13849,38 +13929,55 @@ impl Heap {
             let alive = marks[i];
             if !alive {
                 #[cfg(not(feature = "safe-sandbox"))]
-                if want_ready {
-                    if let Some(empty) = recycle {
-                        if self.ready_recycle_any(
-                            idx,
-                            empty,
-                            empty_borrow,
-                            &mut ready_obj_want,
-                            &mut ready_cell_want,
-                            &mut ready_clo_want,
-                        ) {
-                            log[kept] = idx;
-                            kept += 1;
-                            swept += 1;
-                            want_ready = kept < ready_cap
-                                && (ready_obj_want | ready_cell_want | ready_clo_want) != 0;
-                            continue;
-                        }
+                {
+                    if kept >= ready_cap {
+                        ready_obj_mask = 0;
+                        ready_cell_want = 0;
+                        ready_clo_want = 0;
                     }
+                    let res = self.sweep_dead_young_slot(
+                        idx,
+                        accounting,
+                        pool_ok,
+                        nursery,
+                        slab_base,
+                        recycle,
+                        empty_borrow,
+                        &mut ready_obj_mask,
+                        &mut ready_cell_want,
+                        &mut ready_clo_want,
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        &mut swept_any_array,
+                    );
+                    if res == 2 {
+                        log[kept] = idx;
+                        kept += 1;
+                    } else if res == 1 {
+                        swept_class = true;
+                    }
+                    swept += 1;
                 }
-                if self.free_slot_inner_opts(idx, accounting) {
-                    swept_class = true;
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    if self.free_slot_inner_opts(idx, accounting, false) {
+                        swept_class = true;
+                    }
+                    swept += 1;
                 }
-                swept += 1;
             } else {
-                // Promote: OLD, keeping only the sticky scan, leaf, weak-key, and
-                // str-pinned bits — a stale GEN_VLOG must not survive promotion (W10).
+                // Promote: OLD, keeping only the sticky scan, leaf, weak-key,
+                // str-pinned, and atom bits — a stale GEN_VLOG must not survive promotion (W10).
                 #[cfg(not(feature = "safe-sandbox"))]
                 let g = unsafe { self.gen.get_unchecked_mut(i) };
                 #[cfg(feature = "safe-sandbox")]
                 let g = &mut self.gen[i];
-                *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY)) | GEN_OLD;
+                *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY | GEN_ATOM))
+                    | GEN_OLD;
             }
+        }
+        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+        if swept_any_array {
+            self.dirty_array_snapshots();
         }
         #[cfg(not(feature = "safe-sandbox"))]
         {
@@ -14381,14 +14478,21 @@ impl Heap {
                             .iter()
                             .map(|c| c.resident_bytes())
                             .sum::<usize>()
-                        + self.obj_pool.len() * std::mem::size_of::<ObjMap>()
-                        + vec_capacity_bytes(&self.obj_pool)
+                        + self
+                            .obj_pool
+                            .iter()
+                            .map(|b| b.len() * std::mem::size_of::<ObjMap>() + vec_capacity_bytes(b))
+                            .sum::<usize>()
                         + self
                             .arr_pool
                             .iter()
-                            .map(|v| v.capacity() * std::mem::size_of::<Value>())
+                            .map(|b| {
+                                b.iter()
+                                    .map(|v| v.capacity() * std::mem::size_of::<Value>())
+                                    .sum::<usize>()
+                                    + vec_capacity_bytes(b)
+                            })
                             .sum::<usize>()
-                        + vec_capacity_bytes(&self.arr_pool)
                         + self
                             .upval_pool
                             .iter()
@@ -14516,17 +14620,399 @@ impl Heap {
         }
     }
 
+    /// Out-of-line cleanup for a dead string that carries either a pinned ASCII
+    /// mirror (`GEN_STR_PINNED`) or an atom table bit (`GEN_ATOM`).
+    #[cold]
+    #[inline(never)]
+    fn clear_str_pin_and_atom(&mut self, idx: u32, g: u8) {
+        #[cfg(feature = "jit")]
+        if (g & GEN_STR_PINNED) != 0 {
+            let i = idx as usize;
+            self.this_mirror[i] = Value::UNDEFINED.bits();
+            self.upvals_mirror[i] = 0;
+        }
+        if (g & GEN_ATOM) != 0 {
+            self.clear_atom(idx);
+        }
+    }
+
+    /// Single-dispatch dead-young-slot reclamation used by `sweep_young_classes`.
+    /// Returns `2` if recycled in-place into a `ready` buffer, `1` if a freed
+    /// `HeapObj::Class`, or `0` otherwise.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_dead_young_slot(
+        &mut self,
+        idx: u32,
+        accounting: bool,
+        pool_ok: bool,
+        nursery: bool,
+        slab_base: usize,
+        recycle: Option<&'static StaticKeyPlan>,
+        empty_borrow: bool,
+        ready_obj_mask: &mut u8,
+        ready_cell_want: &mut usize,
+        ready_clo_want: &mut usize,
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))] swept_any_array: &mut bool,
+    ) -> u8 {
+        let i = idx as usize;
+        match &mut self.objs[i] {
+            HeapObj::Object(m) => {
+                if *ready_obj_mask != 0 {
+                    if let Some(empty) = recycle {
+                        if let ValStore::Slab {
+                            base,
+                            owner_and_len,
+                        } = &m.vals
+                        {
+                            let base = *base;
+                            let owner = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
+                            let class = (owner - slab_base) / std::mem::size_of::<ValSlabClass>();
+                            if (*ready_obj_mask & (1u8 << class)) != 0
+                                && m.ready_reset(empty, empty_borrow)
+                            {
+                                let map_ptr =
+                                    std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance();
+                                let r = &mut self.ready[class];
+                                r.buf.push(ReadyObj {
+                                    map: map_ptr,
+                                    vals: base,
+                                    idx,
+                                });
+                                if r.buf.len() >= r.demand {
+                                    *ready_obj_mask &= !(1u8 << class);
+                                }
+                                #[cfg(feature = "jit")]
+                                {
+                                    self.hot_mirror[i] = HotMirror {
+                                        shape: crate::shape::EMPTY,
+                                        fid: FID_MIRROR_NONE,
+                                        vals: base as u64,
+                                    };
+                                }
+                                self.version_retire(idx);
+                                unsafe {
+                                    *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                                }
+                                return 2;
+                            }
+                        }
+                    }
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                #[cfg(feature = "jit")]
+                let was_settled = self.hot_mirror[i].shape != crate::shape::DICT;
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                // SAFETY: move `Box<ObjMap>` out by bitwise read and immediately
+                // overwrite the slot with a Drop-free tombstone.
+                let mut m: Box<ObjMap> = unsafe {
+                    let HeapObj::Object(m_ref) = self.objs.get_unchecked(i) else {
+                        std::hint::unreachable_unchecked()
+                    };
+                    let moved = std::ptr::read(m_ref);
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                    moved
+                };
+                #[cfg(not(feature = "jit"))]
+                let was_settled = m.shape() != crate::shape::DICT;
+                if pool_ok && was_settled && matches!(m.keys, PropKeys::Planned { .. }) {
+                    match &m.vals {
+                        ValStore::Slab { owner_and_len, .. } => {
+                            let bucket = if self.shell_cell {
+                                let owner = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
+                                (owner - slab_base) / std::mem::size_of::<ValSlabClass>()
+                            } else {
+                                m.vals.strip_slab();
+                                OBJ_POOL_OTHER
+                            };
+                            if self.oracle {
+                                self.obj_pool_stats[0] += 1;
+                            }
+                            self.obj_pool[bucket].push(m);
+                            self.free_slot_tail_reserved(idx, nursery);
+                            return 0;
+                        }
+                        ValStore::Vec(v) if v.capacity() == 0 => {
+                            if self.oracle {
+                                self.obj_pool_stats[0] += 1;
+                            }
+                            self.obj_pool[OBJ_POOL_OTHER].push(m);
+                            self.free_slot_tail_reserved(idx, nursery);
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                }
+                self.free_slot_object_unpooled(m);
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Closure {
+                func,
+                upvalues,
+                this_val,
+            } => {
+                let inline = upvalues.is_inline();
+                if *ready_clo_want > 0 && inline {
+                    upvalues.clear_inline();
+                    *func = 0;
+                    *this_val = Value::UNDEFINED;
+                    #[cfg(feature = "jit")]
+                    {
+                        self.hot_mirror[i] = HotMirror::CLEAR;
+                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                        self.upvals_mirror[i] = 0;
+                    }
+                    self.ready_closures.buf.push(idx);
+                    self.version_retire(idx);
+                    unsafe {
+                        *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                    }
+                    *ready_clo_want -= 1;
+                    return 2;
+                }
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                    self.this_mirror[i] = Value::UNDEFINED.bits();
+                    self.upvals_mirror[i] = 0;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                if inline {
+                    // SAFETY: inline closure has no Drop payload; overwrite with tombstone.
+                    unsafe {
+                        std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                    }
+                } else {
+                    let HeapObj::Closure {
+                        upvalues: Upvals::Heap(upvalues),
+                        ..
+                    } = std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
+                    else {
+                        unreachable!()
+                    };
+                    if pool_ok && upvalues.capacity() <= UPVAL_POOL_MAX_CAP {
+                        self.upval_pool.push(upvalues);
+                    } else {
+                        drop(upvalues);
+                    }
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Array(_) => {
+                #[cfg(feature = "jit")]
+                debug_assert_eq!(self.hot_mirror[i], HotMirror::CLEAR);
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                {
+                    *swept_any_array = true;
+                    self.arr_mirror[i] = [0, 0];
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: move `Vec<Value>` out by bitwise read and immediately
+                // overwrite the slot with a Drop-free tombstone.
+                let v: Vec<Value> = unsafe {
+                    let HeapObj::Array(v_ref) = self.objs.get_unchecked(i) else {
+                        std::hint::unreachable_unchecked()
+                    };
+                    let moved = std::ptr::read(v_ref);
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                    moved
+                };
+                let cap = v.capacity();
+                if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap) {
+                    self.arr_pool[arr_pool_push_class(cap)].push(v);
+                } else if cap > 0 {
+                    self.drop_or_ship_arr_buf(v);
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Cell => {
+                self.cell_vals_mirror[i] = Value::UNDEFINED.bits();
+                if *ready_cell_want > 0 {
+                    self.ready_cells.buf.push(idx);
+                    self.version_retire(idx);
+                    unsafe {
+                        *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                    }
+                    *ready_cell_want -= 1;
+                    return 2;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: `Cell` is payload-free.
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+            HeapObj::Str(js) if js.is_inline() && js.marks.get().is_none() => {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if nursery {
+                    let g = unsafe { *self.gen.get_unchecked(i) };
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
+                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                        self.upvals_mirror[i] = 0;
+                    }
+                    self.clear_atom(idx);
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: inline `Str` with `marks.is_none()` has no Drop payload.
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Str(js)
+                if pool_ok
+                    && {
+                        let cap = js.byte_capacity();
+                        (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) && {
+                            let cls = byte_pool_push_class(cap);
+                            self.byte_pool_want[cls] || self.byte_pool_asks[cls] != 0
+                        }
+                    } =>
+            {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if nursery {
+                    let g = unsafe { *self.gen.get_unchecked(i) };
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
+                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                        self.upvals_mirror[i] = 0;
+                    }
+                    self.clear_atom(idx);
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: move `JsStr` out by bitwise read and overwrite with tombstone.
+                let js: JsStr = unsafe {
+                    let HeapObj::Str(js_ref) = self.objs.get_unchecked(i) else {
+                        std::hint::unreachable_unchecked()
+                    };
+                    let moved = std::ptr::read(js_ref);
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                    moved
+                };
+                let buf = js.into_byte_buf();
+                let cls = byte_pool_push_class(buf.capacity());
+                self.byte_pool[cls].push(buf);
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Promise {
+                reactions: Reactions::None | Reactions::One(_),
+                ..
+            }
+            | HeapObj::BoundResolver { .. }
+            | HeapObj::CombinatorResolver { .. }
+            | HeapObj::Func(_)
+            | HeapObj::Cons { .. }
+            | HeapObj::Native(_)
+            | HeapObj::Date(_)
+            | HeapObj::BigInt(_)
+            | HeapObj::Boxed { .. } => {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Bound { args, .. } if args.capacity() == 0 => {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Iterator { items, .. } if items.capacity() == 0 => {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            _ => u8::from(self.free_slot_cold(idx, accounting)),
+        }
+    }
+
     /// Single-match fast-path reclamation; returns `true` iff the freed slot
     /// held a `HeapObj::Class`. Uncommon variants and large/couriered buffers
     /// branch out of line to [`Self::free_slot_cold`].
     #[inline(always)]
     fn free_slot_inner(&mut self, idx: u32) -> bool {
         let accounting = self.payload_accounting.get();
-        self.free_slot_inner_opts(idx, accounting)
+        #[cfg(not(feature = "safe-sandbox"))]
+        let pool_ok = self.obj_pool_refill && obj_pool_enabled();
+        #[cfg(feature = "safe-sandbox")]
+        let pool_ok = false;
+        self.free_slot_inner_opts(idx, accounting, pool_ok)
     }
 
     #[inline(always)]
-    fn free_slot_inner_opts(&mut self, idx: u32, accounting: bool) -> bool {
+    fn free_slot_inner_opts(&mut self, idx: u32, accounting: bool, pool_ok: bool) -> bool {
+        #[cfg(feature = "safe-sandbox")]
+        let _ = pool_ok;
         let i = idx as usize;
         match &self.objs[i] {
             HeapObj::Cell => {
@@ -14564,10 +15050,7 @@ impl Heap {
                     #[cfg(not(feature = "safe-sandbox"))]
                     {
                         let cap = upvalues.capacity();
-                        if self.obj_pool_refill
-                            && obj_pool_enabled()
-                            && cap <= UPVAL_POOL_MAX_CAP
-                        {
+                        if pool_ok && cap <= UPVAL_POOL_MAX_CAP {
                             self.upval_pool.push(upvalues);
                         } else {
                             drop(upvalues);
@@ -14598,11 +15081,8 @@ impl Heap {
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
                     let cap = v.capacity();
-                    if self.obj_pool_refill
-                        && obj_pool_enabled()
-                        && (1..=ARR_POOL_MAX_CAP).contains(&cap)
-                    {
-                        self.arr_pool.push(v);
+                    if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap) {
+                        self.arr_pool[arr_pool_push_class(cap)].push(v);
                         self.free_slot_tail(idx);
                         return false;
                     }
@@ -14635,29 +15115,33 @@ impl Heap {
                 #[cfg(feature = "jit")]
                 {
                     self.hot_mirror[i] = HotMirror::CLEAR;
-                    let pinned = if self.nursery {
-                        (self.gen[i] & GEN_STR_PINNED) != 0
-                    } else {
-                        self.upvals_mirror[i] != 0
-                    };
-                    debug_assert_eq!(pinned, self.upvals_mirror[i] != 0);
-                    if pinned {
+                }
+                if self.nursery {
+                    let g = self.gen[i];
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
                         self.this_mirror[i] = Value::UNDEFINED.bits();
                         self.upvals_mirror[i] = 0;
                     }
+                    self.clear_atom(idx);
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
                 }
-                self.clear_atom(idx);
                 std::mem::forget(std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN)));
                 self.free_slot_tail(idx);
                 false
             }
             #[cfg(not(feature = "safe-sandbox"))]
             HeapObj::Str(js)
-                if self.obj_pool_refill
-                    && obj_pool_enabled()
+                if pool_ok
                     && {
                         let cap = js.byte_capacity();
                         (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) && {
@@ -14669,21 +15153,26 @@ impl Heap {
                 #[cfg(feature = "jit")]
                 {
                     self.hot_mirror[i] = HotMirror::CLEAR;
-                    let pinned = if self.nursery {
-                        (self.gen[i] & GEN_STR_PINNED) != 0
-                    } else {
-                        self.upvals_mirror[i] != 0
-                    };
-                    debug_assert_eq!(pinned, self.upvals_mirror[i] != 0);
-                    if pinned {
+                }
+                if self.nursery {
+                    let g = self.gen[i];
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
                         self.this_mirror[i] = Value::UNDEFINED.bits();
                         self.upvals_mirror[i] = 0;
                     }
+                    self.clear_atom(idx);
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
                 }
-                self.clear_atom(idx);
                 let HeapObj::Str(js) =
                     std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
                 else {
@@ -14744,7 +15233,7 @@ impl Heap {
             }
             #[cfg(not(feature = "safe-sandbox"))]
             HeapObj::Object(_) => {
-                self.free_slot_object(idx, accounting);
+                self.free_slot_object(idx, accounting, pool_ok);
                 false
             }
             #[cfg(feature = "safe-sandbox")]
@@ -14815,8 +15304,40 @@ impl Heap {
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
     #[inline(never)]
-    fn free_slot_object(&mut self, idx: u32, accounting: bool) {
+    fn free_slot_object_unpooled(&mut self, mut m: Box<ObjMap>) {
+        m.vals.strip_slab();
+        if self.key_pool_used && key_pool_enabled() && self.key_pool.len() < KEY_POOL_MAX {
+            if let PropKeys::Owned(v) = &mut m.keys {
+                for k in v.drain(..) {
+                    if self.key_pool.len() >= KEY_POOL_MAX {
+                        break;
+                    }
+                    if (1..=KEY_POOL_MAX_CAP).contains(&k.capacity()) {
+                        if self.oracle {
+                            self.key_pool_stats[2] += 1;
+                        }
+                        self.key_pool.push(k);
+                    }
+                }
+                m.key_bytes = 0;
+            }
+        }
+        if gc_courier::active() {
+            if self.oracle {
+                self.courier_stats[1] += 1;
+                self.courier_stats[2] += std::mem::size_of::<ObjMap>() as u64;
+            }
+            self.courier_batch.push(gc_courier::Item::Obj(m));
+        } else {
+            drop(m);
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(never)]
+    fn free_slot_object(&mut self, idx: u32, accounting: bool, pool_ok: bool) {
         let i = idx as usize;
         #[cfg(feature = "jit")]
         let was_settled = self.hot_mirror[i].shape != crate::shape::DICT;
@@ -14834,47 +15355,36 @@ impl Heap {
         };
         #[cfg(not(feature = "jit"))]
         let was_settled = m.shape() != crate::shape::DICT;
-        let pooled = self.obj_pool_refill
-            && was_settled
-            && matches!(m.keys, PropKeys::Planned { .. })
-            && match &m.vals {
-                ValStore::Slab { .. } => true,
-                ValStore::Vec(v) => v.capacity() == 0,
-            }
-            && obj_pool_enabled();
-        if !(pooled && self.shell_cell) {
-            m.vals.strip_slab();
-        }
-        if self.key_pool_used && key_pool_enabled() && self.key_pool.len() < KEY_POOL_MAX {
-            if let PropKeys::Owned(v) = &mut m.keys {
-                for k in v.drain(..) {
-                    if self.key_pool.len() >= KEY_POOL_MAX {
-                        break;
+        if pool_ok && was_settled && matches!(m.keys, PropKeys::Planned { .. }) {
+            match &m.vals {
+                ValStore::Slab { owner_and_len, .. } => {
+                    let bucket = if self.shell_cell {
+                        let slab = self.val_slab.as_ptr().expose_provenance();
+                        let owner = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
+                        (owner - slab) / std::mem::size_of::<ValSlabClass>()
+                    } else {
+                        m.vals.strip_slab();
+                        OBJ_POOL_OTHER
+                    };
+                    if self.oracle {
+                        self.obj_pool_stats[0] += 1;
                     }
-                    if (1..=KEY_POOL_MAX_CAP).contains(&k.capacity()) {
-                        if self.oracle {
-                            self.key_pool_stats[2] += 1;
-                        }
-                        self.key_pool.push(k);
-                    }
+                    self.obj_pool[bucket].push(m);
+                    self.free_slot_tail(idx);
+                    return;
                 }
-                m.key_bytes = 0;
+                ValStore::Vec(v) if v.capacity() == 0 => {
+                    if self.oracle {
+                        self.obj_pool_stats[0] += 1;
+                    }
+                    self.obj_pool[OBJ_POOL_OTHER].push(m);
+                    self.free_slot_tail(idx);
+                    return;
+                }
+                _ => {}
             }
         }
-        if pooled {
-            if self.oracle {
-                self.obj_pool_stats[0] += 1;
-            }
-            self.obj_pool.push(m);
-        } else if gc_courier::active() {
-            if self.oracle {
-                self.courier_stats[1] += 1;
-                self.courier_stats[2] += std::mem::size_of::<ObjMap>() as u64;
-            }
-            self.courier_batch.push(gc_courier::Item::Obj(m));
-        } else {
-            drop(m);
-        }
+        self.free_slot_object_unpooled(m);
         self.free_slot_tail(idx);
     }
 
@@ -14903,9 +15413,9 @@ impl Heap {
             let cap = vals.capacity();
             if self.obj_pool_refill
                 && obj_pool_enabled()
-                && (1..=ARR_POOL_MAX_CAP).contains(&cap)
+                && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap)
             {
-                self.arr_pool.push(vals);
+                self.arr_pool[arr_pool_push_class(cap)].push(vals);
                 self.free_slot_tail(idx);
                 return false;
             }
@@ -14924,16 +15434,18 @@ impl Heap {
         let is_class = matches!(&dead, HeapObj::Class(_));
         match &dead {
             HeapObj::Str(_) => {
-                self.clear_atom(idx);
-                #[cfg(feature = "jit")]
-                {
-                    let pinned = if self.nursery {
-                        (self.gen[i] & GEN_STR_PINNED) != 0
-                    } else {
-                        self.upvals_mirror[i] != 0
-                    };
-                    debug_assert_eq!(pinned, self.upvals_mirror[i] != 0);
-                    if pinned {
+                if self.nursery {
+                    let g = self.gen[i];
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    self.clear_atom(idx);
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
                         self.this_mirror[i] = Value::UNDEFINED.bits();
                         self.upvals_mirror[i] = 0;
                     }
@@ -15068,17 +15580,37 @@ impl Heap {
         self.free.push(idx);
     }
 
+    /// `free_slot_tail` for `sweep_young_classes`, where `self.free.reserve(log.len())`
+    /// has already guaranteed spare capacity for every reclaimed slot in the log.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    fn free_slot_tail_reserved(&mut self, idx: u32, nursery: bool) {
+        self.version_retire(idx);
+        if nursery {
+            // SAFETY: caller asserted `self.gen.len() >= n_objs > idx`.
+            unsafe {
+                *self.gen.get_unchecked_mut(idx as usize) = GEN_OLD;
+            }
+        }
+        debug_assert!(self.free.len() < self.free.capacity());
+        // SAFETY: `sweep_young_classes` reserved `log.len()` slots up front.
+        unsafe {
+            let len = self.free.len();
+            *self.free.as_mut_ptr().add(len) = idx;
+            self.free.set_len(len + 1);
+        }
+    }
+
     /// Ship the sweep's collected payloads to the courier (a no-op batch
     /// stays local). Called from the two collection-complete notes so the
     /// batch lifetime is exactly one sweep.
     #[inline]
     #[cfg_attr(feature = "safe-sandbox", allow(unused_variables))]
     fn courier_flush(&mut self, is_major: bool) {
-        // B187 stage 3: size the recycle pool to the just-ended window's
+        // B187 stage 3: size each recycle bucket to the just-ended window's
         // demand (doubled, so a ramping workload reaches whole-window reuse
-        // within a few sweeps; floored, so short phases don't thrash). The
-        // sweep that just ran refilled the pool uncapped; the excess rides
-        // this same courier batch.
+        // within a few sweeps; floored for active buckets while inactive ones
+        // decay to 0). The excess rides this same courier batch.
         #[cfg(not(feature = "safe-sandbox"))]
         {
             let address_sort = self.obj_pool_addr_order && obj_pool_sort_enabled();
@@ -15086,57 +15618,51 @@ impl Heap {
             let obj_refill_start = self.obj_pool_refill_start;
             let arr_refill_start = self.arr_pool_refill_start;
             let refill_prefix_sorted = self.pool_refill_prefixes_sorted;
-            // `len/2` bounds the decay at one halving per note: a major
-            // landing right after a minor sees pops≈0 (barely any allocs
-            // between their notes), and snapping to the floor there dumps
-            // the whole pool only for the next window to re-malloc it —
-            // measured +7.6% on allocation-survival, whose promotion rate
-            // makes that minor→major cadence the steady state.
-            let keep = self
-                .obj_pool_pops
-                .saturating_mul(2)
-                .max(if is_major {
-                    self.obj_pool.len() / 2
-                } else {
-                    self.obj_pool.len().min(16384)
-                })
-                .max(OBJ_POOL_FLOOR);
-            self.obj_pool_pops = 0;
-            while self.obj_pool.len() > keep {
-                let mut m = self.obj_pool.pop().expect("len checked");
-                // B258: the courier never sees a slab cell (the raw-base
-                // single-owner invariant); a shell that carried its cell into
-                // the pool hands it home before shipping.
-                m.vals.strip_slab();
-                if self.oracle {
-                    self.obj_pool_stats[2] += 1;
+            for b in 0..OBJ_POOL_BUCKETS {
+                let pops = self.obj_pool_pops[b];
+                self.obj_pool_pops[b] = 0;
+                let floor = if pops != 0 { OBJ_POOL_FLOOR / 2 } else { 0 };
+                let keep = pops
+                    .saturating_mul(2)
+                    .max(if is_major {
+                        self.obj_pool[b].len() / 2
+                    } else {
+                        self.obj_pool[b].len().min(16384)
+                    })
+                    .max(floor);
+                while self.obj_pool[b].len() > keep {
+                    let mut m = self.obj_pool[b].pop().expect("len checked");
+                    // B258: the courier never sees a slab cell (the raw-base
+                    // single-owner invariant); a shell that carried its cell into
+                    // the pool hands it home before shipping.
+                    m.vals.strip_slab();
+                    if self.oracle {
+                        self.obj_pool_stats[2] += 1;
+                    }
+                    self.courier_batch.push(gc_courier::Item::Obj(m));
                 }
-                self.courier_batch.push(gc_courier::Item::Obj(m));
-            }
-            // Address-sort what stays: consecutive pops then hand out
-            // ADJACENT boxes, so co-allocated objects (the survivors a
-            // retaining workload re-reads) sit packed the way fresh
-            // sequential mallocs would have packed them. This is what
-            // retires the survivor-fraction refill gate: the +8.7%
-            // mutator-side scatter on allocation-survival was that gate's
-            // whole reason to exist.
-            if is_major && address_sort {
-                let run = sort_recycle_pool_by_address(
-                    &mut self.obj_pool,
-                    obj_refill_start,
-                    refill_prefix_sorted,
-                    run_sort,
-                    |b| (&**b as *const ObjMap) as usize,
-                );
-                if self.oracle {
-                    self.obj_pool_sort_stats[(!run) as usize] += 1;
+                if is_major && address_sort && self.obj_pool[b].len() > 1 {
+                    let run = sort_recycle_pool_by_address(
+                        &mut self.obj_pool[b],
+                        obj_refill_start[b],
+                        refill_prefix_sorted,
+                        run_sort,
+                        |box_m| (&**box_m as *const ObjMap) as usize,
+                    );
+                    if self.oracle {
+                        self.obj_pool_sort_stats[(!run) as usize] += 1;
+                    }
                 }
             }
             // Each byte-pool size class is trimmed independently by its
             // window's asks; inactive classes decay cleanly toward 0.
             for cls in 0..BYTE_POOL_CLASSES {
                 let asks = self.byte_pool_asks[cls];
-                let floor = if asks != 0 { OBJ_POOL_FLOOR / 2 } else { 0 };
+                let floor = if asks != 0 {
+                    (OBJ_POOL_FLOOR / 2) >> cls.min(3)
+                } else {
+                    0
+                };
                 let keep = asks
                     .saturating_mul(2)
                     .max(self.byte_pool[cls].len() / 2)
@@ -15152,45 +15678,53 @@ impl Heap {
                 .max(OBJ_POOL_FLOOR);
             self.upval_pool_pops = 0;
             self.upval_pool.truncate(keep);
-            let keep = self
-                .arr_pool_pops
-                .saturating_mul(2)
-                .max(if is_major {
-                    self.arr_pool.len() / 2
-                } else {
-                    self.arr_pool.len().min(16384)
-                })
-                .max(OBJ_POOL_FLOOR);
-            self.arr_pool_pops = 0;
             let min = if self.courier_bulk {
                 0
             } else {
                 gc_courier::min_ship_bytes()
             };
-            while self.arr_pool.len() > keep {
-                let v = self.arr_pool.pop().expect("len checked");
-                let bytes = v.capacity() * std::mem::size_of::<Value>();
-                if bytes >= min {
-                    if self.oracle {
-                        self.courier_stats[1] += 1;
-                        self.courier_stats[2] += bytes as u64;
+            for cls in 0..ARR_POOL_CLASSES {
+                let pops = self.arr_pool_pops[cls];
+                self.arr_pool_pops[cls] = 0;
+                let floor = if pops != 0 {
+                    (OBJ_POOL_FLOOR / 2) >> cls.min(3)
+                } else {
+                    0
+                };
+                let minor_cap = 16384 >> cls.min(3);
+                let keep = pops
+                    .saturating_mul(2)
+                    .max(if is_major {
+                        self.arr_pool[cls].len() / 2
+                    } else {
+                        self.arr_pool[cls].len().min(minor_cap)
+                    })
+                    .max(floor);
+                while self.arr_pool[cls].len() > keep {
+                    let v = self.arr_pool[cls].pop().expect("len checked");
+                    let bytes = v.capacity() * std::mem::size_of::<Value>();
+                    if bytes >= min {
+                        if self.oracle {
+                            self.courier_stats[1] += 1;
+                            self.courier_stats[2] += bytes as u64;
+                        }
+                        self.courier_batch.push(gc_courier::Item::Arr(v));
+                    } else if self.oracle {
+                        self.courier_stats[3] += 1;
+                        self.courier_stats[4] += bytes as u64;
                     }
-                    self.courier_batch.push(gc_courier::Item::Arr(v));
-                } else if self.oracle {
-                    self.courier_stats[3] += 1;
-                    self.courier_stats[4] += bytes as u64;
                 }
-            }
-            if is_major && address_sort && arr_pool_sort_enabled() {
-                let run = sort_recycle_pool_by_address(
-                    &mut self.arr_pool,
-                    arr_refill_start,
-                    refill_prefix_sorted,
-                    run_sort,
-                    |v| v.as_ptr() as usize,
-                );
-                if self.oracle {
-                    self.obj_pool_sort_stats[2 + (!run) as usize] += 1;
+                if is_major && address_sort && arr_pool_sort_enabled() && self.arr_pool[cls].len() > 1 {
+                    let run = sort_recycle_pool_by_address(
+                        &mut self.arr_pool[cls],
+                        arr_refill_start[cls],
+                        refill_prefix_sorted,
+                        run_sort,
+                        |v| v.as_ptr() as usize,
+                    );
+                    if self.oracle {
+                        self.obj_pool_sort_stats[2 + (!run) as usize] += 1;
+                    }
                 }
             }
         }
@@ -15260,7 +15794,8 @@ impl Heap {
             // Keeping only GEN_SCAN also strips any stale GEN_VLOG (W10) —
             // the value-grain dedup bit must not outlive its vremset entry.
             for g in &mut self.gen {
-                *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY)) | GEN_OLD;
+                *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY | GEN_ATOM))
+                    | GEN_OLD;
             }
             self.remset.clear();
             self.vremset.clear();
@@ -15352,7 +15887,7 @@ impl Heap {
             self.has_typed_array = 1;
         }
         if self.nursery {
-            self.gen[idx as usize] &= !GEN_STR_PINNED;
+            self.gen[idx as usize] &= !(GEN_STR_PINNED | GEN_ATOM);
             if is_obj_leaf(&obj) {
                 self.gen[idx as usize] |= GEN_LEAF;
             } else {
@@ -15375,8 +15910,9 @@ impl Heap {
             HeapObj::Cell => {
                 self.cell_vals_mirror[idx as usize] = Value::UNDEFINED.bits();
             }
-            #[cfg(feature = "jit")]
             HeapObj::Str(_) => {
+                self.clear_atom(idx);
+                #[cfg(feature = "jit")]
                 if self.upvals_mirror[idx as usize] != 0 {
                     self.this_mirror[idx as usize] = Value::UNDEFINED.bits();
                     self.upvals_mirror[idx as usize] = 0;
@@ -15769,6 +16305,12 @@ impl Heap {
         idx
     }
 
+    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[inline]
+    pub(crate) fn alloc_str_settled_packed_ascii(&mut self, js: JsStr) -> u32 {
+        self.alloc_str_settled(js)
+    }
+
     /// `alloc_str` for an already-built `JsStr` (the WTF-8 creation sites):
     /// same interning of the empty / single-ASCII-char strings.
     pub fn alloc_js(&mut self, js: JsStr) -> u32 {
@@ -15846,14 +16388,26 @@ impl Heap {
     /// side holds lone surrogates.
     pub fn alloc_concat_str_ascii(&mut self, left: u32, tail: &[u8]) -> Option<u32> {
         debug_assert!(tail.is_ascii());
-        let js = match &self.objs[left as usize] {
-            HeapObj::Str(l) => l.with_ascii_affixes(&[], tail),
+        let total = match &self.objs[left as usize] {
+            HeapObj::Str(l) => l.bytes.len() + tail.len(),
             _ => return None,
         };
-        if js.units() == 0 {
+        if total == 0 {
             return Some(INTERN_EMPTY);
         }
-        Some(self.alloc(HeapObj::Str(js)))
+        let js = if total > STR_INLINE_CAP && total <= BYTE_POOL_MAX_CAP {
+            let buf = self.take_byte_buf(total);
+            let HeapObj::Str(l) = &self.objs[left as usize] else {
+                unreachable!()
+            };
+            l.with_ascii_affixes_in_buf(&[], tail, buf)
+        } else {
+            let HeapObj::Str(l) = &self.objs[left as usize] else {
+                unreachable!()
+            };
+            l.with_ascii_affixes(&[], tail)
+        };
+        Some(self.alloc_str_settled(js))
     }
 
     /// B212: serve a memoized `left + int` result, or None. A hit requires
@@ -16034,14 +16588,26 @@ impl Heap {
     /// See `alloc_concat_str_ascii` — the mirrored `head + right` order.
     pub fn alloc_concat_ascii_str(&mut self, head: &[u8], right: u32) -> Option<u32> {
         debug_assert!(head.is_ascii());
-        let js = match &self.objs[right as usize] {
-            HeapObj::Str(r) => r.with_ascii_affixes(head, &[]),
+        let total = match &self.objs[right as usize] {
+            HeapObj::Str(r) => head.len() + r.bytes.len(),
             _ => return None,
         };
-        if js.units() == 0 {
+        if total == 0 {
             return Some(INTERN_EMPTY);
         }
-        Some(self.alloc(HeapObj::Str(js)))
+        let js = if total > STR_INLINE_CAP && total <= BYTE_POOL_MAX_CAP {
+            let buf = self.take_byte_buf(total);
+            let HeapObj::Str(r) = &self.objs[right as usize] else {
+                unreachable!()
+            };
+            r.with_ascii_affixes_in_buf(head, &[], buf)
+        } else {
+            let HeapObj::Str(r) = &self.objs[right as usize] else {
+                unreachable!()
+            };
+            r.with_ascii_affixes(head, &[])
+        };
+        Some(self.alloc_str_settled(js))
     }
 
     /// Is this heap object a string — flat `Str` or rope `Cons`?
@@ -18579,9 +19145,9 @@ impl Drop for Heap {
         #[cfg(not(feature = "safe-sandbox"))]
         if self.oracle {
             let [pushed, popped, trimmed] = self.obj_pool_stats;
+            let obj_resident: usize = self.obj_pool.iter().map(Vec::len).sum();
             eprintln!(
-                "[objpool] pushed={pushed} popped={popped} trimmed={trimmed} resident={}",
-                self.obj_pool.len()
+                "[objpool] pushed={pushed} popped={popped} trimmed={trimmed} resident={obj_resident}"
             );
             let [obj_run, obj_full, arr_run, arr_full] = self.obj_pool_sort_stats;
             eprintln!(

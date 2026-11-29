@@ -199,12 +199,18 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     /// Point `k` at dense position `p`, allocating the page if needed. `k` must
     /// not already have an entry — callers either just pushed it or are fixing up
     /// the entry that `swap_remove` moved (whose page slot is already counted).
+    #[cold]
+    #[inline(never)]
+    fn flat_grow(&mut self, at: usize) {
+        self.flat.resize(at + 1, EMPTY);
+    }
+
     #[inline]
     fn set_pos(&mut self, k: u32, p: u32) {
         if FLAT {
             let at = k as usize;
             if at >= self.flat.len() {
-                self.flat.resize(at + 1, EMPTY);
+                self.flat_grow(at);
             }
             self.flat[at] = p;
             return;

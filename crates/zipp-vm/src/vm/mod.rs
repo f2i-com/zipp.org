@@ -4644,6 +4644,10 @@ pub struct Vm<'p> {
     /// to versions and two slot addresses (`construct::ArrayIterWitness`).
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
     array_iter_witness: std::cell::Cell<construct::ArrayIterWitness>,
+    /// 4-entry memo of 1-hop Array-subclass prototypes (e.g. `NodeList.prototype`,
+    /// `HTMLCollection.prototype`) proven to inherit `arr_proto` with no own
+    /// `@@iterator`: `(first_proto_idx, first_proto_ver, holder_idx)`.
+    array_subproto_iter_memo: [std::cell::Cell<(u32, u32, u32)>; 4],
     /// The slots of `exec` and `test` in %RegExp.prototype%'s map where
     /// `Vm::regexp_proto_pos` last found them, rechecked by key on every use.
     regexp_proto_slots: [std::cell::Cell<u32>; 2],

@@ -2027,7 +2027,10 @@ impl<'p> Vm<'p> {
                     1 => self.get_index(Value::heap(coll), Value::num(index as f64))?,
                     _ => {
                         let e = self.get_index(Value::heap(coll), Value::num(index as f64))?;
-                        self.alloc_array_current_realm(vec![Value::num(index as f64), e])
+                        let mut pair = self.heap.take_arr_buf(2);
+                        pair.push(Value::num(index as f64));
+                        pair.push(e);
+                        self.alloc_array_current_realm(pair)
                     }
                 };
                 index += 1;
@@ -2099,7 +2102,12 @@ impl<'p> Vm<'p> {
                         let yielded = match kind {
                             0 => k,
                             1 => v,
-                            _ => self.alloc_array_current_realm(vec![k, v]),
+                            _ => {
+                                let mut pair = self.heap.take_arr_buf(2);
+                                pair.push(k);
+                                pair.push(v);
+                                self.alloc_array_current_realm(pair)
+                            }
                         };
                         result = (yielded, false);
                         break;

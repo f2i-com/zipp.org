@@ -3310,40 +3310,40 @@ fn do_wide_mask_passes(
 
 /// A `try` or a `finally` bracket whose body compiled code runs with no
 /// handler pushed.
-struct LazyTry {
-    push: usize,
+pub(crate) struct LazyTry {
+    pub(crate) push: usize,
     /// The last pop; `pops` holds every one (all skipped).
-    pop: usize,
-    pops: Vec<usize>,
+    pub(crate) pop: usize,
+    pub(crate) pops: Vec<usize>,
     /// A `finally` bracket's target and completion registers.
-    finally: Option<(u32, u16, u16)>,
+    pub(crate) finally: Option<(u32, u16, u16)>,
     /// The pushes the exit stub makes, outermost first, each with whether it
     /// is a `finally` bracket's (`jit_push_finally`) or a catch's
     /// (`jit_push_catch`): the lazy brackets this one is nested in, whose
     /// bodies are left with its own, then its own.
-    chain: Vec<(u64, bool)>,
+    pub(crate) chain: Vec<(u64, bool)>,
 }
 
 /// The lazy brackets of a body, and where compiled code may run with a
 /// handler on its frame.
-struct LazyPlan {
-    tries: Vec<LazyTry>,
+pub(crate) struct LazyPlan {
+    pub(crate) tries: Vec<LazyTry>,
     /// Per ip: in the body of a bracket that keeps its push, so the frame may
     /// hold a handler there (empty when uniform — see `pushed_default`).
     pushed: Vec<bool>,
     pushed_default: bool,
     /// Every bracket, lazy or not, in push order; empty when not analysed.
-    brackets: Vec<PlanBracket>,
+    pub(crate) brackets: Vec<PlanBracket>,
 }
 
 /// A bracket as `LazyPlan::jump_route` walks them.
-struct PlanBracket {
-    push: usize,
-    pop: usize,
-    finally: Option<(u32, u16, u16)>,
+pub(crate) struct PlanBracket {
+    pub(crate) push: usize,
+    pub(crate) pop: usize,
+    pub(crate) finally: Option<(u32, u16, u16)>,
     /// A `finally` bracket's closing `EndFinally`.
     end: Option<usize>,
-    lazy: bool,
+    pub(crate) lazy: bool,
 }
 
 /// Where a `break`/`continue` routing goes next (`LazyPlan::jump_route`).
@@ -3369,7 +3369,7 @@ impl LazyPlan {
         }
     }
 
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         LazyPlan {
             tries: Vec::new(),
             pushed: Vec::new(),
@@ -3379,7 +3379,7 @@ impl LazyPlan {
     }
 
     #[inline]
-    fn is_pushed(&self, ip: usize) -> bool {
+    pub(crate) fn is_pushed(&self, ip: usize) -> bool {
         self.pushed.get(ip).copied().unwrap_or(self.pushed_default)
     }
 
@@ -3482,10 +3482,40 @@ pub(crate) fn lazy_frame_free(proto: &crate::bytecode::FuncProto) -> bool {
     brackets != 0 && lazy_tries(&proto.code).tries.len() == brackets
 }
 
+/// Whether `proto`'s Tier O body may run with no frame of its own: every
+/// bracket is lazy under whole-function-entry Tier O rules (`lazy_tries_opt`,
+/// allowing internal loop back-edges inside single-pop brackets since Tier O
+/// has no mid-function OSR entry), and `IterClose`/`IterCloseQuiet`/
+/// `IterToArray` stay allowed because their helpers never inspect `vm.frames`.
+pub(crate) fn lazy_frame_free_opt(proto: &crate::bytecode::FuncProto) -> bool {
+    if proto.is_generator
+        || proto.is_async
+        || has_py_ops(&proto.code)
+        || !lazy_try_enabled()
+        || !lazy_nest_enabled()
+        || !lazy_frame_free_enabled()
+    {
+        return false;
+    }
+    let mut brackets = 0;
+    for i in proto.code.iter() {
+        match i {
+            Instr::PushHandler { .. } | Instr::PushFinally { .. } => brackets += 1,
+            Instr::JumpFinally { .. } if !lazy_jump_enabled() => return false,
+            Instr::TailCall { .. }
+            | Instr::IterDelegate { .. }
+            | Instr::GetIteratorObj { .. }
+            | Instr::GetAsyncIterator { .. } => return false,
+            _ => {}
+        }
+    }
+    brackets != 0 && lazy_tries_opt(&proto.code).tries.len() == brackets
+}
+
 /// The innermost lazy `finally` bracket `ip` is in the body of: where a return
 /// there goes, and the completion registers it fills. A lazy catch in between
 /// is left on the way, as the routing discards its handler.
-fn lazy_finally(lazy: &[LazyTry], ip: usize) -> Option<(u32, u16, u16)> {
+pub(crate) fn lazy_finally(lazy: &[LazyTry], ip: usize) -> Option<(u32, u16, u16)> {
     lazy.iter()
         .filter(|t| t.finally.is_some() && t.push < ip && ip < t.pop)
         .max_by_key(|t| t.push)
@@ -3515,6 +3545,20 @@ fn lazy_finally(lazy: &[LazyTry], ip: usize) -> Option<(u32, u16, u16)> {
 /// goes on to the next lazy `finally` out (see `pushed`, which tells where no
 /// handler can be on the frame for such a static routing).
 fn lazy_tries(code: &[Instr]) -> LazyPlan {
+    lazy_tries_with(code, false)
+}
+
+/// Whole-function-entry `LazyPlan` for Tier O (no mid-function OSR entry, so
+/// single-pop brackets such as `for..of`, `try..catch`, and `try..finally`
+/// may contain internal loop back-edges).
+pub(crate) fn lazy_tries_opt(code: &[Instr]) -> LazyPlan {
+    if !lazy_try_enabled() {
+        return LazyPlan::none(code.len());
+    }
+    lazy_tries_with(code, true)
+}
+
+fn lazy_tries_with(code: &[Instr], allow_back_edges: bool) -> LazyPlan {
     let n = code.len();
     let nest = lazy_nest_enabled();
     struct Bracket {
@@ -3607,8 +3651,9 @@ fn lazy_tries(code: &[Instr]) -> LazyPlan {
     let jumps = nest && lazy_jump_enabled();
     let jump_ok = |b: usize, ip: usize, target: u32, floor: u16| {
         let t = target as usize;
+        let back_ok = allow_back_edges && brs[b].pops.len() == 1;
         let enclosing = brs.iter().filter(|c| c.push < ip && ip < c.pop && c.push < t && t <= c.pop).count();
-        jumps && enclosing == floor as usize && !(brs[b].push < t && t <= ip)
+        jumps && enclosing == floor as usize && (back_ok || !(brs[b].push < t && t <= ip))
     };
     // Pre-collect all control-flow edges once so functions with many `try`
     // brackets do not re-scan the entire bytecode O(brackets * code.len()) times.
@@ -3654,7 +3699,9 @@ fn lazy_tries(code: &[Instr]) -> LazyPlan {
             if inside {
                 let leaves = jumps && kind == 1;
                 let own_exit = at > 0 && kind == 2 && pop_of[at - 1] == Some(b);
+                let back_ok = allow_back_edges && brs[b].pops.len() == 1;
                 (target > at && (target <= pop || leaves))
+                    || (back_ok && (kind != 1 || leaves) && target > push && target <= pop)
                     || (leaves && target <= push)
                     || (own_exit && brs[b].finally.is_some_and(|(t, _, _)| t as usize == target))
             } else {
@@ -14953,6 +15000,7 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) fn_apply_arr: usize,
     pub(crate) super_ctor: usize,
     pub(crate) d3_call_bridge: usize,
+    pub(crate) arr_search: usize,
 }
 
 pub(crate) struct SharedStubs {
@@ -14986,6 +15034,7 @@ impl SharedStubs {
         let l_fn_apply_arr = ops.new_dynamic_label();
         let l_super_ctor = ops.new_dynamic_label();
         let l_d3_call_bridge = ops.new_dynamic_label();
+        let l_arr_search = ops.new_dynamic_label();
 
         let o_ta_read = ops.offset();
         emit_ta_read_stub(&mut ops, l_ta_read);
@@ -15053,11 +15102,13 @@ impl SharedStubs {
             ; pop rdi
             ; ret
         );
+        let o_arr_search = ops.offset();
+        emit_arr_search_stub(&mut ops, l_arr_search);
 
         let buf = crate::codegen::finalize_code(ops)?;
         let base = buf.ptr(dynasmrt::AssemblyOffset(0)) as u64;
         #[cfg(not(feature = "safe-sandbox"))]
-        let stub_spans: [(&str, usize); 20] = [
+        let stub_spans: [(&str, usize); 21] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15078,9 +15129,10 @@ impl SharedStubs {
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
             ("<stub:super_ctor>", o_super_ctor.0),
             ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
+            ("<stub:arr_search>", o_arr_search.0),
         ];
         #[cfg(feature = "safe-sandbox")]
-        let stub_spans: [(&str, usize); 19] = [
+        let stub_spans: [(&str, usize); 20] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15100,6 +15152,7 @@ impl SharedStubs {
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
             ("<stub:super_ctor>", o_super_ctor.0),
             ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
+            ("<stub:arr_search>", o_arr_search.0),
         ];
         for i in 0..stub_spans.len() {
             let (name, start) = stub_spans[i];
@@ -15136,9 +15189,381 @@ impl SharedStubs {
             fn_apply_arr: buf.ptr(o_fn_apply_arr) as usize,
             super_ctor: buf.ptr(o_super_ctor) as usize,
             d3_call_bridge: buf.ptr(o_d3_call_bridge) as usize,
+            arr_search: buf.ptr(o_arr_search) as usize,
         };
         Some(Self { _buf: buf, addrs })
     }
+}
+
+/// Shared zero-FFI dense `Array.prototype.includes` / `Array.prototype.indexOf`
+/// stub (`<stub:arr_search>`).
+///
+/// Calling convention:
+/// - `rdi`: `*mut Vm` (preserved)
+/// - `rdx`: `recv` Value bits (clobbered)
+/// - `r8`:  `needle` Value bits (clobbered)
+/// - `ecx`: `is_includes` (`1` = `includes` -> Bool, `0` = `indexOf` -> Int)
+/// - Preserves all callee-saved registers (`rbx`, `rbp`, `rsi`, `rdi`, `r12..r15`).
+/// - Caller MUST have already verified the method resolves to the boot
+///   `%Array.prototype%.includes` or `%Array.prototype%.indexOf` native.
+/// - Returns result Value bits, or `SELF_CALL_DEOPT` on decline (non-dense
+///   receiver, prototype override, `array_proto_has_index`, cross-realm,
+///   double/Int(0)/unpinned-string/rope/BigInt needle, or unpinned-string element).
+pub(crate) fn emit_arr_search_stub(
+    ops: &mut crate::codegen::X64Asm,
+    stub: dynasmrt::DynamicLabel,
+) {
+    use crate::vm::host_api::{
+        JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET,
+        JIT_ATOMS_RAW_OFFSET, JIT_ATOMS_WORDS_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET,
+        JIT_HOT_VALS_OFF, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
+        JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
+        JIT_UPVALS_MIRROR_RAW_OFFSET,
+    };
+    let proto_ok = ops.new_dynamic_label();
+    let bit_loop_init = ops.new_dynamic_label();
+    let bit_loop = ops.new_dynamic_label();
+    let needle_undef = ops.new_dynamic_label();
+    let undef_loop = ops.new_dynamic_label();
+    let needle_heap = ops.new_dynamic_label();
+    let needle_str = ops.new_dynamic_label();
+    let needle_str_non_atom = ops.new_dynamic_label();
+    let atom_loop = ops.new_dynamic_label();
+    let atom_chk_non_str = ops.new_dynamic_label();
+    let atom_next = ops.new_dynamic_label();
+    let packed_loop = ops.new_dynamic_label();
+    let packed_chk_len = ops.new_dynamic_label();
+    let packed_chk_zero = ops.new_dynamic_label();
+    let packed_next = ops.new_dynamic_label();
+    let heap_str_loop = ops.new_dynamic_label();
+    let heap_str_chk_packed = ops.new_dynamic_label();
+    let heap_str_chk_zero = ops.new_dynamic_label();
+    let heap_str_cmp8 = ops.new_dynamic_label();
+    let heap_str_cmp1 = ops.new_dynamic_label();
+    let heap_str_eq = ops.new_dynamic_label();
+    let heap_str_ne = ops.new_dynamic_label();
+    let heap_str_next = ops.new_dynamic_label();
+    let found_pop = ops.new_dynamic_label();
+    let found = ops.new_dynamic_label();
+    let ret_true = ops.new_dynamic_label();
+    let not_found_pop = ops.new_dynamic_label();
+    let not_found = ops.new_dynamic_label();
+    let ret_false = ops.new_dynamic_label();
+    let decline_pop = ops.new_dynamic_label();
+    let decline = ops.new_dynamic_label();
+
+    dynasm!(ops
+        ; => stub
+        ; mov rax, rdx
+        ; shr rax, 48
+        ; cmp eax, TAG_HEAP_HI as i32
+        ; jne => decline
+        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+        ; jne => decline
+        ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+        ; jne => decline
+        ; mov eax, edx
+        ; cmp eax, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+        ; jae => decline
+        ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, rax
+        ; shl r11, 4
+        ; mov r9, [r10 + r11]
+        ; test r9, r9
+        ; jz => decline
+        ; mov r10, [r10 + r11 + 8]
+        ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+        ; jae => proto_ok
+        ; mov r11, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+        ; cmp QWORD [r11 + rax * 8], 0
+        ; jne => decline
+        ; => proto_ok
+        ; test r10, r10
+        ; jz => not_found
+        // Classify needle (`r8`).
+        ; mov rax, r8
+        ; shr rax, 48
+        ; cmp eax, TAG_HEAP_HI as i32
+        ; je => needle_heap
+        ; sub eax, TAG_LO as i32
+        ; cmp eax, (TAG_HI - TAG_LO) as i32
+        ; ja => decline
+        ; mov r11, QWORD Value::int(0).bits() as i64
+        ; cmp r8, r11
+        ; je => decline
+        ; mov r11, QWORD Value::UNDEFINED.bits() as i64
+        ; cmp r8, r11
+        ; je => needle_undef
+        // Non-zero Int, Bool, Null, or identity-only Heap object: pure bitwise scan.
+        ; => bit_loop_init
+        ; xor edx, edx
+        ; => bit_loop
+        ; cmp [r9 + rdx * 8], r8
+        ; je => found
+        ; inc rdx
+        ; cmp rdx, r10
+        ; jb => bit_loop
+        ; jmp => not_found
+
+        // `undefined`: `includes` also matches holes (`ARR_HOLE_BITS`), `indexOf` skips them.
+        ; => needle_undef
+        ; test ecx, ecx
+        ; jz => bit_loop_init
+        ; xor edx, edx
+        ; mov r11, QWORD crate::codegen::ARR_HOLE_BITS as i64
+        ; => undef_loop
+        ; mov rax, [r9 + rdx * 8]
+        ; cmp rax, r8
+        ; je => found
+        ; cmp rax, r11
+        ; je => found
+        ; inc rdx
+        ; cmp rdx, r10
+        ; jb => undef_loop
+        ; jmp => not_found
+
+        // Heap needle: distinguish non-empty flat String vs identity-only Object/Closure/etc.
+        ; => needle_heap
+        ; mov eax, r8d
+        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r11, [r11 + rax * 8]
+        ; mov edx, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
+        ; cmp edx, crate::heap::FID_MIRROR_STR as i32
+        ; je => needle_str
+        ; cmp DWORD [r11 + rax * 8], 0
+        ; jne => bit_loop_init
+        ; cmp QWORD [r11 + rax * 8 + JIT_HOT_VALS_OFF as i32], 0
+        ; jne => bit_loop_init
+        ; cmp edx, crate::heap::FID_MIRROR_NONE as i32
+        ; jne => bit_loop_init
+        ; jmp => decline
+
+        // Flat non-empty string needle (`eax = nidx`).
+        // Fast path 1: if `needle` is an interned atom (`Heap::atoms` bit set),
+        // any distinct interned atom in the array is guaranteed `!==` regardless
+        // of string length (handles 9..23B inline strings without pinning!).
+        ; => needle_str
+        ; mov r11, [rdi + JIT_ATOMS_WORDS_OFFSET as i32]
+        ; mov rdx, rax
+        ; shr rdx, 6
+        ; cmp rdx, r11
+        ; jae => needle_str_non_atom
+        ; mov rdx, [rdi + JIT_ATOMS_RAW_OFFSET as i32]
+        ; mov r11, rax
+        ; shr r11, 6
+        ; mov r11, [rdx + r11 * 8]
+        ; bt r11, rax
+        ; jnc => needle_str_non_atom
+        ; push rbx
+        ; push rsi
+        ; push rbp
+        ; mov rbx, [rdi + JIT_ATOMS_WORDS_OFFSET as i32]
+        ; mov rsi, rdx
+        ; xor edx, edx
+        ; => atom_loop
+        ; mov rax, [r9 + rdx * 8]
+        ; cmp rax, r8
+        ; je => found_pop
+        ; mov r11, rax
+        ; shr r11, 48
+        ; cmp r11d, TAG_HEAP_HI as i32
+        ; jne => atom_next
+        ; mov eax, eax
+        ; mov r11, rax
+        ; shr r11, 6
+        ; cmp r11, rbx
+        ; jae => atom_chk_non_str
+        ; mov r11, [rsi + r11 * 8]
+        ; bt r11, rax
+        ; jc => atom_next
+        ; => atom_chk_non_str
+        // Non-atom heap element: skip non-strings (objects/closures/classes), decline strings/ropes.
+        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r11, [r11 + rax * 8]
+        ; cmp DWORD [r11 + rax * 8], 0
+        ; jne => atom_next
+        ; cmp QWORD [r11 + rax * 8 + JIT_HOT_VALS_OFF as i32], 0
+        ; jne => atom_next
+        ; mov eax, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
+        ; cmp eax, crate::heap::FID_MIRROR_STR as i32
+        ; je => decline_pop
+        ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
+        ; je => decline_pop
+        ; => atom_next
+        ; inc rdx
+        ; cmp rdx, r10
+        ; jb => atom_loop
+        ; jmp => not_found_pop
+
+        // Fast path 2: non-atom flat ASCII string needle (`eax = nidx`).
+        ; => needle_str_non_atom
+        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+        ; mov rdx, [r11 + rax * 8]
+        ; test rdx, rdx
+        ; jz => decline
+        ; cmp rdx, 1
+        ; je => decline
+        ; push rbx
+        ; push rsi
+        ; push rbp
+        ; mov rbx, rdx
+        ; mov rbp, r11
+        ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+        ; mov rsi, [r11 + rax * 8]
+        ; xor edx, edx
+        ; test rbx, rbx
+        ; jns => heap_str_loop
+
+        // Packed 1..=8-byte ASCII needle (`rbx < 0`, `rsi = len`, `rbp = upvals_mirror`).
+        ; => packed_loop
+        ; mov rax, [r9 + rdx * 8]
+        ; cmp rax, r8
+        ; je => found_pop
+        ; mov r11, rax
+        ; shr r11, 48
+        ; cmp r11d, TAG_HEAP_HI as i32
+        ; jne => packed_next
+        ; mov eax, eax
+        ; mov r11, [rbp + rax * 8]
+        ; cmp r11, rbx
+        ; je => packed_chk_len
+        ; test r11, r11
+        ; js => packed_next
+        ; jz => packed_chk_zero
+        ; cmp r11, 1
+        ; je => decline_pop
+        ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+        ; cmp [r11 + rax * 8], rsi
+        ; jne => packed_next
+        ; jmp => decline_pop
+        ; => packed_chk_zero
+        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r11, [r11 + rax * 8]
+        ; cmp DWORD [r11 + rax * 8], 0
+        ; jne => packed_next
+        ; cmp QWORD [r11 + rax * 8 + JIT_HOT_VALS_OFF as i32], 0
+        ; jne => packed_next
+        ; mov eax, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
+        ; cmp eax, crate::heap::FID_MIRROR_STR as i32
+        ; je => decline_pop
+        ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
+        ; je => decline_pop
+        ; jmp => packed_next
+        ; => packed_chk_len
+        ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+        ; cmp [r11 + rax * 8], rsi
+        ; je => found_pop
+        ; => packed_next
+        ; inc rdx
+        ; cmp rdx, r10
+        ; jb => packed_loop
+        ; jmp => not_found_pop
+
+        // Heap-backed flat ASCII needle (`rbx > 1`, `rsi = len`, `rbp = upvals_mirror`).
+        ; => heap_str_loop
+        ; mov rax, [r9 + rdx * 8]
+        ; cmp rax, r8
+        ; je => found_pop
+        ; mov r11, rax
+        ; shr r11, 48
+        ; cmp r11d, TAG_HEAP_HI as i32
+        ; jne => heap_str_next
+        ; mov eax, eax
+        ; mov r11, [rbp + rax * 8]
+        ; test r11, r11
+        ; js => heap_str_chk_packed
+        ; jz => heap_str_chk_zero
+        ; cmp r11, 1
+        ; je => decline_pop
+        ; push r11
+        ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+        ; cmp [r11 + rax * 8], rsi
+        ; pop r11
+        ; jne => heap_str_next
+        // Same byte length `rsi`: compare `[rbx]` vs `[r11]` in 8B + 1B chunks.
+        ; push rdx
+        ; xor edx, edx
+        ; => heap_str_cmp8
+        ; lea rax, [rdx + 8]
+        ; cmp rax, rsi
+        ; ja => heap_str_cmp1
+        ; mov rax, [rbx + rdx]
+        ; cmp rax, [r11 + rdx]
+        ; jne => heap_str_ne
+        ; add rdx, 8
+        ; jmp => heap_str_cmp8
+        ; => heap_str_cmp1
+        ; cmp rdx, rsi
+        ; jae => heap_str_eq
+        ; movzx eax, BYTE [rbx + rdx]
+        ; cmp al, BYTE [r11 + rdx]
+        ; jne => heap_str_ne
+        ; inc rdx
+        ; jmp => heap_str_cmp1
+        ; => heap_str_eq
+        ; pop rdx
+        ; jmp => found_pop
+        ; => heap_str_ne
+        ; pop rdx
+        ; jmp => heap_str_next
+        ; => heap_str_chk_packed
+        ; cmp rsi, 8
+        ; ja => heap_str_next
+        ; jmp => decline_pop
+        ; => heap_str_chk_zero
+        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r11, [r11 + rax * 8]
+        ; cmp DWORD [r11 + rax * 8], 0
+        ; jne => heap_str_next
+        ; cmp QWORD [r11 + rax * 8 + JIT_HOT_VALS_OFF as i32], 0
+        ; jne => heap_str_next
+        ; mov eax, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
+        ; cmp eax, crate::heap::FID_MIRROR_STR as i32
+        ; je => decline_pop
+        ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
+        ; je => decline_pop
+        ; => heap_str_next
+        ; inc rdx
+        ; cmp rdx, r10
+        ; jb => heap_str_loop
+        ; jmp => not_found_pop
+
+        ; => found_pop
+        ; pop rbp
+        ; pop rsi
+        ; pop rbx
+        ; => found
+        ; test ecx, ecx
+        ; jnz => ret_true
+        ; mov eax, edx
+        ; mov r10, QWORD INT_TAG as i64
+        ; or rax, r10
+        ; ret
+        ; => ret_true
+        ; mov rax, QWORD Value::TRUE.bits() as i64
+        ; ret
+
+        ; => not_found_pop
+        ; pop rbp
+        ; pop rsi
+        ; pop rbx
+        ; => not_found
+        ; test ecx, ecx
+        ; jnz => ret_false
+        ; mov rax, QWORD Value::int(-1).bits() as i64
+        ; ret
+        ; => ret_false
+        ; mov rax, QWORD Value::FALSE.bits() as i64
+        ; ret
+
+        ; => decline_pop
+        ; pop rbp
+        ; pop rsi
+        ; pop rbx
+        ; => decline
+        ; mov rax, QWORD SELF_CALL_DEOPT as i64
+        ; ret
+    );
 }
 
 /// Shared native-to-native `super(...)` stub (`<stub:super_ctor>`) for derived

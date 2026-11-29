@@ -7601,7 +7601,12 @@ impl<'p> Vm<'p> {
                             if let Some(first) = iter.next() {
                                 let want = subj_b.len().saturating_add(16);
                                 if out.capacity() < want {
-                                    out.reserve(want - out.len());
+                                    let target = if want <= crate::heap::BYTE_POOL_MAX_CAP {
+                                        want.next_power_of_two().max(32)
+                                    } else {
+                                        want
+                                    };
+                                    out.reserve(target - out.len());
                                 }
                                 let mut last = 0usize;
                                 let push_slice = |out: &mut Vec<u8>, sl: &[u8], ascii: bool| -> bool {
@@ -7747,12 +7752,17 @@ impl<'p> Vm<'p> {
                                     self.heap.return_byte_buf(out);
                                     Value::heap(self.heap.alloc_str_settled(js))
                                 }
-                                _ => Value::heap(
-                                    self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(out)),
-                                ),
+                                _ => {
+                                    self.heap.note_byte_buf_demand(out.capacity());
+                                    Value::heap(
+                                        self.heap
+                                            .alloc_str_settled(crate::heap::JsStr::from_ascii(out)),
+                                    )
+                                }
                             };
                             return Ok(val);
                         }
+                        self.heap.note_byte_buf_demand(out.capacity());
                         return Ok(Value::heap(
                             self.heap.alloc_str_settled(crate::heap::JsStr::from_wtf8(out)),
                         ));
@@ -8041,11 +8051,20 @@ impl<'p> Vm<'p> {
             }
             let has_dollar = repl_tmpl.contains(&b'$');
             let repl_ascii = repl_tmpl.is_ascii();
+            let subj_len = match self.heap.get(s_idx) {
+                HeapObj::Str(js) => js.as_bytes().len(),
+                _ => 0,
+            };
+            #[cfg(not(feature = "safe-sandbox"))]
+            let mut out: Vec<u8> = self
+                .heap
+                .try_take_byte_buf_pooled(subj_len.saturating_add(16));
+            #[cfg(feature = "safe-sandbox")]
+            let mut out: Vec<u8> = Vec::with_capacity(subj_len.saturating_add(16));
             let subject: &str = match self.heap.get(s_idx) {
                 HeapObj::Str(js) => js.as_str_wf(),
                 _ => "",
             };
-            let mut out: Vec<u8> = Vec::with_capacity(subject.len() + 16);
             let mut last = 0usize;
             if !has_dollar {
                 for m in &matches {
@@ -8093,11 +8112,27 @@ impl<'p> Vm<'p> {
                 }
             }
             out.extend_from_slice(&subject.as_bytes()[last..]);
-            let js = if repl_ascii {
-                crate::heap::JsStr::from_ascii(out)
-            } else {
-                crate::heap::JsStr::from_wtf8(out)
-            };
+            if repl_ascii {
+                let len = out.len();
+                if len == 0 {
+                    self.heap.return_byte_buf(out);
+                    return Ok(Value::heap(crate::heap::INTERN_EMPTY));
+                }
+                if len == 1 {
+                    let ch = out[0] as u32;
+                    self.heap.return_byte_buf(out);
+                    return Ok(Value::heap(ch));
+                }
+                if len <= crate::heap::STR_INLINE_CAP {
+                    let js = crate::heap::JsStr::from_ascii_slice(&out);
+                    self.heap.return_byte_buf(out);
+                    return Ok(Value::heap(self.heap.alloc_str_settled_packed_ascii(js)));
+                }
+                return Ok(Value::heap(
+                    self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(out)),
+                ));
+            }
+            let js = crate::heap::JsStr::from_wtf8(out);
             return Ok(Value::heap(self.heap.alloc_js(js)));
         }
         // Own the subject (one memcpy) so the heap allocs below can't
@@ -8147,7 +8182,7 @@ impl<'p> Vm<'p> {
             subject.len().saturating_add(16),
         )?;
         #[cfg(not(feature = "safe-sandbox"))]
-        let mut out: Vec<u8> = Vec::with_capacity(subject.len() + 16);
+        let mut out: Vec<u8> = self.heap.take_byte_buf(subject.len().saturating_add(16));
         let mut last = 0usize;
         for m in &matches {
             let (st, en) = (m.start(), m.end());
