@@ -3515,6 +3515,13 @@ impl Em<'_> {
                                 slot_ptr: u64,
                                 arr_proto_ver: u32,
                             },
+                            AtMethod {
+                                recv_v: V,
+                                arg0_v: V,
+                                want_bits: u64,
+                                slot_ptr: u64,
+                                arr_proto_ver: u32,
+                            },
                         }
                         let fast = match lane {
                             CallLane::Plain {
@@ -3579,6 +3586,29 @@ impl Em<'_> {
                                 (slot_ptr != 0).then_some(ArrPushPopFast::PopMethod {
                                     recv_v: obj_v,
                                     want_bits: heap.pop_intrinsic_bits,
+                                    slot_ptr,
+                                    arr_proto_ver: heap.arr_proto_ver,
+                                })
+                            }
+                            CallLane::Method {
+                                obj_v,
+                                args_v: [Some(a0), ..],
+                                intr: Some(MethodIntr::StrUnit(h)),
+                                ..
+                            } if argc == 1
+                                && h == crate::vm::jit_str_at as *const () as u64
+                                && self.rep(obj_v) == Rep::Tagged
+                                && self.rep(a0) != Rep::F64
+                                && heap.arr_proto_ver != u32::MAX
+                                && heap.at_intrinsic_bits != 0 =>
+                            {
+                                let slot_ptr = super::super::emit_misc::arr_proto_fast_index("at")
+                                    .map(|k| heap.arr_proto_slot_ptrs[k])
+                                    .unwrap_or(0);
+                                (slot_ptr != 0).then_some(ArrPushPopFast::AtMethod {
+                                    recv_v: obj_v,
+                                    arg0_v: a0,
+                                    want_bits: heap.at_intrinsic_bits,
                                     slot_ptr,
                                     arr_proto_ver: heap.arr_proto_ver,
                                 })
@@ -3659,6 +3689,32 @@ impl Em<'_> {
                                     self.emit_d3_load_arg_non_f64(Some(recv_v), RDX);
                                     dynasm!(self.ops
                                         ; mov rax, QWORD self.shared.arr_pop as i64
+                                        ; call rax
+                                    );
+                                    self.restore_vol();
+                                }
+                                ArrPushPopFast::AtMethod {
+                                    recv_v,
+                                    arg0_v,
+                                    want_bits,
+                                    slot_ptr,
+                                    arr_proto_ver,
+                                } => {
+                                    dynasm!(self.ops
+                                        ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
+                                        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                                        ; cmp DWORD [r10 + rax * 4], arr_proto_ver as i32
+                                        ; jne => miss
+                                        ; mov r10, QWORD slot_ptr as i64
+                                        ; mov r11, QWORD want_bits as i64
+                                        ; cmp [r10], r11
+                                        ; jne => miss
+                                    );
+                                    self.save_vol();
+                                    self.emit_d3_load_arg_non_f64(Some(recv_v), RDX);
+                                    self.emit_d3_load_arg_non_f64(Some(arg0_v), 8);
+                                    dynasm!(self.ops
+                                        ; mov rax, QWORD self.shared.arr_at as i64
                                         ; call rax
                                     );
                                     self.restore_vol();

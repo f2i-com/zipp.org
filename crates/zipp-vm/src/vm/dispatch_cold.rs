@@ -6283,7 +6283,7 @@ impl<'p> Vm<'p> {
             return Ok(());
         }
         let args = self.copy_args_vec(base, arg_base, argc);
-        let v = self.static_fn_exec(op, args)?;
+        let v = self.static_fn_exec(op, &args)?;
         self.set(base, dst, v);
         Ok(())
     }

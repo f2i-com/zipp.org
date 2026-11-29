@@ -909,6 +909,13 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             arr_push_sub_cache: (0, 0, 0),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            arr_sub_proto_bits: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            arr_sub_proto_ver: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            arr_sub_proto_epoch: 0,
+            init_prop_cache: [(0, 0); 256],
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             class_prop_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             class_prop_memo_raw: 0,

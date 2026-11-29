@@ -506,6 +506,15 @@ pub(crate) const JIT_ARR_PROTO_ITER_SLOT_PTR_OFFSET: usize =
 pub(crate) const JIT_ARR_PROTO_ITER_VER_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, arr_proto_iter_ver);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARR_SUB_PROTO_BITS_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, arr_sub_proto_bits);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARR_SUB_PROTO_VER_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, arr_sub_proto_ver);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARR_SUB_PROTO_EPOCH_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, arr_sub_proto_epoch);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_STR_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, str_proto);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

@@ -1817,12 +1817,22 @@ impl<'p> Vm<'p> {
         // Most of these allocate: the safe point precedes the operand reads
         // (the window's Values are roots).
         self.maybe_gc();
-        let args: Vec<Value> = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+        let mut small = [Value::UNDEFINED; 8];
+        let spill: Vec<Value>;
+        let args: &[Value] = if (argc as usize) <= small.len() {
+            for (i, dst) in small.iter_mut().take(argc as usize).enumerate() {
+                *dst = self.get(base, arg_base + i as u16);
+            }
+            &small[..argc as usize]
+        } else {
+            spill = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+            &spill
+        };
         self.jit_call_depth += 1;
         let r = if self.static_fn_is_intrinsic(op, callee, this_v) {
             self.static_fn_exec(op, args)
         } else {
-            self.call_value(callee, this_v, &args)
+            self.call_value(callee, this_v, args)
         };
         self.jit_call_depth -= 1;
         match r {

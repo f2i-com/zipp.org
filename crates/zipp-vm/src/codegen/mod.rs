@@ -2161,6 +2161,7 @@ pub struct HeapHelperAddrs {
     /// captured callee IS that native runs the dedicated helper.
     pub push_intrinsic_bits: u64,
     pub pop_intrinsic_bits: u64,
+    pub at_intrinsic_bits: u64,
     pub arr_includes_intrinsic_bits: u64,
     pub arr_index_of_intrinsic_bits: u64,
     pub arr_iter_witness: Option<ArrayIterWitnessSnap>,
@@ -2388,6 +2389,7 @@ impl HeapHelperAddrs {
             cross3_finish: self.cross3_finish,
             push_intrinsic_bits: self.push_intrinsic_bits,
             pop_intrinsic_bits: self.pop_intrinsic_bits,
+            at_intrinsic_bits: self.at_intrinsic_bits,
             arr_includes_intrinsic_bits: self.arr_includes_intrinsic_bits,
             arr_index_of_intrinsic_bits: self.arr_index_of_intrinsic_bits,
             arr_iter_witness: self.arr_iter_witness,

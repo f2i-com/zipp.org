@@ -810,9 +810,27 @@ impl<'p> Vm<'p> {
         }
         let (value, get, set, d_wr, d_en, d_cf) = self.read_descriptor(desc)?;
         // The existing descriptor lives wherever `target` writes (below).
+        let mut existing_slot: Option<usize> = None;
         let mut existing = match target {
             0 => match self.heap.get(idx) {
-                HeapObj::Object(m) => m.pos(key).map(|i| (m.attr_at(i), m.val_at(i))),
+                HeapObj::Object(m) => {
+                    let pos = if m.slot_len() == 0 {
+                        None
+                    } else if m.shape() != crate::shape::DICT {
+                        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                        {
+                            crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key)
+                        }
+                        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+                        {
+                            m.pos(key)
+                        }
+                    } else {
+                        m.pos(key)
+                    };
+                    existing_slot = pos;
+                    pos.map(|i| (m.attr_at(i), m.val_at(i)))
+                }
                 _ => None,
             },
             1 => match self.heap.get(idx) {
@@ -912,11 +930,42 @@ impl<'p> Vm<'p> {
                 // On a class's prototype, redefining a declared member — or
                 // installing ANY accessor or non-writable property, which would
                 // govern an instance's [[Set]] — retires its member tables.
-                if matches!(self.heap.get(idx), HeapObj::Object(m) if m.class_proto) {
+                let (is_class_proto, is_ctor, before_shape, old_len, may_dev) =
+                    match self.heap.get(idx) {
+                        HeapObj::Object(m) => (
+                            m.class_proto,
+                            m.is_ctor,
+                            m.shape(),
+                            m.slot_len(),
+                            m.may_deviate_attrs(),
+                        ),
+                        _ => (false, false, crate::shape::DICT, 0, true),
+                    };
+                if is_class_proto {
                     let blocking = attr.accessor || !attr.writable;
                     self.note_class_proto_mutation(idx, (!blocking).then_some(key));
                 }
                 self.note_ctor_name_mutation(idx, key);
+                let is_default_data =
+                    attr.writable && attr.enumerable && attr.configurable && !attr.accessor;
+                if is_default_data && !is_class_proto && !is_ctor {
+                    if let Some(i) = existing_slot {
+                        if !may_dev {
+                            if let HeapObj::Object(m) = self.heap.get_mut(idx) {
+                                m.set_val_at(i, stored);
+                            }
+                            self.heap.bump_version(idx);
+                            if self.ic_obj_ok(idx) {
+                                self.heap.refresh_mirror(idx);
+                            }
+                            return Ok(());
+                        }
+                    } else if before_shape != crate::shape::DICT && Self::field_key_appends(key) {
+                        if self.try_append_data_cached(idx, before_shape, old_len, key, stored) {
+                            return Ok(());
+                        }
+                    }
+                }
                 if let HeapObj::Object(m) = self.heap.get_mut(idx) {
                     m.define(key, stored, attr);
                 }

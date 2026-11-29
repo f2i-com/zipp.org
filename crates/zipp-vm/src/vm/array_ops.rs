@@ -3861,6 +3861,8 @@ impl<'p> Vm<'p> {
             "at" => {
                 // Negative index counts from the end; out of range → undefined.
                 // LengthOfArrayLike precedes ToIntegerOrInfinity(index).
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                self.settle_arr_stub_mirrors(idx);
                 let len = match self.heap.get(idx) {
                     HeapObj::Array(items) => items.len(),
                     _ => 0,
@@ -3891,6 +3893,8 @@ impl<'p> Vm<'p> {
                 // searches on big arrays). Safe here: this dense path is hole-free
                 // (holey/side-table arrays were routed to array_like_search above)
                 // and `===` runs no user code, so the Vec cannot change mid-scan.
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                self.settle_arr_stub_mirrors(idx);
                 let len = match self.heap.get(idx) {
                     HeapObj::Array(items) => items.len() as i64,
                     _ => 0,
@@ -3926,6 +3930,8 @@ impl<'p> Vm<'p> {
             "includes" => {
                 // In-place scan (no snapshot copy) — see "indexOf" for why this
                 // is safe on the hole-free dense path.
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                self.settle_arr_stub_mirrors(idx);
                 let len = match self.heap.get(idx) {
                     HeapObj::Array(items) => items.len() as i64,
                     _ => 0,

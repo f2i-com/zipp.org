@@ -3782,6 +3782,7 @@ impl<'p> Vm<'p> {
                         .entry(idx)
                         .or_insert_with(ObjMap::new_side_table)
                         .extensible = false;
+                    self.heap.bump_version(idx);
                 }
                 Value::bool(true)
             }

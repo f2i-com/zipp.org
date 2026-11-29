@@ -3226,6 +3226,23 @@ pub(crate) fn class_words(class: u32) -> (u64, u32) {
 /// BEFORE the pointer was taken — `Mixed` never re-allocates on attribute
 /// writes, and key adds (which can grow the vector) bump the object version
 /// exactly as they did when they could grow `vals`.
+/// Snapshot of a small plain source object for direct `CopyDataProperties`
+/// into a non-empty plain target (`{ a: 1, ...src }`, `{ ...a, ...b }`).
+pub(crate) enum DirectSpread {
+    Planned {
+        all: PlanHandle,
+        vals: [Value; 32],
+        len: usize,
+    },
+    Owned {
+        keys: Vec<String>,
+        vals: [Value; 32],
+        len: usize,
+    },
+    Empty,
+    Slow,
+}
+
 #[derive(Clone, Debug)]
 enum PropAttrs {
     /// Every slot is `PropAttr::data()`; only the count is stored.
@@ -4071,6 +4088,39 @@ impl ObjMap {
         // no reason to carry them.
         m.compact();
         Some(m)
+    }
+
+    /// Snapshot an all-data, hole-free, element-key-free, symbol-free plain
+    /// source object (`<= 32` keys) for direct `CopyDataProperties` into a
+    /// non-empty plain target (`{ a: 1, ...src }`, `{ ...a, ...b }`).
+    pub(crate) fn direct_spread_snapshot(&self) -> DirectSpread {
+        if self.is_ctor
+            || !matches!(self.attrs, PropAttrs::AllData { .. })
+            || self.has_holes()
+            || self.has_element_key
+            || self.keys.len() > 32
+            || self.keys.iter().any(|k| k.starts_with("@@"))
+        {
+            return DirectSpread::Slow;
+        }
+        let len = self.keys.len();
+        if len == 0 {
+            return DirectSpread::Empty;
+        }
+        let mut vals = [Value::UNDEFINED; 32];
+        vals[..len].copy_from_slice(&self.vals_slice()[..len]);
+        match &self.keys {
+            PropKeys::Planned { all, .. } => DirectSpread::Planned {
+                all: all.clone(),
+                vals,
+                len,
+            },
+            PropKeys::Owned(keys) => DirectSpread::Owned {
+                keys: keys.clone(),
+                vals,
+                len,
+            },
+        }
     }
 
     /// Take `copy` (a [`ObjMap::spread_copy`]) as this empty literal's whole
@@ -10299,7 +10349,11 @@ const GC_GROWTH: usize = 3;
 /// from the last major's TRUE live count, never from a float-inflated
 /// occupied count (B120's float-discount fix: churn rows stop compounding
 /// the schedule off garbage they merely failed to sweep).
+/// Allocations between minor collections (initial default).
 const NURSERY_YOUNG_BUDGET: usize = 1 << 14;
+/// L2-friendly lower floor for ultra-low-survival workloads (<5% survival) so
+/// short-lived young allocations and recycled `ready_*` slots stay hot in L2 cache.
+const NURSERY_BUDGET_MIN: usize = 1 << 12;
 
 /// Default backstop: run a major after 256 consecutive minors even if the
 /// occupied count never crosses `major_at`, so major-only hygiene (the
@@ -11603,6 +11657,313 @@ impl Heap {
             }
             _ => None,
         }
+    }
+
+    /// Extend dense Array `dst` directly from dense Array `src` (`dst != src`)
+    /// without allocating a temporary `Vec<Value>`, returning `false` if `src`
+    /// contains any hole (caller falls back to prototype-aware spread).
+    #[inline]
+    pub(crate) fn array_extend_from_array(&mut self, dst: u32, src: u32) -> bool {
+        if dst == src {
+            return false;
+        }
+        let (di, si) = (dst as usize, src as usize);
+        #[allow(unused_variables)]
+        let (need, old_cap, src_len) = match (&self.objs[di], &self.objs[si]) {
+            (HeapObj::Array(d), HeapObj::Array(s)) => {
+                if Value::any_hole(s) {
+                    return false;
+                }
+                (d.len().saturating_add(s.len()), d.capacity(), s.len())
+            }
+            _ => return false,
+        };
+        if src_len == 0 {
+            return true;
+        }
+        if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
+            self.dirty(dst);
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            self.dirty_array_snapshots();
+            self.arr_mirror[di] = [0, 0];
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if need > old_cap && need <= ARR_POOL_MAX_CAP {
+            let want = if old_cap == 0 {
+                need.max(ARR_POOL_CAPS[0])
+            } else {
+                need.max((old_cap * 2).min(ARR_POOL_MAX_CAP))
+            };
+            let mut fresh = self.take_arr_buf(want);
+            if let (HeapObj::Array(d), HeapObj::Array(s)) = (&self.objs[di], &self.objs[si]) {
+                if !d.is_empty() {
+                    fresh.extend_from_slice(d);
+                }
+                fresh.extend_from_slice(s);
+            }
+            if let HeapObj::Array(d) = &mut self.objs[di] {
+                let old = std::mem::replace(d, fresh);
+                let ocap = old.capacity();
+                if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&ocap) && obj_pool_enabled() {
+                    self.arr_pool[arr_pool_push_class(ocap)].push(old);
+                }
+            }
+            return true;
+        }
+        let (d_obj, s_obj) = if di < si {
+            let (left, right) = self.objs.split_at_mut(si);
+            (&mut left[di], &right[0])
+        } else {
+            let (left, right) = self.objs.split_at_mut(di);
+            (&mut right[0], &left[si])
+        };
+        if let (HeapObj::Array(d), HeapObj::Array(s)) = (d_obj, s_obj) {
+            d.extend_from_slice(s);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Extend dense Array `dst` directly from `HeapObj::Set` `src` (skipping
+    /// tombstoned holes) without allocating a temporary `Vec<Value>`.
+    #[inline]
+    pub(crate) fn array_extend_from_set(&mut self, dst: u32, src: u32) -> bool {
+        if dst == src {
+            return false;
+        }
+        let (di, si) = (dst as usize, src as usize);
+        #[allow(unused_variables)]
+        let (d_len, old_cap, s_len) = match (&self.objs[di], &self.objs[si]) {
+            (HeapObj::Array(d), HeapObj::Set(s)) => (d.len(), d.capacity(), s.len()),
+            _ => return false,
+        };
+        if s_len == 0 {
+            return true;
+        }
+        if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
+            self.dirty(dst);
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            self.dirty_array_snapshots();
+            self.arr_mirror[di] = [0, 0];
+        }
+        #[allow(unused_variables)]
+        let need = d_len.saturating_add(s_len);
+        #[cfg(not(feature = "safe-sandbox"))]
+        if need > old_cap && need <= ARR_POOL_MAX_CAP {
+            let want = if old_cap == 0 {
+                need.max(ARR_POOL_CAPS[0])
+            } else {
+                need.max((old_cap * 2).min(ARR_POOL_MAX_CAP))
+            };
+            let mut fresh = self.take_arr_buf(want);
+            if let (HeapObj::Array(d), HeapObj::Set(s)) = (&self.objs[di], &self.objs[si]) {
+                if !d.is_empty() {
+                    fresh.extend_from_slice(d);
+                }
+                for &v in s {
+                    if !v.is_hole() {
+                        fresh.push(v);
+                    }
+                }
+            }
+            if let HeapObj::Array(d) = &mut self.objs[di] {
+                let old = std::mem::replace(d, fresh);
+                let ocap = old.capacity();
+                if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&ocap) && obj_pool_enabled() {
+                    self.arr_pool[arr_pool_push_class(ocap)].push(old);
+                }
+            }
+            return true;
+        }
+        let (d_obj, s_obj) = if di < si {
+            let (left, right) = self.objs.split_at_mut(si);
+            (&mut left[di], &right[0])
+        } else {
+            let (left, right) = self.objs.split_at_mut(di);
+            (&mut right[0], &left[si])
+        };
+        if let (HeapObj::Array(d), HeapObj::Set(s)) = (d_obj, s_obj) {
+            d.reserve(s.len());
+            for &v in s {
+                if !v.is_hole() {
+                    d.push(v);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shallow-clone a dense, hole-free `HeapObj::Array` at `src` into a fresh
+    /// settled Array slot, using `ready_arrays` or `arr_pool` when it fits.
+    #[inline]
+    pub(crate) fn clone_dense_array_pooled(&mut self, src: u32) -> Option<u32> {
+        let len = match &self.objs[src as usize] {
+            HeapObj::Array(items) if !Value::any_hole(items) => items.len(),
+            _ => return None,
+        };
+        #[cfg(not(feature = "safe-sandbox"))]
+        if len <= READY_ARRAY_CAP {
+            if let Some(dst) = self.ready_arrays_take() {
+                let (di, si) = (dst as usize, src as usize);
+                if len > 0 {
+                    let (d_obj, s_obj) = if di < si {
+                        let (left, right) = self.objs.split_at_mut(si);
+                        (&mut left[di], &right[0])
+                    } else {
+                        let (left, right) = self.objs.split_at_mut(di);
+                        (&mut right[0], &left[si])
+                    };
+                    if let (HeapObj::Array(d), HeapObj::Array(s)) = (d_obj, s_obj) {
+                        d.extend_from_slice(s);
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        {
+                            self.arr_mirror[di] = [d.as_ptr() as u64, d.len() as u64];
+                        }
+                    }
+                }
+                return Some(dst);
+            }
+        }
+        let mut buf = self.take_arr_buf(len);
+        if let HeapObj::Array(items) = &self.objs[src as usize] {
+            buf.extend_from_slice(items);
+        }
+        Some(self.alloc_array_settled(buf))
+    }
+
+    /// Clone a `HeapObj::Set` (skipping tombstoned holes) into a fresh settled
+    /// Array slot, reusing `arr_pool` when it fits.
+    #[inline]
+    pub(crate) fn clone_set_to_array_pooled(&mut self, src: u32) -> Option<u32> {
+        let cap = match &self.objs[src as usize] {
+            HeapObj::Set(items) => items.len(),
+            _ => return None,
+        };
+        let mut buf = self.take_arr_buf(cap);
+        if let HeapObj::Set(items) = &self.objs[src as usize] {
+            for &v in items {
+                if !v.is_hole() {
+                    buf.push(v);
+                }
+            }
+        }
+        Some(self.alloc_array_settled(buf))
+    }
+
+    /// Fast in-place `{ ...src }` copy into an empty plain target object `dst`,
+    /// keeping `dst` on `ValStore::Slab` (zero `Vec::to_vec` malloc when `n` fits
+    /// a slab class) and preserving `PropKeys::Planned` and shape.
+    /// Returns `true` if handled, `false` to fall back to `spread_copy` / general path.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) fn spread_copy_into_empty(&mut self, dst: u32, src: u32) -> bool {
+        if dst == src || !self.thin_alloc {
+            return false;
+        }
+        let (di, si) = (dst as usize, src as usize);
+        let n = match (&self.objs[si], &self.objs[di]) {
+            (HeapObj::Object(sm), HeapObj::Object(tm))
+                if !sm.is_ctor
+                    && matches!(sm.attrs, PropAttrs::AllData { .. })
+                    && !sm.has_holes()
+                    && !sm.has_element_key
+                    && !sm.keys.iter().any(|k| k.starts_with("@@"))
+                    && tm.is_empty()
+                    && tm.extensible
+                    && tm.class.is_none()
+                    && !tm.class_proto
+                    && !tm.is_ctor =>
+            {
+                sm.keys.len()
+            }
+            _ => return false,
+        };
+        if n == 0 {
+            return true;
+        }
+        let Some(sc) = val_slab_class(n) else {
+            return false;
+        };
+        // Nursery write barrier if `dst` is already OLD.
+        if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
+            if self.valgrain && !self.holder_is_small(dst) {
+                let mut tmp = [Value::UNDEFINED; 32];
+                debug_assert!(n <= 32);
+                if let HeapObj::Object(sm) = &self.objs[si] {
+                    tmp[..n].copy_from_slice(&sm.vals_slice()[..n]);
+                }
+                for &v in &tmp[..n] {
+                    if v.is_heap() {
+                        self.write_barrier_val(dst, v);
+                    }
+                }
+            } else {
+                let any_young = match &self.objs[si] {
+                    HeapObj::Object(sm) => sm.vals_slice()[..n]
+                        .iter()
+                        .any(|v| v.is_heap() && self.gen[v.heap_index() as usize] & GEN_STATE == GEN_YOUNG),
+                    _ => false,
+                };
+                if any_young {
+                    self.dirty(dst);
+                }
+            }
+        }
+        let owner_addr = std::ptr::from_mut(&mut self.val_slab[sc as usize]).expose_provenance();
+        let reuse_base = match &mut self.objs[di] {
+            HeapObj::Object(tm) => match &tm.vals {
+                ValStore::Slab {
+                    base,
+                    owner_and_len,
+                } if *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK == owner_addr => Some(*base),
+                _ => {
+                    tm.vals.strip_slab();
+                    None
+                }
+            },
+            _ => return false,
+        };
+        let base = match reuse_base {
+            Some(b) => b,
+            None => self.val_slab[sc as usize].alloc_cell(val_slab_class_cap(sc)),
+        };
+        let (d_obj, s_obj) = if di < si {
+            let (left, right) = self.objs.split_at_mut(si);
+            (&mut left[di], &right[0])
+        } else {
+            let (left, right) = self.objs.split_at_mut(di);
+            (&mut right[0], &left[si])
+        };
+        let (HeapObj::Object(tm), HeapObj::Object(sm)) = (d_obj, s_obj) else {
+            return false;
+        };
+        // SAFETY: `base` is an exclusive slab cell of capacity >= n; `sm` and `tm` are distinct.
+        unsafe {
+            copy_vals_by_word(
+                sm.vals_slice().as_ptr(),
+                std::ptr::with_exposed_provenance_mut::<Value>(base),
+                n,
+            );
+        }
+        tm.vals = ValStore::Slab {
+            base,
+            owner_and_len: owner_addr | n,
+        };
+        tm.set_keys(sm.keys.clone());
+        tm.attrs = PropAttrs::AllData { len: n as u32 };
+        tm.shape = sm.shape;
+        tm.index = sm.index.clone();
+        tm.numeric_index = sm.numeric_index.clone();
+        tm.has_element_key = sm.has_element_key;
+        tm.extra_flags = sm.extra_flags & OBJ_FLAG_PLANNED_FAILED;
+        self.bump_version(dst);
+        true
     }
 
     /// A byte buffer for a new string's bytes — recycled from `byte_pool`
@@ -14453,7 +14814,7 @@ impl Heap {
             if survivors * 4 > log_len {
                 self.young_budget = (self.young_budget * 2).min(NURSERY_BUDGET_MAX);
             } else if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
+                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
             }
             return;
         }
@@ -14479,7 +14840,7 @@ impl Heap {
         } else {
             self.grew_from_survival = 0;
             if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
+                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
             }
         }
     }

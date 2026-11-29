@@ -1927,6 +1927,7 @@ pub(crate) struct HeapHelpers {
     /// bits (0 = none) — see `HeapHelperAddrs::push_intrinsic_bits`.
     pub(crate) push_intrinsic_bits: u64,
     pub(crate) pop_intrinsic_bits: u64,
+    pub(crate) at_intrinsic_bits: u64,
     pub(crate) arr_includes_intrinsic_bits: u64,
     pub(crate) arr_index_of_intrinsic_bits: u64,
     pub(crate) arr_iter_witness: Option<super::ArrayIterWitnessSnap>,

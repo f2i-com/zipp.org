@@ -4070,6 +4070,7 @@ impl<'p> Vm<'p> {
             // never 0; an absent one (pre-boot, a stripped prototype) is.
             push_intrinsic_bits: self.arr_proto_baseline.get("push").copied().unwrap_or(0),
             pop_intrinsic_bits: self.arr_proto_baseline.get("pop").copied().unwrap_or(0),
+            at_intrinsic_bits: self.arr_proto_baseline.get("at").copied().unwrap_or(0),
             arr_includes_intrinsic_bits: self.arr_proto_baseline.get("includes").copied().unwrap_or(0),
             arr_index_of_intrinsic_bits: self.arr_proto_baseline.get("indexOf").copied().unwrap_or(0),
             arr_iter_witness: {
@@ -4911,12 +4912,12 @@ impl<'p> Vm<'p> {
     pub(crate) fn static_fn_exec(
         &mut self,
         op: crate::bytecode::StaticFn,
-        args: Vec<Value>,
+        args: &[Value],
     ) -> Result<Value, Thrown> {
         use crate::bytecode::StaticFn as S;
         let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         Ok(match op {
-            S::ArrayOf => Value::heap(self.heap.alloc(HeapObj::Array(args))),
+            S::ArrayOf => Value::heap(self.heap.alloc(HeapObj::Array(args.to_vec()))),
             S::NumberIsInteger => Value::bool(num_is_integer(a0)),
             S::NumberIsNaN => Value::bool(a0.is_double() && a0.as_f64().is_nan()),
             S::NumberIsFinite => Value::bool(num_is_finite(a0)),
@@ -4925,10 +4926,10 @@ impl<'p> Vm<'p> {
                 // ToUint16(ToNumber(v)) per arg, in argument order;
                 // adjacent (high, low) surrogate halves combine into
                 // the astral scalar — see `string_from_char_codes`.
-                self.string_from_char_codes_val(&args)?
+                self.string_from_char_codes_val(args)?
             }
-            S::StringFromCodePoint => self.string_from_code_points_val(&args)?,
-            S::ObjectAssign => self.object_assign(&args)?,
+            S::StringFromCodePoint => self.string_from_code_points_val(args)?,
+            S::ObjectAssign => self.object_assign(args)?,
             S::ObjectFromEntries => self.object_from_entries(a0)?,
             S::PromiseResolve => {
                 // Promise.resolve(p) of an existing Promise is identity
@@ -4988,11 +4989,32 @@ impl<'p> Vm<'p> {
                             .into(),
                     ));
                 }
-                let key = self.to_property_key(
-                    args.get(1).copied().unwrap_or(Value::UNDEFINED),
-                )?;
+                let k_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let desc = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-                self.object_define_property(a0, &key, desc)?;
+                // Avoid String heap allocation when the property key is already
+                // a short flat UTF-8 string (e.g. esbuild `__defNormalProp`).
+                let mut stack_key = [0u8; 64];
+                let stack_len = if k_val.is_heap() {
+                    match self.heap.get(k_val.heap_index()) {
+                        HeapObj::Str(js)
+                            if js.as_bytes().len() <= stack_key.len()
+                                && !js.as_bytes().starts_with(b"@@") =>
+                        {
+                            let b = js.as_bytes();
+                            stack_key[..b.len()].copy_from_slice(b);
+                            Some(b.len())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(key) = stack_len.and_then(|n| std::str::from_utf8(&stack_key[..n]).ok()) {
+                    self.object_define_property(a0, key, desc)?;
+                } else {
+                    let key = self.to_property_key(k_val)?;
+                    self.object_define_property(a0, &key, desc)?;
+                }
                 a0
             }
             S::ObjectDefineProperties => {
@@ -5626,24 +5648,36 @@ impl<'p> Vm<'p> {
             let mut map_pairs: Option<Vec<(Value, Value)>> = None;
             let mut array_src: Option<u32> = None;
             if vv.is_heap() {
-                match self.heap.get(vv.heap_index()) {
-                    // Deferred like the cases below: a hole in the
-                    // source resolves through the prototype chain,
-                    // which can run a getter, so it must not happen
-                    // under this borrow.
-                    HeapObj::Array(_) => array_src = Some(vv.heap_index()),
-                    HeapObj::Set(items) => {
-                        // Skip tombstoned (deleted) slots.
-                        let elems: Vec<Value> = items
-                            .iter()
-                            .copied()
-                            .filter(|v| !v.is_hole())
-                            .collect();
-                        if let HeapObj::Array(d) = self.heap.get_mut(aidx) {
-                            if d.is_empty() {
-                                *d = elems;
-                            } else {
-                                d.extend(elems);
+                let sidx = vv.heap_index();
+                match self.heap.get(sidx) {
+                    // Direct zero-temp-Vec bulk copy for dense hole-free arrays.
+                    HeapObj::Array(_) => {
+                        if sidx != aidx
+                            && (self.arr_props.is_empty() || !self.arr_props.has(sidx))
+                            && (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
+                            && (self.arguments_objs.is_empty() || !self.arguments_objs.has(sidx))
+                            && self.heap.array_extend_from_array(aidx, sidx)
+                        {
+                            return Ok(());
+                        }
+                        array_src = Some(sidx);
+                    }
+                    HeapObj::Set(_) => {
+                        if self.heap.array_extend_from_set(aidx, sidx) {
+                            return Ok(());
+                        }
+                        if let HeapObj::Set(items) = self.heap.get(sidx) {
+                            let elems: Vec<Value> = items
+                                .iter()
+                                .copied()
+                                .filter(|v| !v.is_hole())
+                                .collect();
+                            if let HeapObj::Array(d) = self.heap.get_mut(aidx) {
+                                if d.is_empty() {
+                                    *d = elems;
+                                } else {
+                                    d.extend(elems);
+                                }
                             }
                         }
                     }

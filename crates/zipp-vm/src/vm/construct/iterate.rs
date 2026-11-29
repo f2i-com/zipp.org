@@ -86,29 +86,76 @@ impl<'p> Vm<'p> {
         }
         let ti = target.heap_index();
         if src.is_heap() && src.heap_index() != ti {
-            let copy = match (self.heap.get(src.heap_index()), self.heap.get(ti)) {
-                (HeapObj::Object(sm), HeapObj::Object(tm))
-                    if !sm.is_ctor
-                        && tm.is_empty()
-                        && tm.extensible
-                        && tm.class.is_none()
-                        && !tm.class_proto =>
-                {
-                    sm.spread_copy()
-                }
-                _ => None,
-            };
-            if let Some(copy) = copy {
-                for &v in copy.vals_slice() {
-                    if v.is_heap() {
-                        self.heap.write_barrier_val(ti, v);
+            let si = src.heap_index();
+            let plain_src = !(si == self.global_this && self.global_this != 0)
+                && (self.module_namespaces.is_empty() || !self.module_namespaces.contains_key(&si))
+                && (self.deferred_ns_state.is_empty() || !self.deferred_ns_state.contains_key(&si));
+            if plain_src {
+                #[cfg(not(feature = "safe-sandbox"))]
+                if self.heap.spread_copy_into_empty(ti, si) {
+                    if self.ic_obj_ok(ti) {
+                        self.heap.refresh_mirror(ti);
                     }
+                    return Ok(());
                 }
-                if let HeapObj::Object(tm) = self.heap.get_mut(ti) {
-                    tm.assign_spread_copy(copy);
+                let copy = match (self.heap.get(si), self.heap.get(ti)) {
+                    (HeapObj::Object(sm), HeapObj::Object(tm))
+                        if !sm.is_ctor
+                            && tm.is_empty()
+                            && tm.extensible
+                            && tm.class.is_none()
+                            && !tm.class_proto =>
+                    {
+                        sm.spread_copy()
+                    }
+                    _ => None,
+                };
+                if let Some(copy) = copy {
+                    for &v in copy.vals_slice() {
+                        if v.is_heap() {
+                            self.heap.write_barrier_val(ti, v);
+                        }
+                    }
+                    if let HeapObj::Object(tm) = self.heap.get_mut(ti) {
+                        tm.assign_spread_copy(copy);
+                    }
+                    self.heap.bump_version(ti);
+                    if self.ic_obj_ok(ti) {
+                        self.heap.refresh_mirror(ti);
+                    }
+                    return Ok(());
                 }
-                self.heap.bump_version(ti);
-                return Ok(());
+                // Fast direct copy for a NON-empty plain target (`{ a: 1, ...src }`,
+                // `{ ...a, ...b }`): avoids `object_own_keys` (HeapObj::Array +
+                // HeapObj::Str per key), `get_prop`, and temporary `ObjMap`.
+                let direct = match (self.heap.get(si), self.heap.get(ti)) {
+                    (HeapObj::Object(sm), HeapObj::Object(tm))
+                        if tm.extensible
+                            && tm.class.is_none()
+                            && !tm.class_proto
+                            && !tm.is_ctor =>
+                    {
+                        sm.direct_spread_snapshot()
+                    }
+                    _ => crate::heap::DirectSpread::Slow,
+                };
+                match direct {
+                    crate::heap::DirectSpread::Empty => return Ok(()),
+                    crate::heap::DirectSpread::Planned { all, vals, len } => {
+                        let keys = all.keys();
+                        for i in 0..len {
+                            self.init_data_prop_static_object(ti, keys[i].as_str(), vals[i]);
+                        }
+                        return Ok(());
+                    }
+                    crate::heap::DirectSpread::Owned { keys, vals, len } => {
+                        for i in 0..len {
+                            self.init_data_prop_static_object(ti, keys[i].as_str(), vals[i]);
+                        }
+                        return Ok(());
+                    }
+                    crate::heap::DirectSpread::Slow => {}
+                }
             }
         }
         // Everything else: the general CopyDataProperties (getters, proxies,
@@ -2523,24 +2570,48 @@ impl<'p> Vm<'p> {
                 "TypeError: Array.from requires an array-like or iterable object",
             ));
         }
+        let mapping = mapfn != Value::UNDEFINED;
+        let arr_proto_here = self.native_home(self.arr_proto);
+        let is_array_global = this_ctor.is_heap()
+            && matches!(self.heap.get(this_ctor.heap_index()), HeapObj::Object(m)
+                if m.get("prototype").is_some_and(|p| p.is_heap() && p.heap_index() == arr_proto_here));
+        let custom_ctor = !is_array_global && self.is_constructor(this_ctor);
+        // Fast unmapped shallow-clone for plain dense Arrays (including DOM
+        // Array subclasses like `NodeList`/`NamedNodeMap` whose `@@iterator`
+        // inherits pristine `%Array.prototype%[@@iterator]`) and `Set`s:
+        // skips `get_prop("@@iterator")`, `host_result_roots`, and per-element
+        // loop overhead in favour of one pooled bulk copy.
+        if !mapping
+            && !custom_ctor
+            && self.obj_realm.is_empty()
+            && self.native_callee_realm.is_none()
+            && src.is_heap()
+            && self.builtin_iter_fast(src, false)
+        {
+            let sidx = src.heap_index();
+            match self.heap.get(sidx) {
+                HeapObj::Array(_)
+                    if (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
+                        && (self.arguments_objs.is_empty() || !self.arguments_objs.has(sidx)) =>
+                {
+                    if let Some(dst) = self.heap.clone_dense_array_pooled(sidx) {
+                        return Ok(Value::heap(dst));
+                    }
+                }
+                HeapObj::Set(_) => {
+                    if let Some(dst) = self.heap.clone_set_to_array_pooled(sidx) {
+                        return Ok(Value::heap(dst));
+                    }
+                }
+                _ => {}
+            }
+        }
         // usingIterator = GetMethod(items, @@iterator): one observable Get; a
         // non-callable non-nullish @@iterator is a TypeError.
         let using_iter = self.get_prop(src, "@@iterator")?;
         if !using_iter.is_nullish() && !self.is_callable(using_iter) {
             return Err(Thrown::from_static("TypeError: @@iterator is not a function"));
         }
-        let mapping = mapfn != Value::UNDEFINED;
-        // The %Array% intrinsic (or a non-constructor receiver) builds a plain
-        // dense Array; any OTHER constructor receiver is constructed and
-        // receives its elements via CreateDataPropertyOrThrow.
-        // "%Array%" means THIS built-in's realm's — `other.Array.from.call(Array,…)`
-        // must really `Construct` the main-realm Array, because the dense shortcut
-        // creates the array in the RUNNING built-in's realm (`from_realms.js`).
-        let arr_proto_here = self.native_home(self.arr_proto);
-        let is_array_global = this_ctor.is_heap()
-            && matches!(self.heap.get(this_ctor.heap_index()), HeapObj::Object(m)
-                if m.get("prototype").is_some_and(|p| p.is_heap() && p.heap_index() == arr_proto_here));
-        let custom_ctor = !is_array_global && self.is_constructor(this_ctor);
         if self.is_callable(using_iter) {
             // Iterator path, in spec order: A = Construct(C) — NO arguments —
             // BEFORE the iterator is obtained; then drive next() manually with

@@ -4441,6 +4441,20 @@ pub struct Vm<'p> {
     /// DOM `NodeList extends Array`): `(first_proto_idx, proto_ver, chain_epoch)`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) arr_push_sub_cache: (u32, u32, u32),
+    /// 1-slot cache for zero-FFI `<stub:arr_search>` / `<stub:arr_push>` /
+    /// `<stub:arr_pop>` / `<stub:arr_at>` on plain 1-hop Array subclasses (e.g.
+    /// `NodeList extends Array`) proven to reach `arr_proto` with no indexed keys
+    /// and no override of `push`/`pop`/`indexOf`/`includes`/`at`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) arr_sub_proto_bits: u64,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) arr_sub_proto_ver: u32,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) arr_sub_proto_epoch: u32,
+    /// Direct-mapped 256-entry `(before_shape, after_shape)` transition cache for
+    /// `init_data_prop_dyn_object`, `init_data_prop_static_object`, `define_field_append`,
+    /// and `object_define_property_inner` (verified against `shape_key_plans[after]`).
+    pub(crate) init_prop_cache: [(u32, u32); 256],
     /// Direct-mapped `(class_id, key_id) -> value_bits` memo for class methods
     /// and proved-absent properties across all receiver shapes of a class,
     /// probed inline from `mega_get_prop_stub`.

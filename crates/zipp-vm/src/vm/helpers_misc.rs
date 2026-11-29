@@ -2062,16 +2062,130 @@ pub(crate) extern "win64" fn jit_init_data_prop_dyn(
     0
 }
 
+#[inline(always)]
+fn init_prop_cache_slot(before: u32, key: &str) -> usize {
+    let b = key.as_bytes();
+    let mut h = (before as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (b.len() as u64);
+    for &c in b {
+        h = (h ^ (c as u64)).wrapping_mul(0x1000_0000_01B3);
+    }
+    ((h >> 32) ^ h) as usize & 255
+}
+
 impl<'p> Vm<'p> {
+    /// Fast cached default-data append (`before -> after`) for an already-known
+    /// absent key on plain `HeapObj::Object` at `oi`. Caller has already run the
+    /// write barrier and verified `before != DICT`.
+    #[inline]
+    pub(crate) fn try_append_data_cached(
+        &mut self,
+        oi: u32,
+        before: u32,
+        old_len: usize,
+        key: &str,
+        v: Value,
+    ) -> bool {
+        let slot = init_prop_cache_slot(before, key);
+        let (cb, ca) = self.init_prop_cache[slot];
+        if cb == before && ca != 0 {
+            #[cfg(not(feature = "safe-sandbox"))]
+            if let Some(plan) = self.shape_key_plans.get(ca as usize).and_then(Option::as_ref) {
+                if plan.len() == old_len + 1 && plan.keys()[old_len].as_str() == key {
+                    let pkey = plan.keys()[old_len].as_str();
+                    if let HeapObj::Object(map) = self.heap.get_mut(oi) {
+                        if map.slot_len() == old_len {
+                            let borrow = crate::bytecode::plan_borrow_enabled();
+                            // SAFETY: VM's shape plans outlive the heap's maps.
+                            unsafe {
+                                map.append_data_planned(pkey, v, ca, plan, borrow);
+                            }
+                            self.heap.bump_version(oi);
+                            #[cfg(feature = "jit")]
+                            if self.ic_obj_ok(oi) {
+                                self.heap.refresh_mirror(oi);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "safe-sandbox")]
+            if let Some(plan) = self
+                .shape_key_plans
+                .get(ca as usize)
+                .and_then(Option::as_ref)
+                .cloned()
+            {
+                if plan.len() == old_len + 1 && plan.keys()[old_len].as_str() == key {
+                    if let HeapObj::Object(map) = self.heap.get_mut(oi) {
+                        if map.slot_len() == old_len {
+                            map.append_data_shaped(key, v, ca, Some(plan));
+                            self.heap.bump_version(oi);
+                            #[cfg(feature = "jit")]
+                            if self.ic_obj_ok(oi) {
+                                self.heap.refresh_mirror(oi);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let after = crate::shape::add(
+            before,
+            key,
+            crate::shape::attr_bits(true, true, true, false),
+        );
+        if after == crate::shape::DICT {
+            return false;
+        }
+        if let Some(plan) = shape_key_plan(self, after) {
+            if plan.len() == old_len + 1 {
+                let pkey = plan.keys()[old_len].as_str();
+                let committed = match self.heap.get_mut(oi) {
+                    HeapObj::Object(map) if map.slot_len() == old_len => {
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        {
+                            let borrow = crate::bytecode::plan_borrow_enabled();
+                            // SAFETY: VM's shape plans outlive the heap's maps.
+                            unsafe {
+                                map.append_data_planned(pkey, v, after, &plan, borrow);
+                            }
+                        }
+                        #[cfg(feature = "safe-sandbox")]
+                        {
+                            map.append_data_shaped(pkey, v, after, Some(plan.clone()));
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if committed {
+                    self.init_prop_cache[slot] = (before, after);
+                    self.heap.bump_version(oi);
+                    #[cfg(feature = "jit")]
+                    if self.ic_obj_ok(oi) {
+                        self.heap.refresh_mirror(oi);
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Commit `InitDataPropDyn` (`{ [k]: v }`) onto an ordinary `HeapObj::Object`
     /// at heap slot `oi`, borrowing flat UTF-8 string / Symbol keys without
     /// cloning and reusing shared `shape_key_plans` when appending shaped keys.
     pub(crate) fn init_data_prop_dyn_object(&mut self, oi: u32, k: Value, v: Value) {
         enum Action {
             OverwriteData(usize),
-            AppendShaped(u32, usize),
+            AppendCached(u32, usize, u32),
+            AppendShaped(u32, usize, usize),
             Slow,
         }
+        let mut key_buf = [0u8; 64];
+        let mut key_len: usize = usize::MAX;
         let action = if k.is_heap() {
             let kidx = k.heap_index();
             let borrowed_key: Option<&str> = match self.heap.get(kidx) {
@@ -2085,27 +2199,78 @@ impl<'p> Vm<'p> {
                 match self.heap.get(oi) {
                     HeapObj::Object(m) => {
                         let before = m.shape();
-                        let existing = if before != crate::shape::DICT {
-                            crate::vm::ic::own_pos_in(&self.own_slot_cache, m, ks)
-                        } else {
-                            m.pos(ks)
-                        };
-                        match existing {
-                            Some(i) if !m.may_deviate_attrs() => Action::OverwriteData(i),
-                            Some(_) => Action::Slow,
-                            None if before != crate::shape::DICT => {
-                                let after = crate::shape::add(
-                                    before,
-                                    ks,
-                                    crate::shape::attr_bits(true, true, true, false),
-                                );
-                                if after != crate::shape::DICT {
-                                    Action::AppendShaped(after, m.slot_len())
+                        let old_len = m.slot_len();
+                        if before != crate::shape::DICT {
+                            let slot = init_prop_cache_slot(before, ks);
+                            let (cb, ca) = self.init_prop_cache[slot];
+                            if cb == before && ca != 0 {
+                                if let Some(plan) =
+                                    self.shape_key_plans.get(ca as usize).and_then(Option::as_ref)
+                                {
+                                    if plan.len() == old_len + 1
+                                        && plan.keys()[old_len].as_str() == ks
+                                    {
+                                        Action::AppendCached(ca, old_len, before)
+                                    } else {
+                                        let existing = if old_len == 0 {
+                                            None
+                                        } else {
+                                            crate::vm::ic::own_pos_in(&self.own_slot_cache, m, ks)
+                                        };
+                                        match existing {
+                                            Some(i) if !m.may_deviate_attrs() => {
+                                                Action::OverwriteData(i)
+                                            }
+                                            Some(_) => Action::Slow,
+                                            None => {
+                                                let after = crate::shape::add(
+                                                    before,
+                                                    ks,
+                                                    crate::shape::attr_bits(true, true, true, false),
+                                                );
+                                                if after != crate::shape::DICT {
+                                                    Action::AppendShaped(after, old_len, slot)
+                                                } else {
+                                                    Action::Slow
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
                                     Action::Slow
                                 }
+                            } else {
+                                let existing = if old_len == 0 {
+                                    None
+                                } else {
+                                    crate::vm::ic::own_pos_in(&self.own_slot_cache, m, ks)
+                                };
+                                match existing {
+                                    Some(i) if !m.may_deviate_attrs() => Action::OverwriteData(i),
+                                    Some(_) => Action::Slow,
+                                    None => {
+                                        let after = crate::shape::add(
+                                            before,
+                                            ks,
+                                            crate::shape::attr_bits(true, true, true, false),
+                                        );
+                                        if after != crate::shape::DICT {
+                                            if ks.len() <= key_buf.len() {
+                                                key_buf[..ks.len()].copy_from_slice(ks.as_bytes());
+                                                key_len = ks.len();
+                                            }
+                                            Action::AppendShaped(after, old_len, slot)
+                                        } else {
+                                            Action::Slow
+                                        }
+                                    }
+                                }
                             }
-                            None => Action::Slow,
+                        } else {
+                            match m.pos(ks) {
+                                Some(i) if !m.may_deviate_attrs() => Action::OverwriteData(i),
+                                _ => Action::Slow,
+                            }
                         }
                     }
                     _ => Action::Slow,
@@ -2116,6 +2281,7 @@ impl<'p> Vm<'p> {
         } else {
             Action::Slow
         };
+        let _ = (key_buf, key_len);
         self.store_barrier(crate::heap::gcoracle::DEFINE_PROP, oi, v);
         match action {
             Action::OverwriteData(i) => {
@@ -2125,7 +2291,51 @@ impl<'p> Vm<'p> {
                 self.heap.bump_version(oi);
                 return;
             }
-            Action::AppendShaped(after, old_len) => {
+            Action::AppendCached(after, old_len, _before) => {
+                #[cfg(not(feature = "safe-sandbox"))]
+                if let Some(plan) = self.shape_key_plans.get(after as usize).and_then(Option::as_ref)
+                {
+                    let pkey = plan.keys()[old_len].as_str();
+                    if let HeapObj::Object(map) = self.heap.get_mut(oi) {
+                        if map.slot_len() == old_len {
+                            let borrow = crate::bytecode::plan_borrow_enabled();
+                            // SAFETY: VM's shape plans outlive the heap's maps.
+                            unsafe {
+                                map.append_data_planned(pkey, v, after, plan, borrow);
+                            }
+                            self.heap.bump_version(oi);
+                            if self.ic_obj_ok(oi) {
+                                self.heap.refresh_mirror(oi);
+                            }
+                            return;
+                        }
+                    }
+                }
+                #[cfg(feature = "safe-sandbox")]
+                if let Some(plan) = self
+                    .shape_key_plans
+                    .get(after as usize)
+                    .and_then(Option::as_ref)
+                    .cloned()
+                {
+                    let pkey = plan.keys()[old_len].as_str();
+                    if let HeapObj::Object(map) = self.heap.get_mut(oi) {
+                        if map.slot_len() == old_len {
+                            map.append_data_shaped(pkey, v, after, Some(plan.clone()));
+                            self.heap.bump_version(oi);
+                            if self.ic_obj_ok(oi) {
+                                self.heap.refresh_mirror(oi);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            Action::AppendShaped(after, old_len, slot) => {
+                let before = match self.heap.get(oi) {
+                    HeapObj::Object(m) => m.shape(),
+                    _ => crate::shape::DICT,
+                };
                 if let Some(plan) = shape_key_plan(self, after) {
                     if plan.len() == old_len + 1 {
                         let key = plan.keys()[old_len].as_str();
@@ -2148,6 +2358,7 @@ impl<'p> Vm<'p> {
                             _ => false,
                         };
                         if committed {
+                            self.init_prop_cache[slot] = (before, after);
                             self.heap.bump_version(oi);
                             if self.ic_obj_ok(oi) {
                                 self.heap.refresh_mirror(oi);
@@ -2174,89 +2385,113 @@ impl<'p> Vm<'p> {
     /// keys so non-finalized object literals (e.g. after spread/computed keys)
     /// avoid `PropKeys::make_owned`, key string cloning, and `ObjMap::define`.
     pub(crate) fn init_data_prop_static_object(&mut self, oi: u32, key: &str, v: Value) {
-        enum Action {
-            OverwriteData(usize),
-            AppendShaped(u32, usize),
-            Slow,
-        }
-        let action = match self.heap.get(oi) {
-            HeapObj::Object(m) => {
-                let before = m.shape();
-                let existing = if before != crate::shape::DICT {
-                    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
-                    {
-                        crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key)
-                    }
-                    #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
-                    {
-                        m.pos(key)
-                    }
-                } else {
-                    m.pos(key)
-                };
-                match existing {
-                    Some(i) if !m.may_deviate_attrs() => Action::OverwriteData(i),
-                    Some(_) => Action::Slow,
-                    None if before != crate::shape::DICT => {
-                        let after = crate::shape::add(
-                            before,
-                            key,
-                            crate::shape::attr_bits(true, true, true, false),
-                        );
-                        if after != crate::shape::DICT {
-                            Action::AppendShaped(after, m.slot_len())
-                        } else {
-                            Action::Slow
-                        }
-                    }
-                    None => Action::Slow,
-                }
-            }
-            _ => Action::Slow,
-        };
         self.heap.write_barrier_val(oi, v);
-        match action {
-            Action::OverwriteData(i) => {
+        let (before, old_len, may_dev) = match self.heap.get(oi) {
+            HeapObj::Object(m) => (m.shape(), m.slot_len(), m.may_deviate_attrs()),
+            _ => {
                 if let HeapObj::Object(m) = self.heap.get_mut(oi) {
-                    m.set_val_at(i, v);
+                    m.define(key, v, crate::heap::PropAttr::data());
                 }
                 self.heap.bump_version(oi);
                 return;
             }
-            Action::AppendShaped(after, old_len) => {
-                if let Some(plan) = shape_key_plan(self, after) {
-                    if plan.len() == old_len + 1 {
+        };
+        if before != crate::shape::DICT {
+            // Fast path: check cached `(before, key) -> after` transition first!
+            // A hit proves `key` is absent from `before` (shapes have unique keys),
+            // bypassing both `own_pos_in` and `shape::add`.
+            let slot = init_prop_cache_slot(before, key);
+            let (cb, ca) = self.init_prop_cache[slot];
+            if cb == before && ca != 0 {
+                #[cfg(not(feature = "safe-sandbox"))]
+                if let Some(plan) = self.shape_key_plans.get(ca as usize).and_then(Option::as_ref) {
+                    if plan.len() == old_len + 1 && plan.keys()[old_len].as_str() == key {
                         let pkey = plan.keys()[old_len].as_str();
-                        let committed = match self.heap.get_mut(oi) {
-                            HeapObj::Object(map) if map.slot_len() == old_len => {
-                                #[cfg(not(feature = "safe-sandbox"))]
-                                {
-                                    let borrow = crate::bytecode::plan_borrow_enabled();
-                                    // SAFETY: VM's shape plans outlive the heap's maps.
-                                    unsafe {
-                                        map.append_data_planned(pkey, v, after, &plan, borrow);
-                                    }
+                        if let HeapObj::Object(map) = self.heap.get_mut(oi) {
+                            if map.slot_len() == old_len {
+                                let borrow = crate::bytecode::plan_borrow_enabled();
+                                // SAFETY: VM's shape plans outlive the heap's maps.
+                                unsafe {
+                                    map.append_data_planned(pkey, v, ca, plan, borrow);
                                 }
-                                #[cfg(feature = "safe-sandbox")]
-                                {
-                                    map.append_data_shaped(pkey, v, after, Some(plan.clone()));
+                                self.heap.bump_version(oi);
+                                #[cfg(feature = "jit")]
+                                if self.ic_obj_ok(oi) {
+                                    self.heap.refresh_mirror(oi);
                                 }
-                                true
+                                return;
                             }
-                            _ => false,
-                        };
-                        if committed {
-                            self.heap.bump_version(oi);
-                            #[cfg(feature = "jit")]
-                            if self.ic_obj_ok(oi) {
-                                self.heap.refresh_mirror(oi);
+                        }
+                    }
+                }
+                #[cfg(feature = "safe-sandbox")]
+                if let Some(plan) = self
+                    .shape_key_plans
+                    .get(ca as usize)
+                    .and_then(Option::as_ref)
+                    .cloned()
+                {
+                    if plan.len() == old_len + 1 && plan.keys()[old_len].as_str() == key {
+                        if let HeapObj::Object(map) = self.heap.get_mut(oi) {
+                            if map.slot_len() == old_len {
+                                map.append_data_shaped(key, v, ca, Some(plan));
+                                self.heap.bump_version(oi);
+                                #[cfg(feature = "jit")]
+                                if self.ic_obj_ok(oi) {
+                                    self.heap.refresh_mirror(oi);
+                                }
+                                return;
                             }
-                            return;
                         }
                     }
                 }
             }
-            Action::Slow => {}
+            let existing = if old_len == 0 {
+                None
+            } else {
+                match self.heap.get(oi) {
+                    HeapObj::Object(m) => {
+                        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                        {
+                            crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key)
+                        }
+                        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+                        {
+                            m.pos(key)
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            match existing {
+                Some(i) if !may_dev => {
+                    if let HeapObj::Object(m) = self.heap.get_mut(oi) {
+                        m.set_val_at(i, v);
+                    }
+                    self.heap.bump_version(oi);
+                    return;
+                }
+                None => {
+                    if self.try_append_data_cached(oi, before, old_len, key, v) {
+                        return;
+                    }
+                }
+                Some(_) => {}
+            }
+        } else {
+            let existing = match self.heap.get(oi) {
+                HeapObj::Object(m) => m.pos(key),
+                _ => None,
+            };
+            if let Some(i) = existing {
+                if !may_dev {
+                    if let HeapObj::Object(m) = self.heap.get_mut(oi) {
+                        m.set_val_at(i, v);
+                    }
+                    self.heap.bump_version(oi);
+                    return;
+                }
+            }
         }
         if let HeapObj::Object(m) = self.heap.get_mut(oi) {
             m.define(key, v, crate::heap::PropAttr::data());
@@ -3891,7 +4126,12 @@ pub(crate) extern "win64" fn jit_set_index(
                 return 0;
             }
             let mut writable_slot = None;
-            let mut new_key: Option<(String, bool)> = None;
+            enum NewKey {
+                None,
+                Stack([u8; 64], usize, bool),
+                Heap(String, bool),
+            }
+            let mut new_key = NewKey::None;
             let mut sym_proof: Option<(u32, u32, usize, [(u32, u32); ADD_WAY_HOPS])> = None;
             let key_info: Option<(&str, bool)> = match vm.heap.get(key.heap_index()) {
                 HeapObj::Symbol { prop_key, .. } => Some((prop_key.as_str(), true)),
@@ -3905,11 +4145,22 @@ pub(crate) extern "win64" fn jit_set_index(
                         _ => None,
                     }),
             };
+            let copy_key = |k: &str, is_sym: bool| -> NewKey {
+                if k.len() <= 64 {
+                    let mut buf = [0u8; 64];
+                    buf[..k.len()].copy_from_slice(k.as_bytes());
+                    NewKey::Stack(buf, k.len(), is_sym)
+                } else {
+                    NewKey::Heap(k.to_string(), is_sym)
+                }
+            };
             if let Some((k, is_symbol)) = key_info {
                 // (A class prototype's writes must reach `set_prop`.)
                 if let HeapObj::Object(m) = vm.heap.get(oidx) {
                     if !m.class_proto {
-                        let existing = if m.shape() != crate::shape::DICT {
+                        let existing = if m.slot_len() == 0 {
+                            None
+                        } else if m.shape() != crate::shape::DICT {
                             crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, k)
                         } else {
                             m.pos(k)
@@ -3954,11 +4205,11 @@ pub(crate) extern "win64" fn jit_set_index(
                                             cur = next;
                                         }
                                         if clear {
-                                            new_key = Some((k.to_string(), true));
+                                            new_key = copy_key(k, true);
                                         }
                                     }
                                 } else if vm.plain_string_key_add_clear(oidx, k) {
-                                    new_key = Some((k.to_string(), false));
+                                    new_key = copy_key(k, false);
                                 }
                             } else if let Some(class) = m.class {
                                 if !m.is_ctor
@@ -3975,7 +4226,7 @@ pub(crate) extern "win64" fn jit_set_index(
                                         if is_symbol && m.shape() != crate::shape::DICT {
                                             sym_proof = Some((m.shape(), class, n, hops));
                                         }
-                                        new_key = Some((k.to_string(), is_symbol));
+                                        new_key = copy_key(k, is_symbol);
                                     }
                                 }
                             }
@@ -3991,12 +4242,20 @@ pub(crate) extern "win64" fn jit_set_index(
                     return 0;
                 }
             }
-            if let Some((k, is_symbol)) = new_key {
+            if !matches!(new_key, NewKey::None) {
+                let (k_ref, is_symbol): (&str, bool) = match &new_key {
+                    NewKey::Stack(buf, len, sym) => {
+                        // SAFETY: copied from valid `&str` above.
+                        (unsafe { std::str::from_utf8_unchecked(&buf[..*len]) }, *sym)
+                    }
+                    NewKey::Heap(s, sym) => (s.as_str(), *sym),
+                    NewKey::None => unreachable!(),
+                };
                 #[cfg(not(feature = "safe-sandbox"))]
                 let sym_plan = if let Some((before, _, _, _)) = sym_proof {
                     let after = crate::shape::add(
                         before,
-                        &k,
+                        k_ref,
                         crate::shape::attr_bits(true, true, true, false),
                     );
                     shape_key_plan(vm, after).map(|p| (after, p))
@@ -4005,34 +4264,47 @@ pub(crate) extern "win64" fn jit_set_index(
                 };
                 let mut new_slot = None;
                 let mut after_shape = crate::shape::DICT;
-                if let HeapObj::Object(m) = vm.heap.get_mut(oidx) {
-                    // Arbitrary dynamic string keys are dictionary-like data;
-                    // Symbol keys (e.g. LinkeDOM `this[NEXT]`) are structural
-                    // fields and keep shaped layouts + shared plans so even the
-                    // first miss preserves `ValStore::Slab` and `OBJ_FLAG_INLINE_ADD`.
-                    #[cfg(not(feature = "safe-sandbox"))]
-                    let used_plan = if let Some((pa, ref plan)) = sym_plan {
+                #[cfg(not(feature = "safe-sandbox"))]
+                let mut used_plan = false;
+                #[cfg(feature = "safe-sandbox")]
+                let used_plan = false;
+                #[cfg(not(feature = "safe-sandbox"))]
+                if let Some((pa, ref plan)) = sym_plan {
+                    if let HeapObj::Object(m) = vm.heap.get_mut(oidx) {
                         if plan.len() == m.slot_len() + 1 && !plan.has_element_key() {
                             let borrow = crate::bytecode::plan_borrow_enabled();
                             // SAFETY: VM's shape plans outlive the heap's maps.
                             unsafe {
-                                m.append_data_planned(&k, Value::from_bits(val_bits), pa, plan, borrow);
+                                m.append_data_planned(k_ref, Value::from_bits(val_bits), pa, plan, borrow);
                             }
-                            true
-                        } else {
-                            false
+                            used_plan = true;
+                            new_slot = Some(m.slot_len() - 1);
+                            after_shape = m.shape();
                         }
-                    } else {
-                        false
-                    };
-                    #[cfg(feature = "safe-sandbox")]
-                    let used_plan = false;
-                    if !used_plan {
-                        let _data = (!is_symbol).then(crate::shape::data_keys);
-                        m.push_data(k, Value::from_bits(val_bits));
                     }
-                    new_slot = Some(m.slot_len() - 1);
-                    after_shape = m.shape();
+                }
+                if !used_plan {
+                    let owned_k = match new_key {
+                        NewKey::Heap(s, _) => s,
+                        NewKey::Stack(buf, len, _) => {
+                            let ks = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            {
+                                vm.heap.take_key_buf(ks)
+                            }
+                            #[cfg(feature = "safe-sandbox")]
+                            {
+                                ks.to_string()
+                            }
+                        }
+                        NewKey::None => unreachable!(),
+                    };
+                    if let HeapObj::Object(m) = vm.heap.get_mut(oidx) {
+                        let _data = (!is_symbol).then(crate::shape::data_keys);
+                        m.push_data(owned_k, Value::from_bits(val_bits));
+                        new_slot = Some(m.slot_len() - 1);
+                        after_shape = m.shape();
+                    }
                 }
                 if let Some(s) = new_slot {
                     vm.heap.bump_version(oidx); // a key add reallocs `vals`
@@ -4078,13 +4350,19 @@ pub(crate) extern "win64" fn jit_set_index(
             // live in `arr_props`. Serve both existing writable updates and new
             // extensible appends after verifying the prototype chain has no
             // accessor / non-writable binding for the Symbol key.
-            let sym_key = match vm.heap.get(key.heap_index()) {
-                HeapObj::Symbol { prop_key, .. } => Some(prop_key.clone()),
+            let mut sym_buf = [0u8; 32];
+            let sym_len = match vm.heap.get(key.heap_index()) {
+                HeapObj::Symbol { prop_key, .. } if prop_key.len() <= sym_buf.len() => {
+                    sym_buf[..prop_key.len()].copy_from_slice(prop_key.as_bytes());
+                    Some(prop_key.len())
+                }
                 _ => None,
             };
-            if let Some(k) = sym_key {
+            if let Some(n) = sym_len {
+                // SAFETY: copied from valid UTF-8 `prop_key`.
+                let k = unsafe { std::str::from_utf8_unchecked(&sym_buf[..n]) };
                 if let Some(m) = vm.arr_props.get_mut(&oidx) {
-                    if let Some(i) = m.pos(&k) {
+                    if let Some(i) = m.pos(k) {
                         let a = m.attr_at(i);
                         if !a.accessor && a.writable && !m.val_at(i).is_uninitialized() {
                             m.set_val_at(i, Value::from_bits(val_bits));
@@ -4116,7 +4394,7 @@ pub(crate) extern "win64" fn jit_set_index(
                         }
                         match vm.heap.get(p) {
                             HeapObj::Object(pm) if !pm.is_ctor && pm.class.is_none() => {
-                                if let Some(pi) = crate::vm::ic::own_pos_in(&vm.own_slot_cache, pm, &k) {
+                                if let Some(pi) = crate::vm::ic::own_pos_in(&vm.own_slot_cache, pm, k) {
                                     let pa = pm.attr_at(pi);
                                     if pa.accessor || !pa.writable {
                                         clear = false;
@@ -4140,7 +4418,7 @@ pub(crate) extern "win64" fn jit_set_index(
                             .arr_props
                             .entry(oidx)
                             .or_insert_with(crate::heap::ObjMap::new_side_table)
-                            .set(&k, Value::from_bits(val_bits));
+                            .set(k, Value::from_bits(val_bits));
                         if added {
                             vm.heap.bump_version(oidx);
                         }
@@ -5152,6 +5430,7 @@ pub(crate) extern "win64" fn jit_array_push(
             }
             if hops == 1 {
                 vm.arr_push_sub_cache = (fp_idx, fp_ver, ce);
+                vm.try_cache_arr_sub_proto(first_proto);
             }
         }
     }
@@ -5219,6 +5498,80 @@ pub(crate) extern "win64" fn jit_array_pop(vm: *mut core::ffi::c_void, arr_bits:
     // and a virtual length were excluded above).
     vm.heap.repair_arr_mirror(idx);
     value.bits()
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+impl Vm<'_> {
+    /// Record `first_proto` as the VM's cached 1-hop clean `Array` subclass
+    /// prototype (e.g. DOM `NodeList.prototype` / `NamedNodeMap.prototype`)
+    /// when it is a plain `HeapObj::Object` whose `[[Prototype]]` is
+    /// `self.arr_proto`, has `<= 16` slots, does not override any of the
+    /// methods served by the shared dense array stubs (`push`, `pop`,
+    /// `indexOf`, `includes`, `at`), and has no ASCII-digit own key.
+    ///
+    /// Native stubs guard on `proto_of[arr] == arr_sub_proto_bits`,
+    /// `heap.chain_epoch == arr_sub_proto_epoch`, and
+    /// `versions[fp_idx] == arr_sub_proto_ver`.
+    pub(crate) fn try_cache_arr_sub_proto(&mut self, first_proto: Value) {
+        if !first_proto.is_heap() {
+            return;
+        }
+        let fp_idx = first_proto.heap_index();
+        let fp_ver = self.heap.version_of(fp_idx);
+        let ce = self.heap.chain_epoch;
+        if self.arr_sub_proto_bits == first_proto.bits()
+            && self.arr_sub_proto_ver == fp_ver
+            && self.arr_sub_proto_epoch == ce
+        {
+            return;
+        }
+        if self.proto_of.get(&fp_idx).copied() != Some(Value::heap(self.arr_proto)) {
+            return;
+        }
+        let HeapObj::Object(map) = self.heap.get(fp_idx) else {
+            return;
+        };
+        if map.slot_len() > 16
+            || map.pos("push").is_some()
+            || map.pos("pop").is_some()
+            || map.pos("indexOf").is_some()
+            || map.pos("includes").is_some()
+            || map.pos("at").is_some()
+        {
+            return;
+        }
+        for s in 0..map.slot_len() {
+            if map
+                .key_at(s)
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+            {
+                return;
+            }
+        }
+        self.arr_sub_proto_bits = first_proto.bits();
+        self.arr_sub_proto_ver = fp_ver;
+        self.arr_sub_proto_epoch = ce;
+    }
+
+    /// Settle `arr_mirror[idx]` and (for clean 1-hop `Array` subclasses)
+    /// `arr_sub_proto_*` after a dense `Array.prototype.{at,indexOf,includes}`
+    /// fallback so subsequent calls hit the zero-FFI shared stubs directly.
+    #[inline]
+    pub(crate) fn settle_arr_stub_mirrors(&mut self, idx: u32) {
+        if let Some(&fp) = self.proto_of.get(&idx) {
+            self.try_cache_arr_sub_proto(fp);
+        }
+        if (self.arr_props.is_empty() || !self.arr_props.contains_key(&idx))
+            && (self.arguments_objs.is_empty() || !self.arguments_objs.contains_key(&idx))
+            && (self.array_js_len.is_empty() || !self.array_js_len.contains_key(&idx))
+            && (self.array_length_nonwritable.is_empty()
+                || !self.array_length_nonwritable.contains(&idx))
+        {
+            self.heap.repair_arr_mirror(idx);
+        }
+    }
 }
 
 env_off_switch! {
