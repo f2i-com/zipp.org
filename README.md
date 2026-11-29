@@ -1,90 +1,114 @@
 # ZIPP Redeveloped
 
-A **lightweight, modular, plugin-extensible polyglot VM** redesigned from `zipp.org` to be **significantly smaller**, **faster than Node.js v24.19.0**, **modular by default**, and **99.999% Test262-conformant**.
+A **lightweight, modular, plugin-extensible polyglot VM** redesigned from `zipp.org` to be **dramatically smaller**, **faster than Node.js v24.19.0**, **modular with zero VM duplication across all 6 language/runtime plugins**, **hardened for production plugin loading**, and **99.999% Test262-conformant**.
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the C-ABI v1 plugin specification, VM extension host design, and guide to authoring new language plugins.
+- Architecture & plugin authoring guide: [ARCHITECTURE.md](./ARCHITECTURE.md)
+- Normative C-ABI v2 stability & memory-safety spec: [docs/PLUGIN_ABI_STABILITY.md](./docs/PLUGIN_ABI_STABILITY.md)
+- Machine-readable reproducible benchmark artifact: [bench/results/latest.json](./bench/results/latest.json)
 
 ---
 
-## Highlights & Measured Results (Windows x86-64, Node.js v24.19.0)
+## Highlights & Measured Results
 
-| Metric | Original `zipp.org` (JS+PHP) | **`zipp_redeveloped` (Default `release-s` PGO)** | vs Original / Node.js |
-|---|---:|---:|---|
-| **Core `zipp.exe` size** | 14.96 MB | **8.67 MB** (incl. ZLZ1 Node ESM/CJS runtime) | **-42.1% smaller** (and **-66%** vs full polyglot) |
-| **Cold startup** (`examples/hello.js`, paired) | 10.0 ms | **10.5 ms** (Node.js: 36.4 ms) | **3.5x faster than Node.js** |
-| **`bench/real`** (13 workloads, 5-rep interleaved) | 0.571x Node | **0.565x Node (13/13 wins)** | **1.77x faster than Node.js**, faster than `zipp.org` |
-| **`bench/hostile`** (17 workloads, 5-rep interleaved) | 0.655x Node | **0.638x Node (14/17 wins)** | **1.57x faster than Node.js**, faster than `zipp.org` |
-| **`bench/apps`** (3 unmodified npm apps, 7-rep) | 1.19–2.10x wall | **1.14–2.14x wall** (`release` PGSO: **1.10–1.92x**) | 100% Node-identical output; `-O3` PGSO beats `zipp.org` 9/9 by **-6.1% to -8.3%** wall |
-| **Test262 conformance** (`2e58f87d`, full `test/`) | 96,563 / 96,564 | **96,563 / 96,564 (99.999%)** | **0 unexpected failures, 0 skips** |
-| **Language & runtime modularity** | Monolithic compile-time features | **6 dynamic C-ABI v1 plugins (`.dll`/`.so`)** | Lazy per-language load; 0.0 ms cost on plain JS |
+All numbers below are sourced directly from [bench/results/latest.json](./bench/results/latest.json) (built from clean commit `266b191`, Windows x86-64, AMD Ryzen 9 9950X3D, `rustc 1.92.0`, Node.js `v24.19.0`).
 
-All benchmark outputs verified **100% byte-for-byte identical** to Node.js v24.19.0.
+| Metric | Original `zipp.org` (JS+PHP) | **`zipp_redeveloped` Default (`release-s` PGO)** | **`zipp_redeveloped` Fast (`release` `-O3` PGSO)** | vs Original / Node.js |
+|---|---:|---:|---:|---|
+| **Core `zipp.exe` size** | 14.96 MB | **8.73 MB** (`9,155,584 B`) | **11.72 MB** (`12,290,048 B`) | **-41.6% smaller** default (**-21.7%** `-O3` PGSO) |
+| **Cold startup** (`examples/hello.js`, 11 paired reps) | 10.0 ms | **9.50 ms** (Node: 35.99 ms) | **9.80 ms** (paired `bench/real`) | **3.79x faster than Node.js** |
+| **`bench/real`** (13 workloads, 5-rep paired) | 0.571x Node | **0.556x Node (13 / 13 wins)** | **0.505x Node (13 / 13 wins)** | **1.80x / 1.98x faster than Node.js** |
+| **`bench/hostile`** (17 workloads, 5-rep paired) | 0.655x Node | **0.619x Node (16 / 17 wins)** | **0.584x Node (16 / 17 wins)** | **1.61x / 1.71x faster than Node.js** |
+| **Combined 30-benchmark suite** (`13 real + 17 hostile`) | 0.617x Node | **0.591x Node (29 / 30 wins)** | **0.548x Node (29 / 30 wins)** | **1.69x / 1.83x faster than Node.js** |
+| **`bench/apps`** (3 unmodified npm apps, 7-rep) | 1.19–2.10x wall | **1.15–2.08x wall** | **1.08–1.88x wall** | 100% Node-identical output; `-O3` PGSO beats `zipp.org` across all 3 apps |
+| **Test262 conformance** (`2e58f87d`, full `test/`) | 96,563 / 96,564 | **96,563 / 96,564 (99.999%)** | **96,563 / 96,564 (99.999%)** | **0 unexpected failures, 0 skips** |
+| **Dynamic language/runtime plugins** (all 6) | 26.46 MB (3 embedded VMs) | **5.28 MB total (6 C-ABI v2 DLLs)** | **5.28 MB total (6 C-ABI v2 DLLs)** | **-80.0% plugin footprint**; zero VM duplication on all 6 |
+
+All `bench/real`, `bench/hostile`, and `bench/apps` outputs are verified **100% byte-for-byte identical** to Node.js `v24.19.0`.
+
+---
 
 ### Application Benchmark (`bench/apps`, 7-rep interleaved, uncached `ZIPP_CACHE_DIR=""`)
 
-Unmodified npm packages (`linkedom 0.18.15`, `defuddle 0.19.6`, `webforai 5.1.0`) processing a 22 KB article page (1 cold + 15 warm iterations; ratios are `engine / Node v24.19.0`):
+Unmodified npm packages (`linkedom 0.18.15`, `defuddle 0.19.6`, `webforai 5.1.0`) processing a 22 KB article page (1 cold + 15 warm iterations; ratios are `engine / Node v24.19.0`, lower is faster):
 
 | App | Engine | First | Warm | Wall | First/Node | Warm/Node | Wall/Node |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `linkedom` | Node.js v24.19.0 | 5.69 ms | 1.09 ms | 307.5 ms | 1.00x | 1.00x | 1.00x |
-| `linkedom` | Old `zipp.org` (14.96 MB) | 13.04 ms | 3.11 ms | 366.3 ms | 2.29x | 2.85x | 1.19x |
-| `linkedom` | **`zipp_redeveloped` (8.67 MB `-Os` PGO)** | 14.05 ms | 3.00 ms | 351.4 ms | 2.47x | 2.75x | **1.14x** |
-| `linkedom` | **`zipp_redeveloped` (11.77 MB `-O3` PGSO)** | 12.75 ms | 2.87 ms | 338.0 ms | **2.24x** | **2.63x** | **1.10x** |
-| `defuddle` | Node.js v24.19.0 | 69.43 ms | 22.69 ms | 705.5 ms | 1.00x | 1.00x | 1.00x |
-| `defuddle` | Old `zipp.org` (14.96 MB) | 128.29 ms | 59.71 ms | 1339.0 ms | 1.85x | 2.63x | 1.90x |
-| `defuddle` | **`zipp_redeveloped` (8.67 MB `-Os` PGO)** | 140.22 ms | 59.22 ms | 1335.3 ms | 2.02x | 2.61x | **1.89x** |
-| `defuddle` | **`zipp_redeveloped` (11.77 MB `-O3` PGSO)** | 126.84 ms | 55.19 ms | 1257.3 ms | **1.83x** | **2.43x** | **1.78x** |
-| `webforai` | Node.js v24.19.0 | 58.74 ms | 16.46 ms | 604.5 ms | 1.00x | 1.00x | 1.00x |
-| `webforai` | Old `zipp.org` (14.96 MB) | 133.11 ms | 54.13 ms | 1268.7 ms | 2.27x | 3.29x | 2.10x |
-| `webforai` | **`zipp_redeveloped` (8.67 MB `-Os` PGO)** | 136.00 ms | 56.80 ms | 1291.1 ms | 2.32x | 3.45x | 2.14x |
-| `webforai` | **`zipp_redeveloped` (11.77 MB `-O3` PGSO)** | 122.85 ms | 50.08 ms | 1163.5 ms | **2.09x** | **3.04x** | **1.92x** |
-
-### Size / Speed Build Profile Frontier
-
-Choose the exact trade-off you want via [tools/pgo_build.ps1](./tools/pgo_build.ps1):
-
-| Profile | Size | `.text` / `.rdata` | `bench/real` (13) | `bench/hostile` (17) | Wins vs Node |
-|---|---:|---:|---:|---:|---:|
-| `release-small` + PGO (`-Oz`) | **7.11 MB** (-52.5%) | 5.93 MB / 1.03 MB | 0.630x | 0.681x | 23 / 28 |
-| **`release-s` + PGO (`-Os`, default)** | **8.67 MB (-42.1%)** | **~7.3 MB / ~1.1 MB** | **0.565x** | **0.638x** | **27 / 30** |
-| `release` + `--force-pgso` + PGO (`-O3`) | **11.77 MB** (-21.3%) | ~10.5 MB / ~1.1 MB | **0.506x** | **0.607x** | **27 / 28** |
-| `release` + PGO max-speed (`-O3`) | 14.17 MB (-5.3%) | 13.00 MB / 1.03 MB | **0.489x** | **0.583x** | **28 / 28** |
+| `linkedom` | Node.js `v24.19.0` | 5.64 ms | 1.02 ms | 300.96 ms | 1.00x | 1.00x | 1.00x |
+| `linkedom` | **`zipp_redeveloped` (`8.73 MB` `-Os` PGO)** | 13.88 ms | 2.82 ms | 346.87 ms | 2.46x | 2.78x | **1.15x** |
+| `linkedom` | **`zipp_redeveloped` (`11.72 MB` `-O3` PGSO)** | 12.46 ms | 2.60 ms | 325.47 ms | **2.21x** | **2.56x** | **1.08x** |
+| `defuddle` | Node.js `v24.19.0` | 67.28 ms | 21.99 ms | 679.92 ms | 1.00x | 1.00x | 1.00x |
+| `defuddle` | **`zipp_redeveloped` (`8.73 MB` `-Os` PGO)** | 134.97 ms | 55.36 ms | 1299.13 ms | 2.01x | 2.52x | **1.91x** |
+| `defuddle` | **`zipp_redeveloped` (`11.72 MB` `-O3` PGSO)** | 119.44 ms | 51.92 ms | 1198.88 ms | **1.78x** | **2.36x** | **1.76x** |
+| `webforai` | Node.js `v24.19.0` | 57.68 ms | 15.88 ms | 586.79 ms | 1.00x | 1.00x | 1.00x |
+| `webforai` | **`zipp_redeveloped` (`8.73 MB` `-Os` PGO)** | 136.26 ms | 53.56 ms | 1221.36 ms | 2.36x | 3.37x | **2.08x** |
+| `webforai` | **`zipp_redeveloped` (`11.72 MB` `-O3` PGSO)** | 118.76 ms | 48.09 ms | 1101.45 ms | **2.06x** | **3.03x** | **1.88x** |
 
 ---
 
-## Modular Dynamic Plugins (`target/release/plugins/`)
+## Modular Dynamic Plugins — 100% Shared VM & Zero VM Duplication
 
-Core `zipp.exe` ships **pure ES2025 + JIT + zero-dependency C-ABI v1 plugin host**. Every extra language and runtime plugs in dynamically from `plugins/`:
+Core `zipp.exe` ships **pure ES2025 + native JIT + zero-dependency C-ABI v2 plugin host**. **Every** language and runtime plugin compiles to standard `ZBC` register bytecode (via the shared `crates/zipp-bytecode` IR/codec) and executes on core `zipp.exe`'s PGO-optimized VM, generational GC, and native JIT with **zero `zipp-vm` linkage**:
 
-| Plugin | Library | Size | Architecture | Extensions / Commands |
-|---|---|---:|---|---|
-| **Lua 5.4** | `zipp_lang_lua.dll` | **150 KB** | Zero VM duplication (compiles onto core VM + JIT) | `.lua` / `zipp lua` |
-| **Node.js Runtime** | `zipp_plugin_node.dll` | **369 KB** | Zero VM duplication (`ZLZ1`-compressed polyfills on core VM + JIT) | `.cjs` / `zipp node` |
-| **TypeScript / JSX** | `zipp_lang_ts.dll` | **628 KB** | Zero VM duplication (full TS/TSX/JSX frontend on core VM + JIT) | `.ts,.mts,.cts,.tsx,.jsx` / `zipp ts` |
-| **Rust** | `zipp_lang_rust.dll` | **6.97 MB** | Full Rust script, Cargo project & `#[test]` frontend | `.rs` / `zipp rs` |
-| **PHP 8.x** | `zipp_lang_php.dll` | **7.36 MB** | Full PHP 8.x (HTML templates, OOP, SPL, GD, AES, OPcache) | `.php,.phtml` / `zipp php` |
-| **Python 3.13** | `zipp_lang_python.dll` | **10.39 MB** | Full Python 3.13 (23 stdlib modules, `torch`, native JIT) | `.py,.pyw` / `zipp py` |
+| Plugin | Library | Size (ABI v2) | Previous (Embedded VM) | Reduction | Extensions / Commands |
+|---|---|---:|---:|---:|---|
+| **Lua 5.4** | `zipp_lang_lua.dll` | **149.5 KB** (`153,088 B`) | 150 KB | Shared VM | `.lua` / `zipp lua` |
+| **Node.js Runtime** | `zipp_plugin_node.dll` | **368.5 KB** (`377,344 B`) | 369 KB | Shared VM (`ZLZ1`) | `.cjs` / `zipp node` |
+| **TypeScript / JSX** | `zipp_lang_ts.dll` | **628.0 KB** (`643,072 B`) | 628 KB | Shared VM | `.ts,.mts,.cts,.tsx,.jsx` / `zipp ts` |
+| **Rust** | `zipp_lang_rust.dll` | **1,058.5 KB** (`1,083,904 B`) | 7.14 MB | **-85.2%** | `.rs` / `zipp rs` |
+| **PHP 8.x** | `zipp_lang_php.dll` | **1,135.0 KB** (`1,162,240 B`) | 7.53 MB | **-84.9%** | `.php,.phtml` / `zipp php` |
+| **Python 3.13** | `zipp_lang_python.dll` | **2,063.5 KB** (`2,113,024 B`) | 10.64 MB | **-80.6%** | `.py,.pyw` / `zipp py` |
+| **Total (all 6 plugins)** | `target/release/plugins/` | **5.28 MB** (`5,532,672 B`) | **26.46 MB** | **-80.0% (-21.2 MB)** | All 6 verified under `--strict-plugins` |
+
+---
+
+## Plugin Security & ABI Stability
+
+Native plugins are **trusted machine code**, not sandboxed guest applications. Production and untrusted execution contexts are hardened by default:
+
+- **No CWD auto-discovery by default**: `./plugins/` is **never** scanned unless explicitly opted in with `--allow-cwd-plugins` or `ZIPP_ALLOW_CWD_PLUGINS=1`. Default discovery searches only `<exe_dir>/plugins/`, `$ZIPP_PLUGIN_DIR` (if set), and the user install directory (`~/.zipp/plugins` or `%LOCALAPPDATA%\zipp\plugins`).
+- **Pre-`dlopen` SHA-256 verification (`--strict-plugins` / `ZIPP_STRICT_PLUGINS=1`)**: Verifies every plugin library's SHA-256 digest against `plugins.sha256` in its directory **before** calling `LoadLibraryW`/`dlopen`. Generate manifests with `zipp plugin manifest [dir] > plugins.sha256`.
+- **Hard disable & allowlisting**: Pass `--no-plugins` (`ZIPP_NO_PLUGINS=1`) to forbid loading any native plugin, `--allow-plugins=lua,ts` (`ZIPP_ALLOW_PLUGINS=...`) to restrict to named plugin IDs, or `--plugin-dir <DIR>` to pin an exact directory.
+- **Sandbox enforcement**: `zipp sandbox` unconditionally injects `ZIPP_NO_PLUGINS=1` and never loads native plugins.
+- **Inspect active policy**: Run `zipp plugin policy` to see effective discovery roots, allowlists, strict SHA-256 mode, and disabled state.
+- **ABI v2 stability contract**: [docs/PLUGIN_ABI_STABILITY.md](./docs/PLUGIN_ABI_STABILITY.md) formally defines `abi_version` + `struct_size` validation, NaN-boxed `ZippVal` lifetimes, GC safepoints and explicit rooting (`vm_root_push`, `vm_root_pop`, `vm_plugin_state_set_rooted`), thread affinity, `ZippOwnedBuf` allocator isolation, and process-lifetime plugin pinning (`pin_for_process()`).
+
+---
+
+## WebAssembly (`crates/zipp-wasm`) Benchmarks & Sizes
+
+Native DLL modularization does not automatically shrink browser WASM engines, so `crates/zipp-wasm` is optimized and benchmarked separately (post-`wasm-bindgen 0.2.126` + Binaryen 125 pipeline, measured under Node.js `v24.19.0` via `crates/zipp-wasm/tests/node/bench.cjs`, full metrics in [bench/results/latest.json](./bench/results/latest.json)):
+
+| WASM Variant | Raw `.wasm` | Gzip-9 | Brotli-11 | Compile+Init | `arith-int` | `prop-mono` | `string-build` | `regex` | `json` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`lite`** (JS subset, compact UTF-16) | **2.66 MB** (`2,792,481 B`) | **959.9 KB** | **759.4 KB** | 6.61 ms | 2.82 ms | 2.43 ms | 2.65 ms | 3.69 ms | 18.28 ms |
+| **`javascript`** (Full ES2025 + Temporal + Intl) | **4.60 MB** (`4,823,735 B`) | **1.62 MB** | **1.19 MB** | 10.82 ms | 3.42 ms | 2.24 ms | 1.43 ms | 1.86 ms | 7.14 ms |
+| **`typescript`** (Full ES2025 + TS/JSX) | **4.96 MB** (`5,203,442 B`) | **1.74 MB** | **1.27 MB** | 8.91 ms | 3.45 ms | 2.27 ms | 1.47 ms | 1.93 ms | 7.17 ms |
+| *Host Node.js v24.19.0 (V8 JIT ref)* | — | — | — | — | 0.10 ms | 0.05 ms | 0.18 ms | 0.09 ms | 2.82 ms |
+
+Compared to `zipp.org`'s `javascript` WASM build (`5.00 MB` raw, `1.23 MB` Brotli-11), `zipp_redeveloped` cuts `-398 KB` (`-7.6%`) raw and `-37 KB` (`-2.9%`) Brotli-11 via dead-path feature gating in `zipp-regress` and size-tuned cold helper crates while preserving full interpreter throughput.
 
 ---
 
 ## Quick Start
 
 ```powershell
-# Inspect core binary and discovered plugins
+# Inspect core binary, plugin discovery policy, and loaded plugins
 .\target\release\zipp.exe --version
-.\target\release\zipp.exe plugin list
-.\target\release\zipp.exe plugin info typescript
+.\target\release\zipp.exe plugin policy
+.\target\release\zipp.exe --strict-plugins plugin list
+.\target\release\zipp.exe plugin info python
 
 # Run plain ES2025 JavaScript (zero plugin overhead)
 .\target\release\zipp.exe js examples\hello.js
+.\target\release\zipp.exe --no-plugins js examples\hello.js
 
-# Run any plugin language directly or via extension/shebang auto-dispatch
-.\target\release\zipp.exe run examples\ts\demo.ts
-.\target\release\zipp.exe run examples\lua\demo.lua
-.\target\release\zipp.exe run examples\node\demo.cjs
-.\target\release\zipp.exe run examples\php\demo.php
-.\target\release\zipp.exe run examples\rust\hello.rs
-.\target\release\zipp.exe run examples\python\fibonacci.py
+# Run any plugin language under strict SHA-256 verification
+.\target\release\zipp.exe --strict-plugins run examples\ts\demo.ts
+.\target\release\zipp.exe --strict-plugins run examples\lua\demo.lua
+.\target\release\zipp.exe --strict-plugins run examples\node\demo.cjs
+.\target\release\zipp.exe --strict-plugins run examples\php\demo.php
+.\target\release\zipp.exe --strict-plugins run examples\rust\hello.rs
+.\target\release\zipp.exe --strict-plugins run examples\python\fibonacci.py
 ```
 
 ---
@@ -92,26 +116,37 @@ Core `zipp.exe` ships **pure ES2025 + JIT + zero-dependency C-ABI v1 plugin host
 ## Building from Source
 
 ```powershell
-# Build core zipp.exe + all 6 plugins (fast non-PGO)
+# Build core zipp.exe + all 6 zero-VM-duplication plugins (fast non-PGO)
 .\tools\build_all.ps1
 
-# Build the PGO + PGSO core (8.30 MB default) + all 6 plugins
+# Build the default PGO core (8.73 MB) + all 6 plugins + plugins.sha256 manifest
 .\tools\build_all.ps1 -Pgo
 
-# Build alternative PGO profiles (requires rustup component llvm-tools)
-.\tools\pgo_build.ps1 -Profile release-small                           # 7.11 MB (-Oz + PGO)
-.\tools\pgo_build.ps1 -Profile release-s -PgsoMode cold                # 8.30 MB (-Os + PGO, default)
-.\tools\pgo_build.ps1 -Profile release -PgsoMode force-pgso            # 11.44 MB (-O3 + force-pgso + PGO)
-.\tools\pgo_build.ps1 -Profile release -PgsoMode off                   # 14.17 MB (-O3 + PGO, 28/28 sweep)
+# Regenerate plugins.sha256 manually if adding a third-party plugin
+.\target\release\zipp.exe plugin manifest target\release\plugins | Set-Content -Encoding Ascii target\release\plugins\plugins.sha256
+
+# Build specific PGO profiles (requires rustup component llvm-tools)
+.\tools\pgo_build.ps1 -Profile release-s -PgsoMode cold                # 8.73 MB (-Os + PGO, default)
+.\tools\pgo_build.ps1 -Profile release -PgsoMode force-pgso            # 11.72 MB (-O3 + force-pgso + PGO)
+.\tools\pgo_build.ps1 -Profile release-small                           # Minimal-size (-Oz + PGO)
+.\tools\pgo_build.ps1 -Profile release -PgsoMode off                   # Max-speed (-O3 + PGO)
 ```
 
 ---
 
-## Verification Commands
+## Reproducing Benchmarks & Verification
 
 ```powershell
-# Plugin API unit tests (C-ABI + ZLZ1 codec)
+# Regenerate machine-readable benchmark artifact (tied to commit, flags, hardware & SHA-256s)
+python tools\run_repro_bench.py `
+  --zipp target\release\zipp.exe `
+  --plugins-dir target\release\plugins `
+  --out bench\results\latest.json
+
+# Plugin API, bytecode codec, and GC rooting unit tests
 cargo test -p zipp-plugin-api
+cargo test -p zipp-bytecode
+cargo test -p zipp-vm --lib plugin_host
 
 # Full Test262 conformance gate (96,564 executions)
 python tools\run_test262.py --t262 <path-to-test262> `

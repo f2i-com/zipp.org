@@ -1,0 +1,1331 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-11-29T09:15:50Z",
+  "git": {
+    "commit": "ab3324643a66ff735bdf5ed10e67884cc31751ed",
+    "commit_short": "ab33246",
+    "branch": "main",
+    "dirty": false
+  },
+  "hardware": {
+    "os": "Windows-10-10.0.26200-SP0",
+    "arch": "AMD64",
+    "cpu": "AMD Ryzen 9 9950X3D 16-Core Processor",
+    "logical_cores": 32,
+    "ram_gb": 189.64
+  },
+  "toolchain": {
+    "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+    "cargo": "cargo 1.92.0 (344c4567c 2025-10-21)",
+    "node": "v24.19.0",
+    "python": "3.11.6",
+    "wasm_bindgen": "wasm-bindgen 0.2.126",
+    "wasm_opt": null
+  },
+  "binaries": [
+    {
+      "label": "release-s-pgo",
+      "path": "target\\release\\zipp.exe",
+      "size_bytes": 9155584,
+      "size_mb": 8.731,
+      "sha256": "1dbbad18d4ace50c22bf99c39eee3b9965cc4063228c7a71951ee0f1d743b796",
+      "build_flags": "profile=release-s, opt-level=s, lto=fat, pgo=2-pass, pgso=cold",
+      "version_info": {
+        "version": "0.1.0",
+        "commit": "266b19156b23684fcb36e5960021838205ab6495",
+        "target": "x86_64-pc-windows-msvc",
+        "profile": "release",
+        "opt_level": "z",
+        "jit": "x86-64 native",
+        "architecture": "modular-plugin-vm"
+      }
+    },
+    {
+      "label": "release-o3-pgso",
+      "path": "zipp_o3_pgso.exe",
+      "size_bytes": 12290048,
+      "size_mb": 11.721,
+      "sha256": "d7f6e128b5df8129204130659dc7e41ca72ecc0c5c896e78cc45662a823b9914",
+      "build_flags": "profile=release, opt-level=3, lto=fat, pgo=2-pass, pgso=force-pgso",
+      "version_info": {
+        "version": "0.1.0",
+        "commit": "266b19156b23684fcb36e5960021838205ab6495",
+        "target": "x86_64-pc-windows-msvc",
+        "profile": "release",
+        "opt_level": "z",
+        "jit": "x86-64 native",
+        "architecture": "modular-plugin-vm"
+      }
+    }
+  ],
+  "plugins": [
+    {
+      "file": "zipp_lang_lua.dll",
+      "size_bytes": 153088,
+      "size_kb": 149.5,
+      "sha256": "7fe484d056229d53ef3268fb393a1f436107dba972cce5be61448f757020f622",
+      "abi_version": 2,
+      "zero_vm_duplication": true
+    },
+    {
+      "file": "zipp_lang_php.dll",
+      "size_bytes": 1162240,
+      "size_kb": 1135.0,
+      "sha256": "4fb4318f508cee375bcc325e999a95953014fd1ccb9d57e3b17c9d82479d55d4",
+      "abi_version": 2,
+      "zero_vm_duplication": true
+    },
+    {
+      "file": "zipp_lang_python.dll",
+      "size_bytes": 2113024,
+      "size_kb": 2063.5,
+      "sha256": "28e6d4222629752e4f4a405a62b41f15884fbc2508c7a255ec9a092733c109da",
+      "abi_version": 2,
+      "zero_vm_duplication": true
+    },
+    {
+      "file": "zipp_lang_rust.dll",
+      "size_bytes": 1083904,
+      "size_kb": 1058.5,
+      "sha256": "7e716a0fc77016c697bf4814e782e8453a04d7e37d9a1f6e386bd1f44104a052",
+      "abi_version": 2,
+      "zero_vm_duplication": true
+    },
+    {
+      "file": "zipp_lang_ts.dll",
+      "size_bytes": 643072,
+      "size_kb": 628.0,
+      "sha256": "c231e9ed57869eeed5ddf316e67a7336a14a1319d57e44a10e1154fbb9d92742",
+      "abi_version": 2,
+      "zero_vm_duplication": true
+    },
+    {
+      "file": "zipp_plugin_node.dll",
+      "size_bytes": 377344,
+      "size_kb": 368.5,
+      "sha256": "99a19151198208154a97de456fb9f4a0097f545cad66265b17529eec524e675b",
+      "abi_version": 2,
+      "zero_vm_duplication": true
+    }
+  ],
+  "cold_startup": {
+    "script": "examples/hello.js",
+    "reps": 11,
+    "zipp_median_ms": 9.5,
+    "node_median_ms": 35.99,
+    "speedup_vs_node": 3.79
+  },
+  "bench_real": {
+    "all_correct": true,
+    "reps": 5,
+    "benchmark_count": 13,
+    "wins_vs_node": 13,
+    "geomean_ratio_vs_node": 0.5559,
+    "geomean_ci95": [
+      0.5466,
+      0.5665
+    ],
+    "speedup_vs_node": 1.799,
+    "adjusted_geomean_ratio_vs_node": null,
+    "headline_10_geomean_ratio_vs_node": 0.7706,
+    "startup_median_ms": {
+      "node": 34.08,
+      "zipp": 9.84
+    },
+    "cases": {
+      "async-promise-chain": {
+        "zipp_median_ms": 281.789,
+        "node_median_ms": 354.464,
+        "paired_ratio_vs_node": 0.799,
+        "paired_ratio_ci95": [
+          0.7659,
+          0.8196
+        ],
+        "adjusted_ratio_vs_node": 0.8526,
+        "zipp_wins": true
+      },
+      "class-prototype-hot": {
+        "zipp_median_ms": 218.268,
+        "node_median_ms": 310.851,
+        "paired_ratio_vs_node": 0.6986,
+        "paired_ratio_ci95": [
+          0.6548,
+          0.7827
+        ],
+        "adjusted_ratio_vs_node": 0.7482,
+        "zipp_wins": true
+      },
+      "json-large": {
+        "zipp_median_ms": 273.316,
+        "node_median_ms": 296.341,
+        "paired_ratio_vs_node": 0.9231,
+        "paired_ratio_ci95": [
+          0.8758,
+          0.9855
+        ],
+        "adjusted_ratio_vs_node": 1.0041,
+        "zipp_wins": true
+      },
+      "map-set-heavy": {
+        "zipp_median_ms": 523.047,
+        "node_median_ms": 779.949,
+        "paired_ratio_vs_node": 0.6838,
+        "paired_ratio_ci95": [
+          0.5439,
+          0.7621
+        ],
+        "adjusted_ratio_vs_node": 0.7023,
+        "zipp_wins": true
+      },
+      "markdown-render": {
+        "zipp_median_ms": 223.546,
+        "node_median_ms": 292.979,
+        "paired_ratio_vs_node": 0.7574,
+        "paired_ratio_ci95": [
+          0.7117,
+          0.8851
+        ],
+        "adjusted_ratio_vs_node": 0.8106,
+        "zipp_wins": true
+      },
+      "parse-large-js": {
+        "zipp_median_ms": 231.945,
+        "node_median_ms": 280.987,
+        "paired_ratio_vs_node": 0.8249,
+        "paired_ratio_ci95": [
+          0.807,
+          0.8393
+        ],
+        "adjusted_ratio_vs_node": 0.9008,
+        "zipp_wins": true
+      },
+      "polymorphic-objects": {
+        "zipp_median_ms": 280.385,
+        "node_median_ms": 342.551,
+        "paired_ratio_vs_node": 0.8193,
+        "paired_ratio_ci95": [
+          0.7723,
+          0.8376
+        ],
+        "adjusted_ratio_vs_node": 0.8796,
+        "zipp_wins": true
+      },
+      "polymorphic-objects-v2": {
+        "zipp_median_ms": 28.32,
+        "node_median_ms": 87.223,
+        "paired_ratio_vs_node": 0.3249,
+        "paired_ratio_ci95": [
+          0.3246,
+          0.3334
+        ],
+        "adjusted_ratio_vs_node": 0.3527,
+        "zipp_wins": true
+      },
+      "property-ic-shapes": {
+        "zipp_median_ms": 12.673,
+        "node_median_ms": 268.529,
+        "paired_ratio_vs_node": 0.0456,
+        "paired_ratio_ci95": [
+          0.0438,
+          0.0516
+        ],
+        "adjusted_ratio_vs_node": null,
+        "zipp_wins": true
+      },
+      "regex-log-scan": {
+        "zipp_median_ms": 435.537,
+        "node_median_ms": 473.634,
+        "paired_ratio_vs_node": 0.9309,
+        "paired_ratio_ci95": [
+          0.8851,
+          0.9624
+        ],
+        "adjusted_ratio_vs_node": 0.9716,
+        "zipp_wins": true
+      },
+      "sparse-array": {
+        "zipp_median_ms": 54.83,
+        "node_median_ms": 84.57,
+        "paired_ratio_vs_node": 0.6451,
+        "paired_ratio_ci95": [
+          0.5271,
+          0.6628
+        ],
+        "adjusted_ratio_vs_node": 0.8076,
+        "zipp_wins": true
+      },
+      "sparse-array-v2": {
+        "zipp_median_ms": 80.724,
+        "node_median_ms": 182.21,
+        "paired_ratio_vs_node": 0.4426,
+        "paired_ratio_ci95": [
+          0.4082,
+          0.4493
+        ],
+        "adjusted_ratio_vs_node": 0.4795,
+        "zipp_wins": true
+      },
+      "typedarray-math": {
+        "zipp_median_ms": 144.925,
+        "node_median_ms": 212.462,
+        "paired_ratio_vs_node": 0.6821,
+        "paired_ratio_ci95": [
+          0.6478,
+          0.7175
+        ],
+        "adjusted_ratio_vs_node": 0.7543,
+        "zipp_wins": true
+      }
+    }
+  },
+  "bench_real_o3_pgso": {
+    "all_correct": true,
+    "reps": 5,
+    "benchmark_count": 13,
+    "wins_vs_node": 13,
+    "geomean_ratio_vs_node": 0.5047,
+    "geomean_ci95": [
+      0.4947,
+      0.5382
+    ],
+    "speedup_vs_node": 1.981,
+    "adjusted_geomean_ratio_vs_node": null,
+    "headline_10_geomean_ratio_vs_node": 0.6917,
+    "startup_median_ms": {
+      "node": 34.36,
+      "zipp": 9.8
+    },
+    "cases": {
+      "async-promise-chain": {
+        "zipp_median_ms": 235.438,
+        "node_median_ms": 355.788,
+        "paired_ratio_vs_node": 0.6617,
+        "paired_ratio_ci95": [
+          0.633,
+          0.6873
+        ],
+        "adjusted_ratio_vs_node": 0.7105,
+        "zipp_wins": true
+      },
+      "class-prototype-hot": {
+        "zipp_median_ms": 219.125,
+        "node_median_ms": 312.173,
+        "paired_ratio_vs_node": 0.699,
+        "paired_ratio_ci95": [
+          0.6658,
+          0.7183
+        ],
+        "adjusted_ratio_vs_node": 0.7445,
+        "zipp_wins": true
+      },
+      "json-large": {
+        "zipp_median_ms": 240.994,
+        "node_median_ms": 294.899,
+        "paired_ratio_vs_node": 0.8224,
+        "paired_ratio_ci95": [
+          0.7877,
+          0.8591
+        ],
+        "adjusted_ratio_vs_node": 0.896,
+        "zipp_wins": true
+      },
+      "map-set-heavy": {
+        "zipp_median_ms": 504.178,
+        "node_median_ms": 803.721,
+        "paired_ratio_vs_node": 0.6273,
+        "paired_ratio_ci95": [
+          0.5722,
+          0.678
+        ],
+        "adjusted_ratio_vs_node": 0.643,
+        "zipp_wins": true
+      },
+      "markdown-render": {
+        "zipp_median_ms": 189.45,
+        "node_median_ms": 293.68,
+        "paired_ratio_vs_node": 0.6588,
+        "paired_ratio_ci95": [
+          0.6225,
+          0.6721
+        ],
+        "adjusted_ratio_vs_node": 0.7048,
+        "zipp_wins": true
+      },
+      "parse-large-js": {
+        "zipp_median_ms": 225.683,
+        "node_median_ms": 278.973,
+        "paired_ratio_vs_node": 0.8121,
+        "paired_ratio_ci95": [
+          0.7905,
+          0.8252
+        ],
+        "adjusted_ratio_vs_node": 0.8834,
+        "zipp_wins": true
+      },
+      "polymorphic-objects": {
+        "zipp_median_ms": 180.603,
+        "node_median_ms": 349.383,
+        "paired_ratio_vs_node": 0.5257,
+        "paired_ratio_ci95": [
+          0.5169,
+          0.5319
+        ],
+        "adjusted_ratio_vs_node": 0.5515,
+        "zipp_wins": true
+      },
+      "polymorphic-objects-v2": {
+        "zipp_median_ms": 22.54,
+        "node_median_ms": 86.441,
+        "paired_ratio_vs_node": 0.2608,
+        "paired_ratio_ci95": [
+          0.2573,
+          0.2697
+        ],
+        "adjusted_ratio_vs_node": 0.2475,
+        "zipp_wins": true
+      },
+      "property-ic-shapes": {
+        "zipp_median_ms": 13.633,
+        "node_median_ms": 267.504,
+        "paired_ratio_vs_node": 0.0467,
+        "paired_ratio_ci95": [
+          0.0433,
+          0.1288
+        ],
+        "adjusted_ratio_vs_node": null,
+        "zipp_wins": true
+      },
+      "regex-log-scan": {
+        "zipp_median_ms": 391.289,
+        "node_median_ms": 492.378,
+        "paired_ratio_vs_node": 0.8057,
+        "paired_ratio_ci95": [
+          0.7202,
+          0.8166
+        ],
+        "adjusted_ratio_vs_node": 0.8508,
+        "zipp_wins": true
+      },
+      "sparse-array": {
+        "zipp_median_ms": 55.316,
+        "node_median_ms": 85.753,
+        "paired_ratio_vs_node": 0.6493,
+        "paired_ratio_ci95": [
+          0.6001,
+          0.7376
+        ],
+        "adjusted_ratio_vs_node": 0.9147,
+        "zipp_wins": true
+      },
+      "sparse-array-v2": {
+        "zipp_median_ms": 81.445,
+        "node_median_ms": 180.179,
+        "paired_ratio_vs_node": 0.4515,
+        "paired_ratio_ci95": [
+          0.3988,
+          0.4602
+        ],
+        "adjusted_ratio_vs_node": 0.4919,
+        "zipp_wins": true
+      },
+      "typedarray-math": {
+        "zipp_median_ms": 149.488,
+        "node_median_ms": 211.985,
+        "paired_ratio_vs_node": 0.7138,
+        "paired_ratio_ci95": [
+          0.6661,
+          0.779
+        ],
+        "adjusted_ratio_vs_node": 0.7777,
+        "zipp_wins": true
+      }
+    }
+  },
+  "bench_hostile": {
+    "all_correct": true,
+    "reps": 5,
+    "benchmark_count": 17,
+    "wins_vs_node": 16,
+    "geomean_ratio_vs_node": 0.6194,
+    "geomean_ci95": [
+      0.604,
+      0.653
+    ],
+    "speedup_vs_node": 1.614,
+    "category_balanced_geomean_ratio_vs_node": 0.6502,
+    "cases": {
+      "allocation-ephemeral": {
+        "category": "allocation",
+        "zipp_median_ms": 16.879,
+        "node_median_ms": 41.248,
+        "paired_ratio_vs_node": 0.4092,
+        "paired_ratio_ci95": [
+          0.3494,
+          0.8364
+        ],
+        "zipp_wins": true
+      },
+      "allocation-survival": {
+        "category": "allocation",
+        "zipp_median_ms": 71.963,
+        "node_median_ms": 64.827,
+        "paired_ratio_vs_node": 1.1419,
+        "paired_ratio_ci95": [
+          1.0108,
+          1.1682
+        ],
+        "zipp_wins": false
+      },
+      "async-burst": {
+        "category": "async",
+        "zipp_median_ms": 31.564,
+        "node_median_ms": 60.219,
+        "paired_ratio_vs_node": 0.5267,
+        "paired_ratio_ci95": [
+          0.4838,
+          0.5531
+        ],
+        "zipp_wins": true
+      },
+      "async-lived": {
+        "category": "async",
+        "zipp_median_ms": 39.495,
+        "node_median_ms": 46.724,
+        "paired_ratio_vs_node": 0.8333,
+        "paired_ratio_ci95": [
+          0.5986,
+          0.8855
+        ],
+        "zipp_wins": true
+      },
+      "branch-control": {
+        "category": "errors",
+        "zipp_median_ms": 27.462,
+        "node_median_ms": 44.253,
+        "paired_ratio_vs_node": 0.5947,
+        "paired_ratio_ci95": [
+          0.4006,
+          0.6846
+        ],
+        "zipp_wins": true
+      },
+      "bytecode-vm": {
+        "category": "endurance",
+        "zipp_median_ms": 43.064,
+        "node_median_ms": 49.984,
+        "paired_ratio_vs_node": 0.8616,
+        "paired_ratio_ci95": [
+          0.8309,
+          0.8998
+        ],
+        "zipp_wins": true
+      },
+      "calls-baseline": {
+        "category": "scope",
+        "zipp_median_ms": 13.094,
+        "node_median_ms": 38.544,
+        "paired_ratio_vs_node": 0.3417,
+        "paired_ratio_ci95": [
+          0.3378,
+          0.3744
+        ],
+        "zipp_wins": true
+      },
+      "calls-closures": {
+        "category": "scope",
+        "zipp_median_ms": 37.673,
+        "node_median_ms": 47.286,
+        "paired_ratio_vs_node": 0.8077,
+        "paired_ratio_ci95": [
+          0.7716,
+          1.2468
+        ],
+        "zipp_wins": true
+      },
+      "module-hot-graph": {
+        "category": "modules",
+        "zipp_median_ms": 18.046,
+        "node_median_ms": 45.732,
+        "paired_ratio_vs_node": 0.4017,
+        "paired_ratio_ci95": [
+          0.3633,
+          0.4251
+        ],
+        "zipp_wins": true
+      },
+      "npm-nanoid": {
+        "category": "npm",
+        "zipp_median_ms": 82.962,
+        "node_median_ms": 89.642,
+        "paired_ratio_vs_node": 0.9142,
+        "paired_ratio_ci95": [
+          0.8833,
+          0.9372
+        ],
+        "zipp_wins": true
+      },
+      "reactish-reconcile": {
+        "category": "applications",
+        "zipp_median_ms": 43.75,
+        "node_median_ms": 51.149,
+        "paired_ratio_vs_node": 0.8757,
+        "paired_ratio_ci95": [
+          0.7878,
+          1.265
+        ],
+        "zipp_wins": true
+      },
+      "shapes-megamorphic": {
+        "category": "objects",
+        "zipp_median_ms": 40.822,
+        "node_median_ms": 51.275,
+        "paired_ratio_vs_node": 0.7923,
+        "paired_ratio_ci95": [
+          0.7781,
+          0.8163
+        ],
+        "zipp_wins": true
+      },
+      "shapes-stable": {
+        "category": "objects",
+        "zipp_median_ms": 33.413,
+        "node_median_ms": 44.461,
+        "paired_ratio_vs_node": 0.7198,
+        "paired_ratio_ci95": [
+          0.6427,
+          0.7629
+        ],
+        "zipp_wins": true
+      },
+      "throw-catch": {
+        "category": "errors",
+        "zipp_median_ms": 76.434,
+        "node_median_ms": 324.8,
+        "paired_ratio_vs_node": 0.2303,
+        "paired_ratio_ci95": [
+          0.2199,
+          0.299
+        ],
+        "zipp_wins": true
+      },
+      "types-churn": {
+        "category": "types",
+        "zipp_median_ms": 29.722,
+        "node_median_ms": 51.312,
+        "paired_ratio_vs_node": 0.5966,
+        "paired_ratio_ci95": [
+          0.5554,
+          0.6184
+        ],
+        "zipp_wins": true
+      },
+      "types-stable": {
+        "category": "types",
+        "zipp_median_ms": 17.402,
+        "node_median_ms": 41.052,
+        "paired_ratio_vs_node": 0.4157,
+        "paired_ratio_ci95": [
+          0.4123,
+          0.4475
+        ],
+        "zipp_wins": true
+      },
+      "warm-router": {
+        "category": "server",
+        "zipp_median_ms": 49.631,
+        "node_median_ms": 51.64,
+        "paired_ratio_vs_node": 0.9575,
+        "paired_ratio_ci95": [
+          0.9292,
+          0.9948
+        ],
+        "zipp_wins": true
+      }
+    }
+  },
+  "combined_30_suites": {
+    "benchmark_count": 30,
+    "real_count": 13,
+    "hostile_count": 17,
+    "wins_vs_node": 29,
+    "geomean_ratio_vs_node": 0.5911,
+    "speedup_vs_node": 1.692
+  },
+  "bench_hostile_o3_pgso": {
+    "all_correct": true,
+    "reps": 5,
+    "benchmark_count": 17,
+    "wins_vs_node": 16,
+    "geomean_ratio_vs_node": 0.5835,
+    "geomean_ci95": [
+      0.5665,
+      0.6151
+    ],
+    "speedup_vs_node": 1.714,
+    "category_balanced_geomean_ratio_vs_node": 0.6118,
+    "cases": {
+      "allocation-ephemeral": {
+        "category": "allocation",
+        "zipp_median_ms": 15.357,
+        "node_median_ms": 41.941,
+        "paired_ratio_vs_node": 0.3712,
+        "paired_ratio_ci95": [
+          0.3577,
+          0.3864
+        ],
+        "zipp_wins": true
+      },
+      "allocation-survival": {
+        "category": "allocation",
+        "zipp_median_ms": 64.013,
+        "node_median_ms": 62.056,
+        "paired_ratio_vs_node": 1.027,
+        "paired_ratio_ci95": [
+          1.0104,
+          1.0776
+        ],
+        "zipp_wins": false
+      },
+      "async-burst": {
+        "category": "async",
+        "zipp_median_ms": 27.62,
+        "node_median_ms": 59.373,
+        "paired_ratio_vs_node": 0.4608,
+        "paired_ratio_ci95": [
+          0.4442,
+          0.4766
+        ],
+        "zipp_wins": true
+      },
+      "async-lived": {
+        "category": "async",
+        "zipp_median_ms": 34.346,
+        "node_median_ms": 44.752,
+        "paired_ratio_vs_node": 0.7707,
+        "paired_ratio_ci95": [
+          0.7483,
+          0.8346
+        ],
+        "zipp_wins": true
+      },
+      "branch-control": {
+        "category": "errors",
+        "zipp_median_ms": 26.236,
+        "node_median_ms": 43.951,
+        "paired_ratio_vs_node": 0.5942,
+        "paired_ratio_ci95": [
+          0.5877,
+          0.5997
+        ],
+        "zipp_wins": true
+      },
+      "bytecode-vm": {
+        "category": "endurance",
+        "zipp_median_ms": 42.374,
+        "node_median_ms": 49.293,
+        "paired_ratio_vs_node": 0.8748,
+        "paired_ratio_ci95": [
+          0.8156,
+          0.8923
+        ],
+        "zipp_wins": true
+      },
+      "calls-baseline": {
+        "category": "scope",
+        "zipp_median_ms": 13.495,
+        "node_median_ms": 40.078,
+        "paired_ratio_vs_node": 0.3423,
+        "paired_ratio_ci95": [
+          0.3186,
+          0.3537
+        ],
+        "zipp_wins": true
+      },
+      "calls-closures": {
+        "category": "scope",
+        "zipp_median_ms": 37.708,
+        "node_median_ms": 47.515,
+        "paired_ratio_vs_node": 0.7948,
+        "paired_ratio_ci95": [
+          0.782,
+          0.8466
+        ],
+        "zipp_wins": true
+      },
+      "module-hot-graph": {
+        "category": "modules",
+        "zipp_median_ms": 16.98,
+        "node_median_ms": 45.61,
+        "paired_ratio_vs_node": 0.3735,
+        "paired_ratio_ci95": [
+          0.3561,
+          0.3943
+        ],
+        "zipp_wins": true
+      },
+      "npm-nanoid": {
+        "category": "npm",
+        "zipp_median_ms": 79.794,
+        "node_median_ms": 90.235,
+        "paired_ratio_vs_node": 0.8843,
+        "paired_ratio_ci95": [
+          0.8751,
+          0.9107
+        ],
+        "zipp_wins": true
+      },
+      "reactish-reconcile": {
+        "category": "applications",
+        "zipp_median_ms": 40.429,
+        "node_median_ms": 49.011,
+        "paired_ratio_vs_node": 0.8323,
+        "paired_ratio_ci95": [
+          0.8226,
+          0.8731
+        ],
+        "zipp_wins": true
+      },
+      "shapes-megamorphic": {
+        "category": "objects",
+        "zipp_median_ms": 40.132,
+        "node_median_ms": 52.424,
+        "paired_ratio_vs_node": 0.7618,
+        "paired_ratio_ci95": [
+          0.7254,
+          0.768
+        ],
+        "zipp_wins": true
+      },
+      "shapes-stable": {
+        "category": "objects",
+        "zipp_median_ms": 31.508,
+        "node_median_ms": 46.291,
+        "paired_ratio_vs_node": 0.6878,
+        "paired_ratio_ci95": [
+          0.4654,
+          0.7477
+        ],
+        "zipp_wins": true
+      },
+      "throw-catch": {
+        "category": "errors",
+        "zipp_median_ms": 68.716,
+        "node_median_ms": 323.577,
+        "paired_ratio_vs_node": 0.2126,
+        "paired_ratio_ci95": [
+          0.1863,
+          0.2243
+        ],
+        "zipp_wins": true
+      },
+      "types-churn": {
+        "category": "types",
+        "zipp_median_ms": 28.007,
+        "node_median_ms": 50.951,
+        "paired_ratio_vs_node": 0.5476,
+        "paired_ratio_ci95": [
+          0.5184,
+          0.6238
+        ],
+        "zipp_wins": true
+      },
+      "types-stable": {
+        "category": "types",
+        "zipp_median_ms": 17.022,
+        "node_median_ms": 42.053,
+        "paired_ratio_vs_node": 0.4112,
+        "paired_ratio_ci95": [
+          0.3967,
+          0.9083
+        ],
+        "zipp_wins": true
+      },
+      "warm-router": {
+        "category": "server",
+        "zipp_median_ms": 40.698,
+        "node_median_ms": 51.019,
+        "paired_ratio_vs_node": 0.7977,
+        "paired_ratio_ci95": [
+          0.7797,
+          0.8202
+        ],
+        "zipp_wins": true
+      }
+    }
+  },
+  "combined_30_suites_o3_pgso": {
+    "benchmark_count": 30,
+    "real_count": 13,
+    "hostile_count": 17,
+    "wins_vs_node": 29,
+    "geomean_ratio_vs_node": 0.5479,
+    "speedup_vs_node": 1.825
+  },
+  "bench_apps": {
+    "reps": 7,
+    "iters": 15,
+    "mask": "0xffff",
+    "all_outputs_identical_to_node": true,
+    "apps": {
+      "defuddle": {
+        "node": {
+          "first_ms": 67.28,
+          "first_vs_node": 1.0,
+          "warm_ms": 21.99,
+          "warm_vs_node": 1.0,
+          "wall_ms": 679.92,
+          "wall_vs_node": 1.0
+        },
+        "zipp_os_pgo": {
+          "first_ms": 134.97,
+          "first_vs_node": 2.006,
+          "warm_ms": 55.36,
+          "warm_vs_node": 2.518,
+          "wall_ms": 1299.13,
+          "wall_vs_node": 1.911
+        },
+        "zipp_o3_pgso": {
+          "first_ms": 119.44,
+          "first_vs_node": 1.775,
+          "warm_ms": 51.92,
+          "warm_vs_node": 2.361,
+          "wall_ms": 1198.88,
+          "wall_vs_node": 1.763
+        }
+      },
+      "linkedom": {
+        "node": {
+          "first_ms": 5.64,
+          "first_vs_node": 1.0,
+          "warm_ms": 1.02,
+          "warm_vs_node": 1.0,
+          "wall_ms": 300.96,
+          "wall_vs_node": 1.0
+        },
+        "zipp_os_pgo": {
+          "first_ms": 13.88,
+          "first_vs_node": 2.459,
+          "warm_ms": 2.82,
+          "warm_vs_node": 2.777,
+          "wall_ms": 346.87,
+          "wall_vs_node": 1.153
+        },
+        "zipp_o3_pgso": {
+          "first_ms": 12.46,
+          "first_vs_node": 2.207,
+          "warm_ms": 2.6,
+          "warm_vs_node": 2.559,
+          "wall_ms": 325.47,
+          "wall_vs_node": 1.081
+        }
+      },
+      "webforai": {
+        "node": {
+          "first_ms": 57.68,
+          "first_vs_node": 1.0,
+          "warm_ms": 15.88,
+          "warm_vs_node": 1.0,
+          "wall_ms": 586.79,
+          "wall_vs_node": 1.0
+        },
+        "zipp_os_pgo": {
+          "first_ms": 136.26,
+          "first_vs_node": 2.362,
+          "warm_ms": 53.56,
+          "warm_vs_node": 3.372,
+          "wall_ms": 1221.36,
+          "wall_vs_node": 2.081
+        },
+        "zipp_o3_pgso": {
+          "first_ms": 118.76,
+          "first_vs_node": 2.059,
+          "warm_ms": 48.09,
+          "warm_vs_node": 3.028,
+          "wall_ms": 1101.45,
+          "wall_vs_node": 1.877
+        }
+      }
+    }
+  },
+  "plugins_summary": {
+    "count": 6,
+    "all_zero_vm_duplication": true,
+    "abi_version": 2,
+    "total_bytes": 5532672,
+    "total_mb": 5.276
+  },
+  "wasm": {
+    "pipeline": "cargo --target wasm32-unknown-unknown + wasm-bindgen --remove-name-section --remove-producers-section + strip-target-features + Binaryen 125 (--precompute-propagate --rse --vacuum -O1 -O1 + order-functions + --reorder-functions-by-name --strip-debug)",
+    "host": {
+      "arith-int": {
+        "best": 0.095,
+        "median": 0.098,
+        "spread_pct": 2.3
+      },
+      "arith-mod": {
+        "best": 0.181,
+        "median": 0.182,
+        "spread_pct": 0.5
+      },
+      "arith-float": {
+        "best": 0.098,
+        "median": 0.101,
+        "spread_pct": 2.3
+      },
+      "prop-mono": {
+        "best": 0.045,
+        "median": 0.046,
+        "spread_pct": 0.4
+      },
+      "prop-poly": {
+        "best": 0.144,
+        "median": 0.147,
+        "spread_pct": 2.5
+      },
+      "alloc-object": {
+        "best": 0.038,
+        "median": 0.038,
+        "spread_pct": 0.3
+      },
+      "array-build": {
+        "best": 0.499,
+        "median": 0.566,
+        "spread_pct": 13.5
+      },
+      "array-hof": {
+        "best": 0.709,
+        "median": 0.787,
+        "spread_pct": 11.1
+      },
+      "call-deep": {
+        "best": 0.065,
+        "median": 0.065,
+        "spread_pct": 0.2
+      },
+      "string-build": {
+        "best": 0.174,
+        "median": 0.176,
+        "spread_pct": 1.1
+      },
+      "regex": {
+        "best": 0.083,
+        "median": 0.086,
+        "spread_pct": 3.8
+      },
+      "json": {
+        "best": 2.8,
+        "median": 2.818,
+        "spread_pct": 0.6
+      }
+    },
+    "variants": {
+      "lite": {
+        "raw_bytes": 2792481,
+        "gzip9_bytes": 982928,
+        "brotli11_bytes": 777600,
+        "code_bytes": 2459146,
+        "data_bytes": 318401,
+        "sha256": "76a2dbdc1c8652a89477dcbd8445bc6327ee6deef933ee05ea9f8da2bd8220d7",
+        "boot": {
+          "module_compile_instantiate": {
+            "once": 6.614,
+            "bytes": 2792481
+          },
+          "engine_new": {
+            "best": 0.001,
+            "median": 0.001,
+            "spread_pct": 83.3
+          },
+          "init_empty_script": {
+            "best": 1.875,
+            "median": 2.049,
+            "spread_pct": 9.2
+          }
+        },
+        "steady": {
+          "arith-int": {
+            "note": "integer add in a tight loop \u2014 raw dispatch cost",
+            "best": 2.768,
+            "median": 2.819,
+            "spread_pct": 1.8
+          },
+          "arith-mod": {
+            "note": "JS % \u2014 wasm has no float-remainder instruction, so this can hit a software fmod",
+            "best": 2.144,
+            "median": 2.156,
+            "spread_pct": 0.6
+          },
+          "arith-float": {
+            "note": "f64 math \u2014 native wasm instructions",
+            "best": 2.971,
+            "median": 2.997,
+            "spread_pct": 0.9
+          },
+          "prop-mono": {
+            "note": "monomorphic property access \u2014 inline-cache hit path",
+            "best": 2.401,
+            "median": 2.432,
+            "spread_pct": 1.3
+          },
+          "prop-poly": {
+            "note": "polymorphic shapes \u2014 inline-cache miss path",
+            "best": 5.069,
+            "median": 5.174,
+            "spread_pct": 2.1
+          },
+          "alloc-object": {
+            "note": "allocation and GC pressure",
+            "best": 10.069,
+            "median": 10.266,
+            "spread_pct": 2
+          },
+          "array-build": {
+            "note": "array growth and element stores",
+            "best": 4.573,
+            "median": 4.595,
+            "spread_pct": 0.5
+          },
+          "array-hof": {
+            "note": "map/filter/reduce \u2014 closure call overhead",
+            "best": 4.227,
+            "median": 4.333,
+            "spread_pct": 2.5
+          },
+          "call-deep": {
+            "note": "recursive calls \u2014 frame setup and teardown",
+            "best": 0.002,
+            "median": 0.003,
+            "spread_pct": 8.3
+          },
+          "string-build": {
+            "note": "string concatenation \u2014 watch for quadratic behaviour",
+            "best": 2.599,
+            "median": 2.645,
+            "spread_pct": 1.8
+          },
+          "regex": {
+            "note": "the regex engine under bounded-backtracking",
+            "best": 3.018,
+            "median": 3.686,
+            "spread_pct": 22.1
+          },
+          "json": {
+            "note": "JSON stringify/parse round trip",
+            "best": 16.62,
+            "median": 18.284,
+            "spread_pct": 10
+          }
+        }
+      },
+      "javascript": {
+        "raw_bytes": 4823735,
+        "gzip9_bytes": 1702665,
+        "brotli11_bytes": 1252806,
+        "code_bytes": 4204454,
+        "data_bytes": 607073,
+        "sha256": "f7a4eb3402c46a379f46bb61ad0962c4763a7f51dbf37797e6faa646f5f25d82",
+        "boot": {
+          "module_compile_instantiate": {
+            "once": 10.817,
+            "bytes": 4823735
+          },
+          "engine_new": {
+            "best": 0,
+            "median": 0.001,
+            "spread_pct": 366.7
+          },
+          "init_empty_script": {
+            "best": 1.168,
+            "median": 1.29,
+            "spread_pct": 10.4
+          }
+        },
+        "steady": {
+          "arith-int": {
+            "note": "integer add in a tight loop \u2014 raw dispatch cost",
+            "best": 3.363,
+            "median": 3.424,
+            "spread_pct": 1.8
+          },
+          "arith-mod": {
+            "note": "JS % \u2014 wasm has no float-remainder instruction, so this can hit a software fmod",
+            "best": 2.319,
+            "median": 2.353,
+            "spread_pct": 1.4
+          },
+          "arith-float": {
+            "note": "f64 math \u2014 native wasm instructions",
+            "best": 2.772,
+            "median": 2.781,
+            "spread_pct": 0.3
+          },
+          "prop-mono": {
+            "note": "monomorphic property access \u2014 inline-cache hit path",
+            "best": 2.235,
+            "median": 2.243,
+            "spread_pct": 0.3
+          },
+          "prop-poly": {
+            "note": "polymorphic shapes \u2014 inline-cache miss path",
+            "best": 3.821,
+            "median": 3.834,
+            "spread_pct": 0.4
+          },
+          "alloc-object": {
+            "note": "allocation and GC pressure",
+            "best": 5.832,
+            "median": 5.961,
+            "spread_pct": 2.2
+          },
+          "array-build": {
+            "note": "array growth and element stores",
+            "best": 3.144,
+            "median": 3.156,
+            "spread_pct": 0.4
+          },
+          "array-hof": {
+            "note": "map/filter/reduce \u2014 closure call overhead",
+            "best": 2.475,
+            "median": 2.551,
+            "spread_pct": 3.1
+          },
+          "call-deep": {
+            "note": "recursive calls \u2014 frame setup and teardown",
+            "best": 0.002,
+            "median": 0.002,
+            "spread_pct": 10.5
+          },
+          "string-build": {
+            "note": "string concatenation \u2014 watch for quadratic behaviour",
+            "best": 1.414,
+            "median": 1.428,
+            "spread_pct": 1
+          },
+          "regex": {
+            "note": "the regex engine under bounded-backtracking",
+            "best": 1.603,
+            "median": 1.859,
+            "spread_pct": 16
+          },
+          "json": {
+            "note": "JSON stringify/parse round trip",
+            "best": 6.914,
+            "median": 7.141,
+            "spread_pct": 3.3
+          }
+        }
+      },
+      "typescript": {
+        "raw_bytes": 5203442,
+        "gzip9_bytes": 1824370,
+        "brotli11_bytes": 1335521,
+        "code_bytes": 4575004,
+        "data_bytes": 616031,
+        "sha256": "92a3519b5cafa3413eeb9ad20edb48a469afedf29f05fee7a1350a448f726d35",
+        "boot": {
+          "module_compile_instantiate": {
+            "once": 8.905,
+            "bytes": 5203442
+          },
+          "engine_new": {
+            "best": 0,
+            "median": 0.002,
+            "spread_pct": 666.7
+          },
+          "init_empty_script": {
+            "best": 1.234,
+            "median": 1.305,
+            "spread_pct": 5.8
+          }
+        },
+        "steady": {
+          "arith-int": {
+            "note": "integer add in a tight loop \u2014 raw dispatch cost",
+            "best": 3.335,
+            "median": 3.454,
+            "spread_pct": 3.6
+          },
+          "arith-mod": {
+            "note": "JS % \u2014 wasm has no float-remainder instruction, so this can hit a software fmod",
+            "best": 2.291,
+            "median": 2.333,
+            "spread_pct": 1.8
+          },
+          "arith-float": {
+            "note": "f64 math \u2014 native wasm instructions",
+            "best": 2.765,
+            "median": 2.791,
+            "spread_pct": 1
+          },
+          "prop-mono": {
+            "note": "monomorphic property access \u2014 inline-cache hit path",
+            "best": 2.243,
+            "median": 2.273,
+            "spread_pct": 1.3
+          },
+          "prop-poly": {
+            "note": "polymorphic shapes \u2014 inline-cache miss path",
+            "best": 3.799,
+            "median": 3.83,
+            "spread_pct": 0.8
+          },
+          "alloc-object": {
+            "note": "allocation and GC pressure",
+            "best": 5.813,
+            "median": 5.867,
+            "spread_pct": 0.9
+          },
+          "array-build": {
+            "note": "array growth and element stores",
+            "best": 3.183,
+            "median": 3.198,
+            "spread_pct": 0.5
+          },
+          "array-hof": {
+            "note": "map/filter/reduce \u2014 closure call overhead",
+            "best": 2.476,
+            "median": 2.552,
+            "spread_pct": 3.1
+          },
+          "call-deep": {
+            "note": "recursive calls \u2014 frame setup and teardown",
+            "best": 0.002,
+            "median": 0.002,
+            "spread_pct": 15
+          },
+          "string-build": {
+            "note": "string concatenation \u2014 watch for quadratic behaviour",
+            "best": 1.444,
+            "median": 1.474,
+            "spread_pct": 2.1
+          },
+          "regex": {
+            "note": "the regex engine under bounded-backtracking",
+            "best": 1.679,
+            "median": 1.926,
+            "spread_pct": 14.7
+          },
+          "json": {
+            "note": "JSON stringify/parse round trip",
+            "best": 6.996,
+            "median": 7.165,
+            "spread_pct": 2.4
+          }
+        }
+      }
+    }
+  },
+  "test262": {
+    "corpus_commit": "2e58f87d8350ad51224617a041c6e041d52f8444",
+    "binary_label": "release-s-pgo",
+    "binary_sha256": "1dbbad18d4ace50c22bf99c39eee3b9965cc4063228c7a71951ee0f1d743b796",
+    "passed": 96563,
+    "failed": 1,
+    "skipped": 0,
+    "total": 96564,
+    "pass_rate_pct": 99.999,
+    "unexpected_failures": 0,
+    "stale_expectations": 0,
+    "gate": "PASS"
+  }
+}

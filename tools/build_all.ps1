@@ -68,8 +68,13 @@ try {
 
     Write-Output "=== Generating plugins\plugins.sha256 manifest ==="
     $zippExe = Join-Path $OutRelease "zipp.exe"
-    & $zippExe plugin manifest $OutPlugins
+    $manifestText = & $zippExe plugin manifest $OutPlugins
     if ($LASTEXITCODE -ne 0) { throw "Manifest generation failed" }
+    [System.IO.File]::WriteAllText(
+        (Join-Path $OutPlugins "plugins.sha256"),
+        (($manifestText -join "`n") + "`n"),
+        [System.Text.UTF8Encoding]::new($false)
+    )
 
     Write-Output "`n=== Installed Artifacts ==="
     $coreSz = (Get-Item $zippExe).Length
