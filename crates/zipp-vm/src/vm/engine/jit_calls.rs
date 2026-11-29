@@ -3049,6 +3049,9 @@ impl<'p> Vm<'p> {
                 return Some(match r {
                     Ok(ret) => {
                         self.learn_ctor_field_hint(fid, obj);
+                        if let Some((slot, _)) = self.resolve_ctor_chain_cached(ci) {
+                            self.promote_ctor_chain_new_class(slot, ci, fid);
+                        }
                         if self.is_object_value(ret) {
                             ret.bits()
                         } else {
@@ -3077,6 +3080,9 @@ impl<'p> Vm<'p> {
             return Some(bits);
         }
         self.learn_ctor_field_hint(fid, obj);
+        if let Some((slot, _)) = self.resolve_ctor_chain_cached(ci) {
+            self.promote_ctor_chain_new_class(slot, ci, fid);
+        }
         let ret = Value::from_bits(bits);
         Some(if self.is_object_value(ret) { bits } else { obj.bits() })
     }
@@ -3147,6 +3153,66 @@ impl<'p> Vm<'p> {
             return None;
         }
         let (chain_slot, entry) = self.resolve_ctor_chain_cached(ci)?;
+        if entry.kind == 3 {
+            // Plain ctor-less `Array` subclass (`class NodeList extends Array {}`):
+            // allocate the `Array` directly and stamp its subclass prototype,
+            // bypassing `construct_class`, throwaway `ObjMap`, and `Heap::replace`.
+            if self.heap.gc_requested() {
+                self.maybe_gc();
+            }
+            let sub_proto = entry.target_val;
+            let aidx = if argc == 0 {
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    match self.heap.alloc_array_ready(&[]) {
+                        Some(idx) => idx,
+                        None => self.heap.alloc_array_settled(Vec::new()),
+                    }
+                }
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    self.heap.alloc_array_settled(Vec::new())
+                }
+            } else if argc == 1 {
+                let a0 = self.get(base, arg_base);
+                if a0.is_number() {
+                    let n = a0.as_f64();
+                    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+                        self.osr_deopt_exempt = true;
+                        return Some(self.jit_thrown_to_sentinel(Thrown::from_static(
+                            "RangeError: Invalid array length",
+                        )));
+                    }
+                    if n as usize > crate::vm::MAX_DENSE_ARRAY_LEN {
+                        let idx = self.heap.alloc_array_settled(Vec::new());
+                        self.array_js_len.insert(idx, n as u32);
+                        idx
+                    } else {
+                        self.heap.alloc_array_settled(vec![Value::HOLE; n as usize])
+                    }
+                } else {
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    {
+                        match self.heap.alloc_array_ready(&[a0]) {
+                            Some(idx) => idx,
+                            None => self.heap.alloc_array_settled(vec![a0]),
+                        }
+                    }
+                    #[cfg(feature = "safe-sandbox")]
+                    {
+                        self.heap.alloc_array_settled(vec![a0])
+                    }
+                }
+            } else {
+                let mut items = Vec::with_capacity(argc as usize);
+                for k in 0..argc {
+                    items.push(self.get(base, arg_base + k));
+                }
+                self.heap.alloc_array_settled(items)
+            };
+            self.proto_of.insert(aidx, sub_proto);
+            return Some(Value::heap(aidx).bits());
+        }
         if entry.kind == 0 {
             let obj = Value::heap(self.heap.alloc_ctor_object(0, Some(ci)));
             return Some(obj.bits());
@@ -3168,10 +3234,10 @@ impl<'p> Vm<'p> {
             // Walked through plain ctor-less derived subclasses to an explicit
             // base constructor (`target_val`): run its brand + fields, then its
             // body with `new.target = cv`.
-            if entry.has_private_names {
+            if entry.has_private_names() {
                 self.brand_instance(obj, target_val);
             }
-            if entry.has_field_thunk {
+            if entry.has_field_thunk() {
                 if let Err(t) = self.run_field_thunk(obj, target_val) {
                     self.host_result_roots.truncate(rooted);
                     self.osr_deopt_exempt = true;
@@ -3188,6 +3254,7 @@ impl<'p> Vm<'p> {
                     return Some(match r {
                         Ok(ret) => {
                             self.learn_ctor_field_hint(ctor_fid, obj);
+                            self.promote_ctor_chain_new_class(chain_slot, ci, ctor_fid);
                             if self.is_object_value(ret) {
                                 ret.bits()
                             } else {
@@ -3216,6 +3283,7 @@ impl<'p> Vm<'p> {
                 return Some(bits);
             }
             self.learn_ctor_field_hint(ctor_fid, obj);
+            self.promote_ctor_chain_new_class(chain_slot, ci, ctor_fid);
             let ret = Value::from_bits(bits);
             return Some(if self.is_object_value(ret) { bits } else { obj.bits() });
         }
@@ -3258,6 +3326,7 @@ impl<'p> Vm<'p> {
                 return Some(out.super_this.bits());
             }
             self.learn_ctor_field_hint(ctor_fid, obj);
+            self.promote_ctor_chain_new_class(chain_slot, ci, ctor_fid);
             return Some(obj.bits());
         }
         self.this_tdz.insert(obj.heap_index());
@@ -3300,6 +3369,7 @@ impl<'p> Vm<'p> {
             return Some(st.bits());
         }
         self.learn_ctor_field_hint(ctor_fid, obj);
+        self.promote_ctor_chain_new_class(chain_slot, ci, ctor_fid);
         Some(obj.bits())
     }
 

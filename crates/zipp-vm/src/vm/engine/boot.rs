@@ -445,7 +445,7 @@ impl<'p> Vm<'p> {
             global_gens,
             bytecode_stored_slots,
             regs: RegisterFile::new(),
-            frames: Vec::new(),
+            frames: FrameStack::new(),
             #[cfg(feature = "instrument")]
             instr_rec: None,
             #[cfg(all(feature = "instrument", not(feature = "meter-only")))]
@@ -915,6 +915,7 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             arr_sub_proto_epoch: 0,
             init_prop_cache: [(0, 0); 256],
+            obj_proto_desc_clean_ver: std::cell::Cell::new(0),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             class_prop_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]

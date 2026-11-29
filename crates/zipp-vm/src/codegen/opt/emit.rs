@@ -272,6 +272,7 @@ enum ColdTask {
     SetIndexSlow {
         lbl: DynamicLabel,
         done: DynamicLabel,
+        arr_append: DynamicLabel,
         ta_fill: Option<(DynamicLabel, i32)>,
         obj: V,
         key: V,
@@ -1437,14 +1438,7 @@ impl Em<'_> {
         }
     }
 
-    /// The array mirror's entry of the object in `ro` (`Heap::arr_mirror`)
-    /// into r10, the index in rax below its length; anything else to `slow`.
-    /// Uses rcx and r10.
-    fn mirror_entry(&mut self, ro: u8, slow: DynamicLabel) {
-        self.mirror_entry_split(ro, slow, slow);
-    }
-
-    /// Like [`Self::mirror_entry`], but branches to `oob` when `ro` is a heap
+    /// Like `mirror_entry`, branching to `oob` when `ro` is a heap
     /// index within `arr_mirror` yet `rax >= arr_mirror[idx].len` (covering both
     /// out-of-bounds dense arrays where `[r10] != 0` and non-arrays such as flat
     /// ASCII strings where `[r10] == 0`), leaving `rcx = idx << 4`,
@@ -1472,14 +1466,24 @@ impl Em<'_> {
     /// The typed-array record at `[rsp + rec]` still answers for the
     /// receiver in `ro` (`emit_ta_cache_get`'s guards: the same object, its
     /// slot not reused, no buffer moved since), its element count in r11;
-    /// another receiver to `fill`, a record the helper declined to `slow`.
-    /// Uses rcx, r10 and r11.
-    fn ta_record_check(&mut self, ro: u8, rec: i32, fill: DynamicLabel, slow: DynamicLabel) {
+    /// a different receiver jumps to `miss_obj` (preserving `rax`/`rcx`/`r10`
+    /// from `mirror_entry_split` so OOB arrays, flat-ASCII strings, and dense
+    /// array appends stay zero-FFI before falling through to `fill`), a stale
+    /// epoch/version jumps to `fill`, and a declined record jumps to `slow`.
+    /// Uses rcx, r10 and r11 (after `miss_obj` check).
+    fn ta_record_check_split(
+        &mut self,
+        ro: u8,
+        rec: i32,
+        miss_obj: DynamicLabel,
+        fill: DynamicLabel,
+        slow: DynamicLabel,
+    ) {
         let epoch = &crate::heap::TA_DATA_EPOCH as *const _ as i64;
         let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
         dynasm!(self.ops
             ; cmp Rq(ro), [rsp + rec]
-            ; jne => fill
+            ; jne => miss_obj
             ; mov r11, [rsp + rec + 16]
             ; test r11, r11
             ; jz => slow
@@ -4481,6 +4485,47 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
             }
+            Op::NewClass {
+                callee,
+                arg_base,
+                ip,
+                packed,
+                argc,
+            } => {
+                let s = i.fs.expect("a `new` has a frame state");
+                self.write_state(s);
+                let miss = self.ops.new_dynamic_label();
+                let join = self.ops.new_dynamic_label();
+                let bail = self.add_raw_bail(ip);
+                let stub = self.shared.new_class as i64;
+                let reg_hi = self.reg_hi();
+                dynasm!(self.ops
+                    ; mov rax, [rbx + 8 * callee as i32]
+                    ; lea r8, [rbx + 8 * arg_base as i32]
+                    ; mov ecx, (reg_hi | argc as i32)
+                    ; mov r10, QWORD stub
+                    ; call r10
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => miss
+                    ; mov r10, QWORD crate::codegen::CALL_THREW as i64
+                    ; cmp rax, r10
+                    ; je => bail
+                    ; => join
+                );
+                self.deferred_cold.push(ColdTask::CallOutFallback {
+                    lbl: miss,
+                    join,
+                    write_s: None,
+                    helper: crate::vm::jit_new_ic as *const () as u64,
+                    ip,
+                    packed,
+                    argc,
+                });
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
             Op::SetPropShape {
                 obj,
                 val,
@@ -5800,14 +5845,11 @@ impl Em<'_> {
                     }
                     dynasm!(self.ops ; => try_int);
                 }
-                let oob_or_str = ta_lane.is_none().then(|| self.ops.new_dynamic_label());
+                let oob = self.ops.new_dynamic_label();
+                let oob_or_str = Some(oob);
                 self.index_to_rax(key, slow);
                 let ro = self.gpr(obj, RDX);
-                if let Some(oob) = oob_or_str {
-                    self.mirror_entry_split(ro, slow, oob);
-                } else {
-                    self.mirror_entry(ro, ta_lane.map_or(slow, |(_, l)| l));
-                }
+                self.mirror_entry_split(ro, slow, ta_lane.map_or(oob, |(_, l)| l));
                 dynasm!(self.ops
                     ; mov r10, [r10 + rax * 8]
                     ; mov rcx, QWORD crate::codegen::ARR_HOLE_BITS as i64
@@ -5824,7 +5866,7 @@ impl Em<'_> {
                         ; jmp => done
                         ; => lane
                     );
-                    self.ta_record_check(ro, rec, fill, slow);
+                    self.ta_record_check_split(ro, rec, oob, fill, slow);
                     let vs = self.vol_save;
                     dynasm!(self.ops
                         ; cmp rax, r11
@@ -5970,9 +6012,10 @@ impl Em<'_> {
                     }
                     dynasm!(self.ops ; => try_int);
                 }
+                let arr_append = self.ops.new_dynamic_label();
                 self.index_to_rax(key, slow);
                 let ro = self.gpr(obj, RDX);
-                self.mirror_entry(ro, ta_lane.map_or(slow, |(_, l)| l));
+                self.mirror_entry_split(ro, slow, ta_lane.map_or(arr_append, |(_, l)| l));
                 dynasm!(self.ops
                     ; lea r10, [r10 + rax * 8]
                     ; mov rcx, QWORD crate::codegen::ARR_HOLE_BITS as i64
@@ -5999,7 +6042,7 @@ impl Em<'_> {
                         ; => lane
                     );
                     let ro = self.gpr(obj, RDX);
-                    self.ta_record_check(ro, rec, fill, slow);
+                    self.ta_record_check_split(ro, rec, arr_append, fill, slow);
                     dynasm!(self.ops
                         ; cmp BYTE [rsp + rec + 25], 0
                         ; je => slow
@@ -6041,6 +6084,7 @@ impl Em<'_> {
                 self.deferred_cold.push(ColdTask::SetIndexSlow {
                     lbl: slow,
                     done,
+                    arr_append,
                     ta_fill,
                     obj,
                     key,
@@ -8685,10 +8729,12 @@ impl Em<'_> {
                         ; mov Rq(d), r10
                         ; jmp => done
                         // Pinned flat-ASCII string (`str[i]`): zero-FFI single-char interned lookup.
+                        // A non-string / non-array receiver (`fid != FID_MIRROR_STR`) may be a
+                        // TypedArray on first visit, so route to `ta_fill` when present.
                         ; => try_str
                         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
                         ; cmp DWORD [r11 + rcx + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
-                        ; jne => lbl
+                        ; jne => ta_fill.map_or(lbl, |(fill, _)| fill)
                         ; shr rcx, 4
                         ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
                         ; mov r10, [r11 + rcx * 8]
@@ -8804,6 +8850,7 @@ impl Em<'_> {
             ColdTask::SetIndexSlow {
                 lbl,
                 done,
+                arr_append,
                 ta_fill,
                 obj,
                 key,
@@ -8812,6 +8859,48 @@ impl Em<'_> {
                 ip,
                 packed,
             } => {
+                // Zero-FFI dense Array append (`a[a.length] = v`) via shared `<stub:arr_push>`:
+                // entered from `mirror_entry_split` (or `ta_record_check_split` on receiver
+                // mismatch) with `r10 = &arr_mirror[idx]` and `rax = i >= arr_mirror[idx].len`.
+                // Non-arrays (`[r10] == 0`) route to `ta_fill` when present so TypedArray
+                // loops still populate their stack cache on first visit.
+                let not_arr = ta_fill.map_or(lbl, |(fill, _)| fill);
+                let pstub = self.shared.arr_push as i64;
+                let vs = self.vol_save;
+                dynasm!(self.ops
+                    ; => arr_append
+                    ; cmp QWORD [r10], 0
+                    ; je => not_arr
+                    ; cmp rax, [r10 + 8]
+                    ; jne => lbl
+                );
+                if self.uses_r8 {
+                    dynasm!(self.ops ; mov [rsp + vs], r8);
+                }
+                if self.uses_r9 {
+                    dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                }
+                let rv = self.gpr(val, RAX);
+                dynasm!(self.ops ; mov r10, Rq(rv));
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops
+                    ; mov rdx, Rq(ro)
+                    ; mov r8, r10
+                    ; mov r10, QWORD pstub
+                    ; call r10
+                );
+                if self.uses_r8 {
+                    dynasm!(self.ops ; mov r8, [rsp + vs]);
+                }
+                if self.uses_r9 {
+                    dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                }
+                dynasm!(self.ops
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; jne => done
+                    ; jmp => lbl
+                );
                 let full = self.ops.new_dynamic_label();
                 let ok = self.ops.new_dynamic_label();
                 if let Some((fill, rec)) = ta_fill {

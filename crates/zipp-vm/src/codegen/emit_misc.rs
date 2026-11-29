@@ -615,12 +615,17 @@ pub(crate) fn emit_new_guards(
         );
     }
     // A prototype no collection has seen must be logged for the next one
-    // (`ProtoTable::fresh`): the helper's store does that, once.
+    // (`ProtoTable::fresh`): the helper's store does that, once. When the
+    // nursery is disabled (`gen_raw == 0`), there is no young/old split.
     if let Some(proto) = lane.proto {
+        let proto_ok = ops.new_dynamic_label();
         dynasm!(ops
             ; mov r8, [rdi + JIT_GEN_RAW_OFFSET as i32]
+            ; test r8, r8
+            ; jz => proto_ok
             ; test BYTE [r8 + proto as i32], crate::heap::GEN_STATE as i8
-            ; jz =>miss
+            ; jz => miss
+            ; => proto_ok
         );
     }
 }

@@ -358,6 +358,82 @@ impl DerivedCtorStack {
     }
 }
 
+/// Call-frame stack with an explicit `#[repr(C)]` mirrored length so native
+/// stubs (`<stub:new_class>`) can read `frames.len()` without relying on
+/// `Vec`'s private field layout.
+#[repr(C)]
+pub(crate) struct FrameStack {
+    pub(crate) len: usize,
+    inner: Vec<Frame>,
+}
+
+impl FrameStack {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            len: 0,
+            inner: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, frame: Frame) {
+        self.inner.push(frame);
+        self.len = self.inner.len();
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<Frame> {
+        let out = self.inner.pop();
+        self.len = self.inner.len();
+        out
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, n: usize) {
+        self.inner.truncate(n);
+        self.len = self.inner.len();
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+}
+
+impl std::ops::Deref for FrameStack {
+    type Target = [Frame];
+    #[inline]
+    fn deref(&self) -> &[Frame] {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for FrameStack {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Frame] {
+        &mut self.inner
+    }
+}
+
+impl<'a> IntoIterator for &'a FrameStack {
+    type Item = &'a Frame;
+    type IntoIter = std::slice::Iter<'a, Frame>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut FrameStack {
+    type Item = &'a mut Frame;
+    type IntoIter = std::slice::IterMut<'a, Frame>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter_mut()
+    }
+}
+
 /// Cached `%Function.prototype%` slot indices and pristine native `Value` bits
 /// for `.call`, `.apply`, and `.bind`, guarded by `version_of(fn_proto)`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -1068,7 +1144,7 @@ pub(crate) type RegexAuditEntry = (usize, usize);
 
 /// An active `try` handler within a frame.
 /// One activation record.
-struct Frame {
+pub(crate) struct Frame {
     func: u32,
     /// Base index into `regs` of this frame's register window.
     base: usize,
@@ -2713,7 +2789,7 @@ pub struct Vm<'p> {
     /// One contiguous register file shared by all live frames; each frame owns
     /// the window `[base, base + reg_count)`.
     regs: RegisterFile,
-    frames: Vec<Frame>,
+    frames: FrameStack,
     /// Step budget / abort flag / execution trace, when an embedder has asked
     /// for them. `None` — the only state a default build can be in — means the
     /// dispatch hook returns immediately. Boxed so the `Option` costs one
@@ -4455,6 +4531,11 @@ pub struct Vm<'p> {
     /// `init_data_prop_dyn_object`, `init_data_prop_static_object`, `define_field_append`,
     /// and `object_define_property_inner` (verified against `shape_key_plans[after]`).
     pub(crate) init_prop_cache: [(u32, u32); 256],
+    /// Version of `self.obj_proto` last proved to contain none of the 6
+    /// property-descriptor keys (`enumerable`, `configurable`, `value`,
+    /// `writable`, `get`, `set`), enabling single-pass own-slot scanning in
+    /// `plain_descriptor_fields` without 6 `plain_chain_get_str` lookups.
+    pub(crate) obj_proto_desc_clean_ver: std::cell::Cell<u32>,
     /// Direct-mapped `(class_id, key_id) -> value_bits` memo for class methods
     /// and proved-absent properties across all receiver shapes of a class,
     /// probed inline from `mega_get_prop_stub`.
@@ -5078,6 +5159,8 @@ mod engine;
 #[cfg(not(feature = "wasm-no-fs-loader"))]
 pub(crate) use engine::file_url;
 pub(crate) use engine::large_programs_run_jit;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) use engine::CTOR_CHAIN_NEW_CLASS_OK;
 pub(crate) mod host_api;
 #[cfg(feature = "plugin-host")]
 pub mod plugin_host;

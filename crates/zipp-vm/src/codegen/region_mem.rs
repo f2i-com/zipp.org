@@ -2834,6 +2834,8 @@ pub(crate) fn compile_region_mem(
                         // the cost of a fresh one's.
                         ; mov r10d, eax                   // holder heap index (low 32 bits)
                         ; mov r11, [rdi + JIT_GEN_RAW_OFFSET as i32]
+                        ; test r11, r11
+                        ; jz => barrier_free
                         ; test BYTE [r11 + r10], crate::heap::JIT_GEN_STATE_MASK as i8
                         ; jz => barrier_free
                         ; mov r10, [rbx + dreg(val)]      // OLD/DIRTY holder:

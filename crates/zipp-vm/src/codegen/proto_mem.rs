@@ -14999,6 +14999,7 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) fn_apply_dyn: usize,
     pub(crate) fn_apply_arr: usize,
     pub(crate) super_ctor: usize,
+    pub(crate) new_class: usize,
     pub(crate) d3_call_bridge: usize,
     pub(crate) arr_search: usize,
     pub(crate) arr_push: usize,
@@ -15036,6 +15037,7 @@ impl SharedStubs {
         let l_fn_apply_dyn = ops.new_dynamic_label();
         let l_fn_apply_arr = ops.new_dynamic_label();
         let l_super_ctor = ops.new_dynamic_label();
+        let l_new_class = ops.new_dynamic_label();
         let l_d3_call_bridge = ops.new_dynamic_label();
         let l_arr_search = ops.new_dynamic_label();
         let l_arr_push = ops.new_dynamic_label();
@@ -15088,6 +15090,8 @@ impl SharedStubs {
         emit_cross3_dyn_stub(&mut ops, l_cross3_dyn, 0, heap, None, true);
         let o_super_ctor = ops.offset();
         emit_super_ctor_stub(&mut ops, l_super_ctor);
+        let o_new_class = ops.offset();
+        emit_new_class_stub(&mut ops, l_new_class);
         let o_d3_call_bridge = ops.offset();
         // Win64-to-D3 direct register-call bridge for Rust HOF loops (`array.map`,
         // `some`, `filter`, `forEach`, `find`, `findIndex`, `every`, `reduce`):
@@ -15120,7 +15124,7 @@ impl SharedStubs {
         let buf = crate::codegen::finalize_code(ops)?;
         let base = buf.ptr(dynasmrt::AssemblyOffset(0)) as u64;
         #[cfg(not(feature = "safe-sandbox"))]
-        let stub_spans: [(&str, usize); 24] = [
+        let stub_spans: [(&str, usize); 25] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15140,6 +15144,7 @@ impl SharedStubs {
             ("<stub:fn_apply_dyn>", o_fn_apply_dyn.0),
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
             ("<stub:super_ctor>", o_super_ctor.0),
+            ("<stub:new_class>", o_new_class.0),
             ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
             ("<stub:arr_search>", o_arr_search.0),
             ("<stub:arr_push>", o_arr_push.0),
@@ -15147,7 +15152,7 @@ impl SharedStubs {
             ("<stub:arr_at>", o_arr_at.0),
         ];
         #[cfg(feature = "safe-sandbox")]
-        let stub_spans: [(&str, usize); 23] = [
+        let stub_spans: [(&str, usize); 24] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15166,6 +15171,7 @@ impl SharedStubs {
             ("<stub:fn_apply_dyn>", o_fn_apply_dyn.0),
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
             ("<stub:super_ctor>", o_super_ctor.0),
+            ("<stub:new_class>", o_new_class.0),
             ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
             ("<stub:arr_search>", o_arr_search.0),
             ("<stub:arr_push>", o_arr_push.0),
@@ -15206,6 +15212,7 @@ impl SharedStubs {
             fn_apply_dyn: buf.ptr(o_fn_apply_dyn) as usize,
             fn_apply_arr: buf.ptr(o_fn_apply_arr) as usize,
             super_ctor: buf.ptr(o_super_ctor) as usize,
+            new_class: buf.ptr(o_new_class) as usize,
             d3_call_bridge: buf.ptr(o_d3_call_bridge) as usize,
             arr_search: buf.ptr(o_arr_search) as usize,
             arr_push: buf.ptr(o_arr_push) as usize,
@@ -15940,6 +15947,7 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
     let depth = JIT_CALL_DEPTH_OFFSET as i32;
 
     let fast_decline = ops.new_dynamic_label();
+    let empty_base = ops.new_dynamic_label();
     let decline_pop = ops.new_dynamic_label();
     let route_ok = ops.new_dynamic_label();
     let depth_ok = ops.new_dynamic_label();
@@ -15985,6 +15993,8 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; shr rax, 48
         ; cmp eax, TAG_HEAP_HI as i32
         ; jne => fast_decline
+        ; cmp BYTE [rdx + 48], 2
+        ; je => empty_base
         ; mov r9d, DWORD [rdx + 36]
         ; cmp r9d, DWORD [rdi + JIT_CROSS_TABLE_LEN_OFFSET as i32]
         ; jae => fast_decline
@@ -16239,12 +16249,461 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; add rsp, STUB_FRAME
         ; ret
 
+        ; => empty_base
+        ; cmp WORD [rdi + act], 0x0101
+        ; jne => fast_decline
+        ; mov eax, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+        ; mov r10, [rdi + JIT_DERIVED_STACK_RAW_OFFSET as i32]
+        ; mov r9d, DWORD [r10]
+        ; test r9d, r9d
+        ; jz => fast_decline
+        ; dec r9d
+        ; shl r9, 6
+        ; lea r10, [r10 + r9 + 8]
+        ; mov r9d, DWORD [rdi + act + 12]
+        ; cmp DWORD [r10 + 48], r9d
+        ; jne => fast_decline
+        ; cmp QWORD [r10 + 8], rax
+        ; jne => fast_decline
+        ; cmp BYTE [r10 + 52], 0
+        ; jne => fast_decline
+        ; mov BYTE [r10 + 52], 1
+        ; mov rax, [rbx]
+        ; ret
+
         ; => decline_pop
         ; add rsp, STUB_FRAME
         ; => fast_decline
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
         ; ret
     );
+}
+
+/// Shared zero-FFI `new Class(...)` stub (`<stub:new_class>`) for Tier O
+/// `Op::NewClass`: probes `Vm::derived_ctor_chain_cache` directly (handling
+/// monomorphic AND polymorphic sites such as `new HTMLClasses[tag](doc, tag)`),
+/// pops a `ReadyObj` from `vm.heap.ready[slab_class]`, stamps `m.class` +
+/// `hot_mirror[idx].fid`, and executes the compiled base or derived constructor
+/// natively with zero Win64 FFI round-trip.
+///
+/// Calling convention:
+/// - `rdi`: `*mut Vm` (preserved)
+/// - `rbx`: caller's register window base (preserved)
+/// - `rax`: callee `Value` bits (`[rbx + 8 * callee]`)
+/// - `r8`: `&caller_window[arg_base]`
+/// - `ecx`: `(caller_reg_count << 16) | (argc & 0xFF)`
+///
+/// Returns in `rax`:
+/// - `SELF_CALL_DEOPT` when nothing observable ran (caller falls back to `jit_new_ic`)
+/// - `CALL_THREW` when an exception was thrown (`vm.pending_throw` is set)
+/// - otherwise the constructed instance `Value` bits.
+fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::DynamicLabel) {
+    #[cfg(feature = "safe-sandbox")]
+    {
+        dynasm!(ops
+            ; => stub
+            ; mov rax, QWORD SELF_CALL_DEOPT as i64
+            ; ret
+        );
+        return;
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        use crate::codegen::{
+            CROSS_DYN_EPOCH_OK, CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_ROUTE_SHIFT,
+            CROSS_DYN_WIDE_ZERO,
+        };
+        use crate::heap::{ReadyClass, ReadyObj, FID_MIRROR_CLASS};
+        use crate::vm::CTOR_CHAIN_NEW_CLASS_OK;
+        use crate::vm::host_api::{
+            JIT_ACTIVATION_OFFSET, JIT_CALL_DEPTH_OFFSET, JIT_CHAIN_EPOCH_OFFSET,
+            JIT_CROSS_TABLE_LEN_OFFSET, JIT_CROSS_TABLE_RAW_OFFSET,
+            JIT_DERIVED_CTOR_CHAIN_OFFSET, JIT_DERIVED_STACK_RAW_OFFSET,
+            JIT_EVAL_SCOPE_NONEMPTY_OFFSET, JIT_FRAMES_LEN_OFFSET, JIT_GC_REQUESTED_OFFSET,
+            JIT_GC_STRESS_OFFSET, JIT_GLOBAL_ROUTE_EPOCH_OFFSET, JIT_HOT_FID_OFF,
+            JIT_HOT_MIRROR_RAW_OFFSET, JIT_OBJ_REALM_NONEMPTY_OFFSET,
+            JIT_PENDING_CTOR_PROTO_NE_OFFSET, JIT_READY_OFFSET,
+            JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_REGS_HW_OFFSET, JIT_REGS_LEN_OFFSET,
+            JIT_REGS_PTR_OFFSET, JIT_ROOT_DEPTH_OFFSET, JIT_ROOT_SLOTS_OFFSET,
+            JIT_THIS_TDZ_LEN_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        };
+        const STUB_FRAME: i32 = 152;
+        let act = JIT_ACTIVATION_OFFSET as i32;
+        let depth = JIT_CALL_DEPTH_OFFSET as i32;
+        let rl = crate::heap::ready_layout();
+
+        let fast_decline = ops.new_dynamic_label();
+        let empty_base = ops.new_dynamic_label();
+        let route_ok = ops.new_dynamic_label();
+        let depth_ok = ops.new_dynamic_label();
+        let decline_pop = ops.new_dynamic_label();
+        let caller_noroot = ops.new_dynamic_label();
+        let no_upvals = ops.new_dynamic_label();
+        let set_upvals = ops.new_dynamic_label();
+        let skip_derived_push = ops.new_dynamic_label();
+        let copy_loop = ops.new_dynamic_label();
+        let copy_done = ops.new_dynamic_label();
+        let wide_zero = ops.new_dynamic_label();
+        let wide_zero_loop = ops.new_dynamic_label();
+        let zero_loop = ops.new_dynamic_label();
+        let zero_done = ops.new_dynamic_label();
+        let restore_noroot = ops.new_dynamic_label();
+        let check_ret_undef = ops.new_dynamic_label();
+        let slow_ret = ops.new_dynamic_label();
+        let slow_bail = ops.new_dynamic_label();
+        let bail_call = ops.new_dynamic_label();
+
+        dynasm!(ops
+            ; => stub
+            // 1. Pure pre-frame guards (zero mutations before point of commit).
+            ; mov r10, rax
+            ; shr r10, 48
+            ; cmp r10d, TAG_HEAP_HI as i32
+            ; jne => fast_decline
+            ; mov r9d, eax
+            ; mov edx, r9d
+            ; imul edx, edx, 0x9E37_79B1u32 as i32
+            ; shr edx, 24
+            ; shl rdx, 6
+            ; lea rdx, [rdi + rdx + JIT_DERIVED_CTOR_CHAIN_OFFSET as i32]
+            ; cmp DWORD [rdx], r9d
+            ; jne => fast_decline
+            ; test BYTE [rdx + 31], CTOR_CHAIN_NEW_CLASS_OK as i8
+            ; jz => fast_decline
+            ; mov r10d, DWORD [rdx + 8]
+            ; cmp r10d, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
+            ; jne => fast_decline
+            ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; mov r10d, DWORD [rdx + 4]
+            ; cmp DWORD [r11 + r9 * 4], r10d
+            ; jne => fast_decline
+            ; movzx r10d, BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32]
+            ; or r10b, BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32]
+            ; or r10b, BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32]
+            ; or r10b, BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32]
+            ; or r10b, BYTE [rdi + JIT_GC_STRESS_OFFSET as i32]
+            ; or r10b, BYTE [rdi + JIT_PENDING_CTOR_PROTO_NE_OFFSET as i32]
+            ; jnz => fast_decline
+            ; cmp QWORD [rdi + JIT_THIS_TDZ_LEN_OFFSET as i32], 0
+            ; jne => fast_decline
+            // Check ready[entry.slab_class] is non-empty (`r10 = &ready[sc]`, `r11 = next`).
+            ; movzx r10d, BYTE [rdx + 30]
+            ; imul r10, r10, std::mem::size_of::<ReadyClass>() as i32
+            ; lea r10, [rdi + r10 + JIT_READY_OFFSET as i32]
+            ; mov r11, [r10]
+            ; cmp r11, [r10 + 8]
+            ; je => fast_decline
+            // EmptyBase (`kind == 0`): pop ReadyObj, stamp class + fid, return immediately.
+            ; cmp BYTE [rdx + 28], 0
+            ; je => empty_base
+
+            // Non-empty base (`kind == 1`) or derived (`kind == 2`): check stack/cross guards.
+            ; cmp DWORD [rdi + depth], crate::vm::native_call_cap() as i32
+            ; jae => fast_decline
+            ; cmp DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], crate::vm::native_call_cap() as i32 - 2
+            ; jae => fast_decline
+            ; cmp QWORD [rdi + JIT_FRAMES_LEN_OFFSET as i32], 0
+            ; je => fast_decline
+            ; mov r11d, DWORD [rdx + 12]
+            ; cmp r11d, DWORD [rdi + JIT_CROSS_TABLE_LEN_OFFSET as i32]
+            ; jae => fast_decline
+            ; shl r11, 5
+            ; add r11, [rdi + JIT_CROSS_TABLE_RAW_OFFSET as i32]
+            ; cmp QWORD [r11], 0
+            ; je => fast_decline
+            ; mov r9d, DWORD [r11 + 12]
+            ; test r9d, CROSS_DYN_OK as i32
+            ; jz => fast_decline
+            ; test r9d, CROSS_DYN_NO_GLOBALS as i32
+            ; jnz => route_ok
+            ; test r9d, CROSS_DYN_EPOCH_OK as i32
+            ; jz => fast_decline
+            ; shr r9d, CROSS_DYN_ROUTE_SHIFT as i8
+            ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], r9d
+            ; jne => fast_decline
+            ; => route_ok
+            ; cmp BYTE [rdx + 28], 2
+            ; jne => depth_ok
+            ; mov r9, [rdi + JIT_DERIVED_STACK_RAW_OFFSET as i32]
+            ; cmp DWORD [r9], crate::vm::DERIVED_CTOR_STACK_MAX as i32
+            ; jae => fast_decline
+            ; => depth_ok
+
+            // 2. Allocate stub frame and verify contiguous window room BEFORE popping ReadyObj.
+            ; sub rsp, STUB_FRAME
+            ; mov [rsp + 80], rax
+            ; mov [rsp + 120], r8
+            ; mov [rsp + 144], r10
+            ; mov BYTE [rsp + 110], cl
+            ; movzx eax, BYTE [rdx + 28]
+            ; mov BYTE [rsp + 111], al
+
+            ; mov r9d, ecx
+            ; shr r9d, 16
+            ; lea rcx, [rbx + r9 * 8]
+            ; mov rax, [rdi + JIT_REGS_PTR_OFFSET as i32]
+            ; mov r8, [rdi + JIT_REGS_LEN_OFFSET as i32]
+            ; lea r9, [rax + r8 * 8]
+            ; cmp r9, rcx
+            ; jne => decline_pop
+            ; movzx eax, WORD [r11 + 24]
+            ; mov WORD [rsp + 108], ax
+            ; add r8, rax
+            ; cmp r8, [rdi + JIT_REGS_HW_OFFSET as i32]
+            ; ja => decline_pop
+
+            // 3. Commit window, pop ReadyObj, stamp `m.class` + `hot_mirror[idx].fid`, root `obj`.
+            ; mov [rsp + 72], r9
+            ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
+            ; mov r10, [rsp + 144]
+            ; mov rax, [r10]
+            ; lea rcx, [rax + std::mem::size_of::<ReadyObj>() as i32]
+            ; mov [r10], rcx
+            ; mov r10, [rax]
+            ; mov eax, DWORD [rax + 16]
+            ; mov rcx, [rdx + 48]
+            ; mov [r10 + rl.class], rcx
+            ; mov ecx, DWORD [rdx]
+            ; or ecx, FID_MIRROR_CLASS as i32
+            ; mov r8, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; mov r10, rax
+            ; shl r10, 4
+            ; mov DWORD [r8 + r10 + JIT_HOT_FID_OFF as i32], ecx
+            ; mov rcx, QWORD Value::heap(0).bits() as i64
+            ; or rax, rcx
+            ; mov [rsp + 112], rax
+            ; mov [r9], rax
+
+            // 4. Save caller activation (pushing root only if frame-free) and install callee's.
+            ; mov rax, [rdi + act]
+            ; mov [rsp + 48], rax
+            ; mov rax, [rdi + act + 8]
+            ; mov [rsp + 56], rax
+            ; mov rcx, [rdi + act + 16]
+            ; mov [rsp + 64], rcx
+            ; mov BYTE [rsp + 136], 0
+            ; cmp WORD [rdi + act], 0x0101
+            ; jne => caller_noroot
+            ; mov ecx, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+            ; mov [rdi + rcx * 8 + JIT_ROOT_SLOTS_OFFSET as i32], rax
+            ; inc ecx
+            ; mov DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], ecx
+            ; mov BYTE [rsp + 136], 1
+            ; => caller_noroot
+
+            ; mov rax, [rdx + 40]
+            ; mov [rsp + 88], rax
+            ; mov ecx, DWORD [rdx + 12]
+            ; mov eax, DWORD [rdx + 16]
+            ; mov r8, rax
+            ; shl r8, 32
+            ; or r8, rcx
+            ; mov [rsp + 96], r8
+
+            ; mov QWORD [rdi + act], 0x0101
+            ; mov r8d, DWORD [rdx + 40]
+            ; shl r8, 32
+            ; or r8, rax
+            ; mov [rdi + act + 8], r8
+            ; cmp eax, -1
+            ; je => no_upvals
+            ; mov r8, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+            ; mov rax, [r8 + rax * 8]
+            ; jmp => set_upvals
+            ; => no_upvals
+            ; xor eax, eax
+            ; => set_upvals
+            ; mov [rdi + act + 16], rax
+
+            // 5. For derived constructors (`kind == 2`), push `DerivedCtorState`.
+            ; cmp BYTE [rsp + 111], 2
+            ; jne => skip_derived_push
+            ; mov r10, [rdi + JIT_DERIVED_STACK_RAW_OFFSET as i32]
+            ; mov eax, DWORD [r10]
+            ; inc DWORD [r10]
+            ; shl rax, 6
+            ; lea r10, [r10 + rax + 8]
+            ; mov [rsp + 128], r10
+            ; mov rax, [rdi + JIT_FRAMES_LEN_OFFSET as i32]
+            ; mov [r10], rax
+            ; mov eax, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+            ; mov [r10 + 8], rax
+            ; mov rax, [rsp + 80]
+            ; mov [r10 + 16], rax
+            ; mov rax, [rdx + 32]
+            ; mov [r10 + 24], rax
+            ; mov rax, [rsp + 112]
+            ; mov [r10 + 32], rax
+            ; mov rax, QWORD Value::UNDEFINED.bits() as i64
+            ; mov [r10 + 40], rax
+            ; mov eax, DWORD [rdx + 40]
+            ; mov DWORD [r10 + 48], eax
+            ; mov DWORD [r10 + 52], 0x0000_0100
+            ; => skip_derived_push
+
+            // 6. Populate callee args at `[r9 + 8..]` and undef-fill remaining uninit slots.
+            ; movzx ecx, BYTE [rsp + 110]
+            ; movzx edx, WORD [r11 + 26]
+            ; cmp ecx, edx
+            ; cmova ecx, edx
+            ; mov r8, [rsp + 120]
+            ; test ecx, ecx
+            ; jz => copy_done
+            ; mov rax, [r8]
+            ; mov [r9 + 8], rax
+            ; cmp ecx, 1
+            ; je => copy_done
+            ; mov rax, [r8 + 8]
+            ; mov [r9 + 16], rax
+            ; cmp ecx, 2
+            ; je => copy_done
+            ; mov rax, [r8 + 16]
+            ; mov [r9 + 24], rax
+            ; cmp ecx, 3
+            ; je => copy_done
+            ; mov r10d, 3
+            ; => copy_loop
+            ; mov rax, [r8 + r10 * 8]
+            ; mov [r9 + r10 * 8 + 8], rax
+            ; inc r10d
+            ; cmp r10d, ecx
+            ; jb => copy_loop
+            ; => copy_done
+
+            ; test DWORD [r11 + 12], CROSS_DYN_WIDE_ZERO as i32
+            ; jnz => wide_zero
+            ; mov r8, -2
+            ; shl r8, cl
+            ; movzx ecx, WORD [r11 + 26]
+            ; mov r10, -2
+            ; shl r10, cl
+            ; not r10
+            ; or r10, [r11 + 16]
+            ; and r10, r8
+            ; jz => zero_done
+            ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
+            ; => zero_loop
+            ; bsf rcx, r10
+            ; mov [r9 + rcx * 8], rdx
+            ; lea r8, [r10 - 1]
+            ; and r10, r8
+            ; jnz => zero_loop
+            ; jmp => zero_done
+            ; => wide_zero
+            ; movzx edx, WORD [r11 + 24]
+            ; inc ecx
+            ; cmp ecx, edx
+            ; jae => zero_done
+            ; mov r8, QWORD Value::UNDEFINED.bits() as i64
+            ; => wide_zero_loop
+            ; mov [r9 + rcx * 8], r8
+            ; inc ecx
+            ; cmp ecx, edx
+            ; jb => wide_zero_loop
+            ; => zero_done
+
+            // 7. Direct native call to constructor, then restore caller activation.
+            ; inc DWORD [rdi + depth]
+            ; mov DWORD [rsp + 104], crate::codegen::NO_BAIL as i32
+            ; mov rax, [r11]
+            ; mov rcx, r9
+            ; lea rdx, [rsp + 104]
+            ; mov r8, rdi
+            ; call rax
+
+            ; mov r11, [rsp + 48]
+            ; mov [rdi + act], r11
+            ; mov r11, [rsp + 56]
+            ; mov [rdi + act + 8], r11
+            ; mov r11, [rsp + 64]
+            ; mov [rdi + act + 16], r11
+            ; cmp BYTE [rsp + 136], 0
+            ; je => restore_noroot
+            ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+            ; => restore_noroot
+            ; dec DWORD [rdi + depth]
+
+            ; mov r10d, DWORD [rsp + 104]
+            ; cmp r10d, crate::codegen::NO_BAIL as i32
+            ; jne => slow_bail
+
+            // 8. Clean native return: close window, pop derived state, return `obj`.
+            ; movzx r11d, WORD [rsp + 108]
+            ; sub QWORD [rdi + JIT_REGS_LEN_OFFSET as i32], r11
+            ; cmp BYTE [rsp + 111], 2
+            ; jne => check_ret_undef
+            ; mov r11, [rdi + JIT_DERIVED_STACK_RAW_OFFSET as i32]
+            ; dec DWORD [r11]
+            ; mov r10, [rsp + 128]
+            ; cmp BYTE [r10 + 52], 0
+            ; je => slow_ret
+            ; mov r11, QWORD Value::UNDEFINED.bits() as i64
+            ; cmp [r10 + 40], r11
+            ; jne => slow_ret
+            ; => check_ret_undef
+            ; mov r11, QWORD Value::UNDEFINED.bits() as i64
+            ; cmp rax, r11
+            ; jne => slow_ret
+            ; mov rax, [rsp + 112]
+            ; add rsp, STUB_FRAME
+            ; ret
+
+            ; => slow_ret
+            ; mov rcx, rdi
+            ; mov rdx, [rsp + 112]
+            ; mov r8, rax
+            ; xor r9d, r9d
+            ; cmp BYTE [rsp + 111], 2
+            ; cmove r9, [rsp + 80]
+            ; mov rax, QWORD crate::vm::jit_new_class_post_ret as *const () as i64
+            ; call rax
+            ; add rsp, STUB_FRAME
+            ; ret
+
+            ; => slow_bail
+            ; cmp BYTE [rsp + 111], 2
+            ; jne => bail_call
+            ; mov rax, [rdi + JIT_DERIVED_STACK_RAW_OFFSET as i32]
+            ; dec DWORD [rax]
+            ; => bail_call
+            ; mov rcx, rdi
+            ; mov rdx, [rsp + 72]
+            ; movzx r8d, BYTE [rsp + 111]
+            ; shl r8, 32
+            ; or r8, r10
+            ; mov r9, [rsp + 88]
+            ; mov rax, [rsp + 96]
+            ; mov [rsp + 32], rax
+            ; mov rax, [rsp + 80]
+            ; mov [rsp + 40], rax
+            ; mov rax, QWORD crate::vm::jit_new_class_post_bail as *const () as i64
+            ; call rax
+            ; add rsp, STUB_FRAME
+            ; ret
+
+            ; => empty_base
+            ; lea rcx, [r11 + std::mem::size_of::<ReadyObj>() as i32]
+            ; mov [r10], rcx
+            ; mov r10, [r11]
+            ; mov eax, DWORD [r11 + 16]
+            ; mov r8, [rdx + 48]
+            ; mov [r10 + rl.class], r8
+            ; or r9d, FID_MIRROR_CLASS as i32
+            ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; mov rcx, rax
+            ; shl rcx, 4
+            ; mov DWORD [r11 + rcx + JIT_HOT_FID_OFF as i32], r9d
+            ; mov r10, QWORD Value::heap(0).bits() as i64
+            ; or rax, r10
+            ; ret
+
+            ; => decline_pop
+            ; add rsp, STUB_FRAME
+            ; => fast_decline
+            ; mov rax, QWORD SELF_CALL_DEOPT as i64
+            ; ret
+        );
+    }
 }
 
 /// The element read `emit_ta_cache_get` calls: `ecx` the kind (a numeric

@@ -1893,13 +1893,48 @@ impl<'p> Vm<'p> {
             return Ok(true);
         }
         if pidx == self.arr_proto && self.arr_proto != 0 {
-            // `class A extends Array`: build a fresh array via the existing ctor dispatch
-            // (the p==arr_proto path, incl. the single-number `new Array(n)` length form)
-            // and clone it into the instance. Array is exotic (length) but a plain
-            // Vec<Value> with no back-references, so the clone is safe.
-            let tv = self.construct(cval, args)?;
-            let cloned = self::copy_builtin_instance!(self.heap.get(tv.heap_index()));
-            self.heap.replace(oidx, cloned);
+            // `class A extends Array`: when `cval` is the intrinsic `Array`
+            // constructor, build the `Vec<Value>` directly into `oidx` instead
+            // of constructing a throwaway `Array` heap object and cloning it.
+            let mut virtual_len: Option<u32> = None;
+            let direct_arr = if cval.is_heap()
+                && self.array_ctor != 0
+                && cval.heap_index() == self.array_ctor
+            {
+                let items = if args.is_empty() {
+                    Vec::new()
+                } else if args.len() == 1 && args[0].is_number() {
+                    let n = args[0].as_f64();
+                    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+                        return Err(Thrown::from_static("RangeError: Invalid array length"));
+                    }
+                    if n as usize > super::MAX_DENSE_ARRAY_LEN {
+                        virtual_len = Some(n as u32);
+                        Vec::new()
+                    } else {
+                        vec![Value::HOLE; n as usize]
+                    }
+                } else {
+                    args.to_vec()
+                };
+                Some(HeapObj::Array(items))
+            } else {
+                None
+            };
+            let arr_obj = match direct_arr {
+                Some(a) => a,
+                None => {
+                    let tv = self.construct(cval, args)?;
+                    if let Some(&n) = self.array_js_len.get(&tv.heap_index()) {
+                        virtual_len = Some(n);
+                    }
+                    self::copy_builtin_instance!(self.heap.get(tv.heap_index()))
+                }
+            };
+            self.heap.replace(oidx, arr_obj);
+            if let Some(n) = virtual_len {
+                self.array_js_len.insert(oidx, n);
+            }
             if sub_proto.is_heap() {
                 self.proto_of.insert(oidx, sub_proto);
             }

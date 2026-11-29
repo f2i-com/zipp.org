@@ -681,7 +681,7 @@ pub(crate) extern "win64" fn jit_str_substring(
             None
         }
     };
-    let Some(ax) = as_i64(a) else {
+    let Some(ax) = (if a == Value::UNDEFINED { Some(0) } else { as_i64(a) }) else {
         return crate::codegen::SELF_CALL_DEOPT;
     };
     // Do not even read args[1] for a one-argument call: the bytecode's argument
@@ -690,10 +690,14 @@ pub(crate) extern "win64" fn jit_str_substring(
         None
     } else {
         let b = Value::from_bits(unsafe { *((packed_args as *const u64).add(1)) });
-        let Some(bx) = as_i64(b) else {
-            return crate::codegen::SELF_CALL_DEOPT;
-        };
-        Some(bx)
+        if b == Value::UNDEFINED {
+            None
+        } else {
+            let Some(bx) = as_i64(b) else {
+                return crate::codegen::SELF_CALL_DEOPT;
+            };
+            Some(bx)
+        }
     };
     // The loop's safe point, as in `jit_concat`: `"abc".substring(i)` in a
     // compiled loop that makes no call ran one collection in a million and a
@@ -890,8 +894,38 @@ pub(crate) extern "win64" fn jit_coll_mutate_direct(
         return crate::codegen::SELF_CALL_DEOPT;
     }
     if op >= 5 {
+        if op == 5 {
+            // Inline `WeakMap.prototype.set(key, val)` fast path: avoids the
+            // extra `jit_weak_coll` frame and probes `hot_mirror[kidx].fid`
+            // before touching `heap.objs[kidx]` for `can_be_held_weakly` (hot on
+            // every `DOMEventTarget` construction in linkedom).
+            let vm = unsafe { &mut *(vm as *mut Vm) };
+            let idx = recv.heap_index();
+            let key = Value::from_bits(key_bits);
+            let val = Value::from_bits(val_bits);
+            let hlen = vm.heap.len();
+            if idx as usize >= hlen
+                || !key.is_heap()
+                || key.heap_index() as usize >= hlen
+                || (val.is_heap() && val.heap_index() as usize >= hlen)
+            {
+                return crate::codegen::SELF_CALL_DEOPT;
+            }
+            if !matches!(vm.heap.get(idx), HeapObj::WeakMap { .. }) {
+                return crate::codegen::SELF_CALL_DEOPT;
+            }
+            let kidx = key.heap_index();
+            let khm = vm.heap.hot_mirror_of(kidx);
+            let key_ok = (khm.fid != crate::heap::FID_MIRROR_NONE
+                && khm.fid != crate::heap::FID_MIRROR_STR)
+                || khm.vals != 0
+                || vm.can_be_held_weakly(key);
+            if !key_ok {
+                return crate::codegen::SELF_CALL_DEOPT;
+            }
+            return vm.weak_set_proven_fast(idx, recv, key, val);
+        }
         let id = match op {
-            5 => crate::vm::native::WM_SET,
             6 => crate::vm::native::WM_DELETE,
             7 => crate::vm::native::WS_ADD,
             8 => crate::vm::native::WS_DELETE,
@@ -1934,13 +1968,14 @@ pub(crate) extern "win64" fn jit_super_ctor_post_bail(
         let regs_base = vm.regs.as_ptr() as *const u64;
         let base = caller_base_ptr.offset_from(regs_base) as usize;
         let win = new_base_ptr.offset_from(regs_base) as usize;
-        if vm.pending_throw.is_some() {
+        if vm.pending_throw.is_some() && !vm.has_lazy_handlers(win) {
             if vm.regs.len() > win {
                 vm.regs.truncate(win);
             }
             return crate::codegen::CALL_THREW;
         }
-        if bail == 0 {
+        if vm.pending_throw.is_none() && bail == 0 {
+            vm.drop_lazy_handlers(win);
             if vm.regs.len() > win {
                 vm.regs.truncate(win);
             }
@@ -1999,6 +2034,158 @@ pub(crate) extern "win64" fn jit_super_ctor_post_bail(
                 vm.get(base, 0).bits()
             }
             Err(t) => vm.jit_thrown_to_sentinel(t),
+        }
+    })
+}
+
+/// Cold Win64 completion helper for `<stub:new_class>` when the natively called
+/// constructor returned cleanly (`bail == NO_BAIL`) with a non-`undefined`
+/// return value, a derived return-override, or a missing `super()` call.
+/// `derived_cv_bits` is `cv.bits()` for derived constructors (`kind == 2`) or
+/// `0` for base constructors (`kind == 1`).
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm`. For derived constructors, `<stub:new_class>` has
+/// already decremented `vm.derived_ctor_stack.depth`, leaving the child's
+/// `DerivedCtorState` intact at `slots[depth]`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_new_class_post_ret(
+    vm: *mut core::ffi::c_void,
+    obj_bits: u64,
+    ret_bits: u64,
+    derived_cv_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let obj = Value::from_bits(obj_bits);
+    let ret = Value::from_bits(ret_bits);
+    if derived_cv_bits != 0 {
+        let child = vm.derived_ctor_stack.slots[vm.derived_ctor_stack.len()];
+        if vm.is_object_value(ret) {
+            return ret.bits();
+        }
+        if ret != Value::UNDEFINED {
+            vm.osr_deopt_exempt = true;
+            return vm.jit_thrown_to_sentinel(Thrown::from_static(
+                "TypeError: Derived constructors may only return object or undefined",
+            ));
+        }
+        if child.super_done == 0 {
+            vm.osr_deopt_exempt = true;
+            return vm.jit_thrown_to_sentinel(Thrown::from_static(
+                "ReferenceError: Must call super constructor in derived class before returning from derived constructor",
+            ));
+        }
+        if child.super_this_override.is_heap() {
+            vm.brand_instance(child.super_this_override, Value::from_bits(derived_cv_bits));
+            return child.super_this_override.bits();
+        }
+        obj.bits()
+    } else if vm.is_object_value(ret) {
+        ret.bits()
+    } else {
+        obj.bits()
+    }
+}
+
+/// Cold Win64 bail/throw helper for `<stub:new_class>` when the natively called
+/// constructor returned `bail != NO_BAIL`. On `bail == 0` with no pending throw
+/// (nothing ran), truncates the window and returns `SELF_CALL_DEOPT` for
+/// `jit_new_ic` replay; on `bail > 0` or a throw inside a lazy handler bracket,
+/// resumes over the live window and finishes the `new` expression without
+/// replaying the constructor.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm`, `new_base_ptr` lies in `vm.regs` at the open
+/// callee window (with `obj` rooted at slot 0), and `<stub:new_class>` has
+/// already restored the caller's `TiercActivationState`, `root_depth`,
+/// `jit_call_depth`, and (for derived ctors) decremented `derived_ctor_stack.depth`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_new_class_post_bail(
+    vm: *mut core::ffi::c_void,
+    new_base_ptr: *const u64,
+    bail_and_kind: u64,
+    ctor_fn_bits: u64,
+    fid_and_closure: u64,
+    cv_bits: u64,
+) -> u64 {
+    catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm as *mut Vm);
+        let regs_base = vm.regs.as_ptr() as *const u64;
+        let win = new_base_ptr.offset_from(regs_base) as usize;
+        let bail = bail_and_kind as u32;
+        let kind = (bail_and_kind >> 32) as u8;
+        if vm.pending_throw.is_some() && !vm.has_lazy_handlers(win) {
+            if vm.regs.len() > win {
+                vm.regs.truncate(win);
+            }
+            return crate::codegen::CALL_THREW;
+        }
+        if vm.pending_throw.is_none() && bail == 0 {
+            vm.drop_lazy_handlers(win);
+            if vm.regs.len() > win {
+                vm.regs.truncate(win);
+            }
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+        let obj = vm.get(win, 0);
+        let rooted = vm.host_result_roots.len();
+        vm.host_result_roots.push(obj);
+        let callee = Value::from_bits(ctor_fn_bits);
+        let ctor_fid = fid_and_closure as u32;
+        let closure = (fid_and_closure >> 32) as u32;
+        let res: Result<Value, Thrown> = if kind == 2 {
+            let child_state = vm.derived_ctor_stack.slots[vm.derived_ctor_stack.len()];
+            vm.resume_frame_window_derived(
+                callee,
+                ctor_fid,
+                closure,
+                win,
+                bail as usize,
+                child_state,
+            )
+            .and_then(|out| {
+                if vm.is_object_value(out.ret) {
+                    Ok(out.ret)
+                } else if out.ret != Value::UNDEFINED {
+                    Err(Thrown::from_static(
+                        "TypeError: Derived constructors may only return object or undefined",
+                    ))
+                } else if !out.super_done {
+                    Err(Thrown::from_static(
+                        "ReferenceError: Must call super constructor in derived class before returning from derived constructor",
+                    ))
+                } else if out.super_this.is_heap() {
+                    vm.brand_instance(out.super_this, Value::from_bits(cv_bits));
+                    Ok(out.super_this)
+                } else {
+                    vm.learn_ctor_field_hint(ctor_fid, obj);
+                    Ok(obj)
+                }
+            })
+        } else {
+            vm.finish_compiled_windowed(
+                callee,
+                ctor_fid,
+                closure,
+                crate::vm::engine::WINDOWED_BAILED,
+                ((bail as u64) << 32) | (win as u64),
+            )
+            .map(|ret| {
+                if vm.is_object_value(ret) {
+                    ret
+                } else {
+                    vm.learn_ctor_field_hint(ctor_fid, obj);
+                    obj
+                }
+            })
+        };
+        vm.host_result_roots.truncate(rooted);
+        match res {
+            Ok(v) => v.bits(),
+            Err(t) => {
+                vm.osr_deopt_exempt = true;
+                vm.jit_thrown_to_sentinel(t)
+            }
         }
     })
 }
@@ -4467,97 +4654,73 @@ pub(crate) extern "win64" fn jit_set_index(
             }
         }
     }
-    if matches!(vm.heap.get(arr.heap_index()), HeapObj::TypedArray { .. }) {
-        return ta_fast_set(vm, arr.heap_index(), i, Value::from_bits(val_bits));
-    }
-    // `o[n] = v` on a plain object: the interpreter's lane, shared. It
-    // allocates no heap object (a new key's `String` is not one).
-    if matches!(vm.heap.get(arr.heap_index()), HeapObj::Object(_)) {
-        return if vm.plain_index_key_set(arr.heap_index(), i, Value::from_bits(val_bits)) {
-            0
-        } else {
-            crate::codegen::SELF_CALL_DEOPT
-        };
-    }
-    // A side table may hold a special index (accessor / non-writable / arr_props
-    // value) — deopt to the interpreter's override-aware set_prop for parity.
-    if arr.is_heap() && vm.arr_props.contains_key(&arr.heap_index()) {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    // Creating a NEW own index — an append, or filling a HOLE — is not a store,
-    // it is OrdinarySet: it consults the prototype chain for a setter at that
-    // index, and an append also has to Set `length`, which can be non-writable.
-    // An in-range write over a PRESENT element is neither (an own data element
-    // shadows the chain, and `length` does not move), and the `arr_props` test
-    // above has already excluded a defineProperty'd override.
-    //
-    // Without this, `Object.defineProperty(a, "length", {writable: false})` then
-    // a hot `a[3] = i` grew the array to length 4 — the interpreter and node
-    // leave it at 3 — and an `Array.prototype[1]` setter never fired when the
-    // receiver had a hole there. `array_length_nonwritable` is its own side
-    // table, so `arr_props.contains_key` above does not see it.
-    let creates_new_index = match vm.heap.get(arr.heap_index()) {
-        HeapObj::Array(items) => i >= items.len() || items[i].is_hole(),
-        _ => false,
-    };
-    // A VIRTUAL array's length is its side-table entry, which an append at
-    // the dense end would leave behind once the Vec reaches it; the
-    // interpreter's growth path settles it (`Vm::array_dense_grew`).
-    if creates_new_index
-        && (vm.array_length_nonwritable.contains(&arr.heap_index())
-            || vm.array_proto_has_index
-            || vm.proto_of.contains_key(&arr.heap_index())
-            || vm.array_js_len.contains_key(&arr.heap_index()))
-    {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    // B256: an in-range store (present element or hole-fill below `len` —
-    // the protector checks above already licensed the fill) leaves the Vec's
-    // base and length untouched, so no emitted raw snapshot is invalidated.
-    // Write it through the non-bumping accessor: `get_mut` advances
-    // `array_snapshot_epoch` on every borrow, which made every cross call
-    // after a pinned-array store re-snapshot its pins through
-    // `jit_ta_snapshot` (7-8% of allocation-survival / shapes-*). Appends
-    // (`i == len`) may reallocate and keep the bumping chokepoint below.
-    // `ZIPP_NO_ARRAY_STORE_NOBUMP=1` restores the unconditional bump.
-    if array_store_nobump_enabled()
-        && vm
-            .heap
-            .array_store_in_place(arr.heap_index(), i, Value::from_bits(val_bits))
-    {
-        settle_arr_mirror_after_store(vm, arr.heap_index());
-        return 0;
-    }
-    if matches!(vm.heap.get(arr.heap_index()), HeapObj::Array(items) if i == items.len()) {
-        if vm
-            .heap
-            .array_push_val(arr.heap_index(), Value::from_bits(val_bits))
-            .is_some()
-        {
-            settle_arr_mirror_after_store(vm, arr.heap_index());
-            return 0;
+    let aidx = arr.heap_index();
+    let val = Value::from_bits(val_bits);
+    match vm.heap.get(aidx) {
+        HeapObj::TypedArray { .. } => {
+            return ta_fast_set(vm, aidx, i, val);
         }
+        HeapObj::Object(_) => {
+            // `o[n] = v` on a plain object: the interpreter's lane, shared.
+            return if vm.plain_index_key_set(aidx, i, val) {
+                0
+            } else {
+                crate::codegen::SELF_CALL_DEOPT
+            };
+        }
+        HeapObj::Array(items) => {
+            let len = items.len();
+            let is_append = i == len;
+            let creates_new_index = i >= len || items[i].is_hole();
+            // A side table may hold a special index (accessor / non-writable /
+            // arr_props value) — deopt to the interpreter's override-aware set_prop.
+            if !vm.arr_props.is_empty() && vm.arr_props.has(aidx) {
+                return crate::codegen::SELF_CALL_DEOPT;
+            }
+            if creates_new_index
+                && (vm.array_proto_has_index
+                    || (!vm.array_length_nonwritable.is_empty()
+                        && vm.array_length_nonwritable.contains(&aidx))
+                    || vm.proto_of.has(aidx)
+                    || (!vm.array_js_len.is_empty() && vm.array_js_len.has(aidx)))
+            {
+                return crate::codegen::SELF_CALL_DEOPT;
+            }
+            if !is_append && i < len && array_store_nobump_enabled() {
+                if vm.heap.array_store_in_place(aidx, i, val) {
+                    settle_arr_mirror_after_store(vm, aidx);
+                    return 0;
+                }
+            }
+            if is_append {
+                if vm.heap.array_push_val(aidx, val).is_some() {
+                    settle_arr_mirror_after_store(vm, aidx);
+                    return 0;
+                }
+            }
+        }
+        _ => return crate::codegen::SELF_CALL_DEOPT,
     }
-    match vm.heap.get_mut(arr.heap_index()) {
+    match vm.heap.get_mut(aidx) {
         HeapObj::Array(items) => {
             let len = items.len();
             if i < len {
-                items[i] = Value::from_bits(val_bits); // in-range store
+                items[i] = val; // in-range store
             } else if i == len {
-                items.push(Value::from_bits(val_bits)); // append (grow by one)
+                items.push(val); // append (grow by one)
             } else if i - len <= 64 && items.try_reserve((i - len) + 1).is_ok() {
                 // Small bounded hole-grow (e.g. `byDepth[depth] = out` on `[]`
                 // with `depth = 1..4`): prototype/length/arr_props guards above
                 // already passed, and `try_reserve` guarantees no OOM unwind
                 // across the `extern "win64"` boundary.
                 items.resize(i, Value::HOLE);
-                items.push(Value::from_bits(val_bits));
+                items.push(val);
             } else {
                 // A large sparse write (i > len + 64) could allocate hugely.
                 // Deopt so the INTERPRETER does the resize safely.
                 return crate::codegen::SELF_CALL_DEOPT;
             }
-            settle_arr_mirror_after_store(vm, arr.heap_index());
+            settle_arr_mirror_after_store(vm, aidx);
             0
         }
         _ => crate::codegen::SELF_CALL_DEOPT, // non-array → interpreter
@@ -6819,6 +6982,16 @@ pub(crate) extern "win64" fn jit_concat(
     // snapshots after this helper, as it must after any allocation or user
     // coercion `add_values` can run.
     vm.maybe_gc();
+    if a.is_heap() && b.is_heap() {
+        if let Some(idx) = vm.heap.try_concat_flat_wellformed(
+            a.heap_index(),
+            b.heap_index(),
+            crate::vm::coerce::SMALL_CONCAT_FLAT_UNITS,
+            crate::vm::MAX_STRING_UNITS,
+        ) {
+            return Value::heap(idx).bits();
+        }
+    }
     #[cfg(not(feature = "safe-sandbox"))]
     if b.is_int() && a.is_heap() {
         if let Some(idx) = vm.heap.concat_memo_get(a.heap_index(), b.as_int()) {

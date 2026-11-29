@@ -227,9 +227,17 @@ pub(crate) const JIT_PENDING_CTOR_PROTO_NE_OFFSET: usize =
 pub(crate) const JIT_DERIVED_STACK_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, derived_ctor_stack_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_FRAMES_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, frames)
+    + core::mem::offset_of!(crate::vm::FrameStack, len);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_DERIVED_CTOR_CHAIN_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, derived_ctor_chain_cache);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const _: () = {
+    use crate::vm::engine::DerivedCtorChainEntry as E;
     use crate::vm::{DerivedCtorStack as St, DerivedCtorState as S};
     assert!(JIT_THIS_TDZ_LEN_OFFSET % core::mem::align_of::<usize>() == 0);
+    assert!(JIT_FRAMES_LEN_OFFSET % core::mem::align_of::<usize>() == 0);
     assert!(core::mem::offset_of!(S, frame_depth) == 0);
     assert!(core::mem::offset_of!(S, tierc_stack_len) == 8);
     assert!(core::mem::offset_of!(S, new_target) == 16);
@@ -244,6 +252,22 @@ const _: () = {
     assert!(core::mem::size_of::<S>() == 64);
     assert!(core::mem::offset_of!(St, depth) == 0);
     assert!(core::mem::offset_of!(St, slots) == 8);
+    assert!(core::mem::offset_of!(E, start_ci) == 0);
+    assert!(core::mem::offset_of!(E, start_ver) == 4);
+    assert!(core::mem::offset_of!(E, chain_epoch) == 8);
+    assert!(core::mem::offset_of!(E, ctor_fid) == 12);
+    assert!(core::mem::offset_of!(E, closure) == 16);
+    assert!(core::mem::offset_of!(E, cached_jit_epoch) == 20);
+    assert!(core::mem::offset_of!(E, cached_global_epoch) == 24);
+    assert!(core::mem::offset_of!(E, kind) == 28);
+    assert!(core::mem::offset_of!(E, derived_ff_mode) == 29);
+    assert!(core::mem::offset_of!(E, slab_class) == 30);
+    assert!(core::mem::offset_of!(E, flags) == 31);
+    assert!(core::mem::offset_of!(E, target_val) == 32);
+    assert!(core::mem::offset_of!(E, ctor_fn) == 40);
+    assert!(core::mem::offset_of!(E, class_word) == 48);
+    assert!(core::mem::offset_of!(E, cached_entry) == 56);
+    assert!(core::mem::size_of::<E>() == 64);
 };
 
 /// VM-relative byte offsets of the heap's shape/vals mirror bases (B178).

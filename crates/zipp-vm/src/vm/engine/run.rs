@@ -58,33 +58,45 @@ pub(crate) enum CtorChainTarget {
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const DERIVED_CTOR_CHAIN_SLOTS: usize = 256;
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const CTOR_CHAIN_PRIV: u8 = 1 << 0;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const CTOR_CHAIN_THUNK: u8 = 1 << 1;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const CTOR_CHAIN_NEW_CLASS_OK: u8 = 1 << 2;
+
 /// Cached O(1) entry for `Vm::resolve_ctor_chain_cached`: avoids re-walking
 /// deep ctor-less subclass chains (`HTMLDivElement -> HTMLElement -> Element
 /// -> Node`) and re-running `class_body_fn`/`ic_plain_fn` on every `new`/`super`.
+/// 64-byte `#[repr(C)]` layout so `<stub:new_class>` can probe it directly in
+/// native code (1 shift + 1 cacheline load).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct DerivedCtorChainEntry {
     pub(crate) start_ci: u32,
     pub(crate) start_ver: u32,
     pub(crate) chain_epoch: u32,
-    /// `0` = EmptyBase, `1` = ExplicitBase, `2` = ExplicitDerived.
-    pub(crate) kind: u8,
-    pub(crate) has_private_names: bool,
-    pub(crate) has_field_thunk: bool,
-    /// Cached `ctor_derived_ff(ctor_fid)` result (`0` = uncached, `1`/`2`/`3`).
-    pub(crate) derived_ff_mode: u8,
-    pub(crate) callee_regs: u16,
-    pub(crate) params: u16,
-    pub(crate) target_val: Value,
-    pub(crate) ctor_fn: Value,
     pub(crate) ctor_fid: u32,
     pub(crate) closure: u32,
+    pub(crate) cached_jit_epoch: u32,
+    pub(crate) cached_global_epoch: u32,
+    /// `0` = EmptyBase, `1` = ExplicitBase, `2` = ExplicitDerived, `3` = ArraySub.
+    pub(crate) kind: u8,
+    /// Cached `ctor_derived_ff(ctor_fid)` result (`0` = uncached, `1`/`2`/`3`).
+    pub(crate) derived_ff_mode: u8,
+    /// Ready-object slab class (`0..VAL_SLAB_CLASS_COUNT`), or `u8::MAX`.
+    pub(crate) slab_class: u8,
+    /// Bitmask: `CTOR_CHAIN_PRIV`, `CTOR_CHAIN_THUNK`, `CTOR_CHAIN_NEW_CLASS_OK`.
+    pub(crate) flags: u8,
+    pub(crate) target_val: Value,
+    pub(crate) ctor_fn: Value,
+    /// Precomputed `ObjMap::class` raw word for `Some(start_ci)` (`crate::heap::class_words`).
+    pub(crate) class_word: u64,
     /// Cached native entry pointer for `ctor_fid` (`0` = uncached), guarded by
     /// `cached_jit_epoch == self.jit.state_epoch()` and
     /// `cached_global_epoch == self.global_route_epoch`.
     pub(crate) cached_entry: usize,
-    pub(crate) cached_jit_epoch: u32,
-    pub(crate) cached_global_epoch: u32,
 }
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -93,20 +105,29 @@ impl DerivedCtorChainEntry {
         start_ci: u32::MAX,
         start_ver: 0,
         chain_epoch: 0,
-        kind: 0,
-        has_private_names: false,
-        has_field_thunk: false,
-        derived_ff_mode: 0,
-        callee_regs: 1,
-        params: 0,
-        target_val: Value::UNDEFINED,
-        ctor_fn: Value::UNDEFINED,
         ctor_fid: 0,
         closure: u32::MAX,
-        cached_entry: 0,
         cached_jit_epoch: 0,
         cached_global_epoch: 0,
+        kind: 0,
+        derived_ff_mode: 0,
+        slab_class: u8::MAX,
+        flags: 0,
+        target_val: Value::UNDEFINED,
+        ctor_fn: Value::UNDEFINED,
+        class_word: 0,
+        cached_entry: 0,
     };
+
+    #[inline(always)]
+    pub(crate) fn has_private_names(self) -> bool {
+        (self.flags & CTOR_CHAIN_PRIV) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_field_thunk(self) -> bool {
+        (self.flags & CTOR_CHAIN_THUNK) != 0
+    }
 }
 
 #[cfg(all(test, feature = "jit", target_arch = "x86_64"))]
@@ -1596,14 +1617,55 @@ impl<'p> Vm<'p> {
                 if self.proto_of.has(cur) {
                     return None;
                 }
+                if p == self.array_ctor && self.array_ctor != 0 {
+                    // Ctor-less `class Sub extends Array {}` (e.g. linkedom's
+                    // `NodeList`): materialize `start_ci.prototype` once and
+                    // cache `kind = 3` so `jit_new_derived_class` allocates an
+                    // `Array` directly without a throwaway `ObjMap` + `replace`.
+                    if self.proto_of.has(p) {
+                        return None;
+                    }
+                    let sub_proto = self.prototype_of(Value::heap(start_ci))?;
+                    if !sub_proto.is_heap() {
+                        return None;
+                    }
+                    // `hops[0]` (`start_ci`) is checked directly via `start_ver`; only
+                    // ancestor hops (`hops[1..]`) and `p` rely on `chain_epoch`.
+                    // Avoiding `guard_version(start_ci)` prevents flipping `VERSION_GUARD`
+                    // on a class whose unmarked version is already baked into Tier O
+                    // `GuardClass` / class ICs.
+                    for &h in &hops[1..nhops] {
+                        self.heap.guard_version(h);
+                    }
+                    self.heap.guard_version(p);
+                    let entry = DerivedCtorChainEntry {
+                        start_ci,
+                        start_ver: self.heap.version_of(start_ci),
+                        chain_epoch: self.heap.chain_epoch,
+                        ctor_fid: 0,
+                        closure: u32::MAX,
+                        cached_jit_epoch: 0,
+                        cached_global_epoch: 0,
+                        kind: 3,
+                        derived_ff_mode: 0,
+                        slab_class: u8::MAX,
+                        flags: 0,
+                        target_val: sub_proto,
+                        ctor_fn: Value::UNDEFINED,
+                        class_word: 0,
+                        cached_entry: 0,
+                    };
+                    self.derived_ctor_chain_cache[slot] = entry;
+                    return Some(entry);
+                }
                 cur = p;
             } else {
                 break CtorChainTarget::EmptyBase;
             }
         };
-        let (kind, target_val, ctor_fn, ctor_fid, closure, callee_regs, params, has_private_names, has_field_thunk) =
+        let (kind, target_val, ctor_fn, ctor_fid, closure, has_private_names, has_field_thunk) =
             match target {
-                CtorChainTarget::EmptyBase => (0u8, Value::UNDEFINED, Value::UNDEFINED, 0, u32::MAX, 1u16, 0u16, false, false),
+                CtorChainTarget::EmptyBase => (0u8, Value::UNDEFINED, Value::UNDEFINED, 0, u32::MAX, false, false),
                 CtorChainTarget::ExplicitBase { class_val, ctor }
                 | CtorChainTarget::ExplicitDerived { class_val, ctor } => {
                     let kind = if matches!(target, CtorChainTarget::ExplicitDerived { .. }) {
@@ -1618,36 +1680,108 @@ impl<'p> Vm<'p> {
                         HeapObj::Class(c) => (c.has_private_names, c.field_thunk.is_some()),
                         _ => (true, true),
                     };
-                    let (regs, params) = {
-                        let proto = self.func(ctor as usize);
-                        (proto.reg_count.max(1), proto.param_count)
-                    };
-                    (kind, class_val, f, ctor, clo, regs, params, has_priv, has_thunk)
+                    (kind, class_val, f, ctor, clo, has_priv, has_thunk)
                 }
             };
-        for &h in &hops[..nhops] {
+        // `hops[0]` (`start_ci`) is guarded directly by `entry.start_ver` in both
+        // `resolve_ctor_chain_cached`, `<stub:new_class>`, and `SuperCtorPlan`;
+        // only ancestor hops (`hops[1..]`) rely on `heap.chain_epoch`. Leaving
+        // `start_ci`'s version unmarked avoids spuriously invalidating already-
+        // compiled `GuardClass` / class ICs (e.g. `Tokenizer.parse`) when a base
+        // class is first promoted into `derived_ctor_chain_cache`.
+        for &h in &hops[1..nhops] {
             self.heap.guard_version(h);
         }
+        let (class_word, _) = crate::heap::class_words(start_ci);
+        let mut flags = (u8::from(has_private_names) * CTOR_CHAIN_PRIV)
+            | (u8::from(has_field_thunk) * CTOR_CHAIN_THUNK);
+        #[cfg(not(feature = "safe-sandbox"))]
+        let slab_class = if kind == 0 {
+            let sc = crate::heap::val_slab_class(1).unwrap_or(u8::MAX);
+            if sc != u8::MAX && start_ci < (crate::heap::FID_MIRROR_NONE & !crate::heap::FID_MIRROR_CLASS) {
+                flags |= CTOR_CHAIN_NEW_CLASS_OK;
+            }
+            sc
+        } else {
+            let hint = self
+                .ctor_field_hint
+                .get(ctor_fid as usize)
+                .copied()
+                .unwrap_or(0) as usize;
+            crate::heap::val_slab_class(hint.max(1)).unwrap_or(u8::MAX)
+        };
+        #[cfg(feature = "safe-sandbox")]
+        let slab_class = u8::MAX;
         let entry = DerivedCtorChainEntry {
             start_ci,
             start_ver: self.heap.version_of(start_ci),
             chain_epoch: self.heap.chain_epoch,
-            kind,
-            has_private_names,
-            has_field_thunk,
-            derived_ff_mode: 0,
-            callee_regs,
-            params,
-            target_val,
-            ctor_fn,
             ctor_fid,
             closure,
-            cached_entry: 0,
             cached_jit_epoch: 0,
             cached_global_epoch: 0,
+            kind,
+            derived_ff_mode: 0,
+            slab_class,
+            flags,
+            target_val,
+            ctor_fn,
+            class_word,
+            cached_entry: 0,
         };
         self.derived_ctor_chain_cache[slot] = entry;
         Some(entry)
+    }
+
+    /// Promote a resolved `derived_ctor_chain_cache[slot]` entry so the zero-FFI
+    /// `<stub:new_class>` stub can construct instances directly after the first
+    /// construction has learned `ctor_field_hint[ctor_fid]`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn promote_ctor_chain_new_class(&mut self, slot: usize, ci: u32, ctor_fid: u32) {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let e = self.derived_ctor_chain_cache[slot];
+            if e.start_ci != ci
+                || (e.flags & (CTOR_CHAIN_PRIV | CTOR_CHAIN_THUNK)) != 0
+                || ci >= (crate::heap::FID_MIRROR_NONE & !crate::heap::FID_MIRROR_CLASS)
+            {
+                return;
+            }
+            let hint = self
+                .ctor_field_hint
+                .get(ctor_fid as usize)
+                .copied()
+                .unwrap_or(0) as usize;
+            let Some(sc) = crate::heap::val_slab_class(hint.max(1)) else {
+                self.derived_ctor_chain_cache[slot].slab_class = u8::MAX;
+                self.derived_ctor_chain_cache[slot].flags &= !CTOR_CHAIN_NEW_CLASS_OK;
+                return;
+            };
+            self.derived_ctor_chain_cache[slot].slab_class = sc;
+            if (e.flags & CTOR_CHAIN_NEW_CLASS_OK) != 0 {
+                return;
+            }
+            let ok = match e.kind {
+                0 => true,
+                1 => {
+                    let params_ok = {
+                        let p = self.func(ctor_fid as usize);
+                        p.rest_reg.is_none() && p.arguments_reg.is_none()
+                    };
+                    params_ok && self.ctor_body_framefree(ctor_fid)
+                }
+                2 => self.ctor_derived_ff(ctor_fid) == 1,
+                _ => false,
+            };
+            if ok {
+                self.derived_ctor_chain_cache[slot].flags |= CTOR_CHAIN_NEW_CLASS_OK;
+            }
+        }
+        #[cfg(feature = "safe-sandbox")]
+        {
+            let _ = (slot, ci, ctor_fid);
+        }
     }
 
     /// Classify a derived constructor body for frame-free execution:
@@ -1671,7 +1805,8 @@ impl<'p> Vm<'p> {
                 || proto.is_async
                 || proto.rest_reg.is_some()
                 || proto.arguments_reg.is_some()
-                || crate::codegen::proto_has_handler_ops(proto)
+                || (crate::codegen::proto_has_handler_ops(proto)
+                    && !crate::codegen::lazy_frame_free_opt(proto))
                 || crate::codegen::proto_reads_legacy_fn_props(proto)
                 || proto.code.iter().any(|op| {
                     matches!(
@@ -1762,15 +1897,22 @@ impl<'p> Vm<'p> {
                 entry_info.cached_entry as *const u8,
             )
         } else {
-            if self.jit.fn_state(fid) != crate::codegen::FN_COMPILED {
+            if self.jit.fn_state(fid) != crate::codegen::FN_COMPILED
+                || self.jit.cross_needs_frame(fid)
+            {
                 return None;
             }
             let mode = self.ctor_derived_ff(fid);
             if mode == 3 {
                 return None;
             }
-            if self.global_route_epoch != 0 && !self.jit_globals_still_routable(fid) {
-                return None;
+            if self.global_route_epoch != 0 {
+                if !self.jit_globals_still_routable(fid) {
+                    return None;
+                }
+                if !self.jit.cross_route_ok(fid, self.global_route_epoch) {
+                    self.jit.refresh_cross_route_epoch(fid, self.global_route_epoch);
+                }
             }
             let entry = {
                 let jitfn = self.jit.get(fid)?;
@@ -1788,8 +1930,10 @@ impl<'p> Vm<'p> {
             }
             (mode, entry)
         };
-        let callee_regs = entry_info.callee_regs as usize;
-        let params = entry_info.params as usize;
+        let (callee_regs, params) = {
+            let proto = self.func(fid as usize);
+            ((proto.reg_count as usize).max(1), proto.param_count as usize)
+        };
         let win = self.regs.len();
         if self.regs_would_overflow(win + callee_regs) || win > u32::MAX as usize {
             return None;
@@ -1827,8 +1971,8 @@ impl<'p> Vm<'p> {
             callee_idx,
             super_done: 0,
             this_tdz_skipped: u8::from(this_tdz_skipped),
-            has_private_names: u8::from(entry_info.has_private_names),
-            has_field_thunk: u8::from(entry_info.has_field_thunk),
+            has_private_names: u8::from(entry_info.has_private_names()),
+            has_field_thunk: u8::from(entry_info.has_field_thunk()),
             _pad: 0,
         }) {
             self.leave_tierc_activation(token);
@@ -1859,6 +2003,7 @@ impl<'p> Vm<'p> {
         let state = self.derived_ctor_stack.pop().expect("derived_ctor_stack underflow");
         self.leave_tierc_activation(token);
         if bail == crate::codegen::NO_BAIL {
+            self.drop_lazy_handlers(win);
             self.regs.truncate(win);
             return Some(Ok(DerivedCtorOut {
                 ret: Value::from_bits(bits),
@@ -1867,10 +2012,12 @@ impl<'p> Vm<'p> {
             }));
         }
         if let Some(tv) = self.pending_throw {
-            self.regs.truncate(win);
-            return Some(Err(Thrown(self.throw_message(tv))));
-        }
-        if bail == 0 {
+            if !self.has_lazy_handlers(win) {
+                self.regs.truncate(win);
+                return Some(Err(Thrown(self.throw_message(tv))));
+            }
+        } else if bail == 0 {
+            self.drop_lazy_handlers(win);
             self.regs.truncate(win);
             if !this_tdz_skipped && !prev_tdz && this.is_heap() {
                 self.this_tdz.remove(&this.heap_index());
@@ -1881,8 +2028,9 @@ impl<'p> Vm<'p> {
     }
 
     /// Resume a frame-free derived constructor that bailed mid-body (`bail > 0`)
-    /// by materializing its exact `Frame` (including `super_done`, `new_target`,
-    /// `this_tdz`, `super_called`, and `super_this`) over the existing window.
+    /// or threw inside a lazy handler bracket by materializing its exact `Frame`
+    /// (including `super_done`, `new_target`, `this_tdz`, `super_called`,
+    /// `super_this`, and any deferred lazy handlers) over the existing window.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[cold]
     #[inline(never)]
@@ -1896,6 +2044,7 @@ impl<'p> Vm<'p> {
         state: crate::vm::DerivedCtorState,
     ) -> Result<DerivedCtorOut, Thrown> {
         if self.frames.len() >= MAX_FRAMES {
+            self.drop_lazy_handlers(win);
             if self.regs.len() > win {
                 self.regs.truncate(win);
             }
@@ -1934,6 +2083,14 @@ impl<'p> Vm<'p> {
             new_target: state.new_target,
             callee,
         });
+        self.adopt_lazy_handlers(stop_depth);
+        if !self.finish_lazy_throw(stop_depth) {
+            if self.regs.len() > win {
+                self.regs.truncate(win);
+            }
+            let tv = self.pending_throw.take().unwrap_or(Value::UNDEFINED);
+            return Err(Thrown(self.throw_message(tv)));
+        }
         let res = self.run_loop(stop_depth);
         if self.regs.len() > win {
             self.regs.truncate(win);
@@ -1979,6 +2136,9 @@ impl<'p> Vm<'p> {
             return None;
         }
         let (chain_slot, entry) = self.resolve_ctor_chain_cached(cval.heap_index())?;
+        if entry.kind == 3 {
+            return None;
+        }
         if entry.kind == 0 {
             if !self.pending_ctor_proto.is_empty()
                 && self.pending_ctor_proto.contains_key(&obj.heap_index())
@@ -2002,10 +2162,10 @@ impl<'p> Vm<'p> {
         let had_super = if !derived {
             // A base parent's InitializeInstanceElements, at entry: its
             // brand, then its fields, before its constructor's parameters.
-            if entry.has_private_names {
+            if entry.has_private_names() {
                 self.brand_instance(obj, target_val);
             }
-            if entry.has_field_thunk {
+            if entry.has_field_thunk() {
                 if let Err(e) = self.run_field_thunk(obj, target_val) {
                     return Some(Err(e));
                 }
@@ -2168,7 +2328,7 @@ impl<'p> Vm<'p> {
                     self.jit.refresh_cross_route_epoch(fid, self.global_route_epoch);
                 }
             }
-            let Some((e, _, _, _)) = self.jit.cross_entry(fid) else {
+            let Some((e, _, _, _)) = self.jit.cross_entry_lane(fid) else {
                 // Fall back to `call_compiled_windowed` for int-tier bodies.
                 return self.call_compiled_windowed(
                     callee,
@@ -2187,8 +2347,10 @@ impl<'p> Vm<'p> {
             }
             e
         };
-        let callee_regs = entry_info.callee_regs as usize;
-        let params = entry_info.params as usize;
+        let (callee_regs, params) = {
+            let proto = self.func(fid as usize);
+            ((proto.reg_count as usize).max(1), proto.param_count as usize)
+        };
         let win = self.regs.len();
         if self.regs_would_overflow(win + callee_regs) || win > u32::MAX as usize {
             return None;
@@ -2222,14 +2384,17 @@ impl<'p> Vm<'p> {
         self.run_loop_depth -= 1;
         self.leave_tierc_activation(token);
         if bail == crate::codegen::NO_BAIL {
+            self.drop_lazy_handlers(win);
             self.regs.truncate(win);
             return Some(Ok(Value::from_bits(bits)));
         }
         if let Some(tv) = self.pending_throw {
-            self.regs.truncate(win);
-            return Some(Err(Thrown(self.throw_message(tv))));
-        }
-        if bail == 0 {
+            if !self.has_lazy_handlers(win) {
+                self.regs.truncate(win);
+                return Some(Err(Thrown(self.throw_message(tv))));
+            }
+        } else if bail == 0 {
+            self.drop_lazy_handlers(win);
             self.regs.truncate(win);
             return None;
         }
@@ -2630,6 +2795,7 @@ impl<'p> Vm<'p> {
         ip: usize,
     ) -> Result<Value, Thrown> {
         if self.frames.len() >= MAX_FRAMES {
+            self.drop_lazy_handlers(base);
             return Err(Thrown(
                 "RangeError: Maximum call stack size exceeded".into(),
             ));
@@ -2655,6 +2821,11 @@ impl<'p> Vm<'p> {
             new_target,
             callee,
         });
+        self.adopt_lazy_handlers(stop_depth);
+        if !self.finish_lazy_throw(stop_depth) {
+            let tv = self.pending_throw.take().unwrap_or(Value::UNDEFINED);
+            return Err(Thrown(self.throw_message(tv)));
+        }
         self.run_loop(stop_depth)
     }
 

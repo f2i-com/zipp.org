@@ -583,6 +583,16 @@ pub(crate) enum Op {
         ip: u32,
         packed: u64,
     },
+    /// General `new Class(...)` (`argc <= 255`): probes `derived_ctor_chain_cache`
+    /// in shared zero-FFI `<stub:new_class>` (base, derived, and empty-base
+    /// classes, monomorphic or polymorphic), else out-of-line `jit_new_ic`.
+    NewClass {
+        callee: u16,
+        arg_base: u16,
+        ip: u32,
+        packed: u64,
+        argc: u16,
+    },
     /// `obj`'s values pointer behind its shape (`Raw`); another shape fails.
     /// Made once per object and block (`Builder::shape_memo`) while nothing
     /// that may reshape it runs (`Op::may_reshape`).
@@ -917,6 +927,7 @@ impl Op {
                 | Op::StrictEqH(..)
                 | Op::NewLane { .. }
                 | Op::NewEmptyColl { .. }
+                | Op::NewClass { .. }
                 | Op::AllocOut { .. }
                 | Op::Literal { .. }
                 | Op::IterPure { .. }
@@ -983,6 +994,7 @@ impl Op {
                 | Op::SetIndex { .. }
                 | Op::NewLane { .. }
                 | Op::NewEmptyColl { .. }
+                | Op::NewClass { .. }
                 | Op::AllocOut { .. }
                 | Op::Literal { .. }
                 | Op::IterPure { .. }
@@ -1092,6 +1104,7 @@ impl Op {
                 ..
             }
             | Op::NewLane { .. }
+            | Op::NewClass { .. }
             | Op::ClassConst { .. }
             | Op::AllocOut { .. }
             | Op::Literal { .. }
@@ -1288,6 +1301,7 @@ impl Op {
                 ..
             }
             | Op::NewLane { .. }
+            | Op::NewClass { .. }
             | Op::ClassConst { .. }
             | Op::AllocOut { .. }
             | Op::Literal { .. }
@@ -4396,6 +4410,13 @@ fn translate(
                         is_set,
                         ip: ip as u32,
                         packed,
+                    },
+                    None if argc <= 255 => Op::NewClass {
+                        callee,
+                        arg_base,
+                        ip: ip as u32,
+                        packed,
+                        argc,
                     },
                     None => Op::CallOut {
                         helper: helper(crate::vm::jit_new_ic as *const ()),

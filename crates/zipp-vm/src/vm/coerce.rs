@@ -1756,32 +1756,28 @@ impl<'p> Vm<'p> {
         }
         // Fast path: string + string (the hot concat shape, incl. jit_concat) —
         // strings pass ToPrimitive unchanged, so skipping it is unobservable.
-        if va.is_heap()
-            && vb.is_heap()
-            && self.heap.is_str_like(va.heap_index())
-            && self.heap.is_str_like(vb.heap_index())
-        {
+        if va.is_heap() && vb.is_heap() {
             let (li, ri) = (va.heap_index(), vb.heap_index());
-            let llen = self.heap.str_units(li).unwrap_or(0);
-            let rlen = self.heap.str_units(ri).unwrap_or(0);
-            let total = llen
-                .checked_add(rlen)
-                .filter(|&n| n <= MAX_STRING_UNITS)
-                .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
-            // Never create a zero-growth rope. Repeated `large += ""` could
-            // otherwise grow an arbitrarily deep object graph while its string
-            // length stayed fixed, defeating every length-derived traversal cap.
-            // Keep the established fresh-result invariant for JIT concat chains
-            // by materialising a fresh flat string instead of aliasing a child.
-            if llen == 0 || rlen == 0 {
-                return Ok(Value::heap(self.heap.alloc_concat_flat(li, ri, total)));
+            if let Some(idx) = self.heap.try_concat_flat_wellformed(
+                li,
+                ri,
+                SMALL_CONCAT_FLAT_UNITS,
+                MAX_STRING_UNITS,
+            ) {
+                return Ok(Value::heap(idx));
             }
-            // A SMALL result is built flat eagerly (one alloc, no flatten
-            // later); only a large one pays for a rope node.
-            if total <= SMALL_CONCAT_FLAT_UNITS {
-                return Ok(Value::heap(self.heap.alloc_concat_flat(li, ri, total)));
+            if self.heap.is_str_like(li) && self.heap.is_str_like(ri) {
+                let llen = self.heap.str_units(li).unwrap_or(0);
+                let rlen = self.heap.str_units(ri).unwrap_or(0);
+                let total = llen
+                    .checked_add(rlen)
+                    .filter(|&n| n <= MAX_STRING_UNITS)
+                    .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
+                if llen == 0 || rlen == 0 || total <= SMALL_CONCAT_FLAT_UNITS {
+                    return Ok(Value::heap(self.heap.alloc_concat_flat(li, ri, total)));
+                }
+                return Ok(Value::heap(self.heap.alloc_cons(li, ri, total)));
             }
-            return Ok(Value::heap(self.heap.alloc_cons(li, ri, total)));
         }
         // Fast path: string + int (the `"key_" + i` map-key shape; both sides are
         // primitives, so skipping ToPrimitive is unobservable). A SMALL result is

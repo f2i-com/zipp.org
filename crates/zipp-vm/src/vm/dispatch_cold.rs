@@ -6454,9 +6454,26 @@ impl<'p> Vm<'p> {
                     let Some((_, entry)) = self.resolve_ctor_chain_cached(parent_ci) else {
                         continue;
                     };
+                    if entry.kind == 0 {
+                        let plan = Box::leak(Box::new(crate::codegen::SuperCtorPlan {
+                            parent_bits: Value::heap(parent_ci).bits(),
+                            target_val_bits: Value::UNDEFINED.bits(),
+                            ctor_fn_bits: Value::UNDEFINED.bits(),
+                            parent_idx: parent_ci,
+                            parent_ver: entry.start_ver,
+                            chain_epoch: entry.chain_epoch,
+                            parent_fid: 0,
+                            parent_closure: u32::MAX,
+                            parent_callee_idx: 0,
+                            is_derived: 2,
+                            _pad: [0; 7],
+                        }));
+                        opt_callees.super_ctors.insert(ip, plan);
+                        continue;
+                    }
                     if (entry.kind != 1 && entry.kind != 2)
-                        || entry.has_private_names
-                        || entry.has_field_thunk
+                        || entry.has_private_names()
+                        || entry.has_field_thunk()
                         || !entry.ctor_fn.is_heap()
                     {
                         continue;

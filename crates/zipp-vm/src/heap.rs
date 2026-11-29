@@ -2460,8 +2460,9 @@ impl ValStore {
                     *owner_and_len += 1;
                     return;
                 }
-                let mut vec = self.as_slice().to_vec();
-                vec.reserve(1);
+                let s = self.as_slice();
+                let mut vec = Vec::with_capacity((s.len() * 2).max(8));
+                vec.extend_from_slice(s);
                 vec.push(v);
                 let old = std::mem::replace(self, ValStore::Vec(vec));
                 Self::return_slab_cell(old);
@@ -6082,6 +6083,26 @@ impl StrBytes {
         }
     }
 
+    #[inline(always)]
+    fn from_two_slices_inline(a: &[u8], b: &[u8]) -> StrBytes {
+        let al = a.len();
+        let bl = b.len();
+        let total = al + bl;
+        debug_assert!(total <= STR_INLINE_CAP);
+        let mut buf = [0u8; STR_INLINE_CAP];
+        // SAFETY: `al + bl <= STR_INLINE_CAP`, non-overlapping stack buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), buf.as_mut_ptr(), al);
+            std::ptr::copy_nonoverlapping(b.as_ptr(), buf.as_mut_ptr().add(al), bl);
+        }
+        StrBytes {
+            inline: InlineStr {
+                buf,
+                tag: 0x80 | (total as u8),
+            },
+        }
+    }
+
     #[inline]
     fn take_vec(&mut self) -> Vec<u8> {
         if self.is_inline() {
@@ -6856,9 +6877,34 @@ impl JsStr {
     /// scanned.
     fn concat_wellformed(left: &JsStr, right: &JsStr, units: usize) -> JsStr {
         debug_assert!(left.wellformed && right.wellformed);
-        let mut bytes = StrBytes::with_capacity(left.bytes.len() + right.bytes.len(), true);
-        bytes.push_all(&left.bytes);
-        bytes.push_all(&right.bytes);
+        #[cfg(all(
+            not(feature = "safe-sandbox"),
+            target_pointer_width = "64",
+            target_endian = "little"
+        ))]
+        let bytes = {
+            let lb = left.as_bytes();
+            let rb = right.as_bytes();
+            if lb.len() + rb.len() <= STR_INLINE_CAP {
+                StrBytes::from_two_slices_inline(lb, rb)
+            } else {
+                let mut v = Vec::with_capacity(lb.len() + rb.len());
+                v.extend_from_slice(lb);
+                v.extend_from_slice(rb);
+                StrBytes::from_vec(v)
+            }
+        };
+        #[cfg(not(all(
+            not(feature = "safe-sandbox"),
+            target_pointer_width = "64",
+            target_endian = "little"
+        )))]
+        let bytes = {
+            let mut bytes = StrBytes::with_capacity(left.bytes.len() + right.bytes.len(), true);
+            bytes.push_all(&left.bytes);
+            bytes.push_all(&right.bytes);
+            bytes
+        };
         JsStr {
             units: units as u32,
             ascii: left.ascii && right.ascii,
@@ -12522,7 +12568,11 @@ impl Heap {
             m.class = class;
             #[cfg(feature = "jit")]
             {
-                self.hot_mirror[ready.idx as usize].fid = object_mirror_fid(m);
+                // Ready objects always have `is_ctor == false` and `class_proto == false`,
+                // so `object_mirror_fid(m)` is directly `class.map_or(FID_MIRROR_NONE, fid_mirror_class)`.
+                if let Some(c) = class {
+                    self.hot_mirror[ready.idx as usize].fid = class_mirror_fid(c);
+                }
             }
             return ready.idx;
         }
@@ -16963,6 +17013,57 @@ impl Heap {
         self.write_wtf8(left, &mut out);
         self.write_wtf8(right, &mut out);
         self.alloc(HeapObj::Str(JsStr::from_wtf8(out)))
+    }
+
+    /// Single-match fast path for `left + right` when both operands are already
+    /// flat well-formed `HeapObj::Str`s within `max_units` (the dominant case in
+    /// `jit_concat` / `add_values`). Returns `None` for ropes, non-strings,
+    /// lone-surrogate strings, or overflow past `max_units`.
+    #[inline]
+    pub(crate) fn try_concat_flat_wellformed(
+        &mut self,
+        left: u32,
+        right: u32,
+        small_limit: usize,
+        max_units: usize,
+    ) -> Option<u32> {
+        let (HeapObj::Str(l), HeapObj::Str(r)) =
+            (&self.objs[left as usize], &self.objs[right as usize])
+        else {
+            return None;
+        };
+        if !l.wellformed || !r.wellformed {
+            return None;
+        }
+        let llen = l.units();
+        let rlen = r.units();
+        let units = llen.checked_add(rlen)?;
+        if units > max_units {
+            return None;
+        }
+        if units == 0 {
+            return Some(INTERN_EMPTY);
+        }
+        if llen == 0 || rlen == 0 || units <= small_limit {
+            let total_bytes = l.bytes.len() + r.bytes.len();
+            if total_bytes <= STR_INLINE_CAP {
+                let joined = JsStr::concat_wellformed(l, r, units);
+                return Some(self.alloc_str_settled(joined));
+            }
+            if total_bytes <= BYTE_POOL_MAX_CAP {
+                let buf = self.take_byte_buf(total_bytes);
+                let (HeapObj::Str(l), HeapObj::Str(r)) =
+                    (&self.objs[left as usize], &self.objs[right as usize])
+                else {
+                    unreachable!()
+                };
+                let joined = JsStr::concat_wellformed_in_buf(l, r, units, buf);
+                return Some(self.alloc_str_settled(joined));
+            }
+            let joined = JsStr::concat_wellformed(l, r, units);
+            return Some(self.alloc_str_settled(joined));
+        }
+        Some(self.alloc_cons(left, right, units))
     }
 
     /// `left + tail` / `head + right` where the raw side is ASCII bytes (an
