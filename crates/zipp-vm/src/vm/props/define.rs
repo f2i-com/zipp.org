@@ -628,6 +628,8 @@ impl<'p> Vm<'p> {
                         // before throwing.
                         if d_wr == Some(false) {
                             self.array_length_nonwritable.insert(idx);
+                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            self.heap.clear_arr_mirror(idx);
                         }
                         return Err(Thrown::from_static("TypeError: Cannot redefine property: length"));
                     }
@@ -636,6 +638,8 @@ impl<'p> Vm<'p> {
                 // future writes / mutators / the descriptor honour it.
                 if d_wr == Some(false) {
                     self.array_length_nonwritable.insert(idx);
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    self.heap.clear_arr_mirror(idx);
                 }
                 return Ok(());
             }

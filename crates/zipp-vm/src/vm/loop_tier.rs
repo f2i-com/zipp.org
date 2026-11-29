@@ -1586,6 +1586,8 @@ heavy!(
                         && (vm.arr_props.is_empty() || !vm.arr_props.contains_key(&idx))
                         && (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&idx))
                         && (vm.array_js_len.is_empty() || !vm.array_js_len.contains_key(&idx))
+                        && (vm.array_length_nonwritable.is_empty()
+                            || !vm.array_length_nonwritable.contains(&idx))
                     {
                         vm.heap.repair_arr_mirror(idx);
                     }
@@ -2479,6 +2481,8 @@ heavy!(
                                 && (vm.arr_props.is_empty() || !vm.arr_props.contains_key(&idx))
                                 && (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&idx))
                                 && (vm.array_js_len.is_empty() || !vm.array_js_len.contains_key(&idx))
+                                && (vm.array_length_nonwritable.is_empty()
+                                    || !vm.array_length_nonwritable.contains(&idx))
                             {
                                 vm.heap.repair_arr_mirror(idx);
                             }

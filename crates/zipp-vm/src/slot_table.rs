@@ -896,10 +896,13 @@ impl ProtoTable {
         self.fresh_overflow = false;
     }
 
-    /// Walk of the live values. Order is unspecified.
+    /// Walk of live `(slot, proto)` pairs.
     #[inline]
-    pub(crate) fn values(&self) -> impl Iterator<Item = &crate::value::Value> {
-        self.vals.iter().filter(|v| v.bits() != Self::NO_ENTRY_BITS)
+    pub(crate) fn iter_live(&self) -> impl Iterator<Item = (u32, crate::value::Value)> + '_ {
+        self.vals
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &v)| (v.bits() != Self::NO_ENTRY_BITS).then_some((k as u32, v)))
     }
 
     /// Keep the entries of the slots `keep` answers true for.

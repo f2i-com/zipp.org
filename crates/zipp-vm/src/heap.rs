@@ -297,15 +297,6 @@ impl Upvals {
         matches!(self, Self::Inline { .. } | Self::Vals { .. })
     }
 
-    #[inline]
-    pub(crate) fn is_leaf_values(&self) -> bool {
-        match self {
-            Self::Inline { len: 0, .. } => true,
-            Self::Vals { len, vals } => vals[..*len as usize].iter().all(|v| !v.is_heap()),
-            _ => false,
-        }
-    }
-
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn set_inline_slice(&mut self, s: &[u32]) {
@@ -2832,6 +2823,105 @@ impl ReadyClosures {
         self.next = self.start;
         self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
     }
+}
+
+/// Capacity of pre-allocated `HeapObj::Array` slots in [`ReadyArrays`].
+#[cfg(not(feature = "safe-sandbox"))]
+pub(crate) const READY_ARRAY_CAP: usize = 4;
+
+/// Pre-allocated ready dense `HeapObj::Array` slots (`next..end` of `buf` of
+/// `u32` slot indices), mirroring [`ReadyClosures`]. Each slot already holds a
+/// `HeapObj::Array` with `capacity >= READY_ARRAY_CAP`, `len == 0`,
+/// `HotMirror::CLEAR`, and a settled `arr_mirror[idx] = [ptr, 0]`.
+#[cfg(not(feature = "safe-sandbox"))]
+#[repr(C)]
+pub(crate) struct ReadyArrays {
+    pub(crate) next: usize,
+    pub(crate) end: usize,
+    start: usize,
+    buf: Vec<u32>,
+    batch: usize,
+    taken: usize,
+    demand: usize,
+    uncounted: bool,
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl ReadyArrays {
+    fn new() -> Self {
+        Self {
+            next: 0,
+            end: 0,
+            start: 0,
+            buf: Vec::new(),
+            batch: READY_BATCH_MIN,
+            taken: 0,
+            demand: 0,
+            uncounted: false,
+        }
+    }
+
+    fn open(&mut self) {
+        self.start = self.buf.as_ptr().expose_provenance();
+        self.next = self.start;
+        self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
+    }
+}
+
+/// Probed byte offsets of `HeapObj::Array(Vec<Value>)`'s `ptr`, `cap`, and `len`
+/// fields within a 64-byte `HeapObj` slot, for inline `NewArray`, `Array.push`,
+/// and `Array.pop`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayLayout {
+    pub(crate) cap_off: i32,
+    pub(crate) len_off: i32,
+}
+
+/// Probe and verify [`ArrayLayout`] once; returns `None` (fail-closed to the
+/// helper) if this binary's enum/Vec layout disagrees with the probe.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) fn array_layout() -> Option<ArrayLayout> {
+    static LAYOUT: std::sync::OnceLock<Option<ArrayLayout>> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| {
+        if std::mem::size_of::<HeapObj>() != 64 || std::mem::size_of::<usize>() != 8 {
+            return None;
+        }
+        let probe = |cap: usize, len: usize| -> Option<(i32, i32, i32)> {
+            let mut v = Vec::with_capacity(cap);
+            for i in 0..len {
+                v.push(Value::int(i as i32));
+            }
+            let ptr = v.as_ptr().expose_provenance();
+            let obj = HeapObj::Array(v);
+            let words = unsafe {
+                std::slice::from_raw_parts(std::ptr::from_ref(&obj).cast::<usize>(), 8)
+            };
+            let mut ptr_off = None;
+            let mut cap_off = None;
+            let mut len_off = None;
+            for (w_idx, &w) in words.iter().enumerate() {
+                let off = (w_idx * 8) as i32;
+                if w == ptr && ptr_off.is_none() {
+                    ptr_off = Some(off);
+                } else if w == cap && cap_off.is_none() {
+                    cap_off = Some(off);
+                } else if w == len && len_off.is_none() {
+                    len_off = Some(off);
+                }
+            }
+            Some((ptr_off?, cap_off?, len_off?))
+        };
+        let (p1, c1, l1) = probe(7, 3)?;
+        let (p2, c2, l2) = probe(19, 11)?;
+        if p1 != p2 || c1 != c2 || l1 != l2 || p1 == c1 || p1 == l1 || c1 == l1 {
+            return None;
+        }
+        Some(ArrayLayout {
+            cap_off: c1,
+            len_off: l1,
+        })
+    })
 }
 
 /// Probed byte offsets of `HeapObj::Closure`'s inline fields within a `HeapObj`
@@ -9658,6 +9748,9 @@ pub struct Heap {
     /// Pre-allocated `HeapObj::Closure` slots for inline `MakeClosure`/`MakeArrow`.
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) ready_closures: ReadyClosures,
+    /// Pre-allocated dense `HeapObj::Array` slots for inline `NewArray`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) ready_arrays: ReadyArrays,
     #[cfg(not(feature = "safe-sandbox"))]
     ready_on: bool,
     /// Ready objects the last abandon found untaken: in the young log, but
@@ -10099,7 +10192,7 @@ const GEN_YOUNG: u8 = 0;
 /// B273: see `Heap::valgrain_small_max`.
 const VALGRAIN_SMALL_MAX_DEFAULT: usize = 4096;
 /// `GEN_OLD`: survived a collection, not in the remembered set.
-const GEN_OLD: u8 = 1;
+pub(crate) const GEN_OLD: u8 = 1;
 /// `GEN_DIRTY`: old AND in the remembered set (the dedup bit of the barrier).
 const GEN_DIRTY: u8 = 2;
 /// Mask selecting the state bits out of a `Heap::gen` byte.
@@ -10114,7 +10207,7 @@ const GEN_SCAN: u8 = 0b100;
 /// remembered set's dedup bit (a young VALUE stored into an old holder is
 /// pushed at most once per epoch). Cleared wherever the slot's state is
 /// wholesale restamped (`alloc`, `free_slot`, the promote arms).
-const GEN_VLOG: u8 = 0b1000;
+pub(crate) const GEN_VLOG: u8 = 0b1000;
 /// GC leaf bit: set when this slot holds an occupant with ZERO outgoing GC
 /// edges (flat `Str`, `Func`, 0-upval non-heap-`this` `Closure`, `Date`,
 /// `BigInt`, `Native`, `ArrayBuffer`, `Temporal`, `TextCodec`) and no
@@ -10142,23 +10235,13 @@ const GEN_ATOM: u8 = 0b1000_0000;
 
 #[inline(always)]
 fn is_obj_leaf(obj: &HeapObj) -> bool {
-    match obj {
-        HeapObj::Str(_)
-        | HeapObj::Func(_)
-        | HeapObj::Native(_)
-        | HeapObj::Date(_)
-        | HeapObj::ArrayBuffer { .. }
-        | HeapObj::Temporal { .. }
-        | HeapObj::TextCodec(_)
-        | HeapObj::BigInt(_)
-        | HeapObj::BigIntBig(_) => true,
-        HeapObj::Closure {
-            upvalues, this_val, ..
-        } => upvalues.is_leaf_values() && !this_val.is_heap(),
-        HeapObj::Map { keys, .. } => keys.is_empty(),
-        HeapObj::Set(items) => items.is_empty(),
-        _ => false,
-    }
+    // Only true immutable primitives that can never hold side-table edges
+    // (`proto_of`, `arr_props`, `fn_props`, `private_fields`, `prototypes`,
+    // `closure_home`, `closure_eval_scope`) are GC leaves.
+    matches!(
+        obj,
+        HeapObj::Str(_) | HeapObj::BigInt(_) | HeapObj::BigIntBig(_)
+    )
 }
 
 /// Smallest live-object count that triggers a collection — below this the heap is
@@ -10702,6 +10785,8 @@ impl Heap {
             #[cfg(not(feature = "safe-sandbox"))]
             ready_closures: ReadyClosures::new(),
             #[cfg(not(feature = "safe-sandbox"))]
+            ready_arrays: ReadyArrays::new(),
+            #[cfg(not(feature = "safe-sandbox"))]
             ready_untaken: 0,
             #[cfg(not(feature = "safe-sandbox"))]
             ready_on: ready_objects_enabled()
@@ -11150,6 +11235,81 @@ impl Heap {
             self.upvals_mirror[idx as usize] = 0;
         }
         idx
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn ready_arrays_take(&mut self) -> Option<u32> {
+        let ra = &mut self.ready_arrays;
+        if ra.next == ra.end && !self.ready_arrays_refill() {
+            return None;
+        }
+        let ra = &mut self.ready_arrays;
+        // SAFETY: `next` is inside `buf`, below `end`.
+        let idx = unsafe { *std::ptr::with_exposed_provenance::<u32>(ra.next) };
+        ra.next += std::mem::size_of::<u32>();
+        Some(idx)
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
+    #[inline(never)]
+    fn ready_arrays_refill(&mut self) -> bool {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+            return false;
+        }
+        let ra = &mut self.ready_arrays;
+        let used = ra.buf.len();
+        ra.taken += used;
+        if std::mem::take(&mut ra.uncounted) {
+            self.live += used;
+            if self.live >= self.gc_threshold {
+                self.gc_requested = true;
+            }
+        }
+        let ra = &mut self.ready_arrays;
+        let want = ra.batch;
+        ra.batch = (want * 2).min(READY_BATCH_MAX);
+        let mut buf = std::mem::take(&mut ra.buf);
+        buf.clear();
+        buf.reserve(want);
+        for _ in 0..want {
+            let idx = self.alloc_ready_array_slot();
+            buf.push(idx);
+        }
+        self.ready_arrays.buf = buf;
+        self.ready_arrays.open();
+        true
+    }
+
+    /// Allocate a fresh untaken ready array slot backed by a pooled `Vec<Value>`
+    /// of capacity `>= READY_ARRAY_CAP`, `len == 0`, `HotMirror::CLEAR`, and a
+    /// settled `arr_mirror[idx] = [ptr, 0]`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn alloc_ready_array_slot(&mut self) -> u32 {
+        let items = self.take_arr_buf(READY_ARRAY_CAP);
+        debug_assert!(items.capacity() >= READY_ARRAY_CAP && items.is_empty());
+        self.alloc_array_settled(items)
+    }
+
+    /// Take a ready dense array slot (refilling `ready_arrays` on miss) and copy
+    /// `src` (`src.len() <= READY_ARRAY_CAP`) directly into its pre-allocated buffer.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn alloc_array_ready(&mut self, src: &[Value]) -> Option<u32> {
+        debug_assert!(src.len() <= READY_ARRAY_CAP);
+        let idx = self.ready_arrays_take()?;
+        let i = idx as usize;
+        let HeapObj::Array(items) = &mut self.objs[i] else {
+            unreachable!("ready_arrays slot holds Array");
+        };
+        debug_assert!(items.is_empty() && items.capacity() >= src.len());
+        items.extend_from_slice(src);
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            self.arr_mirror[i] = [items.as_ptr() as u64, items.len() as u64];
+        }
+        Some(idx)
     }
 
     /// Allocate a closure from a slice of resolved cell indices, taking from
@@ -11894,6 +12054,9 @@ impl Heap {
         self.ready_closures.demand = self.ready_closures.demand.min(budget);
         self.ready_closures.buf.clear();
         self.ready_closures.buf.reserve(self.ready_closures.demand);
+        self.ready_arrays.demand = self.ready_arrays.demand.min(budget);
+        self.ready_arrays.buf.clear();
+        self.ready_arrays.buf.reserve(self.ready_arrays.demand);
         true
     }
 
@@ -11908,6 +12071,8 @@ impl Heap {
         self.ready_cells.uncounted = !self.ready_cells.buf.is_empty();
         self.ready_closures.open();
         self.ready_closures.uncounted = !self.ready_closures.buf.is_empty();
+        self.ready_arrays.open();
+        self.ready_arrays.uncounted = !self.ready_arrays.buf.is_empty();
     }
 
     /// Forget the ready objects not taken: a collection is about to run, and
@@ -11945,6 +12110,16 @@ impl Heap {
         rl.next = rl.end;
         rl.buf.clear();
         rl.uncounted = false;
+
+        let ra = &mut self.ready_arrays;
+        self.ready_untaken += (ra.end - ra.next) / std::mem::size_of::<u32>();
+        let used = (ra.next - ra.start) / std::mem::size_of::<u32>();
+        ra.demand = (ra.taken + used) * 5 / 4;
+        ra.taken = 0;
+        ra.start = ra.end;
+        ra.next = ra.end;
+        ra.buf.clear();
+        ra.uncounted = false;
     }
 
     /// No more ready objects: a second realm exists, whose objects need more
@@ -12401,7 +12576,7 @@ impl Heap {
                         vals: 0,
                     };
                 }
-                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                self.reuse_slot_stamp_with(idx, 0);
                 if self.oracle {
                     self.thin_stats[3] += 1;
                 }
@@ -12411,9 +12586,7 @@ impl Heap {
         self.alloc(HeapObj::Func(fid))
     }
 
-    /// Thin settled allocation of an empty `HeapObj::Map` with `HotMirror::MAP`
-    /// and `GEN_LEAF` stamped directly (cleared on first insertion in
-    /// `coll_index_insert` / `map_set_fast`).
+    /// Thin settled allocation of an empty `HeapObj::Map` with `HotMirror::MAP`.
     #[cfg_attr(not(feature = "safe-sandbox"), inline)]
     #[cfg_attr(feature = "safe-sandbox", inline(never))]
     pub(crate) fn alloc_map_settled(&mut self) -> u32 {
@@ -12432,7 +12605,7 @@ impl Heap {
                 {
                     self.hot_mirror[idx as usize] = HotMirror::MAP;
                 }
-                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                self.reuse_slot_stamp_with(idx, 0);
                 return idx;
             }
         }
@@ -12442,9 +12615,7 @@ impl Heap {
         })
     }
 
-    /// Thin settled allocation of an empty `HeapObj::Set` with `HotMirror::SET`
-    /// and `GEN_LEAF` stamped directly (cleared on first insertion in
-    /// `coll_index_insert` / `set_add_fast`).
+    /// Thin settled allocation of an empty `HeapObj::Set` with `HotMirror::SET`.
     #[cfg_attr(not(feature = "safe-sandbox"), inline)]
     #[cfg_attr(feature = "safe-sandbox", inline(never))]
     pub(crate) fn alloc_set_settled(&mut self) -> u32 {
@@ -12457,7 +12628,7 @@ impl Heap {
                 {
                     self.hot_mirror[idx as usize] = HotMirror::SET;
                 }
-                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                self.reuse_slot_stamp_with(idx, 0);
                 return idx;
             }
         }
@@ -12479,11 +12650,7 @@ impl Heap {
             if let Some(idx) = self.pop_free() {
                 #[cfg(feature = "jit")]
                 let upvals_raw = encode_upvals_mirror(idx, &upvalues);
-                let leaf = if upvalues.is_leaf_values() && !this_val.is_heap() {
-                    GEN_LEAF
-                } else {
-                    0
-                };
+                let leaf = 0;
                 self.reuse_slot_begin();
                 self.reuse_slot_write(
                     idx,
@@ -13859,6 +14026,12 @@ impl Heap {
             0
         };
         #[cfg(not(feature = "safe-sandbox"))]
+        let mut ready_arr_want: usize = if recycle.is_some() {
+            self.ready_arrays.demand
+        } else {
+            0
+        };
+        #[cfg(not(feature = "safe-sandbox"))]
         let ready_cap = self.young_budget;
         #[cfg(not(feature = "safe-sandbox"))]
         let mut kept = 0;
@@ -13940,6 +14113,7 @@ impl Heap {
                         ready_obj_mask = 0;
                         ready_cell_want = 0;
                         ready_clo_want = 0;
+                        ready_arr_want = 0;
                     }
                     let res = self.sweep_dead_young_slot(
                         idx,
@@ -13952,6 +14126,7 @@ impl Heap {
                         &mut ready_obj_mask,
                         &mut ready_cell_want,
                         &mut ready_clo_want,
+                        &mut ready_arr_want,
                         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                         &mut swept_any_array,
                     );
@@ -14507,6 +14682,7 @@ impl Heap {
                         + vec_capacity_bytes(&self.upval_pool)
                         + vec_capacity_bytes(&self.ready_cells.buf)
                         + vec_capacity_bytes(&self.ready_closures.buf)
+                        + vec_capacity_bytes(&self.ready_arrays.buf)
                         + self.concat_memo.len() * std::mem::size_of::<ConcatMemoEntry>()
                         + {
                             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -14661,6 +14837,7 @@ impl Heap {
         ready_obj_mask: &mut u8,
         ready_cell_want: &mut usize,
         ready_clo_want: &mut usize,
+        ready_arr_want: &mut usize,
         #[cfg(all(feature = "jit", target_arch = "x86_64"))] swept_any_array: &mut bool,
     ) -> u8 {
         let i = idx as usize;
@@ -14815,12 +14992,29 @@ impl Heap {
                 self.free_slot_tail_reserved(idx, nursery);
                 0
             }
-            HeapObj::Array(_) => {
+            HeapObj::Array(items) => {
                 #[cfg(feature = "jit")]
                 debug_assert_eq!(self.hot_mirror[i], HotMirror::CLEAR);
                 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                 {
                     *swept_any_array = true;
+                }
+                if *ready_arr_want > 0 && (READY_ARRAY_CAP..=8).contains(&items.capacity()) {
+                    items.clear();
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    {
+                        self.arr_mirror[i] = [items.as_ptr() as u64, 0];
+                    }
+                    self.ready_arrays.buf.push(idx);
+                    self.version_retire(idx);
+                    unsafe {
+                        *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                    }
+                    *ready_arr_want -= 1;
+                    return 2;
+                }
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                {
                     self.arr_mirror[i] = [0, 0];
                 }
                 if accounting {

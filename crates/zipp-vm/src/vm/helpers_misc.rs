@@ -3397,7 +3397,10 @@ pub(crate) extern "win64" fn jit_get_index(
                     if let Some(&v) = items.get(i) {
                         if !v.is_hole() {
                             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                            if vm.array_js_len.is_empty() || !vm.array_js_len.has(aidx) {
+                            if (vm.array_js_len.is_empty() || !vm.array_js_len.has(aidx))
+                                && (vm.array_length_nonwritable.is_empty()
+                                    || !vm.array_length_nonwritable.contains(&aidx))
+                            {
                                 // SAFETY: the shared view above is not used again.
                                 let vm = unsafe { &mut *(raw as *mut Vm) };
                                 vm.heap.repair_arr_mirror(aidx);
@@ -4294,6 +4297,8 @@ pub(crate) extern "win64" fn jit_set_index(
 fn settle_arr_mirror_after_store(vm: &mut Vm<'_>, aidx: u32) {
     if (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&aidx))
         && (vm.array_js_len.is_empty() || !vm.array_js_len.contains_key(&aidx))
+        && (vm.array_length_nonwritable.is_empty()
+            || !vm.array_length_nonwritable.contains(&aidx))
     {
         vm.heap.repair_arr_mirror(aidx);
     }
@@ -14161,6 +14166,8 @@ pub(crate) extern "win64" fn jit_iter_next(
                 // (`emit_arr_mirror_iter_step`) serves the next ones.
                 if (vm.arr_props.is_empty() || !vm.arr_props.contains_key(&it_heap_idx))
                     && (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&it_heap_idx))
+                    && (vm.array_length_nonwritable.is_empty()
+                        || !vm.array_length_nonwritable.contains(&it_heap_idx))
                 {
                     vm.heap.repair_arr_mirror(it_heap_idx);
                 }
@@ -15115,6 +15122,8 @@ pub(crate) extern "win64" fn jit_has_property(
                 && (vm.arr_props.is_empty() || !vm.arr_props.contains_key(&aidx))
                 && (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&aidx))
                 && (vm.array_js_len.is_empty() || !vm.array_js_len.contains_key(&aidx))
+                && (vm.array_length_nonwritable.is_empty()
+                    || !vm.array_length_nonwritable.contains(&aidx))
             {
                 vm.heap.repair_arr_mirror(aidx);
                 return Value::bool(true).bits();

@@ -410,6 +410,16 @@ pub(crate) extern "win64" fn jit_new_array(
             return crate::codegen::SELF_CALL_DEOPT;
         }
 
+        #[cfg(not(feature = "safe-sandbox"))]
+        if argc <= crate::heap::READY_ARRAY_CAP && vm.obj_realm.is_empty() {
+            // SAFETY: `regs_window_valid` verified `arg_base + argc <= reg_count`
+            // inside `vm.regs`, and `Value` is a transparent `u64`.
+            let src = unsafe { std::slice::from_raw_parts(regs.add(arg_base) as *const Value, argc) };
+            if let Some(idx) = vm.heap.alloc_array_ready(src) {
+                return Value::heap(idx).bits();
+            }
+        }
+
         let mut items = vm.heap.take_arr_buf(argc);
         for offset in 0..argc {
             let bits = unsafe { *regs.add(arg_base + offset) };

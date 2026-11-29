@@ -1923,9 +1923,10 @@ pub(crate) struct HeapHelpers {
     pub(crate) window_close: usize,
     pub(crate) cross3_unroot: usize,
     pub(crate) cross3_finish: usize,
-    /// Boot `Array.prototype.push` / `String.prototype.charCodeAt` bits (0 =
-    /// none) — see `HeapHelperAddrs::push_intrinsic_bits`.
+    /// Boot `Array.prototype.push` / `Array.prototype.pop` / `String.prototype.charCodeAt`
+    /// bits (0 = none) — see `HeapHelperAddrs::push_intrinsic_bits`.
     pub(crate) push_intrinsic_bits: u64,
+    pub(crate) pop_intrinsic_bits: u64,
     pub(crate) arr_includes_intrinsic_bits: u64,
     pub(crate) arr_index_of_intrinsic_bits: u64,
     pub(crate) arr_iter_witness: Option<super::ArrayIterWitnessSnap>,

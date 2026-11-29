@@ -4069,6 +4069,7 @@ impl<'p> Vm<'p> {
             // B191's baseline tables hold only heap Values, so a real entry is
             // never 0; an absent one (pre-boot, a stripped prototype) is.
             push_intrinsic_bits: self.arr_proto_baseline.get("push").copied().unwrap_or(0),
+            pop_intrinsic_bits: self.arr_proto_baseline.get("pop").copied().unwrap_or(0),
             arr_includes_intrinsic_bits: self.arr_proto_baseline.get("includes").copied().unwrap_or(0),
             arr_index_of_intrinsic_bits: self.arr_proto_baseline.get("indexOf").copied().unwrap_or(0),
             arr_iter_witness: {

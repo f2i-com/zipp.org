@@ -15001,6 +15001,8 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) super_ctor: usize,
     pub(crate) d3_call_bridge: usize,
     pub(crate) arr_search: usize,
+    pub(crate) arr_push: usize,
+    pub(crate) arr_pop: usize,
 }
 
 pub(crate) struct SharedStubs {
@@ -15035,6 +15037,8 @@ impl SharedStubs {
         let l_super_ctor = ops.new_dynamic_label();
         let l_d3_call_bridge = ops.new_dynamic_label();
         let l_arr_search = ops.new_dynamic_label();
+        let l_arr_push = ops.new_dynamic_label();
+        let l_arr_pop = ops.new_dynamic_label();
 
         let o_ta_read = ops.offset();
         emit_ta_read_stub(&mut ops, l_ta_read);
@@ -15104,11 +15108,15 @@ impl SharedStubs {
         );
         let o_arr_search = ops.offset();
         emit_arr_search_stub(&mut ops, l_arr_search);
+        let o_arr_push = ops.offset();
+        emit_arr_push_stub(&mut ops, l_arr_push);
+        let o_arr_pop = ops.offset();
+        emit_arr_pop_stub(&mut ops, l_arr_pop);
 
         let buf = crate::codegen::finalize_code(ops)?;
         let base = buf.ptr(dynasmrt::AssemblyOffset(0)) as u64;
         #[cfg(not(feature = "safe-sandbox"))]
-        let stub_spans: [(&str, usize); 21] = [
+        let stub_spans: [(&str, usize); 23] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15130,9 +15138,11 @@ impl SharedStubs {
             ("<stub:super_ctor>", o_super_ctor.0),
             ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
             ("<stub:arr_search>", o_arr_search.0),
+            ("<stub:arr_push>", o_arr_push.0),
+            ("<stub:arr_pop>", o_arr_pop.0),
         ];
         #[cfg(feature = "safe-sandbox")]
-        let stub_spans: [(&str, usize); 20] = [
+        let stub_spans: [(&str, usize); 22] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15153,6 +15163,8 @@ impl SharedStubs {
             ("<stub:super_ctor>", o_super_ctor.0),
             ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
             ("<stub:arr_search>", o_arr_search.0),
+            ("<stub:arr_push>", o_arr_push.0),
+            ("<stub:arr_pop>", o_arr_pop.0),
         ];
         for i in 0..stub_spans.len() {
             let (name, start) = stub_spans[i];
@@ -15190,6 +15202,8 @@ impl SharedStubs {
             super_ctor: buf.ptr(o_super_ctor) as usize,
             d3_call_bridge: buf.ptr(o_d3_call_bridge) as usize,
             arr_search: buf.ptr(o_arr_search) as usize,
+            arr_push: buf.ptr(o_arr_push) as usize,
+            arr_pop: buf.ptr(o_arr_pop) as usize,
         };
         Some(Self { _buf: buf, addrs })
     }
@@ -15560,6 +15574,185 @@ pub(crate) fn emit_arr_search_stub(
         ; pop rbp
         ; pop rsi
         ; pop rbx
+        ; => decline
+        ; mov rax, QWORD SELF_CALL_DEOPT as i64
+        ; ret
+    );
+}
+
+/// Shared zero-FFI dense `Array.prototype.push(v)` stub (`<stub:arr_push>`).
+///
+/// Calling convention (preserves all callee-saved regs + `rdi`/`rbx`/`rsi`):
+/// - `rdi`: `*mut Vm`
+/// - `rdx`: receiver `Value` bits
+/// - `r8`:  pushed `Value` bits
+/// - Returns `Value::int(new_len).bits()` in `rax`, or `SELF_CALL_DEOPT` on
+///   any decline (non-array, unsettled `arr_mirror`, prototype override,
+///   `array_proto_has_index`, cross-realm, capacity full / growth needed, or
+///   old-to-young nursery write barrier needed).
+pub(crate) fn emit_arr_push_stub(
+    ops: &mut crate::codegen::X64Asm,
+    stub: dynasmrt::DynamicLabel,
+) {
+    use crate::heap::{array_layout, GEN_OLD, GEN_STATE, GEN_VLOG};
+    use crate::vm::host_api::{
+        JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET,
+        JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_GEN_RAW_OFFSET,
+        JIT_OBJS_RAW_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
+        JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+    };
+    let Some(al) = array_layout() else {
+        dynasm!(ops
+            ; => stub
+            ; mov rax, QWORD SELF_CALL_DEOPT as i64
+            ; ret
+        );
+        return;
+    };
+    let proto_ok = ops.new_dynamic_label();
+    let wb_ok = ops.new_dynamic_label();
+    let decline = ops.new_dynamic_label();
+    dynasm!(ops
+        ; => stub
+        ; mov rax, rdx
+        ; shr rax, 48
+        ; cmp eax, TAG_HEAP_HI as i32
+        ; jne => decline
+        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+        ; jne => decline
+        ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+        ; jne => decline
+        ; mov eax, edx
+        ; cmp eax, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+        ; jae => decline
+        ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, rax
+        ; shl r11, 4
+        ; mov r9, [r10 + r11]
+        ; test r9, r9
+        ; jz => decline
+        ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+        ; jae => proto_ok
+        ; mov rcx, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+        ; cmp QWORD [rcx + rax * 8], 0
+        ; jne => decline
+        ; => proto_ok
+        ; mov rcx, [r10 + r11 + 8]
+        ; mov rdx, rax
+        ; shl rdx, 6
+        ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+        ; cmp rcx, [rdx + al.cap_off]
+        ; jae => decline
+        ; cmp rcx, i32::MAX
+        ; jae => decline
+        // Nursery write barrier: only `GEN_OLD` (not `GEN_YOUNG` or already
+        // `GEN_DIRTY`) holding an unlogged `GEN_YOUNG` heap value declines.
+        ; mov r10, r8
+        ; shr r10, 48
+        ; cmp r10d, TAG_HEAP_HI as i32
+        ; jne => wb_ok
+        ; mov r10, [rdi + JIT_GEN_RAW_OFFSET as i32]
+        ; test r10, r10
+        ; jz => wb_ok
+        ; movzx eax, BYTE [r10 + rax]
+        ; and eax, GEN_STATE as i32
+        ; cmp eax, GEN_OLD as i32
+        ; jne => wb_ok
+        ; mov eax, r8d
+        ; test BYTE [r10 + rax], (GEN_STATE | GEN_VLOG) as i8
+        ; jz => decline
+        ; => wb_ok
+        ; mov [r9 + rcx * 8], r8
+        ; inc rcx
+        ; mov [rdx + al.len_off], rcx
+        ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        ; mov [r10 + r11 + 8], rcx
+        ; inc QWORD [rdi + JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32]
+        ; mov rax, QWORD INT_TAG as i64
+        ; or rax, rcx
+        ; ret
+        ; => decline
+        ; mov rax, QWORD SELF_CALL_DEOPT as i64
+        ; ret
+    );
+}
+
+/// Shared zero-FFI dense `Array.prototype.pop()` stub (`<stub:arr_pop>`).
+///
+/// Calling convention (preserves all callee-saved regs + `rdi`/`rbx`/`rsi`):
+/// - `rdi`: `*mut Vm`
+/// - `rdx`: receiver `Value` bits
+/// - Returns popped `Value` bits (or `undefined` if empty), or `SELF_CALL_DEOPT`
+///   on any decline (non-array, unsettled `arr_mirror`, prototype override,
+///   `array_proto_has_index`, cross-realm, or hole at the last slot).
+pub(crate) fn emit_arr_pop_stub(
+    ops: &mut crate::codegen::X64Asm,
+    stub: dynasmrt::DynamicLabel,
+) {
+    use crate::heap::array_layout;
+    use crate::vm::host_api::{
+        JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET,
+        JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_OBJS_RAW_OFFSET,
+        JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+        JIT_VERSIONS_RAW_OFFSET,
+    };
+    let Some(al) = array_layout() else {
+        dynasm!(ops
+            ; => stub
+            ; mov rax, QWORD SELF_CALL_DEOPT as i64
+            ; ret
+        );
+        return;
+    };
+    let proto_ok = ops.new_dynamic_label();
+    let ret_undef = ops.new_dynamic_label();
+    let decline = ops.new_dynamic_label();
+    dynasm!(ops
+        ; => stub
+        ; mov rax, rdx
+        ; shr rax, 48
+        ; cmp eax, TAG_HEAP_HI as i32
+        ; jne => decline
+        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+        ; jne => decline
+        ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+        ; jne => decline
+        ; mov eax, edx
+        ; cmp eax, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+        ; jae => decline
+        ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, rax
+        ; shl r11, 4
+        ; mov r9, [r10 + r11]
+        ; test r9, r9
+        ; jz => decline
+        ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+        ; jae => proto_ok
+        ; mov rcx, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+        ; cmp QWORD [rcx + rax * 8], 0
+        ; jne => decline
+        ; => proto_ok
+        ; mov rcx, [r10 + r11 + 8]
+        ; test rcx, rcx
+        ; jz => ret_undef
+        ; dec rcx
+        ; mov r8, [r9 + rcx * 8]
+        ; mov rdx, QWORD crate::codegen::ARR_HOLE_BITS as i64
+        ; cmp r8, rdx
+        ; je => decline
+        ; mov rdx, rax
+        ; shl rdx, 6
+        ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+        ; mov [rdx + al.len_off], rcx
+        ; mov [r10 + r11 + 8], rcx
+        ; inc QWORD [rdi + JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32]
+        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; inc DWORD [r10 + rax * 4]
+        ; mov rax, r8
+        ; ret
+        ; => ret_undef
+        ; mov rax, QWORD Value::UNDEFINED.bits() as i64
+        ; ret
         ; => decline
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
         ; ret

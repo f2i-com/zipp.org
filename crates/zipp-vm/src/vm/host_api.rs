@@ -178,17 +178,23 @@ pub(crate) const JIT_READY_CELLS_OFFSET: usize =
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_READY_CLOSURES_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, ready_closures);
+/// The heap's ready arrays (`Heap::ready_arrays`): `next` at +0, `end` at +8.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_READY_ARRAYS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, ready_arrays);
 /// Raw pointer to `Heap::objs` (`*const HeapObj`), refreshed on every reallocation.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_OBJS_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, objs_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const _: () = {
-    use crate::heap::{ReadyCells, ReadyClosures};
+    use crate::heap::{ReadyArrays, ReadyCells, ReadyClosures};
     assert!(core::mem::offset_of!(ReadyCells, next) == 0);
     assert!(core::mem::offset_of!(ReadyCells, end) == 8);
     assert!(core::mem::offset_of!(ReadyClosures, next) == 0);
     assert!(core::mem::offset_of!(ReadyClosures, end) == 8);
+    assert!(core::mem::offset_of!(ReadyArrays, next) == 0);
+    assert!(core::mem::offset_of!(ReadyArrays, end) == 8);
 };
 
 /// `proto_of`'s values (`ProtoTable::raw`), for an instance's entry.
