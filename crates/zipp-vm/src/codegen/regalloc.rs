@@ -2039,6 +2039,868 @@ fn emit_gbdt_tree_loop_prefix(
     );
 }
 
+/// Argument block passed to [`jit_ta_gemv_f32`] on the stack.
+#[repr(C)]
+struct TaGemvArgs {
+    w_ptr: *const f32,
+    x_ptr: *const f32,
+    out_ptr: *mut f32,
+    bias_ptr: *const u8,
+    n_rows: usize,
+    cols: usize,
+    /// `0` = zero bias, `1` = boxed `Value` array, `7` = `Float32Array`, `8` = `Float64Array`.
+    bias_kind: u32,
+    _pad: u32,
+}
+
+#[inline(always)]
+fn gemv_ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
+}
+
+#[inline(always)]
+unsafe fn gemv_load_bias(bias_ptr: *const u8, bias_kind: u32, r: usize) -> f64 {
+    match bias_kind {
+        0 => 0.0,
+        1 => unsafe { (*(bias_ptr as *const Value).add(r)).as_number_f64() },
+        7 => unsafe { *(bias_ptr as *const f32).add(r) as f64 },
+        8 => unsafe { *(bias_ptr as *const f64).add(r) },
+        _ => 0.0,
+    }
+}
+
+/// 8-row × 4-col transposed AVX GEMV (`out[r] = bias[r] + sum_c (f64)W[r,c] * (f64)x[c]`).
+/// Uses strict `vmulpd` + `vaddpd` (never FMA) in exact left-to-right column order
+/// so every output element is 100% bit-for-bit IEEE-754 identical to the scalar JS loop.
+#[target_feature(enable = "avx")]
+unsafe fn gemv_f32_avx(
+    w_ptr: *const f32,
+    x_ptr: *const f32,
+    out_ptr: *mut f32,
+    bias_ptr: *const u8,
+    n_rows: usize,
+    cols: usize,
+    bias_kind: u32,
+) {
+    use core::arch::x86_64::*;
+    let mut r = 0usize;
+    while r + 8 <= n_rows {
+        let mut acc0 = unsafe {
+            _mm256_set_pd(
+                gemv_load_bias(bias_ptr, bias_kind, r + 3),
+                gemv_load_bias(bias_ptr, bias_kind, r + 2),
+                gemv_load_bias(bias_ptr, bias_kind, r + 1),
+                gemv_load_bias(bias_ptr, bias_kind, r),
+            )
+        };
+        let mut acc1 = unsafe {
+            _mm256_set_pd(
+                gemv_load_bias(bias_ptr, bias_kind, r + 7),
+                gemv_load_bias(bias_ptr, bias_kind, r + 6),
+                gemv_load_bias(bias_ptr, bias_kind, r + 5),
+                gemv_load_bias(bias_ptr, bias_kind, r + 4),
+            )
+        };
+        let w0 = unsafe { w_ptr.add(r * cols) };
+        let w1 = unsafe { w_ptr.add((r + 1) * cols) };
+        let w2 = unsafe { w_ptr.add((r + 2) * cols) };
+        let w3 = unsafe { w_ptr.add((r + 3) * cols) };
+        let w4 = unsafe { w_ptr.add((r + 4) * cols) };
+        let w5 = unsafe { w_ptr.add((r + 5) * cols) };
+        let w6 = unsafe { w_ptr.add((r + 6) * cols) };
+        let w7 = unsafe { w_ptr.add((r + 7) * cols) };
+        let mut c = 0usize;
+        while c + 4 <= cols {
+            let xc0 = _mm256_set1_pd(unsafe { *x_ptr.add(c) as f64 });
+            let xc1 = _mm256_set1_pd(unsafe { *x_ptr.add(c + 1) as f64 });
+            let xc2 = _mm256_set1_pd(unsafe { *x_ptr.add(c + 2) as f64 });
+            let xc3 = _mm256_set1_pd(unsafe { *x_ptr.add(c + 3) as f64 });
+            // Tile 0: rows r..r+4, cols c..c+4 (4x4 SSE transpose)
+            let a0 = unsafe { _mm_loadu_ps(w0.add(c)) };
+            let a1 = unsafe { _mm_loadu_ps(w1.add(c)) };
+            let a2 = unsafe { _mm_loadu_ps(w2.add(c)) };
+            let a3 = unsafe { _mm_loadu_ps(w3.add(c)) };
+            let t0 = _mm_unpacklo_ps(a0, a1);
+            let t1 = _mm_unpacklo_ps(a2, a3);
+            let t2 = _mm_unpackhi_ps(a0, a1);
+            let t3 = _mm_unpackhi_ps(a2, a3);
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movelh_ps(t0, t1)), xc0));
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(t1, t0)), xc1));
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movelh_ps(t2, t3)), xc2));
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(t3, t2)), xc3));
+            // Tile 1: rows r+4..r+8, cols c..c+4
+            let b0 = unsafe { _mm_loadu_ps(w4.add(c)) };
+            let b1 = unsafe { _mm_loadu_ps(w5.add(c)) };
+            let b2 = unsafe { _mm_loadu_ps(w6.add(c)) };
+            let b3 = unsafe { _mm_loadu_ps(w7.add(c)) };
+            let u0 = _mm_unpacklo_ps(b0, b1);
+            let u1 = _mm_unpacklo_ps(b2, b3);
+            let u2 = _mm_unpackhi_ps(b0, b1);
+            let u3 = _mm_unpackhi_ps(b2, b3);
+            acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movelh_ps(u0, u1)), xc0));
+            acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(u1, u0)), xc1));
+            acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movelh_ps(u2, u3)), xc2));
+            acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(u3, u2)), xc3));
+            c += 4;
+        }
+        while c < cols {
+            let xc = _mm256_set1_pd(unsafe { *x_ptr.add(c) as f64 });
+            let v0 = unsafe { _mm_set_ps(*w3.add(c), *w2.add(c), *w1.add(c), *w0.add(c)) };
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(v0), xc));
+            let v1 = unsafe { _mm_set_ps(*w7.add(c), *w6.add(c), *w5.add(c), *w4.add(c)) };
+            acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_cvtps_pd(v1), xc));
+            c += 1;
+        }
+        unsafe {
+            _mm_storeu_ps(out_ptr.add(r), _mm256_cvtpd_ps(acc0));
+            _mm_storeu_ps(out_ptr.add(r + 4), _mm256_cvtpd_ps(acc1));
+        }
+        r += 8;
+    }
+    while r + 4 <= n_rows {
+        let mut acc0 = unsafe {
+            _mm256_set_pd(
+                gemv_load_bias(bias_ptr, bias_kind, r + 3),
+                gemv_load_bias(bias_ptr, bias_kind, r + 2),
+                gemv_load_bias(bias_ptr, bias_kind, r + 1),
+                gemv_load_bias(bias_ptr, bias_kind, r),
+            )
+        };
+        let w0 = unsafe { w_ptr.add(r * cols) };
+        let w1 = unsafe { w_ptr.add((r + 1) * cols) };
+        let w2 = unsafe { w_ptr.add((r + 2) * cols) };
+        let w3 = unsafe { w_ptr.add((r + 3) * cols) };
+        let mut c = 0usize;
+        while c + 4 <= cols {
+            let xc0 = _mm256_set1_pd(unsafe { *x_ptr.add(c) as f64 });
+            let xc1 = _mm256_set1_pd(unsafe { *x_ptr.add(c + 1) as f64 });
+            let xc2 = _mm256_set1_pd(unsafe { *x_ptr.add(c + 2) as f64 });
+            let xc3 = _mm256_set1_pd(unsafe { *x_ptr.add(c + 3) as f64 });
+            let a0 = unsafe { _mm_loadu_ps(w0.add(c)) };
+            let a1 = unsafe { _mm_loadu_ps(w1.add(c)) };
+            let a2 = unsafe { _mm_loadu_ps(w2.add(c)) };
+            let a3 = unsafe { _mm_loadu_ps(w3.add(c)) };
+            let t0 = _mm_unpacklo_ps(a0, a1);
+            let t1 = _mm_unpacklo_ps(a2, a3);
+            let t2 = _mm_unpackhi_ps(a0, a1);
+            let t3 = _mm_unpackhi_ps(a2, a3);
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movelh_ps(t0, t1)), xc0));
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(t1, t0)), xc1));
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movelh_ps(t2, t3)), xc2));
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(t3, t2)), xc3));
+            c += 4;
+        }
+        while c < cols {
+            let xc = _mm256_set1_pd(unsafe { *x_ptr.add(c) as f64 });
+            let v0 = unsafe { _mm_set_ps(*w3.add(c), *w2.add(c), *w1.add(c), *w0.add(c)) };
+            acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_cvtps_pd(v0), xc));
+            c += 1;
+        }
+        unsafe { _mm_storeu_ps(out_ptr.add(r), _mm256_cvtpd_ps(acc0)) };
+        r += 4;
+    }
+    while r < n_rows {
+        let mut sum = unsafe { gemv_load_bias(bias_ptr, bias_kind, r) };
+        let wr = unsafe { w_ptr.add(r * cols) };
+        for c in 0..cols {
+            sum += unsafe { (*wr.add(c) as f64) * (*x_ptr.add(c) as f64) };
+        }
+        unsafe { *out_ptr.add(r) = sum as f32 };
+        r += 1;
+    }
+}
+
+/// 4-row SSE2 fallback GEMV for x86-64 CPUs without AVX (100% bit-exact IEEE-754).
+unsafe fn gemv_f32_sse2(
+    w_ptr: *const f32,
+    x_ptr: *const f32,
+    out_ptr: *mut f32,
+    bias_ptr: *const u8,
+    n_rows: usize,
+    cols: usize,
+    bias_kind: u32,
+) {
+    use core::arch::x86_64::*;
+    let mut r = 0usize;
+    while r + 4 <= n_rows {
+        let mut acc0 = unsafe {
+            _mm_set_pd(
+                gemv_load_bias(bias_ptr, bias_kind, r + 1),
+                gemv_load_bias(bias_ptr, bias_kind, r),
+            )
+        };
+        let mut acc1 = unsafe {
+            _mm_set_pd(
+                gemv_load_bias(bias_ptr, bias_kind, r + 3),
+                gemv_load_bias(bias_ptr, bias_kind, r + 2),
+            )
+        };
+        let w0 = unsafe { w_ptr.add(r * cols) };
+        let w1 = unsafe { w_ptr.add((r + 1) * cols) };
+        let w2 = unsafe { w_ptr.add((r + 2) * cols) };
+        let w3 = unsafe { w_ptr.add((r + 3) * cols) };
+        for c in 0..cols {
+            let xc = _mm_set1_pd(unsafe { *x_ptr.add(c) as f64 });
+            let p0 = unsafe { _mm_set_pd(*w1.add(c) as f64, *w0.add(c) as f64) };
+            acc0 = _mm_add_pd(acc0, _mm_mul_pd(p0, xc));
+            let p1 = unsafe { _mm_set_pd(*w3.add(c) as f64, *w2.add(c) as f64) };
+            acc1 = _mm_add_pd(acc1, _mm_mul_pd(p1, xc));
+        }
+        unsafe {
+            let lo = _mm_cvtpd_ps(acc0);
+            let hi = _mm_cvtpd_ps(acc1);
+            _mm_storeu_ps(out_ptr.add(r), _mm_movelh_ps(lo, hi));
+        }
+        r += 4;
+    }
+    while r < n_rows {
+        let mut sum = unsafe { gemv_load_bias(bias_ptr, bias_kind, r) };
+        let wr = unsafe { w_ptr.add(r * cols) };
+        for c in 0..cols {
+            sum += unsafe { (*wr.add(c) as f64) * (*x_ptr.add(c) as f64) };
+        }
+        unsafe { *out_ptr.add(r) = sum as f32 };
+        r += 1;
+    }
+}
+
+/// Win64 helper for [`emit_ta_gemv_loop_prefix`]. Validates disjointness and
+/// numeric bias elements before writing any element to `out`, returning `1` on
+/// completion or `0` to fall back cleanly to the scalar JIT loop.
+extern "win64" fn jit_ta_gemv_f32(args: *const TaGemvArgs) -> u64 {
+    let a = unsafe { &*args };
+    let n_rows = a.n_rows;
+    let cols = a.cols;
+    let out_bytes = n_rows.saturating_mul(4);
+    let w_bytes = n_rows.saturating_mul(cols).saturating_mul(4);
+    let x_bytes = cols.saturating_mul(4);
+    let out_addr = a.out_ptr as usize;
+    if gemv_ranges_overlap(out_addr, out_bytes, a.w_ptr as usize, w_bytes)
+        || gemv_ranges_overlap(out_addr, out_bytes, a.x_ptr as usize, x_bytes)
+    {
+        return 0;
+    }
+    match a.bias_kind {
+        0 => {}
+        1 => {
+            let b_bytes = n_rows.saturating_mul(8);
+            if gemv_ranges_overlap(out_addr, out_bytes, a.bias_ptr as usize, b_bytes) {
+                return 0;
+            }
+            let vals = a.bias_ptr as *const Value;
+            for r in 0..n_rows {
+                if !unsafe { *vals.add(r) }.is_number() {
+                    return 0;
+                }
+            }
+        }
+        7 => {
+            if gemv_ranges_overlap(out_addr, out_bytes, a.bias_ptr as usize, out_bytes) {
+                return 0;
+            }
+        }
+        8 => {
+            let b_bytes = n_rows.saturating_mul(8);
+            if gemv_ranges_overlap(out_addr, out_bytes, a.bias_ptr as usize, b_bytes) {
+                return 0;
+            }
+        }
+        _ => return 0,
+    }
+    static HAS_AVX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let avx = match HAS_AVX.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let yes = std::arch::is_x86_feature_detected!("avx");
+            HAS_AVX.store(if yes { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            yes
+        }
+    };
+    unsafe {
+        if avx {
+            gemv_f32_avx(
+                a.w_ptr,
+                a.x_ptr,
+                a.out_ptr,
+                a.bias_ptr,
+                n_rows,
+                cols,
+                a.bias_kind,
+            );
+        } else {
+            gemv_f32_sse2(
+                a.w_ptr,
+                a.x_ptr,
+                a.out_ptr,
+                a.bias_ptr,
+                n_rows,
+                cols,
+                a.bias_kind,
+            );
+        }
+    }
+    1
+}
+
+/// Matched outer matrix-vector multiply (GEMV) loop:
+/// ```js
+/// for (let row = 0, base = 0; row < rows; row++, base += cols) {
+///   let sum = bias === undefined ? 0 : bias[row]; // or `0` or `bias[row]`
+///   for (let col = 0; col < cols; col++) {
+///     sum += values[base + col] * input[inputOffset + col];
+///   }
+///   out[row] = sum;
+/// }
+/// ```
+struct TaGemvLoop {
+    row: u16,
+    rows: u16,
+    cols: u16,
+    base: u16,
+    x_off: Option<u16>,
+    values_pin: usize,
+    input_pin: usize,
+    out_pin: usize,
+    bias_pin: Option<(usize, u32)>,
+    exit_target: u32,
+}
+
+fn match_ta_gemv_loop(
+    proto: &FuncProto,
+    ip: usize,
+    end: usize,
+    plan: &RegionPlan,
+    ta_plan: &TaPinPlan,
+) -> Option<TaGemvLoop> {
+    let code = &proto.code;
+    let Instr::JumpIfNotLt {
+        a: row,
+        b: rows,
+        target: exit_target,
+    } = code[ip]
+    else {
+        return None;
+    };
+    let exit_ip = exit_target as usize;
+    if exit_ip <= ip + 12 || exit_ip - 1 > end {
+        return None;
+    }
+    let loop_end = exit_ip - 1;
+    let mut temps = [0u16; 20];
+    let mut ntemps = 0usize;
+    let mut push_temp = |r: u16| {
+        if ntemps < temps.len() {
+            temps[ntemps] = r;
+            ntemps += 1;
+        }
+    };
+    let mut allowed_targets = [0usize; 6];
+    let mut n_targets = 0usize;
+    let mut push_target = |t: usize| {
+        if n_targets < allowed_targets.len() {
+            allowed_targets[n_targets] = t;
+            n_targets += 1;
+        }
+    };
+
+    // 1. Optional bias init:
+    //    (a) `LoadUndefined; Eq; JumpIfFalse(t_get); LoadInt(sum,0); Jump(t_col); GetIndex(sum, bias, row)`
+    //    (b) `LoadInt(sum, 0)`
+    //    (c) `GetIndex(sum, bias, row)`
+    let mut cur = ip + 1;
+    let (sum, bias_pin): (u16, Option<(usize, u32)>) = match code.get(cur).copied()? {
+        Instr::LoadUndefined { dst: u_tmp } => {
+            push_temp(u_tmp);
+            let Instr::Eq { dst: bcond, a: ea, b: eb } = code.get(cur + 1).copied()? else {
+                return None;
+            };
+            let bias_reg = if ea == u_tmp {
+                eb
+            } else if eb == u_tmp {
+                ea
+            } else {
+                return None;
+            };
+            push_temp(bcond);
+            let Instr::JumpIfFalse { cond: jc, target: t_get } = code.get(cur + 2).copied()?
+            else {
+                return None;
+            };
+            if jc != bcond || t_get as usize != cur + 5 {
+                return None;
+            }
+            let Instr::LoadInt { dst: s0, val: 0 } = code.get(cur + 3).copied()? else {
+                return None;
+            };
+            let Instr::Jump { target: t_col } = code.get(cur + 4).copied()? else {
+                return None;
+            };
+            if t_col as usize != cur + 6 {
+                return None;
+            }
+            let Instr::GetIndex {
+                dst: s1,
+                obj: b_obj,
+                key: b_key,
+            } = code.get(cur + 5).copied()?
+            else {
+                return None;
+            };
+            if s1 != s0 || b_obj != bias_reg || b_key != row {
+                return None;
+            }
+            let bp = *ta_plan.access.get(&(cur + 5))? as usize;
+            if !plan.hoist_pins.contains(&(bp as u8)) {
+                return None;
+            }
+            let bk = ta_plan.pins[bp].kind;
+            let bias_kind = if is_arr_pin(bk) {
+                1u32
+            } else if bk == 7 || bk == 8 {
+                u32::from(bk)
+            } else {
+                return None;
+            };
+            push_target(cur + 5);
+            push_target(cur + 6);
+            cur += 6;
+            (s0, Some((bp, bias_kind)))
+        }
+        Instr::LoadInt { dst: s0, val: 0 } => {
+            cur += 1;
+            (s0, None)
+        }
+        Instr::GetIndex { dst: s0, key: b_key, .. } if b_key == row => {
+            let bp = *ta_plan.access.get(&cur)? as usize;
+            if !plan.hoist_pins.contains(&(bp as u8)) {
+                return None;
+            }
+            let bk = ta_plan.pins[bp].kind;
+            let bias_kind = if is_arr_pin(bk) {
+                1u32
+            } else if bk == 7 || bk == 8 {
+                u32::from(bk)
+            } else {
+                return None;
+            };
+            cur += 1;
+            (s0, Some((bp, bias_kind)))
+        }
+        _ => return None,
+    };
+    push_temp(sum);
+
+    // 2. Inner MAC loop: `col = 0; while (col < cols) { sum += values[base+col] * input[x_off+col]; col++; }`
+    let Instr::LoadInt { dst: col, val: 0 } = code.get(cur).copied()? else {
+        return None;
+    };
+    push_temp(col);
+    cur += 1;
+    let inner_hdr = cur;
+    push_target(inner_hdr);
+    let Instr::JumpIfNotLt {
+        a: ca,
+        b: cols,
+        target: inner_exit_t,
+    } = code.get(cur).copied()?
+    else {
+        return None;
+    };
+    if ca != col {
+        return None;
+    }
+    let inner_exit = inner_exit_t as usize;
+    push_target(inner_exit);
+    cur += 1;
+
+    // Operand 1: `Add(w_idx = base + col)` then `GetIndex(w_val = values[w_idx])` (Float32Array)
+    let Instr::Add { dst: w_idx, a: wa, b: wb } = code.get(cur).copied()? else {
+        return None;
+    };
+    let base = if wa == col {
+        wb
+    } else if wb == col {
+        wa
+    } else {
+        return None;
+    };
+    push_temp(w_idx);
+    cur += 1;
+    let Instr::GetIndex { dst: w_val, key: wk, .. } = code.get(cur).copied()? else {
+        return None;
+    };
+    if wk != w_idx {
+        return None;
+    }
+    let values_pin = *ta_plan.access.get(&cur)? as usize;
+    if !plan.hoist_pins.contains(&(values_pin as u8)) || ta_plan.pins[values_pin].kind != 7 {
+        return None;
+    }
+    push_temp(w_val);
+    cur += 1;
+
+    // Operand 2: optional `Add(x_idx = x_off + col)` then `GetIndex(x_val = input[x_idx])` (Float32Array)
+    let (x_off, x_key) = match code.get(cur).copied()? {
+        Instr::Add { dst: x_idx, a: xa, b: xb } if xa == col || xb == col => {
+            let off = if xa == col { xb } else { xa };
+            push_temp(x_idx);
+            cur += 1;
+            (Some(off), x_idx)
+        }
+        _ => (None, col),
+    };
+    let Instr::GetIndex { dst: x_val, key: xk, .. } = code.get(cur).copied()? else {
+        return None;
+    };
+    if xk != x_key {
+        return None;
+    }
+    let input_pin = *ta_plan.access.get(&cur)? as usize;
+    if !plan.hoist_pins.contains(&(input_pin as u8)) || ta_plan.pins[input_pin].kind != 7 {
+        return None;
+    }
+    push_temp(x_val);
+    cur += 1;
+
+    // Mul(prod = w_val * x_val), Add(sum = sum + prod), AddInt(col += 1), Jump(inner_hdr)
+    let Instr::Mul { dst: prod, a: ma, b: mb } = code.get(cur).copied()? else {
+        return None;
+    };
+    if !((ma == w_val && mb == x_val) || (ma == x_val && mb == w_val)) {
+        return None;
+    }
+    push_temp(prod);
+    cur += 1;
+    let Instr::Add { dst: sd, a: sa, b: sb } = code.get(cur).copied()? else {
+        return None;
+    };
+    if sd != sum || !((sa == sum && sb == prod) || (sb == sum && sa == prod)) {
+        return None;
+    }
+    cur += 1;
+    let Instr::AddInt { dst: cd, a: cda, imm: 1, .. } = code.get(cur).copied()? else {
+        return None;
+    };
+    if cd != col || cda != col {
+        return None;
+    }
+    cur += 1;
+    let Instr::Jump { target: j_in } = code.get(cur).copied()? else {
+        return None;
+    };
+    if j_in as usize != inner_hdr || cur + 1 != inner_exit {
+        return None;
+    }
+    cur += 1;
+
+    // 3. Store `out[row] = sum` (Float32Array)
+    let Instr::SetIndex { key: ok, val: ov, .. } = code.get(cur).copied()? else {
+        return None;
+    };
+    if ok != row || ov != sum {
+        return None;
+    }
+    let out_pin = *ta_plan.access.get(&cur)? as usize;
+    if !plan.hoist_pins.contains(&(out_pin as u8)) || ta_plan.pins[out_pin].kind != 7 {
+        return None;
+    }
+    cur += 1;
+
+    // 4. Latch: `row++` (either `AddInt(tmp, row, 0); AddInt(row, tmp, 1)` or `AddInt(row, row, 1)`),
+    //    `base += cols`, optional `Move(b_tmp, base)`, `Jump(ip)`.
+    match code.get(cur).copied()? {
+        Instr::AddInt { dst: r_tmp, a: ra, imm: 0, .. } if ra == row => {
+            push_temp(r_tmp);
+            cur += 1;
+            let Instr::AddInt { dst: rd, a: ra2, imm: 1, .. } = code.get(cur).copied()? else {
+                return None;
+            };
+            if rd != row || ra2 != r_tmp {
+                return None;
+            }
+            cur += 1;
+        }
+        Instr::AddInt { dst: rd, a: ra, imm: 1, .. } if rd == row && ra == row => {
+            cur += 1;
+        }
+        _ => return None,
+    }
+    let Instr::Add { dst: bd, a: ba, b: bb } = code.get(cur).copied()? else {
+        return None;
+    };
+    if bd != base || !((ba == base && bb == cols) || (bb == base && ba == cols)) {
+        return None;
+    }
+    cur += 1;
+    if let Some(Instr::Move { dst: b_tmp, src: bs }) = code.get(cur).copied() {
+        if bs == base && b_tmp != base && b_tmp != row && b_tmp != rows && b_tmp != cols && Some(b_tmp) != x_off {
+            push_temp(b_tmp);
+            cur += 1;
+        }
+    }
+    let Instr::Jump { target: j_out } = code.get(cur).copied()? else {
+        return None;
+    };
+    if j_out as usize != ip || cur != loop_end {
+        return None;
+    }
+
+    // Only expected internal branch targets may be jump targets inside `ip+1..=loop_end`.
+    let allowed = &allowed_targets[..n_targets];
+    for j in (ip + 1)..=loop_end {
+        if plan.jump_targets.contains(&j) && !allowed.contains(&j) {
+            return None;
+        }
+    }
+
+    // Live numeric regs must have XMM homes, unaliased mutables (`row`, `base`), no write-through.
+    let row_h = match plan.reg_home.get(&row)? {
+        Home::Xmm(h) => *h,
+        _ => return None,
+    };
+    let rows_h = match plan.reg_home.get(&rows)? {
+        Home::Xmm(h) => *h,
+        _ => return None,
+    };
+    let cols_h = match plan.reg_home.get(&cols)? {
+        Home::Xmm(h) => *h,
+        _ => return None,
+    };
+    let base_h = match plan.reg_home.get(&base)? {
+        Home::Xmm(h) => *h,
+        _ => return None,
+    };
+    if row == rows
+        || row == base
+        || base == rows
+        || row == cols
+        || base == cols
+        || row_h == rows_h
+        || row_h == base_h
+        || base_h == rows_h
+        || row_h == cols_h
+        || base_h == cols_h
+        || plan.write_through.contains(&row)
+        || plan.write_through.contains(&base)
+        || plan.split_recvs.contains(&row)
+        || plan.split_recvs.contains(&base)
+    {
+        return None;
+    }
+    if let Some(xo) = x_off {
+        let xh_o = match plan.reg_home.get(&xo)? {
+            Home::Xmm(h) => *h,
+            _ => return None,
+        };
+        if xo == row || xo == base || xh_o == row_h || xh_o == base_h {
+            return None;
+        }
+    }
+
+    let temp_slice = &temps[..ntemps];
+    for &t in temp_slice {
+        if t == row
+            || t == rows
+            || t == cols
+            || t == base
+            || Some(t) == x_off
+            || plan.split_recvs.contains(&t)
+            || !reg_dead_at(proto, exit_ip, t)
+        {
+            return None;
+        }
+    }
+
+    Some(TaGemvLoop {
+        row,
+        rows,
+        cols,
+        base,
+        x_off,
+        values_pin,
+        input_pin,
+        out_pin,
+        bias_pin,
+        exit_target,
+    })
+}
+
+/// Emit a pure-prefix, 100% bit-exact GEMV dispatch to [`jit_ta_gemv_f32`]
+/// (8-row × 4-col transposed AVX / 4-row SSE2). Saves/restores volatile
+/// `xmm2..xmm5` and `r8..r11` (`BOOL_GPRS`) across the single Win64 call.
+fn emit_ta_gemv_loop_prefix(
+    ops: &mut crate::codegen::X64Asm,
+    m: &TaGemvLoop,
+    plan: &RegionPlan,
+    int_proven: &rustc_hash::FxHashSet<u16>,
+    ta_base: i32,
+    after_loop: dynasmrt::DynamicLabel,
+) {
+    let row_h = xh(plan, m.row);
+    let rows_h = xh(plan, m.rows);
+    let cols_h = xh(plan, m.cols);
+    let base_h = xh(plan, m.base);
+    let values_off = ta_base + 32 * m.values_pin as i32;
+    let input_off = ta_base + 32 * m.input_pin as i32;
+    let out_off = ta_base + 32 * m.out_pin as i32;
+    let fallback = ops.new_dynamic_label();
+
+    // 1. Empty-trip check: if !(row < rows) (including NaN), exit directly.
+    dynasm!(ops
+        ; ucomisd Rx(row_h), Rx(rows_h)
+        ; jae => after_loop
+        ; jp => after_loop
+    );
+    let emit_u30 = |ops: &mut crate::codegen::X64Asm, reg: u16, h: u8, slot: i32| {
+        dynasm!(ops
+            ; cvttsd2si rax, Rx(h)
+            ; cmp rax, 0x3FFF_FFFFi32
+            ; ja => fallback
+        );
+        if !int_proven.contains(&reg) {
+            dynasm!(ops
+                ; cvtsi2sd xmm0, rax
+                ; ucomisd xmm0, Rx(h)
+                ; jne => fallback
+                ; jp => fallback
+            );
+        }
+        dynasm!(ops ; mov DWORD [rsp + slot], eax);
+    };
+    // Scratch `[rsp+0..24]`: [0]=row, [4]=rows, [8]=cols, [12]=base, [16]=x_off, [20]=end_base
+    emit_u30(ops, m.row, row_h, 0);
+    emit_u30(ops, m.rows, rows_h, 4);
+    emit_u30(ops, m.cols, cols_h, 8);
+    emit_u30(ops, m.base, base_h, 12);
+    match m.x_off {
+        Some(xo) => emit_u30(ops, xo, xh(plan, xo), 16),
+        None => dynasm!(ops ; mov DWORD [rsp + 16], 0),
+    }
+
+    // 2. Hoisted bounds & overflow checks:
+    //    n_rows = rows - row > 0; end_base = base + n_rows * cols <= min(2^30-1, values_len);
+    //    x_off + cols <= input_len; rows <= out_len; rows <= bias_len (if bias_pin).
+    dynasm!(ops
+        ; mov eax, DWORD [rsp + 4]        // rows
+        ; cmp rax, [rsp + out_off + 16]
+        ; ja => fallback
+        ; mov ecx, DWORD [rsp + 0]        // row
+        ; sub eax, ecx                    // n_rows (> 0)
+        ; mov ecx, DWORD [rsp + 8]        // cols
+        ; imul rax, rcx                   // n_rows * cols (64-bit)
+        ; mov ecx, DWORD [rsp + 12]       // base
+        ; add rax, rcx                    // end_base
+        ; mov rdx, 0x3FFF_FFFFi32
+        ; cmp rax, rdx
+        ; ja => fallback
+        ; cmp rax, [rsp + values_off + 16]
+        ; ja => fallback
+        ; mov DWORD [rsp + 20], eax       // save end_base
+        ; mov eax, DWORD [rsp + 16]       // x_off
+        ; mov ecx, DWORD [rsp + 8]        // cols
+        ; add rax, rcx
+        ; cmp rax, [rsp + input_off + 16]
+        ; ja => fallback
+    );
+    if let Some((bp, _)) = m.bias_pin {
+        let bias_off = ta_base + 32 * bp as i32;
+        dynasm!(ops
+            ; mov eax, DWORD [rsp + 4]    // rows
+            ; cmp rax, [rsp + bias_off + 16]
+            ; ja => fallback
+        );
+    }
+
+    // 3. Allocate 192-byte (16B-aligned) Win64 call frame:
+    //    [0..32]    Win64 shadow
+    //    [32..88]   TaGemvArgs
+    //    [96..160]  xmm2..xmm5 save (movdqu)
+    //    [160..192] r8..r11 save (BOOL_GPRS)
+    const CF: i32 = 192;
+    dynasm!(ops
+        ; sub rsp, CF
+        ; movdqu [rsp + 96], xmm2
+        ; movdqu [rsp + 112], xmm3
+        ; movdqu [rsp + 128], xmm4
+        ; movdqu [rsp + 144], xmm5
+        ; mov [rsp + 160], r8
+        ; mov [rsp + 168], r9
+        ; mov [rsp + 176], r10
+        ; mov [rsp + 184], r11
+        // w_ptr = values_ptr + base * 4
+        ; mov eax, DWORD [rsp + CF + 12]
+        ; mov rdx, [rsp + CF + values_off + 8]
+        ; lea rdx, [rdx + rax * 4]
+        ; mov [rsp + 32], rdx
+        // x_ptr = input_ptr + x_off * 4
+        ; mov eax, DWORD [rsp + CF + 16]
+        ; mov rdx, [rsp + CF + input_off + 8]
+        ; lea rdx, [rdx + rax * 4]
+        ; mov [rsp + 40], rdx
+        // out_ptr = out_ptr + row * 4
+        ; mov eax, DWORD [rsp + CF + 0]
+        ; mov rdx, [rsp + CF + out_off + 8]
+        ; lea rdx, [rdx + rax * 4]
+        ; mov [rsp + 48], rdx
+    );
+    match m.bias_pin {
+        None => {
+            dynasm!(ops
+                ; mov QWORD [rsp + 56], 0
+                ; mov DWORD [rsp + 80], 0
+            );
+        }
+        Some((bp, bk)) => {
+            let bias_off = ta_base + 32 * bp as i32;
+            dynasm!(ops
+                ; mov eax, DWORD [rsp + CF + 0]
+                ; mov rdx, [rsp + CF + bias_off + 8]
+            );
+            if bk == 7 {
+                dynasm!(ops ; lea rdx, [rdx + rax * 4]);
+            } else {
+                dynasm!(ops ; lea rdx, [rdx + rax * 8]);
+            }
+            dynasm!(ops
+                ; mov [rsp + 56], rdx
+                ; mov DWORD [rsp + 80], bk as i32
+            );
+        }
+    }
+    dynasm!(ops
+        // n_rows = rows - row, cols = cols
+        ; mov eax, DWORD [rsp + CF + 4]
+        ; sub eax, DWORD [rsp + CF + 0]
+        ; mov [rsp + 64], rax
+        ; mov eax, DWORD [rsp + CF + 8]
+        ; mov [rsp + 72], rax
+        // Call `jit_ta_gemv_f32(&args)`
+        ; lea rcx, [rsp + 32]
+        ; mov rax, QWORD jit_ta_gemv_f32 as *const () as usize as i64
+        ; call rax
+        // Restore volatile registers and frame.
+        ; mov r11, [rsp + 184]
+        ; mov r10, [rsp + 176]
+        ; mov r9, [rsp + 168]
+        ; mov r8, [rsp + 160]
+        ; movdqu xmm5, [rsp + 144]
+        ; movdqu xmm4, [rsp + 128]
+        ; movdqu xmm3, [rsp + 112]
+        ; movdqu xmm2, [rsp + 96]
+        ; add rsp, CF
+        ; test rax, rax
+        ; jz => fallback
+        ; movaps Rx(row_h), Rx(rows_h)
+        ; mov eax, DWORD [rsp + 20]
+        ; cvtsi2sd Rx(base_h), rax
+        ; jmp => after_loop
+        ; => fallback
+    );
+}
+
 /// Restore only the callee-saved `xmm6..15` homes actually used by this region,
 /// pop the saved gprs, and `ret`.
 fn emit_region_restore_used(
@@ -2608,7 +3470,25 @@ pub(crate) fn compile_region_regalloc(
             && ta_mac_loop_enabled()
             && matches!(proto.code[ip], Instr::JumpIfNotLt { .. })
         {
-            if let Some(mac) = match_ta_mac_loop(proto, ip, e, &plan, ta_plan) {
+            if let Some(gemv) = match_ta_gemv_loop(proto, ip, e, &plan, ta_plan) {
+                let after = region_target(
+                    gemv.exit_target,
+                    start,
+                    end,
+                    &in_region,
+                    &mut exit_stubs,
+                    &mut ops,
+                );
+                emit_ta_gemv_loop_prefix(&mut ops, &gemv, &plan, &int_proven, ta_base, after);
+                if crate::jitlog_enabled() {
+                    eprintln!(
+                        "[jit] DOUBLE region [{start},{end}] ta-gemv prefix at ip={ip}..{}",
+                        gemv.exit_target - 1
+                    );
+                }
+                flag_cmp = None;
+                lc = None;
+            } else if let Some(mac) = match_ta_mac_loop(proto, ip, e, &plan, ta_plan) {
                 let after =
                     region_target(mac.exit_target, start, end, &in_region, &mut exit_stubs, &mut ops);
                 emit_ta_mac_loop_prefix(&mut ops, &mac, &plan, &int_proven, ta_base, after);
