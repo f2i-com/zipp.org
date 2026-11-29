@@ -160,114 +160,131 @@ def inspect_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
 
 
 def summarize_bench_real(raw: dict[str, Any]) -> dict[str, Any]:
-    """Summarize bench/real schema-v2 JSON (cold wall ms & geomean vs Node)."""
-    # bench.py schema-v2 stores `observations`: list of {bench, engine, rep, ms, launch_ms, ...}
-    by_case: dict[str, dict[str, list[float]]] = {}
-    for obs in raw.get("observations", []):
-        b = obs["bench"]
-        eng = obs["engine"]
-        ms = obs.get("ms")
-        if ms is None:
-            continue
-        by_case.setdefault(b, {}).setdefault(eng, []).append(float(ms))
-
+    """Summarize bench/real schema-v2 JSON (cold paired ratios, medians & geomean vs Node)."""
+    summary = raw.get("summary") or {}
+    rows = summary.get("rows") or {}
     cases: dict[str, Any] = {}
-    ratios: list[float] = []
     wins = 0
-    for b in sorted(by_case):
-        engs = by_case[b]
-        if "zipp" not in engs or "node" not in engs:
+    for b in sorted(rows):
+        row = rows[b]
+        med = row.get("median_ms") or {}
+        ratio = row.get("paired_ratio")
+        if ratio is None or "zipp" not in med or "node" not in med:
             continue
-        z_med = statistics.median(engs["zipp"])
-        n_med = statistics.median(engs["node"])
-        r = z_med / n_med if n_med > 0 else float("inf")
-        ratios.append(r)
-        if z_med < n_med:
+        ci95 = row.get("paired_ratio_ci95")
+        adj_ratio = (row.get("metrics") or {}).get("adjusted", {}).get("paired_ratio")
+        win = float(ratio) < 1.0
+        if win:
             wins += 1
         cases[b] = {
-            "zipp_median_ms": round(z_med, 3),
-            "node_median_ms": round(n_med, 3),
-            "ratio_vs_node": round(r, 4),
-            "zipp_wins": z_med < n_med,
+            "zipp_median_ms": round(float(med["zipp"]), 3),
+            "node_median_ms": round(float(med["node"]), 3),
+            "paired_ratio_vs_node": round(float(ratio), 4),
+            "paired_ratio_ci95": [round(float(ci95[0]), 4), round(float(ci95[1]), 4)] if ci95 else None,
+            "adjusted_ratio_vs_node": round(float(adj_ratio), 4) if adj_ratio is not None else None,
+            "zipp_wins": win,
         }
 
-    geomean = 1.0
-    if ratios:
-        prod = 1.0
-        for r in ratios:
-            prod *= r
-        geomean = prod ** (1.0 / len(ratios))
+    geomean = float(summary.get("geomean_paired_ratio") or 1.0)
+    gm_ci = summary.get("geomean_paired_ratio_ci95")
+    adj_gm = (summary.get("metric_geomean_paired_ratio") or {}).get("adjusted")
+    headline_set = (raw.get("row_set_summaries") or {}).get("headline")
     return {
+        "all_correct": bool(raw.get("all_correct", False)),
+        "reps": raw.get("reps"),
         "benchmark_count": len(cases),
         "wins_vs_node": wins,
         "geomean_ratio_vs_node": round(geomean, 4),
+        "geomean_ci95": [round(float(gm_ci[0]), 4), round(float(gm_ci[1]), 4)] if gm_ci else None,
         "speedup_vs_node": round(1.0 / geomean, 3) if geomean > 0 else 0.0,
+        "adjusted_geomean_ratio_vs_node": round(float(adj_gm), 4) if adj_gm is not None else None,
+        "headline_10_geomean_ratio_vs_node": (
+            round(float(headline_set["geomean_paired_ratio"]), 4)
+            if headline_set and headline_set.get("geomean_paired_ratio") is not None
+            else None
+        ),
+        "startup_median_ms": {
+            k: round(float(v), 2) for k, v in (summary.get("startup_median_ms") or {}).items()
+        },
         "cases": cases,
     }
 
 
 def summarize_bench_hostile(raw: dict[str, Any]) -> dict[str, Any]:
-    """Summarize bench/hostile JSON (median wall ms & geomean vs Node)."""
-    by_case: dict[str, dict[str, list[float]]] = {}
-    for obs in raw.get("observations", []):
-        cid = obs.get("case") or obs.get("id") or obs.get("bench")
-        eng = obs["engine"]
-        ms = obs.get("ms") if "ms" in obs else obs.get("wall_ms")
-        if cid is None or ms is None:
-            continue
-        by_case.setdefault(cid, {}).setdefault(eng, []).append(float(ms))
-
+    """Summarize bench/hostile JSON (cold paired ratios, medians & geomean vs Node)."""
+    summary = raw.get("summary") or {}
+    case_summaries = summary.get("case_summaries") or {}
     cases: dict[str, Any] = {}
-    ratios: list[float] = []
     wins = 0
-    for cid in sorted(by_case):
-        engs = by_case[cid]
-        if "zipp" not in engs or "node" not in engs:
+    for cid in sorted(case_summaries):
+        entry = case_summaries[cid]
+        cold = (entry.get("metrics") or {}).get("cold") or {}
+        med = cold.get("median_ms") or {}
+        ratio = cold.get("paired_ratio")
+        if ratio is None or "zipp" not in med or "node" not in med:
             continue
-        z_med = statistics.median(engs["zipp"])
-        n_med = statistics.median(engs["node"])
-        r = z_med / n_med if n_med > 0 else float("inf")
-        ratios.append(r)
-        if z_med < n_med:
+        ci95 = cold.get("paired_ratio_ci95")
+        win = float(ratio) < 1.0
+        if win:
             wins += 1
         cases[cid] = {
-            "zipp_median_ms": round(z_med, 3),
-            "node_median_ms": round(n_med, 3),
-            "ratio_vs_node": round(r, 4),
-            "zipp_wins": z_med < n_med,
+            "category": entry.get("category"),
+            "zipp_median_ms": round(float(med["zipp"]), 3),
+            "node_median_ms": round(float(med["node"]), 3),
+            "paired_ratio_vs_node": round(float(ratio), 4),
+            "paired_ratio_ci95": [round(float(ci95[0]), 4), round(float(ci95[1]), 4)] if ci95 else None,
+            "zipp_wins": win,
         }
 
-    geomean = 1.0
-    if ratios:
-        prod = 1.0
-        for r in ratios:
-            prod *= r
-        geomean = prod ** (1.0 / len(ratios))
+    cold_suite = (summary.get("suite_summaries") or {}).get("cold") or {}
+    overall = cold_suite.get("overall") or {}
+    cat_bal = cold_suite.get("category_balanced") or {}
+    geomean = float(overall.get("geomean_paired_ratio") or 1.0)
+    gm_ci = overall.get("ci95")
+    cb_gm = cat_bal.get("geomean_paired_ratio")
     return {
+        "all_correct": bool(raw.get("all_correct", False)),
+        "reps": raw.get("reps"),
         "benchmark_count": len(cases),
         "wins_vs_node": wins,
         "geomean_ratio_vs_node": round(geomean, 4),
+        "geomean_ci95": [round(float(gm_ci[0]), 4), round(float(gm_ci[1]), 4)] if gm_ci else None,
         "speedup_vs_node": round(1.0 / geomean, 3) if geomean > 0 else 0.0,
+        "category_balanced_geomean_ratio_vs_node": round(float(cb_gm), 4) if cb_gm is not None else None,
         "cases": cases,
     }
 
 
 def summarize_bench_apps(raw: dict[str, Any]) -> dict[str, Any]:
     """Summarize bench/apps JSON per application and engine label."""
-    # bench/apps/bench.py writes either dict with `observations` or `results`
     obs_list = raw.get("observations", raw if isinstance(raw, list) else [])
     grouped: dict[str, dict[str, dict[str, list[float]]]] = {}
+    node_sig: dict[str, tuple[Any, Any, Any]] = {}
     all_match = True
+    # First pass: collect Node reference signatures per app.
+    for obs in obs_list:
+        if obs.get("engine") == "node" and "outLen" in obs:
+            node_sig.setdefault(obs["kind"], (obs.get("outLen"), obs.get("head"), obs.get("tail")))
+
     for obs in obs_list:
         app = obs["kind"]
         eng = obs["engine"]
-        if obs.get("ok") is False or obs.get("match") is False:
-            all_match = False
+        if app in node_sig and "outLen" in obs:
+            sig = (obs.get("outLen"), obs.get("head"), obs.get("tail"))
+            if sig != node_sig[app]:
+                all_match = False
         slot = grouped.setdefault(app, {}).setdefault(eng, {"first": [], "warm": [], "wall": []})
-        for key in ("first", "warm", "wall"):
-            val = obs.get(f"{key}_ms", obs.get(key))
-            if val is not None:
-                slot[key].append(float(val))
+        if "firstMs" in obs and obs["firstMs"] is not None:
+            slot["first"].append(float(obs["firstMs"]))
+        elif "first_ms" in obs and obs["first_ms"] is not None:
+            slot["first"].append(float(obs["first_ms"]))
+        warm_val = obs.get("warm")
+        if isinstance(warm_val, list) and warm_val:
+            slot["warm"].append(float(statistics.median(warm_val)))
+        elif isinstance(warm_val, (int, float)):
+            slot["warm"].append(float(warm_val))
+        if "wall_ms" in obs and obs["wall_ms"] is not None:
+            slot["wall"].append(float(obs["wall_ms"]))
 
     apps_out: dict[str, Any] = {}
     for app in sorted(grouped):
@@ -289,8 +306,38 @@ def summarize_bench_apps(raw: dict[str, Any]) -> dict[str, Any]:
             app_entry[eng] = entry
         apps_out[app] = app_entry
     return {
-        "all_outputs_identical_to_node": all_match,
+        "reps": raw.get("reps"),
+        "iters": raw.get("iters"),
+        "mask": hex(raw["mask"]) if isinstance(raw.get("mask"), int) else raw.get("mask"),
+        "all_outputs_identical_to_node": all_match and bool(apps_out),
         "apps": apps_out,
+    }
+
+
+def summarize_combined_30(real_sum: dict[str, Any], hostile_sum: dict[str, Any]) -> dict[str, Any]:
+    """Combined geomean & win count across bench/real (13) + bench/hostile (17) = 30 cases."""
+    ratios: list[float] = []
+    wins = 0
+    for suite in (real_sum, hostile_sum):
+        for case in (suite.get("cases") or {}).values():
+            r = case.get("paired_ratio_vs_node")
+            if r is not None and r > 0:
+                ratios.append(float(r))
+                if float(r) < 1.0:
+                    wins += 1
+    geomean = 1.0
+    if ratios:
+        prod = 1.0
+        for r in ratios:
+            prod *= r
+        geomean = prod ** (1.0 / len(ratios))
+    return {
+        "benchmark_count": len(ratios),
+        "real_count": real_sum.get("benchmark_count", 0),
+        "hostile_count": hostile_sum.get("benchmark_count", 0),
+        "wins_vs_node": wins,
+        "geomean_ratio_vs_node": round(geomean, 4),
+        "speedup_vs_node": round(1.0 / geomean, 3) if geomean > 0 else 0.0,
     }
 
 
@@ -438,6 +485,7 @@ def main() -> int:
             cwd=REPO_ROOT,
         )
         report["bench_hostile"] = summarize_bench_hostile(json.loads(hostile_json.read_text(encoding="utf-8")))
+        report["combined_30_suites"] = summarize_combined_30(report["bench_real"], report["bench_hostile"])
 
         if zipp_o3 and zipp_o3.is_file():
             hostile_o3_json = tmp_path / "hostile_o3.json"
@@ -462,6 +510,9 @@ def main() -> int:
             report["bench_hostile_o3_pgso"] = summarize_bench_hostile(
                 json.loads(hostile_o3_json.read_text(encoding="utf-8"))
             )
+            report["combined_30_suites_o3_pgso"] = summarize_combined_30(
+                report["bench_real_o3_pgso"], report["bench_hostile_o3_pgso"]
+            )
 
         if apps_dir and (apps_dir / "bench.py").is_file():
             print(f"[4/4] Running bench/apps ({args.reps_apps} interleaved reps)...", flush=True)
@@ -481,10 +532,20 @@ def main() -> int:
             run_capture(cmd, cwd=apps_dir)
             report["bench_apps"] = summarize_bench_apps(json.loads(apps_json.read_text(encoding="utf-8")))
 
+    plugins = report.get("plugins") or []
+    total_plugin_bytes = sum(int(p["size_bytes"]) for p in plugins)
+    report["plugins_summary"] = {
+        "count": len(plugins),
+        "all_zero_vm_duplication": all(bool(p.get("zero_vm_duplication")) for p in plugins),
+        "abi_version": 2,
+        "total_bytes": total_plugin_bytes,
+        "total_mb": round(total_plugin_bytes / (1024 * 1024), 3),
+    }
+
     if args.wasm_report:
         wp = Path(args.wasm_report)
         if wp.is_file():
-            report["wasm"] = json.loads(wp.read_text(encoding="utf-8"))
+            report["wasm"] = json.loads(wp.read_text(encoding="utf-8-sig"))
 
     out_path = (REPO_ROOT / args.out).resolve() if not Path(args.out).is_absolute() else Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
