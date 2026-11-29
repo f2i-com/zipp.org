@@ -5594,6 +5594,20 @@ impl<'p> Vm<'p> {
             // replaced @@iterator (own, subclass, patched
             // prototype) or a patched `next` spreads through the
             // protocol with the method already read.
+            // Direct zero-wrapper drain for `[...str.matchAll(re)]`.
+            if !self.regexp_string_iters.is_empty() {
+                if let Some(res) = self.regexp_string_iter_drain_to_vec(vv) {
+                    let elems = res?;
+                    if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {
+                        if dst_items.is_empty() {
+                            *dst_items = elems;
+                        } else {
+                            dst_items.extend(elems);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             if vv.is_heap() && !self.builtin_iter_fast(vv, false) {
                 let m = self.get_prop(vv, "@@iterator")?;
                 if !self.builtin_iter_pristine(vv, m, false) {
@@ -5653,7 +5667,7 @@ impl<'p> Vm<'p> {
                     // Direct zero-temp-Vec bulk copy for dense hole-free arrays.
                     HeapObj::Array(_) => {
                         if sidx != aidx
-                            && (self.arr_props.is_empty() || !self.arr_props.has(sidx))
+                            && !self.array_elements_overlaid(sidx)
                             && (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
                             && (self.arguments_objs.is_empty() || !self.arguments_objs.has(sidx))
                             && self.heap.array_extend_from_array(aidx, sidx)

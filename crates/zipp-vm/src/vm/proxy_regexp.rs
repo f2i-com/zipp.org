@@ -978,6 +978,13 @@ pub(crate) struct RegexpProtoFastSlots {
     replace_slot: u16,
     search_slot: u16,
     split_slot: u16,
+    exec_bits: u64,
+    test_bits: u64,
+    match_bits: u64,
+    matchall_bits: u64,
+    replace_bits: u64,
+    search_bits: u64,
+    split_bits: u64,
 }
 
 /// `ZIPP_NO_FASTOK_MEMO=1` makes `regexp_matchall_fast_ok_cached` run the
@@ -1552,20 +1559,20 @@ impl<'p> Vm<'p> {
         proto_version: u32,
         proto_shape: u32,
     ) -> Option<RegexpProtoFastSlots> {
-        let pin = |key: &str, accessor: bool, id: u16| -> Option<u16> {
+        let pin = |key: &str, accessor: bool, id: u16| -> Option<(u16, u64)> {
             let i = m.pos(key)?;
             let slot = u16::try_from(i).ok()?;
             let v = m.val_at(i);
             (m.attr_at(i).accessor == accessor && self.regexp_protocol_value_is_intrinsic(v, id))
-                .then_some(slot)
+                .then_some((slot, v.bits()))
         };
-        let exec_slot = pin("exec", false, native::REGEXP_EXEC)?;
-        let test_slot = pin("test", false, native::REGEXP_TEST)?;
-        let match_slot = pin("@@match", false, native::REGEXP_SYM_MATCH)?;
-        let matchall_slot = pin("@@matchAll", false, native::REGEXP_SYM_MATCHALL)?;
-        let replace_slot = pin("@@replace", false, native::REGEXP_SYM_REPLACE)?;
-        let search_slot = pin("@@search", false, native::REGEXP_SYM_SEARCH)?;
-        let split_slot = pin("@@split", false, native::REGEXP_SYM_SPLIT)?;
+        let (exec_slot, exec_bits) = pin("exec", false, native::REGEXP_EXEC)?;
+        let (test_slot, test_bits) = pin("test", false, native::REGEXP_TEST)?;
+        let (match_slot, match_bits) = pin("@@match", false, native::REGEXP_SYM_MATCH)?;
+        let (matchall_slot, matchall_bits) = pin("@@matchAll", false, native::REGEXP_SYM_MATCHALL)?;
+        let (replace_slot, replace_bits) = pin("@@replace", false, native::REGEXP_SYM_REPLACE)?;
+        let (search_slot, search_bits) = pin("@@search", false, native::REGEXP_SYM_SEARCH)?;
+        let (split_slot, split_bits) = pin("@@split", false, native::REGEXP_SYM_SPLIT)?;
         // Accessor slots cannot be overwritten by ordinary `Set`; any structural
         // or descriptor change bumps `proto_version`, invalidating this cache.
         pin("flags", true, native::REGEXP_GET_FLAGS)?;
@@ -1582,6 +1589,13 @@ impl<'p> Vm<'p> {
             replace_slot,
             search_slot,
             split_slot,
+            exec_bits,
+            test_bits,
+            match_bits,
+            matchall_bits,
+            replace_bits,
+            search_bits,
+            split_bits,
         };
         self.regexp_proto_fast_slots.set(Some(slots));
         Some(slots)
@@ -1593,21 +1607,28 @@ impl<'p> Vm<'p> {
     /// the prototype's `exec` / `@@replace` are still the intrinsic natives.
     /// Anything else (a subclass instance, a patched prototype) must run the
     /// full observable @@replace protocol.
+    #[inline]
     pub(crate) fn regexp_replace_fast_ok(&self, re: u32) -> bool {
-        match self.proto_of.get_copied(re) {
-            None => {}
-            Some(p) if p.is_heap() && p.heap_index() == self.regexp_proto => {}
-            _ => return false,
+        let pbits = self.proto_of.raw_bits(re);
+        if pbits != 0 {
+            let p = Value::from_bits(pbits);
+            if !p.is_heap() || p.heap_index() != self.regexp_proto {
+                return false;
+            }
         }
-        if self.arr_props.get(&re).is_some_and(|m| {
-            m.pos("exec").is_some()
-                || m.pos("flags").is_some()
-                || m.pos("@@replace").is_some()
-                || Self::FLAG_ACCESSORS
-                    .iter()
-                    .any(|(name, _)| m.pos(name).is_some())
-        }) {
-            return false;
+        let has_own = !self.arr_props.is_empty() && self.arr_props.has(re);
+        if has_own {
+            if let Some(m) = self.arr_props.get(&re) {
+                if m.pos("exec").is_some()
+                    || m.pos("flags").is_some()
+                    || m.pos("@@replace").is_some()
+                    || Self::FLAG_ACCESSORS
+                        .iter()
+                        .any(|(name, _)| m.pos(name).is_some())
+                {
+                    return false;
+                }
+            }
         }
         // The fast path starts matching at 0 and does not write `lastIndex`
         // back, which is only unobservable for a NON-sticky pattern whose
@@ -1630,9 +1651,10 @@ impl<'p> Vm<'p> {
         // write would leave an observably negative zero behind
         // (`Object.is(rx.lastIndex, -0)`).  A non-global replace never writes
         // lastIndex, so retaining -0 is correct there.
-        if !last_index.is_number()
-            || last_index.as_f64() != 0.0
-            || (global && last_index.as_f64().is_sign_negative())
+        if last_index.bits() != Value::int(0).bits()
+            && (!last_index.is_number()
+                || last_index.as_f64() != 0.0
+                || (global && last_index.as_f64().is_sign_negative()))
         {
             return false;
         }
@@ -1640,7 +1662,7 @@ impl<'p> Vm<'p> {
         // regex. The fast path skips it because `lastIndex` is already 0 — which
         // is unobservable only while the property is writable; on a frozen regex
         // that Set is a TypeError, and the fast path swallowed it.
-        if global && !self.regexp_last_index_writable(re) {
+        if global && has_own && !self.regexp_last_index_writable(re) {
             return false;
         }
         // `@@replace` reads `flags`, `exec`, and `@@replace`; the intrinsic flags
@@ -1652,10 +1674,10 @@ impl<'p> Vm<'p> {
                     let vals = m.vals_slice();
                     if vals
                         .get(c.exec_slot as usize)
-                        .is_some_and(|&v| self.regexp_protocol_value_is_intrinsic(v, native::REGEXP_EXEC))
+                        .is_some_and(|v| v.bits() == c.exec_bits)
                         && vals
                             .get(c.replace_slot as usize)
-                            .is_some_and(|&v| self.regexp_protocol_value_is_intrinsic(v, native::REGEXP_SYM_REPLACE))
+                            .is_some_and(|v| v.bits() == c.replace_bits)
                     {
                         return true;
                     }
@@ -1688,16 +1710,21 @@ impl<'p> Vm<'p> {
     /// `RegExp.prototype` or on a subclass, so the result depended on the call
     /// shape: `"xay".split(re)` ignored the override that
     /// `String.prototype.split.call("xay", re)` honoured.
+    #[inline]
     pub(crate) fn regexp_split_fast_ok(&self, re: u32) -> bool {
-        match self.proto_of.get_copied(re) {
-            None => {}
-            Some(p) if p.is_heap() && p.heap_index() == self.regexp_proto => {}
-            _ => return false,
+        let pbits = self.proto_of.raw_bits(re);
+        if pbits != 0 {
+            let p = Value::from_bits(pbits);
+            if !p.is_heap() || p.heap_index() != self.regexp_proto {
+                return false;
+            }
         }
-        if self
-            .arr_props
-            .get(&re)
-            .is_some_and(|m| m.pos("@@split").is_some())
+        if !self.arr_props.is_empty()
+            && self.arr_props.has(re)
+            && self
+                .arr_props
+                .get(&re)
+                .is_some_and(|m| m.pos("@@split").is_some())
         {
             return false;
         }
@@ -1706,7 +1733,7 @@ impl<'p> Vm<'p> {
                 if let Some(c) = self.regexp_proto_fast_slots_get(m) {
                     if m.vals_slice()
                         .get(c.split_slot as usize)
-                        .is_some_and(|&v| self.regexp_protocol_value_is_intrinsic(v, native::REGEXP_SYM_SPLIT))
+                        .is_some_and(|v| v.bits() == c.split_bits)
                     {
                         return true;
                     }
@@ -2857,6 +2884,56 @@ impl<'p> Vm<'p> {
                 );
                 return Ok(Some(Value::heap(self.heap.alloc_array_settled(elems))));
             }
+            // Deterministic zero-capture ASCII plan (`/\s+/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.).
+            if is_ascii {
+                let plan_spans = match (self.heap.get(re), self.heap.get(s_idx)) {
+                    (HeapObj::RegExp(r), HeapObj::Str(js)) if r.regex.capture_count() == 0 => {
+                        r.core.ascii_plan_cached().map(|plan| {
+                            let hay = js.as_bytes();
+                            let mut spans: Vec<(usize, usize)> = Vec::new();
+                            let mut pos = 0usize;
+                            while pos < hay.len() {
+                                let Some((st, en)) = plan.find_next(hay, pos, false) else {
+                                    break;
+                                };
+                                spans.push((st, en));
+                                pos = en;
+                            }
+                            spans
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(spans) = plan_spans {
+                    self.preflight_native_iteration_work(spans.len() as u64 + 1)?;
+                    if spans.is_empty() {
+                        return Ok(Some(Value::NULL));
+                    }
+                    let count = spans.len();
+                    let last_span = spans[count - 1];
+                    let mut elems: Vec<Value> = if count <= crate::heap::ARR_POOL_MAX_CAP {
+                        self.heap.take_arr_buf(count)
+                    } else {
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(count).map_err(|_| {
+                            Thrown::from_static("RangeError: RegExp match-result allocation failed")
+                        })?;
+                        v
+                    };
+                    for &(st, en) in &spans {
+                        elems.push(self.ascii_slice_value(s_idx, st..en));
+                    }
+                    self.regexp_record_statics_literal(
+                        input,
+                        s_idx,
+                        last_span.0,
+                        last_span.1,
+                        subj_units_fast,
+                        true,
+                    );
+                    return Ok(Some(Value::heap(self.heap.alloc_array_settled(elems))));
+                }
+            }
         }
         let ascii_units = subj_units_fast;
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
@@ -2971,7 +3048,7 @@ impl<'p> Vm<'p> {
                 HeapObj::Str(_) | HeapObj::Cons { .. }
             )
             || !matches!(self.heap.get(re), HeapObj::RegExp(_))
-            || !self.regexp_matchall_fast_ok(re)
+            || !self.regexp_matchall_fast_ok_cached(re)
         {
             return Ok(None);
         }
@@ -2995,6 +3072,105 @@ impl<'p> Vm<'p> {
             HeapObj::Str(js) => (js.is_ascii(), js.as_bytes().len()),
             _ => (false, 0),
         };
+        // Fast non-backtracking ASCII split for pure-literal and `RegExpAsciiPlan`
+        // regexes (e.g. `str.split(/\s+/)`, `str.split(/[?#]/)`, `str.split(/\n{2,}/)`):
+        // zero `regress::Match`, zero `ascii_twin` lookup, pooled array output.
+        if is_ascii {
+            let fast_spans: Option<(Vec<(usize, usize)>, bool)> =
+                match (self.heap.get(re), self.heap.get(s_idx)) {
+                    (HeapObj::RegExp(r), HeapObj::Str(js)) if r.regex.capture_count() == 0 => {
+                        let hay = js.as_bytes();
+                        if let Some(lit) = r.core.pure_literal_finder() {
+                            if ascii_units == 0 {
+                                Some((Vec::new(), false))
+                            } else {
+                                let nlen = lit.finder.needle().len();
+                                let mut spans = Vec::new();
+                                let mut p = 0usize;
+                                let mut hit_lim = false;
+                                while p < ascii_units {
+                                    let Some(rel) = lit.finder.find(&hay[p..]) else {
+                                        break;
+                                    };
+                                    let st = p + rel;
+                                    let en = st + nlen;
+                                    spans.push((st, en));
+                                    if spans.len() as u64 == lim {
+                                        hit_lim = true;
+                                        break;
+                                    }
+                                    p = en;
+                                }
+                                Some((spans, hit_lim))
+                            }
+                        } else if let Some(plan) = r.core.ascii_plan_cached() {
+                            if ascii_units == 0 {
+                                Some((Vec::new(), false))
+                            } else {
+                                let mut spans = Vec::new();
+                                let mut p = 0usize;
+                                let mut hit_lim = false;
+                                while p < ascii_units {
+                                    let Some((st, en)) = plan.find_next(hay, p, false) else {
+                                        break;
+                                    };
+                                    spans.push((st, en));
+                                    if spans.len() as u64 == lim {
+                                        hit_lim = true;
+                                        break;
+                                    }
+                                    p = en;
+                                }
+                                Some((spans, hit_lim))
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+            if let Some((spans, hit_lim)) = fast_spans {
+                self.preflight_native_iteration_work(spans.len() as u64 + 1)?;
+                let est = if spans.is_empty() {
+                    1
+                } else if hit_lim {
+                    spans.len()
+                } else {
+                    spans.len() + 1
+                };
+                let mut a: Vec<Value> = if est <= crate::heap::ARR_POOL_MAX_CAP {
+                    self.heap.take_arr_buf(est)
+                } else {
+                    Vec::with_capacity(est.min(4096))
+                };
+                if spans.is_empty() {
+                    a.push(input);
+                } else {
+                    let mut p = 0usize;
+                    for &(st, en) in &spans {
+                        let piece = self.ascii_slice_value(s_idx, p..st);
+                        a.push(piece);
+                        p = en;
+                    }
+                    if !hit_lim {
+                        let tail = self.ascii_slice_value(s_idx, p..ascii_units);
+                        a.push(tail);
+                    }
+                    if ascii_units <= u32::MAX as usize {
+                        let last_span = spans[spans.len() - 1];
+                        self.regexp_record_statics_literal(
+                            input,
+                            s_idx,
+                            last_span.0,
+                            last_span.1,
+                            ascii_units,
+                            true,
+                        );
+                    }
+                }
+                return Ok(Some(Value::heap(self.heap.alloc_array_settled(a))));
+            }
+        }
         let mut found: Vec<regress::Match> = Vec::new();
         let u16s: Vec<u16> = if is_ascii {
             self.ensure_regexp_ascii_twin_deferred(re, ascii_units);
@@ -3583,21 +3759,22 @@ impl<'p> Vm<'p> {
                 (HeapObj::RegExp(re), HeapObj::Str(js))
                     if js.is_wellformed() && js.units() <= u32::MAX as usize =>
                 {
-                    re.core.pure_literal_finder().map(|lit| {
+                    if let Some(lit) = re.core.pure_literal_finder() {
                         let hay = js.as_bytes();
                         let subj_units = js.units();
-                        if stateful && start > subj_units {
-                            return None;
-                        }
-                        let byte_start = if stateful { start } else { 0 };
-                        let found_byte = if sticky {
-                            hay[byte_start..]
-                                .starts_with(lit.finder.needle())
-                                .then_some(byte_start)
+                        let found_byte = if stateful && start > subj_units {
+                            None
                         } else {
-                            lit.finder.find(&hay[byte_start..]).map(|rel| byte_start + rel)
+                            let byte_start = if stateful { start } else { 0 };
+                            if sticky {
+                                hay[byte_start..]
+                                    .starts_with(lit.finder.needle())
+                                    .then_some(byte_start)
+                            } else {
+                                lit.finder.find(&hay[byte_start..]).map(|rel| byte_start + rel)
+                            }
                         };
-                        found_byte.map(|byte_pos| {
+                        Some(found_byte.map(|byte_pos| {
                             let mstart = if is_ascii {
                                 byte_pos
                             } else {
@@ -3610,8 +3787,21 @@ impl<'p> Vm<'p> {
                                 byte_pos,
                                 byte_pos + lit.finder.needle().len(),
                             )
+                        }))
+                    } else if is_ascii && re.regex.capture_count() == 0 {
+                        re.core.ascii_plan_cached().map(|plan| {
+                            let hay = js.as_bytes();
+                            let subj_units = hay.len();
+                            if stateful && start > subj_units {
+                                return None;
+                            }
+                            let byte_start = if stateful { start } else { 0 };
+                            plan.find_next(hay, byte_start, sticky)
+                                .map(|(st, en)| (st, en, subj_units, st, en))
                         })
-                    })
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -4959,36 +5149,38 @@ impl<'p> Vm<'p> {
     /// silently reinstate the bug this guard exists to prevent. The uncached form is
     /// affordable — B68's ablation put the near-identical `regexp_exec_fast_ok` at ~7% of
     /// the call, while the generic path this skips is the bulk of it.
+    #[inline]
     pub(crate) fn regexp_method_is_intrinsic(&self, re: u32, name: &str, want: u16) -> bool {
-        match self.proto_of.get_copied(re) {
-            None => {}
-            Some(p) if p.is_heap() && p.heap_index() == self.regexp_proto => {}
-            _ => return false,
+        let pbits = self.proto_of.raw_bits(re);
+        if pbits != 0 {
+            let p = Value::from_bits(pbits);
+            if !p.is_heap() || p.heap_index() != self.regexp_proto {
+                return false;
+            }
         }
-        if self
-            .arr_props
-            .get(&re)
-            .is_some_and(|m| m.pos(name).is_some())
+        if !self.arr_props.is_empty()
+            && self.arr_props.has(re)
+            && self.arr_props.get(&re).is_some_and(|m| m.pos(name).is_some())
         {
             return false;
         }
         match self.heap.get(self.regexp_proto) {
             HeapObj::Object(m) => {
                 if let Some(c) = self.regexp_proto_fast_slots_get(m) {
-                    let cached_slot = match want {
-                        native::REGEXP_EXEC => Some(c.exec_slot),
-                        native::REGEXP_TEST => Some(c.test_slot),
-                        native::REGEXP_SYM_MATCH => Some(c.match_slot),
-                        native::REGEXP_SYM_MATCHALL => Some(c.matchall_slot),
-                        native::REGEXP_SYM_REPLACE => Some(c.replace_slot),
-                        native::REGEXP_SYM_SEARCH => Some(c.search_slot),
-                        native::REGEXP_SYM_SPLIT => Some(c.split_slot),
+                    let cached = match want {
+                        native::REGEXP_EXEC => Some((c.exec_slot, c.exec_bits)),
+                        native::REGEXP_TEST => Some((c.test_slot, c.test_bits)),
+                        native::REGEXP_SYM_MATCH => Some((c.match_slot, c.match_bits)),
+                        native::REGEXP_SYM_MATCHALL => Some((c.matchall_slot, c.matchall_bits)),
+                        native::REGEXP_SYM_REPLACE => Some((c.replace_slot, c.replace_bits)),
+                        native::REGEXP_SYM_SEARCH => Some((c.search_slot, c.search_bits)),
+                        native::REGEXP_SYM_SPLIT => Some((c.split_slot, c.split_bits)),
                         _ => None,
                     };
-                    if let Some(slot) = cached_slot {
+                    if let Some((slot, want_bits)) = cached {
                         if m.vals_slice()
                             .get(slot as usize)
-                            .is_some_and(|&v| self.regexp_protocol_value_is_intrinsic(v, want))
+                            .is_some_and(|v| v.bits() == want_bits)
                         {
                             return true;
                         }
@@ -5000,16 +5192,18 @@ impl<'p> Vm<'p> {
         }
     }
 
+    #[inline]
     pub(crate) fn regexp_exec_fast_ok(&self, re: u32) -> bool {
-        match self.proto_of.get_copied(re) {
-            None => {}
-            Some(p) if p.is_heap() && p.heap_index() == self.regexp_proto => {}
-            _ => return false,
+        let pbits = self.proto_of.raw_bits(re);
+        if pbits != 0 {
+            let p = Value::from_bits(pbits);
+            if !p.is_heap() || p.heap_index() != self.regexp_proto {
+                return false;
+            }
         }
-        if self
-            .arr_props
-            .get(&re)
-            .is_some_and(|m| m.pos("exec").is_some())
+        if !self.arr_props.is_empty()
+            && self.arr_props.has(re)
+            && self.arr_props.get(&re).is_some_and(|m| m.pos("exec").is_some())
         {
             return false;
         }
@@ -5018,7 +5212,7 @@ impl<'p> Vm<'p> {
                 if let Some(c) = self.regexp_proto_fast_slots_get(m) {
                     if m.vals_slice()
                         .get(c.exec_slot as usize)
-                        .is_some_and(|&v| self.regexp_protocol_value_is_intrinsic(v, native::REGEXP_EXEC))
+                        .is_some_and(|v| v.bits() == c.exec_bits)
                     {
                         return true;
                     }
@@ -5595,6 +5789,49 @@ impl<'p> Vm<'p> {
             Some(v) => v == Value::NULL,
         };
         iter_root_proto_ok && obj_proto_ok
+    }
+
+    /// Direct drain of a pristine `RegExpStringIterator` (`[...s.matchAll(re)]`
+    /// and `Array.from(s.matchAll(re))`) without allocating `{ value, done }`
+    /// wrapper objects or going through `get_prop("@@iterator")` / `call_native`.
+    /// Returns `None` with zero side effects if `it` is not a pristine
+    /// `RegExpStringIterator` (`@@iterator === ITER_SELF` and `next === ITER_NEXT`).
+    pub(crate) fn regexp_string_iter_drain_to_vec(
+        &mut self,
+        it: Value,
+    ) -> Option<Result<Vec<Value>, Thrown>> {
+        if self.regexp_string_iters.is_empty() || !it.is_heap() {
+            return None;
+        }
+        let it_idx = it.heap_index();
+        if !self.regexp_string_iters.contains_key(&it_idx) {
+            return None;
+        }
+        self.regexp_string_iter_intrinsic_method(it, "@@iterator", crate::vm::native::ITER_SELF)?;
+        self.regexp_string_iter_intrinsic_method(it, "next", crate::vm::native::ITER_NEXT)?;
+        let root_base = self.host_result_roots.len();
+        self.host_result_roots.push(it);
+        let mut out: Vec<Value> = Vec::new();
+        loop {
+            let Some(step) = self.regexp_string_iter_step(it_idx) else {
+                break;
+            };
+            match step {
+                Ok((val, done)) => {
+                    if done {
+                        break;
+                    }
+                    self.host_result_roots.push(val);
+                    out.push(val);
+                }
+                Err(e) => {
+                    self.host_result_roots.truncate(root_base);
+                    return Some(Err(e));
+                }
+            }
+        }
+        self.host_result_roots.truncate(root_base);
+        Some(Ok(out))
     }
 
     /// Pure guard for the source `GetIterator` at the exact scalar outer-loop
@@ -7201,6 +7438,7 @@ impl<'p> Vm<'p> {
             HeapObj::Str(js) => js.as_bytes().len(),
             _ => 0,
         };
+        #[cfg(feature = "safe-sandbox")]
         self.ensure_regexp_ascii_twin_deferred(re, subj_len_hint);
         #[cfg(feature = "safe-sandbox")]
         let matches: Vec<regress::Match> = {
@@ -7274,20 +7512,34 @@ impl<'p> Vm<'p> {
                             _ => (false, true, true),
                         };
                     if !repl_has_named {
-                        // Fast SIMD `memmem::Finder` path for pure-literal regexes:
-                        // skips `regress::classicalbacktrack` completely and takes a
-                        // pooled byte buffer only when at least one match is found.
-                        let lit_first = match (self.heap.get(s_idx), self.heap.get(re)) {
-                            (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
-                                r.core.pure_literal_finder().map(|lit| {
+                        // Fast non-backtracking path for pure-literal (`memmem::Finder`)
+                        // AND deterministic zero-capture `RegExpAsciiPlan` regexes
+                        // (`/\s+/g`, `/^\s+|\s+$/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.):
+                        // skips `regress::classicalbacktrack` and `ascii_twin` completely
+                        // and takes a pooled byte buffer only when at least one match exists.
+                        let fast_first: Option<(bool, Option<(usize, usize)>)> =
+                            match (self.heap.get(s_idx), self.heap.get(re)) {
+                                (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
                                     let subj_b = sj.as_bytes();
-                                    lit.finder.find(subj_b).map(|st| (st, st + lit.finder.needle().len()))
-                                })
-                            }
-                            _ => None,
-                        };
-                        if let Some(lit_found) = lit_first {
-                            let Some((first_st, first_en)) = lit_found else {
+                                    if let Some(lit) = r.core.pure_literal_finder() {
+                                        Some((
+                                            true,
+                                            lit.finder
+                                                .find(subj_b)
+                                                .map(|st| (st, st + lit.finder.needle().len())),
+                                        ))
+                                    } else if r.regex.capture_count() == 0 {
+                                        r.core
+                                            .ascii_plan_cached()
+                                            .map(|plan| (false, plan.find_next(subj_b, 0, false)))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                        if let Some((is_lit, fast_found)) = fast_first {
+                            let Some((first_st, first_en)) = fast_found else {
                                 return Ok(Value::heap(s_idx));
                             };
                             let want = subj_len_hint.saturating_add(16);
@@ -7301,8 +7553,6 @@ impl<'p> Vm<'p> {
                             ) {
                                 let subj_b = sj.as_bytes();
                                 let repl_bytes = rj.as_bytes();
-                                let lit = r.core.pure_literal_finder().expect("just matched");
-                                let nlen = lit.finder.needle().len();
                                 let mut last = 0usize;
                                 let push_slice = |out: &mut Vec<u8>, sl: &[u8], ascii: bool| -> bool {
                                     if sl.is_empty() {
@@ -7372,16 +7622,32 @@ impl<'p> Vm<'p> {
                                     overflow = true;
                                 } else if global && first_en < subj_b.len() {
                                     let mut base = first_en;
-                                    while let Some(rel) = lit.finder.find(&subj_b[base..]) {
-                                        let st = base + rel;
-                                        let en = st + nlen;
-                                        if !handle_span(st, en) {
-                                            overflow = true;
-                                            break;
+                                    if is_lit {
+                                        let lit = r.core.pure_literal_finder().expect("just matched");
+                                        let nlen = lit.finder.needle().len();
+                                        while let Some(rel) = lit.finder.find(&subj_b[base..]) {
+                                            let st = base + rel;
+                                            let en = st + nlen;
+                                            if !handle_span(st, en) {
+                                                overflow = true;
+                                                break;
+                                            }
+                                            base = en;
+                                            if base >= subj_b.len() {
+                                                break;
+                                            }
                                         }
-                                        base = en;
-                                        if base >= subj_b.len() {
-                                            break;
+                                    } else {
+                                        let plan = r.core.ascii_plan_cached().expect("just matched");
+                                        while let Some((st, en)) = plan.find_next(subj_b, base, false) {
+                                            if !handle_span(st, en) {
+                                                overflow = true;
+                                                break;
+                                            }
+                                            base = en;
+                                            if base >= subj_b.len() {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -7430,6 +7696,7 @@ impl<'p> Vm<'p> {
                                 self.heap.alloc_str_settled(crate::heap::JsStr::from_wtf8(out)),
                             ));
                         }
+                        self.ensure_regexp_ascii_twin_deferred(re, subj_len_hint);
                         // Zero-capture literal-replacement fast path: uses
                         // `find_first_ascii_range` (`AsciiFast` / `MultiLiteral` /
                         // fused `rxjit`) with zero `Match` allocation and zero
@@ -7769,6 +8036,7 @@ impl<'p> Vm<'p> {
                     }
                 }
             } else if self.is_callable(repl) {
+                self.ensure_regexp_ascii_twin_deferred(re, subj_len_hint);
                 // Fast path for functional replacers on ASCII subjects:
                 // - 0 matches: return subject immediately with zero allocations.
                 // - 1 match: keep `first` on the stack (no `Vec<regress::Match>`).
@@ -7965,6 +8233,7 @@ impl<'p> Vm<'p> {
         }
         #[cfg(not(feature = "safe-sandbox"))]
         let matches: Vec<regress::Match> = {
+            self.ensure_regexp_ascii_twin_deferred(re, subj_len_hint);
             let subj: &str = match self.heap.get(s_idx) {
                 HeapObj::Str(js) => js.as_str_wf(),
                 _ => "",

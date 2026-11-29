@@ -1446,6 +1446,87 @@ impl<'p> Vm<'p> {
         if self.array_species_is_default(original) {
             return Ok(None);
         }
+        // Fast path for clean 1-hop ctor-less `class Sub extends Array {}`
+        // subclasses (e.g. DOM `NodeList`) whose `Sub.prototype.constructor` is
+        // `Sub` and which inherit pristine `%Array%[@@species]`: constructs the
+        // `Array` with `proto_of = Sub.prototype` directly without `get_prop`,
+        // `SPECIES_GET`, or `construct_class`.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if original.is_heap()
+            && len <= u32::MAX as u64
+            && self.obj_realm.is_empty()
+            && self.native_callee_realm.is_none()
+            && self.arr_proto != 0
+            && self.array_ctor != 0
+        {
+            let oidx = original.heap_index();
+            if matches!(self.heap.get(oidx), HeapObj::Array(_))
+                && (self.arr_props.is_empty()
+                    || !self.arr_props.has(oidx)
+                    || self
+                        .arr_props
+                        .get(&oidx)
+                        .is_none_or(|m| m.pos("constructor").is_none()))
+            {
+                let sub_proto_bits = self.proto_of.raw_bits(oidx);
+                if sub_proto_bits != 0 {
+                    let sub_proto = Value::from_bits(sub_proto_bits);
+                    let sub_ci = if sub_proto.is_heap() {
+                        match self.heap.get(sub_proto.heap_index()) {
+                            HeapObj::Object(sp) => sp.pos("constructor").and_then(|slot| {
+                                (!sp.is_accessor_at(slot))
+                                    .then(|| sp.val_at(slot))
+                                    .filter(|v| v.is_heap())
+                                    .map(Value::heap_index)
+                            }),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ci) = sub_ci {
+                        let no_own_species = match self.heap.get(ci) {
+                            HeapObj::Class(c) => {
+                                c.parent == Some(self.array_ctor)
+                                    && c.statics.pos("@@species").is_none()
+                                    && !c.static_getters.iter().any(|(k, _)| k == "@@species")
+                                    && !c.static_setters.iter().any(|(k, _)| k == "@@species")
+                                    && (self.arr_props.is_empty() || !self.arr_props.has(ci))
+                            }
+                            _ => false,
+                        };
+                        if no_own_species && self.array_ctor_species_is_default() {
+                            if let Some((_, entry)) = self.resolve_ctor_chain_cached(ci) {
+                                if entry.kind == 3 && entry.target_val.bits() == sub_proto_bits {
+                                    let aidx = if len == 0 {
+                                        #[cfg(not(feature = "safe-sandbox"))]
+                                        {
+                                            match self.heap.alloc_array_ready(&[]) {
+                                                Some(idx) => idx,
+                                                None => self.heap.alloc_array_settled(Vec::new()),
+                                            }
+                                        }
+                                        #[cfg(feature = "safe-sandbox")]
+                                        {
+                                            self.heap.alloc_array_settled(Vec::new())
+                                        }
+                                    } else if len as usize > crate::vm::MAX_DENSE_ARRAY_LEN {
+                                        let idx = self.heap.alloc_array_settled(Vec::new());
+                                        self.array_js_len.insert(idx, len as u32);
+                                        idx
+                                    } else {
+                                        self.heap
+                                            .alloc_array_settled(vec![Value::HOLE; len as usize])
+                                    };
+                                    self.proto_of.insert(aidx, sub_proto);
+                                    return Ok(Some(Value::heap(aidx)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // ArraySpeciesCreate step 1-2: if IsArray(originalArray) is false, return
         // ArrayCreate(length) — `constructor`/`@@species` are NOT consulted for a
         // non-array receiver (e.g. `Array.prototype.map.call(typedArray | plainObj)`).
@@ -1547,6 +1628,34 @@ impl<'p> Vm<'p> {
         };
         self.species_memo.set((ap_ver, ms as u32, ctor_ver, cs as u32, ctor.val_at(cs).bits()));
         true
+    }
+
+    /// True iff `%Array%[@@species]` is still the intrinsic `SPECIES_GET` accessor
+    /// (reusing `species_memo` so repeated subclass species checks do zero `ObjMap::pos`).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn array_ctor_species_is_default(&self) -> bool {
+        if self.array_ctor == 0 {
+            return false;
+        }
+        let HeapObj::Object(ctor) = self.heap.get(self.array_ctor) else {
+            return false;
+        };
+        let ctor_ver = self.heap.version_of(self.array_ctor);
+        let (_, _, cv, cs, getter) = self.species_memo.get();
+        if cv == ctor_ver && getter != 0 {
+            let cs = cs as usize;
+            let g = Value::from_bits(getter);
+            return ctor.val_get_ref(cs).is_some_and(|v| v.bits() == getter)
+                && ctor.is_accessor_at(cs)
+                && matches!(self.heap.get(g.heap_index()), HeapObj::Native(id) if *id == native::SPECIES_GET);
+        }
+        ctor.pos("@@species").is_some_and(|slot| {
+            let g = ctor.val_at(slot);
+            ctor.attr_at(slot).accessor
+                && g.is_heap()
+                && matches!(self.heap.get(g.heap_index()), HeapObj::Native(id) if *id == native::SPECIES_GET)
+        })
     }
 
     /// Append one concat element at the running index `n`: define it on the

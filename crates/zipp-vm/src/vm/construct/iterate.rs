@@ -1482,8 +1482,12 @@ impl<'p> Vm<'p> {
         // subclassing `Array`) still qualifies when the prototype chain reaches
         // `holder` through plain objects with no `@@iterator` override.
         if slot != 3 {
-            if !self.arr_props.is_empty() && self.arr_props.contains_key(&idx) {
-                return false;
+            if !self.arr_props.is_empty() && self.arr_props.has(idx) {
+                if let Some(m) = self.arr_props.get(&idx) {
+                    if m.pos("@@iterator").is_some() || (slot == 0 && m.overlays_elements()) {
+                        return false;
+                    }
+                }
             }
             if let Some(&first_proto) = self.proto_of.get(&idx) {
                 if !first_proto.is_heap() {
@@ -2604,6 +2608,18 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Direct zero-wrapper drain for `Array.from(str.matchAll(re))`.
+        if !mapping
+            && !custom_ctor
+            && self.obj_realm.is_empty()
+            && self.native_callee_realm.is_none()
+            && !self.regexp_string_iters.is_empty()
+        {
+            if let Some(res) = self.regexp_string_iter_drain_to_vec(src) {
+                let elems = res?;
+                return Ok(Value::heap(self.heap.alloc_array_settled(elems)));
             }
         }
         // usingIterator = GetMethod(items, @@iterator): one observable Get; a

@@ -8703,12 +8703,18 @@ impl Em<'_> {
                 if let Some(oob) = oob_or_str {
                     use crate::vm::host_api::{
                         JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_HOT_FID_OFF,
-                        JIT_HOT_MIRROR_RAW_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
-                        JIT_THIS_MIRROR_RAW_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET,
+                        JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_PROTO_LEN_OFFSET,
+                        JIT_PROTO_RAW_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
+                        JIT_UPVALS_MIRROR_RAW_OFFSET,
                     };
                     let try_str = self.ops.new_dynamic_label();
                     let arr_oob_undef = self.ops.new_dynamic_label();
                     let str_heap_ptr = self.ops.new_dynamic_label();
+                    let not_str = if ta_fill.is_some() {
+                        self.ops.new_dynamic_label()
+                    } else {
+                        lbl
+                    };
                     dynasm!(self.ops
                         ; => oob
                         ; cmp QWORD [r10], 0
@@ -8730,11 +8736,12 @@ impl Em<'_> {
                         ; jmp => done
                         // Pinned flat-ASCII string (`str[i]`): zero-FFI single-char interned lookup.
                         // A non-string / non-array receiver (`fid != FID_MIRROR_STR`) may be a
-                        // TypedArray on first visit, so route to `ta_fill` when present.
+                        // TypedArray on first visit; plain `Object`s (`hot_mirror.vals != 0`)
+                        // skip `ta_fill` and go straight to `lbl`.
                         ; => try_str
                         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
                         ; cmp DWORD [r11 + rcx + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
-                        ; jne => ta_fill.map_or(lbl, |(fill, _)| fill)
+                        ; jne => not_str
                         ; shr rcx, 4
                         ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
                         ; mov r10, [r11 + rcx * 8]
@@ -8764,6 +8771,13 @@ impl Em<'_> {
                         ; mov Rq(d), r10
                         ; jmp => done
                     );
+                    if ta_fill.is_some() {
+                        dynasm!(self.ops
+                            ; => not_str
+                            ; cmp QWORD [r11 + rcx + JIT_HOT_VALS_OFF as i32], 0
+                            ; jne => lbl
+                        );
+                    }
                 }
                 let full = self.ops.new_dynamic_label();
                 let got = self.ops.new_dynamic_label();
@@ -8863,8 +8877,13 @@ impl Em<'_> {
                 // entered from `mirror_entry_split` (or `ta_record_check_split` on receiver
                 // mismatch) with `r10 = &arr_mirror[idx]` and `rax = i >= arr_mirror[idx].len`.
                 // Non-arrays (`[r10] == 0`) route to `ta_fill` when present so TypedArray
-                // loops still populate their stack cache on first visit.
-                let not_arr = ta_fill.map_or(lbl, |(fill, _)| fill);
+                // loops still populate their stack cache on first visit; plain `Object`s
+                // (`hot_mirror.vals != 0`) skip `ta_fill` and go straight to `lbl`.
+                let not_arr = if ta_fill.is_some() {
+                    self.ops.new_dynamic_label()
+                } else {
+                    lbl
+                };
                 let pstub = self.shared.arr_push as i64;
                 let vs = self.vol_save;
                 dynasm!(self.ops
@@ -8904,7 +8923,14 @@ impl Em<'_> {
                 let full = self.ops.new_dynamic_label();
                 let ok = self.ops.new_dynamic_label();
                 if let Some((fill, rec)) = ta_fill {
-                    dynasm!(self.ops ; => fill);
+                    use crate::vm::host_api::{JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF};
+                    dynasm!(self.ops
+                        ; => not_arr
+                        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                        ; cmp QWORD [r11 + rcx + JIT_HOT_VALS_OFF as i32], 0
+                        ; jne => lbl
+                        ; => fill
+                    );
                     self.save_vol();
                     let rv = self.gpr(val, RAX);
                     dynasm!(self.ops ; mov [rsp + 40], Rq(rv));

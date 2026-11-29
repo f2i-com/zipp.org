@@ -45,6 +45,66 @@ impl<'p> Vm<'p> {
             }
     }
 
+    /// Direct fast path for main-realm `String(x)`, `Boolean(x)`, and `Number(x)`
+    /// invoked dynamically via `jit_region_call_impl` (e.g. indirect calls or
+    /// `Call` sites not lowered to `CallGlobalFn`), bypassing `with_argv` +
+    /// `call_value` + `#[cold] call_value_exotic` + `call_ctor_as_function`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn jit_builtin_ctor_call(
+        &mut self,
+        cv: Value,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> Option<u64> {
+        if !cv.is_heap() {
+            return None;
+        }
+        let ci = cv.heap_index();
+        if ci == 0 {
+            return None;
+        }
+        if ci == self.global_fn_intrinsics[crate::bytecode::GlobalFn::String.index()] {
+            if argc == 0 {
+                return Some(Value::heap(crate::heap::INTERN_EMPTY).bits());
+            }
+            let a0 = self.get(base, arg_base);
+            if a0.is_heap() && self.heap.is_str_like(a0.heap_index()) {
+                return Some(a0.bits());
+            }
+            let res = if a0.is_heap()
+                && matches!(self.heap.get(a0.heap_index()), HeapObj::Symbol { .. })
+            {
+                self.symbol_descriptive_value(a0)
+            } else {
+                self.to_str_value(a0)
+            };
+            return Some(match res {
+                Ok(v) => v.bits(),
+                Err(t) => self.jit_thrown_to_sentinel(t),
+            });
+        }
+        if ci == self.global_fn_intrinsics[crate::bytecode::GlobalFn::Boolean.index()] {
+            let b = argc > 0 && self.truthy(self.get(base, arg_base));
+            return Some(Value::bool(b).bits());
+        }
+        if ci == self.global_fn_intrinsics[crate::bytecode::GlobalFn::Number.index()] {
+            if argc == 0 {
+                return Some(Value::int(0).bits());
+            }
+            let a0 = self.get(base, arg_base);
+            if a0.is_int() || a0.is_double() {
+                return Some(a0.bits());
+            }
+            return Some(match self.to_number_coerce(a0) {
+                Ok(n) => Value::num(n).bits(),
+                Err(t) => self.jit_thrown_to_sentinel(t),
+            });
+        }
+        None
+    }
+
     /// The native self-recursive-call implementation behind the `jit_self_call`
     /// FFI trampoline. Runs `self`-recursion natively on a fresh register window
     /// appended to `self.regs`. Returns result Value bits, or
@@ -3792,6 +3852,11 @@ impl<'p> Vm<'p> {
                             // call_value with this=undefined, exactly like the
                             // interpreter's Call op. Everything else deopts.
                             if self.jit_native_like_callee(cv) {
+                                if let Some(bits) =
+                                    self.jit_builtin_ctor_call(cv, base, arg_base, argc)
+                                {
+                                    return bits;
+                                }
                                 // Loose for-of `_step = _iterator()` on a bound
                                 // array-iterator `next`: reuse the step register's
                                 // `{ value, done }` object in place just like the

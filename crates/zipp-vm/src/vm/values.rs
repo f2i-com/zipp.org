@@ -40,10 +40,15 @@ pub(crate) enum PlainGet {
 enum PlainHas {
     /// Found as an own property on the receiver at this slot index.
     Own(usize),
-    /// Found on an ancestor prototype in the chain.
+    /// Found on an ancestor prototype or class member table in the chain.
     Proto,
-    /// Proved absent along the entire plain prototype chain.
+    /// Proved absent along an ordinary (non-class) prototype chain; eligible
+    /// for `keyed_memo_put_absent`.
     Absent,
+    /// Proved absent along a chain that passed through at least one class
+    /// instance; do NOT cache in `keyed_slot_memo` (which does not track
+    /// `class_proto_epoch`).
+    ClassAbsent,
 }
 
 /// `Vm::private_memo`'s size, a power of two. Keyed by callee, a class's
@@ -1987,6 +1992,7 @@ impl<'p> Vm<'p> {
         // every other: a miss through the default chain hashed the key at
         // the receiver, its prototype and %Object.prototype% in turn.
         let mut tag = None;
+        let mut saw_class = false;
         let mut cur = idx;
         for depth in 0..64 {
             if (cur == self.global_this && self.global_this != 0)
@@ -1999,7 +2005,10 @@ impl<'p> Vm<'p> {
             };
             // A shaped level answers from the (shape, key) memo.
             let at = if m.is_indexed() && m.shape() == crate::shape::DICT {
-                m.pos_tagged(key, *tag.get_or_insert_with(|| crate::heap::prop_tag_of(key)))
+                m.pos_tagged(
+                    key,
+                    *tag.get_or_insert_with(|| crate::heap::prop_tag_from_hash(js.seeded_hash())),
+                )
             } else {
                 self.own_pos(m, key)
             };
@@ -2010,14 +2019,38 @@ impl<'p> Vm<'p> {
                     PlainHas::Proto
                 });
             }
-            if m.class.is_some() {
-                return None;
+            if let Some(cidx) = m.class {
+                saw_class = true;
+                let next = match self.class_member_lookup(cur, cidx, key) {
+                    ClassLookup::Method(_) | ClassLookup::Accessor { .. } => {
+                        return Some(PlainHas::Proto);
+                    }
+                    ClassLookup::Live(p) => p,
+                    ClassLookup::Miss => self.class_instance_live_proto(cur, cidx),
+                };
+                if next.is_heap() {
+                    cur = next.heap_index();
+                    continue;
+                }
+                return Some(PlainHas::ClassAbsent);
             }
             cur = match self.proto_of.get_copied(cur) {
                 Some(p) if p.is_heap() => p.heap_index(),
-                Some(_) => return Some(PlainHas::Absent),
+                Some(_) => {
+                    return Some(if saw_class {
+                        PlainHas::ClassAbsent
+                    } else {
+                        PlainHas::Absent
+                    });
+                }
                 None if self.obj_proto != 0 && cur != self.obj_proto => self.obj_proto,
-                None => return Some(PlainHas::Absent),
+                None => {
+                    return Some(if saw_class {
+                        PlainHas::ClassAbsent
+                    } else {
+                        PlainHas::Absent
+                    });
+                }
             };
         }
         None
@@ -2026,7 +2059,7 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     fn plain_string_key_has(&self, idx: u32, key: Value) -> Option<bool> {
         self.plain_string_key_has_detail(idx, key)
-            .map(|r| !matches!(r, PlainHas::Absent))
+            .map(|r| !matches!(r, PlainHas::Absent | PlainHas::ClassAbsent))
     }
 
     /// Plain-object + flat-string `key in obj` with `keyed_slot_memo` lookup
@@ -2053,6 +2086,7 @@ impl<'p> Vm<'p> {
                 self.keyed_memo_put_absent(idx, kidx);
                 false
             }
+            PlainHas::ClassAbsent => false,
         })
     }
 

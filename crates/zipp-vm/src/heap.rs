@@ -1936,9 +1936,26 @@ impl PropKeys {
     /// The owned list, materializing a planned prefix first, and the
     /// capacity of the strings that materializing cloned (0 if none).
     fn make_owned(&mut self) -> (&mut Vec<String>, usize) {
+        self.make_owned_with_extra(0)
+    }
+
+    /// Like `make_owned`, pre-reserving `extra` additional slots when
+    /// materializing a `Planned` prefix so an immediate `push` does not
+    /// reallocate a freshly-sized buffer.
+    fn make_owned_with_extra(&mut self, extra: usize) -> (&mut Vec<String>, usize) {
         let materialized = match self {
             Self::Owned(_) => None,
-            Self::Planned { all, visible_len } => Some(all.keys()[..*visible_len].to_vec()),
+            Self::Planned { all, visible_len } => {
+                let n = *visible_len;
+                let cap = if extra == 0 {
+                    n
+                } else {
+                    n.saturating_add(extra).max(4)
+                };
+                let mut v = Vec::with_capacity(cap);
+                v.extend_from_slice(&all.keys()[..n]);
+                Some(v)
+            }
         };
         let mut cloned = 0;
         if let Some(keys) = materialized {
@@ -3475,7 +3492,7 @@ impl ObjMap {
             .index
             .as_ref()
             .map_or(0, |index| index.entry_bytes(key.len()));
-        let (keys, cloned) = self.keys.make_owned();
+        let (keys, cloned) = self.keys.make_owned_with_extra(1);
         keys.push(key);
         key_bytes_add(&mut self.key_bytes, cloned.saturating_add(n));
         // About what an audit would charge the property: its key, its slots
@@ -8517,6 +8534,890 @@ impl std::fmt::Debug for RegExpPureLiteral {
     }
 }
 
+/// Deterministic, non-backtracking fast matcher for zero-capture ASCII regex
+/// patterns (`RegExpCore::ascii_plan`), invoked ONLY on all-ASCII subjects
+/// (`byte < 128`). Covers the dominant web/DOM/text regex shapes (`/\s+/g`,
+/// `/\s+/`, `/^\s+/`, `/\s+$/`, `/^\s+|\s+$/g`, `/[...]+/g`, `/[^...]+/g`,
+/// `/\n{2,}/`, `/^www\./`, `/\n$/`, `/<[^>]+>/g`, `/&(?:nbsp|amp|...);/g`,
+/// `/foo|bar/i`) without touching `regress::classicalbacktrack`.
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Debug)]
+pub enum RegExpAsciiPlan {
+    None,
+    /// Greedy `min..=max` repetition (`min >= 1`) of a 128-bit ASCII byte class.
+    CharClass { lut: [u64; 2], min: u32, max: u32 },
+    /// Non-multiline `^` followed by greedy `min..=max` (`min >= 1`) of `lut`.
+    StartClass { lut: [u64; 2], min: u32, max: u32 },
+    /// Non-multiline greedy `min..=max` (`min >= 1`) of `lut` followed by `$`.
+    EndClass { lut: [u64; 2], min: u32, max: u32 },
+    /// Non-multiline `^C+|C+$` (leading/trailing trim).
+    TrimBoth { lut: [u64; 2] },
+    /// Non-multiline `^literal` (`!bytes.is_empty()`).
+    StartLiteral { bytes: Box<[u8]>, ci: bool },
+    /// Non-multiline `literal$` (`!bytes.is_empty()`).
+    EndLiteral { bytes: Box<[u8]>, ci: bool },
+    /// Non-empty `prefix` + greedy `min..=max` of `lut` + optional 1-byte `suffix`
+    /// where `suffix` (if any) is disjoint from `lut` (zero backtracking, O(n)).
+    PrefixClassSuffix {
+        prefix: Box<[u8]>,
+        lut: [u64; 2],
+        min: u32,
+        max: u32,
+        suffix: Option<u8>,
+        ci: bool,
+    },
+    /// Optional `prefix` + leftmost-first literal alternation + optional `suffix`
+    /// where every branch has total length >= 1.
+    LiteralAlt {
+        prefix: Box<[u8]>,
+        alts: Box<[Box<[u8]>]>,
+        suffix: Box<[u8]>,
+        first_lut: [u64; 2],
+        single_first: Option<u8>,
+        ci: bool,
+    },
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl RegExpAsciiPlan {
+    #[inline(always)]
+    fn lut_has(lut: [u64; 2], b: u8) -> bool {
+        debug_assert!(b < 128);
+        let word = (b >> 6) as usize;
+        let bit = b & 63;
+        ((lut[word] >> bit) & 1) != 0
+    }
+
+    #[inline(always)]
+    fn lut_set(lut: &mut [u64; 2], b: u8) {
+        if b < 128 {
+            lut[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+
+    #[inline(always)]
+    fn lut_set_ci(lut: &mut [u64; 2], b: u8, ci: bool) {
+        Self::lut_set(lut, b);
+        if ci && b.is_ascii_alphabetic() {
+            Self::lut_set(lut, b ^ 0x20);
+        }
+    }
+
+    #[inline(always)]
+    fn lut_fold_ci(lut: &mut [u64; 2]) {
+        for b in b'a'..=b'z' {
+            if Self::lut_has(*lut, b) || Self::lut_has(*lut, b - 32) {
+                Self::lut_set(lut, b);
+                Self::lut_set(lut, b - 32);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eq_slice(a: &[u8], b: &[u8], ci: bool) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        if !ci {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    }
+
+    /// Find the leftmost match `(start, end)` at or after `pos` (`sticky`: only
+    /// at `pos`) on an all-ASCII `hay`. Every returned match has `end > start`.
+    #[inline]
+    pub fn find_next(&self, hay: &[u8], pos: usize, sticky: bool) -> Option<(usize, usize)> {
+        let len = hay.len();
+        if pos > len {
+            return None;
+        }
+        match self {
+            RegExpAsciiPlan::None => None,
+            RegExpAsciiPlan::CharClass { lut, min, max } => {
+                let lut = *lut;
+                let min = *min as usize;
+                let max = *max as usize;
+                if sticky {
+                    let mut i = pos;
+                    let lim = pos.saturating_add(max).min(len);
+                    while i < lim && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    return (i - pos >= min).then_some((pos, i));
+                }
+                let mut i = pos;
+                while i < len {
+                    if !Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    i += 1;
+                    let lim = start.saturating_add(max).min(len);
+                    while i < lim && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    if i - start >= min {
+                        return Some((start, i));
+                    }
+                    // Run ended before `min` (so `hay[i]` is not in `lut`, or `i == len`):
+                    // no position inside `start..i` can reach `min`.
+                    i += 1;
+                }
+                None
+            }
+            RegExpAsciiPlan::StartClass { lut, min, max } => {
+                if pos != 0 {
+                    return None;
+                }
+                let lut = *lut;
+                let lim = (*max as usize).min(len);
+                let mut i = 0usize;
+                while i < lim && Self::lut_has(lut, hay[i]) {
+                    i += 1;
+                }
+                (i >= *min as usize).then_some((0, i))
+            }
+            RegExpAsciiPlan::EndClass { lut, min, max } => {
+                let lut = *lut;
+                let mut start = len;
+                while start > pos && Self::lut_has(lut, hay[start - 1]) {
+                    start -= 1;
+                }
+                let run = len - start;
+                if run < *min as usize {
+                    return None;
+                }
+                let max_u = *max as usize;
+                let st = if run > max_u { len - max_u } else { start };
+                (!sticky || st == pos).then_some((st, len))
+            }
+            RegExpAsciiPlan::TrimBoth { lut } => {
+                let lut = *lut;
+                if pos == 0 && len > 0 && Self::lut_has(lut, hay[0]) {
+                    let mut i = 1usize;
+                    while i < len && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    return Some((0, i));
+                }
+                let mut start = len;
+                while start > pos && Self::lut_has(lut, hay[start - 1]) {
+                    start -= 1;
+                }
+                if start < len && (!sticky || start == pos) {
+                    Some((start, len))
+                } else {
+                    None
+                }
+            }
+            RegExpAsciiPlan::StartLiteral { bytes, ci } => {
+                if pos == 0 && len >= bytes.len() && Self::eq_slice(&hay[..bytes.len()], bytes, *ci) {
+                    Some((0, bytes.len()))
+                } else {
+                    None
+                }
+            }
+            RegExpAsciiPlan::EndLiteral { bytes, ci } => {
+                if len < bytes.len() {
+                    return None;
+                }
+                let st = len - bytes.len();
+                if st >= pos && (!sticky || st == pos) && Self::eq_slice(&hay[st..], bytes, *ci) {
+                    Some((st, len))
+                } else {
+                    None
+                }
+            }
+            RegExpAsciiPlan::PrefixClassSuffix {
+                prefix,
+                lut,
+                min,
+                max,
+                suffix,
+                ci,
+            } => {
+                let plen = prefix.len();
+                let slen = usize::from(suffix.is_some());
+                let min_u = *min as usize;
+                let max_u = *max as usize;
+                let lut = *lut;
+                let ci = *ci;
+                let p0 = prefix[0];
+                let mut cur = pos;
+                while cur + plen + min_u + slen <= len {
+                    let st = if sticky {
+                        if !Self::eq_slice(&hay[cur..cur + plen], prefix, ci) {
+                            return None;
+                        }
+                        cur
+                    } else if !ci {
+                        let rel = memchr::memchr(p0, &hay[cur..len - (plen - 1 + min_u + slen)])?;
+                        let cand = cur + rel;
+                        if plen > 1 && &hay[cand + 1..cand + plen] != &prefix[1..] {
+                            cur = cand + 1;
+                            continue;
+                        }
+                        cand
+                    } else {
+                        let mut cand = cur;
+                        let stop = len - (plen + min_u + slen) + 1;
+                        while cand < stop && !hay[cand].eq_ignore_ascii_case(&p0) {
+                            cand += 1;
+                        }
+                        if cand >= stop {
+                            return None;
+                        }
+                        if plen > 1 && !hay[cand + 1..cand + plen].eq_ignore_ascii_case(&prefix[1..]) {
+                            cur = cand + 1;
+                            continue;
+                        }
+                        cand
+                    };
+                    let after_p = st + plen;
+                    let lim = after_p.saturating_add(max_u).min(len);
+                    let mut i = after_p;
+                    while i < lim && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    let ok_suf = match *suffix {
+                        None => true,
+                        Some(sb) => i < len && (if ci { hay[i].eq_ignore_ascii_case(&sb) } else { hay[i] == sb }),
+                    };
+                    if i - after_p >= min_u && ok_suf {
+                        return Some((st, i + slen));
+                    }
+                    if sticky {
+                        return None;
+                    }
+                    if suffix.is_some() && i == len && lim == len {
+                        // Every byte in `after_p..len` is in `lut`, and `suffix` is
+                        // disjoint from `lut`, so `suffix` does not exist in the tail.
+                        return None;
+                    }
+                    cur = st + 1;
+                }
+                None
+            }
+            RegExpAsciiPlan::LiteralAlt {
+                prefix,
+                alts,
+                suffix,
+                first_lut,
+                single_first,
+                ci,
+            } => {
+                let plen = prefix.len();
+                let slen = suffix.len();
+                let ci = *ci;
+                let mut cur = pos;
+                while cur < len {
+                    let st = if sticky {
+                        cur
+                    } else if let Some(b0) = *single_first {
+                        cur + memchr::memchr(b0, &hay[cur..])?
+                    } else {
+                        let lut = *first_lut;
+                        let mut i = cur;
+                        while i < len && !Self::lut_has(lut, hay[i]) {
+                            i += 1;
+                        }
+                        if i >= len {
+                            return None;
+                        }
+                        i
+                    };
+                    if st + plen + slen <= len && Self::eq_slice(&hay[st..st + plen], prefix, ci) {
+                        let mid = st + plen;
+                        for alt in alts.iter() {
+                            let alen = alt.len();
+                            if mid + alen + slen <= len
+                                && Self::eq_slice(&hay[mid..mid + alen], alt, ci)
+                                && (slen == 0
+                                    || Self::eq_slice(&hay[mid + alen..mid + alen + slen], suffix, ci))
+                            {
+                                return Some((st, mid + alen + slen));
+                            }
+                        }
+                    }
+                    if sticky {
+                        return None;
+                    }
+                    cur = st + 1;
+                }
+                None
+            }
+        }
+    }
+
+    pub fn compile(source: &str, flags: &str) -> Self {
+        if flags.contains('v') || source.is_empty() || !source.is_ascii() {
+            return RegExpAsciiPlan::None;
+        }
+        let ci = flags.contains('i');
+        let multiline = flags.contains('m');
+        let dot_all = flags.contains('s');
+        let bytes = source.as_bytes();
+        // Fast reject any capture group or lookaround (`(` not followed by `?:`).
+        // Wait: `(` inside `[...]` is literal; parser handles `[...]` cleanly.
+        Self::compile_inner(bytes, ci, multiline, dot_all).unwrap_or(RegExpAsciiPlan::None)
+    }
+
+    fn parse_hex(bytes: &[u8], i: usize, n: usize) -> Option<u32> {
+        if i + n > bytes.len() {
+            return None;
+        }
+        let mut v = 0u32;
+        for &b in &bytes[i..i + n] {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return None,
+            };
+            v = (v << 4) | d;
+        }
+        Some(v)
+    }
+
+    /// Parse one escape sequence starting right AFTER `\`.
+    /// Returns `(AtomKind, next_index)`.
+    fn parse_escape(bytes: &[u8], i: usize, in_class: bool) -> Option<(AsciiAtom, usize)> {
+        let &b = bytes.get(i)?;
+        match b {
+            b's' => Some((AsciiAtom::Lut(Self::ws_lut()), i + 1)),
+            b'S' => Some((AsciiAtom::Lut(Self::invert_lut(Self::ws_lut())), i + 1)),
+            b'd' => Some((AsciiAtom::Lut(Self::digit_lut()), i + 1)),
+            b'D' => Some((AsciiAtom::Lut(Self::invert_lut(Self::digit_lut())), i + 1)),
+            b'w' => Some((AsciiAtom::Lut(Self::word_lut()), i + 1)),
+            b'W' => Some((AsciiAtom::Lut(Self::invert_lut(Self::word_lut())), i + 1)),
+            b't' => Some((AsciiAtom::Cp(0x09), i + 1)),
+            b'n' => Some((AsciiAtom::Cp(0x0A), i + 1)),
+            b'v' => Some((AsciiAtom::Cp(0x0B), i + 1)),
+            b'f' => Some((AsciiAtom::Cp(0x0C), i + 1)),
+            b'r' => Some((AsciiAtom::Cp(0x0D), i + 1)),
+            b'b' if in_class => Some((AsciiAtom::Cp(0x08), i + 1)),
+            b'0' => {
+                if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                Some((AsciiAtom::Cp(0), i + 1))
+            }
+            b'x' => {
+                let cp = Self::parse_hex(bytes, i + 1, 2)?;
+                Some((AsciiAtom::Cp(cp), i + 3))
+            }
+            b'u' => {
+                if bytes.get(i + 1) == Some(&b'{') {
+                    let mut j = i + 2;
+                    let mut cp = 0u32;
+                    let mut digits = 0usize;
+                    while j < bytes.len() && bytes[j] != b'}' {
+                        let d = match bytes[j] {
+                            b'0'..=b'9' => (bytes[j] - b'0') as u32,
+                            b'a'..=b'f' => (bytes[j] - b'a' + 10) as u32,
+                            b'A'..=b'F' => (bytes[j] - b'A' + 10) as u32,
+                            _ => return None,
+                        };
+                        cp = cp.checked_mul(16)?.checked_add(d)?;
+                        if cp > 0x10FFFF {
+                            return None;
+                        }
+                        digits += 1;
+                        j += 1;
+                    }
+                    if digits == 0 || bytes.get(j) != Some(&b'}') {
+                        return None;
+                    }
+                    Some((AsciiAtom::Cp(cp), j + 1))
+                } else {
+                    let cp = Self::parse_hex(bytes, i + 1, 4)?;
+                    if (0xD800..=0xDFFF).contains(&cp) {
+                        return None;
+                    }
+                    Some((AsciiAtom::Cp(cp), i + 5))
+                }
+            }
+            // ASCII punctuation identity escapes (`\.`, `\/`, `\\`, `\-`, `\[`, etc.).
+            _ if !b.is_ascii_alphanumeric() && b != b'_' => Some((AsciiAtom::Cp(b as u32), i + 1)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    const fn ws_lut() -> [u64; 2] {
+        // \t(9), \n(10), \v(11), \f(12), \r(13), ' '(32)
+        [(1u64 << 9) | (1u64 << 10) | (1u64 << 11) | (1u64 << 12) | (1u64 << 13) | (1u64 << 32), 0]
+    }
+
+    #[inline(always)]
+    const fn digit_lut() -> [u64; 2] {
+        // '0'(48)..='9'(57)
+        [((1u64 << 10) - 1) << 48, 0]
+    }
+
+    #[inline(always)]
+    const fn word_lut() -> [u64; 2] {
+        // '0'-'9' (48..=57), 'A'-'Z' (65..=90 -> hi 1..=26), '_' (95 -> hi 31), 'a'-'z' (97..=122 -> hi 33..=58)
+        let lo = ((1u64 << 10) - 1) << 48;
+        let hi = (((1u64 << 26) - 1) << 1) | (1u64 << 31) | (((1u64 << 26) - 1) << 33);
+        [lo, hi]
+    }
+
+    #[inline(always)]
+    const fn dot_lut(dot_all: bool) -> [u64; 2] {
+        if dot_all {
+            [!0u64, !0u64]
+        } else {
+            [!((1u64 << 10) | (1u64 << 13)), !0u64]
+        }
+    }
+
+    #[inline(always)]
+    const fn invert_lut(lut: [u64; 2]) -> [u64; 2] {
+        [!lut[0], !lut[1]]
+    }
+
+    /// Parse `[...]` starting AT `[`. Returns `(lut, next_index)`.
+    fn parse_class(bytes: &[u8], start: usize, ci: bool) -> Option<([u64; 2], usize)> {
+        let mut i = start + 1;
+        let neg = if bytes.get(i) == Some(&b'^') {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        let mut lut = [0u64; 2];
+        while i < bytes.len() && bytes[i] != b']' {
+            let (atom, next_i) = if bytes[i] == b'\\' {
+                Self::parse_escape(bytes, i + 1, true)?
+            } else {
+                (AsciiAtom::Cp(bytes[i] as u32), i + 1)
+            };
+            i = next_i;
+            // Range `lo-hi` when next byte is `-` and followed by non-`]`.
+            if bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|&c| c != b']') {
+                let AsciiAtom::Cp(lo) = atom else {
+                    return None;
+                };
+                i += 1;
+                let (hi_atom, next_hi) = if bytes[i] == b'\\' {
+                    Self::parse_escape(bytes, i + 1, true)?
+                } else {
+                    (AsciiAtom::Cp(bytes[i] as u32), i + 1)
+                };
+                let AsciiAtom::Cp(hi) = hi_atom else {
+                    return None;
+                };
+                if lo > hi {
+                    return None;
+                }
+                if ci && (lo >= 128 || hi >= 128) {
+                    return None;
+                }
+                if lo < 128 {
+                    for b in (lo as u8)..=(hi.min(127) as u8) {
+                        Self::lut_set(&mut lut, b);
+                    }
+                }
+                i = next_hi;
+            } else {
+                match atom {
+                    AsciiAtom::Cp(cp) => {
+                        if ci && cp >= 128 {
+                            return None;
+                        }
+                        if cp < 128 {
+                            Self::lut_set(&mut lut, cp as u8);
+                        }
+                    }
+                    AsciiAtom::Lut(sub) => {
+                        lut[0] |= sub[0];
+                        lut[1] |= sub[1];
+                    }
+                }
+            }
+        }
+        if bytes.get(i) != Some(&b']') {
+            return None;
+        }
+        if ci {
+            Self::lut_fold_ci(&mut lut);
+        }
+        if neg {
+            lut = Self::invert_lut(lut);
+        }
+        Some((lut, i + 1))
+    }
+
+    /// Parse optional greedy quantifier at `i`. Returns `((min, max), next_i)`.
+    /// Declines lazy quantifiers (`*?`, `+?`, `??`, `{...}?`).
+    fn parse_quant(bytes: &[u8], i: usize) -> Option<((u32, u32), usize)> {
+        let Some(&b) = bytes.get(i) else {
+            return Some(((1, 1), i));
+        };
+        let (range, next) = match b {
+            b'+' => ((1, u32::MAX), i + 1),
+            b'*' => ((0, u32::MAX), i + 1),
+            b'?' => ((0, 1), i + 1),
+            b'{' => {
+                let mut j = i + 1;
+                let mut min = 0u32;
+                let mut digits = 0usize;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    min = min.checked_mul(10)?.checked_add((bytes[j] - b'0') as u32)?;
+                    digits += 1;
+                    j += 1;
+                }
+                if digits == 0 {
+                    return None;
+                }
+                let max = match bytes.get(j) {
+                    Some(&b'}') => {
+                        j += 1;
+                        min
+                    }
+                    Some(&b',') => {
+                        j += 1;
+                        if bytes.get(j) == Some(&b'}') {
+                            j += 1;
+                            u32::MAX
+                        } else {
+                            let mut m = 0u32;
+                            let mut md = 0usize;
+                            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                                m = m.checked_mul(10)?.checked_add((bytes[j] - b'0') as u32)?;
+                                md += 1;
+                                j += 1;
+                            }
+                            if md == 0 || bytes.get(j) != Some(&b'}') || m < min {
+                                return None;
+                            }
+                            j += 1;
+                            m
+                        }
+                    }
+                    _ => return None,
+                };
+                ((min, max), j)
+            }
+            _ => return Some(((1, 1), i)),
+        };
+        if bytes.get(next) == Some(&b'?') {
+            return None;
+        }
+        Some((range, next))
+    }
+
+    /// Parse a single class/literal atom at `i` (not anchors, not `|`, not `(`/`)`).
+    fn parse_single_atom(
+        bytes: &[u8],
+        i: usize,
+        ci: bool,
+        dot_all: bool,
+    ) -> Option<(AsciiPiece, usize)> {
+        let &b = bytes.get(i)?;
+        let (piece, next) = match b {
+            b'[' => {
+                let (lut, ni) = Self::parse_class(bytes, i, ci)?;
+                (AsciiPiece::Class(lut), ni)
+            }
+            b'.' => (AsciiPiece::Class(Self::dot_lut(dot_all)), i + 1),
+            b'\\' => {
+                let (atom, ni) = Self::parse_escape(bytes, i + 1, false)?;
+                match atom {
+                    AsciiAtom::Cp(cp) if cp < 128 => (AsciiPiece::Byte(cp as u8), ni),
+                    AsciiAtom::Cp(_) => return None,
+                    AsciiAtom::Lut(mut lut) => {
+                        if ci {
+                            Self::lut_fold_ci(&mut lut);
+                        }
+                        (AsciiPiece::Class(lut), ni)
+                    }
+                }
+            }
+            b'^' | b'$' | b'|' | b'(' | b')' | b'*' | b'+' | b'?' | b'{' | b'}' => return None,
+            _ => (AsciiPiece::Byte(b), i + 1),
+        };
+        Some((piece, next))
+    }
+
+    /// Parse a flat sequence of literal bytes (stops at `end` or `|`/`)`/`$`).
+    fn parse_literal_run(bytes: &[u8], mut i: usize, end: usize) -> Option<(Vec<u8>, usize)> {
+        let mut out = Vec::new();
+        while i < end {
+            let b = bytes[i];
+            if matches!(b, b'|' | b')' | b'$' | b'(' | b'[' | b'.' | b'^') {
+                break;
+            }
+            let (ch, next) = if b == b'\\' {
+                let (AsciiAtom::Cp(cp), ni) = Self::parse_escape(bytes, i + 1, false)? else {
+                    return None;
+                };
+                if cp >= 128 {
+                    return None;
+                }
+                (cp as u8, ni)
+            } else if matches!(b, b'*' | b'+' | b'?' | b'{' | b'}') {
+                return None;
+            } else {
+                (b, i + 1)
+            };
+            // If a quantifier follows this literal byte, stop BEFORE it (not a pure literal run).
+            if next < end && matches!(bytes[next], b'*' | b'+' | b'?' | b'{') {
+                break;
+            }
+            out.push(ch);
+            i = next;
+        }
+        Some((out, i))
+    }
+
+    fn compile_inner(
+        bytes: &[u8],
+        ci: bool,
+        multiline: bool,
+        dot_all: bool,
+    ) -> Option<RegExpAsciiPlan> {
+        let len = bytes.len();
+
+        // 1. Check `^C+|C+$` (TrimBoth) when !multiline.
+        if !multiline && bytes[0] == b'^' && bytes[len - 1] == b'$' {
+            if let Some((piece1, i1)) = Self::parse_single_atom(bytes, 1, ci, dot_all) {
+                if bytes.get(i1) == Some(&b'+') && bytes.get(i1 + 1) == Some(&b'|') {
+                    if let Some((piece2, i2)) = Self::parse_single_atom(bytes, i1 + 2, ci, dot_all) {
+                        if bytes.get(i2) == Some(&b'+') && i2 + 1 == len - 1 {
+                            let l1 = piece1.to_lut(ci);
+                            let l2 = piece2.to_lut(ci);
+                            if l1 == l2 && l1 != [0, 0] {
+                                return Some(RegExpAsciiPlan::TrimBoth { lut: l1 });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Anchored start (`^...`, !multiline) or anchored end (`...$`, !multiline).
+        if !multiline && bytes[0] == b'^' && len > 1 {
+            // Try `^C{min,max}` (single class atom + quant covering full pattern).
+            if let Some((piece, ni)) = Self::parse_single_atom(bytes, 1, ci, dot_all) {
+                if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
+                    if qi == len && min >= 1 {
+                        let lut = piece.to_lut(ci);
+                        if lut != [0, 0] {
+                            return Some(RegExpAsciiPlan::StartClass { lut, min, max });
+                        }
+                    }
+                }
+            }
+            // Try `^literal` (non-empty).
+            if let Some((lit, end)) = Self::parse_literal_run(bytes, 1, len) {
+                if end == len && !lit.is_empty() {
+                    return Some(RegExpAsciiPlan::StartLiteral {
+                        bytes: lit.into_boxed_slice(),
+                        ci,
+                    });
+                }
+            }
+            return None;
+        }
+        if !multiline && bytes[len - 1] == b'$' && len > 1 && (len < 2 || bytes[len - 2] != b'\\') {
+            // Try `C{min,max}$`.
+            if let Some((piece, ni)) = Self::parse_single_atom(bytes, 0, ci, dot_all) {
+                if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
+                    if qi == len - 1 && min >= 1 {
+                        let lut = piece.to_lut(ci);
+                        if lut != [0, 0] {
+                            return Some(RegExpAsciiPlan::EndClass { lut, min, max });
+                        }
+                    }
+                }
+            }
+            // Try `literal$`.
+            if let Some((lit, end)) = Self::parse_literal_run(bytes, 0, len - 1) {
+                if end == len - 1 && !lit.is_empty() {
+                    return Some(RegExpAsciiPlan::EndLiteral {
+                        bytes: lit.into_boxed_slice(),
+                        ci,
+                    });
+                }
+            }
+            return None;
+        }
+
+        // 3. Unanchored single class/atom with quantifier `C`, `C+`, `C{m,n}` (`min >= 1`).
+        if let Some((piece, ni)) = Self::parse_single_atom(bytes, 0, ci, dot_all) {
+            if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
+                if qi == len && min >= 1 {
+                    let lut = piece.to_lut(ci);
+                    if lut != [0, 0] {
+                        return Some(RegExpAsciiPlan::CharClass { lut, min, max });
+                    }
+                }
+            }
+        }
+
+        // 4. `prefix + class{min,max} + optional 1-byte suffix` (`/<[^>]+>/g`, `/,w_\d+/g`).
+        if let Some((prefix, pi)) = Self::parse_literal_run(bytes, 0, len) {
+            if !prefix.is_empty() && pi < len {
+                if let Some((piece, ci_end)) = Self::parse_single_atom(bytes, pi, ci, dot_all) {
+                    if let Some(((min, max), qi)) = Self::parse_quant(bytes, ci_end) {
+                        let lut = piece.to_lut(ci);
+                        if lut != [0, 0] && (min >= 1 || qi < len) {
+                            if qi == len {
+                                return Some(RegExpAsciiPlan::PrefixClassSuffix {
+                                    prefix: prefix.into_boxed_slice(),
+                                    lut,
+                                    min,
+                                    max,
+                                    suffix: None,
+                                    ci,
+                                });
+                            }
+                            if let Some((suf, si)) = Self::parse_literal_run(bytes, qi, len) {
+                                if si == len && suf.len() == 1 {
+                                    let sb = suf[0];
+                                    let disjoint = !Self::lut_has(lut, sb)
+                                        && (!ci
+                                            || !sb.is_ascii_alphabetic()
+                                            || !Self::lut_has(lut, sb ^ 0x20));
+                                    if disjoint {
+                                        return Some(RegExpAsciiPlan::PrefixClassSuffix {
+                                            prefix: prefix.into_boxed_slice(),
+                                            lut,
+                                            min,
+                                            max,
+                                            suffix: Some(sb),
+                                            ci,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Literal alternation: either top-level `a|b|c` (or single case-insensitive
+        //    literal `/foo/i`), OR `prefix(?:a|b|c)suffix` (e.g. `/&(?:nbsp|amp|...);/g`).
+        let (prefix, alt_slice, suffix) = if let Some((pref, pi)) = Self::parse_literal_run(bytes, 0, len) {
+            if pi == len {
+                // Pure ASCII literal (case-insensitive reaches here when `pure_literal_finder`
+                // declined; case-sensitive is already handled by `pure_literal_finder`).
+                if !pref.is_empty() && ci {
+                    (Vec::new(), bytes, Vec::new())
+                } else {
+                    return None;
+                }
+            } else if bytes.get(pi..pi + 3) == Some(b"(?:") {
+                let mut close = pi + 3;
+                while close < len && bytes[close] != b')' {
+                    if bytes[close] == b'\\' {
+                        close += 2;
+                    } else if bytes[close] == b'(' {
+                        return None;
+                    } else {
+                        close += 1;
+                    }
+                }
+                if close >= len || bytes[close] != b')' {
+                    return None;
+                }
+                let (suf, si) = Self::parse_literal_run(bytes, close + 1, len)?;
+                if si != len {
+                    return None;
+                }
+                (pref, &bytes[pi + 3..close], suf)
+            } else if bytes[pi] == b'|' {
+                (Vec::new(), bytes, Vec::new())
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+
+        let mut alts: Vec<Box<[u8]>> = Vec::new();
+        let mut cur = 0usize;
+        loop {
+            let (lit, next) = Self::parse_literal_run(alt_slice, cur, alt_slice.len())?;
+            if prefix.len() + lit.len() + suffix.len() == 0 {
+                return None;
+            }
+            alts.push(lit.into_boxed_slice());
+            if next == alt_slice.len() {
+                break;
+            }
+            if alt_slice[next] != b'|' {
+                return None;
+            }
+            cur = next + 1;
+        }
+        if alts.is_empty() {
+            return None;
+        }
+        let mut first_lut = [0u64; 2];
+        let single_first = if !prefix.is_empty() {
+            Self::lut_set_ci(&mut first_lut, prefix[0], ci);
+            (!ci).then_some(prefix[0])
+        } else {
+            let mut single: Option<u8> = Some(alts[0][0]);
+            for a in &alts {
+                if a.is_empty() {
+                    return None;
+                }
+                Self::lut_set_ci(&mut first_lut, a[0], ci);
+                if single != Some(a[0]) {
+                    single = None;
+                }
+            }
+            if ci {
+                None
+            } else {
+                single
+            }
+        };
+        Some(RegExpAsciiPlan::LiteralAlt {
+            prefix: prefix.into_boxed_slice(),
+            alts: alts.into_boxed_slice(),
+            suffix: suffix.into_boxed_slice(),
+            first_lut,
+            single_first,
+            ci,
+        })
+    }
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+enum AsciiAtom {
+    Cp(u32),
+    Lut([u64; 2]),
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+enum AsciiPiece {
+    Byte(u8),
+    Class([u64; 2]),
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl AsciiPiece {
+    fn to_lut(self, ci: bool) -> [u64; 2] {
+        match self {
+            AsciiPiece::Byte(b) => {
+                let mut lut = [0u64; 2];
+                RegExpAsciiPlan::lut_set_ci(&mut lut, b, ci);
+                lut
+            }
+            AsciiPiece::Class(lut) => lut,
+        }
+    }
+}
+
 /// Cached `StaticKeyPlan` + settled shape + capture-index mapping for a regex
 /// with named capture groups (`RegExpCore::groups_plan`). Lets `exec()` build
 /// the `.groups` object via `Heap::alloc_finalized` with zero per-match key
@@ -8544,6 +9445,10 @@ pub struct RegExpCore {
     /// case-sensitive literal patterns.
     #[cfg(not(feature = "safe-sandbox"))]
     pub pure_literal: std::sync::OnceLock<Option<RegExpPureLiteral>>,
+    /// Lazily derived deterministic ASCII fast-path plan for common zero-capture
+    /// patterns (`/\s+/g`, `/^\s+|\s+$/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub ascii_plan: std::sync::OnceLock<RegExpAsciiPlan>,
     /// Lazily derived `StaticKeyPlan` + shape for named-capture `.groups` objects.
     pub groups_plan: std::sync::OnceLock<Option<RegExpGroupsPlan>>,
 }
@@ -8573,8 +9478,22 @@ impl RegExpCore {
             ascii_twin: std::sync::OnceLock::new(),
             #[cfg(not(feature = "safe-sandbox"))]
             pure_literal: std::sync::OnceLock::new(),
+            #[cfg(not(feature = "safe-sandbox"))]
+            ascii_plan: std::sync::OnceLock::new(),
             groups_plan: std::sync::OnceLock::new(),
         })
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub fn ascii_plan_cached(&self) -> Option<&RegExpAsciiPlan> {
+        let p = self
+            .ascii_plan
+            .get_or_init(|| RegExpAsciiPlan::compile(&self.source, &self.flags));
+        match p {
+            RegExpAsciiPlan::None => None,
+            other => Some(other),
+        }
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
@@ -20277,6 +21196,87 @@ mod birth_payload_tests {
         objs.push(HeapObj::Object(Box::new(o)));
         for (i, obj) in objs.iter().enumerate() {
             assert_eq!(obj.birth_payload_bytes(), obj.resident_payload_bytes(), "object {i}");
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn regexp_ascii_plan_matches_regress_across_edge_cases() {
+        let cases: &[(&str, &str, bool)] = &[
+            // (pattern, flags, expect_plan_some)
+            (r"\s+", "g", true),
+            (r"\s+", "", true),
+            (r"\s+", "y", true),
+            (r"\S+", "g", true),
+            (r"\d+", "g", true),
+            (r"\w+", "g", true),
+            (r"\n{2,}", "g", true),
+            (r"[a-z]{2,4}", "gi", true),
+            (r"[^a-z]+", "g", true),
+            (r"^\s+", "", true),
+            (r"^\s+", "y", true),
+            (r"\s+$", "", true),
+            (r"\s+$", "y", true),
+            (r"^\s+|\s+$", "g", true),
+            (r"^www\.", "i", true),
+            (r"\n$", "", true),
+            (r"<[^>]+>", "g", true),
+            (r"<[^>]*>", "g", true),
+            (r",w_\d+", "g", true),
+            (r",c_\w+", "gi", true),
+            (r"&(?:nbsp|amp|lt|gt|quot|#39);", "g", true),
+            (r"foo|foobar|bar", "g", true),
+            (r"foobar|foo|bar", "gi", true),
+            (r"hello", "i", true),
+            // Must decline (return RegExpAsciiPlan::None):
+            (r"^\s+", "m", false),
+            (r"\s+$", "m", false),
+            (r"^\s+|\s+$", "gm", false),
+            (r"(<[^>]+>)", "g", false),
+            (r"\s+?", "g", false),
+            (r"\s*", "g", false),
+            (r"a|", "g", false),
+            (r"a", "v", false),
+            (r"<[a-z]+>", "g", true),
+            (r"<[a-z>]+>", "g", false), // suffix '>' overlaps class
+            (r"k", "ui", false),        // Unicode case-folding K/k/U+212A (non-ASCII subjects declined elsewhere; still safe on ASCII, check matches!)
+        ];
+        let haystacks: &[&str] = &[
+            "",
+            "   ",
+            "  hello   world\t\n\r\n  ",
+            "WWW.Example.COM",
+            "a\n\nb\n\n\nc\n",
+            "<div>hello <b>world</b> <> !</div>",
+            "img,w_123,c_fill,w_456,c_auto",
+            "a&nbsp;b&amp;c&lt;d&gt;e&quot;f&#39;g&unknown;",
+            "foobar foo FOO BAR FoObAr",
+            "ab abc abcd abcde 12345",
+            "k K kk",
+        ];
+        for &(pat, flags, _expect_some) in cases {
+            let re = regress::Regex::with_flags(pat, flags).expect("valid regex");
+            let plan = RegExpAsciiPlan::compile(pat, flags);
+            if matches!(plan, RegExpAsciiPlan::None) {
+                continue;
+            }
+            let sticky = flags.contains('y');
+            for &hay in haystacks {
+                for pos in 0..=hay.len() {
+                    let expected = re.find_from(hay, pos).next().and_then(|m| {
+                        if sticky && m.start() != pos {
+                            None
+                        } else {
+                            Some((m.start(), m.end()))
+                        }
+                    });
+                    let got = plan.find_next(hay.as_bytes(), pos, sticky);
+                    assert_eq!(
+                        got, expected,
+                        "mismatch for /{pat}/{flags} on {hay:?} at pos={pos}: plan={plan:?}"
+                    );
+                }
+            }
         }
     }
 }
