@@ -597,6 +597,10 @@ pub(crate) enum Op {
     /// Made once per object and block (`Builder::shape_memo`) while nothing
     /// that may reshape it runs (`Op::may_reshape`).
     ShapeVals { obj: V, shape: u32 },
+    /// Unchecked `hot_mirror[obj].vals` pointer load (`Raw`), emitted only by
+    /// `hoist::dom_gvn` when a dominating `GuardClass` already proved `obj` is
+    /// a heap object with its expected shape and no intervening reshape occurred.
+    HotVals(V),
     /// The value in `slot` of a values pointer.
     LoadSlot { vals: V, slot: u32 },
     /// `val` into `slot` of `obj`'s values pointer, the nursery barrier
@@ -1196,6 +1200,7 @@ impl Op {
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
             | Op::ShapeVals { obj: a, .. }
+            | Op::HotVals(a)
             | Op::IterPure { src: a, .. }
             | Op::Throw { v: a, .. }
             | Op::LoadSlot { vals: a, .. }
@@ -1398,6 +1403,7 @@ impl Op {
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
             | Op::ShapeVals { obj: a, .. }
+            | Op::HotVals(a)
             | Op::IterPure { src: a, .. }
             | Op::Throw { v: a, .. }
             | Op::LoadSlot { vals: a, .. }
@@ -3813,7 +3819,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         let mut seen: Vec<(u16, u32, usize)> = Vec::new();
         for ip in starts[bb]..end_of(bb) {
             match code[ip] {
-                Instr::GetProp { obj, .. }
+                Instr::GetProp { obj, name, .. }
                     if !inputs.poly.contains_key(&ip)
                         && !top_reads.contains_key(&ip)
                         && !inputs.const_props.contains_key(&ip) =>
@@ -3825,6 +3831,10 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                         } else {
                             seen.push((obj, shape, ip));
                         }
+                    } else if !is_generic(inputs.generic, ip as u32)
+                        && p.string_constants.get(name as usize).is_some_and(|k| k == "length")
+                    {
+                        // Pure `Op::Length { pure_deopt: true }` never reshapes.
                     } else {
                         seen.clear();
                     }

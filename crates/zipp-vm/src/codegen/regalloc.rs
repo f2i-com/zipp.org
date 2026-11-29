@@ -1011,7 +1011,8 @@ fn compute_int_proven(
     s: usize,
     e: usize,
     plan: &RegionPlan,
-) -> rustc_hash::FxHashSet<u16> {
+    ta_plan: &TaPinPlan,
+) -> (rustc_hash::FxHashSet<u16>, rustc_hash::FxHashSet<usize>) {
     let mut idx_sources = rustc_hash::FxHashSet::default();
     for instr in &proto.code[s..=e] {
         if let Instr::GetIndex { key, .. } | Instr::SetIndex { key, .. } = *instr {
@@ -1019,7 +1020,7 @@ fn compute_int_proven(
         }
     }
     if idx_sources.is_empty() {
-        return idx_sources;
+        return (idx_sources, rustc_hash::FxHashSet::default());
     }
     loop {
         let before = idx_sources.len();
@@ -1069,7 +1070,8 @@ fn compute_int_proven(
     }
     loop {
         let mut changed = false;
-        for instr in &proto.code[s..=e] {
+        for (rel, instr) in proto.code[s..=e].iter().enumerate() {
+            let ip = s + rel;
             let Some(d) = writes_reg(instr) else {
                 continue;
             };
@@ -1092,6 +1094,17 @@ fn compute_int_proven(
                 Instr::Add { a, b, .. }
                 | Instr::Sub { a, b, .. }
                 | Instr::Mul { a, b, .. } => proven.contains(&a) && proven.contains(&b),
+                Instr::GetIndex { dst, obj, key } => {
+                    dst != obj
+                        && dst != key
+                        && !plan.write_through.contains(&dst)
+                        && !plan.split_recvs.contains(&dst)
+                        && idx_sources.contains(&dst)
+                        && ta_plan
+                            .access
+                            .get(&ip)
+                            .is_some_and(|&j| is_arr_pin(ta_plan.pins[j as usize].kind))
+                }
                 _ => false,
             };
             if !ok {
@@ -1106,7 +1119,21 @@ fn compute_int_proven(
     // Keep only live-ins actually needed by a proven index expression so we never
     // add spurious entry integer guards on unrelated registers.
     proven.retain(|r| !live_in_set.contains(r) || idx_sources.contains(r));
-    proven
+    let mut arr_int_loads = rustc_hash::FxHashSet::default();
+    for (rel, instr) in proto.code[s..=e].iter().enumerate() {
+        let ip = s + rel;
+        if let Instr::GetIndex { dst, .. } = *instr {
+            if proven.contains(&dst)
+                && ta_plan
+                    .access
+                    .get(&ip)
+                    .is_some_and(|&j| is_arr_pin(ta_plan.pins[j as usize].kind))
+            {
+                arr_int_loads.insert(ip);
+            }
+        }
+    }
+    (proven, arr_int_loads)
 }
 
 /// Register-promoting region codegen: each region value lives in a fixed xmm
@@ -1242,7 +1269,14 @@ pub(crate) fn compile_region_regalloc(
     //   [shadow 32][TA slots 32n][xmm6..15 save 160][spill 96][probe 16][pad 8]
     // 312 ≡ 8 (mod 16), the same residue the pinned layout already needs, so rsp
     // is 16-aligned at every call in both shapes.
-    let int_proven = compute_int_proven(proto, s, e, &plan);
+    let (int_proven, arr_int_loads) = compute_int_proven(proto, s, e, &plan, ta_plan);
+    let has_f32_load = (s..=e).any(|ip| {
+        matches!(proto.code[ip], Instr::GetIndex { .. })
+            && ta_plan
+                .access
+                .get(&ip)
+                .is_some_and(|&j| ta_plan.pins[j as usize].kind == 7)
+    });
     let mut used_xmm: Vec<u8> = Vec::new();
     let mut push_xmm = |x: u8| {
         if x >= 6 && !used_xmm.contains(&x) {
@@ -2005,19 +2039,25 @@ pub(crate) fn compile_region_regalloc(
                     // (stride 8). `emit_box_to_home` is the same guard the prologue
                     // uses on a live-in — Int → cvtsi2sd, real double → movq,
                     // anything else (HOLE, bool, null/undefined, heap) → deopt.
+                    // When this load feeds an index expression (`arr_int_loads`),
+                    // `emit_box_int_to_home` keeps the same 3-insn `TAG_INT` fast
+                    // path while proving integer-ness so downstream `GetIndex` ops
+                    // skip `cvtsi2sd + ucomisd`.
                     dynasm!(ops ; mov rax, [rdx + rcx * 8]);
-                    emit_box_to_home(&mut ops, d, deopt);
+                    if arr_int_loads.contains(&ip) {
+                        emit_box_int_to_home(&mut ops, d, deopt);
+                    } else {
+                        emit_box_to_home(&mut ops, d, deopt);
+                    }
                     dynasm!(ops ; jmp => done);
                 } else if ta_plan.pins[j].kind == 7 {
-                    // kind-7 Float32Array: 4-byte f32 widened to f64; canonicalise
-                    // any NaN so raw f32 payloads can never alias a NaN-box tag.
+                    // kind-7 Float32Array: 4-byte f32 widened to f64. Inside unboxed
+                    // XMM homes every SSE op handles arbitrary IEEE-754 NaN payloads
+                    // identically, so NaN canonicalization is deferred to
+                    // `write_through` / `flush_exit` (outside the hot loop).
                     dynasm!(ops
                         ; movss xmm0, [rdx + rcx * 4]
                         ; cvtss2sd Rx(d), xmm0
-                        ; ucomisd Rx(d), Rx(d)
-                        ; jnp => done
-                        ; mov rax, QWORD QNAN_BITS as i64
-                        ; movq Rx(d), rax
                         ; jmp => done
                     );
                 } else {
@@ -2531,10 +2571,21 @@ pub(crate) fn compile_region_regalloc(
             if let Some(d) = wt_def_at(proto, &plan, ip) {
                 if plan.split_recvs.contains(&d) || plan.write_through.contains(&d) {
                     if let Some(&Home::Xmm(h)) = plan.reg_home.get(&d) {
-                        dynasm!(ops
-                            ; movq rax, Rx(h)
-                            ; mov [rbx + dreg(d)], rax
-                        );
+                        if has_f32_load {
+                            dynasm!(ops
+                                ; movq rax, Rx(h)
+                                ; ucomisd Rx(h), Rx(h)
+                                ; jnp > wt_ok
+                                ; mov rax, QWORD QNAN_BITS as i64
+                                ; wt_ok:
+                                ; mov [rbx + dreg(d)], rax
+                            );
+                        } else {
+                            dynasm!(ops
+                                ; movq rax, Rx(h)
+                                ; mov [rbx + dreg(d)], rax
+                            );
+                        }
                     }
                 }
             }
@@ -2563,7 +2614,18 @@ pub(crate) fn compile_region_regalloc(
         if plan.split_recvs.contains(&r) || plan.write_through.contains(&r) {
             continue;
         }
-        dynasm!(ops ; movq rax, Rx(x) ; mov [rbx + dreg(r)], rax);
+        if has_f32_load {
+            dynasm!(ops
+                ; movq rax, Rx(x)
+                ; ucomisd Rx(x), Rx(x)
+                ; jnp > fl_ok
+                ; mov rax, QWORD QNAN_BITS as i64
+                ; fl_ok:
+                ; mov [rbx + dreg(r)], rax
+            );
+        } else {
+            dynasm!(ops ; movq rax, Rx(x) ; mov [rbx + dreg(r)], rax);
+        }
     }
     for &(r, g) in &plan.bool_regs {
         // Box the 0/1 in the gpr into a Bool Value.
@@ -2574,7 +2636,18 @@ pub(crate) fn compile_region_regalloc(
         );
     }
     for &(gi, x) in &plan.globs {
-        dynasm!(ops ; movq rax, Rx(x) ; mov [r12 + (gi as i32) * 8], rax);
+        if has_f32_load {
+            dynasm!(ops
+                ; movq rax, Rx(x)
+                ; ucomisd Rx(x), Rx(x)
+                ; jnp > gl_ok
+                ; mov rax, QWORD QNAN_BITS as i64
+                ; gl_ok:
+                ; mov [r12 + (gi as i32) * 8], rax
+            );
+        } else {
+            dynasm!(ops ; movq rax, Rx(x) ; mov [r12 + (gi as i32) * 8], rax);
+        }
     }
     emit_region_restore_used(&mut ops, xmm_off, frame, &used_xmm);
 

@@ -1836,84 +1836,19 @@ impl Em<'_> {
                 self.done_gpr(d, st);
             }
             Op::TaggedTruthy(a) => {
-                let ra = self.gpr(a, RDX);
                 let (d, st) = self.dst_gpr(v);
-                let heap = self.ops.new_dynamic_label();
-                let cold = self.ops.new_dynamic_label();
-                let (int, boolean, null_or_big, truthy, falsy, done) = (
-                    self.ops.new_dynamic_label(),
-                    self.ops.new_dynamic_label(),
-                    self.ops.new_dynamic_label(),
-                    self.ops.new_dynamic_label(),
-                    self.ops.new_dynamic_label(),
-                    self.ops.new_dynamic_label(),
-                );
+                let truthy = self.ops.new_dynamic_label();
+                let falsy = self.ops.new_dynamic_label();
+                let done = self.ops.new_dynamic_label();
+                self.emit_tagged_truthy_branch(a, truthy, falsy);
                 dynasm!(self.ops
-                    ; mov rax, Rq(ra)
-                    ; shr rax, 48
-                    ; cmp eax, 0x7FF9
-                    ; je => int
-                    ; cmp eax, 0x7FFA
-                    ; je => boolean
-                    ; cmp eax, 0x7FFC
-                    ; je => falsy
-                    ; cmp eax, 0x7FFB
-                    ; je => null_or_big
-                    ; cmp eax, 0x7FFD
-                    ; je => heap
-                    // A double: neither +-0 nor NaN.
-                    ; mov rax, Rq(ra)
-                    ; shl rax, 1
-                    ; jz => falsy
-                    ; mov rcx, QWORD ABS2_INF as i64
-                    ; cmp rax, rcx
-                    ; ja => falsy
-                    ; jmp => truthy
-                    ; => null_or_big
-                    // Both `null` (`0x7FFB_0000_0000_0000`) and `SmallBigInt(0)`
-                    // (`0x7FFB_8000_0000_0000`) have all 47 payload bits zero;
-                    // every non-zero `SmallBigInt` has a non-zero 47-bit payload.
-                    ; mov rax, Rq(ra)
-                    ; shl rax, 17
-                    ; jz => falsy
-                    ; jmp => truthy
-                    // A heap value (an empty string, a zero BigInt and the
-                    // [[IsHTMLDDA]] object are falsy): fast zero-DRAM check
-                    // first (no register saves or call!), else out-of-line
-                    // `truthy_stub` with volatile allocator registers preserved.
-                    ; => heap
-                    ; mov rax, Rq(ra)
-                    ; cmp BYTE [rdi + crate::vm::host_api::JIT_HTMLDDA_SCALAR_ENABLED_OFFSET as i32], 0
-                    ; je => cold
-                    ; mov ecx, eax
-                    ; cmp ecx, DWORD [rdi + crate::vm::host_api::JIT_HTMLDDA_IDX_OFFSET as i32]
-                    ; je => falsy
-                    ; cmp ecx, crate::heap::INTERN_EMPTY as i32
-                    ; je => falsy
-                    ; cmp BYTE [rdi + crate::vm::host_api::JIT_HAS_NON_INTERNED_FALSY_OFFSET as i32], 0
-                    ; jne => cold
-                    ; jmp => truthy
-                    ; => int
-                    ; test Rd(ra), Rd(ra)
-                    ; jz => falsy
-                    ; jmp => truthy
-                    ; => boolean
-                    ; mov eax, Rd(ra)
-                    ; and eax, 1
-                    ; jz => falsy
                     ; => truthy
                     ; mov Rd(d), 1
                     ; jmp => done
                     ; => falsy
-                    ; mov Rd(d), 0
+                    ; xor Rd(d), Rd(d)
                     ; => done
                 );
-                self.deferred_cold.push(ColdTask::TaggedTruthy {
-                    lbl: cold,
-                    a,
-                    truthy,
-                    falsy,
-                });
                 self.done_gpr(d, st);
             }
             Op::F64Truthy(a) => {
@@ -2022,10 +1957,8 @@ impl Em<'_> {
                 self.done_gpr(d, st);
             }
             Op::CmpI(c, x, y) => {
-                let ra = self.gpr(x, RDX);
-                let rb = self.gpr(y, R11);
+                let c = self.emit_cmp_i_flags(c, x, y);
                 let (d, st) = self.dst_gpr(v);
-                dynasm!(self.ops ; cmp Rd(ra), Rd(rb));
                 match c {
                     Cmp::Lt => dynasm!(self.ops ; setl al),
                     Cmp::Le => dynasm!(self.ops ; setle al),
@@ -4932,6 +4865,19 @@ impl Em<'_> {
                     ; lea r11, [r11 + rcx*8]
                     ; cmp DWORD [r11 + rcx*8], shape as i32
                     ; jne => stub
+                    ; mov Rq(d), [r11 + rcx*8 + hot_vals]
+                );
+                self.done_gpr(d, st);
+            }
+            Op::HotVals(obj) => {
+                let ro = self.gpr(obj, RDX);
+                let (d, st) = self.dst_gpr(v);
+                let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
+                let hot_vals = crate::vm::host_api::JIT_HOT_VALS_OFF as i32;
+                dynasm!(self.ops
+                    ; mov ecx, Rd(ro)
+                    ; mov r11, [rdi + hot_off]
+                    ; lea r11, [r11 + rcx*8]
                     ; mov Rq(d), [r11 + rcx*8 + hot_vals]
                 );
                 self.done_gpr(d, st);
@@ -7862,6 +7808,110 @@ impl Em<'_> {
         }
     }
 
+    /// Emit `cmp` / `test` setting integer flags for `x <c> y`, folding a
+    /// `ConstI32` immediate directly without materializing a register. Returns
+    /// the effective comparison direction (swapped if `x` was the immediate).
+    fn emit_cmp_i_flags(&mut self, c: Cmp, x: V, y: V) -> Cmp {
+        if let Op::ConstI32(imm) = self.f.insts[y as usize].op {
+            let ra = self.gpr(x, RDX);
+            if imm == 0 {
+                dynasm!(self.ops ; test Rd(ra), Rd(ra));
+            } else {
+                dynasm!(self.ops ; cmp Rd(ra), imm);
+            }
+            return c;
+        }
+        if let Op::ConstI32(imm) = self.f.insts[x as usize].op {
+            let rb = self.gpr(y, RDX);
+            if imm == 0 {
+                dynasm!(self.ops ; test Rd(rb), Rd(rb));
+            } else {
+                dynasm!(self.ops ; cmp Rd(rb), imm);
+            }
+            return match c {
+                Cmp::Lt => Cmp::Gt,
+                Cmp::Le => Cmp::Ge,
+                Cmp::Gt => Cmp::Lt,
+                Cmp::Ge => Cmp::Le,
+                Cmp::Eq => Cmp::Eq,
+                Cmp::Ne => Cmp::Ne,
+            };
+        }
+        let ra = self.gpr(x, RDX);
+        let rb = self.gpr(y, R11);
+        dynasm!(self.ops ; cmp Rd(ra), Rd(rb));
+        c
+    }
+
+    /// Compact inline JS truthiness dispatch for a `Rep::Tagged` value: handles
+    /// `null`, `undefined`, fast `Heap` (`!= HTMLDDA && != INTERN_EMPTY &&
+    /// !has_non_interned_falsy`), `Bool`, and `Int` inline (~75 bytes), routing
+    /// `Double`, `SmallBigInt`, and slow `Heap` out-of-line to `ColdTask::TaggedTruthy`.
+    fn emit_tagged_truthy_branch(&mut self, a: V, truthy: DynamicLabel, falsy: DynamicLabel) {
+        let ra = self.gpr(a, RDX);
+        let cold = self.ops.new_dynamic_label();
+        dynasm!(self.ops
+            ; mov rax, Rq(ra)
+            ; mov rcx, QWORD Value::NULL.bits() as i64
+            ; cmp rax, rcx
+            ; je => falsy
+            ; shr rax, 48
+            ; cmp eax, 0x7FFC
+            ; je => falsy
+            ; cmp eax, 0x7FFD
+            ; jne > tt_non_heap
+            ; cmp BYTE [rdi + crate::vm::host_api::JIT_HTMLDDA_SCALAR_ENABLED_OFFSET as i32], 0
+            ; je => cold
+            ; mov ecx, Rd(ra)
+            ; cmp ecx, DWORD [rdi + crate::vm::host_api::JIT_HTMLDDA_IDX_OFFSET as i32]
+            ; je => falsy
+            ; cmp ecx, crate::heap::INTERN_EMPTY as i32
+            ; je => falsy
+            ; cmp BYTE [rdi + crate::vm::host_api::JIT_HAS_NON_INTERNED_FALSY_OFFSET as i32], 0
+            ; jne => cold
+            ; jmp => truthy
+            ; tt_non_heap:
+            ; cmp eax, 0x7FFA
+            ; je > tt_bool
+            ; cmp eax, 0x7FF9
+            ; jne => cold
+            ; test Rd(ra), Rd(ra)
+            ; jz => falsy
+            ; jmp => truthy
+            ; tt_bool:
+            ; test Rd(ra), 1
+            ; jz => falsy
+            ; jmp => truthy
+        );
+        self.deferred_cold.push(ColdTask::TaggedTruthy {
+            lbl: cold,
+            a,
+            truthy,
+            falsy,
+        });
+    }
+
+    /// Whether `edge_moves(from, to)` will emit at least one move.
+    fn has_edge_moves(&self, from: usize, to: usize) -> bool {
+        if self.d3_can_ret.is_some_and(|c| !c[to]) {
+            return false;
+        }
+        let tb = &self.f.blocks[to];
+        let Some(k) = tb.preds.iter().position(|&p| p as usize == from) else {
+            return false;
+        };
+        for &phi in &tb.insts {
+            if let Op::Phi(ins) = &self.f.insts[phi as usize].op {
+                let src_v = ins[k];
+                let (s, d) = (self.a.loc[src_v as usize], self.a.loc[phi as usize]);
+                if s == Loc::Imm || s != d {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The phi moves of the edge `from` -> `to`, as one parallel move.
     fn edge_moves(&mut self, from: usize, to: usize) {
         if self.d3_can_ret.is_some_and(|c| !c[to]) {
@@ -8114,6 +8164,23 @@ impl Em<'_> {
                     ; mov rax, Rq(ra)
                     ; mov r10, rax
                     ; shr r10, 48
+                    ; cmp r10d, 0x7FFD
+                    ; je > tt_heap_stub
+                    ; cmp r10d, 0x7FFB
+                    ; jne > tt_double
+                    // SmallBigInt (`0x7FFB_8000_0000_0000` is 0n, else non-zero).
+                    ; shl rax, 17
+                    ; jz => falsy
+                    ; jmp => truthy
+                    ; tt_double:
+                    // Double: falsy iff +-0 or NaN.
+                    ; shl rax, 1
+                    ; jz => falsy
+                    ; mov rcx, QWORD ABS2_INF as i64
+                    ; cmp rax, rcx
+                    ; ja => falsy
+                    ; jmp => truthy
+                    ; tt_heap_stub:
                 );
                 self.save_vol();
                 dynasm!(self.ops
@@ -9559,10 +9626,8 @@ impl Em<'_> {
                 branch: None,
             });
         } else {
-            let (lt, _) = branch.expect("branch mode");
-            if ne_lbl != lt {
-                dynasm!(self.ops ; jmp => ne_lbl);
-            }
+            let _ = branch.expect("branch mode");
+            dynasm!(self.ops ; jmp => ne_lbl);
             self.deferred_cold.push(ColdTask::StrictEqHSlow {
                 lbl: do_stub,
                 eq,
@@ -10032,6 +10097,10 @@ impl Em<'_> {
                     Op::CmpF(..)
                         | Op::CmpI(..)
                         | Op::CmpB(..)
+                        | Op::NotB(..)
+                        | Op::I32Truthy(..)
+                        | Op::F64Truthy(..)
+                        | Op::TaggedTruthy(..)
                         | Op::StrictEqH(..)
                         | Op::StrictEqBits(..)
                         | Op::StrictEqAtom { .. }
@@ -10061,50 +10130,151 @@ impl Em<'_> {
                 }
             }
             if let (Some(c), Term::Branch { t, f: fb, .. }) = (fuse, &b.term) {
-                let lf = self.ops.new_dynamic_label();
-                let lt = self.ops.new_dynamic_label();
+                let t_idx = *t as usize;
+                let f_idx = *fb as usize;
+                let t_moves = self.has_edge_moves(bi, t_idx);
+                let f_moves = self.has_edge_moves(bi, f_idx);
+                let lt = if t_moves {
+                    self.ops.new_dynamic_label()
+                } else {
+                    block_labels[t_idx]
+                };
+                let lf = if f_moves {
+                    self.ops.new_dynamic_label()
+                } else {
+                    block_labels[f_idx]
+                };
+                // When the false target is the very next block and neither edge
+                // needs phi moves, invert simple branch conditions to jump to
+                // `lt` and fall straight through to `f_idx` with zero `jmp`.
+                let invert_fallthrough = !t_moves && !f_moves && f_idx == bi + 1 && t_idx != bi + 1;
+                let mut explicit_both = false;
+                let mut inverted_emitted = false;
                 match &f.insts[c as usize].op {
                     &Op::CmpF(cmp, x, y) => {
                         let xa = self.xmm(x, X1);
                         let xb = self.xmm(y, X2);
-                        match cmp {
-                            Cmp::Lt => dynasm!(self.ops ; ucomisd Rx(xb), Rx(xa) ; jbe => lf),
-                            Cmp::Le => dynasm!(self.ops ; ucomisd Rx(xb), Rx(xa) ; jb => lf),
-                            Cmp::Gt => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jbe => lf),
-                            Cmp::Ge => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jb => lf),
-                            Cmp::Eq => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jne => lf ; jp => lf),
-                            Cmp::Ne => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jp => lt ; je => lf),
+                        if invert_fallthrough {
+                            match cmp {
+                                Cmp::Lt => {
+                                    dynasm!(self.ops ; ucomisd Rx(xb), Rx(xa) ; ja => lt);
+                                    inverted_emitted = true;
+                                }
+                                Cmp::Le => {
+                                    dynasm!(self.ops ; ucomisd Rx(xb), Rx(xa) ; jae => lt);
+                                    inverted_emitted = true;
+                                }
+                                Cmp::Gt => {
+                                    dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; ja => lt);
+                                    inverted_emitted = true;
+                                }
+                                Cmp::Ge => {
+                                    dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jae => lt);
+                                    inverted_emitted = true;
+                                }
+                                Cmp::Eq => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jne => lf ; jp => lf),
+                                Cmp::Ne => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jp => lt ; je => lf),
+                            }
+                        } else {
+                            match cmp {
+                                Cmp::Lt => dynasm!(self.ops ; ucomisd Rx(xb), Rx(xa) ; jbe => lf),
+                                Cmp::Le => dynasm!(self.ops ; ucomisd Rx(xb), Rx(xa) ; jb => lf),
+                                Cmp::Gt => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jbe => lf),
+                                Cmp::Ge => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jb => lf),
+                                Cmp::Eq => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jne => lf ; jp => lf),
+                                Cmp::Ne => dynasm!(self.ops ; ucomisd Rx(xa), Rx(xb) ; jp => lt ; je => lf),
+                            }
                         }
                     }
                     &Op::CmpI(cmp, x, y) => {
-                        let ra = self.gpr(x, RDX);
-                        let rb = self.gpr(y, R11);
-                        dynasm!(self.ops ; cmp Rd(ra), Rd(rb));
-                        match cmp {
-                            Cmp::Lt => dynasm!(self.ops ; jge => lf),
-                            Cmp::Le => dynasm!(self.ops ; jg => lf),
-                            Cmp::Gt => dynasm!(self.ops ; jle => lf),
-                            Cmp::Ge => dynasm!(self.ops ; jl => lf),
-                            Cmp::Eq => dynasm!(self.ops ; jne => lf),
-                            Cmp::Ne => dynasm!(self.ops ; je => lf),
+                        let cmp = self.emit_cmp_i_flags(cmp, x, y);
+                        if invert_fallthrough {
+                            match cmp {
+                                Cmp::Lt => dynasm!(self.ops ; jl => lt),
+                                Cmp::Le => dynasm!(self.ops ; jle => lt),
+                                Cmp::Gt => dynasm!(self.ops ; jg => lt),
+                                Cmp::Ge => dynasm!(self.ops ; jge => lt),
+                                Cmp::Eq => dynasm!(self.ops ; je => lt),
+                                Cmp::Ne => dynasm!(self.ops ; jne => lt),
+                            }
+                            inverted_emitted = true;
+                        } else {
+                            match cmp {
+                                Cmp::Lt => dynasm!(self.ops ; jge => lf),
+                                Cmp::Le => dynasm!(self.ops ; jg => lf),
+                                Cmp::Gt => dynasm!(self.ops ; jle => lf),
+                                Cmp::Ge => dynasm!(self.ops ; jl => lf),
+                                Cmp::Eq => dynasm!(self.ops ; jne => lf),
+                                Cmp::Ne => dynasm!(self.ops ; je => lf),
+                            }
                         }
                     }
                     &Op::CmpB(eq, x, y) => {
                         let ra = self.gpr(x, RDX);
                         let rb = self.gpr(y, R11);
                         dynasm!(self.ops ; cmp Rd(ra), Rd(rb));
-                        if eq {
+                        if invert_fallthrough {
+                            if eq {
+                                dynasm!(self.ops ; je => lt);
+                            } else {
+                                dynasm!(self.ops ; jne => lt);
+                            }
+                            inverted_emitted = true;
+                        } else if eq {
                             dynasm!(self.ops ; jne => lf);
                         } else {
                             dynasm!(self.ops ; je => lf);
                         }
                     }
+                    &Op::NotB(x) => {
+                        let ra = self.gpr(x, RDX);
+                        dynasm!(self.ops ; test Rd(ra), Rd(ra));
+                        if invert_fallthrough {
+                            dynasm!(self.ops ; jz => lt);
+                            inverted_emitted = true;
+                        } else {
+                            dynasm!(self.ops ; jnz => lf);
+                        }
+                    }
+                    &Op::I32Truthy(x) => {
+                        let ra = self.gpr(x, RDX);
+                        dynasm!(self.ops ; test Rd(ra), Rd(ra));
+                        if invert_fallthrough {
+                            dynasm!(self.ops ; jnz => lt);
+                            inverted_emitted = true;
+                        } else {
+                            dynasm!(self.ops ; jz => lf);
+                        }
+                    }
+                    &Op::F64Truthy(x) => {
+                        let xa = self.xmm(x, X1);
+                        dynasm!(self.ops
+                            ; movq rax, Rx(xa)
+                            ; shl rax, 1
+                            ; jz => lf
+                            ; mov rcx, QWORD ABS2_INF as i64
+                            ; cmp rax, rcx
+                            ; ja => lf
+                        );
+                    }
+                    &Op::TaggedTruthy(a) => {
+                        self.emit_tagged_truthy_branch(a, lt, lf);
+                        explicit_both = true;
+                    }
                     &Op::StrictEqH(eq, x, y) => {
                         self.emit_strict_eq_h(eq, x, y, None, Some((lt, lf)));
+                        explicit_both = true;
                     }
                     &Op::StrictEqBits(eq, a, bits) => {
                         self.compare_primitive_const(a, bits);
-                        if eq {
+                        if invert_fallthrough {
+                            if eq {
+                                dynasm!(self.ops ; je => lt);
+                            } else {
+                                dynasm!(self.ops ; jne => lt);
+                            }
+                            inverted_emitted = true;
+                        } else if eq {
                             dynasm!(self.ops ; jne => lf);
                         } else {
                             dynasm!(self.ops ; je => lf);
@@ -10126,10 +10296,8 @@ impl Em<'_> {
                             ; je => eq_lbl
                             ; test Rd(rok), Rd(rok)
                             ; jz => cold
+                            ; jmp => ne_lbl
                         );
-                        if ne_lbl != lt {
-                            dynasm!(self.ops ; jmp => ne_lbl);
-                        }
                         self.deferred_cold.push(ColdTask::StrictEqAtom {
                             lbl: cold,
                             a,
@@ -10137,6 +10305,7 @@ impl Em<'_> {
                             dst: None,
                             branch: Some((eq_lbl, ne_lbl)),
                         });
+                        explicit_both = true;
                     }
                     &Op::IsNullish { is_ne, a, ip, inlined } => {
                         let s = f.insts[c as usize].fs.expect("IsNullish has a frame state");
@@ -10165,6 +10334,7 @@ impl Em<'_> {
                             ; je => null_lbl
                             ; jmp => non_null_lbl
                         );
+                        explicit_both = true;
                     }
                     &Op::IsFid { v: x, fid } => {
                         let rx = self.gpr(x, RDX);
@@ -10184,15 +10354,29 @@ impl Em<'_> {
                     }
                     Op::IsClassPoly { obj, ways, epoch } => {
                         self.emit_is_class_poly(*obj, ways, *epoch, lt, lf);
+                        explicit_both = true;
                     }
                     _ => unreachable!("only a compare fuses"),
                 }
-                dynasm!(self.ops ; => lt);
-                self.edge_moves(bi, *t as usize);
-                dynasm!(self.ops ; jmp => block_labels[*t as usize] ; => lf);
-                self.edge_moves(bi, *fb as usize);
-                if *fb as usize != bi + 1 {
-                    dynasm!(self.ops ; jmp => block_labels[*fb as usize]);
+                if inverted_emitted {
+                    // Already jumped to `lt` on true and falls straight through to `f_idx == bi + 1`.
+                    continue;
+                }
+                if t_moves {
+                    dynasm!(self.ops ; => lt);
+                    self.edge_moves(bi, t_idx);
+                    if f_moves || t_idx != bi + 1 {
+                        dynasm!(self.ops ; jmp => block_labels[t_idx]);
+                    }
+                } else if !explicit_both && (f_moves || t_idx != bi + 1) {
+                    dynasm!(self.ops ; jmp => block_labels[t_idx]);
+                }
+                if f_moves {
+                    dynasm!(self.ops ; => lf);
+                    self.edge_moves(bi, f_idx);
+                    if f_idx != bi + 1 {
+                        dynasm!(self.ops ; jmp => block_labels[f_idx]);
+                    }
                 }
                 continue;
             }
@@ -10206,17 +10390,39 @@ impl Em<'_> {
                 }
                 Term::Branch { cond, t, f: fb } => {
                     let (cond, t, fb) = (*cond, *t, *fb);
+                    let t_idx = t as usize;
+                    let f_idx = fb as usize;
+                    let t_moves = self.has_edge_moves(bi, t_idx);
+                    let f_moves = self.has_edge_moves(bi, f_idx);
                     let rc = self.gpr(cond, RDX);
-                    let lf = self.ops.new_dynamic_label();
-                    dynasm!(self.ops
-                        ; test Rd(rc), Rd(rc)
-                        ; jz => lf
-                    );
-                    self.edge_moves(bi, t as usize);
-                    dynasm!(self.ops ; jmp => block_labels[t as usize] ; => lf);
-                    self.edge_moves(bi, fb as usize);
-                    if fb as usize != bi + 1 {
-                        dynasm!(self.ops ; jmp => block_labels[fb as usize]);
+                    if !t_moves && !f_moves && f_idx == bi + 1 && t_idx != bi + 1 {
+                        dynasm!(self.ops
+                            ; test Rd(rc), Rd(rc)
+                            ; jnz => block_labels[t_idx]
+                        );
+                    } else {
+                        let lf = if f_moves {
+                            self.ops.new_dynamic_label()
+                        } else {
+                            block_labels[f_idx]
+                        };
+                        dynasm!(self.ops
+                            ; test Rd(rc), Rd(rc)
+                            ; jz => lf
+                        );
+                        if t_moves {
+                            self.edge_moves(bi, t_idx);
+                        }
+                        if f_moves || t_idx != bi + 1 {
+                            dynasm!(self.ops ; jmp => block_labels[t_idx]);
+                        }
+                        if f_moves {
+                            dynasm!(self.ops ; => lf);
+                            self.edge_moves(bi, f_idx);
+                            if f_idx != bi + 1 {
+                                dynasm!(self.ops ; jmp => block_labels[f_idx]);
+                            }
+                        }
                     }
                 }
                 Term::Switch {
@@ -10426,6 +10632,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::MathCall1(..)
         | Op::MathCall2(..)
         | Op::ShapeVals { .. }
+        | Op::HotVals(_)
         | Op::LoadSlot { .. }
         | Op::GetPropShape { .. }
         | Op::GetPropPoly { .. }
@@ -10572,6 +10779,7 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::MathF1(..)
             | Op::MathCall1(..)
             | Op::MathCall2(..)
+            | Op::HotVals(_)
             | Op::LoadSlot { .. }
             | Op::StoreSlot { .. }
             | Op::TypeOfIs { .. }
@@ -11010,20 +11218,21 @@ pub(crate) fn emit(
     // Each value's readers, to fuse a compare into the branch that is its
     // only reader (no boolean made, then tested).
     let mut uses = vec![0u32; f.insts.len()];
-    for inst in &f.insts {
-        inst.op.for_each_operand(|u| uses[u as usize] += 1);
-        if let Op::Phi(ins) = &inst.op {
-            for &u in ins {
-                uses[u as usize] += 1;
-            }
-        }
-        if let Some(s) = inst.fs {
-            for &(_, x) in &f.states[s as usize].regs {
-                uses[x as usize] += 1;
-            }
-        }
-    }
     for b in &f.blocks {
+        for &v in &b.insts {
+            let inst = &f.insts[v as usize];
+            inst.op.for_each_operand(|u| uses[u as usize] += 1);
+            if let Op::Phi(ins) = &inst.op {
+                for &u in ins {
+                    uses[u as usize] += 1;
+                }
+            }
+            if let Some(s) = inst.fs {
+                for &(_, x) in &f.states[s as usize].regs {
+                    uses[x as usize] += 1;
+                }
+            }
+        }
         match b.term {
             Term::Branch { cond, .. } => uses[cond as usize] += 1,
             Term::Switch { val, .. } => uses[val as usize] += 1,

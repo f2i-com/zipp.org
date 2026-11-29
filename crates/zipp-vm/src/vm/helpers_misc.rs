@@ -2250,13 +2250,14 @@ pub(crate) extern "win64" fn jit_init_data_prop_dyn(
 }
 
 #[inline(always)]
+fn init_prop_cache_slot_hashed(before: u32, key_hash: u64) -> usize {
+    let h = (before as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ key_hash;
+    ((h >> 32) ^ h) as usize & 1023
+}
+
+#[inline(always)]
 fn init_prop_cache_slot(before: u32, key: &str) -> usize {
-    let b = key.as_bytes();
-    let mut h = (before as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (b.len() as u64);
-    for &c in b {
-        h = (h ^ (c as u64)).wrapping_mul(0x1000_0000_01B3);
-    }
-    ((h >> 32) ^ h) as usize & 255
+    init_prop_cache_slot_hashed(before, crate::heap::seeded_bytes_hash(key.as_bytes()))
 }
 
 impl<'p> Vm<'p> {
@@ -2371,24 +2372,24 @@ impl<'p> Vm<'p> {
             AppendShaped(u32, usize, usize),
             Slow,
         }
-        let mut key_buf = [0u8; 64];
-        let mut key_len: usize = usize::MAX;
         let action = if k.is_heap() {
             let kidx = k.heap_index();
-            let borrowed_key: Option<&str> = match self.heap.get(kidx) {
-                HeapObj::Str(js) => std::str::from_utf8(js.as_bytes())
-                    .ok()
-                    .filter(|s| !s.starts_with("@@")),
-                HeapObj::Symbol { prop_key, .. } => Some(prop_key.as_str()),
+            let borrowed_key: Option<(&str, u64)> = match self.heap.get(kidx) {
+                HeapObj::Str(js) if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") => {
+                    Some((js.as_str_wf(), js.seeded_hash()))
+                }
+                HeapObj::Symbol { prop_key, .. } => {
+                    Some((prop_key.as_str(), crate::heap::seeded_bytes_hash(prop_key.as_bytes())))
+                }
                 _ => None,
             };
-            if let Some(ks) = borrowed_key {
+            if let Some((ks, khash)) = borrowed_key {
                 match self.heap.get(oi) {
                     HeapObj::Object(m) => {
                         let before = m.shape();
                         let old_len = m.slot_len();
                         if before != crate::shape::DICT {
-                            let slot = init_prop_cache_slot(before, ks);
+                            let slot = init_prop_cache_slot_hashed(before, khash);
                             let (cb, ca) = self.init_prop_cache[slot];
                             if cb == before && ca != 0 {
                                 if let Some(plan) =
@@ -2442,10 +2443,6 @@ impl<'p> Vm<'p> {
                                             crate::shape::attr_bits(true, true, true, false),
                                         );
                                         if after != crate::shape::DICT {
-                                            if ks.len() <= key_buf.len() {
-                                                key_buf[..ks.len()].copy_from_slice(ks.as_bytes());
-                                                key_len = ks.len();
-                                            }
                                             Action::AppendShaped(after, old_len, slot)
                                         } else {
                                             Action::Slow
@@ -2454,7 +2451,12 @@ impl<'p> Vm<'p> {
                                 }
                             }
                         } else {
-                            match m.pos(ks) {
+                            let pos = if m.is_indexed() {
+                                m.pos_tagged(ks, crate::heap::prop_tag_from_hash(khash))
+                            } else {
+                                m.pos(ks)
+                            };
+                            match pos {
                                 Some(i) if !m.may_deviate_attrs() => Action::OverwriteData(i),
                                 _ => Action::Slow,
                             }
@@ -2468,7 +2470,6 @@ impl<'p> Vm<'p> {
         } else {
             Action::Slow
         };
-        let _ = (key_buf, key_len);
         self.store_barrier(crate::heap::gcoracle::DEFINE_PROP, oi, v);
         match action {
             Action::OverwriteData(i) => {
@@ -4009,51 +4010,49 @@ pub(crate) extern "win64" fn jit_get_index(
         }
         // ("@@…" is escaped as a key — `key_of` — so it takes the slow path.)
         if let HeapObj::Str(js) = vm.heap.get(kidx) {
-            let b = js.as_bytes();
-            if !b.starts_with(b"@@") {
-                if let Ok(k) = std::str::from_utf8(b) {
-                    if plain_receiver {
-                        if let HeapObj::Object(m) = vm.heap.get(oidx) {
-                            let pos = if m.shape() != crate::shape::DICT {
-                                crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, k)
-                            } else if m.is_indexed() {
-                                m.pos_tagged(k, crate::heap::prop_tag_from_hash(js.seeded_hash()))
-                            } else {
-                                m.pos(k)
-                            };
-                            if let Some(i) = pos {
-                                if !m.attr_at(i).accessor {
-                                    let v = m.val_at(i);
-                                    if !v.is_uninitialized() {
-                                        // SAFETY: the helper's own pointer, as for
-                                        // the flatten above; the shared view is
-                                        // not used again on this path.
-                                        unsafe { (*vm_raw).keyed_memo_put(oidx, kidx, i) };
-                                        return v.bits();
-                                    }
-                                }
-                            } else if let Some(v) = jit_string_key_miss(vm, oidx, m, k) {
-                                if v.is_undefined() {
+            if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") {
+                let k = js.as_str_wf();
+                if plain_receiver {
+                    if let HeapObj::Object(m) = vm.heap.get(oidx) {
+                        let pos = if m.shape() != crate::shape::DICT {
+                            crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, k)
+                        } else if m.is_indexed() {
+                            m.pos_tagged(k, crate::heap::prop_tag_from_hash(js.seeded_hash()))
+                        } else {
+                            m.pos(k)
+                        };
+                        if let Some(i) = pos {
+                            if !m.attr_at(i).accessor {
+                                let v = m.val_at(i);
+                                if !v.is_uninitialized() {
                                     // SAFETY: the helper's own pointer, as for
-                                    // `keyed_memo_put` above; shared `vm` is not
-                                    // used again on this path.
-                                    unsafe { (*vm_raw).keyed_memo_put_absent(oidx, kidx) };
+                                    // the flatten above; the shared view is
+                                    // not used again on this path.
+                                    unsafe { (*vm_raw).keyed_memo_put(oidx, kidx, i) };
+                                    return v.bits();
                                 }
-                                return v.bits();
                             }
+                        } else if let Some(v) = jit_string_key_miss(vm, oidx, m, k) {
+                            if v.is_undefined() {
+                                // SAFETY: the helper's own pointer, as for
+                                // `keyed_memo_put` above; shared `vm` is not
+                                // used again on this path.
+                                unsafe { (*vm_raw).keyed_memo_put_absent(oidx, kidx) };
+                            }
+                            return v.bits();
                         }
-                    } else if jit_module_ns_get_enabled()
-                        && !vm.module_namespaces.is_empty()
-                        && (vm.deferred_ns_state.is_empty()
-                            || !vm.deferred_ns_state.contains_key(&oidx))
-                    {
-                        if let Some(slots) = vm.module_namespaces.get(&oidx) {
-                            if matches!(vm.heap.get(oidx), HeapObj::Object(m) if !m.extensible) {
-                                if let Some(&slot) = slots.get(k) {
-                                    if let Some(v) = vm.globals.get(slot as usize).copied() {
-                                        if !v.is_uninitialized() {
-                                            return v.bits();
-                                        }
+                    }
+                } else if jit_module_ns_get_enabled()
+                    && !vm.module_namespaces.is_empty()
+                    && (vm.deferred_ns_state.is_empty()
+                        || !vm.deferred_ns_state.contains_key(&oidx))
+                {
+                    if let Some(slots) = vm.module_namespaces.get(&oidx) {
+                        if matches!(vm.heap.get(oidx), HeapObj::Object(m) if !m.extensible) {
+                            if let Some(&slot) = slots.get(k) {
+                                if let Some(v) = vm.globals.get(slot as usize).copied() {
+                                    if !v.is_uninitialized() {
+                                        return v.bits();
                                     }
                                 }
                             }
@@ -4320,17 +4319,12 @@ pub(crate) extern "win64" fn jit_set_index(
             }
             let mut new_key = NewKey::None;
             let mut sym_proof: Option<(u32, u32, usize, [(u32, u32); ADD_WAY_HOPS])> = None;
-            let key_info: Option<(&str, bool)> = match vm.heap.get(key.heap_index()) {
-                HeapObj::Symbol { prop_key, .. } => Some((prop_key.as_str(), true)),
-                _ => vm
-                    .heap
-                    .str_wtf8_cow(key.heap_index())
-                    .and_then(|cow| match cow {
-                        std::borrow::Cow::Borrowed(bytes) if !bytes.starts_with(b"@@") => {
-                            std::str::from_utf8(bytes).ok().map(|s| (s, false))
-                        }
-                        _ => None,
-                    }),
+            let key_info: Option<(&str, bool, u64)> = match vm.heap.get(key.heap_index()) {
+                HeapObj::Symbol { prop_key, .. } => Some((prop_key.as_str(), true, 0)),
+                HeapObj::Str(js) if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") => {
+                    Some((js.as_str_wf(), false, js.seeded_hash()))
+                }
+                _ => None,
             };
             let copy_key = |k: &str, is_sym: bool| -> NewKey {
                 if k.len() <= 64 {
@@ -4341,7 +4335,7 @@ pub(crate) extern "win64" fn jit_set_index(
                     NewKey::Heap(k.to_string(), is_sym)
                 }
             };
-            if let Some((k, is_symbol)) = key_info {
+            if let Some((k, is_symbol, khash)) = key_info {
                 // (A class prototype's writes must reach `set_prop`.)
                 if let HeapObj::Object(m) = vm.heap.get(oidx) {
                     if !m.class_proto {
@@ -4349,6 +4343,8 @@ pub(crate) extern "win64" fn jit_set_index(
                             None
                         } else if m.shape() != crate::shape::DICT {
                             crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, k)
+                        } else if !is_symbol && m.is_indexed() {
+                            m.pos_tagged(k, crate::heap::prop_tag_from_hash(khash))
                         } else {
                             m.pos(k)
                         };
@@ -13250,7 +13246,7 @@ pub(crate) extern "win64" fn jit_delete_index(
         let (klen, is_sym) = match vm.heap.get(key.heap_index()) {
             HeapObj::Str(js) => {
                 let b = js.as_bytes();
-                if b.len() <= stack_buf.len() && std::str::from_utf8(b).is_ok() {
+                if b.len() <= stack_buf.len() && js.is_wellformed() {
                     stack_buf[..b.len()].copy_from_slice(b);
                     (b.len(), false)
                 } else {

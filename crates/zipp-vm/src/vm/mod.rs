@@ -4527,10 +4527,10 @@ pub struct Vm<'p> {
     pub(crate) arr_sub_proto_ver: u32,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) arr_sub_proto_epoch: u32,
-    /// Direct-mapped 256-entry `(before_shape, after_shape)` transition cache for
+    /// Direct-mapped 1024-entry `(before_shape, after_shape)` transition cache for
     /// `init_data_prop_dyn_object`, `init_data_prop_static_object`, `define_field_append`,
     /// and `object_define_property_inner` (verified against `shape_key_plans[after]`).
-    pub(crate) init_prop_cache: [(u32, u32); 256],
+    pub(crate) init_prop_cache: [(u32, u32); 1024],
     /// Version of `self.obj_proto` last proved to contain none of the 6
     /// property-descriptor keys (`enumerable`, `configurable`, `value`,
     /// `writable`, `get`, `set`), enabling single-pass own-slot scanning in
