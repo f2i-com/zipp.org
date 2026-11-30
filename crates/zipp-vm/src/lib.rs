@@ -41,11 +41,13 @@ compile_error!("ZIPP Lite omits Rust; build the rust variant separately");
 
 /// Whether internal historical A/B switches (`ZIPP_NO_*`) fold to their
 /// production defaults at compile time. Always true on `wasm32`, and true on
-/// native unless the opt-in `dev-switches` Cargo feature is enabled — letting
-/// LLVM eliminate hundreds of dead legacy fallback paths and atomic loads.
+/// native release builds unless `test`, `debug_assertions`, or the opt-in
+/// `dev-switches` Cargo feature is active — letting LLVM eliminate hundreds of
+/// dead legacy fallback paths and atomic loads in shipped binaries while
+/// keeping fault-injection and ablation tests working under `cargo test`.
 pub(crate) const WASM_STATIC_SWITCHES: bool = cfg!(any(
-    not(feature = "dev-switches"),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "wasm-lite")
+    all(target_arch = "wasm32", target_os = "unknown"),
+    not(any(test, debug_assertions, feature = "dev-switches"))
 ));
 
 /// Compile-time allowlist of user-facing, Test262, and profiling environment
@@ -97,11 +99,15 @@ const fn is_prod_runtime_env(name: &str) -> bool {
         || eq(name, "ZIPP_NURSERY_VERIFY")
         || eq(name, "ZIPP_PERF_MAP")
         || eq(name, "ZIPP_CENSUS")
+        || eq(name, "ZIPP_LOOP_RUNNER_TRACE")
+        || eq(name, "ZIPP_ICSTATS")
+        || eq(name, "ZIPP_RXSTATS")
+        || eq(name, "ZIPP_ASYNCSTATS")
 }
 
 /// `std::env::var_os(name)`, the one way this crate reads its environment.
-/// On `wasm32` this always folds to `None`; in lean native builds
-/// (`not(feature = "dev-switches")`), any internal A/B latch outside
+/// On `wasm32` this always folds to `None`; in lean native release builds
+/// (`WASM_STATIC_SWITCHES`), any internal A/B latch outside
 /// [`is_prod_runtime_env`] also folds to `None` at compile time.
 #[inline(always)]
 pub(crate) fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
@@ -112,7 +118,7 @@ pub(crate) fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        if !cfg!(feature = "dev-switches") && !is_prod_runtime_env(name) {
+        if WASM_STATIC_SWITCHES && !is_prod_runtime_env(name) {
             return None;
         }
         std::env::var_os(name)
@@ -178,7 +184,7 @@ macro_rules! env_off_switch {
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
-                if !cfg!(feature = "dev-switches") && !crate::is_prod_runtime_env($var) {
+                if crate::WASM_STATIC_SWITCHES && !crate::is_prod_runtime_env($var) {
                     return true;
                 }
                 use std::sync::atomic::Ordering;
@@ -209,7 +215,7 @@ macro_rules! env_on_switch {
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
-                if !cfg!(feature = "dev-switches") && !crate::is_prod_runtime_env($var) {
+                if crate::WASM_STATIC_SWITCHES && !crate::is_prod_runtime_env($var) {
                     return false;
                 }
                 use std::sync::atomic::Ordering;

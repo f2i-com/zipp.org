@@ -797,8 +797,27 @@ extern "C" fn host_run_zbc_program(
                 ZippStatus::Ok as i32
             }
             Err(e) => {
+                let mut msg = e.0;
+                if let Some(exit_fn) = vm.global_by_name("__zipp_py_exit_status") {
+                    if exit_fn.is_heap() {
+                        if let Ok(v) = vm.call_value(exit_fn, Value::UNDEFINED, &[]) {
+                            if v.is_number() {
+                                let n = if v.is_int() {
+                                    (v.bits() as u32 as i32) as i64
+                                } else {
+                                    f64::from_bits(v.bits()) as i64
+                                };
+                                msg = format!("__ZIPP_EXIT_CODE__:{}", (n & 0xff) as u8);
+                            } else if v.is_heap() {
+                                if let Ok(text) = vm.to_js_string(v) {
+                                    msg = format!("__ZIPP_EXIT_TEXT__:{text}");
+                                }
+                            }
+                        }
+                    }
+                }
                 if !out_err.is_null() {
-                    unsafe { *out_err = ZippOwnedBuf::from_string(e.0) };
+                    unsafe { *out_err = ZippOwnedBuf::from_string(msg) };
                 }
                 ZippStatus::RuntimeError as i32
             }

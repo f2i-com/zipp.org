@@ -430,7 +430,15 @@ fn compile_python_zbc_and_lazy(
     let mut modules_owned: Vec<(String, String)> = vec![("__main__".to_owned(), src.to_owned())];
     let mut files: Vec<(String, bytecode::PyFile)> = Vec::new();
 
-    if let Some(dir) = entry_path.parent().filter(|p| p.is_dir()) {
+    let dir_opt = if file == "<stdin>" || file == "<string>" {
+        None
+    } else {
+        entry_path
+            .parent()
+            .map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
+            .filter(|p| p.is_dir())
+    };
+    if let Some(dir) = dir_opt {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -640,14 +648,26 @@ extern "C" fn python_run_cli(
         ("<string>".to_owned(), code, &args[idx..])
     } else {
         let Some(path) = args.get(idx) else {
-            eprintln!("usage: zipp py [--bc] [-c <code>] <file.py> [args...]");
+            eprintln!("usage: zipp py [--bc] [-c <code>] <file.py|-> [args...]");
             return 1;
         };
-        match std::fs::read_to_string(path) {
-            Ok(s) => (path.clone(), s, &args[idx + 1..]),
-            Err(e) => {
-                eprintln!("zipp py: cannot read '{path}': {e}");
-                return 1;
+        if path == "-" {
+            use std::io::Read;
+            let mut buf = String::new();
+            match std::io::stdin().read_to_string(&mut buf) {
+                Ok(_) => ("<stdin>".to_owned(), buf, &args[idx + 1..]),
+                Err(e) => {
+                    eprintln!("zipp py: cannot read stdin: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            match std::fs::read_to_string(path) {
+                Ok(s) => (path.clone(), s, &args[idx + 1..]),
+                Err(e) => {
+                    eprintln!("zipp py: cannot read '{path}': {e}");
+                    return 1;
+                }
             }
         }
     };
@@ -688,6 +708,17 @@ extern "C" fn python_run_cli(
     let _ = out.to_vec_and_free();
     if rc != ZippStatus::Ok as i32 {
         let msg = err.to_string_and_free();
+        if let Some(code_str) = msg.strip_prefix("__ZIPP_EXIT_CODE__:") {
+            if let Ok(code) = code_str.trim().parse::<u8>() {
+                return code as i32;
+            }
+        }
+        if let Some(text) = msg.strip_prefix("__ZIPP_EXIT_TEXT__:") {
+            if !text.is_empty() {
+                eprintln!("{text}");
+            }
+            return 1;
+        }
         if !msg.is_empty() {
             eprintln!("zipp py: {msg}");
         }
