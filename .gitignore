@@ -56,3 +56,5 @@ bench/apps/node_modules/
 # A bound decode plan with its weights replaced by sizes, for
 # gpu-lab/scripts/profile-decode.cjs. Generated, and specific to one model.
 crates/zipp-wasm/gpu-lab/skeleton.json
+
+plugins/*/target/

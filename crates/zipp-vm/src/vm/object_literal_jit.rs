@@ -118,11 +118,9 @@ pub(crate) extern "win64" fn jit_new_object(vm: *mut core::ffi::c_void, hint: u3
     crate::vm::helpers_misc::catch_effectful_jit_u64(|| {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         vm.maybe_gc();
-        let idx = if hint > 0 {
-            vm.heap.alloc_ctor_object(hint as usize, None)
-        } else {
-            vm.heap.alloc(HeapObj::Object(Box::new(ObjMap::new())))
-        };
+        // An empty literal can take a recycled empty shell too. A zero hint
+        // leaves its storage empty when the heap is not using ready objects.
+        let idx = vm.heap.alloc_ctor_object(hint as usize, None);
         vm.realm_born(idx, vm.obj_proto);
         Value::heap(idx).bits()
     })
@@ -410,6 +408,16 @@ pub(crate) extern "win64" fn jit_new_array(
         // unsafe read so a malformed direct FFI call fails closed.
         if !regs_window_valid(vm, regs, reg_count) {
             return crate::codegen::SELF_CALL_DEOPT;
+        }
+
+        #[cfg(not(feature = "safe-sandbox"))]
+        if argc <= crate::heap::READY_ARRAY_CAP && vm.obj_realm.is_empty() {
+            // SAFETY: `regs_window_valid` verified `arg_base + argc <= reg_count`
+            // inside `vm.regs`, and `Value` is a transparent `u64`.
+            let src = unsafe { std::slice::from_raw_parts(regs.add(arg_base) as *const Value, argc) };
+            if let Some(idx) = vm.heap.alloc_array_ready(src) {
+                return Value::heap(idx).bits();
+            }
         }
 
         let mut items = vm.heap.take_arr_buf(argc);

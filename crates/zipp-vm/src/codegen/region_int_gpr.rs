@@ -2534,6 +2534,7 @@ fn emit_loc_copy(ops: &mut crate::codegen::X64Asm, d: Loc, s: Src, lazy: &FxHash
 /// result sends the caller back to the xmm emitter, except `PoolOverflow`,
 /// which invites one shared-home re-plan first (B119).
 #[allow(clippy::too_many_arguments)]
+#[cold]
 pub(crate) fn compile_region_int_gpr(
     proto: &FuncProto,
     start: u32,

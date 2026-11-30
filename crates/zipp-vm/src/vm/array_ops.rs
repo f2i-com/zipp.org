@@ -988,22 +988,87 @@ impl<'p> Vm<'p> {
         // map/filter step 5: ArraySpeciesCreate(O, len | 0) runs BEFORE the first
         // callback, so the `constructor`/@@species Gets and the species
         // constructor observe the array as it was; each result element is then
-        // defined on the target as it is produced. Only a CUSTOM species yields a
-        // target — the ordinary-array answer (`None`) keeps the dense `out` Vec,
-        // so the hot path is unchanged.
-        let species_target = match mode {
-            EachMode::Map => self.array_species_create(receiver, snapshot_len as u64)?,
-            EachMode::Filter => self.array_species_create(receiver, 0)?,
-            EachMode::ForEach => None,
+        // defined on the target as it is produced. Ordinary arrays AND clean
+        // 1-hop ctor-less `Array` subclasses (e.g. DOM `NodeList`) both stay on
+        // the dense `out` Vec + `d3_cb_target` fast path (since
+        // `CreateDataPropertyOrThrow` on a fresh Array never observes inherited
+        // accessors on `Sub.prototype`); only arbitrary custom species yield a
+        // pre-allocated `species_target`.
+        let (species_target, species_sub_proto) = match mode {
+            EachMode::ForEach => (None, None),
+            EachMode::Map | EachMode::Filter => {
+                let slen = if matches!(mode, EachMode::Map) {
+                    snapshot_len as u64
+                } else {
+                    0
+                };
+                if self.array_species_is_default(receiver) {
+                    (None, None)
+                } else if let Some(sp) = self.array_clean_subclass_species_proto(receiver, slen) {
+                    (None, Some(sp))
+                } else {
+                    (self.array_species_create(receiver, slen)?, None)
+                }
+            }
         };
         if snapshot_len == 0 {
             return Ok(Some(match mode {
                 EachMode::ForEach => Value::UNDEFINED,
                 EachMode::Map | EachMode::Filter => match species_target {
                     Some(target) => target,
-                    None => self.alloc_array_current_realm(Vec::new()),
+                    None => {
+                        let arr = self.alloc_array_current_realm(Vec::new());
+                        if let Some(sp) = species_sub_proto {
+                            self.proto_of.insert(arr.heap_index(), sp);
+                        }
+                        arr
+                    }
                 },
             }));
+        }
+        // Fast pure-Rust lanes for common builtin identity/predicate callbacks
+        // (`arr.filter(Boolean)` and all-string `arr.map(String)`): zero JS
+        // callback dispatch, zero register window, zero rooting overhead.
+        if species_target.is_none()
+            && matches!(mode, EachMode::Filter)
+            && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
+        {
+            let mut filtered = self.heap.take_arr_buf(snapshot_len);
+            if let HeapObj::Array(items) = self.heap.get(idx) {
+                let n = snapshot_len.min(items.len());
+                for &v in &items[..n] {
+                    if !v.is_hole() && self.truthy(v) {
+                        filtered.push(v);
+                    }
+                }
+            }
+            let arr = self.alloc_array_current_realm(filtered);
+            if let Some(sp) = species_sub_proto {
+                self.proto_of.insert(arr.heap_index(), sp);
+            }
+            return Ok(Some(arr));
+        }
+        if species_target.is_none()
+            && matches!(mode, EachMode::Map)
+            && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::String, cb)
+        {
+            let all_strs = match self.heap.get(idx) {
+                HeapObj::Array(items) if items.len() >= snapshot_len => items[..snapshot_len]
+                    .iter()
+                    .all(|&v| v.is_heap() && self.heap.is_str_like(v.heap_index())),
+                _ => false,
+            };
+            if all_strs {
+                let mut mapped = self.heap.take_arr_buf(snapshot_len);
+                if let HeapObj::Array(items) = self.heap.get(idx) {
+                    mapped.extend_from_slice(&items[..snapshot_len]);
+                }
+                let arr = self.alloc_array_current_realm(mapped);
+                if let Some(sp) = species_sub_proto {
+                    self.proto_of.insert(arr.heap_index(), sp);
+                }
+                return Ok(Some(arr));
+            }
         }
         // The fused kernels inline the callback over (element, index) only and run
         // with `this`=undefined, so they cannot honour a thisArg, a 3rd "array"
@@ -1049,10 +1114,15 @@ impl<'p> Vm<'p> {
         let mut start = 0usize;
         #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
         let start = 0usize;
+        // Fused `map_kernel` and `filter_kernel` only process leading `is_int()`
+        // runs: skip kernel probing immediately on object/string/DOM arrays.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let first_is_int = kernel_ok
+            && snapshot_len >= 2
+            && matches!(self.heap.get(idx), HeapObj::Array(items) if items.first().is_some_and(|v| v.is_int()));
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if matches!(mode, EachMode::Map)
-            && kernel_ok
-            && snapshot_len >= 2
+            && first_is_int
             && self.jit_fused_ok()
             && self.jit_recurse_depth == 0
             && cb.is_heap()
@@ -1122,8 +1192,7 @@ impl<'p> Vm<'p> {
         // that element to the per-element tail (which evaluates JS truthiness).
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if matches!(mode, EachMode::Filter)
-            && kernel_ok
-            && snapshot_len >= 2
+            && first_is_int
             && self.jit_fused_ok()
             && self.jit_recurse_depth == 0
             && cb.is_heap()
@@ -1192,6 +1261,57 @@ impl<'p> Vm<'p> {
             }
         }
 
+        // Zero-window D3 direct callback fast path for `map` / `filter` / `forEach`
+        // when `cb` is already a D3-compiled Tier-O body: skips `open_cb_window`,
+        // register-window resize/clear, activation push/pop, and per-element GC
+        // unlock/re-rooting. On any deopt (`SELF_CALL_DEOPT`), GC request, or hole,
+        // stops cleanly at `start = i` and lets the windowed tail finish `[i, len)`.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if start < snapshot_len && species_target.is_none() && snapshot_len <= i32::MAX as usize {
+            if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                let this_bits = this_arg.bits();
+                let recv_bits = receiver.bits();
+                let mut i = start;
+                while i < snapshot_len {
+                    if self.heap.gc_requested {
+                        break;
+                    }
+                    let v = match self.heap.get(idx) {
+                        HeapObj::Array(items) => match items.get(i) {
+                            Some(&elem) if !elem.is_hole() => elem,
+                            _ => break,
+                        },
+                        _ => break,
+                    };
+                    let r_bits = bridge(
+                        d3_entry,
+                        vm_ptr,
+                        this_bits,
+                        cb_idx,
+                        v.bits(),
+                        Value::int(i as i32).bits(),
+                        recv_bits,
+                    );
+                    if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                        break;
+                    }
+                    let r = Value::from_bits(r_bits);
+                    match mode {
+                        EachMode::Map => out.push(r),
+                        EachMode::Filter => {
+                            if self.truthy(r) {
+                                out.push(v);
+                            }
+                        }
+                        EachMode::ForEach => {}
+                    }
+                    i += 1;
+                }
+                start = i;
+            }
+        }
+
         // Per-element path for `[start, len)` — the whole array when no kernel
         // ran, or just the tail after a kernel bail (or nothing if it completed).
         let run_tail = start < snapshot_len;
@@ -1219,10 +1339,16 @@ impl<'p> Vm<'p> {
         // kept later is rooted as it is kept (`out` is a Rust Vec).
         let callback_roots = self.host_result_roots.len();
         if run_tail {
-            if let Err(e) = self.reserve_host_roots(4 + out.len()) {
+            if let Err(e) = self.reserve_host_roots(5 + out.len()) {
                 err = Some(e);
             } else {
-                for held in [cb, this_arg, receiver, species_target.unwrap_or(Value::UNDEFINED)] {
+                for held in [
+                    cb,
+                    this_arg,
+                    receiver,
+                    species_target.unwrap_or(Value::UNDEFINED),
+                    species_sub_proto.unwrap_or(Value::UNDEFINED),
+                ] {
                     self.push_host_root(held);
                 }
                 self.host_result_roots
@@ -1333,7 +1459,13 @@ impl<'p> Vm<'p> {
                 // CURRENT realm — for a built-in that is the built-in's OWN
                 // realm, so `otherRealm.a.map(f)` returns an array whose
                 // prototype is the other realm's (sm/Array/species.js line 156).
-                None => self.alloc_array_current_realm(out),
+                None => {
+                    let arr = self.alloc_array_current_realm(out);
+                    if let Some(sp) = species_sub_proto {
+                        self.proto_of.insert(arr.heap_index(), sp);
+                    }
+                    arr
+                }
             })),
         }
     }
@@ -1377,6 +1509,82 @@ impl<'p> Vm<'p> {
         Value::heap(idx)
     }
 
+    /// Fast check for a clean 1-hop ctor-less `class Sub extends Array {}`
+    /// subclass (e.g. DOM `NodeList`) whose `Sub.prototype.constructor` is `Sub`
+    /// and which inherits pristine `%Array%[@@species]`. Returns
+    /// `Some(Sub.prototype)` when `ArraySpeciesCreate(original, len)` is
+    /// guaranteed to construct an ordinary `Array` with `[[Prototype]] = Sub.prototype`
+    /// without observable getters or custom constructor code.
+    pub(crate) fn array_clean_subclass_species_proto(
+        &mut self,
+        original: Value,
+        len: u64,
+    ) -> Option<Value> {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            if original.is_heap()
+                && len <= u32::MAX as u64
+                && self.obj_realm.is_empty()
+                && self.native_callee_realm.is_none()
+                && self.arr_proto != 0
+                && self.array_ctor != 0
+            {
+                let oidx = original.heap_index();
+                if matches!(self.heap.get(oidx), HeapObj::Array(_))
+                    && (self.arr_props.is_empty()
+                        || !self.arr_props.has(oidx)
+                        || self
+                            .arr_props
+                            .get(&oidx)
+                            .is_none_or(|m| m.pos("constructor").is_none()))
+                {
+                    let sub_proto_bits = self.proto_of.raw_bits(oidx);
+                    if sub_proto_bits != 0 {
+                        let sub_proto = Value::from_bits(sub_proto_bits);
+                        let sub_ci = if sub_proto.is_heap() {
+                            match self.heap.get(sub_proto.heap_index()) {
+                                HeapObj::Object(sp) => sp.pos("constructor").and_then(|slot| {
+                                    (!sp.is_accessor_at(slot))
+                                        .then(|| sp.val_at(slot))
+                                        .filter(|v| v.is_heap())
+                                        .map(Value::heap_index)
+                                }),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(ci) = sub_ci {
+                            let no_own_species = match self.heap.get(ci) {
+                                HeapObj::Class(c) => {
+                                    c.parent == Some(self.array_ctor)
+                                        && c.statics.pos("@@species").is_none()
+                                        && !c.static_getters.iter().any(|(k, _)| k == "@@species")
+                                        && !c.static_setters.iter().any(|(k, _)| k == "@@species")
+                                        && (self.arr_props.is_empty() || !self.arr_props.has(ci))
+                                }
+                                _ => false,
+                            };
+                            if no_own_species && self.array_ctor_species_is_default() {
+                                if let Some((_, entry)) = self.resolve_ctor_chain_cached(ci) {
+                                    if entry.kind == 3 && entry.target_val.bits() == sub_proto_bits {
+                                        return Some(sub_proto);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        {
+            let _ = (original, len);
+            None
+        }
+    }
+
     /// ArraySpeciesCreate(originalArray, length), but returns `None` to signal that
     /// the caller should keep its existing fast dense-array path — the constructor is
     /// the intrinsic `%Array%`, is absent/undefined, or carries no custom `@@species`.
@@ -1394,6 +1602,30 @@ impl<'p> Vm<'p> {
     ) -> Result<Option<Value>, Thrown> {
         if self.array_species_is_default(original) {
             return Ok(None);
+        }
+        if let Some(sub_proto) = self.array_clean_subclass_species_proto(original, len) {
+            let aidx = if len == 0 {
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    match self.heap.alloc_array_ready(&[]) {
+                        Some(idx) => idx,
+                        None => self.heap.alloc_array_settled(Vec::new()),
+                    }
+                }
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    self.heap.alloc_array_settled(Vec::new())
+                }
+            } else if len as usize > crate::vm::MAX_DENSE_ARRAY_LEN {
+                let idx = self.heap.alloc_array_settled(Vec::new());
+                self.array_js_len.insert(idx, len as u32);
+                idx
+            } else {
+                self.heap
+                    .alloc_array_settled(vec![Value::HOLE; len as usize])
+            };
+            self.proto_of.insert(aidx, sub_proto);
+            return Ok(Some(Value::heap(aidx)));
         }
         // ArraySpeciesCreate step 1-2: if IsArray(originalArray) is false, return
         // ArrayCreate(length) — `constructor`/`@@species` are NOT consulted for a
@@ -1496,6 +1728,34 @@ impl<'p> Vm<'p> {
         };
         self.species_memo.set((ap_ver, ms as u32, ctor_ver, cs as u32, ctor.val_at(cs).bits()));
         true
+    }
+
+    /// True iff `%Array%[@@species]` is still the intrinsic `SPECIES_GET` accessor
+    /// (reusing `species_memo` so repeated subclass species checks do zero `ObjMap::pos`).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn array_ctor_species_is_default(&self) -> bool {
+        if self.array_ctor == 0 {
+            return false;
+        }
+        let HeapObj::Object(ctor) = self.heap.get(self.array_ctor) else {
+            return false;
+        };
+        let ctor_ver = self.heap.version_of(self.array_ctor);
+        let (_, _, cv, cs, getter) = self.species_memo.get();
+        if cv == ctor_ver && getter != 0 {
+            let cs = cs as usize;
+            let g = Value::from_bits(getter);
+            return ctor.val_get_ref(cs).is_some_and(|v| v.bits() == getter)
+                && ctor.is_accessor_at(cs)
+                && matches!(self.heap.get(g.heap_index()), HeapObj::Native(id) if *id == native::SPECIES_GET);
+        }
+        ctor.pos("@@species").is_some_and(|slot| {
+            let g = ctor.val_at(slot);
+            ctor.attr_at(slot).accessor
+                && g.is_heap()
+                && matches!(self.heap.get(g.heap_index()), HeapObj::Native(id) if *id == native::SPECIES_GET)
+        })
     }
 
     /// Append one concat element at the running index `n`: define it on the
@@ -2052,7 +2312,7 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Some(match target {
                     Some(a) => a,
-                    None => Value::heap(self.heap.alloc(HeapObj::Array(out))),
+                    None => Value::heap(self.heap.alloc_array_settled(out)),
                 }))
             }
             "filter" => {
@@ -2080,7 +2340,7 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Some(match target {
                     Some(a) => a,
-                    None => Value::heap(self.heap.alloc(HeapObj::Array(out))),
+                    None => Value::heap(self.heap.alloc_array_settled(out)),
                 }))
             }
             "some" => {
@@ -3069,7 +3329,11 @@ impl<'p> Vm<'p> {
                     }
                     let len = len as usize;
                     self.preflight_materialized_array(len)?;
-                    let mut out = Vec::with_capacity(len);
+                    let mut out = if len > 0 {
+                    self.heap.take_arr_buf(len)
+                } else {
+                    Vec::new()
+                };
                     for k in 0..len {
                         let v =
                             self.get_index(Value::heap(idx), Value::num((len - 1 - k) as f64))?;
@@ -3332,7 +3596,7 @@ impl<'p> Vm<'p> {
                                 }
                                 kf += 1.0;
                             }
-                            Ok(Some(Value::heap(self.heap.alloc(HeapObj::Array(out)))))
+                            Ok(Some(Value::heap(self.heap.alloc_array_settled(out))))
                         }
                     };
                 }
@@ -3806,6 +4070,8 @@ impl<'p> Vm<'p> {
             "at" => {
                 // Negative index counts from the end; out of range → undefined.
                 // LengthOfArrayLike precedes ToIntegerOrInfinity(index).
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                self.settle_arr_stub_mirrors(idx);
                 let len = match self.heap.get(idx) {
                     HeapObj::Array(items) => items.len(),
                     _ => 0,
@@ -3836,6 +4102,8 @@ impl<'p> Vm<'p> {
                 // searches on big arrays). Safe here: this dense path is hole-free
                 // (holey/side-table arrays were routed to array_like_search above)
                 // and `===` runs no user code, so the Vec cannot change mid-scan.
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                self.settle_arr_stub_mirrors(idx);
                 let len = match self.heap.get(idx) {
                     HeapObj::Array(items) => items.len() as i64,
                     _ => 0,
@@ -3871,6 +4139,8 @@ impl<'p> Vm<'p> {
             "includes" => {
                 // In-place scan (no snapshot copy) — see "indexOf" for why this
                 // is safe on the hole-free dense path.
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                self.settle_arr_stub_mirrors(idx);
                 let len = match self.heap.get(idx) {
                     HeapObj::Array(items) => items.len() as i64,
                     _ => 0,
@@ -4272,6 +4542,61 @@ impl<'p> Vm<'p> {
                     ScanRun::Answer(v) => return Ok(Some(v)),
                     ScanRun::From(i) => i,
                 };
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                let start = if start < len && len <= i32::MAX as usize {
+                    if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                        let this_bits = this_arg.bits();
+                        let recv_bits = receiver.bits();
+                        let mut i = start;
+                        while i < len {
+                            if self.heap.gc_requested {
+                                break;
+                            }
+                            let v = match self.heap.get(idx) {
+                                HeapObj::Array(items) => match items.get(i) {
+                                    Some(&elem) if !elem.is_hole() => elem,
+                                    _ => break,
+                                },
+                                _ => break,
+                            };
+                            let r_bits = bridge(
+                                d3_entry,
+                                vm_ptr,
+                                this_bits,
+                                cb_idx,
+                                v.bits(),
+                                Value::int(i as i32).bits(),
+                                recv_bits,
+                            );
+                            if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                                break;
+                            }
+                            let t = self.truthy(Value::from_bits(r_bits));
+                            match name {
+                                "find" if t => return Ok(Some(v)),
+                                "findIndex" if t => return Ok(Some(Value::int(i as i32))),
+                                "some" if t => return Ok(Some(Value::bool(true))),
+                                "every" if !t => return Ok(Some(Value::bool(false))),
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        if i == len {
+                            return Ok(Some(match name {
+                                "find" => Value::UNDEFINED,
+                                "findIndex" => Value::int(-1),
+                                "some" => Value::bool(false),
+                                _ => Value::bool(true),
+                            }));
+                        }
+                        i
+                    } else {
+                        start
+                    }
+                } else {
+                    start
+                };
                 #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
                 let start = 0usize;
                 // A compiled predicate runs over one reused window, as the
@@ -4454,6 +4779,45 @@ impl<'p> Vm<'p> {
                                 }
                             }
                         }
+                    }
+                }
+
+                // Zero-window D3 direct reducer loop (`d3_proto_ok` already requires
+                // `param_count <= 3`, `rest_reg.is_none()`, and `arguments_reg.is_none()`,
+                // so a D3 reducer can never observe the 4th `array` argument).
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                if start < snapshot_len && snapshot_len <= i32::MAX as usize {
+                    if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                        let undef_bits = Value::UNDEFINED.bits();
+                        let mut i = start;
+                        while i < snapshot_len {
+                            if self.heap.gc_requested {
+                                break;
+                            }
+                            let v = match self.heap.get(idx) {
+                                HeapObj::Array(items) => match items.get(i) {
+                                    Some(&elem) if !elem.is_hole() => elem,
+                                    _ => break,
+                                },
+                                _ => break,
+                            };
+                            let r_bits = bridge(
+                                d3_entry,
+                                vm_ptr,
+                                undef_bits,
+                                cb_idx,
+                                acc.bits(),
+                                v.bits(),
+                                Value::int(i as i32).bits(),
+                            );
+                            if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                                break;
+                            }
+                            acc = Value::from_bits(r_bits);
+                            i += 1;
+                        }
+                        start = i;
                     }
                 }
 
@@ -4806,7 +5170,11 @@ impl<'p> Vm<'p> {
                     _ => 0,
                 };
                 let this = Value::heap(idx);
-                let mut out = Vec::with_capacity(len);
+                let mut out = if len > 0 {
+                    self.heap.take_arr_buf(len)
+                } else {
+                    Vec::new()
+                };
                 for k in 0..len {
                     let from = len - k - 1;
                     out.push(self.array_iter_get(this, from)?.unwrap_or(Value::UNDEFINED));
@@ -4935,7 +5303,11 @@ impl<'p> Vm<'p> {
                 }
                 let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let this = Value::heap(idx);
-                let mut out = Vec::with_capacity(len as usize);
+                let mut out = if len > 0 {
+                    self.heap.take_arr_buf(len as usize)
+                } else {
+                    Vec::new()
+                };
                 for k in 0..len as usize {
                     if k as i64 == actual {
                         out.push(value);

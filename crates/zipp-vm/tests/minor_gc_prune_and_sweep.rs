@@ -127,6 +127,41 @@ fn minor_gc_prune_and_sweep_answers_as_node() {
     );
 }
 
+#[cfg(not(feature = "safe-sandbox"))]
+#[test]
+fn recycled_objects_discard_builtin_subclass_brands() {
+    // A small nursery makes the batches cross minor collections. Run in a
+    // child so the budget is latched before startup without affecting peers.
+    if std::env::var("ZIPP_NURSERY_YOUNG_BUDGET").as_deref() != Ok("1024") {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recycled_objects_discard_builtin_subclass_brands"])
+            .env("ZIPP_NURSERY_YOUNG_BUDGET", "1024")
+            .output()
+            .expect("run with a small nursery");
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        return;
+    }
+    let result = zipp_vm::run(r#"
+        class BareError extends Error { constructor() { super(); } }
+        class Plain {}
+        class AsyncStack extends AsyncDisposableStack {}
+        class SyncStack extends DisposableStack {}
+        const retained = [];
+        for (let i = 0; i < 256; i++) retained.push(new BareError(), new AsyncStack());
+        for (let cycle = 0; cycle < 4; cycle++) {
+            for (let i = 0; i < 512; i++) { new BareError(); new AsyncStack(); }
+            for (let i = 0; i < 512; i++) {
+                if (Error.isError({}) || Error.isError(new Plain()))
+                    throw new Error("fresh object retained the previous Error brand");
+                new SyncStack().use(null);
+            }
+        }
+        print(Error.isError(retained[0]), retained[1].use(null) === null);
+    "#).expect("program compiles");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.output, ["true true"]);
+}
+
 #[test]
 fn minor_gc_prune_and_sweep_all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");

@@ -40,27 +40,98 @@ use std::fmt::Write as _;
 /// raised without bound. Above 512 that term dominates and the curve inverts.
 pub(crate) const SMALL_CONCAT_FLAT_UNITS: usize = 256;
 
+/// Two-digit ASCII decimal table (`"00"` .. `"99"`): formats 2 decimal digits
+/// per lookup with zero divisions for `0..100` and half as many for larger ints.
+const DEC_PAIRS: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 /// Decimal ASCII form of an i32 written into a stack buffer: the digits live
 /// in `buf[start..]` of the returned `(buf, start)`. No allocation — the
 /// string⊕int concat fast path copies them straight into its result buffer.
 #[inline]
 pub(crate) fn fmt_i32_buf(n: i32) -> ([u8; 12], usize) {
     let mut buf = [0u8; 12];
+    if (0..10).contains(&n) {
+        buf[11] = b'0' + n as u8;
+        return (buf, 11);
+    }
+    if (10..100).contains(&n) {
+        let p = (n as usize) * 2;
+        buf[10] = DEC_PAIRS[p];
+        buf[11] = DEC_PAIRS[p + 1];
+        return (buf, 10);
+    }
     let mut i = buf.len();
     let mut m = n.unsigned_abs(); // u32 also represents |i32::MIN|.
-    loop {
+    while m >= 100 {
+        let rem = (m % 100) as usize * 2;
+        m /= 100;
+        i -= 2;
+        buf[i] = DEC_PAIRS[rem];
+        buf[i + 1] = DEC_PAIRS[rem + 1];
+    }
+    if m >= 10 {
+        let rem = m as usize * 2;
+        i -= 2;
+        buf[i] = DEC_PAIRS[rem];
+        buf[i + 1] = DEC_PAIRS[rem + 1];
+    } else {
         i -= 1;
-        buf[i] = b'0' + (m % 10) as u8;
-        m /= 10;
-        if m == 0 {
-            break;
-        }
+        buf[i] = b'0' + m as u8;
     }
     if n < 0 {
         i -= 1;
         buf[i] = b'-';
     }
     (buf, i)
+}
+
+/// Assemble `"<prefix><int>"` into a 64-byte stack buffer without touching
+/// heap scratch storage when `prefix.len() <= 52`. Returns `None` for longer
+/// prefixes so the caller falls back to `Vm::idx_key_scratch`.
+#[inline]
+pub(crate) fn format_concat_key_stack<'a>(
+    buf: &'a mut [u8; 64],
+    prefix: &str,
+    key: i32,
+) -> Option<&'a str> {
+    let plen = prefix.len();
+    if plen > 52 {
+        return None;
+    }
+    buf[..plen].copy_from_slice(prefix.as_bytes());
+    let len = if (0..10).contains(&key) {
+        buf[plen] = b'0' + key as u8;
+        plen + 1
+    } else if (10..100).contains(&key) {
+        let p = (key as usize) * 2;
+        buf[plen] = DEC_PAIRS[p];
+        buf[plen + 1] = DEC_PAIRS[p + 1];
+        plen + 2
+    } else {
+        let (digits, start) = fmt_i32_buf(key);
+        let dlen = digits.len() - start;
+        buf[plen..plen + dlen].copy_from_slice(&digits[start..]);
+        plen + dlen
+    };
+    #[cfg(feature = "safe-sandbox")]
+    {
+        std::str::from_utf8(&buf[..len]).ok()
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        // SAFETY: `prefix` is valid UTF-8 and appended decimal digits are ASCII.
+        Some(unsafe { std::str::from_utf8_unchecked(&buf[..len]) })
+    }
 }
 
 /// Default-on fast path for appending one of the heap's 128 permanently
@@ -294,6 +365,11 @@ impl<'p> Vm<'p> {
         #[cfg(feature = "instrument")]
         self.instrument_preflight_heap_growth(grown.saturating_mul(std::mem::size_of::<Value>()))
             .map_err(|message| Thrown(message.into()))?;
+        #[cfg(not(feature = "safe-sandbox"))]
+        if out.capacity() == 0 && grown <= crate::heap::ARR_POOL_MAX_CAP {
+            *out = self.heap.take_arr_buf(grown);
+            return Ok(());
+        }
         out.try_reserve_exact(grown - out.len())
             .map_err(|_| Thrown::from_static("RangeError: array allocation failed"))
     }
@@ -1680,32 +1756,28 @@ impl<'p> Vm<'p> {
         }
         // Fast path: string + string (the hot concat shape, incl. jit_concat) —
         // strings pass ToPrimitive unchanged, so skipping it is unobservable.
-        if va.is_heap()
-            && vb.is_heap()
-            && self.heap.is_str_like(va.heap_index())
-            && self.heap.is_str_like(vb.heap_index())
-        {
+        if va.is_heap() && vb.is_heap() {
             let (li, ri) = (va.heap_index(), vb.heap_index());
-            let llen = self.heap.str_units(li).unwrap_or(0);
-            let rlen = self.heap.str_units(ri).unwrap_or(0);
-            let total = llen
-                .checked_add(rlen)
-                .filter(|&n| n <= MAX_STRING_UNITS)
-                .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
-            // Never create a zero-growth rope. Repeated `large += ""` could
-            // otherwise grow an arbitrarily deep object graph while its string
-            // length stayed fixed, defeating every length-derived traversal cap.
-            // Keep the established fresh-result invariant for JIT concat chains
-            // by materialising a fresh flat string instead of aliasing a child.
-            if llen == 0 || rlen == 0 {
-                return Ok(Value::heap(self.heap.alloc_concat_flat(li, ri, total)));
+            if let Some(idx) = self.heap.try_concat_flat_wellformed(
+                li,
+                ri,
+                SMALL_CONCAT_FLAT_UNITS,
+                MAX_STRING_UNITS,
+            ) {
+                return Ok(Value::heap(idx));
             }
-            // A SMALL result is built flat eagerly (one alloc, no flatten
-            // later); only a large one pays for a rope node.
-            if total <= SMALL_CONCAT_FLAT_UNITS {
-                return Ok(Value::heap(self.heap.alloc_concat_flat(li, ri, total)));
+            if self.heap.is_str_like(li) && self.heap.is_str_like(ri) {
+                let llen = self.heap.str_units(li).unwrap_or(0);
+                let rlen = self.heap.str_units(ri).unwrap_or(0);
+                let total = llen
+                    .checked_add(rlen)
+                    .filter(|&n| n <= MAX_STRING_UNITS)
+                    .ok_or_else(|| Thrown::from_static("RangeError: Invalid string length"))?;
+                if llen == 0 || rlen == 0 || total <= SMALL_CONCAT_FLAT_UNITS {
+                    return Ok(Value::heap(self.heap.alloc_concat_flat(li, ri, total)));
+                }
+                return Ok(Value::heap(self.heap.alloc_cons(li, ri, total)));
             }
-            return Ok(Value::heap(self.heap.alloc_cons(li, ri, total)));
         }
         // Fast path: string + int (the `"key_" + i` map-key shape; both sides are
         // primitives, so skipping ToPrimitive is unobservable). A SMALL result is
@@ -2665,7 +2737,17 @@ impl<'p> Vm<'p> {
         if va.is_int() && vb.is_int() {
             return false;
         }
-        if (va.is_heap() && vb.is_heap()) || (va.is_number() && vb.is_number()) {
+        if va.is_heap() && vb.is_heap() {
+            // A shaped plain Object (only `HeapObj::Object` ever carries a
+            // non-DICT shape in `hot_mirror`) is never `===` equal to any
+            // other heap value with distinct bits (`next !== end`, `el !== root`).
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            if self.heap.hot_mirror_of(va.heap_index()).shape != crate::shape::DICT {
+                return false;
+            }
+            return self.strict_eq_vals(va, vb);
+        }
+        if va.is_number() && vb.is_number() {
             return self.strict_eq_vals(va, vb);
         }
         false
@@ -2696,22 +2778,26 @@ impl<'p> Vm<'p> {
             }
             // Fast path for two pinned 1..=8B packed ASCII strings: bit 63 set in
             // `upvals_mirror` uniquely identifies a packed short ASCII `HeapObj::Str`,
-            // and `this_mirror` carries its exact length. Avoids two `Heap::objs`
-            // lookups + byte-slice comparisons on short identifier/tag equality.
+            // and `this_mirror` carries its exact length. Only probed when JIT is
+            // enabled (only JIT paths pin strings into `upvals_mirror`).
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            {
+            if self.jit_enabled {
                 let ua = self.heap.upvals_mirror_of(ai);
                 let ub = self.heap.upvals_mirror_of(bi);
                 if (ua & ub) & (1u64 << 63) != 0 {
                     return ua == ub && self.heap.this_mirror_of(ai) == self.heap.this_mirror_of(bi);
                 }
             }
-            if self.heap.is_str_like(ai) && self.heap.is_str_like(bi) {
-                return self.heap.str_eq(ai, bi);
-            }
-            // BigInt === BigInt compares by value (1n === 1n), not heap identity.
-            // Canonical form: a Small (i128) never equals a Big (beyond-i128).
+            // Single Heap::objs lookup per operand (avoids 2x is_str_like + 2x str_eq
+            // redundant indexing on both native interpreter and WASM).
             match (self.heap.get(ai), self.heap.get(bi)) {
+                (HeapObj::Str(a), HeapObj::Str(b)) => return a.as_bytes() == b.as_bytes(),
+                (
+                    HeapObj::Str(_) | HeapObj::Cons { .. },
+                    HeapObj::Str(_) | HeapObj::Cons { .. },
+                ) => return self.heap.str_eq(ai, bi),
+                // BigInt === BigInt compares by value (1n === 1n), not heap identity.
+                // Canonical form: a Small (i128) never equals a Big (beyond-i128).
                 (HeapObj::BigInt(x), HeapObj::BigInt(y)) => return x == y,
                 (HeapObj::BigIntBig(x), HeapObj::BigIntBig(y)) => return x == y,
                 _ => {}
@@ -3296,6 +3382,17 @@ impl<'p> Vm<'p> {
             let _ = write!(out, "{n}");
         } else if v.is_heap() {
             let idx = v.heap_index();
+            let obj = self.heap.get(idx);
+            if let HeapObj::Str(s) = obj {
+                if s.is_wellformed() {
+                    // A flat string needs neither cycle detection nor a rope
+                    // traversal stack. Charge the same leaf visit as a rope.
+                    if out.consume_node() {
+                        out.push_str(s.as_str_wf());
+                    }
+                    return;
+                }
+            }
             // Cycles through arrays/proxies/boxed values stringify as an empty
             // join element, matching the observable self-referential Array case.
             if out.active.contains(&idx) {
@@ -3307,7 +3404,7 @@ impl<'p> Vm<'p> {
             }
             out.active.push(idx);
 
-            match self.heap.get(idx) {
+            match obj {
                 HeapObj::Proxy { target, .. } => self.display_value_into(out, *target, depth + 1),
                 #[cfg(not(feature = "wasm-lite"))]
                 HeapObj::Temporal { kind: 0, fields } => {

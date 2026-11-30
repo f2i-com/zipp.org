@@ -35,6 +35,10 @@ pub(crate) struct NativeCb {
     /// The JIT's evictions when `entry` was taken (`Jit::retired_count`):
     /// after one, `entry` may be a parked body its function has replaced.
     retired: usize,
+    /// `Vm::global_route_epoch` when `jit_globals_still_routable(fid)` was last
+    /// proven `true` in `native_cb_entry`: lets `invoke_cb_windowed` verify
+    /// global routes in one integer compare per element.
+    route_epoch: u32,
 }
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -402,6 +406,7 @@ impl<'p> Vm<'p> {
                 self_binding,
                 upvals_raw,
                 retired: cached.retired,
+                route_epoch: cached.global_epoch,
             });
         }
         if frameless && !(!capturing && self.jit.int_body(fid).is_some()) {
@@ -528,8 +533,10 @@ impl<'p> Vm<'p> {
             self.jit.note_cross_pending(fid, &cross_pending);
             self.jit.note_cross_baked(fid, &cross_baked);
             let callable_make = self.build_callable_make_plan(fid);
-            let prop_shape = self.build_prop_shape_plan(fid);
+            let mut prop_shape = self.build_prop_shape_plan(fid);
             let class_read = self.build_class_read_plan(fid);
+            let opt_callees =
+                self.build_opt_callees_for_compile(fid, &mut prop_shape, &cross_plan, &class_read);
             if !self.jit.metered() {
                 let direct_on = crate::codegen::direct_ic_miss_enabled();
                 for (ip, instr) in proto_ref.code.iter().enumerate() {
@@ -563,7 +570,7 @@ impl<'p> Vm<'p> {
                 &callable_make,
                 &prop_shape,
                 &class_read,
-                &crate::codegen::OptCallees::default(),
+                &opt_callees,
                 &prop_key_ids,
                 &enum_switches,
                 &slow_global_loads,
@@ -650,6 +657,7 @@ impl<'p> Vm<'p> {
             self_binding,
             upvals_raw,
             retired,
+            route_epoch: self.global_route_epoch,
         })
     }
 
@@ -699,7 +707,7 @@ impl<'p> Vm<'p> {
             fid,
             ..
         } = *native;
-        if self.global_route_epoch != 0 && !self.jit_globals_still_routable(fid) {
+        if self.global_route_epoch != native.route_epoch && !self.jit_globals_still_routable(fid) {
             return self.call_value(cb, this_val, args);
         }
         // Still compiled (an evicted body is parked, never freed, so `entry`
@@ -803,6 +811,65 @@ impl<'p> Vm<'p> {
             _ => crate::vm::NO_CLOSURE,
         };
         self.resume_frame_window(cb, fid, closure, win, bail as usize)
+    }
+
+    /// Resolve a zero-window D3 direct register-call target for a dense array
+    /// HOF callback (`map`, `filter`, `forEach`, `some`, `every`, `find`,
+    /// `findIndex`, `reduce`). Returns `(bridge_fn, d3_entry_addr, callee_idx)`.
+    /// Pure/CommitTailMut D3 bodies never throw directly and never trigger GC;
+    /// on any deopt (`SELF_CALL_DEOPT`), zero observable side effects occurred
+    /// so the caller seamlessly resumes at the same element via the windowed path.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn d3_cb_target(
+        &self,
+        cb: Value,
+    ) -> Option<(
+        extern "win64" fn(
+            usize,
+            *mut core::ffi::c_void,
+            u64,
+            u32,
+            u64,
+            u64,
+            u64,
+        ) -> u64,
+        usize,
+        u32,
+    )> {
+        if !cb.is_heap()
+            || !self.jit_fused_ok()
+            || self.jit_recurse_depth != 0
+            || self.jit.metered()
+            || self.gc_stress
+            || self.heap.gc_requested
+            || self.global_this == 0
+            || !self.obj_realm.is_empty()
+            || !self.closure_eval_scope.is_empty()
+            || !self.realm_global_objs.is_empty()
+            || self.reentry_exhausted()
+            || self.at_call_cap()
+        {
+            return None;
+        }
+        let cb_idx = cb.heap_index();
+        let fid = self.heap.hot_mirror_of(cb_idx).fid;
+        let d3_raw = *self.jit.d3_table.get(fid as usize)?;
+        if d3_raw == 0 || self.jit.d3_tainted.0[(cb_idx & 255) as usize] == cb_idx {
+            return None;
+        }
+        let bridge_addr = self.jit.d3_call_bridge()?;
+        // SAFETY: `bridge_addr` is emitted by `SharedStubs::compile` with this exact win64 ABI.
+        let bridge: extern "win64" fn(
+            usize,
+            *mut core::ffi::c_void,
+            u64,
+            u32,
+            u64,
+            u64,
+            u64,
+        ) -> u64 = unsafe { core::mem::transmute(bridge_addr) };
+        Some((bridge, (d3_raw & !1) as usize, cb_idx))
     }
 
     /// The callback handle and reused window for a builtin about to call

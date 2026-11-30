@@ -31,7 +31,7 @@
     rt.arrKey = arrKey;
 
     function makeArr() {
-        return { __php: 1, m: new Map(), next: 0n, shared: false, hasRefs: false, pos: 0, _list: true, _e: null };
+        return { __php: 1, m: new Map(), next: 0n, shared: false, hasRefs: false, pos: 0, _list: true, _e: null, _kv: null };
     }
     rt.makeArr = makeArr;
     R.__newMap = function () { return new Map(); };
@@ -78,7 +78,7 @@
         const k = arrKey(key);
         const v = (val !== null && typeof val === "object") ? rt.share(val) : val;
         if (a._list && !(typeof k === "bigint" && k >= 0n && k < a.next)) a._list = false;
-        a._e = null;
+        a._e = null; a._kv = null;
         if (a.hasRefs) {
             const existing = a.m.get(k);
             if (rt.isRef(existing)) {
@@ -97,7 +97,7 @@
         const k = a.next;
         const v = (val !== null && typeof val === "object") ? rt.share(val) : val;
         if (k >= rt.I64_MAX) a._list = false;
-        a._e = null;
+        a._e = null; a._kv = null;
         a.m.set(k, v);
         a.next = k < rt.I64_MAX ? k + 1n : rt.I64_MAX;
     }
@@ -120,6 +120,59 @@
 
     // ---- Literal builders ----
     R.arr = makeArr;
+    function arrLitJs(vals) {
+        const m = new Map();
+        const n = vals.length;
+        for (let i = 0; i < n; i++) {
+            let v = vals[i];
+            if (v !== null && typeof v === "object") {
+                if (v.__php === 5) v = v.v;
+                if (v !== null && typeof v === "object" && v.__php === 1) v.shared = true;
+            }
+            m.set(BigInt(i), v);
+        }
+        return { __php: 1, m: m, next: BigInt(n), shared: false, hasRefs: false, pos: 0, _list: true, _e: null, _kv: null };
+    }
+    // Static-key associative literal: all `keys` proven non-integer strings at compile time!
+    function arrMapLitJs(keys, vals) {
+        const m = new Map();
+        for (let i = 0, n = keys.length; i < n; i++) {
+            let v = vals[i];
+            if (v !== null && typeof v === "object") {
+                if (v.__php === 5) v = v.v;
+                if (v !== null && typeof v === "object" && v.__php === 1) v.shared = true;
+            }
+            m.set(keys[i], v);
+        }
+        return { __php: 1, m: m, next: 0n, shared: false, hasRefs: false, pos: 0, _list: false, _e: null, _kv: null };
+    }
+    const EMPTY_COW_ARR_INIT = { __php: 1, m: new Map(), next: 0n, shared: true, hasRefs: false, pos: 0, _list: true, _e: null, _kv: null };
+    rt.EMPTY_COW_ARR = EMPTY_COW_ARR_INIT;
+    if (typeof __zipp_php_fast_init === "function") {
+        __zipp_php_fast_init(makeArr(), EMPTY_COW_ARR_INIT);
+    }
+    R.arrLit = typeof __zipp_php_arr_lit === "function" ? __zipp_php_arr_lit : arrLitJs;
+    R.arrMapLit = typeof __zipp_php_arr_map_lit === "function" ? __zipp_php_arr_map_lit : arrMapLitJs;
+    R.__nArrLit = typeof __zipp_php_arr_lit === "function"
+        ? __zipp_php_arr_lit
+        : function () { return arrLitJs(arguments); };
+    R.__nArrMapLit = typeof __zipp_php_arr_map_lit === "function"
+        ? __zipp_php_arr_map_lit
+        : function () {
+            const ks = [], vs = [];
+            for (let i = 0; i < arguments.length; i += 2) { ks.push(arguments[i]); vs.push(arguments[i + 1]); }
+            return arrMapLitJs(ks, vs);
+        };
+    R.__nArrGet = typeof __zipp_php_arr_get === "function" ? __zipp_php_arr_get : function () { return undefined; };
+    R.__nUnpack = typeof __zipp_php_unpack === "function" ? __zipp_php_unpack : function () { return undefined; };
+    R.__nJsonEnc = typeof __zipp_php_json_encode === "function" ? __zipp_php_json_encode : function () { return undefined; };
+    R.__nJsonDec = typeof __zipp_php_json_decode === "function" ? __zipp_php_json_decode : function () { return undefined; };
+    R.__nStrRep = typeof __zipp_php_str_replace === "function" ? __zipp_php_str_replace : function () { return undefined; };
+    R.__nPregMatch = typeof __zipp_php_preg_match === "function" ? __zipp_php_preg_match : function () { return undefined; };
+    R.__nOsslEnc = typeof __zipp_php_openssl_enc === "function" ? __zipp_php_openssl_enc : function () { return undefined; };
+    R.__nOsslDec = typeof __zipp_php_openssl_dec === "function" ? __zipp_php_openssl_dec : function () { return undefined; };
+    R.__nStrlen = typeof __zipp_php_strlen === "function" ? __zipp_php_strlen : function () { return undefined; };
+    R.__nCount = typeof __zipp_php_count === "function" ? __zipp_php_count : function () { return undefined; };
     R.arrPush = function (a, val) {
         arrPushInPlace(a, val);
         return a;
@@ -131,7 +184,7 @@
     R.arrRefLit = function (a, key, ref) {
         const r = rt.isRef(ref) ? ref : rt.mkRef(ref);
         a.hasRefs = true;
-        a._e = null;
+        a._e = null; a._kv = null;
         if (key === undefined) {
             const k = a.next;
             if (k >= rt.I64_MAX) a._list = false;
@@ -218,13 +271,31 @@
     };
 
     R.idxIsset = function (target, key) {
+        if (target !== null && typeof target === "object" && target.__php === 1) {
+            let raw;
+            if (typeof key === "bigint") {
+                raw = target.m.get(key);
+            } else if (typeof key === "string") {
+                const len = key.length;
+                if (len === 0 || len > 20) {
+                    raw = target.m.get(key);
+                } else {
+                    const c0 = key.charCodeAt(0);
+                    raw = (c0 > 57 || (c0 < 48 && c0 !== 45)) ? target.m.get(key) : target.m.get(arrKey(key));
+                }
+            } else {
+                raw = target.m.get(arrKey(key));
+            }
+            if (raw === undefined || raw === null) return false;
+            return (typeof raw === "object" && raw.__php === 5) ? raw.v !== null : true;
+        }
         target = rt.deref(target);
         key = rt.deref(key);
         if (target === null || target === undefined) return false;
         if (target.__php === 1) {
-            const k = arrKey(key);
-            if (!target.m.has(k)) return false;
-            return rt.deref(target.m.get(k)) !== null;
+            const raw = target.m.get(arrKey(key));
+            if (raw === undefined || raw === null) return false;
+            return (typeof raw === "object" && raw.__php === 5) ? raw.v !== null : true;
         }
         if (typeof target === "string") {
             let idx = Number(rt.toInt(key));
@@ -236,6 +307,54 @@
             if (m) return rt.truthy(rt.invokeMethod(target, m, [key], null, target.cls, target.cls, false));
         }
         return false;
+    };
+
+    // Combined single-lookup `$target[$key] ?? ...`: returns `undefined` sentinel when unset/null.
+    R.idxCoalesce = function (target, key) {
+        if (target !== null && typeof target === "object" && target.__php === 1) {
+            let raw;
+            if (typeof key === "bigint") {
+                raw = target.m.get(key);
+            } else if (typeof key === "string") {
+                const len = key.length;
+                if (len === 0 || len > 20) {
+                    raw = target.m.get(key);
+                } else {
+                    const c0 = key.charCodeAt(0);
+                    raw = (c0 > 57 || (c0 < 48 && c0 !== 45)) ? target.m.get(key) : target.m.get(arrKey(key));
+                }
+            } else {
+                raw = target.m.get(arrKey(key));
+            }
+            if (raw === undefined || raw === null) return undefined;
+            if (typeof raw === "object" && raw.__php === 5) return raw.v === null ? undefined : raw.v;
+            return raw;
+        }
+        target = rt.deref(target);
+        key = rt.deref(key);
+        if (target === null || target === undefined) return undefined;
+        if (target.__php === 1) {
+            const raw = target.m.get(arrKey(key));
+            if (raw === undefined || raw === null) return undefined;
+            if (typeof raw === "object" && raw.__php === 5) return raw.v === null ? undefined : raw.v;
+            return raw;
+        }
+        if (typeof target === "string") {
+            let idx = Number(rt.toInt(key));
+            if (idx < 0) idx = target.length + idx;
+            return (idx >= 0 && idx < target.length) ? target.charAt(idx) : undefined;
+        }
+        if (target.__php === 2) {
+            const me = rt.findMethod(target.cls, "offsetexists");
+            if (!me || !rt.truthy(rt.invokeMethod(target, me, [key], null, target.cls, target.cls, false))) {
+                return undefined;
+            }
+            const mg = rt.findMethod(target.cls, "offsetget");
+            if (!mg) return undefined;
+            const v = rt.deref(rt.invokeMethod(target, mg, [key], null, target.cls, target.cls, false));
+            return v === null ? undefined : v;
+        }
+        return undefined;
     };
 
     R.idxSet = function (container, key, val) {
@@ -251,7 +370,7 @@
                             if (val !== null && typeof val === "object" && val.__php === 1) val.shared = true;
                         }
                         a._list = false;
-                        a._e = null;
+                        a._e = null; a._kv = null;
                         a.m.set(key, val);
                         return a;
                     }
@@ -261,7 +380,7 @@
                         if (val !== null && typeof val === "object" && val.__php === 1) val.shared = true;
                     }
                     if (a._list && (key < 0n || key >= a.next)) a._list = false;
-                    a._e = null;
+                    a._e = null; a._kv = null;
                     a.m.set(key, val);
                     if (key >= a.next) a.next = key < rt.I64_MAX ? key + 1n : rt.I64_MAX;
                     return a;
@@ -311,7 +430,7 @@
             }
             const k = a.next;
             if (k >= rt.I64_MAX) a._list = false;
-            a._e = null;
+            a._e = null; a._kv = null;
             a.m.set(k, val);
             a.next = k < rt.I64_MAX ? k + 1n : rt.I64_MAX;
             return a;
@@ -345,7 +464,7 @@
             if (!container.m.has(k)) return container;
             const a = cow(container);
             a._list = false;
-            a._e = null;
+            a._e = null; a._kv = null;
             a.m.delete(k);
             return a;
         }
@@ -378,7 +497,7 @@
                 if (rt.isRef(child)) child.v = updated;
                 else {
                     if (a._list && !(typeof ck === "bigint" && ck >= 0n && ck <= a.next && ck < rt.I64_MAX)) a._list = false;
-                    a._e = null;
+                    a._e = null; a._kv = null;
                     a.m.set(ck, updated);
                 }
                 if (typeof ck === "bigint" && ck >= a.next) a.next = ck + 1n;
@@ -407,7 +526,7 @@
                 const child = a.m.get(ck);
                 const updated = rec(child, depth + 1);
                 if (rt.isRef(child)) child.v = updated;
-                else { a._e = null; a.m.set(ck, updated); }
+                else { a._e = null; a._kv = null; a.m.set(ck, updated); }
                 return a;
             }
             return cur;
@@ -438,7 +557,7 @@
                 entry = rt.mkRef(entry === undefined ? null : entry);
                 a.hasRefs = true;
                 if (a._list && !(typeof k === "bigint" && k >= 0n && k <= a.next && k < rt.I64_MAX)) a._list = false;
-                a._e = null;
+                a._e = null; a._kv = null;
                 a.m.set(k, entry);
                 if (typeof k === "bigint" && k >= a.next) a.next = k + 1n;
             }
@@ -460,8 +579,12 @@
                 return { kind: 1, arr: a, keys: keys, idx: 0, key: null, val: null };
             }
             // By-value foreach: mark `v.shared = true` and flatten once via Rust native
-            // `__zipp_php_map_kv` so `foreach` runs in a zero-call bytecode loop with exact snapshot semantics!
+            // `__zipp_php_map_kv`, caching `[keys, vals]` on `v._kv` when `!v.hasRefs` so
+            // subsequent `foreach` passes run with ZERO JS calls and ZERO allocations!
             v.shared = true;
+            if (!v.hasRefs && v._kv !== null) {
+                return { kind: 4, keys: v._kv[0], vals: v._kv[1], len: v._kv[0].length, idx: 0, key: null, val: null };
+            }
             if (typeof __zipp_php_map_kv === "function") {
                 const kv = __zipp_php_map_kv(v.m);
                 const keys = kv[0], vals = kv[1];
@@ -474,6 +597,7 @@
                         }
                     }
                 }
+                if (!v.hasRefs) v._kv = [keys, vals];
                 return { kind: 4, keys: keys, vals: vals, len: keys.length, idx: 0, key: null, val: null };
             }
             const keys = [], vals = [];
@@ -485,6 +609,7 @@
                 keys.push(k);
                 vals.push(val);
             });
+            if (!v.hasRefs) v._kv = [keys, vals];
             return { kind: 4, keys: keys, vals: vals, len: keys.length, idx: 0, key: null, val: null };
         }
         if (v && v.__php === 2) {
@@ -541,6 +666,7 @@
                     entry = rt.mkRef(entry);
                     it.arr.hasRefs = true;
                     it.arr._e = null;
+                    it.arr._kv = null;
                     it.arr.m.set(k, entry);
                 }
                 it.key = k;
@@ -683,7 +809,7 @@
     reg("array_pop", function (arrRef) {
         const a = cow(asArr(arrRef, "array_pop"));
         if (a.m.size === 0) return null;
-        a._e = null;
+        a._e = null; a._kv = null;
         let lastKey, lastVal;
         if (a._list) {
             lastKey = a.next - 1n;
@@ -853,7 +979,7 @@
         for (const [k, v] of a.m) {
             const r = rt.isRef(v) ? v : rt.mkRef(v);
             a.hasRefs = true;
-            a._e = null;
+            a._e = null; a._kv = null;
             a.m.set(k, r);
             const args = arguments.length >= 3 ? [r, k, rt.deref(arg)] : [r, k];
             rt.call(cb, args, null, null, false);

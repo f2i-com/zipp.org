@@ -154,16 +154,28 @@ pub(crate) const FID_MIRROR_STR: u32 = FID_MIRROR_CTOR - 1;
 pub(crate) const STR_MIRROR_INLINE_BIT: u64 = 1u64 << 63;
 
 /// Bit 63 tag in `Heap::upvals_mirror[i]` for a closure with `1..=2` upvalues:
-/// cell 0 sits in bits `0..32`, cell 1 (when present) in bits `32..63`.
+/// cell 0 sits in bits `0..32`, cell 1 (when present) in bits `32..62`.
 #[cfg(feature = "jit")]
 pub(crate) const UPVAL_MIRROR_PACKED_BIT: u64 = 1u64 << 63;
 
+/// Bits 63|62 tag in `Heap::upvals_mirror[i]` for a closure with `3` inline
+/// cell upvalues when all three cell indices fit in 20 bits (`< 1 << 20`):
+/// `c0` in bits `0..20`, `c1` in bits `20..40`, `c2` in bits `40..60`.
+/// Gives zero-load `UpvalGet` and zero-FFI inline `MakeClosure` for 3-capture
+/// closures while falling back to `Upvals::Heap` (bit 63 == 0) above 1M slots.
+#[cfg(feature = "jit")]
+pub(crate) const UPVAL_MIRROR_PACKED3_BIT: u64 = (1u64 << 63) | (1u64 << 62);
+
+/// Exclusive upper bound on each cell index for 3-cell `UPVAL_MIRROR_PACKED3_BIT`
+/// packing (`2^20 = 1,048,576` heap slots).
+pub(crate) const PACKED3_CELL_LIMIT: u32 = 1u32 << 20;
+
 /// Maximum number of upvalue cell indices stored inline inside `HeapObj::Closure`
-/// with zero heap allocation (`2` on all targets).
-/// Closures with `1..=2` cell upvalues pack both cells directly into
-/// `upvals_mirror` (zero memory load on `UpvalGet`); larger cell closures
-/// (`>= 3`) use pooled `Upvals::Heap(Vec<u32>)` for 1-load `UpvalGet`.
-pub(crate) const INLINE_UPVALS_CAP: usize = 2;
+/// with zero heap allocation (`3` on all targets; `1..=2` pack into 32+30 bits
+/// and `3` pack into 20+20+20 bits of `upvals_mirror` for zero-load `UpvalGet`).
+/// Closures with `>= 4` cell upvalues (or 3 cells with any index `>= 1 << 20`)
+/// use pooled `Upvals::Heap(Vec<u32>)` for 1-load `UpvalGet`.
+pub(crate) const INLINE_UPVALS_CAP: usize = 3;
 
 /// Maximum number of direct immutable `Value` captures stored inline inside
 /// `HeapObj::Closure` (`Upvals::Vals`) with zero `HeapObj::Cell` allocation
@@ -171,12 +183,12 @@ pub(crate) const INLINE_UPVALS_CAP: usize = 2;
 pub(crate) const INLINE_VAL_UPVALS_CAP: usize = 3;
 
 /// Inline-first upvalue storage for `HeapObj::Closure`:
-/// - `Inline`: `0..=2` mutable cell indices inline (zero heap alloc)
+/// - `Inline`: `0..=3` mutable cell indices inline (zero heap alloc, zero-load `UpvalGet`)
 /// - `Vals`: `1..=3` direct immutable `Value`s inline (zero Cell alloc, zero `Vec` alloc)
-/// - `Heap`: `>= 3` mutable cell indices in a pooled `Vec<u32>`
+/// - `Heap`: `>= 4` mutable cell indices (or 3 cells with index `>= 2^20`) in a pooled `Vec<u32>`
 ///
 /// Every `FuncProto` is statically either all-`Vals` (`upvalues_are_vals()`) or
-/// all-cells (`Inline` for `<= 2`, `Heap` for `>= 3`).
+/// all-cells (`Inline` when `can_inline_cells`, else `Heap`).
 #[repr(u8)]
 #[derive(Clone, Debug)]
 pub(crate) enum Upvals {
@@ -191,7 +203,22 @@ pub(crate) enum Upvals {
     Heap(Vec<u32>) = 2,
 }
 
+const _: () = assert!(std::mem::size_of::<Upvals>() == 32);
+
 impl Upvals {
+    /// True iff cell slice `s` fits in `Upvals::Inline` AND its `upvals_mirror`
+    /// zero-load packed encoding (`0..=2` cells with `c1 < 2^30`, or `3` cells
+    /// all `< PACKED3_CELL_LIMIT`).
+    #[inline]
+    pub(crate) fn can_inline_cells(s: &[u32]) -> bool {
+        match s.len() {
+            0 | 1 => true,
+            2 => s[1] < 0x4000_0000,
+            3 => (s[0] | s[1] | s[2]) < PACKED3_CELL_LIMIT,
+            _ => false,
+        }
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub(crate) const fn empty() -> Self {
@@ -203,7 +230,7 @@ impl Upvals {
 
     #[inline]
     pub(crate) fn from_slice(s: &[u32]) -> Self {
-        if s.len() <= INLINE_UPVALS_CAP {
+        if Self::can_inline_cells(s) {
             let mut slots = [0u32; INLINE_UPVALS_CAP];
             slots[..s.len()].copy_from_slice(s);
             Self::Inline {
@@ -228,7 +255,7 @@ impl Upvals {
 
     #[inline]
     pub(crate) fn from_vec(v: Vec<u32>) -> Self {
-        if v.len() <= INLINE_UPVALS_CAP {
+        if Self::can_inline_cells(&v) {
             Self::from_slice(&v)
         } else {
             Self::Heap(v)
@@ -270,15 +297,6 @@ impl Upvals {
         matches!(self, Self::Inline { .. } | Self::Vals { .. })
     }
 
-    #[inline]
-    pub(crate) fn is_leaf_values(&self) -> bool {
-        match self {
-            Self::Inline { len: 0, .. } => true,
-            Self::Vals { len, vals } => vals[..*len as usize].iter().all(|v| !v.is_heap()),
-            _ => false,
-        }
-    }
-
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn set_inline_slice(&mut self, s: &[u32]) {
@@ -295,7 +313,10 @@ impl Upvals {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn clear_inline(&mut self) {
-        *self = Self::empty();
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            _ => *self = Self::empty(),
+        }
     }
 
     #[inline]
@@ -311,8 +332,9 @@ impl Upvals {
 /// closure at heap slot `idx`:
 /// - `0` captures → `0`
 /// - `1..=2` cell captures → `UPVAL_MIRROR_PACKED_BIT | c0 | (c1 << 32)`
+/// - `3` cell captures (all `< 2^20`) → `UPVAL_MIRROR_PACKED3_BIT | c0 | (c1 << 20) | (c2 << 40)`
 /// - `1..=3` direct value captures (`Upvals::Vals`) → `UPVAL_MIRROR_PACKED_BIT | idx`
-/// - `>= 3` cell captures → `Vec::as_ptr() as u64`
+/// - `>= 4` cell captures (or 3 cells `>= 2^20`) → `Vec::as_ptr() as u64`
 #[cfg(feature = "jit")]
 #[inline]
 pub(crate) fn encode_upvals_mirror(idx: u32, upvalues: &Upvals) -> u64 {
@@ -320,10 +342,17 @@ pub(crate) fn encode_upvals_mirror(idx: u32, upvalues: &Upvals) -> u64 {
         Upvals::Inline { len: 0, .. } | Upvals::Vals { len: 0, .. } => 0,
         Upvals::Inline { len: 1, slots } => UPVAL_MIRROR_PACKED_BIT | (slots[0] as u64),
         Upvals::Inline { len: 2, slots } => {
-            debug_assert!(slots[1] < 0x8000_0000);
+            debug_assert!(slots[1] < 0x4000_0000);
             UPVAL_MIRROR_PACKED_BIT | (slots[0] as u64) | ((slots[1] as u64) << 32)
         }
-        Upvals::Inline { .. } => unreachable!("INLINE_UPVALS_CAP == 2"),
+        Upvals::Inline { len: 3, slots } => {
+            debug_assert!((slots[0] | slots[1] | slots[2]) < PACKED3_CELL_LIMIT);
+            UPVAL_MIRROR_PACKED3_BIT
+                | (slots[0] as u64)
+                | ((slots[1] as u64) << 20)
+                | ((slots[2] as u64) << 40)
+        }
+        Upvals::Inline { .. } => unreachable!("INLINE_UPVALS_CAP == 3"),
         Upvals::Vals { .. } => UPVAL_MIRROR_PACKED_BIT | (idx as u64),
         Upvals::Heap(v) => {
             if v.is_empty() {
@@ -603,6 +632,16 @@ fn prefetch_line<T>(p: *const T) {
     }
     #[cfg(not(all(target_arch = "x86_64", not(feature = "safe-sandbox"))))]
     let _ = p;
+}
+
+/// Prefetch BOTH cache lines of an [`ObjMap`] (112 bytes: Line 0 holds
+/// `shape`/`class`/`vals`; Line 1 holds `keys`/`attrs`/`index`/`numeric_index`/
+/// `sealed`/`extra_flags`, which both GC sweeps and `trace_edges` read).
+#[inline(always)]
+fn prefetch_objmap(m: &ObjMap) {
+    let p = (m as *const ObjMap).cast::<u8>();
+    prefetch_line(p);
+    prefetch_line(p.wrapping_add(64));
 }
 
 /// Copy `len` values from `src` to `dst` one 8-byte load at a time. A JIT
@@ -965,6 +1004,10 @@ impl PropIndex {
             #[cfg(feature = "safe-sandbox")]
             PropIndex::HashTree { .. } | PropIndex::Tree { .. } => unreachable!(),
             PropIndex::Inter { table, mask, .. } => {
+                let mask = *mask;
+                let Some(table) = table.get(..=mask) else {
+                    return None;
+                };
                 let mut i = tag as usize & mask;
                 loop {
                     let (st, ss) = table[i];
@@ -980,6 +1023,10 @@ impl PropIndex {
             PropIndex::Split {
                 tags, slots, mask, ..
             } => {
+                let mask = *mask;
+                let (Some(slots), Some(tags)) = (slots.get(..=mask), tags.get(..=mask)) else {
+                    return None;
+                };
                 let mut i = tag as usize & mask;
                 loop {
                     let ss = slots[i];
@@ -1620,30 +1667,53 @@ where
 
 /// Largest element-buffer CAPACITY the array pool retains: bounds both the
 /// per-entry memory and the waste when a pop's capacity exceeds the ask.
-pub(crate) const ARR_POOL_MAX_CAP: usize = 32;
+/// 128 covers common medium DOM/AST query results without spilling to
+/// `mi_malloc`/`mi_free`.
+pub(crate) const ARR_POOL_MAX_CAP: usize = 128;
+
+#[cfg(not(feature = "safe-sandbox"))]
+const ARR_POOL_CLASSES: usize = 6;
+
+#[cfg(not(feature = "safe-sandbox"))]
+const ARR_POOL_CAPS: [usize; ARR_POOL_CLASSES] = [4, 8, 16, 32, 64, 128];
+
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline(always)]
+fn arr_pool_take_class(cap: usize) -> usize {
+    debug_assert!((1..=ARR_POOL_MAX_CAP).contains(&cap));
+    ((cap.saturating_sub(1) | 3).ilog2() - 1) as usize
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline(always)]
+fn arr_pool_push_class(cap: usize) -> usize {
+    debug_assert!((ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap));
+    (cap.ilog2() - 2) as usize
+}
 
 /// Largest string byte-buffer CAPACITY the byte pool retains (see
-/// `Heap::byte_pool`). Two size classes (`<=32`, `<=64`) eliminate
-/// `mi_theap_realloc` churn from mixed-capacity recycling without rounding
-/// larger surviving strings up to 128/256 bytes.
-pub(crate) const BYTE_POOL_MAX_CAP: usize = 64;
+/// `Heap::byte_pool`). Five power-of-two size classes (`32..=512`) cover
+/// medium HTML/text/selector strings while remaining demand-gated per class.
+pub(crate) const BYTE_POOL_MAX_CAP: usize = 512;
 
 #[cfg(not(feature = "safe-sandbox"))]
-const BYTE_POOL_CLASSES: usize = 2;
+const BYTE_POOL_CLASSES: usize = 5;
 
 #[cfg(not(feature = "safe-sandbox"))]
-const BYTE_POOL_CAPS: [usize; BYTE_POOL_CLASSES] = [32, 64];
+const BYTE_POOL_CAPS: [usize; BYTE_POOL_CLASSES] = [32, 64, 128, 256, 512];
 
 #[cfg(not(feature = "safe-sandbox"))]
 #[inline(always)]
 fn byte_pool_take_class(cap: usize) -> usize {
-    usize::from(cap > 32)
+    debug_assert!((1..=BYTE_POOL_MAX_CAP).contains(&cap));
+    ((cap.saturating_sub(1) | 31).ilog2() - 4) as usize
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
 #[inline(always)]
 fn byte_pool_push_class(cap: usize) -> usize {
-    usize::from(cap >= 64)
+    debug_assert!((BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap));
+    (cap.ilog2() - 5) as usize
 }
 
 /// Largest closure upvalue-cell buffer CAPACITY `upval_pool` retains (for `3..=16` upvalues).
@@ -1866,9 +1936,26 @@ impl PropKeys {
     /// The owned list, materializing a planned prefix first, and the
     /// capacity of the strings that materializing cloned (0 if none).
     fn make_owned(&mut self) -> (&mut Vec<String>, usize) {
+        self.make_owned_with_extra(0)
+    }
+
+    /// Like `make_owned`, pre-reserving `extra` additional slots when
+    /// materializing a `Planned` prefix so an immediate `push` does not
+    /// reallocate a freshly-sized buffer.
+    fn make_owned_with_extra(&mut self, extra: usize) -> (&mut Vec<String>, usize) {
         let materialized = match self {
             Self::Owned(_) => None,
-            Self::Planned { all, visible_len } => Some(all.keys()[..*visible_len].to_vec()),
+            Self::Planned { all, visible_len } => {
+                let n = *visible_len;
+                let cap = if extra == 0 {
+                    n
+                } else {
+                    n.saturating_add(extra).max(4)
+                };
+                let mut v = Vec::with_capacity(cap);
+                v.extend_from_slice(&all.keys()[..n]);
+                Some(v)
+            }
         };
         let mut cloned = 0;
         if let Some(keys) = materialized {
@@ -2390,8 +2477,9 @@ impl ValStore {
                     *owner_and_len += 1;
                     return;
                 }
-                let mut vec = self.as_slice().to_vec();
-                vec.reserve(1);
+                let s = self.as_slice();
+                let mut vec = Vec::with_capacity((s.len() * 2).max(8));
+                vec.extend_from_slice(s);
                 vec.push(v);
                 let old = std::mem::replace(self, ValStore::Vec(vec));
                 Self::return_slab_cell(old);
@@ -2472,6 +2560,15 @@ impl Default for ValStore {
 #[cfg(not(feature = "safe-sandbox"))]
 const VAL_SLAB_CLASS_COUNT: usize = 7;
 
+/// Bucket index in `Heap::obj_pool` for recycled shells carrying no slab cell.
+#[cfg(not(feature = "safe-sandbox"))]
+const OBJ_POOL_OTHER: usize = VAL_SLAB_CLASS_COUNT;
+
+/// Total buckets in `Heap::obj_pool`: one per `ValSlabClass` (0..7) so shells
+/// reuse their attached slab cells with zero class mismatch, plus `OBJ_POOL_OTHER`.
+#[cfg(not(feature = "safe-sandbox"))]
+const OBJ_POOL_BUCKETS: usize = VAL_SLAB_CLASS_COUNT + 1;
+
 /// Keep the small literal classes close to their actual length, plus 24- and
 /// 32-slot classes so constructor instances with 17..=32 fields (e.g., Babel's
 /// 17-field `NodePath`, `Scope`, TypeScript AST nodes) use contiguous slab
@@ -2528,6 +2625,8 @@ struct ValSlabClass {
 // being zero. Keep this compile-time proof next to the type that supplies it.
 #[cfg(not(feature = "safe-sandbox"))]
 const _: () = assert!(std::mem::align_of::<ValSlabClass>() >= (1 << VAL_SLAB_OWNER_LEN_BITS));
+#[cfg(not(feature = "safe-sandbox"))]
+const _: () = assert!(std::mem::size_of::<ValSlabClass>().is_power_of_two());
 
 /// Values per chunk box (32 KiB of `Value`s): big enough that chunk
 /// allocation is rare, small enough that a mostly-dead slab is not a large
@@ -2742,6 +2841,105 @@ impl ReadyClosures {
         self.next = self.start;
         self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
     }
+}
+
+/// Capacity of pre-allocated `HeapObj::Array` slots in [`ReadyArrays`].
+#[cfg(not(feature = "safe-sandbox"))]
+pub(crate) const READY_ARRAY_CAP: usize = 4;
+
+/// Pre-allocated ready dense `HeapObj::Array` slots (`next..end` of `buf` of
+/// `u32` slot indices), mirroring [`ReadyClosures`]. Each slot already holds a
+/// `HeapObj::Array` with `capacity >= READY_ARRAY_CAP`, `len == 0`,
+/// `HotMirror::CLEAR`, and a settled `arr_mirror[idx] = [ptr, 0]`.
+#[cfg(not(feature = "safe-sandbox"))]
+#[repr(C)]
+pub(crate) struct ReadyArrays {
+    pub(crate) next: usize,
+    pub(crate) end: usize,
+    start: usize,
+    buf: Vec<u32>,
+    batch: usize,
+    taken: usize,
+    demand: usize,
+    uncounted: bool,
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl ReadyArrays {
+    fn new() -> Self {
+        Self {
+            next: 0,
+            end: 0,
+            start: 0,
+            buf: Vec::new(),
+            batch: READY_BATCH_MIN,
+            taken: 0,
+            demand: 0,
+            uncounted: false,
+        }
+    }
+
+    fn open(&mut self) {
+        self.start = self.buf.as_ptr().expose_provenance();
+        self.next = self.start;
+        self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
+    }
+}
+
+/// Probed byte offsets of `HeapObj::Array(Vec<Value>)`'s `ptr`, `cap`, and `len`
+/// fields within a 64-byte `HeapObj` slot, for inline `NewArray`, `Array.push`,
+/// and `Array.pop`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayLayout {
+    pub(crate) cap_off: i32,
+    pub(crate) len_off: i32,
+}
+
+/// Probe and verify [`ArrayLayout`] once; returns `None` (fail-closed to the
+/// helper) if this binary's enum/Vec layout disagrees with the probe.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) fn array_layout() -> Option<ArrayLayout> {
+    static LAYOUT: std::sync::OnceLock<Option<ArrayLayout>> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| {
+        if std::mem::size_of::<HeapObj>() != 64 || std::mem::size_of::<usize>() != 8 {
+            return None;
+        }
+        let probe = |cap: usize, len: usize| -> Option<(i32, i32, i32)> {
+            let mut v = Vec::with_capacity(cap);
+            for i in 0..len {
+                v.push(Value::int(i as i32));
+            }
+            let ptr = v.as_ptr().expose_provenance();
+            let obj = HeapObj::Array(v);
+            let words = unsafe {
+                std::slice::from_raw_parts(std::ptr::from_ref(&obj).cast::<usize>(), 8)
+            };
+            let mut ptr_off = None;
+            let mut cap_off = None;
+            let mut len_off = None;
+            for (w_idx, &w) in words.iter().enumerate() {
+                let off = (w_idx * 8) as i32;
+                if w == ptr && ptr_off.is_none() {
+                    ptr_off = Some(off);
+                } else if w == cap && cap_off.is_none() {
+                    cap_off = Some(off);
+                } else if w == len && len_off.is_none() {
+                    len_off = Some(off);
+                }
+            }
+            Some((ptr_off?, cap_off?, len_off?))
+        };
+        let (p1, c1, l1) = probe(7, 3)?;
+        let (p2, c2, l2) = probe(19, 11)?;
+        if p1 != p2 || c1 != c2 || l1 != l2 || p1 == c1 || p1 == l1 || c1 == l1 {
+            return None;
+        }
+        Some(ArrayLayout {
+            cap_off: c1,
+            len_off: l1,
+        })
+    })
 }
 
 /// Probed byte offsets of `HeapObj::Closure`'s inline fields within a `HeapObj`
@@ -3046,6 +3244,23 @@ pub(crate) fn class_words(class: u32) -> (u64, u32) {
 /// BEFORE the pointer was taken — `Mixed` never re-allocates on attribute
 /// writes, and key adds (which can grow the vector) bump the object version
 /// exactly as they did when they could grow `vals`.
+/// Snapshot of a small plain source object for direct `CopyDataProperties`
+/// into a non-empty plain target (`{ a: 1, ...src }`, `{ ...a, ...b }`).
+pub(crate) enum DirectSpread {
+    Planned {
+        all: PlanHandle,
+        vals: [Value; 32],
+        len: usize,
+    },
+    Owned {
+        keys: Vec<String>,
+        vals: [Value; 32],
+        len: usize,
+    },
+    Empty,
+    Slow,
+}
+
 #[derive(Clone, Debug)]
 enum PropAttrs {
     /// Every slot is `PropAttr::data()`; only the count is stored.
@@ -3114,6 +3329,16 @@ impl PropAttrs {
         match self {
             PropAttrs::AllData { .. } => false,
             PropAttrs::Mixed(v) => v.get(i).is_some_and(|a| a.accessor),
+        }
+    }
+
+    /// `!attr.accessor && attr.writable` without materializing `PropAttr` or
+    /// bounds-panic formatting. `true` for every in-range slot of an all-default map.
+    #[inline]
+    fn is_writable_data(&self, i: usize) -> bool {
+        match self {
+            PropAttrs::AllData { len } => i < *len as usize,
+            PropAttrs::Mixed(v) => v.get(i).is_some_and(|a| !a.accessor && a.writable),
         }
     }
 
@@ -3267,7 +3492,7 @@ impl ObjMap {
             .index
             .as_ref()
             .map_or(0, |index| index.entry_bytes(key.len()));
-        let (keys, cloned) = self.keys.make_owned();
+        let (keys, cloned) = self.keys.make_owned_with_extra(1);
         keys.push(key);
         key_bytes_add(&mut self.key_bytes, cloned.saturating_add(n));
         // About what an audit would charge the property: its key, its slots
@@ -3512,6 +3737,12 @@ impl ObjMap {
     #[inline]
     pub fn is_accessor_at(&self, i: usize) -> bool {
         self.attrs.is_accessor(i)
+    }
+
+    /// `!attr_at(i).accessor && attr_at(i).writable` without materializing `PropAttr`.
+    #[inline]
+    pub fn is_writable_data_at(&self, i: usize) -> bool {
+        self.attrs.is_writable_data(i)
     }
 
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -3875,6 +4106,39 @@ impl ObjMap {
         // no reason to carry them.
         m.compact();
         Some(m)
+    }
+
+    /// Snapshot an all-data, hole-free, element-key-free, symbol-free plain
+    /// source object (`<= 32` keys) for direct `CopyDataProperties` into a
+    /// non-empty plain target (`{ a: 1, ...src }`, `{ ...a, ...b }`).
+    pub(crate) fn direct_spread_snapshot(&self) -> DirectSpread {
+        if self.is_ctor
+            || !matches!(self.attrs, PropAttrs::AllData { .. })
+            || self.has_holes()
+            || self.has_element_key
+            || self.keys.len() > 32
+            || self.keys.iter().any(|k| k.starts_with("@@"))
+        {
+            return DirectSpread::Slow;
+        }
+        let len = self.keys.len();
+        if len == 0 {
+            return DirectSpread::Empty;
+        }
+        let mut vals = [Value::UNDEFINED; 32];
+        vals[..len].copy_from_slice(&self.vals_slice()[..len]);
+        match &self.keys {
+            PropKeys::Planned { all, .. } => DirectSpread::Planned {
+                all: all.clone(),
+                vals,
+                len,
+            },
+            PropKeys::Owned(keys) => DirectSpread::Owned {
+                keys: keys.clone(),
+                vals,
+                len,
+            },
+        }
     }
 
     /// Take `copy` (a [`ObjMap::spread_copy`]) as this empty literal's whole
@@ -4282,6 +4546,68 @@ impl ObjMap {
             m.attrs = PropAttrs::Mixed(vec![PropAttr::data()]);
         }
         m.has_element_key = has_elem;
+        m
+    }
+
+    /// Side table initialized with a single ordinary data property backed by a
+    /// shared `StaticKeyPlan`, avoiding both `String` cloning and `Vec<String>`
+    /// allocation on repeated single-property `fn_props` writes (e.g.
+    /// `query.shouldTestNextSiblings = ...`).
+    ///
+    /// # Safety
+    /// When `borrow` is true, `plan` must outlive this `ObjMap` (true for VM
+    /// `shape_key_plans`, which live until VM drop after heap drop).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) unsafe fn side_table_single_planned(
+        val: Value,
+        plan: &StaticKeyPlan,
+        borrow: bool,
+    ) -> ObjMap {
+        debug_assert!(plan.len() == 1 && !plan.has_element_key());
+        let mut m = ObjMap::new_side_table();
+        m.keys = PropKeys::Planned {
+            all: if borrow {
+                unsafe { PlanHandle::borrowed(plan) }
+            } else {
+                PlanHandle::owned(plan.clone())
+            },
+            visible_len: 1,
+        };
+        m.vals = ValStore::Vec(vec![val]);
+        if attrs_elide_enabled() {
+            m.attrs = PropAttrs::AllData { len: 1 };
+        } else {
+            m.attrs = PropAttrs::Mixed(vec![PropAttr::data()]);
+        }
+        m
+    }
+
+    /// Single-property planned side-table `ObjMap` with custom `PropAttr`
+    /// (e.g. `Object.defineProperty(fn, "name", { value: ... })`), avoiding
+    /// `Vec<String>` + `String` key heap allocations.
+    #[inline]
+    pub(crate) fn side_table_single_planned_with_attr(
+        val: Value,
+        attr: PropAttr,
+        plan: &'static StaticKeyPlan,
+    ) -> ObjMap {
+        debug_assert!(plan.len() == 1 && !plan.has_element_key());
+        let mut m = ObjMap::new_side_table();
+        m.keys = PropKeys::Planned {
+            all: PlanHandle::of_static(plan),
+            visible_len: 1,
+        };
+        m.vals = ValStore::Vec(vec![val]);
+        if attrs_elide_enabled()
+            && attr.writable
+            && attr.enumerable
+            && attr.configurable
+            && !attr.accessor
+        {
+            m.attrs = PropAttrs::AllData { len: 1 };
+        } else {
+            m.attrs = PropAttrs::Mixed(vec![attr]);
+        }
         m
     }
 
@@ -5836,6 +6162,26 @@ impl StrBytes {
         }
     }
 
+    #[inline(always)]
+    fn from_two_slices_inline(a: &[u8], b: &[u8]) -> StrBytes {
+        let al = a.len();
+        let bl = b.len();
+        let total = al + bl;
+        debug_assert!(total <= STR_INLINE_CAP);
+        let mut buf = [0u8; STR_INLINE_CAP];
+        // SAFETY: `al + bl <= STR_INLINE_CAP`, non-overlapping stack buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), buf.as_mut_ptr(), al);
+            std::ptr::copy_nonoverlapping(b.as_ptr(), buf.as_mut_ptr().add(al), bl);
+        }
+        StrBytes {
+            inline: InlineStr {
+                buf,
+                tag: 0x80 | (total as u8),
+            },
+        }
+    }
+
     #[inline]
     fn take_vec(&mut self) -> Vec<u8> {
         if self.is_inline() {
@@ -6610,9 +6956,34 @@ impl JsStr {
     /// scanned.
     fn concat_wellformed(left: &JsStr, right: &JsStr, units: usize) -> JsStr {
         debug_assert!(left.wellformed && right.wellformed);
-        let mut bytes = StrBytes::with_capacity(left.bytes.len() + right.bytes.len(), true);
-        bytes.push_all(&left.bytes);
-        bytes.push_all(&right.bytes);
+        #[cfg(all(
+            not(feature = "safe-sandbox"),
+            target_pointer_width = "64",
+            target_endian = "little"
+        ))]
+        let bytes = {
+            let lb = left.as_bytes();
+            let rb = right.as_bytes();
+            if lb.len() + rb.len() <= STR_INLINE_CAP {
+                StrBytes::from_two_slices_inline(lb, rb)
+            } else {
+                let mut v = Vec::with_capacity(lb.len() + rb.len());
+                v.extend_from_slice(lb);
+                v.extend_from_slice(rb);
+                StrBytes::from_vec(v)
+            }
+        };
+        #[cfg(not(all(
+            not(feature = "safe-sandbox"),
+            target_pointer_width = "64",
+            target_endian = "little"
+        )))]
+        let bytes = {
+            let mut bytes = StrBytes::with_capacity(left.bytes.len() + right.bytes.len(), true);
+            bytes.push_all(&left.bytes);
+            bytes.push_all(&right.bytes);
+            bytes
+        };
         JsStr {
             units: units as u32,
             ascii: left.ascii && right.ascii,
@@ -6663,6 +7034,34 @@ impl JsStr {
         if !tail.is_empty() {
             bytes.push_ascii_bytes(tail);
         }
+        JsStr {
+            units: (head.len() + self.units() + tail.len()) as u32,
+            ascii: self.ascii,
+            wellformed: bytes.is_text_or(self.wellformed),
+            bytes,
+            memo_state: self.memo_state & STR_MEMO_HAS_SURROGATE,
+            cursor: Cell::new(0),
+            marks: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// [`JsStr::with_ascii_affixes`] writing into a caller-supplied recycled
+    /// byte buffer (`Heap::byte_pool`), avoiding per-concat `mi_malloc`.
+    #[inline]
+    fn with_ascii_affixes_in_buf(&self, head: &[u8], tail: &[u8], mut buf: Vec<u8>) -> JsStr {
+        debug_assert!(head.is_ascii() && tail.is_ascii());
+        if !head.is_empty() {
+            buf.extend_from_slice(head);
+        }
+        buf.extend_from_slice(self.as_bytes());
+        if !tail.is_empty() {
+            buf.extend_from_slice(tail);
+        }
+        let bytes = if self.wellformed {
+            StrBytes::from_utf8(buf)
+        } else {
+            StrBytes::from_wtf8(buf)
+        };
         JsStr {
             units: (head.len() + self.units() + tail.len()) as u32,
             ascii: self.ascii,
@@ -8197,6 +8596,1348 @@ impl std::fmt::Debug for RegExpPureLiteral {
     }
 }
 
+/// Deterministic, non-backtracking fast matcher for zero-capture ASCII regex
+/// patterns (`RegExpCore::ascii_plan`), invoked ONLY on all-ASCII subjects
+/// (`byte < 128`). Covers the dominant web/DOM/text regex shapes (`/\s+/g`,
+/// `/\s+/`, `/^\s+/`, `/\s+$/`, `/^\s+|\s+$/g`, `/[...]+/g`, `/[^...]+/g`,
+/// `/\n{2,}/`, `/^www\./`, `/\n$/`, `/<[^>]+>/g`, `/&(?:nbsp|amp|...);/g`,
+/// `/foo|bar/i`) without touching `regress::classicalbacktrack`.
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsciiPlanMatch {
+    Found(usize, usize),
+    Miss,
+    Fallback,
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Debug)]
+pub enum RegExpAsciiPlan {
+    None,
+    /// Greedy `min..=max` repetition (`min >= 1`) of a 128-bit ASCII byte class.
+    CharClass { lut: [u64; 2], min: u32, max: u32 },
+    /// Non-multiline `^` followed by greedy `min..=max` (`min >= 1`) of `lut`.
+    StartClass { lut: [u64; 2], min: u32, max: u32 },
+    /// Non-multiline greedy `min..=max` (`min >= 1`) of `lut` followed by `$`.
+    EndClass { lut: [u64; 2], min: u32, max: u32 },
+    /// Non-multiline `^C*$` or `^C+$` (full-string class match).
+    FullClass { lut: [u64; 2], min: u32 },
+    /// Non-multiline `^prefix + C$` (e.g. `/^h[1-6]$/`).
+    FullLiteralClass { prefix: Box<[u8]>, lut: [u64; 2], ci: bool },
+    /// Non-multiline `^C+|C+$` (leading/trailing trim).
+    TrimBoth { lut: [u64; 2] },
+    /// Non-multiline `^literal` (`!bytes.is_empty()`).
+    StartLiteral { bytes: Box<[u8]>, ci: bool },
+    /// Non-multiline `literal$` (`!bytes.is_empty()`).
+    EndLiteral { bytes: Box<[u8]>, ci: bool },
+    /// Exact ASCII newline alternation `\r?\n|\r` or `\r\n|\n|\r`.
+    Newline,
+    /// Non-multiline `css-what` `reName` (`/^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+/`):
+    /// deterministic on ASCII without `\`, returns `AsciiPlanMatch::Fallback` if `\` is encountered.
+    CssNameNoEscape,
+    /// Non-empty `prefix` + greedy `min..=max` of `lut` + optional 1-byte `suffix`
+    /// where `suffix` (if any) is disjoint from `lut` (zero backtracking, O(n)).
+    PrefixClassSuffix {
+        prefix: Box<[u8]>,
+        lut: [u64; 2],
+        min: u32,
+        max: u32,
+        suffix: Option<u8>,
+        ci: bool,
+    },
+    /// Optional `prefix` + leftmost-first literal alternation + optional `suffix`
+    /// where every branch has total length >= 1.
+    LiteralAlt {
+        prefix: Box<[u8]>,
+        alts: Box<[Box<[u8]>]>,
+        suffix: Box<[u8]>,
+        first_lut: [u64; 2],
+        single_first: Option<u8>,
+        ci: bool,
+    },
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl RegExpAsciiPlan {
+    #[inline(always)]
+    pub(crate) fn lut_has(lut: [u64; 2], b: u8) -> bool {
+        debug_assert!(b < 128);
+        let word = (b >> 6) as usize;
+        let bit = b & 63;
+        ((lut[word] >> bit) & 1) != 0
+    }
+
+    #[inline(always)]
+    fn lut_set(lut: &mut [u64; 2], b: u8) {
+        if b < 128 {
+            lut[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+
+    #[inline(always)]
+    fn lut_set_ci(lut: &mut [u64; 2], b: u8, ci: bool) {
+        Self::lut_set(lut, b);
+        if ci && b.is_ascii_alphabetic() {
+            Self::lut_set(lut, b ^ 0x20);
+        }
+    }
+
+    #[inline(always)]
+    fn lut_fold_ci(lut: &mut [u64; 2]) {
+        for b in b'a'..=b'z' {
+            if Self::lut_has(*lut, b) || Self::lut_has(*lut, b - 32) {
+                Self::lut_set(lut, b);
+                Self::lut_set(lut, b - 32);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn eq_slice(a: &[u8], b: &[u8], ci: bool) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        if !ci {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    }
+
+    /// True if this plan can match a zero-length span `(0, 0)` (only `FullClass { min: 0 }`).
+    #[inline(always)]
+    pub fn can_match_empty(&self) -> bool {
+        matches!(self, RegExpAsciiPlan::FullClass { min: 0, .. })
+    }
+
+    /// Find the leftmost match at or after `pos` (`sticky`: only at `pos`) on an all-ASCII `hay`.
+    #[inline]
+    pub fn find_next_checked(&self, hay: &[u8], pos: usize, sticky: bool) -> AsciiPlanMatch {
+        let len = hay.len();
+        if pos > len {
+            return AsciiPlanMatch::Miss;
+        }
+        match self {
+            RegExpAsciiPlan::None => AsciiPlanMatch::Fallback,
+            RegExpAsciiPlan::CssNameNoEscape => {
+                if pos != 0 || len == 0 {
+                    return AsciiPlanMatch::Miss;
+                }
+                let b0 = hay[0];
+                if b0 == b'\\' {
+                    return AsciiPlanMatch::Fallback;
+                }
+                if b0 == b'#' {
+                    return AsciiPlanMatch::Miss;
+                }
+                #[inline(always)]
+                fn is_wd(b: u8) -> bool {
+                    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                }
+                if len > 1 {
+                    let b1 = hay[1];
+                    if b1 == b'\\' {
+                        return AsciiPlanMatch::Fallback;
+                    }
+                    if is_wd(b1) {
+                        let mut i = 2usize;
+                        while i < len && is_wd(hay[i]) {
+                            i += 1;
+                        }
+                        if i < len && hay[i] == b'\\' {
+                            return AsciiPlanMatch::Fallback;
+                        }
+                        return AsciiPlanMatch::Found(0, i);
+                    }
+                }
+                if is_wd(b0) {
+                    AsciiPlanMatch::Found(0, 1)
+                } else {
+                    AsciiPlanMatch::Miss
+                }
+            }
+            RegExpAsciiPlan::Newline => {
+                if pos >= len {
+                    return AsciiPlanMatch::Miss;
+                }
+                if sticky {
+                    let b = hay[pos];
+                    if b == b'\n' {
+                        AsciiPlanMatch::Found(pos, pos + 1)
+                    } else if b == b'\r' {
+                        let en = pos + 1 + usize::from(hay.get(pos + 1) == Some(&b'\n'));
+                        AsciiPlanMatch::Found(pos, en)
+                    } else {
+                        AsciiPlanMatch::Miss
+                    }
+                } else {
+                    let Some(rel) = memchr::memchr2(b'\n', b'\r', &hay[pos..]) else {
+                        return AsciiPlanMatch::Miss;
+                    };
+                    let st = pos + rel;
+                    if hay[st] == b'\r' && hay.get(st + 1) == Some(&b'\n') {
+                        AsciiPlanMatch::Found(st, st + 2)
+                    } else {
+                        AsciiPlanMatch::Found(st, st + 1)
+                    }
+                }
+            }
+            RegExpAsciiPlan::FullClass { lut, min } => {
+                if pos != 0 || len < *min as usize {
+                    return AsciiPlanMatch::Miss;
+                }
+                let lut = *lut;
+                if hay.iter().all(|&b| Self::lut_has(lut, b)) {
+                    AsciiPlanMatch::Found(0, len)
+                } else {
+                    AsciiPlanMatch::Miss
+                }
+            }
+            RegExpAsciiPlan::FullLiteralClass { prefix, lut, ci } => {
+                if pos == 0
+                    && len == prefix.len() + 1
+                    && Self::eq_slice(&hay[..prefix.len()], prefix, *ci)
+                    && Self::lut_has(*lut, hay[prefix.len()])
+                {
+                    AsciiPlanMatch::Found(0, len)
+                } else {
+                    AsciiPlanMatch::Miss
+                }
+            }
+            _ => match self.find_next(hay, pos, sticky) {
+                Some((st, en)) => AsciiPlanMatch::Found(st, en),
+                None => AsciiPlanMatch::Miss,
+            },
+        }
+    }
+
+    /// Find the leftmost match `(start, end)` at or after `pos` (`sticky`: only
+    /// at `pos`) on an all-ASCII `hay`. Every returned match has `end > start`
+    /// except `FullClass { min: 0 }` on empty input.
+    #[inline]
+    pub fn find_next(&self, hay: &[u8], pos: usize, sticky: bool) -> Option<(usize, usize)> {
+        let len = hay.len();
+        if pos > len {
+            return None;
+        }
+        match self {
+            RegExpAsciiPlan::None | RegExpAsciiPlan::CssNameNoEscape => None,
+            RegExpAsciiPlan::Newline
+            | RegExpAsciiPlan::FullClass { .. }
+            | RegExpAsciiPlan::FullLiteralClass { .. } => match self.find_next_checked(hay, pos, sticky) {
+                AsciiPlanMatch::Found(st, en) => Some((st, en)),
+                _ => None,
+            },
+            RegExpAsciiPlan::CharClass { lut, min, max } => {
+                let lut = *lut;
+                let min = *min as usize;
+                let max = *max as usize;
+                if sticky {
+                    let mut i = pos;
+                    let lim = pos.saturating_add(max).min(len);
+                    while i < lim && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    return (i - pos >= min).then_some((pos, i));
+                }
+                let mut i = pos;
+                while i < len {
+                    if !Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    i += 1;
+                    let lim = start.saturating_add(max).min(len);
+                    while i < lim && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    if i - start >= min {
+                        return Some((start, i));
+                    }
+                    // Run ended before `min` (so `hay[i]` is not in `lut`, or `i == len`):
+                    // no position inside `start..i` can reach `min`.
+                    i += 1;
+                }
+                None
+            }
+            RegExpAsciiPlan::StartClass { lut, min, max } => {
+                if pos != 0 {
+                    return None;
+                }
+                let lut = *lut;
+                let lim = (*max as usize).min(len);
+                let mut i = 0usize;
+                while i < lim && Self::lut_has(lut, hay[i]) {
+                    i += 1;
+                }
+                (i >= *min as usize).then_some((0, i))
+            }
+            RegExpAsciiPlan::EndClass { lut, min, max } => {
+                let lut = *lut;
+                let mut start = len;
+                while start > pos && Self::lut_has(lut, hay[start - 1]) {
+                    start -= 1;
+                }
+                let run = len - start;
+                if run < *min as usize {
+                    return None;
+                }
+                let max_u = *max as usize;
+                let st = if run > max_u { len - max_u } else { start };
+                (!sticky || st == pos).then_some((st, len))
+            }
+            RegExpAsciiPlan::TrimBoth { lut } => {
+                let lut = *lut;
+                if pos == 0 && len > 0 && Self::lut_has(lut, hay[0]) {
+                    let mut i = 1usize;
+                    while i < len && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    return Some((0, i));
+                }
+                let mut start = len;
+                while start > pos && Self::lut_has(lut, hay[start - 1]) {
+                    start -= 1;
+                }
+                if start < len && (!sticky || start == pos) {
+                    Some((start, len))
+                } else {
+                    None
+                }
+            }
+            RegExpAsciiPlan::StartLiteral { bytes, ci } => {
+                if pos == 0 && len >= bytes.len() && Self::eq_slice(&hay[..bytes.len()], bytes, *ci) {
+                    Some((0, bytes.len()))
+                } else {
+                    None
+                }
+            }
+            RegExpAsciiPlan::EndLiteral { bytes, ci } => {
+                if len < bytes.len() {
+                    return None;
+                }
+                let st = len - bytes.len();
+                if st >= pos && (!sticky || st == pos) && Self::eq_slice(&hay[st..], bytes, *ci) {
+                    Some((st, len))
+                } else {
+                    None
+                }
+            }
+            RegExpAsciiPlan::PrefixClassSuffix {
+                prefix,
+                lut,
+                min,
+                max,
+                suffix,
+                ci,
+            } => {
+                let plen = prefix.len();
+                let slen = usize::from(suffix.is_some());
+                let min_u = *min as usize;
+                let max_u = *max as usize;
+                let lut = *lut;
+                let ci = *ci;
+                let p0 = prefix[0];
+                let mut cur = pos;
+                while cur + plen + min_u + slen <= len {
+                    let st = if sticky {
+                        if !Self::eq_slice(&hay[cur..cur + plen], prefix, ci) {
+                            return None;
+                        }
+                        cur
+                    } else if !ci {
+                        let rel = memchr::memchr(p0, &hay[cur..len - (plen - 1 + min_u + slen)])?;
+                        let cand = cur + rel;
+                        if plen > 1 && &hay[cand + 1..cand + plen] != &prefix[1..] {
+                            cur = cand + 1;
+                            continue;
+                        }
+                        cand
+                    } else {
+                        let mut cand = cur;
+                        let stop = len - (plen + min_u + slen) + 1;
+                        while cand < stop && !hay[cand].eq_ignore_ascii_case(&p0) {
+                            cand += 1;
+                        }
+                        if cand >= stop {
+                            return None;
+                        }
+                        if plen > 1 && !hay[cand + 1..cand + plen].eq_ignore_ascii_case(&prefix[1..]) {
+                            cur = cand + 1;
+                            continue;
+                        }
+                        cand
+                    };
+                    let after_p = st + plen;
+                    let lim = after_p.saturating_add(max_u).min(len);
+                    let mut i = after_p;
+                    while i < lim && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    let ok_suf = match *suffix {
+                        None => true,
+                        Some(sb) => i < len && (if ci { hay[i].eq_ignore_ascii_case(&sb) } else { hay[i] == sb }),
+                    };
+                    if i - after_p >= min_u && ok_suf {
+                        return Some((st, i + slen));
+                    }
+                    if sticky {
+                        return None;
+                    }
+                    if suffix.is_some() && i == len && lim == len {
+                        // Every byte in `after_p..len` is in `lut`, and `suffix` is
+                        // disjoint from `lut`, so `suffix` does not exist in the tail.
+                        return None;
+                    }
+                    cur = st + 1;
+                }
+                None
+            }
+            RegExpAsciiPlan::LiteralAlt {
+                prefix,
+                alts,
+                suffix,
+                first_lut,
+                single_first,
+                ci,
+            } => {
+                let plen = prefix.len();
+                let slen = suffix.len();
+                let ci = *ci;
+                let mut cur = pos;
+                while cur < len {
+                    let st = if sticky {
+                        cur
+                    } else if let Some(b0) = *single_first {
+                        cur + memchr::memchr(b0, &hay[cur..])?
+                    } else {
+                        let lut = *first_lut;
+                        let mut i = cur;
+                        while i < len && !Self::lut_has(lut, hay[i]) {
+                            i += 1;
+                        }
+                        if i >= len {
+                            return None;
+                        }
+                        i
+                    };
+                    if st + plen + slen <= len && Self::eq_slice(&hay[st..st + plen], prefix, ci) {
+                        let mid = st + plen;
+                        for alt in alts.iter() {
+                            let alen = alt.len();
+                            if mid + alen + slen <= len
+                                && Self::eq_slice(&hay[mid..mid + alen], alt, ci)
+                                && (slen == 0
+                                    || Self::eq_slice(&hay[mid + alen..mid + alen + slen], suffix, ci))
+                            {
+                                return Some((st, mid + alen + slen));
+                            }
+                        }
+                    }
+                    if sticky {
+                        return None;
+                    }
+                    cur = st + 1;
+                }
+                None
+            }
+        }
+    }
+
+    pub fn compile(source: &str, flags: &str) -> Self {
+        if flags.contains('v') || source.is_empty() {
+            return RegExpAsciiPlan::None;
+        }
+        let ci = flags.contains('i');
+        let multiline = flags.contains('m');
+        let dot_all = flags.contains('s');
+        let unicode = flags.contains('u');
+        Self::compile_inner(source, ci, multiline, dot_all, unicode).unwrap_or(RegExpAsciiPlan::None)
+    }
+
+    fn parse_hex(bytes: &[u8], i: usize, n: usize) -> Option<u32> {
+        if i + n > bytes.len() {
+            return None;
+        }
+        let mut v = 0u32;
+        for &b in &bytes[i..i + n] {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return None,
+            };
+            v = (v << 4) | d;
+        }
+        Some(v)
+    }
+
+    #[inline(always)]
+    const fn letter_lut() -> [u64; 2] {
+        // 'A'-'Z' (65..=90 -> hi 1..=26), 'a'-'z' (97..=122 -> hi 33..=58)
+        let hi = (((1u64 << 26) - 1) << 1) | (((1u64 << 26) - 1) << 33);
+        [0, hi]
+    }
+
+    #[inline(always)]
+    const fn lower_lut() -> [u64; 2] {
+        [0, ((1u64 << 26) - 1) << 33]
+    }
+
+    #[inline(always)]
+    const fn upper_lut() -> [u64; 2] {
+        [0, ((1u64 << 26) - 1) << 1]
+    }
+
+    /// Parse one escape sequence starting right AFTER `\`.
+    /// Returns `(AtomKind, next_index)`.
+    fn parse_escape(
+        bytes: &[u8],
+        i: usize,
+        in_class: bool,
+        unicode: bool,
+    ) -> Option<(AsciiAtom, usize)> {
+        let &b = bytes.get(i)?;
+        match b {
+            b's' => Some((AsciiAtom::Lut(Self::ws_lut()), i + 1)),
+            b'S' => Some((AsciiAtom::Lut(Self::invert_lut(Self::ws_lut())), i + 1)),
+            b'd' => Some((AsciiAtom::Lut(Self::digit_lut()), i + 1)),
+            b'D' => Some((AsciiAtom::Lut(Self::invert_lut(Self::digit_lut())), i + 1)),
+            b'w' => Some((AsciiAtom::Lut(Self::word_lut()), i + 1)),
+            b'W' => Some((AsciiAtom::Lut(Self::invert_lut(Self::word_lut())), i + 1)),
+            b't' => Some((AsciiAtom::Cp(0x09), i + 1)),
+            b'n' => Some((AsciiAtom::Cp(0x0A), i + 1)),
+            b'v' => Some((AsciiAtom::Cp(0x0B), i + 1)),
+            b'f' => Some((AsciiAtom::Cp(0x0C), i + 1)),
+            b'r' => Some((AsciiAtom::Cp(0x0D), i + 1)),
+            b'b' if in_class => Some((AsciiAtom::Cp(0x08), i + 1)),
+            b'0' => {
+                if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                Some((AsciiAtom::Cp(0), i + 1))
+            }
+            b'p' if unicode && bytes.get(i + 1) == Some(&b'{') => {
+                let start = i + 2;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != b'}' {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'}') {
+                    return None;
+                }
+                let prop = &bytes[start..j];
+                let lut = match prop {
+                    b"L" | b"Letter" => Self::letter_lut(),
+                    b"N" | b"Number" | b"Nd" | b"Decimal_Number" => Self::digit_lut(),
+                    b"Ll" | b"Lowercase_Letter" => Self::lower_lut(),
+                    b"Lu" | b"Uppercase_Letter" => Self::upper_lut(),
+                    b"ASCII" | b"Ascii" => [!0u64, !0u64],
+                    b"White_Space" | b"WSpace" => Self::ws_lut(),
+                    b"Script=Han"
+                    | b"sc=Han"
+                    | b"Script=Hiragana"
+                    | b"sc=Hiragana"
+                    | b"Script=Katakana"
+                    | b"sc=Katakana"
+                    | b"Script=Hangul"
+                    | b"sc=Hangul" => [0, 0],
+                    _ => return None,
+                };
+                Some((AsciiAtom::Lut(lut), j + 1))
+            }
+            b'x' => {
+                let cp = Self::parse_hex(bytes, i + 1, 2)?;
+                Some((AsciiAtom::Cp(cp), i + 3))
+            }
+            b'u' => {
+                if bytes.get(i + 1) == Some(&b'{') {
+                    // Braced `\u{...}` is a Unicode escape ONLY under `/u`/`/v`;
+                    // in Annex B non-unicode mode `\u` is literal `'u'` followed
+                    // by a `{n}` quantifier (Test262 `unicode-braced.js`).
+                    if !unicode {
+                        return None;
+                    }
+                    let mut j = i + 2;
+                    let mut cp = 0u32;
+                    let mut digits = 0usize;
+                    while j < bytes.len() && bytes[j] != b'}' {
+                        let d = match bytes[j] {
+                            b'0'..=b'9' => (bytes[j] - b'0') as u32,
+                            b'a'..=b'f' => (bytes[j] - b'a' + 10) as u32,
+                            b'A'..=b'F' => (bytes[j] - b'A' + 10) as u32,
+                            _ => return None,
+                        };
+                        cp = cp.checked_mul(16)?.checked_add(d)?;
+                        if cp > 0x10FFFF {
+                            return None;
+                        }
+                        digits += 1;
+                        j += 1;
+                    }
+                    if digits == 0 || bytes.get(j) != Some(&b'}') {
+                        return None;
+                    }
+                    Some((AsciiAtom::Cp(cp), j + 1))
+                } else {
+                    let cp = Self::parse_hex(bytes, i + 1, 4)?;
+                    if (0xD800..=0xDFFF).contains(&cp) {
+                        return None;
+                    }
+                    Some((AsciiAtom::Cp(cp), i + 5))
+                }
+            }
+            // ASCII punctuation identity escapes (`\.`, `\/`, `\\`, `\-`, `\[`, etc.).
+            _ if b < 128 && !b.is_ascii_alphanumeric() && b != b'_' => {
+                Some((AsciiAtom::Cp(b as u32), i + 1))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    const fn ws_lut() -> [u64; 2] {
+        // \t(9), \n(10), \v(11), \f(12), \r(13), ' '(32)
+        [(1u64 << 9) | (1u64 << 10) | (1u64 << 11) | (1u64 << 12) | (1u64 << 13) | (1u64 << 32), 0]
+    }
+
+    #[inline(always)]
+    const fn digit_lut() -> [u64; 2] {
+        // '0'(48)..='9'(57)
+        [((1u64 << 10) - 1) << 48, 0]
+    }
+
+    #[inline(always)]
+    const fn word_lut() -> [u64; 2] {
+        // '0'-'9' (48..=57), 'A'-'Z' (65..=90 -> hi 1..=26), '_' (95 -> hi 31), 'a'-'z' (97..=122 -> hi 33..=58)
+        let lo = ((1u64 << 10) - 1) << 48;
+        let hi = (((1u64 << 26) - 1) << 1) | (1u64 << 31) | (((1u64 << 26) - 1) << 33);
+        [lo, hi]
+    }
+
+    #[inline(always)]
+    const fn dot_lut(dot_all: bool) -> [u64; 2] {
+        if dot_all {
+            [!0u64, !0u64]
+        } else {
+            [!((1u64 << 10) | (1u64 << 13)), !0u64]
+        }
+    }
+
+    #[inline(always)]
+    const fn invert_lut(lut: [u64; 2]) -> [u64; 2] {
+        [!lut[0], !lut[1]]
+    }
+
+    /// Parse `[...]` starting AT `[`. Returns `(lut, next_index)`.
+    /// Non-ASCII code points inside `[...]` are decoded via UTF-8 and safely
+    /// ignored for ASCII haystacks (declining only `U+017F`/`U+212A` under `/ui`).
+    fn parse_class(
+        source: &str,
+        start: usize,
+        ci: bool,
+        unicode: bool,
+    ) -> Option<([u64; 2], usize)> {
+        let bytes = source.as_bytes();
+        let mut i = start + 1;
+        let neg = if bytes.get(i) == Some(&b'^') {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        let mut lut = [0u64; 2];
+        while i < bytes.len() && bytes[i] != b']' {
+            let (atom, next_i) = if bytes[i] == b'\\' {
+                Self::parse_escape(bytes, i + 1, true, unicode)?
+            } else if bytes[i] < 0x80 {
+                (AsciiAtom::Cp(bytes[i] as u32), i + 1)
+            } else {
+                let ch = source[i..].chars().next()?;
+                (AsciiAtom::Cp(ch as u32), i + ch.len_utf8())
+            };
+            i = next_i;
+            // Range `lo-hi` when next byte is `-` and followed by non-`]`.
+            if bytes.get(i) == Some(&b'-') && bytes.get(i + 1).is_some_and(|&c| c != b']') {
+                let AsciiAtom::Cp(lo) = atom else {
+                    return None;
+                };
+                i += 1;
+                let (hi_atom, next_hi) = if bytes[i] == b'\\' {
+                    Self::parse_escape(bytes, i + 1, true, unicode)?
+                } else if bytes[i] < 0x80 {
+                    (AsciiAtom::Cp(bytes[i] as u32), i + 1)
+                } else {
+                    let ch = source[i..].chars().next()?;
+                    (AsciiAtom::Cp(ch as u32), i + ch.len_utf8())
+                };
+                let AsciiAtom::Cp(hi) = hi_atom else {
+                    return None;
+                };
+                if lo > hi {
+                    return None;
+                }
+                if ci && unicode && ((lo <= 0x017F && hi >= 0x017F) || (lo <= 0x212A && hi >= 0x212A)) {
+                    return None;
+                }
+                if lo < 128 {
+                    for b in (lo as u8)..=(hi.min(127) as u8) {
+                        Self::lut_set(&mut lut, b);
+                    }
+                }
+                i = next_hi;
+            } else {
+                match atom {
+                    AsciiAtom::Cp(cp) => {
+                        if ci && unicode && (cp == 0x017F || cp == 0x212A) {
+                            return None;
+                        }
+                        if cp < 128 {
+                            Self::lut_set(&mut lut, cp as u8);
+                        }
+                    }
+                    AsciiAtom::Lut(sub) => {
+                        lut[0] |= sub[0];
+                        lut[1] |= sub[1];
+                    }
+                }
+            }
+        }
+        if bytes.get(i) != Some(&b']') {
+            return None;
+        }
+        if ci {
+            Self::lut_fold_ci(&mut lut);
+        }
+        if neg {
+            lut = Self::invert_lut(lut);
+        }
+        Some((lut, i + 1))
+    }
+
+    /// Parse optional greedy quantifier at `i`. Returns `((min, max), next_i)`.
+    /// Declines lazy quantifiers (`*?`, `+?`, `??`, `{...}?`).
+    fn parse_quant(bytes: &[u8], i: usize) -> Option<((u32, u32), usize)> {
+        let Some(&b) = bytes.get(i) else {
+            return Some(((1, 1), i));
+        };
+        let (range, next) = match b {
+            b'+' => ((1, u32::MAX), i + 1),
+            b'*' => ((0, u32::MAX), i + 1),
+            b'?' => ((0, 1), i + 1),
+            b'{' => {
+                let mut j = i + 1;
+                let mut min = 0u32;
+                let mut digits = 0usize;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    min = min.checked_mul(10)?.checked_add((bytes[j] - b'0') as u32)?;
+                    digits += 1;
+                    j += 1;
+                }
+                if digits == 0 {
+                    return None;
+                }
+                let max = match bytes.get(j) {
+                    Some(&b'}') => {
+                        j += 1;
+                        min
+                    }
+                    Some(&b',') => {
+                        j += 1;
+                        if bytes.get(j) == Some(&b'}') {
+                            j += 1;
+                            u32::MAX
+                        } else {
+                            let mut m = 0u32;
+                            let mut md = 0usize;
+                            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                                m = m.checked_mul(10)?.checked_add((bytes[j] - b'0') as u32)?;
+                                md += 1;
+                                j += 1;
+                            }
+                            if md == 0 || bytes.get(j) != Some(&b'}') || m < min {
+                                return None;
+                            }
+                            j += 1;
+                            m
+                        }
+                    }
+                    _ => return None,
+                };
+                ((min, max), j)
+            }
+            _ => return Some(((1, 1), i)),
+        };
+        if bytes.get(next) == Some(&b'?') {
+            return None;
+        }
+        Some((range, next))
+    }
+
+    /// Parse a single class/literal atom at `i` (not anchors, not `|`, not `(`/`)`).
+    fn parse_single_atom(
+        source: &str,
+        i: usize,
+        ci: bool,
+        dot_all: bool,
+        unicode: bool,
+    ) -> Option<(AsciiPiece, usize)> {
+        let bytes = source.as_bytes();
+        let &b = bytes.get(i)?;
+        if b >= 0x80 {
+            return None;
+        }
+        let (piece, next) = match b {
+            b'[' => {
+                let (lut, ni) = Self::parse_class(source, i, ci, unicode)?;
+                (AsciiPiece::Class(lut), ni)
+            }
+            b'.' => (AsciiPiece::Class(Self::dot_lut(dot_all)), i + 1),
+            b'\\' => {
+                let (atom, ni) = Self::parse_escape(bytes, i + 1, false, unicode)?;
+                match atom {
+                    AsciiAtom::Cp(cp) if cp < 128 => (AsciiPiece::Byte(cp as u8), ni),
+                    AsciiAtom::Cp(_) => return None,
+                    AsciiAtom::Lut(mut lut) => {
+                        if ci {
+                            Self::lut_fold_ci(&mut lut);
+                        }
+                        (AsciiPiece::Class(lut), ni)
+                    }
+                }
+            }
+            b'^' | b'$' | b'|' | b'(' | b')' | b'*' | b'+' | b'?' | b'{' | b'}' => return None,
+            _ => (AsciiPiece::Byte(b), i + 1),
+        };
+        Some((piece, next))
+    }
+
+    /// Parse a flat sequence of literal bytes (stops at `end` or `|`/`)`/`$`).
+    fn parse_literal_run(
+        bytes: &[u8],
+        mut i: usize,
+        end: usize,
+        unicode: bool,
+    ) -> Option<(Vec<u8>, usize)> {
+        let mut out = Vec::new();
+        while i < end {
+            let b = bytes[i];
+            if b >= 0x80 {
+                return None;
+            }
+            if matches!(b, b'|' | b')' | b'$' | b'(' | b'[' | b'.' | b'^') {
+                break;
+            }
+            let (ch, next) = if b == b'\\' {
+                if matches!(bytes.get(i + 1), Some(b'b' | b'B')) {
+                    break;
+                }
+                match Self::parse_escape(bytes, i + 1, false, unicode)? {
+                    (AsciiAtom::Cp(cp), ni) if cp < 128 => (cp as u8, ni),
+                    (AsciiAtom::Lut(_), _) => break,
+                    _ => return None,
+                }
+            } else if matches!(b, b'*' | b'+' | b'?' | b'{' | b'}') {
+                return None;
+            } else {
+                (b, i + 1)
+            };
+            // If a quantifier follows this literal byte, stop BEFORE it (not a pure literal run).
+            if next < end && matches!(bytes[next], b'*' | b'+' | b'?' | b'{') {
+                break;
+            }
+            out.push(ch);
+            i = next;
+        }
+        Some((out, i))
+    }
+
+    /// Find the first top-level `|` (outside `[...]` and `(...)` and escapes), if any.
+    fn find_top_level_pipe(bytes: &[u8]) -> Option<usize> {
+        let mut i = 0usize;
+        let mut depth = 0u32;
+        let mut in_class = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if in_class {
+                if b == b']' {
+                    in_class = false;
+                }
+            } else {
+                match b {
+                    b'[' => in_class = true,
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b'|' if depth == 0 => return Some(i),
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn compile_inner(
+        source: &str,
+        ci: bool,
+        multiline: bool,
+        dot_all: bool,
+        unicode: bool,
+    ) -> Option<RegExpAsciiPlan> {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+
+        // 0. Exact hot-pattern shortcuts:
+        //    - `\r?\n|\r` or `\r\n|\n|\r` (42k calls/doc in webforai line splitting)
+        if source == r"\r?\n|\r" || source == r"\r\n|\n|\r" {
+            return Some(RegExpAsciiPlan::Newline);
+        }
+        //    - `css-what` `reName` (`/^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+/`):
+        //      deterministic on ASCII without `\` (15k calls/doc in defuddle).
+        if !multiline
+            && !ci
+            && (source == r"^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+"
+                || source == "^[^#\\\\]?(?:\\\\(?:[\\da-f]{1,6}\\s?|.)|[\\w\u{00B0}-\u{FFFF}-])+")
+        {
+            return Some(RegExpAsciiPlan::CssNameNoEscape);
+        }
+
+        // 1. Check `^C+|C+$` (TrimBoth) when !multiline.
+        if !multiline && bytes[0] == b'^' && bytes[len - 1] == b'$' {
+            if let Some((piece1, i1)) = Self::parse_single_atom(source, 1, ci, dot_all, unicode) {
+                if bytes.get(i1) == Some(&b'+') && bytes.get(i1 + 1) == Some(&b'|') {
+                    if let Some((piece2, i2)) =
+                        Self::parse_single_atom(source, i1 + 2, ci, dot_all, unicode)
+                    {
+                        if bytes.get(i2) == Some(&b'+') && i2 + 1 == len - 1 {
+                            let l1 = piece1.to_lut(ci);
+                            let l2 = piece2.to_lut(ci);
+                            if l1 == l2 && l1 != [0, 0] {
+                                return Some(RegExpAsciiPlan::TrimBoth { lut: l1 });
+                            }
+                        }
+                    }
+                }
+            }
+            // Full-string anchored `^C*$` or `^C+$` (`min == 0` or `min == 1`, `max == u32::MAX`).
+            if let Some((piece, ni)) = Self::parse_single_atom(source, 1, ci, dot_all, unicode) {
+                if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
+                    if qi == len - 1 && max == u32::MAX && min <= 1 {
+                        let lut = piece.to_lut(ci);
+                        if lut != [0, 0] {
+                            return Some(RegExpAsciiPlan::FullClass { lut, min });
+                        }
+                    }
+                }
+            }
+            // Full-string anchored `^prefix + C$` (e.g. `/^h[1-6]$/`).
+            if let Some((pref, pi)) = Self::parse_literal_run(bytes, 1, len - 1, unicode) {
+                if !pref.is_empty() && pi < len - 1 {
+                    if let Some((piece, ni)) =
+                        Self::parse_single_atom(source, pi, ci, dot_all, unicode)
+                    {
+                        if ni == len - 1 {
+                            let lut = piece.to_lut(ci);
+                            if lut != [0, 0] {
+                                return Some(RegExpAsciiPlan::FullLiteralClass {
+                                    prefix: pref.into_boxed_slice(),
+                                    lut,
+                                    ci,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Anchored start (`^...`, !multiline) or anchored end (`...$`, !multiline).
+        if !multiline && bytes[0] == b'^' && len > 1 {
+            // Try `^C{min,max}` (single class atom + quant covering full pattern).
+            if let Some((piece, ni)) = Self::parse_single_atom(source, 1, ci, dot_all, unicode) {
+                if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
+                    if qi == len && min >= 1 {
+                        let lut = piece.to_lut(ci);
+                        if lut != [0, 0] {
+                            return Some(RegExpAsciiPlan::StartClass { lut, min, max });
+                        }
+                    }
+                }
+            }
+            // Try `^literal` (non-empty).
+            if let Some((lit, end)) = Self::parse_literal_run(bytes, 1, len, unicode) {
+                if end == len && !lit.is_empty() {
+                    return Some(RegExpAsciiPlan::StartLiteral {
+                        bytes: lit.into_boxed_slice(),
+                        ci,
+                    });
+                }
+            }
+            return None;
+        }
+        if !multiline && bytes[len - 1] == b'$' && len > 1 && (len < 2 || bytes[len - 2] != b'\\') {
+            // Try `C{min,max}$`.
+            if let Some((piece, ni)) = Self::parse_single_atom(source, 0, ci, dot_all, unicode) {
+                if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
+                    if qi == len - 1 && min >= 1 {
+                        let lut = piece.to_lut(ci);
+                        if lut != [0, 0] {
+                            return Some(RegExpAsciiPlan::EndClass { lut, min, max });
+                        }
+                    }
+                }
+            }
+            // Try `literal$`.
+            if let Some((lit, end)) = Self::parse_literal_run(bytes, 0, len - 1, unicode) {
+                if end == len - 1 && !lit.is_empty() {
+                    return Some(RegExpAsciiPlan::EndLiteral {
+                        bytes: lit.into_boxed_slice(),
+                        ci,
+                    });
+                }
+            }
+            return None;
+        }
+
+        // 3. Unanchored single class/atom with quantifier `C`, `C+`, `C{m,n}` (`min >= 1`).
+        if let Some((piece, ni)) = Self::parse_single_atom(source, 0, ci, dot_all, unicode) {
+            if let Some(((min, max), qi)) = Self::parse_quant(bytes, ni) {
+                if qi == len && min >= 1 {
+                    let lut = piece.to_lut(ci);
+                    if lut != [0, 0] {
+                        return Some(RegExpAsciiPlan::CharClass { lut, min, max });
+                    }
+                }
+            }
+            // Top-level 2-branch alternation `A|B` where `A` matches NO ASCII bytes
+            // (e.g. `/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|[\p{L}\p{N}]+/gu`):
+            // on an ASCII haystack, `A` can never match, so compile `B` directly!
+            if let Some(((min1, _), qi1)) = Self::parse_quant(bytes, ni) {
+                if min1 >= 1
+                    && piece.to_lut(ci) == [0, 0]
+                    && bytes.get(qi1) == Some(&b'|')
+                    && qi1 + 1 < len
+                {
+                    return Self::compile_inner(&source[qi1 + 1..], ci, multiline, dot_all, unicode);
+                }
+            }
+        }
+
+        // 4. `prefix + class{min,max} + optional 1-byte suffix` (`/<[^>]+>/g`, `/,w_\d+/g`).
+        if let Some((prefix, pi)) = Self::parse_literal_run(bytes, 0, len, unicode) {
+            if !prefix.is_empty() && pi < len {
+                if let Some((piece, ci_end)) =
+                    Self::parse_single_atom(source, pi, ci, dot_all, unicode)
+                {
+                    if let Some(((min, max), qi)) = Self::parse_quant(bytes, ci_end) {
+                        let lut = piece.to_lut(ci);
+                        if lut != [0, 0] && (min >= 1 || qi < len) {
+                            if qi == len {
+                                return Some(RegExpAsciiPlan::PrefixClassSuffix {
+                                    prefix: prefix.into_boxed_slice(),
+                                    lut,
+                                    min,
+                                    max,
+                                    suffix: None,
+                                    ci,
+                                });
+                            }
+                            if let Some((suf, si)) = Self::parse_literal_run(bytes, qi, len, unicode) {
+                                if si == len && suf.len() == 1 {
+                                    let sb = suf[0];
+                                    let disjoint = !Self::lut_has(lut, sb)
+                                        && (!ci
+                                            || !sb.is_ascii_alphabetic()
+                                            || !Self::lut_has(lut, sb ^ 0x20));
+                                    if disjoint {
+                                        return Some(RegExpAsciiPlan::PrefixClassSuffix {
+                                            prefix: prefix.into_boxed_slice(),
+                                            lut,
+                                            min,
+                                            max,
+                                            suffix: Some(sb),
+                                            ci,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Literal alternation: either top-level `a|b|c` (or single case-insensitive
+        //    literal `/foo/i`), OR `prefix(?:a|b|c)suffix` (e.g. `/&(?:nbsp|amp|...);/g`).
+        let (prefix, alt_slice, suffix) =
+            if let Some((pref, pi)) = Self::parse_literal_run(bytes, 0, len, unicode) {
+                if pi == len {
+                    // Pure ASCII literal (case-insensitive reaches here when `pure_literal_finder`
+                    // declined; case-sensitive is already handled by `pure_literal_finder`).
+                    if !pref.is_empty() && ci {
+                        (Vec::new(), bytes, Vec::new())
+                    } else {
+                        return None;
+                    }
+                } else if bytes.get(pi..pi + 3) == Some(b"(?:") {
+                    let mut close = pi + 3;
+                    while close < len && bytes[close] != b')' {
+                        if bytes[close] == b'\\' {
+                            close += 2;
+                        } else if bytes[close] == b'(' {
+                            return None;
+                        } else {
+                            close += 1;
+                        }
+                    }
+                    if close >= len || bytes[close] != b')' {
+                        return None;
+                    }
+                    let (suf, si) = Self::parse_literal_run(bytes, close + 1, len, unicode)?;
+                    if si != len {
+                        return None;
+                    }
+                    (pref, &bytes[pi + 3..close], suf)
+                } else if bytes[pi] == b'|' {
+                    (Vec::new(), bytes, Vec::new())
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+
+        let mut alts: Vec<Box<[u8]>> = Vec::new();
+        let mut cur = 0usize;
+        loop {
+            let (lit, next) = Self::parse_literal_run(alt_slice, cur, alt_slice.len(), unicode)?;
+            if prefix.len() + lit.len() + suffix.len() == 0 {
+                return None;
+            }
+            alts.push(lit.into_boxed_slice());
+            if next == alt_slice.len() {
+                break;
+            }
+            if alt_slice[next] != b'|' {
+                return None;
+            }
+            cur = next + 1;
+        }
+        if alts.is_empty() {
+            return None;
+        }
+        let mut first_lut = [0u64; 2];
+        let single_first = if !prefix.is_empty() {
+            Self::lut_set_ci(&mut first_lut, prefix[0], ci);
+            (!ci).then_some(prefix[0])
+        } else {
+            let mut single: Option<u8> = Some(alts[0][0]);
+            for a in &alts {
+                if a.is_empty() {
+                    return None;
+                }
+                Self::lut_set_ci(&mut first_lut, a[0], ci);
+                if single != Some(a[0]) {
+                    single = None;
+                }
+            }
+            if ci {
+                None
+            } else {
+                single
+            }
+        };
+        Some(RegExpAsciiPlan::LiteralAlt {
+            prefix: prefix.into_boxed_slice(),
+            alts: alts.into_boxed_slice(),
+            suffix: suffix.into_boxed_slice(),
+            first_lut,
+            single_first,
+            ci,
+        })
+    }
+}
+
+/// Fast necessary-condition ASCII negative prefilter for regexes that cannot use
+/// `RegExpAsciiPlan` directly (e.g. patterns with capture groups like
+/// `/\\([\da-f]{1,6}\s?|(\s)|.)/gi` or `/[-:]([a-z])/g`, or anchored prefixes
+/// like `/^(this content ...)/i`). Returning `false` proves no match exists on
+/// the ASCII haystack; returning `true` delegates cleanly to `regress`.
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Debug)]
+pub enum RegExpAsciiPrefilter {
+    None,
+    /// Every match at/after `pos` MUST begin with this exact byte.
+    MustContainByte(u8),
+    /// Every match at/after `pos` MUST begin with a byte in this 128-bit ASCII LUT.
+    MustContainLut([u64; 2]),
+    /// Non-multiline `^`: every match MUST start at `pos == 0` with `bytes`.
+    MustStartPrefix { bytes: Box<[u8]>, ci: bool },
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl RegExpAsciiPrefilter {
+    #[inline]
+    pub fn may_match(&self, hay: &[u8], pos: usize, sticky: bool) -> bool {
+        match self {
+            RegExpAsciiPrefilter::None => true,
+            RegExpAsciiPrefilter::MustContainByte(b) => {
+                if pos >= hay.len() {
+                    false
+                } else if sticky {
+                    hay[pos] == *b
+                } else {
+                    memchr::memchr(*b, &hay[pos..]).is_some()
+                }
+            }
+            RegExpAsciiPrefilter::MustContainLut(lut) => {
+                if pos >= hay.len() {
+                    false
+                } else if sticky {
+                    RegExpAsciiPlan::lut_has(*lut, hay[pos])
+                } else {
+                    hay[pos..].iter().any(|&b| RegExpAsciiPlan::lut_has(*lut, b))
+                }
+            }
+            RegExpAsciiPrefilter::MustStartPrefix { bytes, ci } => {
+                pos == 0
+                    && hay.len() >= bytes.len()
+                    && RegExpAsciiPlan::eq_slice(&hay[..bytes.len()], bytes, *ci)
+            }
+        }
+    }
+
+    pub fn compile(source: &str, flags: &str) -> Self {
+        if flags.contains('v') || source.is_empty() {
+            return RegExpAsciiPrefilter::None;
+        }
+        let bytes = source.as_bytes();
+        // Top-level alternation means atom 0 is not required across all branches.
+        if RegExpAsciiPlan::find_top_level_pipe(bytes).is_some() {
+            return RegExpAsciiPrefilter::None;
+        }
+        let ci = flags.contains('i');
+        let multiline = flags.contains('m');
+        let dot_all = flags.contains('s');
+        let unicode = flags.contains('u');
+        // Case A: non-multiline `^` anchored required literal prefix (allowing one
+        // non-optional outer `(...)` / `(?:...)` group with no depth-1 `|`).
+        if !multiline && bytes[0] == b'^' && bytes.len() > 1 {
+            let mut i = 1usize;
+            let mut ok = true;
+            if bytes[1] == b'(' {
+                // Reject lookaround `(?=`, `(?!`, `(?<=`, `(?<!`.
+                if bytes.get(2) == Some(&b'?') && bytes.get(3) != Some(&b':') {
+                    ok = false;
+                } else {
+                    let body_start = if bytes.get(1..4) == Some(b"(?:") { 4 } else { 2 };
+                    let mut j = body_start;
+                    let mut depth = 1u32;
+                    let mut in_class = false;
+                    let mut has_depth1_pipe = false;
+                    while j < bytes.len() && depth > 0 {
+                        let b = bytes[j];
+                        if b == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if in_class {
+                            if b == b']' {
+                                in_class = false;
+                            }
+                        } else {
+                            match b {
+                                b'[' => in_class = true,
+                                b'(' => depth += 1,
+                                b')' => depth -= 1,
+                                b'|' if depth == 1 => has_depth1_pipe = true,
+                                _ => {}
+                            }
+                        }
+                        j += 1;
+                    }
+                    // Group must close cleanly, have no depth-1 `|`, and NOT be optional-quantified.
+                    let after_close = bytes.get(j).copied();
+                    if depth != 0
+                        || has_depth1_pipe
+                        || matches!(after_close, Some(b'*' | b'?' | b'{'))
+                    {
+                        ok = false;
+                    } else {
+                        i = body_start;
+                    }
+                }
+            }
+            if ok {
+                if let Some((lit, _)) =
+                    RegExpAsciiPlan::parse_literal_run(bytes, i, bytes.len(), unicode)
+                {
+                    if !lit.is_empty() {
+                        return RegExpAsciiPrefilter::MustStartPrefix {
+                            bytes: lit.into_boxed_slice(),
+                            ci,
+                        };
+                    }
+                }
+            }
+            return RegExpAsciiPrefilter::None;
+        }
+        // Case B: unanchored single concatenation — check required first consuming atom.
+        if let Some((piece, ni)) =
+            RegExpAsciiPlan::parse_single_atom(source, 0, ci, dot_all, unicode)
+        {
+            if let Some(((min, _), _)) = RegExpAsciiPlan::parse_quant(bytes, ni) {
+                if min >= 1 {
+                    match piece {
+                        AsciiPiece::Byte(b) if !ci || !b.is_ascii_alphabetic() => {
+                            return RegExpAsciiPrefilter::MustContainByte(b);
+                        }
+                        other => {
+                            let lut = other.to_lut(ci);
+                            if lut != [0, 0] && lut != [!0u64, !0u64] {
+                                return RegExpAsciiPrefilter::MustContainLut(lut);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        RegExpAsciiPrefilter::None
+    }
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+enum AsciiAtom {
+    Cp(u32),
+    Lut([u64; 2]),
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy)]
+enum AsciiPiece {
+    Byte(u8),
+    Class([u64; 2]),
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl AsciiPiece {
+    fn to_lut(self, ci: bool) -> [u64; 2] {
+        match self {
+            AsciiPiece::Byte(b) => {
+                let mut lut = [0u64; 2];
+                RegExpAsciiPlan::lut_set_ci(&mut lut, b, ci);
+                lut
+            }
+            AsciiPiece::Class(lut) => lut,
+        }
+    }
+}
+
 /// Cached `StaticKeyPlan` + settled shape + capture-index mapping for a regex
 /// with named capture groups (`RegExpCore::groups_plan`). Lets `exec()` build
 /// the `.groups` object via `Heap::alloc_finalized` with zero per-match key
@@ -8224,6 +9965,14 @@ pub struct RegExpCore {
     /// case-sensitive literal patterns.
     #[cfg(not(feature = "safe-sandbox"))]
     pub pure_literal: std::sync::OnceLock<Option<RegExpPureLiteral>>,
+    /// Lazily derived deterministic ASCII fast-path plan for common zero-capture
+    /// patterns (`/\s+/g`, `/^\s+|\s+$/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub ascii_plan: std::sync::OnceLock<RegExpAsciiPlan>,
+    /// Lazily derived necessary-condition ASCII negative prefilter for regexes
+    /// that fall through to `regress` (e.g. capture groups or anchored prefixes).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub ascii_prefilter: std::sync::OnceLock<RegExpAsciiPrefilter>,
     /// Lazily derived `StaticKeyPlan` + shape for named-capture `.groups` objects.
     pub groups_plan: std::sync::OnceLock<Option<RegExpGroupsPlan>>,
 }
@@ -8253,8 +10002,31 @@ impl RegExpCore {
             ascii_twin: std::sync::OnceLock::new(),
             #[cfg(not(feature = "safe-sandbox"))]
             pure_literal: std::sync::OnceLock::new(),
+            #[cfg(not(feature = "safe-sandbox"))]
+            ascii_plan: std::sync::OnceLock::new(),
+            #[cfg(not(feature = "safe-sandbox"))]
+            ascii_prefilter: std::sync::OnceLock::new(),
             groups_plan: std::sync::OnceLock::new(),
         })
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub fn ascii_plan_cached(&self) -> Option<&RegExpAsciiPlan> {
+        let p = self
+            .ascii_plan
+            .get_or_init(|| RegExpAsciiPlan::compile(&self.source, &self.flags));
+        match p {
+            RegExpAsciiPlan::None => None,
+            other => Some(other),
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub fn ascii_prefilter_cached(&self) -> &RegExpAsciiPrefilter {
+        self.ascii_prefilter
+            .get_or_init(|| RegExpAsciiPrefilter::compile(&self.source, &self.flags))
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
@@ -8591,7 +10363,7 @@ fn concat_suffix_memo_slot(li: u32, ri: u32) -> usize {
 
 /// B220: caps on the recycled key-buffer pool.
 #[cfg(not(feature = "safe-sandbox"))]
-const KEY_POOL_MAX: usize = 4096;
+const KEY_POOL_MAX: usize = 16384;
 #[cfg(not(feature = "safe-sandbox"))]
 const KEY_POOL_MAX_CAP: usize = 64;
 
@@ -9524,6 +11296,9 @@ pub struct Heap {
     /// Pre-allocated `HeapObj::Closure` slots for inline `MakeClosure`/`MakeArrow`.
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) ready_closures: ReadyClosures,
+    /// Pre-allocated dense `HeapObj::Array` slots for inline `NewArray`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) ready_arrays: ReadyArrays,
     #[cfg(not(feature = "safe-sandbox"))]
     ready_on: bool,
     /// Ready objects the last abandon found untaken: in the young log, but
@@ -9556,6 +11331,10 @@ pub struct Heap {
     /// B253 weak suffix table, allocated only after the first eligible insert.
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     concat_suffix_memo: Option<Box<[ConcatSuffixMemoEntry; CONCAT_SUFFIX_MEMO_SLOTS]>>,
+    /// Weak hints for repeated short ASCII results. A hit requires the live
+    /// string's packed mirror (only published for immutable bytes).
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    packed_ascii_slots: Box<[u32; 1024]>,
     /// B253 oracle telemetry: [hits, misses]. Printed at heap drop.
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     concat_suffix_memo_stats: [u64; 2],
@@ -9590,8 +11369,11 @@ pub struct Heap {
     /// a popped shell is REFITTED in place, and keeps its plan Arc when the
     /// next literal uses the same plan (the common case at a hot site) —
     /// otherwise the Arc is swapped for the new plan's at the refit.
+    /// Shells bucketed by attached `ValSlabClass` (0..`VAL_SLAB_CLASS_COUNT`)
+    /// plus `OBJ_POOL_OTHER` for shells without a slab cell: pops hit exact
+    /// slab-class matches in O(1) without stripping or reallocating cells.
     #[cfg(not(feature = "safe-sandbox"))]
-    obj_pool: Vec<Box<ObjMap>>,
+    obj_pool: [Vec<Box<ObjMap>>; OBJ_POOL_BUCKETS],
     /// Bounded 100% safe-Rust `Box<ObjMap>` + `Vec<Value>` recycle pool for
     /// `safe-sandbox` (`zipp-wasm`), counted in `resident_table_bytes()` in
     /// O(1) via `safe_pool_bytes` and drained on `request_major()`.
@@ -9606,21 +11388,23 @@ pub struct Heap {
     /// `safe_arr_pool` (excluding the two outer `Vec` headers/capacities).
     #[cfg(feature = "safe-sandbox")]
     safe_pool_bytes: usize,
-    /// Pool pops served since the last collection-done note — the demand
-    /// signal `courier_flush`'s trim sizes the pool by.
+    /// Pool pops served per bucket since the last collection-done note — the
+    /// demand signal `courier_flush`'s trim sizes each bucket by.
     #[cfg(not(feature = "safe-sandbox"))]
-    obj_pool_pops: usize,
-    /// B196b: recycled dense-array element buffers (small-capacity class,
-    /// <= ARR_POOL_MAX_CAP), the array twin of `obj_pool`: the sweep pushes
-    /// a dying array's Vec here instead of couriering it, and the NewArray
-    /// paths pop one (cleared at pop; the retained stale bits are plain
-    /// `Value` words nobody dereferences). Demand-trimmed and addr-ordered
-    /// by the same notes and flag as the shell pool.
+    obj_pool_pops: [usize; OBJ_POOL_BUCKETS],
+    /// Cumulative pool pops per bucket across a full major-GC cycle so major-GC
+    /// trims keep the live working set instead of chopping active pools in half
+    /// right before the next document burst.
     #[cfg(not(feature = "safe-sandbox"))]
-    arr_pool: Vec<Vec<Value>>,
-    /// Recycled string byte buffers (capacity 1..=`BYTE_POOL_MAX_CAP`), split
-    /// into 2 size classes (`<=32`, `<=64`): a minor's sweep keeps a dying
-    /// small string's buffer in the largest bucket its capacity satisfies, and
+    obj_pool_pops_major: [usize; OBJ_POOL_BUCKETS],
+    /// B196b: recycled dense-array element buffers bucketed by power-of-two
+    /// capacity (`ARR_POOL_CAPS`: 4..=128) for O(1) exact-class pop and
+    /// pool-backed small-array growth without `mi_theap_realloc`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    arr_pool: [Vec<Vec<Value>>; ARR_POOL_CLASSES],
+    /// Recycled string byte buffers (capacity `32..=BYTE_POOL_MAX_CAP`), split
+    /// into power-of-two size classes (`32..=512`): a minor's sweep keeps a
+    /// dying string's buffer in the largest bucket its capacity satisfies, and
     /// `take_byte_buf` pops from the bucket matching `cap` so recycled buffers
     /// never realloc. Demand-trimmed per class at each collection-done note;
     /// never traced (plain bytes).
@@ -9658,7 +11442,7 @@ pub struct Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     key_pool_stats: [u64; 3],
     #[cfg(not(feature = "safe-sandbox"))]
-    arr_pool_pops: usize,
+    arr_pool_pops: [usize; ARR_POOL_CLASSES],
     /// Serve order: false = LIFO push order (recently-swept shells first,
     /// cache-warm — what a warm server's fast turnover wants; the address
     /// sort measured +2.5% on the router purely by breaking it), true =
@@ -9673,9 +11457,9 @@ pub struct Heap {
     /// ascending; intervening allocations pop only its tail, so these lengths
     /// delimit the still-sorted prefixes from the new sweep runs.
     #[cfg(not(feature = "safe-sandbox"))]
-    obj_pool_refill_start: usize,
+    obj_pool_refill_start: [usize; OBJ_POOL_BUCKETS],
     #[cfg(not(feature = "safe-sandbox"))]
-    arr_pool_refill_start: usize,
+    arr_pool_refill_start: [usize; ARR_POOL_CLASSES],
     /// Whether the captured prefixes came from an earlier address-ordered
     /// flush. False for the first major; the helper also validates the prefix
     /// itself, so stale bookkeeping can only force the full-sort fallback.
@@ -9961,7 +11745,7 @@ const GEN_YOUNG: u8 = 0;
 /// B273: see `Heap::valgrain_small_max`.
 const VALGRAIN_SMALL_MAX_DEFAULT: usize = 4096;
 /// `GEN_OLD`: survived a collection, not in the remembered set.
-const GEN_OLD: u8 = 1;
+pub(crate) const GEN_OLD: u8 = 1;
 /// `GEN_DIRTY`: old AND in the remembered set (the dedup bit of the barrier).
 const GEN_DIRTY: u8 = 2;
 /// Mask selecting the state bits out of a `Heap::gen` byte.
@@ -9976,7 +11760,7 @@ const GEN_SCAN: u8 = 0b100;
 /// remembered set's dedup bit (a young VALUE stored into an old holder is
 /// pushed at most once per epoch). Cleared wherever the slot's state is
 /// wholesale restamped (`alloc`, `free_slot`, the promote arms).
-const GEN_VLOG: u8 = 0b1000;
+pub(crate) const GEN_VLOG: u8 = 0b1000;
 /// GC leaf bit: set when this slot holds an occupant with ZERO outgoing GC
 /// edges (flat `Str`, `Func`, 0-upval non-heap-`this` `Closure`, `Date`,
 /// `BigInt`, `Native`, `ArrayBuffer`, `Temporal`, `TextCodec`) and no
@@ -9996,26 +11780,21 @@ const GEN_STR_PINNED: u8 = 0b10_0000;
 /// return absent in O(1) and lets fresh-key inserts skip probing/updating the
 /// hash index until the first lookup or duplicate-key insert.
 const GEN_WEAK_KEY: u8 = 0b100_0000;
+/// Sticky bit 7: set when `Heap::mark_atom(idx)` sets slot `idx`'s bit in
+/// `Heap::atoms`. Lets `free_slot` test `GEN_STR_PINNED | GEN_ATOM` from the
+/// already-prefetched `gen[i]` byte instead of touching `self.atoms` on every
+/// dying string.
+const GEN_ATOM: u8 = 0b1000_0000;
 
 #[inline(always)]
 fn is_obj_leaf(obj: &HeapObj) -> bool {
-    match obj {
-        HeapObj::Str(_)
-        | HeapObj::Func(_)
-        | HeapObj::Native(_)
-        | HeapObj::Date(_)
-        | HeapObj::ArrayBuffer { .. }
-        | HeapObj::Temporal { .. }
-        | HeapObj::TextCodec(_)
-        | HeapObj::BigInt(_)
-        | HeapObj::BigIntBig(_) => true,
-        HeapObj::Closure {
-            upvalues, this_val, ..
-        } => upvalues.is_leaf_values() && !this_val.is_heap(),
-        HeapObj::Map { keys, .. } => keys.is_empty(),
-        HeapObj::Set(items) => items.is_empty(),
-        _ => false,
-    }
+    // Only true immutable primitives that can never hold side-table edges
+    // (`proto_of`, `arr_props`, `fn_props`, `private_fields`, `prototypes`,
+    // `closure_home`, `closure_eval_scope`) are GC leaves.
+    matches!(
+        obj,
+        HeapObj::Str(_) | HeapObj::BigInt(_) | HeapObj::BigIntBig(_)
+    )
 }
 
 /// Smallest live-object count that triggers a collection — below this the heap is
@@ -10073,7 +11852,12 @@ const GC_GROWTH: usize = 3;
 /// from the last major's TRUE live count, never from a float-inflated
 /// occupied count (B120's float-discount fix: churn rows stop compounding
 /// the schedule off garbage they merely failed to sweep).
+/// Allocations between minor collections (initial default).
 const NURSERY_YOUNG_BUDGET: usize = 1 << 14;
+/// Lower floor for the survival-adaptive young budget. Staying at 16k prevents
+/// low-survival phases from collapsing to 4k (which caused ~70 minor GCs/doc
+/// and premature promotion of medium-lived DOM/selector objects into old gen).
+const NURSERY_BUDGET_MIN: usize = 1 << 14;
 
 /// Default backstop: run a major after 256 consecutive minors even if the
 /// occupied count never crosses `major_at`, so major-only hygiene (the
@@ -10424,6 +12208,8 @@ impl Heap {
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo: None,
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            packed_ascii_slots: Box::new([INTERN_EMPTY; 1024]),
+            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo_stats: [0; 2],
             courier_small_mass: 0,
             courier_bulk: false,
@@ -10438,7 +12224,7 @@ impl Heap {
                 ValSlabClass::with_cap(32),
             ]),
             #[cfg(not(feature = "safe-sandbox"))]
-            obj_pool: Vec::new(),
+            obj_pool: std::array::from_fn(|_| Vec::new()),
             #[cfg(feature = "safe-sandbox")]
             safe_obj_pool: Vec::new(),
             #[cfg(feature = "safe-sandbox")]
@@ -10446,17 +12232,19 @@ impl Heap {
             #[cfg(feature = "safe-sandbox")]
             safe_pool_bytes: 0,
             #[cfg(not(feature = "safe-sandbox"))]
-            obj_pool_pops: 0,
+            obj_pool_pops: [0; OBJ_POOL_BUCKETS],
+            #[cfg(not(feature = "safe-sandbox"))]
+            obj_pool_pops_major: [0; OBJ_POOL_BUCKETS],
             #[cfg(not(feature = "safe-sandbox"))]
             obj_pool_addr_order: false,
             #[cfg(not(feature = "safe-sandbox"))]
-            obj_pool_refill_start: 0,
+            obj_pool_refill_start: [0; OBJ_POOL_BUCKETS],
             #[cfg(not(feature = "safe-sandbox"))]
-            arr_pool_refill_start: 0,
+            arr_pool_refill_start: [0; ARR_POOL_CLASSES],
             #[cfg(not(feature = "safe-sandbox"))]
             pool_refill_prefixes_sorted: false,
             #[cfg(not(feature = "safe-sandbox"))]
-            arr_pool: Vec::new(),
+            arr_pool: std::array::from_fn(|_| Vec::new()),
             #[cfg(not(feature = "safe-sandbox"))]
             byte_pool: std::array::from_fn(|_| Vec::new()),
             #[cfg(not(feature = "safe-sandbox"))]
@@ -10474,7 +12262,7 @@ impl Heap {
             #[cfg(not(feature = "safe-sandbox"))]
             key_pool_stats: [0; 3],
             #[cfg(not(feature = "safe-sandbox"))]
-            arr_pool_pops: 0,
+            arr_pool_pops: [0; ARR_POOL_CLASSES],
             #[cfg(not(feature = "safe-sandbox"))]
             obj_pool_refill: false,
             #[cfg(not(feature = "safe-sandbox"))]
@@ -10505,8 +12293,13 @@ impl Heap {
                 #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut tm = vec![Value::UNDEFINED.bits(); versions.len()];
                 #[cfg(target_arch = "x86_64")]
-                for b in 0..128usize {
-                    tm[b] = 1;
+                {
+                    for b in 0..128usize {
+                        tm[b] = 1;
+                    }
+                    for n in 0..100usize {
+                        tm[INTERN_PAD2_START as usize + n] = 2;
+                    }
                 }
                 tm
             },
@@ -10515,8 +12308,16 @@ impl Heap {
                 #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut um = vec![0u64; versions.len()];
                 #[cfg(target_arch = "x86_64")]
-                for b in 0..128usize {
-                    um[b] = STR_MIRROR_INLINE_BIT | (b as u64);
+                {
+                    for b in 0..128usize {
+                        um[b] = STR_MIRROR_INLINE_BIT | (b as u64);
+                    }
+                    for n in 0..100usize {
+                        let d0 = u64::from(b'0' + (n / 10) as u8);
+                        let d1 = u64::from(b'0' + (n % 10) as u8);
+                        um[INTERN_PAD2_START as usize + n] =
+                            STR_MIRROR_INLINE_BIT | d0 | (d1 << 8);
+                    }
                 }
                 um
             },
@@ -10556,6 +12357,8 @@ impl Heap {
             ready_cells: ReadyCells::new(),
             #[cfg(not(feature = "safe-sandbox"))]
             ready_closures: ReadyClosures::new(),
+            #[cfg(not(feature = "safe-sandbox"))]
+            ready_arrays: ReadyArrays::new(),
             #[cfg(not(feature = "safe-sandbox"))]
             ready_untaken: 0,
             #[cfg(not(feature = "safe-sandbox"))]
@@ -10651,8 +12454,21 @@ impl Heap {
             }
         }
         self.atoms[w] |= 1 << (idx & 63);
+        if self.nursery {
+            self.gen[idx as usize] |= GEN_ATOM;
+        }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        self.pin_ascii_str_mirror(idx, false);
+        {
+            self.pin_ascii_str_mirror(idx, false);
+            #[cfg(not(feature = "safe-sandbox"))]
+            {
+                let packed = self.upvals_mirror[idx as usize];
+                if (packed & STR_MIRROR_INLINE_BIT) != 0 && idx > INTERN_PINNED_END {
+                    let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+                    self.packed_ascii_slots[slot] = idx;
+                }
+            }
+        }
     }
 
     /// Whether the slot `idx` holds an atom ([`Heap::atoms`]).
@@ -10666,7 +12482,10 @@ impl Heap {
     #[inline]
     fn clear_atom(&mut self, idx: u32) {
         if let Some(w) = self.atoms.get_mut((idx >> 6) as usize) {
-            *w &= !(1 << (idx & 63));
+            let mask = 1u64 << (idx & 63);
+            if (*w & mask) != 0 {
+                *w &= !mask;
+            }
         }
     }
 
@@ -10691,7 +12510,11 @@ impl Heap {
         {
             self.versions_raw = self.versions.as_ptr() as u64;
             self.objs_raw = self.objs.as_ptr() as u64;
-            self.gen_raw = self.gen.as_ptr() as u64;
+            self.gen_raw = if self.nursery {
+                self.gen.as_ptr() as u64
+            } else {
+                0
+            };
         }
         #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
         {
@@ -10764,13 +12587,26 @@ impl Heap {
         (!v.is_hole()).then_some(v)
     }
 
+    /// Read length of a settled dense `HeapObj::Array` directly through
+    /// `arr_mirror` (excludes mapped `arguments` and virtual-length arrays).
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn arr_mirror_len_fast(&self, idx: u32) -> Option<usize> {
+        let [ptr, len] = self.arr_mirror[idx as usize];
+        (ptr != 0).then_some(len as usize)
+    }
+
     /// Re-cache `gen_raw` after a `gen` growth (`push` / `reserve_exact` may
     /// move the buffer; `recache_mirror_raws` runs BEFORE the push in `alloc`).
     #[inline]
     fn recache_gen_raw(&mut self) {
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            self.gen_raw = self.gen.as_ptr() as u64;
+            self.gen_raw = if self.nursery {
+                self.gen.as_ptr() as u64
+            } else {
+                0
+            };
         }
     }
 
@@ -10992,6 +12828,81 @@ impl Heap {
         idx
     }
 
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn ready_arrays_take(&mut self) -> Option<u32> {
+        let ra = &mut self.ready_arrays;
+        if ra.next == ra.end && !self.ready_arrays_refill() {
+            return None;
+        }
+        let ra = &mut self.ready_arrays;
+        // SAFETY: `next` is inside `buf`, below `end`.
+        let idx = unsafe { *std::ptr::with_exposed_provenance::<u32>(ra.next) };
+        ra.next += std::mem::size_of::<u32>();
+        Some(idx)
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
+    #[inline(never)]
+    fn ready_arrays_refill(&mut self) -> bool {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+            return false;
+        }
+        let ra = &mut self.ready_arrays;
+        let used = ra.buf.len();
+        ra.taken += used;
+        if std::mem::take(&mut ra.uncounted) {
+            self.live += used;
+            if self.live >= self.gc_threshold {
+                self.gc_requested = true;
+            }
+        }
+        let ra = &mut self.ready_arrays;
+        let want = ra.batch;
+        ra.batch = (want * 2).min(READY_BATCH_MAX);
+        let mut buf = std::mem::take(&mut ra.buf);
+        buf.clear();
+        buf.reserve(want);
+        for _ in 0..want {
+            let idx = self.alloc_ready_array_slot();
+            buf.push(idx);
+        }
+        self.ready_arrays.buf = buf;
+        self.ready_arrays.open();
+        true
+    }
+
+    /// Allocate a fresh untaken ready array slot backed by a pooled `Vec<Value>`
+    /// of capacity `>= READY_ARRAY_CAP`, `len == 0`, `HotMirror::CLEAR`, and a
+    /// settled `arr_mirror[idx] = [ptr, 0]`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn alloc_ready_array_slot(&mut self) -> u32 {
+        let items = self.take_arr_buf(READY_ARRAY_CAP);
+        debug_assert!(items.capacity() >= READY_ARRAY_CAP && items.is_empty());
+        self.alloc_array_settled(items)
+    }
+
+    /// Take a ready dense array slot (refilling `ready_arrays` on miss) and copy
+    /// `src` (`src.len() <= READY_ARRAY_CAP`) directly into its pre-allocated buffer.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn alloc_array_ready(&mut self, src: &[Value]) -> Option<u32> {
+        debug_assert!(src.len() <= READY_ARRAY_CAP);
+        let idx = self.ready_arrays_take()?;
+        let i = idx as usize;
+        let HeapObj::Array(items) = &mut self.objs[i] else {
+            unreachable!("ready_arrays slot holds Array");
+        };
+        debug_assert!(items.is_empty() && items.capacity() >= src.len());
+        items.extend_from_slice(src);
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            self.arr_mirror[i] = [items.as_ptr() as u64, items.len() as u64];
+        }
+        Some(idx)
+    }
+
     /// Allocate a closure from a slice of resolved cell indices, taking from
     /// `ready_closures` (or allocating an inline `Upvals::Inline` slot) with
     /// zero heap `Vec` allocation whenever `cells.len() <= INLINE_UPVALS_CAP`.
@@ -11003,7 +12914,7 @@ impl Heap {
         this_val: Value,
     ) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
-        if cells.len() <= INLINE_UPVALS_CAP {
+        if Upvals::can_inline_cells(cells) {
             if let Some(idx) = self.ready_closures_take() {
                 let i = idx as usize;
                 let HeapObj::Closure {
@@ -11031,7 +12942,14 @@ impl Heap {
                 return idx;
             }
         }
-        self.alloc_closure_settled(func, Upvals::from_slice(cells), this_val)
+        let upvals = if Upvals::can_inline_cells(cells) {
+            Upvals::from_slice(cells)
+        } else {
+            let mut v = self.take_upval_buf(cells.len());
+            v.extend_from_slice(cells);
+            Upvals::Heap(v)
+        };
+        self.alloc_closure_settled(func, upvals, this_val)
     }
 
     /// Allocate a closure storing `1..=3` direct immutable `Value`s inline
@@ -11139,37 +13057,23 @@ impl Heap {
     }
 
     /// B196b: an element buffer for a small dense array being built —
-    /// recycled when the pool has one (cleared here; capacity retained),
-    /// fresh otherwise. Callers push up to `cap` elements.
+    /// recycled in O(1) from the matching power-of-two bucket when warm
+    /// (cleared here; capacity retained), fresh otherwise.
     #[inline]
     pub fn take_arr_buf(&mut self, cap: usize) -> Vec<Value> {
+        if cap == 0 {
+            return Vec::new();
+        }
         #[cfg(not(feature = "safe-sandbox"))]
         if cap <= ARR_POOL_MAX_CAP {
-            let len = self.arr_pool.len();
-            if len > 0 {
-                let start = len.saturating_sub(4);
-                let mut pick = len - 1;
-                for i in (start..len).rev() {
-                    if self.arr_pool[i].capacity() >= cap {
-                        pick = i;
-                        break;
-                    }
-                }
-                let mut v = if pick == len - 1 {
-                    self.arr_pool.pop().unwrap()
-                } else {
-                    self.arr_pool.swap_remove(pick)
-                };
-                self.arr_pool_pops += 1;
+            let cls = arr_pool_take_class(cap);
+            if let Some(mut v) = self.arr_pool[cls].pop() {
+                self.arr_pool_pops[cls] += 1;
                 v.clear();
-                if v.capacity() < cap {
-                    v.reserve(cap.next_power_of_two().max(4));
-                }
+                debug_assert!(v.capacity() >= cap);
                 return v;
             }
-            if cap > 0 {
-                return Vec::with_capacity(cap.next_power_of_two().max(4));
-            }
+            return Vec::with_capacity(ARR_POOL_CAPS[cls]);
         }
         #[cfg(feature = "safe-sandbox")]
         if cap <= 32 {
@@ -11180,9 +13084,7 @@ impl Heap {
                 }
                 return v;
             }
-            if cap > 0 {
-                return Vec::with_capacity(cap.next_power_of_two().max(4));
-            }
+            return Vec::with_capacity(cap.next_power_of_two().max(4));
         }
         Vec::with_capacity(cap)
     }
@@ -11200,10 +13102,39 @@ impl Heap {
     }
 
     /// Push a single element onto dense array `idx`, taking a recycled buffer
-    /// from `arr_pool` when `items.capacity() == 0` so `const a = []; a.push(x)`
-    /// avoids a cold `mi_malloc` + `inline-gated` drop round-trip.
+    /// from `arr_pool` when `items` needs to grow within `ARR_POOL_MAX_CAP`
+    /// and returning the old buffer to its bucket, avoiding `mi_theap_realloc`.
     #[inline]
     pub(crate) fn array_push_val(&mut self, idx: u32, v: Value) -> Option<usize> {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if let HeapObj::Array(items) = &self.objs[idx as usize] {
+            let len = items.len();
+            let cap = items.capacity();
+            if len == cap && cap < ARR_POOL_MAX_CAP {
+                let want = if cap == 0 {
+                    ARR_POOL_CAPS[0]
+                } else {
+                    (cap * 2).min(ARR_POOL_MAX_CAP)
+                };
+                let mut fresh = self.take_arr_buf(want);
+                if let HeapObj::Array(items) = self.get_mut(idx) {
+                    if !items.is_empty() {
+                        fresh.extend_from_slice(items);
+                    }
+                    fresh.push(v);
+                    let new_len = fresh.len();
+                    let old = std::mem::replace(items, fresh);
+                    let old_cap = old.capacity();
+                    if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&old_cap)
+                        && obj_pool_enabled()
+                    {
+                        self.arr_pool[arr_pool_push_class(old_cap)].push(old);
+                    }
+                    return Some(new_len);
+                }
+            }
+        }
+        #[cfg(feature = "safe-sandbox")]
         if matches!(&self.objs[idx as usize], HeapObj::Array(items) if items.capacity() == 0) {
             let mut fresh = self.take_arr_buf(4);
             fresh.push(v);
@@ -11222,19 +13153,38 @@ impl Heap {
     }
 
     /// Push a slice of elements onto dense array `idx`, recycling from `arr_pool`
-    /// when `items.capacity() == 0` and `vals` is non-empty.
+    /// when growth stays within `ARR_POOL_MAX_CAP`.
     #[inline]
     pub(crate) fn array_push_slice(&mut self, idx: u32, vals: &[Value]) -> Option<usize> {
         #[cfg(not(feature = "safe-sandbox"))]
-        if !vals.is_empty()
-            && matches!(&self.objs[idx as usize], HeapObj::Array(items) if items.capacity() == 0)
-        {
-            let mut fresh = self.take_arr_buf(vals.len().max(4));
-            fresh.extend_from_slice(vals);
-            let n = fresh.len();
-            if let HeapObj::Array(items) = self.get_mut(idx) {
-                *items = fresh;
-                return Some(n);
+        if !vals.is_empty() {
+            if let HeapObj::Array(items) = &self.objs[idx as usize] {
+                let len = items.len();
+                let cap = items.capacity();
+                let need = len.saturating_add(vals.len());
+                if need > cap && need <= ARR_POOL_MAX_CAP {
+                    let want = if cap == 0 {
+                        need.max(ARR_POOL_CAPS[0])
+                    } else {
+                        need.max((cap * 2).min(ARR_POOL_MAX_CAP))
+                    };
+                    let mut fresh = self.take_arr_buf(want);
+                    if let HeapObj::Array(items) = self.get_mut(idx) {
+                        if !items.is_empty() {
+                            fresh.extend_from_slice(items);
+                        }
+                        fresh.extend_from_slice(vals);
+                        let n = fresh.len();
+                        let old = std::mem::replace(items, fresh);
+                        let old_cap = old.capacity();
+                        if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&old_cap)
+                            && obj_pool_enabled()
+                        {
+                            self.arr_pool[arr_pool_push_class(old_cap)].push(old);
+                        }
+                        return Some(n);
+                    }
+                }
             }
         }
         match self.get_mut(idx) {
@@ -11244,6 +13194,313 @@ impl Heap {
             }
             _ => None,
         }
+    }
+
+    /// Extend dense Array `dst` directly from dense Array `src` (`dst != src`)
+    /// without allocating a temporary `Vec<Value>`, returning `false` if `src`
+    /// contains any hole (caller falls back to prototype-aware spread).
+    #[inline]
+    pub(crate) fn array_extend_from_array(&mut self, dst: u32, src: u32) -> bool {
+        if dst == src {
+            return false;
+        }
+        let (di, si) = (dst as usize, src as usize);
+        #[allow(unused_variables)]
+        let (need, old_cap, src_len) = match (&self.objs[di], &self.objs[si]) {
+            (HeapObj::Array(d), HeapObj::Array(s)) => {
+                if Value::any_hole(s) {
+                    return false;
+                }
+                (d.len().saturating_add(s.len()), d.capacity(), s.len())
+            }
+            _ => return false,
+        };
+        if src_len == 0 {
+            return true;
+        }
+        if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
+            self.dirty(dst);
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            self.dirty_array_snapshots();
+            self.arr_mirror[di] = [0, 0];
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if need > old_cap && need <= ARR_POOL_MAX_CAP {
+            let want = if old_cap == 0 {
+                need.max(ARR_POOL_CAPS[0])
+            } else {
+                need.max((old_cap * 2).min(ARR_POOL_MAX_CAP))
+            };
+            let mut fresh = self.take_arr_buf(want);
+            if let (HeapObj::Array(d), HeapObj::Array(s)) = (&self.objs[di], &self.objs[si]) {
+                if !d.is_empty() {
+                    fresh.extend_from_slice(d);
+                }
+                fresh.extend_from_slice(s);
+            }
+            if let HeapObj::Array(d) = &mut self.objs[di] {
+                let old = std::mem::replace(d, fresh);
+                let ocap = old.capacity();
+                if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&ocap) && obj_pool_enabled() {
+                    self.arr_pool[arr_pool_push_class(ocap)].push(old);
+                }
+            }
+            return true;
+        }
+        let (d_obj, s_obj) = if di < si {
+            let (left, right) = self.objs.split_at_mut(si);
+            (&mut left[di], &right[0])
+        } else {
+            let (left, right) = self.objs.split_at_mut(di);
+            (&mut right[0], &left[si])
+        };
+        if let (HeapObj::Array(d), HeapObj::Array(s)) = (d_obj, s_obj) {
+            d.extend_from_slice(s);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Extend dense Array `dst` directly from `HeapObj::Set` `src` (skipping
+    /// tombstoned holes) without allocating a temporary `Vec<Value>`.
+    #[inline]
+    pub(crate) fn array_extend_from_set(&mut self, dst: u32, src: u32) -> bool {
+        if dst == src {
+            return false;
+        }
+        let (di, si) = (dst as usize, src as usize);
+        #[allow(unused_variables)]
+        let (d_len, old_cap, s_len) = match (&self.objs[di], &self.objs[si]) {
+            (HeapObj::Array(d), HeapObj::Set(s)) => (d.len(), d.capacity(), s.len()),
+            _ => return false,
+        };
+        if s_len == 0 {
+            return true;
+        }
+        if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
+            self.dirty(dst);
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            self.dirty_array_snapshots();
+            self.arr_mirror[di] = [0, 0];
+        }
+        #[allow(unused_variables)]
+        let need = d_len.saturating_add(s_len);
+        #[cfg(not(feature = "safe-sandbox"))]
+        if need > old_cap && need <= ARR_POOL_MAX_CAP {
+            let want = if old_cap == 0 {
+                need.max(ARR_POOL_CAPS[0])
+            } else {
+                need.max((old_cap * 2).min(ARR_POOL_MAX_CAP))
+            };
+            let mut fresh = self.take_arr_buf(want);
+            if let (HeapObj::Array(d), HeapObj::Set(s)) = (&self.objs[di], &self.objs[si]) {
+                if !d.is_empty() {
+                    fresh.extend_from_slice(d);
+                }
+                for &v in s {
+                    if !v.is_hole() {
+                        fresh.push(v);
+                    }
+                }
+            }
+            if let HeapObj::Array(d) = &mut self.objs[di] {
+                let old = std::mem::replace(d, fresh);
+                let ocap = old.capacity();
+                if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&ocap) && obj_pool_enabled() {
+                    self.arr_pool[arr_pool_push_class(ocap)].push(old);
+                }
+            }
+            return true;
+        }
+        let (d_obj, s_obj) = if di < si {
+            let (left, right) = self.objs.split_at_mut(si);
+            (&mut left[di], &right[0])
+        } else {
+            let (left, right) = self.objs.split_at_mut(di);
+            (&mut right[0], &left[si])
+        };
+        if let (HeapObj::Array(d), HeapObj::Set(s)) = (d_obj, s_obj) {
+            d.reserve(s.len());
+            for &v in s {
+                if !v.is_hole() {
+                    d.push(v);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shallow-clone a dense, hole-free `HeapObj::Array` at `src` into a fresh
+    /// settled Array slot, using `ready_arrays` or `arr_pool` when it fits.
+    #[inline]
+    pub(crate) fn clone_dense_array_pooled(&mut self, src: u32) -> Option<u32> {
+        let len = match &self.objs[src as usize] {
+            HeapObj::Array(items) if !Value::any_hole(items) => items.len(),
+            _ => return None,
+        };
+        #[cfg(not(feature = "safe-sandbox"))]
+        if len <= READY_ARRAY_CAP {
+            if let Some(dst) = self.ready_arrays_take() {
+                let (di, si) = (dst as usize, src as usize);
+                if len > 0 {
+                    let (d_obj, s_obj) = if di < si {
+                        let (left, right) = self.objs.split_at_mut(si);
+                        (&mut left[di], &right[0])
+                    } else {
+                        let (left, right) = self.objs.split_at_mut(di);
+                        (&mut right[0], &left[si])
+                    };
+                    if let (HeapObj::Array(d), HeapObj::Array(s)) = (d_obj, s_obj) {
+                        d.extend_from_slice(s);
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        {
+                            self.arr_mirror[di] = [d.as_ptr() as u64, d.len() as u64];
+                        }
+                    }
+                }
+                return Some(dst);
+            }
+        }
+        let mut buf = self.take_arr_buf(len);
+        if let HeapObj::Array(items) = &self.objs[src as usize] {
+            buf.extend_from_slice(items);
+        }
+        Some(self.alloc_array_settled(buf))
+    }
+
+    /// Clone a `HeapObj::Set` (skipping tombstoned holes) into a fresh settled
+    /// Array slot, reusing `arr_pool` when it fits.
+    #[inline]
+    pub(crate) fn clone_set_to_array_pooled(&mut self, src: u32) -> Option<u32> {
+        let cap = match &self.objs[src as usize] {
+            HeapObj::Set(items) => items.len(),
+            _ => return None,
+        };
+        let mut buf = self.take_arr_buf(cap);
+        if let HeapObj::Set(items) = &self.objs[src as usize] {
+            for &v in items {
+                if !v.is_hole() {
+                    buf.push(v);
+                }
+            }
+        }
+        Some(self.alloc_array_settled(buf))
+    }
+
+    /// Fast in-place `{ ...src }` copy into an empty plain target object `dst`,
+    /// keeping `dst` on `ValStore::Slab` (zero `Vec::to_vec` malloc when `n` fits
+    /// a slab class) and preserving `PropKeys::Planned` and shape.
+    /// Returns `true` if handled, `false` to fall back to `spread_copy` / general path.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) fn spread_copy_into_empty(&mut self, dst: u32, src: u32) -> bool {
+        if dst == src || !self.thin_alloc {
+            return false;
+        }
+        let (di, si) = (dst as usize, src as usize);
+        let n = match (&self.objs[si], &self.objs[di]) {
+            (HeapObj::Object(sm), HeapObj::Object(tm))
+                if !sm.is_ctor
+                    && matches!(sm.attrs, PropAttrs::AllData { .. })
+                    && !sm.has_holes()
+                    && !sm.has_element_key
+                    && !sm.keys.iter().any(|k| k.starts_with("@@"))
+                    && tm.is_empty()
+                    && tm.extensible
+                    && tm.class.is_none()
+                    && !tm.class_proto
+                    && !tm.is_ctor =>
+            {
+                sm.keys.len()
+            }
+            _ => return false,
+        };
+        if n == 0 {
+            return true;
+        }
+        let Some(sc) = val_slab_class(n) else {
+            return false;
+        };
+        // Nursery write barrier if `dst` is already OLD.
+        if self.nursery && self.gen[di] & GEN_STATE == GEN_OLD {
+            if self.valgrain && !self.holder_is_small(dst) {
+                let mut tmp = [Value::UNDEFINED; 32];
+                debug_assert!(n <= 32);
+                if let HeapObj::Object(sm) = &self.objs[si] {
+                    tmp[..n].copy_from_slice(&sm.vals_slice()[..n]);
+                }
+                for &v in &tmp[..n] {
+                    if v.is_heap() {
+                        self.write_barrier_val(dst, v);
+                    }
+                }
+            } else {
+                let any_young = match &self.objs[si] {
+                    HeapObj::Object(sm) => sm.vals_slice()[..n]
+                        .iter()
+                        .any(|v| v.is_heap() && self.gen[v.heap_index() as usize] & GEN_STATE == GEN_YOUNG),
+                    _ => false,
+                };
+                if any_young {
+                    self.dirty(dst);
+                }
+            }
+        }
+        let owner_addr = std::ptr::from_mut(&mut self.val_slab[sc as usize]).expose_provenance();
+        let reuse_base = match &mut self.objs[di] {
+            HeapObj::Object(tm) => match &tm.vals {
+                ValStore::Slab {
+                    base,
+                    owner_and_len,
+                } if *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK == owner_addr => Some(*base),
+                _ => {
+                    tm.vals.strip_slab();
+                    None
+                }
+            },
+            _ => return false,
+        };
+        let base = match reuse_base {
+            Some(b) => b,
+            None => self.val_slab[sc as usize].alloc_cell(val_slab_class_cap(sc)),
+        };
+        let (d_obj, s_obj) = if di < si {
+            let (left, right) = self.objs.split_at_mut(si);
+            (&mut left[di], &right[0])
+        } else {
+            let (left, right) = self.objs.split_at_mut(di);
+            (&mut right[0], &left[si])
+        };
+        let (HeapObj::Object(tm), HeapObj::Object(sm)) = (d_obj, s_obj) else {
+            return false;
+        };
+        // SAFETY: `base` is an exclusive slab cell of capacity >= n; `sm` and `tm` are distinct.
+        unsafe {
+            copy_vals_by_word(
+                sm.vals_slice().as_ptr(),
+                std::ptr::with_exposed_provenance_mut::<Value>(base),
+                n,
+            );
+        }
+        tm.vals = ValStore::Slab {
+            base,
+            owner_and_len: owner_addr | n,
+        };
+        tm.set_keys(sm.keys.clone());
+        tm.attrs = PropAttrs::AllData { len: n as u32 };
+        tm.shape = sm.shape;
+        tm.index = sm.index.clone();
+        tm.numeric_index = sm.numeric_index.clone();
+        tm.has_element_key = sm.has_element_key;
+        tm.extra_flags = sm.extra_flags & OBJ_FLAG_PLANNED_FAILED;
+        self.bump_version(dst);
+        true
     }
 
     /// A byte buffer for a new string's bytes — recycled from `byte_pool`
@@ -11269,6 +13526,22 @@ impl Heap {
         Vec::with_capacity(cap)
     }
 
+    /// Pop a pooled byte buffer if one is already warm for `cap`, without
+    /// allocating or bumping demand when none is available.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn try_take_byte_buf_pooled(&mut self, cap: usize) -> Vec<u8> {
+        if cap > 0 && cap <= BYTE_POOL_MAX_CAP {
+            let cls = byte_pool_take_class(cap);
+            if let Some(mut v) = self.byte_pool[cls].pop() {
+                v.clear();
+                debug_assert!(v.capacity() >= cap);
+                return v;
+            }
+        }
+        Vec::new()
+    }
+
     /// Give back a buffer `take_byte_buf` handed out that was not used.
     #[cfg_attr(not(feature = "python"), allow(dead_code))]
     #[inline]
@@ -11280,6 +13553,21 @@ impl Heap {
             return;
         }
         drop(v);
+    }
+
+    /// Record demand for a byte-pool size class when a caller allocated or used
+    /// a pooled buffer via `try_take_byte_buf_pooled` (e.g. a matching RegExp
+    /// replace) so subsequent minor sweeps retain buffers for that class.
+    #[cfg_attr(feature = "safe-sandbox", allow(dead_code))]
+    #[inline]
+    pub(crate) fn note_byte_buf_demand(&mut self, cap: usize) {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) {
+            let cls = byte_pool_push_class(cap);
+            self.byte_pool_asks[cls] += 1;
+        }
+        #[cfg(feature = "safe-sandbox")]
+        let _ = cap;
     }
 
     /// B187 stage 2: allocate a FINALIZE-BORN literal with its values in the
@@ -11331,12 +13619,8 @@ impl Heap {
         // sweep has stocked it and REFIT it in place — same plan, same Arc,
         // no allocator round-trip and no refcount traffic on the hot path.
         #[cfg(not(feature = "safe-sandbox"))]
-        let boxed = match self.obj_pool.pop() {
+        let boxed = match self.pop_obj_shell_for_class(None) {
             Some(mut b) => {
-                self.obj_pool_pops += 1;
-                if self.oracle {
-                    self.obj_pool_stats[1] += 1;
-                }
                 // B258: only the thin path fills an attached slab cell in
                 // place; this path returns it first (a no-op for a stripped
                 // shell), so neither refit form below can drop a live cell.
@@ -11468,16 +13752,18 @@ impl Heap {
         // collection), so neither `shell` nor `reuse_base` can be stale.
         let wanted_owner = class
             .map(|c| std::ptr::from_ref(&self.val_slab[c as usize]).expose_provenance());
-        let mut shell = self.pop_obj_shell_for_owner(wanted_owner);
+        let mut shell = self.pop_obj_shell_for_class(class);
         // The pool is the last sweep's dead shells, long cold by the time a
         // literal pops one. Ask for the shell after next now, and for the
         // value cell of the next one, whose map that request brought in at
         // the previous pop.
-        let pooled = self.obj_pool.len();
+        let prefetch_bucket = class.map_or(OBJ_POOL_OTHER, |c| c as usize);
+        let pool = &self.obj_pool[prefetch_bucket];
+        let pooled = pool.len();
         if pooled >= 2 {
-            prefetch_line::<ObjMap>(&*self.obj_pool[pooled - 2]);
+            prefetch_line::<ObjMap>(&*pool[pooled - 2]);
         }
-        if let Some(next) = self.obj_pool.last() {
+        if let Some(next) = pool.last() {
             if let ValStore::Slab { base, .. } = &next.vals {
                 prefetch_line(std::ptr::with_exposed_provenance::<Value>(*base));
             }
@@ -11560,10 +13846,6 @@ impl Heap {
         };
         let boxed = match shell {
             Some(mut b) => {
-                self.obj_pool_pops += 1;
-                if self.oracle {
-                    self.obj_pool_stats[1] += 1;
-                }
                 // SAFETY: this function's contract.
                 unsafe { b.refit_finalized_no_stats(plan, store, shape, borrow) };
                 b
@@ -11669,85 +13951,10 @@ impl Heap {
         self.ready_closures.demand = self.ready_closures.demand.min(budget);
         self.ready_closures.buf.clear();
         self.ready_closures.buf.reserve(self.ready_closures.demand);
+        self.ready_arrays.demand = self.ready_arrays.demand.min(budget);
+        self.ready_arrays.buf.clear();
+        self.ready_arrays.buf.reserve(self.ready_arrays.demand);
         true
-    }
-
-    /// Slot `idx`'s occupant is dead: recycle in place into `ready`,
-    /// `ready_cells`, or `ready_closures` if the matching pool wants more.
-    #[cfg(not(feature = "safe-sandbox"))]
-    #[inline(always)]
-    fn ready_recycle_any(
-        &mut self,
-        idx: u32,
-        empty: &'static StaticKeyPlan,
-        empty_borrow: bool,
-        obj_want: &mut usize,
-        cell_want: &mut usize,
-        clo_want: &mut usize,
-    ) -> bool {
-        let i = idx as usize;
-        match &mut self.objs[i] {
-            HeapObj::Object(m) if *obj_want > 0 => {
-                let slab = self.val_slab.as_ptr().expose_provenance();
-                let (base, owner) = match &m.vals {
-                    ValStore::Slab { base, owner_and_len } => {
-                        (*base, *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK)
-                    }
-                    ValStore::Vec(_) => return false,
-                };
-                let class = (owner - slab) / std::mem::size_of::<ValSlabClass>();
-                let r = &mut self.ready[class];
-                if r.buf.len() >= r.demand || !m.ready_reset(empty, empty_borrow) {
-                    return false;
-                }
-                r.buf.push(ReadyObj {
-                    map: std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance(),
-                    vals: base,
-                    idx,
-                });
-                #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror {
-                        shape: crate::shape::EMPTY,
-                        fid: FID_MIRROR_NONE,
-                        vals: base as u64,
-                    };
-                }
-                self.version_retire(idx);
-                self.gen[i] = GEN_YOUNG;
-                *obj_want -= 1;
-                true
-            }
-            HeapObj::Cell if *cell_want > 0 => {
-                self.cell_vals_mirror[i] = Value::UNDEFINED.bits();
-                self.ready_cells.buf.push(idx);
-                self.version_retire(idx);
-                self.gen[i] = GEN_YOUNG;
-                *cell_want -= 1;
-                true
-            }
-            HeapObj::Closure {
-                func,
-                upvalues,
-                this_val,
-            } if *clo_want > 0 && upvalues.is_inline() => {
-                upvalues.clear_inline();
-                *func = 0;
-                *this_val = Value::UNDEFINED;
-                #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
-                    self.this_mirror[i] = Value::UNDEFINED.bits();
-                    self.upvals_mirror[i] = 0;
-                }
-                self.ready_closures.buf.push(idx);
-                self.version_retire(idx);
-                self.gen[i] = GEN_YOUNG;
-                *clo_want -= 1;
-                true
-            }
-            _ => false,
-        }
     }
 
     /// After a minor's sweep: open the windows it filled.
@@ -11761,6 +13968,8 @@ impl Heap {
         self.ready_cells.uncounted = !self.ready_cells.buf.is_empty();
         self.ready_closures.open();
         self.ready_closures.uncounted = !self.ready_closures.buf.is_empty();
+        self.ready_arrays.open();
+        self.ready_arrays.uncounted = !self.ready_arrays.buf.is_empty();
     }
 
     /// Forget the ready objects not taken: a collection is about to run, and
@@ -11798,6 +14007,16 @@ impl Heap {
         rl.next = rl.end;
         rl.buf.clear();
         rl.uncounted = false;
+
+        let ra = &mut self.ready_arrays;
+        self.ready_untaken += (ra.end - ra.next) / std::mem::size_of::<u32>();
+        let used = (ra.next - ra.start) / std::mem::size_of::<u32>();
+        ra.demand = (ra.taken + used) * 5 / 4;
+        ra.taken = 0;
+        ra.start = ra.end;
+        ra.next = ra.end;
+        ra.buf.clear();
+        ra.uncounted = false;
     }
 
     /// No more ready objects: a second realm exists, whose objects need more
@@ -11831,38 +14050,85 @@ impl Heap {
             m.class = class;
             #[cfg(feature = "jit")]
             {
-                self.hot_mirror[ready.idx as usize].fid = object_mirror_fid(m);
+                // Ready objects always have `is_ctor == false` and `class_proto == false`,
+                // so `object_mirror_fid(m)` is directly `class.map_or(FID_MIRROR_NONE, fid_mirror_class)`.
+                if let Some(c) = class {
+                    self.hot_mirror[ready.idx as usize].fid = class_mirror_fid(c);
+                }
             }
             return ready.idx;
         }
         self.alloc_ctor_object_new(hint, class)
     }
 
-    /// Pop a shell from `obj_pool`, peeking the last 4 entries for a slab cell
-    /// owned by `wanted_owner` so mixed-size object workloads reuse attached
-    /// cells instead of stripping and reallocating.
+    /// Pop a shell from the exact `ValSlabClass` bucket when `class` is `Some`,
+    /// guaranteeing attached-cell reuse in O(1) without scanning or stripping.
+    /// Falls back to `OBJ_POOL_OTHER` (non-slab shells), then steals from the
+    /// largest non-empty bucket out of line to avoid a `Box<ObjMap>` malloc.
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
-    fn pop_obj_shell_for_owner(&mut self, wanted_owner: Option<usize>) -> Option<Box<ObjMap>> {
-        let len = self.obj_pool.len();
-        if len == 0 {
-            return None;
-        }
-        if let Some(wanted) = wanted_owner {
-            let start = len.saturating_sub(4);
-            for i in (start..len).rev() {
-                if let ValStore::Slab { owner_and_len, .. } = &self.obj_pool[i].vals {
-                    if (*owner_and_len & !VAL_SLAB_OWNER_LEN_MASK) == wanted {
-                        return Some(if i == len - 1 {
-                            self.obj_pool.pop().unwrap()
-                        } else {
-                            self.obj_pool.swap_remove(i)
-                        });
-                    }
+    fn pop_obj_shell_for_class(&mut self, class: Option<u8>) -> Option<Box<ObjMap>> {
+        if let Some(c) = class {
+            let b = c as usize;
+            if let Some(shell) = self.obj_pool[b].pop() {
+                self.obj_pool_pops[b] += 1;
+                self.obj_pool_pops_major[b] = self.obj_pool_pops_major[b].saturating_add(1);
+                if self.oracle {
+                    self.obj_pool_stats[1] += 1;
                 }
+                return Some(shell);
+            }
+            if let Some(shell) = self.obj_pool[OBJ_POOL_OTHER].pop() {
+                self.obj_pool_pops[OBJ_POOL_OTHER] += 1;
+                self.obj_pool_pops_major[OBJ_POOL_OTHER] =
+                    self.obj_pool_pops_major[OBJ_POOL_OTHER].saturating_add(1);
+                if self.oracle {
+                    self.obj_pool_stats[1] += 1;
+                }
+                return Some(shell);
+            }
+            return self.pop_obj_shell_steal(b);
+        }
+        if let Some(shell) = self.obj_pool[OBJ_POOL_OTHER].pop() {
+            self.obj_pool_pops[OBJ_POOL_OTHER] += 1;
+            self.obj_pool_pops_major[OBJ_POOL_OTHER] =
+                self.obj_pool_pops_major[OBJ_POOL_OTHER].saturating_add(1);
+            if self.oracle {
+                self.obj_pool_stats[1] += 1;
+            }
+            return Some(shell);
+        }
+        self.pop_obj_shell_steal(OBJ_POOL_OTHER)
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
+    #[inline(never)]
+    fn pop_obj_shell_steal(&mut self, skip: usize) -> Option<Box<ObjMap>> {
+        let mut best_idx = OBJ_POOL_BUCKETS;
+        let mut best_len = 0usize;
+        for b in 0..VAL_SLAB_CLASS_COUNT {
+            if b == skip {
+                continue;
+            }
+            let len = self.obj_pool[b].len();
+            if len > best_len {
+                best_len = len;
+                best_idx = b;
             }
         }
-        self.obj_pool.pop()
+        if best_idx < OBJ_POOL_BUCKETS {
+            let shell = self.obj_pool[best_idx].pop()?;
+            self.obj_pool_pops[best_idx] += 1;
+            self.obj_pool_pops_major[best_idx] =
+                self.obj_pool_pops_major[best_idx].saturating_add(1);
+            if self.oracle {
+                self.obj_pool_stats[1] += 1;
+            }
+            Some(shell)
+        } else {
+            None
+        }
     }
 
     /// Pop a pooled shell (if any) and acquire an empty `ValStore::Slab` cell
@@ -11871,7 +14137,7 @@ impl Heap {
     #[inline]
     fn take_shell_and_empty_slab(&mut self, sc: u8) -> (Option<Box<ObjMap>>, ValStore) {
         let owner_addr = std::ptr::from_mut(&mut self.val_slab[sc as usize]).expose_provenance();
-        let mut shell = self.pop_obj_shell_for_owner(Some(owner_addr));
+        let mut shell = self.pop_obj_shell_for_class(Some(sc));
         let mut reuse_base = None;
         if let Some(b) = shell.as_deref_mut() {
             if let ValStore::Slab {
@@ -11924,13 +14190,80 @@ impl Heap {
         let (shell, vals) = self.take_shell_and_empty_slab(sc);
         let boxed = match shell {
             Some(mut b) => {
-                self.obj_pool_pops += 1;
                 b.reset_for_ready(vals, class, empty);
                 b
             }
             None => Box::new(ObjMap::new_ready(vals, class, empty)),
         };
         self.alloc_object_settled_thin(boxed, crate::shape::EMPTY)
+    }
+
+    /// Upgrade a full `ValStore::Slab` (or empty `ValStore::Vec`) on ordinary
+    /// object `oi` to the next larger `ValSlabClass` (`<= 32` slots) before an
+    /// `append_data_planned` push, avoiding `mi_malloc` spill to `Vec`, keeping
+    /// `OBJ_FLAG_INLINE_ADD` alive, and keeping the shell pool-recyclable.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn ensure_slab_room_for_push(&mut self, oi: u32) {
+        if !self.thin_alloc || self.payload_accounting.get() {
+            return;
+        }
+        let next_cls = match &self.objs[oi as usize] {
+            HeapObj::Object(m) => match &m.vals {
+                ValStore::Slab { owner_and_len, .. } => {
+                    let len = *owner_and_len & VAL_SLAB_OWNER_LEN_MASK;
+                    // SAFETY: owner points to a live `ValSlabClass` in `self.val_slab`.
+                    let cap = unsafe {
+                        (*std::ptr::with_exposed_provenance::<ValSlabClass>(
+                            *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK,
+                        ))
+                        .cap
+                    };
+                    if len < cap {
+                        return;
+                    }
+                    let Some(cls) = val_slab_class((len * 2).min(32)) else {
+                        return;
+                    };
+                    if val_slab_class_cap(cls) <= len {
+                        return;
+                    }
+                    cls
+                }
+                ValStore::Vec(v) if v.is_empty() && v.capacity() == 0 => 0,
+                _ => return,
+            },
+            _ => return,
+        };
+        let cap = val_slab_class_cap(next_cls);
+        let slab = &mut self.val_slab[next_cls as usize];
+        let new_base = slab.alloc_cell(cap);
+        let owner_addr = std::ptr::from_mut::<ValSlabClass>(slab).expose_provenance();
+        if let HeapObj::Object(m) = &mut self.objs[oi as usize] {
+            let old_slice = m.vals.as_slice();
+            let len = old_slice.len();
+            debug_assert!(len < cap);
+            // SAFETY: `new_base` is a fresh slab cell of `cap > len` `Value`s.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    old_slice.as_ptr(),
+                    std::ptr::with_exposed_provenance_mut::<Value>(new_base),
+                    len,
+                );
+            }
+            let new_store = ValStore::Slab {
+                base: new_base,
+                owner_and_len: owner_addr | len,
+            };
+            let old = std::mem::replace(&mut m.vals, new_store);
+            if matches!(old, ValStore::Slab { .. }) {
+                ValStore::return_slab_cell(old);
+            }
+            #[cfg(feature = "jit")]
+            if self.hot_mirror[oi as usize].vals != 0 {
+                self.hot_mirror[oi as usize].vals = new_base as u64;
+            }
+        }
     }
 
     /// Allocate a `NewPlannedObject` empty shell backed by `plan`, reusing the
@@ -11945,10 +14278,6 @@ impl Heap {
                 let (shell, vals) = self.take_shell_and_empty_slab(sc);
                 let boxed = match shell {
                     Some(mut b) => {
-                        self.obj_pool_pops += 1;
-                        if self.oracle {
-                            self.obj_pool_stats[1] += 1;
-                        }
                         *b = ObjMap {
                             keys: PropKeys::planned(plan),
                             vals,
@@ -11965,12 +14294,8 @@ impl Heap {
                 return self.alloc_object_settled_thin(boxed, crate::shape::EMPTY);
             }
         }
-        let boxed = match self.obj_pool.pop() {
+        let boxed = match self.pop_obj_shell_for_class(None) {
             Some(mut b) => {
-                self.obj_pool_pops += 1;
-                if self.oracle {
-                    self.obj_pool_stats[1] += 1;
-                }
                 b.vals.strip_slab();
                 *b = ObjMap::with_static_key_plan(plan);
                 b
@@ -12083,12 +14408,15 @@ impl Heap {
         if self.live >= self.gc_threshold {
             self.gc_requested = true;
         }
-        // The next reuse writes the next free slot and its mirror, both
-        // last touched by the sweep that freed them: ask for them now.
+        // The next reuse writes the next free slot, its mirror, version, and
+        // nursery gen byte — all last touched by the sweep that freed them.
         if let Some(&next) = self.free.last() {
-            prefetch_line(self.objs.as_ptr().wrapping_add(next as usize));
+            let n = next as usize;
+            prefetch_line(self.objs.as_ptr().wrapping_add(n));
+            prefetch_line(self.versions.as_ptr().wrapping_add(n));
+            prefetch_line(self.gen.as_ptr().wrapping_add(n));
             #[cfg(feature = "jit")]
-            prefetch_line(self.hot_mirror.as_ptr().wrapping_add(next as usize));
+            prefetch_line(self.hot_mirror.as_ptr().wrapping_add(n));
         }
         // The same look `alloc_settled` takes: these lanes are how compiled
         // code allocates, and a loop that pushes an array to a megabyte and
@@ -12224,7 +14552,7 @@ impl Heap {
                         vals: 0,
                     };
                 }
-                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                self.reuse_slot_stamp_with(idx, 0);
                 if self.oracle {
                     self.thin_stats[3] += 1;
                 }
@@ -12234,9 +14562,7 @@ impl Heap {
         self.alloc(HeapObj::Func(fid))
     }
 
-    /// Thin settled allocation of an empty `HeapObj::Map` with `HotMirror::MAP`
-    /// and `GEN_LEAF` stamped directly (cleared on first insertion in
-    /// `coll_index_insert` / `map_set_fast`).
+    /// Thin settled allocation of an empty `HeapObj::Map` with `HotMirror::MAP`.
     #[cfg_attr(not(feature = "safe-sandbox"), inline)]
     #[cfg_attr(feature = "safe-sandbox", inline(never))]
     pub(crate) fn alloc_map_settled(&mut self) -> u32 {
@@ -12255,7 +14581,7 @@ impl Heap {
                 {
                     self.hot_mirror[idx as usize] = HotMirror::MAP;
                 }
-                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                self.reuse_slot_stamp_with(idx, 0);
                 return idx;
             }
         }
@@ -12265,9 +14591,7 @@ impl Heap {
         })
     }
 
-    /// Thin settled allocation of an empty `HeapObj::Set` with `HotMirror::SET`
-    /// and `GEN_LEAF` stamped directly (cleared on first insertion in
-    /// `coll_index_insert` / `set_add_fast`).
+    /// Thin settled allocation of an empty `HeapObj::Set` with `HotMirror::SET`.
     #[cfg_attr(not(feature = "safe-sandbox"), inline)]
     #[cfg_attr(feature = "safe-sandbox", inline(never))]
     pub(crate) fn alloc_set_settled(&mut self) -> u32 {
@@ -12280,7 +14604,7 @@ impl Heap {
                 {
                     self.hot_mirror[idx as usize] = HotMirror::SET;
                 }
-                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                self.reuse_slot_stamp_with(idx, 0);
                 return idx;
             }
         }
@@ -12302,11 +14626,7 @@ impl Heap {
             if let Some(idx) = self.pop_free() {
                 #[cfg(feature = "jit")]
                 let upvals_raw = encode_upvals_mirror(idx, &upvalues);
-                let leaf = if upvalues.is_leaf_values() && !this_val.is_heap() {
-                    GEN_LEAF
-                } else {
-                    0
-                };
+                let leaf = 0;
                 self.reuse_slot_begin();
                 self.reuse_slot_write(
                     idx,
@@ -12829,25 +15149,38 @@ impl Heap {
             return;
         }
         let cur = self.upvals_mirror[i];
-        if (cur as i64) > 1 || (!promote_inline && cur != 0) {
+        // Already pinned as a heap pointer (`> 1`), already packed inline (`< 0`,
+        // `STR_MIRROR_INLINE_BIT`), or length-only (`1`) when promotion isn't requested.
+        if (cur as i64) > 1 || (cur as i64) < 0 || (!promote_inline && cur != 0) {
             return;
         }
         if let HeapObj::Str(s) = &mut self.objs[i] {
             let n = s.units();
             if n > 0 && n <= i32::MAX as usize {
-                if !promote_inline && (!s.is_ascii() || s.is_inline() || n <= 8) {
+                // Always pack 1..=8B ASCII strings inline into `upvals_mirror`
+                // without promoting SSO bytes to a heap `Vec<u8>` (`mi_malloc`),
+                // even when `promote_inline == true` — every JIT string reader
+                // (`GetIndex`, `CharCodeAt`, `StrCase`, `StrictEq`) decodes
+                // `STR_MIRROR_INLINE_BIT` directly.
+                if s.is_ascii() && n <= 8 {
                     s.freeze_shared();
                     self.hot_mirror[i] = HotMirror::STR;
                     self.this_mirror[i] = n as u64;
-                    self.upvals_mirror[i] = if s.is_ascii() && n <= 8 {
-                        let mut packed = STR_MIRROR_INLINE_BIT;
-                        for (k, &b) in s.as_bytes().iter().enumerate() {
-                            packed |= u64::from(b) << (k * 8);
-                        }
-                        packed
-                    } else {
-                        1
-                    };
+                    let mut packed = STR_MIRROR_INLINE_BIT;
+                    for (k, &b) in s.as_bytes().iter().enumerate() {
+                        packed |= u64::from(b) << (k * 8);
+                    }
+                    self.upvals_mirror[i] = packed;
+                    if self.nursery {
+                        self.gen[i] |= GEN_STR_PINNED;
+                    }
+                    return;
+                }
+                if !promote_inline && (!s.is_ascii() || s.is_inline()) {
+                    s.freeze_shared();
+                    self.hot_mirror[i] = HotMirror::STR;
+                    self.this_mirror[i] = n as u64;
+                    self.upvals_mirror[i] = 1;
                     if self.nursery {
                         self.gen[i] |= GEN_STR_PINNED;
                     }
@@ -12867,6 +15200,34 @@ impl Heap {
                     }
                 }
             }
+        }
+    }
+
+    /// Flatten a `Cons` rope if needed and pin any flat ASCII string so
+    /// `Op::CharCodeStr` (hoisted in loop preheaders) gets a live ASCII pointer
+    /// or packed 1..=8B inline word on the very first iteration instead of
+    /// calling `jit_char_code_at` per character. Returns `0` for non-ASCII /
+    /// non-string values.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn pin_charcode_str_mirror(&mut self, idx: u32) -> u64 {
+        let i = idx as usize;
+        if i >= self.objs.len() {
+            return 0;
+        }
+        if matches!(self.objs[i], HeapObj::Cons { .. }) {
+            self.flatten(idx);
+        }
+        let promote_inline = match &self.objs[i] {
+            HeapObj::Str(s) if s.is_ascii() && s.units() > 8 => true,
+            HeapObj::Str(s) if s.is_ascii() && s.units() > 0 => false,
+            _ => return 0,
+        };
+        self.pin_ascii_str_mirror(idx, promote_inline);
+        let cur = self.upvals_mirror[i];
+        if (cur as i64) > 1 || (cur as i64) < 0 {
+            cur
+        } else {
+            0
         }
     }
 
@@ -13453,6 +15814,11 @@ impl Heap {
         self.nursery = on;
         if on && self.gen.len() != self.objs.len() {
             self.gen = vec![GEN_OLD; self.objs.len()];
+            for (idx, g) in self.gen.iter_mut().enumerate() {
+                if self.atoms.get(idx >> 6).is_some_and(|w| (w >> (idx & 63)) & 1 != 0) {
+                    *g |= GEN_ATOM;
+                }
+            }
         }
         self.recache_gen_raw();
         self.invalidate_nonyoung_cache();
@@ -13555,8 +15921,9 @@ impl Heap {
         #[cfg(not(feature = "safe-sandbox"))]
         self.ready_abandon();
         for &i in &self.young {
-            self.gen[i as usize] =
-                (self.gen[i as usize] & (GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY)) | GEN_OLD;
+            self.gen[i as usize] = (self.gen[i as usize]
+                & (GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY | GEN_ATOM))
+                | GEN_OLD;
         }
         self.young.clear();
         self.invalidate_nonyoung_cache();
@@ -13575,8 +15942,12 @@ impl Heap {
         // enabled scope, the true -> false close deliberately preserves the
         // pre-sweep boundary recorded here.
         if on || !self.obj_pool_refill {
-            self.obj_pool_refill_start = self.obj_pool.len();
-            self.arr_pool_refill_start = self.arr_pool.len();
+            for b in 0..OBJ_POOL_BUCKETS {
+                self.obj_pool_refill_start[b] = self.obj_pool[b].len();
+            }
+            for cls in 0..ARR_POOL_CLASSES {
+                self.arr_pool_refill_start[cls] = self.arr_pool[cls].len();
+            }
             self.pool_refill_prefixes_sorted = self.obj_pool_addr_order;
         }
         self.obj_pool_refill = on;
@@ -13620,8 +15991,14 @@ impl Heap {
         #[cfg(not(feature = "safe-sandbox"))]
         let empty_borrow = crate::bytecode::plan_borrow_enabled();
         #[cfg(not(feature = "safe-sandbox"))]
-        let mut ready_obj_want: usize = if recycle.is_some() {
-            self.ready.iter().map(|r| r.demand).sum()
+        let mut ready_obj_mask: u8 = if recycle.is_some() {
+            let mut m = 0u8;
+            for c in 0..VAL_SLAB_CLASS_COUNT {
+                if self.ready[c].demand > 0 {
+                    m |= 1u8 << c;
+                }
+            }
+            m
         } else {
             0
         };
@@ -13638,12 +16015,23 @@ impl Heap {
             0
         };
         #[cfg(not(feature = "safe-sandbox"))]
+        let mut ready_arr_want: usize = if recycle.is_some() {
+            self.ready_arrays.demand
+        } else {
+            0
+        };
+        #[cfg(not(feature = "safe-sandbox"))]
         let ready_cap = self.young_budget;
         #[cfg(not(feature = "safe-sandbox"))]
         let mut kept = 0;
         #[cfg(not(feature = "safe-sandbox"))]
-        let mut want_ready =
-            recycle.is_some() && ready_cap > 0 && (ready_obj_want | ready_cell_want | ready_clo_want) != 0;
+        let pool_ok = self.obj_pool_refill && obj_pool_enabled();
+        #[cfg(not(feature = "safe-sandbox"))]
+        let slab_base = self.val_slab.as_ptr().expose_provenance();
+        #[cfg(not(feature = "safe-sandbox"))]
+        let nursery = self.nursery;
+        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+        let mut swept_any_array = false;
         self.free.reserve(log.len());
         let n_objs = self.len();
         assert!(marks.len() >= n_objs && self.objs.len() >= n_objs && self.gen.len() >= n_objs);
@@ -13680,8 +16068,21 @@ impl Heap {
                     let near_obj = unsafe { self.objs.get_unchecked(near) };
                     #[cfg(feature = "safe-sandbox")]
                     let near_obj = &self.objs[near];
-                    if let HeapObj::Object(m) = near_obj {
-                        prefetch_line::<ObjMap>(&**m);
+                    match near_obj {
+                        HeapObj::Object(m) => prefetch_objmap(&**m),
+                        #[cfg(feature = "jit")]
+                        HeapObj::Closure { .. } => {
+                            prefetch_line(self.this_mirror.as_ptr().wrapping_add(near));
+                            prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(near));
+                        }
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        HeapObj::Array(_) => {
+                            prefetch_line(self.arr_mirror.as_ptr().wrapping_add(near));
+                        }
+                        HeapObj::Cell => {
+                            prefetch_line(self.cell_vals_mirror.as_ptr().wrapping_add(near));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -13696,38 +16097,57 @@ impl Heap {
             let alive = marks[i];
             if !alive {
                 #[cfg(not(feature = "safe-sandbox"))]
-                if want_ready {
-                    if let Some(empty) = recycle {
-                        if self.ready_recycle_any(
-                            idx,
-                            empty,
-                            empty_borrow,
-                            &mut ready_obj_want,
-                            &mut ready_cell_want,
-                            &mut ready_clo_want,
-                        ) {
-                            log[kept] = idx;
-                            kept += 1;
-                            swept += 1;
-                            want_ready = kept < ready_cap
-                                && (ready_obj_want | ready_cell_want | ready_clo_want) != 0;
-                            continue;
-                        }
+                {
+                    if kept >= ready_cap {
+                        ready_obj_mask = 0;
+                        ready_cell_want = 0;
+                        ready_clo_want = 0;
+                        ready_arr_want = 0;
                     }
+                    let res = self.sweep_dead_young_slot(
+                        idx,
+                        accounting,
+                        pool_ok,
+                        nursery,
+                        slab_base,
+                        recycle,
+                        empty_borrow,
+                        &mut ready_obj_mask,
+                        &mut ready_cell_want,
+                        &mut ready_clo_want,
+                        &mut ready_arr_want,
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        &mut swept_any_array,
+                    );
+                    if res == 2 {
+                        log[kept] = idx;
+                        kept += 1;
+                    } else if res == 1 {
+                        swept_class = true;
+                    }
+                    swept += 1;
                 }
-                if self.free_slot_inner_opts(idx, accounting) {
-                    swept_class = true;
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    if self.free_slot_inner_opts(idx, accounting, false) {
+                        swept_class = true;
+                    }
+                    swept += 1;
                 }
-                swept += 1;
             } else {
-                // Promote: OLD, keeping only the sticky scan, leaf, weak-key, and
-                // str-pinned bits — a stale GEN_VLOG must not survive promotion (W10).
+                // Promote: OLD, keeping only the sticky scan, leaf, weak-key,
+                // str-pinned, and atom bits — a stale GEN_VLOG must not survive promotion (W10).
                 #[cfg(not(feature = "safe-sandbox"))]
                 let g = unsafe { self.gen.get_unchecked_mut(i) };
                 #[cfg(feature = "safe-sandbox")]
                 let g = &mut self.gen[i];
-                *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY)) | GEN_OLD;
+                *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY | GEN_ATOM))
+                    | GEN_OLD;
             }
+        }
+        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+        if swept_any_array {
+            self.dirty_array_snapshots();
         }
         #[cfg(not(feature = "safe-sandbox"))]
         {
@@ -13771,6 +16191,16 @@ impl Heap {
     /// float, reclaimed on the unchanged `major_at` schedule); on the
     /// measured rows the added float is zero (the stores are retained
     /// appends). `ZIPP_NO_VALGRAIN_REMSET=1` restores the holder-grain body.
+    /// Fast check for whether storing a heap value into `holder` requires
+    /// calling [`Self::write_barrier_val`]: false whenever the nursery is off
+    /// or `holder` is not in the old generation (matching `write_barrier_val`'s
+    /// exact entry guard).
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn holder_needs_barrier(&self, holder: u32) -> bool {
+        self.nursery && (self.gen[holder as usize] & GEN_STATE == GEN_OLD)
+    }
+
     #[inline]
     pub fn write_barrier_val(&mut self, holder: u32, v: Value) {
         if !self.nursery {
@@ -13943,22 +16373,32 @@ impl Heap {
 
     /// [`Self::prefetch_slot`]'s second stage, once the slot's line has had
     /// time to arrive: the out-of-line payload the trace reads next, an
-    /// object's map or an array's elements.
+    /// object's map (both cache lines) or an array's elements.
     #[inline(always)]
     pub(crate) fn prefetch_payload(&self, idx: u32) {
         match self.objs.get(idx as usize) {
-            Some(HeapObj::Object(m)) => prefetch_line::<ObjMap>(&**m),
+            Some(HeapObj::Object(m)) => prefetch_objmap(&**m),
             Some(HeapObj::Array(items)) => prefetch_line(items.as_ptr()),
             _ => {}
         }
     }
 
-    /// A sweep about to free slot `idx`: an ordinary object's map, the line
-    /// behind its Box that `free_slot` reads to pool or ship it.
+    /// [`Self::prefetch_payload`]'s third stage, once an object's map has had
+    /// time to arrive: the out-of-line value slice (`ValSlab` cell or `Vec`)
+    /// that `trace_edges` scans immediately after.
+    #[inline(always)]
+    pub(crate) fn prefetch_objmap_vals(&self, idx: u32) {
+        if let Some(HeapObj::Object(m)) = self.objs.get(idx as usize) {
+            prefetch_line(m.vals_slice().as_ptr());
+        }
+    }
+
+    /// A sweep about to free slot `idx`: an ordinary object's map (both cache
+    /// lines), which `free_slot_object` / `ready_reset` read to pool or ship it.
     #[inline(always)]
     pub(crate) fn prefetch_dead_map(&self, idx: u32) {
         if let Some(HeapObj::Object(m)) = self.objs.get(idx as usize) {
-            prefetch_line::<ObjMap>(&**m);
+            prefetch_objmap(&**m);
         }
     }
 
@@ -14009,15 +16449,15 @@ impl Heap {
             return;
         }
         if !nursery_marginal_enabled() {
-            if survivors * 4 > log_len {
+            if survivors * 5 > log_len * 2 {
                 self.young_budget = (self.young_budget * 2).min(NURSERY_BUDGET_MAX);
             } else if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
+                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
             }
             return;
         }
         let survival = (survivors * 1000 / log_len) as u32;
-        if survivors * 4 > log_len {
+        if survivors * 5 > log_len * 2 {
             if self.grew_from_survival != 0 && survival * 5 > self.grew_from_survival * 4 {
                 self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
                 self.grew_from_survival = 0;
@@ -14038,7 +16478,7 @@ impl Heap {
         } else {
             self.grew_from_survival = 0;
             if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
+                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
             }
         }
     }
@@ -14154,7 +16594,7 @@ impl Heap {
     /// Ask for the next collection to be a major one (and for one to run at
     /// the next safe point): what a heap ceiling's conviction waits for, since
     /// only a major reclaims old garbage.
-    #[cfg(feature = "instrument")]
+    #[cfg(any(feature = "instrument", test))]
     pub(crate) fn request_major(&mut self) {
         #[cfg(feature = "safe-sandbox")]
         {
@@ -14218,14 +16658,21 @@ impl Heap {
                             .iter()
                             .map(|c| c.resident_bytes())
                             .sum::<usize>()
-                        + self.obj_pool.len() * std::mem::size_of::<ObjMap>()
-                        + vec_capacity_bytes(&self.obj_pool)
+                        + self
+                            .obj_pool
+                            .iter()
+                            .map(|b| b.len() * std::mem::size_of::<ObjMap>() + vec_capacity_bytes(b))
+                            .sum::<usize>()
                         + self
                             .arr_pool
                             .iter()
-                            .map(|v| v.capacity() * std::mem::size_of::<Value>())
+                            .map(|b| {
+                                b.iter()
+                                    .map(|v| v.capacity() * std::mem::size_of::<Value>())
+                                    .sum::<usize>()
+                                    + vec_capacity_bytes(b)
+                            })
                             .sum::<usize>()
-                        + vec_capacity_bytes(&self.arr_pool)
                         + self
                             .upval_pool
                             .iter()
@@ -14234,13 +16681,15 @@ impl Heap {
                         + vec_capacity_bytes(&self.upval_pool)
                         + vec_capacity_bytes(&self.ready_cells.buf)
                         + vec_capacity_bytes(&self.ready_closures.buf)
+                        + vec_capacity_bytes(&self.ready_arrays.buf)
                         + self.concat_memo.len() * std::mem::size_of::<ConcatMemoEntry>()
                         + {
                             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                             {
-                                self.concat_suffix_memo
-                                    .as_ref()
-                                    .map_or(0, |memo| std::mem::size_of_val(memo.as_ref()))
+                                std::mem::size_of_val(self.packed_ascii_slots.as_ref())
+                                    + self.concat_suffix_memo.as_ref().map_or(0, |memo| {
+                                        std::mem::size_of_val(memo.as_ref())
+                                    })
                             }
                             #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
                             {
@@ -14353,17 +16802,417 @@ impl Heap {
         }
     }
 
+    /// Out-of-line cleanup for a dead string that carries either a pinned ASCII
+    /// mirror (`GEN_STR_PINNED`) or an atom table bit (`GEN_ATOM`).
+    #[cold]
+    #[inline(never)]
+    fn clear_str_pin_and_atom(&mut self, idx: u32, g: u8) {
+        #[cfg(feature = "jit")]
+        if (g & GEN_STR_PINNED) != 0 {
+            let i = idx as usize;
+            self.this_mirror[i] = Value::UNDEFINED.bits();
+            self.upvals_mirror[i] = 0;
+        }
+        if (g & GEN_ATOM) != 0 {
+            self.clear_atom(idx);
+        }
+    }
+
+    /// Single-dispatch dead-young-slot reclamation used by `sweep_young_classes`.
+    /// Returns `2` if recycled in-place into a `ready` buffer, `1` if a freed
+    /// `HeapObj::Class`, or `0` otherwise.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_dead_young_slot(
+        &mut self,
+        idx: u32,
+        accounting: bool,
+        pool_ok: bool,
+        nursery: bool,
+        slab_base: usize,
+        recycle: Option<&'static StaticKeyPlan>,
+        empty_borrow: bool,
+        ready_obj_mask: &mut u8,
+        ready_cell_want: &mut usize,
+        ready_clo_want: &mut usize,
+        ready_arr_want: &mut usize,
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))] swept_any_array: &mut bool,
+    ) -> u8 {
+        let i = idx as usize;
+        match &mut self.objs[i] {
+            HeapObj::Object(m) => {
+                if *ready_obj_mask != 0 {
+                    if let Some(empty) = recycle {
+                        if let ValStore::Slab {
+                            base,
+                            owner_and_len,
+                        } = &m.vals
+                        {
+                            let base = *base;
+                            let owner = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
+                            let class = (owner - slab_base) / std::mem::size_of::<ValSlabClass>();
+                            if (*ready_obj_mask & (1u8 << class)) != 0
+                                && m.ready_reset(empty, empty_borrow)
+                            {
+                                let map_ptr =
+                                    std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance();
+                                let r = &mut self.ready[class];
+                                r.buf.push(ReadyObj {
+                                    map: map_ptr,
+                                    vals: base,
+                                    idx,
+                                });
+                                if r.buf.len() >= r.demand {
+                                    *ready_obj_mask &= !(1u8 << class);
+                                }
+                                #[cfg(feature = "jit")]
+                                {
+                                    self.hot_mirror[i] = HotMirror {
+                                        shape: crate::shape::EMPTY,
+                                        fid: FID_MIRROR_NONE,
+                                        vals: base as u64,
+                                    };
+                                }
+                                self.version_retire(idx);
+                                unsafe {
+                                    *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                                }
+                                return 2;
+                            }
+                        }
+                    }
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                #[cfg(feature = "jit")]
+                let was_settled = self.hot_mirror[i].shape != crate::shape::DICT;
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                // SAFETY: move `Box<ObjMap>` out by bitwise read and immediately
+                // overwrite the slot with a Drop-free tombstone.
+                let mut m: Box<ObjMap> = unsafe {
+                    let HeapObj::Object(m_ref) = self.objs.get_unchecked(i) else {
+                        std::hint::unreachable_unchecked()
+                    };
+                    let moved = std::ptr::read(m_ref);
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                    moved
+                };
+                #[cfg(not(feature = "jit"))]
+                let was_settled = m.shape() != crate::shape::DICT;
+                if pool_ok && was_settled && matches!(m.keys, PropKeys::Planned { .. }) {
+                    match &m.vals {
+                        ValStore::Slab { owner_and_len, .. } => {
+                            let bucket = if self.shell_cell {
+                                let owner = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
+                                (owner - slab_base) / std::mem::size_of::<ValSlabClass>()
+                            } else {
+                                m.vals.strip_slab();
+                                OBJ_POOL_OTHER
+                            };
+                            if self.oracle {
+                                self.obj_pool_stats[0] += 1;
+                            }
+                            self.obj_pool[bucket].push(m);
+                            self.free_slot_tail_reserved(idx, nursery);
+                            return 0;
+                        }
+                        ValStore::Vec(v) if v.capacity() == 0 => {
+                            if self.oracle {
+                                self.obj_pool_stats[0] += 1;
+                            }
+                            self.obj_pool[OBJ_POOL_OTHER].push(m);
+                            self.free_slot_tail_reserved(idx, nursery);
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                }
+                self.free_slot_object_unpooled(m);
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Closure {
+                func,
+                upvalues,
+                this_val,
+            } => {
+                let inline = upvalues.is_inline();
+                if *ready_clo_want > 0 && inline {
+                    upvalues.clear_inline();
+                    *func = 0;
+                    *this_val = Value::UNDEFINED;
+                    #[cfg(feature = "jit")]
+                    {
+                        self.hot_mirror[i] = HotMirror::CLEAR;
+                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                        self.upvals_mirror[i] = 0;
+                    }
+                    self.ready_closures.buf.push(idx);
+                    self.version_retire(idx);
+                    unsafe {
+                        *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                    }
+                    *ready_clo_want -= 1;
+                    return 2;
+                }
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                    self.this_mirror[i] = Value::UNDEFINED.bits();
+                    self.upvals_mirror[i] = 0;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                if inline {
+                    // SAFETY: inline closure has no Drop payload; overwrite with tombstone.
+                    unsafe {
+                        std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                    }
+                } else {
+                    let HeapObj::Closure {
+                        upvalues: Upvals::Heap(upvalues),
+                        ..
+                    } = std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
+                    else {
+                        unreachable!()
+                    };
+                    if pool_ok && upvalues.capacity() <= UPVAL_POOL_MAX_CAP {
+                        self.upval_pool.push(upvalues);
+                    } else {
+                        drop(upvalues);
+                    }
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Array(items) => {
+                #[cfg(feature = "jit")]
+                debug_assert_eq!(self.hot_mirror[i], HotMirror::CLEAR);
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                {
+                    *swept_any_array = true;
+                }
+                if *ready_arr_want > 0 && (READY_ARRAY_CAP..=8).contains(&items.capacity()) {
+                    items.clear();
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    {
+                        self.arr_mirror[i] = [items.as_ptr() as u64, 0];
+                    }
+                    self.ready_arrays.buf.push(idx);
+                    self.version_retire(idx);
+                    unsafe {
+                        *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                    }
+                    *ready_arr_want -= 1;
+                    return 2;
+                }
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                {
+                    self.arr_mirror[i] = [0, 0];
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: move `Vec<Value>` out by bitwise read and immediately
+                // overwrite the slot with a Drop-free tombstone.
+                let v: Vec<Value> = unsafe {
+                    let HeapObj::Array(v_ref) = self.objs.get_unchecked(i) else {
+                        std::hint::unreachable_unchecked()
+                    };
+                    let moved = std::ptr::read(v_ref);
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                    moved
+                };
+                let cap = v.capacity();
+                if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap) {
+                    self.arr_pool[arr_pool_push_class(cap)].push(v);
+                } else if cap > 0 {
+                    self.drop_or_ship_arr_buf(v);
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Cell => {
+                self.cell_vals_mirror[i] = Value::UNDEFINED.bits();
+                if *ready_cell_want > 0 {
+                    self.ready_cells.buf.push(idx);
+                    self.version_retire(idx);
+                    unsafe {
+                        *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                    }
+                    *ready_cell_want -= 1;
+                    return 2;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: `Cell` is payload-free.
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+            HeapObj::Str(js) if js.is_inline() && js.marks.get().is_none() => {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if nursery {
+                    let g = unsafe { *self.gen.get_unchecked(i) };
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
+                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                        self.upvals_mirror[i] = 0;
+                    }
+                    self.clear_atom(idx);
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: inline `Str` with `marks.is_none()` has no Drop payload.
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Str(js)
+                if pool_ok
+                    && {
+                        let cap = js.byte_capacity();
+                        (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) && {
+                            let cls = byte_pool_push_class(cap);
+                            self.byte_pool_want[cls] || self.byte_pool_asks[cls] != 0
+                        }
+                    } =>
+            {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if nursery {
+                    let g = unsafe { *self.gen.get_unchecked(i) };
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
+                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                        self.upvals_mirror[i] = 0;
+                    }
+                    self.clear_atom(idx);
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: move `JsStr` out by bitwise read and overwrite with tombstone.
+                let js: JsStr = unsafe {
+                    let HeapObj::Str(js_ref) = self.objs.get_unchecked(i) else {
+                        std::hint::unreachable_unchecked()
+                    };
+                    let moved = std::ptr::read(js_ref);
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                    moved
+                };
+                let buf = js.into_byte_buf();
+                let cls = byte_pool_push_class(buf.capacity());
+                self.byte_pool[cls].push(buf);
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Promise {
+                reactions: Reactions::None | Reactions::One(_),
+                ..
+            }
+            | HeapObj::BoundResolver { .. }
+            | HeapObj::CombinatorResolver { .. }
+            | HeapObj::Func(_)
+            | HeapObj::Cons { .. }
+            | HeapObj::Native(_)
+            | HeapObj::Date(_)
+            | HeapObj::BigInt(_)
+            | HeapObj::Boxed { .. } => {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Bound { args, .. } if args.capacity() == 0 => {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            HeapObj::Iterator { items, .. } if items.capacity() == 0 => {
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
+            _ => u8::from(self.free_slot_cold(idx, accounting)),
+        }
+    }
+
     /// Single-match fast-path reclamation; returns `true` iff the freed slot
     /// held a `HeapObj::Class`. Uncommon variants and large/couriered buffers
     /// branch out of line to [`Self::free_slot_cold`].
     #[inline(always)]
     fn free_slot_inner(&mut self, idx: u32) -> bool {
         let accounting = self.payload_accounting.get();
-        self.free_slot_inner_opts(idx, accounting)
+        #[cfg(not(feature = "safe-sandbox"))]
+        let pool_ok = self.obj_pool_refill && obj_pool_enabled();
+        #[cfg(feature = "safe-sandbox")]
+        let pool_ok = false;
+        self.free_slot_inner_opts(idx, accounting, pool_ok)
     }
 
     #[inline(always)]
-    fn free_slot_inner_opts(&mut self, idx: u32, accounting: bool) -> bool {
+    fn free_slot_inner_opts(&mut self, idx: u32, accounting: bool, pool_ok: bool) -> bool {
+        #[cfg(feature = "safe-sandbox")]
+        let _ = pool_ok;
         let i = idx as usize;
         match &self.objs[i] {
             HeapObj::Cell => {
@@ -14401,10 +17250,7 @@ impl Heap {
                     #[cfg(not(feature = "safe-sandbox"))]
                     {
                         let cap = upvalues.capacity();
-                        if self.obj_pool_refill
-                            && obj_pool_enabled()
-                            && cap <= UPVAL_POOL_MAX_CAP
-                        {
+                        if pool_ok && cap <= UPVAL_POOL_MAX_CAP {
                             self.upval_pool.push(upvalues);
                         } else {
                             drop(upvalues);
@@ -14435,11 +17281,8 @@ impl Heap {
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
                     let cap = v.capacity();
-                    if self.obj_pool_refill
-                        && obj_pool_enabled()
-                        && (1..=ARR_POOL_MAX_CAP).contains(&cap)
-                    {
-                        self.arr_pool.push(v);
+                    if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap) {
+                        self.arr_pool[arr_pool_push_class(cap)].push(v);
                         self.free_slot_tail(idx);
                         return false;
                     }
@@ -14472,29 +17315,33 @@ impl Heap {
                 #[cfg(feature = "jit")]
                 {
                     self.hot_mirror[i] = HotMirror::CLEAR;
-                    let pinned = if self.nursery {
-                        (self.gen[i] & GEN_STR_PINNED) != 0
-                    } else {
-                        self.upvals_mirror[i] != 0
-                    };
-                    debug_assert_eq!(pinned, self.upvals_mirror[i] != 0);
-                    if pinned {
+                }
+                if self.nursery {
+                    let g = self.gen[i];
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
                         self.this_mirror[i] = Value::UNDEFINED.bits();
                         self.upvals_mirror[i] = 0;
                     }
+                    self.clear_atom(idx);
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
                 }
-                self.clear_atom(idx);
                 std::mem::forget(std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN)));
                 self.free_slot_tail(idx);
                 false
             }
             #[cfg(not(feature = "safe-sandbox"))]
             HeapObj::Str(js)
-                if self.obj_pool_refill
-                    && obj_pool_enabled()
+                if pool_ok
                     && {
                         let cap = js.byte_capacity();
                         (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) && {
@@ -14506,21 +17353,26 @@ impl Heap {
                 #[cfg(feature = "jit")]
                 {
                     self.hot_mirror[i] = HotMirror::CLEAR;
-                    let pinned = if self.nursery {
-                        (self.gen[i] & GEN_STR_PINNED) != 0
-                    } else {
-                        self.upvals_mirror[i] != 0
-                    };
-                    debug_assert_eq!(pinned, self.upvals_mirror[i] != 0);
-                    if pinned {
+                }
+                if self.nursery {
+                    let g = self.gen[i];
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
                         self.this_mirror[i] = Value::UNDEFINED.bits();
                         self.upvals_mirror[i] = 0;
                     }
+                    self.clear_atom(idx);
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
                 }
-                self.clear_atom(idx);
                 let HeapObj::Str(js) =
                     std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
                 else {
@@ -14581,7 +17433,7 @@ impl Heap {
             }
             #[cfg(not(feature = "safe-sandbox"))]
             HeapObj::Object(_) => {
-                self.free_slot_object(idx);
+                self.free_slot_object(idx, accounting, pool_ok);
                 false
             }
             #[cfg(feature = "safe-sandbox")]
@@ -14613,7 +17465,7 @@ impl Heap {
                 self.free_slot_tail(idx);
                 false
             }
-            _ => self.free_slot_cold(idx),
+            _ => self.free_slot_cold(idx, accounting),
         }
     }
 
@@ -14652,34 +17504,10 @@ impl Heap {
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
     #[inline(never)]
-    fn free_slot_object(&mut self, idx: u32) {
-        let i = idx as usize;
-        #[cfg(feature = "jit")]
-        let was_settled = self.hot_mirror[i].shape != crate::shape::DICT;
-        #[cfg(feature = "jit")]
-        {
-            self.hot_mirror[i] = HotMirror::CLEAR;
-        }
-        self.clear_payload_charge(idx);
-        let HeapObj::Object(mut m) =
-            std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
-        else {
-            unreachable!()
-        };
-        #[cfg(not(feature = "jit"))]
-        let was_settled = m.shape() != crate::shape::DICT;
-        let pooled = self.obj_pool_refill
-            && was_settled
-            && matches!(m.keys, PropKeys::Planned { .. })
-            && match &m.vals {
-                ValStore::Slab { .. } => true,
-                ValStore::Vec(v) => v.capacity() == 0,
-            }
-            && obj_pool_enabled();
-        if !(pooled && self.shell_cell) {
-            m.vals.strip_slab();
-        }
+    fn free_slot_object_unpooled(&mut self, mut m: Box<ObjMap>) {
+        m.vals.strip_slab();
         if self.key_pool_used && key_pool_enabled() && self.key_pool.len() < KEY_POOL_MAX {
             if let PropKeys::Owned(v) = &mut m.keys {
                 for k in v.drain(..) {
@@ -14696,12 +17524,7 @@ impl Heap {
                 m.key_bytes = 0;
             }
         }
-        if pooled {
-            if self.oracle {
-                self.obj_pool_stats[0] += 1;
-            }
-            self.obj_pool.push(m);
-        } else if gc_courier::active() {
+        if gc_courier::active() {
             if self.oracle {
                 self.courier_stats[1] += 1;
                 self.courier_stats[2] += std::mem::size_of::<ObjMap>() as u64;
@@ -14710,6 +17533,58 @@ impl Heap {
         } else {
             drop(m);
         }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(never)]
+    fn free_slot_object(&mut self, idx: u32, accounting: bool, pool_ok: bool) {
+        let i = idx as usize;
+        #[cfg(feature = "jit")]
+        let was_settled = self.hot_mirror[i].shape != crate::shape::DICT;
+        #[cfg(feature = "jit")]
+        {
+            self.hot_mirror[i] = HotMirror::CLEAR;
+        }
+        if accounting {
+            self.clear_payload_charge(idx);
+        }
+        let HeapObj::Object(mut m) =
+            std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
+        else {
+            unreachable!()
+        };
+        #[cfg(not(feature = "jit"))]
+        let was_settled = m.shape() != crate::shape::DICT;
+        if pool_ok && was_settled && matches!(m.keys, PropKeys::Planned { .. }) {
+            match &m.vals {
+                ValStore::Slab { owner_and_len, .. } => {
+                    let bucket = if self.shell_cell {
+                        let slab = self.val_slab.as_ptr().expose_provenance();
+                        let owner = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
+                        (owner - slab) / std::mem::size_of::<ValSlabClass>()
+                    } else {
+                        m.vals.strip_slab();
+                        OBJ_POOL_OTHER
+                    };
+                    if self.oracle {
+                        self.obj_pool_stats[0] += 1;
+                    }
+                    self.obj_pool[bucket].push(m);
+                    self.free_slot_tail(idx);
+                    return;
+                }
+                ValStore::Vec(v) if v.capacity() == 0 => {
+                    if self.oracle {
+                        self.obj_pool_stats[0] += 1;
+                    }
+                    self.obj_pool[OBJ_POOL_OTHER].push(m);
+                    self.free_slot_tail(idx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.free_slot_object_unpooled(m);
         self.free_slot_tail(idx);
     }
 
@@ -14717,7 +17592,7 @@ impl Heap {
     /// `Class`, large `Str`, `PyAttrs`, `safe-sandbox` objects).
     #[cold]
     #[inline(never)]
-    fn free_slot_cold(&mut self, idx: u32) -> bool {
+    fn free_slot_cold(&mut self, idx: u32, accounting: bool) -> bool {
         let i = idx as usize;
         // Fast path for dead Python layout-mode attribute storage: recycles
         // small value buffers directly into `arr_pool`.
@@ -14727,7 +17602,9 @@ impl Heap {
             {
                 self.hot_mirror[i] = HotMirror::CLEAR;
             }
-            self.clear_payload_charge(idx);
+            if accounting {
+                self.clear_payload_charge(idx);
+            }
             let HeapObj::PyAttrs { vals, .. } =
                 std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
             else {
@@ -14736,9 +17613,9 @@ impl Heap {
             let cap = vals.capacity();
             if self.obj_pool_refill
                 && obj_pool_enabled()
-                && (1..=ARR_POOL_MAX_CAP).contains(&cap)
+                && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap)
             {
-                self.arr_pool.push(vals);
+                self.arr_pool[arr_pool_push_class(cap)].push(vals);
                 self.free_slot_tail(idx);
                 return false;
             }
@@ -14750,21 +17627,25 @@ impl Heap {
         {
             self.hot_mirror[i] = HotMirror::CLEAR;
         }
-        self.clear_payload_charge(idx);
+        if accounting {
+            self.clear_payload_charge(idx);
+        }
         let dead = std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN));
         let is_class = matches!(&dead, HeapObj::Class(_));
         match &dead {
             HeapObj::Str(_) => {
-                self.clear_atom(idx);
-                #[cfg(feature = "jit")]
-                {
-                    let pinned = if self.nursery {
-                        (self.gen[i] & GEN_STR_PINNED) != 0
-                    } else {
-                        self.upvals_mirror[i] != 0
-                    };
-                    debug_assert_eq!(pinned, self.upvals_mirror[i] != 0);
-                    if pinned {
+                if self.nursery {
+                    let g = self.gen[i];
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!((g & GEN_STR_PINNED) != 0, self.upvals_mirror[i] != 0);
+                    debug_assert_eq!((g & GEN_ATOM) != 0, self.is_atom(idx));
+                    if (g & (GEN_STR_PINNED | GEN_ATOM)) != 0 {
+                        self.clear_str_pin_and_atom(idx, g);
+                    }
+                } else {
+                    self.clear_atom(idx);
+                    #[cfg(feature = "jit")]
+                    if self.upvals_mirror[i] != 0 {
                         self.this_mirror[i] = Value::UNDEFINED.bits();
                         self.upvals_mirror[i] = 0;
                     }
@@ -14899,17 +17780,37 @@ impl Heap {
         self.free.push(idx);
     }
 
+    /// `free_slot_tail` for `sweep_young_classes`, where `self.free.reserve(log.len())`
+    /// has already guaranteed spare capacity for every reclaimed slot in the log.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    fn free_slot_tail_reserved(&mut self, idx: u32, nursery: bool) {
+        self.version_retire(idx);
+        if nursery {
+            // SAFETY: caller asserted `self.gen.len() >= n_objs > idx`.
+            unsafe {
+                *self.gen.get_unchecked_mut(idx as usize) = GEN_OLD;
+            }
+        }
+        debug_assert!(self.free.len() < self.free.capacity());
+        // SAFETY: `sweep_young_classes` reserved `log.len()` slots up front.
+        unsafe {
+            let len = self.free.len();
+            *self.free.as_mut_ptr().add(len) = idx;
+            self.free.set_len(len + 1);
+        }
+    }
+
     /// Ship the sweep's collected payloads to the courier (a no-op batch
     /// stays local). Called from the two collection-complete notes so the
     /// batch lifetime is exactly one sweep.
     #[inline]
     #[cfg_attr(feature = "safe-sandbox", allow(unused_variables))]
     fn courier_flush(&mut self, is_major: bool) {
-        // B187 stage 3: size the recycle pool to the just-ended window's
+        // B187 stage 3: size each recycle bucket to the just-ended window's
         // demand (doubled, so a ramping workload reaches whole-window reuse
-        // within a few sweeps; floored, so short phases don't thrash). The
-        // sweep that just ran refilled the pool uncapped; the excess rides
-        // this same courier batch.
+        // within a few sweeps; floored for active buckets while inactive ones
+        // decay to 0). The excess rides this same courier batch.
         #[cfg(not(feature = "safe-sandbox"))]
         {
             let address_sort = self.obj_pool_addr_order && obj_pool_sort_enabled();
@@ -14917,53 +17818,55 @@ impl Heap {
             let obj_refill_start = self.obj_pool_refill_start;
             let arr_refill_start = self.arr_pool_refill_start;
             let refill_prefix_sorted = self.pool_refill_prefixes_sorted;
-            // `len/2` bounds the decay at one halving per note: a major
-            // landing right after a minor sees pops≈0 (barely any allocs
-            // between their notes), and snapping to the floor there dumps
-            // the whole pool only for the next window to re-malloc it —
-            // measured +7.6% on allocation-survival, whose promotion rate
-            // makes that minor→major cadence the steady state.
-            let keep = self
-                .obj_pool_pops
-                .saturating_mul(2)
-                .max(self.obj_pool.len() / 2)
-                .max(OBJ_POOL_FLOOR);
-            self.obj_pool_pops = 0;
-            while self.obj_pool.len() > keep {
-                let mut m = self.obj_pool.pop().expect("len checked");
-                // B258: the courier never sees a slab cell (the raw-base
-                // single-owner invariant); a shell that carried its cell into
-                // the pool hands it home before shipping.
-                m.vals.strip_slab();
-                if self.oracle {
-                    self.obj_pool_stats[2] += 1;
+            for b in 0..OBJ_POOL_BUCKETS {
+                let pops = self.obj_pool_pops[b];
+                self.obj_pool_pops[b] = 0;
+                let floor = if pops != 0 { OBJ_POOL_FLOOR / 2 } else { 0 };
+                let keep = if is_major {
+                    let mpops = self.obj_pool_pops_major[b];
+                    self.obj_pool_pops_major[b] = 0;
+                    pops.saturating_mul(2)
+                        .max(mpops.min(16384))
+                        .max(self.obj_pool[b].len() / 2)
+                        .max(floor)
+                } else {
+                    pops.saturating_mul(2)
+                        .max(self.obj_pool[b].len().min(16384))
+                        .max(floor)
+                };
+                while self.obj_pool[b].len() > keep {
+                    let mut m = self.obj_pool[b].pop().expect("len checked");
+                    // B258: the courier never sees a slab cell (the raw-base
+                    // single-owner invariant); a shell that carried its cell into
+                    // the pool hands it home before shipping.
+                    m.vals.strip_slab();
+                    if self.oracle {
+                        self.obj_pool_stats[2] += 1;
+                    }
+                    self.courier_batch.push(gc_courier::Item::Obj(m));
                 }
-                self.courier_batch.push(gc_courier::Item::Obj(m));
-            }
-            // Address-sort what stays: consecutive pops then hand out
-            // ADJACENT boxes, so co-allocated objects (the survivors a
-            // retaining workload re-reads) sit packed the way fresh
-            // sequential mallocs would have packed them. This is what
-            // retires the survivor-fraction refill gate: the +8.7%
-            // mutator-side scatter on allocation-survival was that gate's
-            // whole reason to exist.
-            if is_major && address_sort {
-                let run = sort_recycle_pool_by_address(
-                    &mut self.obj_pool,
-                    obj_refill_start,
-                    refill_prefix_sorted,
-                    run_sort,
-                    |b| (&**b as *const ObjMap) as usize,
-                );
-                if self.oracle {
-                    self.obj_pool_sort_stats[(!run) as usize] += 1;
+                if is_major && address_sort && self.obj_pool[b].len() > 1 {
+                    let run = sort_recycle_pool_by_address(
+                        &mut self.obj_pool[b],
+                        obj_refill_start[b],
+                        refill_prefix_sorted,
+                        run_sort,
+                        |box_m| (&**box_m as *const ObjMap) as usize,
+                    );
+                    if self.oracle {
+                        self.obj_pool_sort_stats[(!run) as usize] += 1;
+                    }
                 }
             }
             // Each byte-pool size class is trimmed independently by its
             // window's asks; inactive classes decay cleanly toward 0.
             for cls in 0..BYTE_POOL_CLASSES {
                 let asks = self.byte_pool_asks[cls];
-                let floor = if asks != 0 { OBJ_POOL_FLOOR / 2 } else { 0 };
+                let floor = if asks != 0 {
+                    (OBJ_POOL_FLOOR / 2) >> cls.min(3)
+                } else {
+                    0
+                };
                 let keep = asks
                     .saturating_mul(2)
                     .max(self.byte_pool[cls].len() / 2)
@@ -14979,41 +17882,53 @@ impl Heap {
                 .max(OBJ_POOL_FLOOR);
             self.upval_pool_pops = 0;
             self.upval_pool.truncate(keep);
-            let keep = self
-                .arr_pool_pops
-                .saturating_mul(2)
-                .max(self.arr_pool.len() / 2)
-                .max(OBJ_POOL_FLOOR);
-            self.arr_pool_pops = 0;
             let min = if self.courier_bulk {
                 0
             } else {
                 gc_courier::min_ship_bytes()
             };
-            while self.arr_pool.len() > keep {
-                let v = self.arr_pool.pop().expect("len checked");
-                let bytes = v.capacity() * std::mem::size_of::<Value>();
-                if bytes >= min {
-                    if self.oracle {
-                        self.courier_stats[1] += 1;
-                        self.courier_stats[2] += bytes as u64;
+            for cls in 0..ARR_POOL_CLASSES {
+                let pops = self.arr_pool_pops[cls];
+                self.arr_pool_pops[cls] = 0;
+                let floor = if pops != 0 {
+                    (OBJ_POOL_FLOOR / 2) >> cls.min(3)
+                } else {
+                    0
+                };
+                let minor_cap = 16384 >> cls.min(3);
+                let keep = pops
+                    .saturating_mul(2)
+                    .max(if is_major {
+                        self.arr_pool[cls].len() / 2
+                    } else {
+                        self.arr_pool[cls].len().min(minor_cap)
+                    })
+                    .max(floor);
+                while self.arr_pool[cls].len() > keep {
+                    let v = self.arr_pool[cls].pop().expect("len checked");
+                    let bytes = v.capacity() * std::mem::size_of::<Value>();
+                    if bytes >= min {
+                        if self.oracle {
+                            self.courier_stats[1] += 1;
+                            self.courier_stats[2] += bytes as u64;
+                        }
+                        self.courier_batch.push(gc_courier::Item::Arr(v));
+                    } else if self.oracle {
+                        self.courier_stats[3] += 1;
+                        self.courier_stats[4] += bytes as u64;
                     }
-                    self.courier_batch.push(gc_courier::Item::Arr(v));
-                } else if self.oracle {
-                    self.courier_stats[3] += 1;
-                    self.courier_stats[4] += bytes as u64;
                 }
-            }
-            if is_major && address_sort && arr_pool_sort_enabled() {
-                let run = sort_recycle_pool_by_address(
-                    &mut self.arr_pool,
-                    arr_refill_start,
-                    refill_prefix_sorted,
-                    run_sort,
-                    |v| v.as_ptr() as usize,
-                );
-                if self.oracle {
-                    self.obj_pool_sort_stats[2 + (!run) as usize] += 1;
+                if is_major && address_sort && arr_pool_sort_enabled() && self.arr_pool[cls].len() > 1 {
+                    let run = sort_recycle_pool_by_address(
+                        &mut self.arr_pool[cls],
+                        arr_refill_start[cls],
+                        refill_prefix_sorted,
+                        run_sort,
+                        |v| v.as_ptr() as usize,
+                    );
+                    if self.oracle {
+                        self.obj_pool_sort_stats[2 + (!run) as usize] += 1;
+                    }
                 }
             }
         }
@@ -15083,7 +17998,8 @@ impl Heap {
             // Keeping only GEN_SCAN also strips any stale GEN_VLOG (W10) —
             // the value-grain dedup bit must not outlive its vremset entry.
             for g in &mut self.gen {
-                *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY)) | GEN_OLD;
+                *g = (*g & (GEN_SCAN | GEN_LEAF | GEN_STR_PINNED | GEN_WEAK_KEY | GEN_ATOM))
+                    | GEN_OLD;
             }
             self.remset.clear();
             self.vremset.clear();
@@ -15175,7 +18091,7 @@ impl Heap {
             self.has_typed_array = 1;
         }
         if self.nursery {
-            self.gen[idx as usize] &= !GEN_STR_PINNED;
+            self.gen[idx as usize] &= !(GEN_STR_PINNED | GEN_ATOM);
             if is_obj_leaf(&obj) {
                 self.gen[idx as usize] |= GEN_LEAF;
             } else {
@@ -15198,8 +18114,9 @@ impl Heap {
             HeapObj::Cell => {
                 self.cell_vals_mirror[idx as usize] = Value::UNDEFINED.bits();
             }
-            #[cfg(feature = "jit")]
             HeapObj::Str(_) => {
+                self.clear_atom(idx);
+                #[cfg(feature = "jit")]
                 if self.upvals_mirror[idx as usize] != 0 {
                     self.this_mirror[idx as usize] = Value::UNDEFINED.bits();
                     self.upvals_mirror[idx as usize] = 0;
@@ -15394,6 +18311,33 @@ impl Heap {
         &mut self.objs[idx as usize]
     }
 
+    /// Safe disjoint borrow of two non-detached `ArrayBuffer` byte slices
+    /// (`dst` mutable, `src` immutable) when `dst != src`. Used by the pure-Rust
+    /// interpreter TypedArray SAXPY loop accelerator on both native and
+    /// `safe-sandbox` WASM without any `unsafe`.
+    #[cfg(not(feature = "meter-only"))]
+    #[inline]
+    pub(crate) fn get_two_bufs_mut(&mut self, dst: u32, src: u32) -> Option<(&mut [u8], &[u8])> {
+        if dst == src {
+            return None;
+        }
+        let (d, s) = (dst as usize, src as usize);
+        let (d_obj, s_obj) = if d < s {
+            let (lo, hi) = self.objs.split_at_mut(s);
+            (&mut lo[d], &hi[0])
+        } else {
+            let (lo, hi) = self.objs.split_at_mut(d);
+            (&mut hi[0], &lo[s])
+        };
+        match (d_obj, s_obj) {
+            (
+                HeapObj::ArrayBuffer { data: d_data, detached: false },
+                HeapObj::ArrayBuffer { data: s_data, detached: false },
+            ) => Some((&mut d_data[..], &s_data[..])),
+            _ => None,
+        }
+    }
+
     /// Clear slot `idx`'s array mirror entry without touching the store: the
     /// Array's JS length is leaving its dense store's (a virtual length), which
     /// an emitted `.length` read from the entry would miss.
@@ -15570,26 +18514,48 @@ impl Heap {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
     pub(crate) fn alloc_str_settled_packed_ascii(&mut self, mut js: JsStr) -> u32 {
-        let packed = if js.is_ascii() && (1..=8).contains(&js.units()) {
-            js.freeze_shared();
-            let mut p = STR_MIRROR_INLINE_BIT;
-            for (k, &b) in js.as_bytes().iter().enumerate() {
-                p |= u64::from(b) << (k * 8);
-            }
-            (p, js.units() as u64)
-        } else {
-            (0, 0)
-        };
-        let idx = self.alloc_str_settled(js);
-        if packed.0 != 0 {
+        let len = js.units();
+        if !js.is_ascii() || !(1..=8).contains(&len) {
+            return self.alloc_str_settled(js);
+        }
+        let mut packed = STR_MIRROR_INLINE_BIT;
+        for (k, &b) in js.as_bytes().iter().enumerate() {
+            packed |= u64::from(b) << (k * 8);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let idx = self.packed_ascii_slots[slot];
             let i = idx as usize;
-            self.this_mirror[i] = packed.1;
-            self.upvals_mirror[i] = packed.0;
-            if self.nursery {
-                self.gen[i] |= GEN_STR_PINNED;
+            // The mirrors are cleared on death/replacement. A closure can
+            // also encode its captures in upvals_mirror, so check its kind.
+            if self.upvals_mirror[i] == packed
+                && self.this_mirror[i] == len as u64
+                && self.hot_mirror[i].fid == FID_MIRROR_STR
+            {
+                return idx;
             }
         }
+        js.freeze_shared();
+        let idx = self.alloc_str_settled(js);
+        let i = idx as usize;
+        self.this_mirror[i] = len as u64;
+        self.upvals_mirror[i] = packed;
+        if self.nursery {
+            self.gen[i] |= GEN_STR_PINNED;
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            self.packed_ascii_slots[slot] = idx;
+        }
         idx
+    }
+
+    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    #[inline]
+    pub(crate) fn alloc_str_settled_packed_ascii(&mut self, js: JsStr) -> u32 {
+        self.alloc_str_settled(js)
     }
 
     /// `alloc_str` for an already-built `JsStr` (the WTF-8 creation sites):
@@ -15660,6 +18626,85 @@ impl Heap {
         self.alloc(HeapObj::Str(JsStr::from_wtf8(out)))
     }
 
+    /// Single-match fast path for `left + right` when both operands are already
+    /// flat well-formed `HeapObj::Str`s within `max_units` (the dominant case in
+    /// `jit_concat` / `add_values`). Returns `None` for ropes, non-strings,
+    /// lone-surrogate strings, or overflow past `max_units`.
+    #[inline]
+    pub(crate) fn try_concat_flat_wellformed(
+        &mut self,
+        left: u32,
+        right: u32,
+        small_limit: usize,
+        max_units: usize,
+    ) -> Option<u32> {
+        // 1-char + 1-char ASCII bigram fast path (e.g. `compact[i] + compact[i + 1]`):
+        // zero-alloc hit for `"00".."99"` and 1024-slot `packed_ascii_slots`
+        // deduplication with inline mirror seeding for downstream `charCodeAt`/`length`.
+        if left < 128 && right < 128 && max_units >= 2 {
+            let b0 = left as u8;
+            let b1 = right as u8;
+            if b0.is_ascii_digit() && b1.is_ascii_digit() {
+                return Some(
+                    INTERN_PAD2_START + (b0 - b'0') as u32 * 10 + (b1 - b'0') as u32,
+                );
+            }
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            {
+                let packed = STR_MIRROR_INLINE_BIT | u64::from(b0) | (u64::from(b1) << 8);
+                let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+                let idx = self.packed_ascii_slots[slot];
+                let i = idx as usize;
+                if self.upvals_mirror[i] == packed
+                    && self.this_mirror[i] == 2
+                    && self.hot_mirror[i].fid == FID_MIRROR_STR
+                {
+                    return Some(idx);
+                }
+            }
+            return Some(
+                self.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(&[b0, b1])),
+            );
+        }
+        let (HeapObj::Str(l), HeapObj::Str(r)) =
+            (&self.objs[left as usize], &self.objs[right as usize])
+        else {
+            return None;
+        };
+        if !l.wellformed || !r.wellformed {
+            return None;
+        }
+        let llen = l.units();
+        let rlen = r.units();
+        let units = llen.checked_add(rlen)?;
+        if units > max_units {
+            return None;
+        }
+        if units == 0 {
+            return Some(INTERN_EMPTY);
+        }
+        if llen == 0 || rlen == 0 || units <= small_limit {
+            let total_bytes = l.bytes.len() + r.bytes.len();
+            if total_bytes <= STR_INLINE_CAP {
+                let joined = JsStr::concat_wellformed(l, r, units);
+                return Some(self.alloc_str_settled(joined));
+            }
+            if total_bytes <= BYTE_POOL_MAX_CAP {
+                let buf = self.take_byte_buf(total_bytes);
+                let (HeapObj::Str(l), HeapObj::Str(r)) =
+                    (&self.objs[left as usize], &self.objs[right as usize])
+                else {
+                    unreachable!()
+                };
+                let joined = JsStr::concat_wellformed_in_buf(l, r, units, buf);
+                return Some(self.alloc_str_settled(joined));
+            }
+            let joined = JsStr::concat_wellformed(l, r, units);
+            return Some(self.alloc_str_settled(joined));
+        }
+        Some(self.alloc_cons(left, right, units))
+    }
+
     /// `left + tail` / `head + right` where the raw side is ASCII bytes (an
     /// int's decimal form): ONE flat allocation, the bytes written straight
     /// into the result buffer — no intermediate heap string for the number.
@@ -15669,14 +18714,26 @@ impl Heap {
     /// side holds lone surrogates.
     pub fn alloc_concat_str_ascii(&mut self, left: u32, tail: &[u8]) -> Option<u32> {
         debug_assert!(tail.is_ascii());
-        let js = match &self.objs[left as usize] {
-            HeapObj::Str(l) => l.with_ascii_affixes(&[], tail),
+        let total = match &self.objs[left as usize] {
+            HeapObj::Str(l) => l.bytes.len() + tail.len(),
             _ => return None,
         };
-        if js.units() == 0 {
+        if total == 0 {
             return Some(INTERN_EMPTY);
         }
-        Some(self.alloc(HeapObj::Str(js)))
+        let js = if total > STR_INLINE_CAP && total <= BYTE_POOL_MAX_CAP {
+            let buf = self.take_byte_buf(total);
+            let HeapObj::Str(l) = &self.objs[left as usize] else {
+                unreachable!()
+            };
+            l.with_ascii_affixes_in_buf(&[], tail, buf)
+        } else {
+            let HeapObj::Str(l) = &self.objs[left as usize] else {
+                unreachable!()
+            };
+            l.with_ascii_affixes(&[], tail)
+        };
+        Some(self.alloc_str_settled(js))
     }
 
     /// B212: serve a memoized `left + int` result, or None. A hit requires
@@ -15857,14 +18914,26 @@ impl Heap {
     /// See `alloc_concat_str_ascii` — the mirrored `head + right` order.
     pub fn alloc_concat_ascii_str(&mut self, head: &[u8], right: u32) -> Option<u32> {
         debug_assert!(head.is_ascii());
-        let js = match &self.objs[right as usize] {
-            HeapObj::Str(r) => r.with_ascii_affixes(head, &[]),
+        let total = match &self.objs[right as usize] {
+            HeapObj::Str(r) => head.len() + r.bytes.len(),
             _ => return None,
         };
-        if js.units() == 0 {
+        if total == 0 {
             return Some(INTERN_EMPTY);
         }
-        Some(self.alloc(HeapObj::Str(js)))
+        let js = if total > STR_INLINE_CAP && total <= BYTE_POOL_MAX_CAP {
+            let buf = self.take_byte_buf(total);
+            let HeapObj::Str(r) = &self.objs[right as usize] else {
+                unreachable!()
+            };
+            r.with_ascii_affixes_in_buf(head, &[], buf)
+        } else {
+            let HeapObj::Str(r) = &self.objs[right as usize] else {
+                unreachable!()
+            };
+            r.with_ascii_affixes(head, &[])
+        };
+        Some(self.alloc_str_settled(js))
     }
 
     /// Is this heap object a string — flat `Str` or rope `Cons`?
@@ -16405,6 +19474,31 @@ mod tests {
             u64::MAX,
             "MAX is a permanent fail-closed dirty state"
         );
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn repeated_packed_ascii_results_verify_contents_and_recycled_slots() {
+        let mut heap = Heap::new();
+        let string = |heap: &mut Heap, bytes: &[u8]| {
+            heap.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(bytes))
+        };
+        let first = string(&mut heap, b"tag");
+        assert_eq!(string(&mut heap, b"tag"), first);
+
+        // Padding the packed word with zeroes produces the same hash.
+        let padded = string(&mut heap, b"tag\0");
+        assert_ne!(padded, first);
+        assert!(matches!(heap.get(padded), HeapObj::Str(s) if s.as_bytes() == b"tag\0"));
+        assert_eq!(string(&mut heap, b"tag\0"), padded);
+
+        // A recycled slot holding identical bytes may be a mutable accumulator.
+        heap.free_slot(padded);
+        let mutable = heap.alloc_js(JsStr::from_ascii_slice(b"tag\0"));
+        assert_eq!(mutable, padded);
+        let fresh = string(&mut heap, b"tag\0");
+        assert_ne!(fresh, mutable);
+        assert!(matches!(heap.get(fresh), HeapObj::Str(s) if s.frozen()));
     }
 
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
@@ -18402,9 +21496,9 @@ impl Drop for Heap {
         #[cfg(not(feature = "safe-sandbox"))]
         if self.oracle {
             let [pushed, popped, trimmed] = self.obj_pool_stats;
+            let obj_resident: usize = self.obj_pool.iter().map(Vec::len).sum();
             eprintln!(
-                "[objpool] pushed={pushed} popped={popped} trimmed={trimmed} resident={}",
-                self.obj_pool.len()
+                "[objpool] pushed={pushed} popped={popped} trimmed={trimmed} resident={obj_resident}"
             );
             let [obj_run, obj_full, arr_run, arr_full] = self.obj_pool_sort_stats;
             eprintln!(
@@ -18822,6 +21916,195 @@ mod birth_payload_tests {
         objs.push(HeapObj::Object(Box::new(o)));
         for (i, obj) in objs.iter().enumerate() {
             assert_eq!(obj.birth_payload_bytes(), obj.resident_payload_bytes(), "object {i}");
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn regexp_ascii_plan_matches_regress_across_edge_cases() {
+        let cases: &[(&str, &str, bool)] = &[
+            // (pattern, flags, expect_plan_some)
+            (r"\s+", "g", true),
+            (r"\s+", "", true),
+            (r"\s+", "y", true),
+            (r"\S+", "g", true),
+            (r"\d+", "g", true),
+            (r"\w+", "g", true),
+            (r"\n{2,}", "g", true),
+            (r"[a-z]{2,4}", "gi", true),
+            (r"[^a-z]+", "g", true),
+            (r"^\s+", "", true),
+            (r"^\s+", "y", true),
+            (r"\s+$", "", true),
+            (r"\s+$", "y", true),
+            (r"^\s+|\s+$", "g", true),
+            (r"^www\.", "i", true),
+            (r"\n$", "", true),
+            (r"<[^>]+>", "g", true),
+            (r"<[^>]*>", "g", true),
+            (r",w_\d+", "g", true),
+            (r",c_\w+", "gi", true),
+            (r"&(?:nbsp|amp|lt|gt|quot|#39);", "g", true),
+            (r"foo|foobar|bar", "g", true),
+            (r"foobar|foo|bar", "gi", true),
+            (r"hello", "i", true),
+            (r"<[a-z]+>", "g", true),
+            (r"k", "ui", true),
+            // Wave 5 plans:
+            (r"\r?\n|\r", "gy", true),
+            (r"\r?\n|\r", "g", true),
+            (r"\r\n|\n|\r", "g", true),
+            (r"^[^#\\]?(?:\\(?:[\da-f]{1,6}\s?|.)|[\w\u00B0-\uFFFF-])+", "", true),
+            (r"^\s*$", "i", true),
+            (r"^[\n\r\t\u200C\u200D\uFEFF ]*$", "", true),
+            (r"^h[1-6]$", "", true),
+            (r"^h[1-6]$", "i", true),
+            (r"[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|[\p{L}\p{N}]+", "gu", true),
+            (r"[\p{L}\p{N}]+", "gu", true),
+            ("[,、，،]", "g", true),
+            (r#"[?!.,:;·・…"'“”‘’()[\]{}<>|/\\—–-]"#, "g", true),
+            (r"[-[\]{}()*+?.,\\^$|#\s]", "g", true),
+            // Must decline (return RegExpAsciiPlan::None):
+            (r"^\s+", "m", false),
+            (r"\s+$", "m", false),
+            (r"^\s+|\s+$", "gm", false),
+            (r"(<[^>]+>)", "g", false),
+            (r"\s+?", "g", false),
+            (r"\s*", "g", false),
+            (r"a|", "g", false),
+            (r"a", "v", false),
+            (r"<[a-z>]+>", "g", false), // suffix '>' overlaps class
+            (r"[\u017f]", "ui", false), // long-s folds to ASCII 's'/'S'
+            (r"[\u212a]", "ui", false), // Kelvin folds to ASCII 'k'/'K'
+        ];
+        let haystacks: &[&str] = &[
+            "",
+            "   ",
+            "  hello   world\t\n\r\n  ",
+            "WWW.Example.COM",
+            "a\n\nb\n\n\nc\n\r\n\r",
+            "<div>hello <b>world</b> <> !</div>",
+            "img,w_123,c_fill,w_456,c_auto",
+            "a&nbsp;b&amp;c&lt;d&gt;e&quot;f&#39;g&unknown;",
+            "foobar foo FOO BAR FoObAr",
+            "ab abc abcd abcde 12345",
+            "k K kk",
+            "h1",
+            "H6",
+            "h7",
+            "h12",
+            "#abc",
+            "#",
+            "a",
+            "!a",
+            "\na",
+            "\\a",
+            "!\\a",
+            "a\\b",
+            "ab\\c",
+            "a!",
+            "!!",
+            "a#b",
+            "#\\a",
+            "!#\\a",
+            "div-name_1.cls",
+            "foo,bar:baz-qux",
+        ];
+        for &(pat, flags, expect_some) in cases {
+            let re = regress::Regex::with_flags(pat, flags).expect("valid regex");
+            let plan = RegExpAsciiPlan::compile(pat, flags);
+            assert_eq!(
+                !matches!(plan, RegExpAsciiPlan::None),
+                expect_some,
+                "plan presence mismatch for /{pat}/{flags}: got {plan:?}"
+            );
+            if !expect_some {
+                continue;
+            }
+            let sticky = flags.contains('y');
+            for &hay in haystacks {
+                for pos in 0..=hay.len() {
+                    let expected = re.find_from(hay, pos).next().and_then(|m| {
+                        if sticky && m.start() != pos {
+                            None
+                        } else {
+                            Some((m.start(), m.end()))
+                        }
+                    });
+                    match plan.find_next_checked(hay.as_bytes(), pos, sticky) {
+                        AsciiPlanMatch::Found(st, en) => assert_eq!(
+                            Some((st, en)),
+                            expected,
+                            "Found mismatch for /{pat}/{flags} on {hay:?} at pos={pos}: plan={plan:?}"
+                        ),
+                        AsciiPlanMatch::Miss => assert_eq!(
+                            None, expected,
+                            "Miss mismatch for /{pat}/{flags} on {hay:?} at pos={pos}: plan={plan:?}"
+                        ),
+                        AsciiPlanMatch::Fallback => {}
+                    }
+                }
+            }
+        }
+
+        // Prefilter soundness: MUST NEVER return `false` when `regress` finds a match,
+        // and MUST compile non-None prefilters for key hot patterns.
+        let prefilter_cases: &[(&str, &str, bool)] = &[
+            (r"\\([\da-f]{1,6}\s?|(\s)|.)", "gi", true),
+            (r"[-:]([a-z])", "g", true),
+            (r"^(this content\s+is\s+protected)", "i", true),
+            (r"^(?:foo\bbar)", "i", true),
+            (r"^abc?", "", true),
+            (r"^(a|b)", "i", false),
+            (r"^(foo)?bar", "i", false),
+            (r"a*b", "g", false),
+            (r"(?<=x)a", "g", false),
+            (r"\ba", "g", false),
+            (r"a|b", "g", false),
+            (r"[\u017f]+", "ui", false),
+        ];
+        let pf_hays: &[&str] = &[
+            "",
+            "ab",
+            "abc",
+            "a",
+            "b",
+            "bar",
+            "foobar",
+            "foo bar",
+            "This Content is protected!",
+            "plain text without escapes",
+            r"has \20 escape",
+            "background-color",
+            "xml:lang",
+            "simple",
+            "xa",
+            "s S k K",
+        ];
+        for &(pat, flags, expect_non_none) in prefilter_cases {
+            let re = regress::Regex::with_flags(pat, flags).expect("valid regex");
+            let pf = RegExpAsciiPrefilter::compile(pat, flags);
+            assert_eq!(
+                !matches!(pf, RegExpAsciiPrefilter::None),
+                expect_non_none,
+                "prefilter presence mismatch for /{pat}/{flags}: got {pf:?}"
+            );
+            for sticky in [false, true] {
+                for &hay in pf_hays {
+                    for pos in 0..=hay.len() {
+                        let matched = re
+                            .find_from(hay, pos)
+                            .next()
+                            .is_some_and(|m| !sticky || m.start() == pos);
+                        if matched {
+                            assert!(
+                                pf.may_match(hay.as_bytes(), pos, sticky),
+                                "FALSE NEGATIVE in prefilter {pf:?} for /{pat}/{flags} on {hay:?} pos={pos} sticky={sticky}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

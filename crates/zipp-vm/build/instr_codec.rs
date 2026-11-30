@@ -176,7 +176,7 @@ pub fn generate(bytecode_rs: &str) -> String {
     }
     let vs = variants(enum_body(&src, "Instr"));
     writeln!(out, "pub(crate) const INSTR_VARIANTS: usize = {};", vs.len()).unwrap();
-    out.push_str("fn encode_instr(w: &mut Writer, i: &Instr) {\n    match i {\n");
+    out.push_str("#[cold]\nfn encode_instr(w: &mut Writer, i: &Instr) {\n    match i {\n");
     for (tag, (name, shape)) in vs.iter().enumerate() {
         match shape {
             Shape::Unit => writeln!(out, "        Instr::{name} => w.u16({tag}),").unwrap(),
@@ -201,7 +201,7 @@ pub fn generate(bytecode_rs: &str) -> String {
         }
     }
     out.push_str("    }\n}\n");
-    out.push_str("fn decode_instr(r: &mut Reader) -> Result<Instr, String> {\n    let tag = r.u16()?;\n    Ok(match tag {\n");
+    out.push_str("#[cold]\nfn decode_instr(r: &mut Reader) -> Result<Instr, String> {\n    let tag = r.u16()?;\n    Ok(match tag {\n");
     for (tag, (name, shape)) in vs.iter().enumerate() {
         match shape {
             Shape::Unit => writeln!(out, "        {tag} => Instr::{name},").unwrap(),

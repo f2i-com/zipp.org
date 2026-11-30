@@ -416,6 +416,62 @@ pub const PHP_MAP_KV_NAME: &str = "__zipp_php_map_kv";
 pub const PHP_SQL: u16 = 2207;
 #[cfg_attr(not(feature = "php"), allow(dead_code))]
 pub const PHP_SQL_NAME: &str = "__zipp_php_sql";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_GD: u16 = 2208;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_GD_NAME: &str = "__zipp_php_gd";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_FAST_INIT: u16 = 2209;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_FAST_INIT_NAME: &str = "__zipp_php_fast_init";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_ARR_LIT: u16 = 2210;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_ARR_LIT_NAME: &str = "__zipp_php_arr_lit";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_ARR_MAP_LIT: u16 = 2211;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_ARR_MAP_LIT_NAME: &str = "__zipp_php_arr_map_lit";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_UNPACK: u16 = 2212;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_UNPACK_NAME: &str = "__zipp_php_unpack";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_JSON_ENCODE: u16 = 2213;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_JSON_ENCODE_NAME: &str = "__zipp_php_json_encode";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_JSON_DECODE: u16 = 2214;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_JSON_DECODE_NAME: &str = "__zipp_php_json_decode";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_STR_REPLACE: u16 = 2215;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_STR_REPLACE_NAME: &str = "__zipp_php_str_replace";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_PREG_MATCH: u16 = 2216;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_PREG_MATCH_NAME: &str = "__zipp_php_preg_match";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_OPENSSL_ENC: u16 = 2217;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_OPENSSL_ENC_NAME: &str = "__zipp_php_openssl_enc";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_OPENSSL_DEC: u16 = 2218;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_OPENSSL_DEC_NAME: &str = "__zipp_php_openssl_dec";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_STRLEN: u16 = 2219;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_STRLEN_NAME: &str = "__zipp_php_strlen";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_COUNT: u16 = 2220;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_COUNT_NAME: &str = "__zipp_php_count";
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_ARR_GET: u16 = 2221;
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub const PHP_ARR_GET_NAME: &str = "__zipp_php_arr_get";
 
 // Rust frontend private natives (`Program::rust_natives`). Bound by slot ONLY in
 // programs built by `lang::rust`, so JavaScript/Python/PHP programs never see them.
@@ -2119,6 +2175,34 @@ const STATIC_NAMES: &[(u16, &str, u8)] = &[
     (PHP_MAP_KV, "", 1),
     #[cfg(feature = "php")]
     (PHP_SQL, "", 4),
+    #[cfg(feature = "php")]
+    (PHP_GD, "", 4),
+    #[cfg(feature = "php")]
+    (PHP_FAST_INIT, "", 2),
+    #[cfg(feature = "php")]
+    (PHP_ARR_LIT, "", 1),
+    #[cfg(feature = "php")]
+    (PHP_ARR_MAP_LIT, "", 2),
+    #[cfg(feature = "php")]
+    (PHP_UNPACK, "", 3),
+    #[cfg(feature = "php")]
+    (PHP_JSON_ENCODE, "", 2),
+    #[cfg(feature = "php")]
+    (PHP_JSON_DECODE, "", 4),
+    #[cfg(feature = "php")]
+    (PHP_STR_REPLACE, "", 4),
+    #[cfg(feature = "php")]
+    (PHP_PREG_MATCH, "", 5),
+    #[cfg(feature = "php")]
+    (PHP_OPENSSL_ENC, "", 8),
+    #[cfg(feature = "php")]
+    (PHP_OPENSSL_DEC, "", 7),
+    #[cfg(feature = "php")]
+    (PHP_STRLEN, "", 1),
+    #[cfg(feature = "php")]
+    (PHP_COUNT, "", 1),
+    #[cfg(feature = "php")]
+    (PHP_ARR_GET, "", 2),
     #[cfg(feature = "rust")]
     (RS_IO, "", 2),
     #[cfg(feature = "rust")]

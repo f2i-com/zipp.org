@@ -45,6 +45,66 @@ impl<'p> Vm<'p> {
             }
     }
 
+    /// Direct fast path for main-realm `String(x)`, `Boolean(x)`, and `Number(x)`
+    /// invoked dynamically via `jit_region_call_impl` (e.g. indirect calls or
+    /// `Call` sites not lowered to `CallGlobalFn`), bypassing `with_argv` +
+    /// `call_value` + `#[cold] call_value_exotic` + `call_ctor_as_function`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn jit_builtin_ctor_call(
+        &mut self,
+        cv: Value,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> Option<u64> {
+        if !cv.is_heap() {
+            return None;
+        }
+        let ci = cv.heap_index();
+        if ci == 0 {
+            return None;
+        }
+        if ci == self.global_fn_intrinsics[crate::bytecode::GlobalFn::String.index()] {
+            if argc == 0 {
+                return Some(Value::heap(crate::heap::INTERN_EMPTY).bits());
+            }
+            let a0 = self.get(base, arg_base);
+            if a0.is_heap() && self.heap.is_str_like(a0.heap_index()) {
+                return Some(a0.bits());
+            }
+            let res = if a0.is_heap()
+                && matches!(self.heap.get(a0.heap_index()), HeapObj::Symbol { .. })
+            {
+                self.symbol_descriptive_value(a0)
+            } else {
+                self.to_str_value(a0)
+            };
+            return Some(match res {
+                Ok(v) => v.bits(),
+                Err(t) => self.jit_thrown_to_sentinel(t),
+            });
+        }
+        if ci == self.global_fn_intrinsics[crate::bytecode::GlobalFn::Boolean.index()] {
+            let b = argc > 0 && self.truthy(self.get(base, arg_base));
+            return Some(Value::bool(b).bits());
+        }
+        if ci == self.global_fn_intrinsics[crate::bytecode::GlobalFn::Number.index()] {
+            if argc == 0 {
+                return Some(Value::int(0).bits());
+            }
+            let a0 = self.get(base, arg_base);
+            if a0.is_int() || a0.is_double() {
+                return Some(a0.bits());
+            }
+            return Some(match self.to_number_coerce(a0) {
+                Ok(n) => Value::num(n).bits(),
+                Err(t) => self.jit_thrown_to_sentinel(t),
+            });
+        }
+        None
+    }
+
     /// The native self-recursive-call implementation behind the `jit_self_call`
     /// FFI trampoline. Runs `self`-recursion natively on a fresh register window
     /// appended to `self.regs`. Returns result Value bits, or
@@ -1817,12 +1877,22 @@ impl<'p> Vm<'p> {
         // Most of these allocate: the safe point precedes the operand reads
         // (the window's Values are roots).
         self.maybe_gc();
-        let args: Vec<Value> = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+        let mut small = [Value::UNDEFINED; 8];
+        let spill: Vec<Value>;
+        let args: &[Value] = if (argc as usize) <= small.len() {
+            for (i, dst) in small.iter_mut().take(argc as usize).enumerate() {
+                *dst = self.get(base, arg_base + i as u16);
+            }
+            &small[..argc as usize]
+        } else {
+            spill = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+            &spill
+        };
         self.jit_call_depth += 1;
         let r = if self.static_fn_is_intrinsic(op, callee, this_v) {
             self.static_fn_exec(op, args)
         } else {
-            self.call_value(callee, this_v, &args)
+            self.call_value(callee, this_v, args)
         };
         self.jit_call_depth -= 1;
         match r {
@@ -3039,6 +3109,9 @@ impl<'p> Vm<'p> {
                 return Some(match r {
                     Ok(ret) => {
                         self.learn_ctor_field_hint(fid, obj);
+                        if let Some((slot, _)) = self.resolve_ctor_chain_cached(ci) {
+                            self.promote_ctor_chain_new_class(slot, ci, fid);
+                        }
                         if self.is_object_value(ret) {
                             ret.bits()
                         } else {
@@ -3067,6 +3140,9 @@ impl<'p> Vm<'p> {
             return Some(bits);
         }
         self.learn_ctor_field_hint(fid, obj);
+        if let Some((slot, _)) = self.resolve_ctor_chain_cached(ci) {
+            self.promote_ctor_chain_new_class(slot, ci, fid);
+        }
         let ret = Value::from_bits(bits);
         Some(if self.is_object_value(ret) { bits } else { obj.bits() })
     }
@@ -3137,6 +3213,66 @@ impl<'p> Vm<'p> {
             return None;
         }
         let (chain_slot, entry) = self.resolve_ctor_chain_cached(ci)?;
+        if entry.kind == 3 {
+            // Plain ctor-less `Array` subclass (`class NodeList extends Array {}`):
+            // allocate the `Array` directly and stamp its subclass prototype,
+            // bypassing `construct_class`, throwaway `ObjMap`, and `Heap::replace`.
+            if self.heap.gc_requested() {
+                self.maybe_gc();
+            }
+            let sub_proto = entry.target_val;
+            let aidx = if argc == 0 {
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    match self.heap.alloc_array_ready(&[]) {
+                        Some(idx) => idx,
+                        None => self.heap.alloc_array_settled(Vec::new()),
+                    }
+                }
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    self.heap.alloc_array_settled(Vec::new())
+                }
+            } else if argc == 1 {
+                let a0 = self.get(base, arg_base);
+                if a0.is_number() {
+                    let n = a0.as_f64();
+                    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+                        self.osr_deopt_exempt = true;
+                        return Some(self.jit_thrown_to_sentinel(Thrown::from_static(
+                            "RangeError: Invalid array length",
+                        )));
+                    }
+                    if n as usize > crate::vm::MAX_DENSE_ARRAY_LEN {
+                        let idx = self.heap.alloc_array_settled(Vec::new());
+                        self.array_js_len.insert(idx, n as u32);
+                        idx
+                    } else {
+                        self.heap.alloc_array_settled(vec![Value::HOLE; n as usize])
+                    }
+                } else {
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    {
+                        match self.heap.alloc_array_ready(&[a0]) {
+                            Some(idx) => idx,
+                            None => self.heap.alloc_array_settled(vec![a0]),
+                        }
+                    }
+                    #[cfg(feature = "safe-sandbox")]
+                    {
+                        self.heap.alloc_array_settled(vec![a0])
+                    }
+                }
+            } else {
+                let mut items = Vec::with_capacity(argc as usize);
+                for k in 0..argc {
+                    items.push(self.get(base, arg_base + k));
+                }
+                self.heap.alloc_array_settled(items)
+            };
+            self.proto_of.insert(aidx, sub_proto);
+            return Some(Value::heap(aidx).bits());
+        }
         if entry.kind == 0 {
             let obj = Value::heap(self.heap.alloc_ctor_object(0, Some(ci)));
             return Some(obj.bits());
@@ -3158,10 +3294,10 @@ impl<'p> Vm<'p> {
             // Walked through plain ctor-less derived subclasses to an explicit
             // base constructor (`target_val`): run its brand + fields, then its
             // body with `new.target = cv`.
-            if entry.has_private_names {
+            if entry.has_private_names() {
                 self.brand_instance(obj, target_val);
             }
-            if entry.has_field_thunk {
+            if entry.has_field_thunk() {
                 if let Err(t) = self.run_field_thunk(obj, target_val) {
                     self.host_result_roots.truncate(rooted);
                     self.osr_deopt_exempt = true;
@@ -3178,6 +3314,7 @@ impl<'p> Vm<'p> {
                     return Some(match r {
                         Ok(ret) => {
                             self.learn_ctor_field_hint(ctor_fid, obj);
+                            self.promote_ctor_chain_new_class(chain_slot, ci, ctor_fid);
                             if self.is_object_value(ret) {
                                 ret.bits()
                             } else {
@@ -3206,6 +3343,7 @@ impl<'p> Vm<'p> {
                 return Some(bits);
             }
             self.learn_ctor_field_hint(ctor_fid, obj);
+            self.promote_ctor_chain_new_class(chain_slot, ci, ctor_fid);
             let ret = Value::from_bits(bits);
             return Some(if self.is_object_value(ret) { bits } else { obj.bits() });
         }
@@ -3248,6 +3386,7 @@ impl<'p> Vm<'p> {
                 return Some(out.super_this.bits());
             }
             self.learn_ctor_field_hint(ctor_fid, obj);
+            self.promote_ctor_chain_new_class(chain_slot, ci, ctor_fid);
             return Some(obj.bits());
         }
         self.this_tdz.insert(obj.heap_index());
@@ -3290,6 +3429,7 @@ impl<'p> Vm<'p> {
             return Some(st.bits());
         }
         self.learn_ctor_field_hint(ctor_fid, obj);
+        self.promote_ctor_chain_new_class(chain_slot, ci, ctor_fid);
         Some(obj.bits())
     }
 
@@ -3712,6 +3852,11 @@ impl<'p> Vm<'p> {
                             // call_value with this=undefined, exactly like the
                             // interpreter's Call op. Everything else deopts.
                             if self.jit_native_like_callee(cv) {
+                                if let Some(bits) =
+                                    self.jit_builtin_ctor_call(cv, base, arg_base, argc)
+                                {
+                                    return bits;
+                                }
                                 // Loose for-of `_step = _iterator()` on a bound
                                 // array-iterator `next`: reuse the step register's
                                 // `{ value, done }` object in place just like the

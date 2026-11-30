@@ -204,10 +204,16 @@ fn int(v: i32) -> u64 {
     INT | v as u32 as u64
 }
 
+/// Whether a value is a double (top sixteen bits not a NaN-box tag).
+#[inline(always)]
+fn is_double(x: u64) -> bool {
+    (x >> 48).wrapping_sub(0x7ff9) > 4
+}
+
 /// Whether both are doubles (neither top sixteen bits a tag's).
 #[inline(always)]
 fn doubles(x: u64, y: u64) -> bool {
-    (x >> 48).wrapping_sub(0x7ff9) > 4 && (y >> 48).wrapping_sub(0x7ff9) > 4
+    is_double(x) && is_double(y)
 }
 
 /// Go on at `n`: its handler, in tail position.
@@ -317,7 +323,10 @@ unsafe fn settle(cx: Cx) -> (Cx, bool) {
     let base = vm.frames[vm.frames.len() - 1].base;
     let regs = vm.regs.as_mut_ptr().add(base) as *mut u64;
     vm.lite.loops.regs = regs as usize;
-    (Cx { regs, ..cx }, vm.loop_globals_plain() && !vm.heap.gc_requested())
+    let ok = vm.loop_globals_env_ok()
+        && vm.global_route_epoch == vm.lite.loops.route_epoch
+        && !vm.heap.gc_requested();
+    (Cx { regs, ..cx }, ok)
 }
 
 /// The answer of a `heavy!` body whose work is done: on at `n`, or (`on`
@@ -484,14 +493,33 @@ h!(
 /// Int32s whose result fits and two doubles are the handler's; a result
 /// that does not fit and a mixed pair are `$slow`'s.
 macro_rules! arith {
-    ($name:ident, $slow:ident, $other:ident, $checked:ident, $fop:tt, $int_ok:expr) => {
+    ($name:ident, $fp_name:ident, $slow:ident, $other:ident, $checked:ident, $fop:tt, $int_ok:expr) => {
         slow!($slow, |cx| {
-            let (vx, vy) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+            let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
+            let (vx, vy) = (Value::from_bits(x), Value::from_bits(y));
             if !(vx.is_number() && vy.is_number()) {
                 return again!(cx, $other);
             }
+            if doubles(x, y) && (*cx.op).h as usize == $name as usize {
+                (*(cx.op as *mut Op)).h = $fp_name;
+            }
             cx.put(cx.c(), Value::num(vx.as_f64() $fop vy.as_f64()).bits());
             go(cx, cx.after(1))
+        });
+        h!(#[inline(never)] $fp_name, |cx| {
+            let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
+            if doubles(x, y) {
+                cx.put(cx.c(), Value::num(f64::from_bits(x) $fop f64::from_bits(y)).bits());
+                return go(cx, cx.after(1));
+            }
+            let (vx, vy) = (Value::from_bits(x), Value::from_bits(y));
+            if vx.is_number() && vy.is_number() {
+                let fx = if vx.is_double() { vx.as_f64() } else { vx.as_int() as f64 };
+                let fy = if vy.is_double() { vy.as_f64() } else { vy.as_int() as f64 };
+                cx.put(cx.c(), Value::num(fx $fop fy).bits());
+                return go(cx, cx.after(1));
+            }
+            again!(cx, $other)
         });
         h!($name, |cx| {
             let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
@@ -504,18 +532,15 @@ macro_rules! arith {
                         return go(cx, cx.after(1));
                     }
                 }
-            } else if doubles(x, y) {
-                cx.put(cx.c(), Value::num(f64::from_bits(x) $fop f64::from_bits(y)).bits());
-                return go(cx, cx.after(1));
             }
             again!(cx, $slow)
         });
     };
 }
-arith!(h_add, s_add, h_add_any, checked_add, +, |_, _, _| true);
-arith!(h_sub, s_sub, h_out, checked_sub, -, |_, _, _| true);
+arith!(h_add, h_add_fp, s_add, h_add_any, checked_add, +, |_, _, _| true);
+arith!(h_sub, h_sub_fp, s_sub, h_out, checked_sub, -, |_, _, _| true);
 // A zero product with a negative operand is -0, a double: the arm's.
-arith!(h_mul, s_mul, h_out, checked_mul, *, |x, y, v| v != 0 || (x | y) >= 0);
+arith!(h_mul, h_mul_fp, s_mul, h_out, checked_mul, *, |x, y, v| v != 0 || (x | y) >= 0);
 
 /// Whether `+` on `x` and `y` runs no program code: neither is an object,
 /// whose conversion calls its `valueOf` or `toString`, nor a Symbol (a
@@ -605,45 +630,58 @@ heavy!(
     }
 );
 
-slow!(s_div, |cx| {
-    let (vx, vy) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
-    if !(vx.is_number() && vy.is_number()) {
-        return out(cx);
+h!(
+    /// `Div`: `c = a / b` on any two Numbers (Int32 or double inline).
+    h_div,
+    |cx| {
+        let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
+        let fx = if is_int(x) {
+            x as i32 as f64
+        } else if is_double(x) {
+            f64::from_bits(x)
+        } else {
+            return out(cx);
+        };
+        let fy = if is_int(y) {
+            y as i32 as f64
+        } else if is_double(y) {
+            f64::from_bits(y)
+        } else {
+            return out(cx);
+        };
+        cx.put(cx.c(), Value::num(fx / fy).bits());
+        go(cx, cx.after(1))
     }
-    cx.put(cx.c(), Value::num(vx.as_number_f64() / vy.as_number_f64()).bits());
+);
+
+slow!(s_mod, |cx| {
+    let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
+    let (vx, vy) = (Value::from_bits(x), Value::from_bits(y));
+    let r = if ints(x, y) {
+        super::helpers_num2::js_rem_int(x as i32, y as i32)
+    } else if vx.is_number() && vy.is_number() {
+        Value::num(super::helpers_num2::js_rem(vx.as_number_f64(), vy.as_number_f64()))
+    } else {
+        return out(cx);
+    };
+    cx.put(cx.c(), r.bits());
     go(cx, cx.after(1))
 });
 
 h!(
-    /// `Div`: `c = a / b` on two doubles; two Numbers otherwise are
-    /// `s_div`'s.
-    h_div,
+    /// `Mod`: `c = a % b` on non-negative Int32 / positive Int32 inline; negative,
+    /// zero divisor, and doubles tail-call `s_mod`.
+    h_mod,
     |cx| {
         let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
-        if doubles(x, y) {
-            cx.put(cx.c(), Value::num(f64::from_bits(x) / f64::from_bits(y)).bits());
-            return go(cx, cx.after(1));
+        if ints(x, y) {
+            let (ix, iy) = (x as i32, y as i32);
+            if ix >= 0 && iy > 0 {
+                cx.put(cx.c(), int(ix % iy));
+                return go(cx, cx.after(1));
+            }
         }
-        again!(cx, s_div)
-    }
-);
-
-heavy!(
-    /// `Mod`: `c = a % b` on two Numbers.
-    h_mod,
-    b_mod,
-    |cx, go, out| {
-        let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
-        let (vx, vy) = (Value::from_bits(x), Value::from_bits(y));
-        let r = if ints(x, y) {
-            super::helpers_num2::js_rem_int(x as i32, y as i32)
-        } else if vx.is_number() && vy.is_number() {
-            Value::num(super::helpers_num2::js_rem(vx.as_number_f64(), vy.as_number_f64()))
-        } else {
-            return out(cx);
-        };
-        cx.put(cx.c(), r.bits());
-        go(cx, cx.after(1))
+        again!(cx, s_mod)
     }
 );
 
@@ -755,12 +793,10 @@ macro_rules! bitwise_ops {
             });
             h!($reg, |cx| {
                 let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
-                let f: fn(i32, i32) -> Option<i32> = $fast;
+                let f: fn(i32, i32) -> u64 = $fast;
                 if ints(x, y) {
-                    if let Some(v) = f(x as i32, y as i32) {
-                        cx.put(cx.c(), int(v));
-                        return go(cx, cx.after(1));
-                    }
+                    cx.put(cx.c(), f(x as i32, y as i32));
+                    return go(cx, cx.after(1));
                 }
                 again!(cx, $sreg)
             });
@@ -774,13 +810,11 @@ macro_rules! bitwise_ops {
             });
             h!($lit, |cx| {
                 let (x, k) = (cx.get(cx.a()), cx.k());
-                let f: fn(i32, i32) -> Option<i32> = $fast;
+                let f: fn(i32, i32) -> u64 = $fast;
                 if is_int(x) {
-                    if let Some(v) = f(x as i32, k as i32) {
-                        cx.put(cx.b(), k);
-                        cx.put(cx.c(), int(v));
-                        return go(cx, cx.after(2));
-                    }
+                    cx.put(cx.b(), k);
+                    cx.put(cx.c(), f(x as i32, k as i32));
+                    return go(cx, cx.after(2));
                 }
                 again!(cx, $slit)
             });
@@ -795,14 +829,12 @@ macro_rules! bitwise_ops {
             });
             h!($glob, |cx| {
                 let (g, k) = (*cx.global(cx.d()), cx.k());
-                let f: fn(i32, i32) -> Option<i32> = $fast;
+                let f: fn(i32, i32) -> u64 = $fast;
                 if is_int(g) {
-                    if let Some(v) = f(g as i32, k as i32) {
-                        cx.put(cx.a(), g);
-                        cx.put(cx.b(), k);
-                        cx.put(cx.c(), int(v));
-                        return go(cx, cx.after(3));
-                    }
+                    cx.put(cx.a(), g);
+                    cx.put(cx.b(), k);
+                    cx.put(cx.c(), f(g as i32, k as i32));
+                    return go(cx, cx.after(3));
                 }
                 again!(cx, $sglob)
             });
@@ -823,15 +855,13 @@ macro_rules! bitwise_ops {
             h!($store, |cx| {
                 let (x, k) = (cx.get(cx.a()), cx.k());
                 let slot = cx.global(cx.d());
-                let f: fn(i32, i32) -> Option<i32> = $fast;
+                let f: fn(i32, i32) -> u64 = $fast;
                 if is_int(x) && *slot != UNINIT {
-                    if let Some(v) = f(x as i32, k as i32) {
-                        let r = int(v);
-                        cx.put(cx.b(), k);
-                        cx.put(cx.c(), r);
-                        *slot = r;
-                        return go(cx, cx.after(3));
-                    }
+                    let r = f(x as i32, k as i32);
+                    cx.put(cx.b(), k);
+                    cx.put(cx.c(), r);
+                    *slot = r;
+                    return go(cx, cx.after(3));
                 }
                 again!(cx, $sstore)
             });
@@ -840,30 +870,120 @@ macro_rules! bitwise_ops {
 }
 bitwise_ops! {
     h_and, s_and, h_li_and, s_li_and, h_gl_and, s_gl_and, h_st_and, s_st_and,
-        |x, y| Some(x & y), |x, y| Value::int(x & y);
+        |x, y| int(x & y), |x, y| Value::int(x & y);
     h_or, s_or, h_li_or, s_li_or, h_gl_or, s_gl_or, h_st_or, s_st_or,
-        |x, y| Some(x | y), |x, y| Value::int(x | y);
+        |x, y| int(x | y), |x, y| Value::int(x | y);
     h_xor, s_xor, h_li_xor, s_li_xor, h_gl_xor, s_gl_xor, h_st_xor, s_st_xor,
-        |x, y| Some(x ^ y), |x, y| Value::int(x ^ y);
+        |x, y| int(x ^ y), |x, y| Value::int(x ^ y);
     h_shl, s_shl, h_li_shl, s_li_shl, h_gl_shl, s_gl_shl, h_st_shl, s_st_shl,
-        |x, y| Some(x.wrapping_shl(y as u32 & 31)), |x, y| Value::int(x.wrapping_shl(y as u32 & 31));
+        |x, y| int(x.wrapping_shl(y as u32 & 31)), |x, y| Value::int(x.wrapping_shl(y as u32 & 31));
     h_shr, s_shr, h_li_shr, s_li_shr, h_gl_shr, s_gl_shr, h_st_shr, s_st_shr,
-        |x, y| Some(x >> (y as u32 & 31)), |x, y| Value::int(x >> (y as u32 & 31));
+        |x, y| int(x >> (y as u32 & 31)), |x, y| Value::int(x >> (y as u32 & 31));
     // `>>>` answers a uint32: an Int32 below 2^31, a double above.
-    h_ushr, s_ushr, h_li_ushr, s_li_ushr, h_gl_ushr, s_gl_ushr, h_st_ushr, s_st_ushr,
-        |x, y| {
-            let u = (x as u32) >> (y as u32 & 31);
-            (u <= i32::MAX as u32).then_some(u as i32)
-        },
-        |x, y| {
-            let u = (x as u32) >> (y as u32 & 31);
-            if u <= i32::MAX as u32 {
-                Value::int(u as i32)
-            } else {
-                Value::num(u as f64)
-            }
-        };
 }
+
+/// Fast `ToUint32` for `>>>` left operand: handles both Int32 and doubles in
+/// `[0, 2^32)` (the exact range previous `>>> 0` operations produce) without
+/// calling `s_*_ushr` / `number_int32`.
+#[inline(always)]
+fn ushr_lhs_u32(x: u64) -> Option<u32> {
+    if is_int(x) {
+        return Some(x as i32 as u32);
+    }
+    if is_double(x) {
+        let d = f64::from_bits(x);
+        if d >= 0.0 && d < 4_294_967_296.0 {
+            return Some(d as u32);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn ushr_pack(u: u32) -> u64 {
+    if u <= i32::MAX as u32 {
+        int(u as i32)
+    } else {
+        Value::num(u as f64).bits()
+    }
+}
+
+slow!(s_ushr, |cx| {
+    let Some((ix, iy)) = int32s(cx.get(cx.a()), cx.get(cx.b())) else { return out(cx) };
+    cx.put(cx.c(), ushr_pack((ix as u32) >> (iy as u32 & 31)));
+    go(cx, cx.after(1))
+});
+h!(h_ushr, |cx| {
+    let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
+    if is_int(y) {
+        if let Some(ux) = ushr_lhs_u32(x) {
+            cx.put(cx.c(), ushr_pack(ux >> (y as u32 & 31)));
+            return go(cx, cx.after(1));
+        }
+    }
+    again!(cx, s_ushr)
+});
+slow!(s_li_ushr, |cx| {
+    let (x, k) = (cx.get(cx.a()), cx.k());
+    cx.put(cx.b(), k);
+    let Some((ix, ik)) = int32s(x, k) else { return out(cx) };
+    cx.put(cx.c(), ushr_pack((ix as u32) >> (ik as u32 & 31)));
+    go(cx, cx.after(2))
+});
+h!(h_li_ushr, |cx| {
+    let (x, k) = (cx.get(cx.a()), cx.k());
+    if let Some(ux) = ushr_lhs_u32(x) {
+        cx.put(cx.b(), k);
+        cx.put(cx.c(), ushr_pack(ux >> (k as u32 & 31)));
+        return go(cx, cx.after(2));
+    }
+    again!(cx, s_li_ushr)
+});
+slow!(s_gl_ushr, |cx| {
+    let (g, k) = (*cx.global(cx.d()), cx.k());
+    let Some((ig, ik)) = int32s(g, k) else { return out(cx) };
+    cx.put(cx.a(), g);
+    cx.put(cx.b(), k);
+    cx.put(cx.c(), ushr_pack((ig as u32) >> (ik as u32 & 31)));
+    go(cx, cx.after(3))
+});
+h!(h_gl_ushr, |cx| {
+    let (g, k) = (*cx.global(cx.d()), cx.k());
+    if let Some(ug) = ushr_lhs_u32(g) {
+        cx.put(cx.a(), g);
+        cx.put(cx.b(), k);
+        cx.put(cx.c(), ushr_pack(ug >> (k as u32 & 31)));
+        return go(cx, cx.after(3));
+    }
+    again!(cx, s_gl_ushr)
+});
+slow!(s_st_ushr, |cx| {
+    let (x, k) = (cx.get(cx.a()), cx.k());
+    let slot = cx.global(cx.d());
+    if *slot == UNINIT {
+        return out(cx);
+    }
+    let Some((ix, ik)) = int32s(x, k) else { return out(cx) };
+    let r = ushr_pack((ix as u32) >> (ik as u32 & 31));
+    cx.put(cx.b(), k);
+    cx.put(cx.c(), r);
+    *slot = r;
+    go(cx, cx.after(3))
+});
+h!(h_st_ushr, |cx| {
+    let (x, k) = (cx.get(cx.a()), cx.k());
+    let slot = cx.global(cx.d());
+    if *slot != UNINIT {
+        if let Some(ux) = ushr_lhs_u32(x) {
+            let r = ushr_pack(ux >> (k as u32 & 31));
+            cx.put(cx.b(), k);
+            cx.put(cx.c(), r);
+            *slot = r;
+            return go(cx, cx.after(3));
+        }
+    }
+    again!(cx, s_st_ushr)
+});
 
 /// The handler of `op` in a family of six (`[and, or, xor, shl, shr, ushr]`).
 fn bitwise_handler(op: BitwiseOp, family: [Handler; 6]) -> Handler {
@@ -1031,18 +1151,37 @@ slow!(s_eq_jump, |cx| {
     go(cx, if r == k >> 1 { cx.target() } else { cx.after(2) })
 });
 
+/// Whether `bits` is a tagged non-double value (`Int`/`Bool`/`Null`/
+/// `SmallBigInt`/`Undefined`/`Heap`: top16 in `0x7FF9..=0x7FFD`, never NaN).
+#[inline(always)]
+fn is_tagged_non_double(bits: u64) -> bool {
+    (bits >> 48).wrapping_sub(0x7FF9) <= 4
+}
+
+/// Whether `bits` is a canonical bit-unique tag (`Bool`/`Null`/`SmallBigInt`/
+/// `Undefined`: top16 in `0x7FFA..=0x7FFC`), which is `===` only to identical bits.
+#[inline(always)]
+fn is_bit_unique_tag(bits: u64) -> bool {
+    (bits >> 48).wrapping_sub(0x7FFA) <= 2
+}
+
 h!(
     /// `FuseEqJump`: `c = (a === b)` negated when bit 0 of `k`; to the
-    /// target (forward) when that equals bit 1 of `k`, else on two. Two
-    /// Int32s are its own case.
+    /// target (forward) when that equals bit 1 of `k`, else on two. Handles
+    /// identical tagged values, two Int32s, and comparisons against
+    /// `null`/`undefined`/`bool`/`SmallBigInt` inline without bouncing.
     h_eq_jump,
     |cx| {
         let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
-        if !ints(x, y) {
+        let eq = if x == y && is_tagged_non_double(x) {
+            1u64
+        } else if ints(x, y) || is_bit_unique_tag(x) || is_bit_unique_tag(y) {
+            0u64
+        } else {
             return again!(cx, s_eq_jump);
-        }
+        };
         let k = cx.k();
-        let r = (x == y) as u64 ^ (k & 1);
+        let r = eq ^ (k & 1);
         cx.put(cx.c(), BOOL | r);
         go(cx, if r == k >> 1 { cx.target() } else { cx.after(2) })
     }
@@ -1066,15 +1205,21 @@ slow!(s_jump_if, |cx| {
 });
 
 h!(
-    /// A forward `JumpIfFalse` (`k` 0) or `JumpIfTrue` (`k` 1). A boolean
-    /// is its own case.
+    /// A forward `JumpIfFalse` (`k` 0) or `JumpIfTrue` (`k` 1). Handles
+    /// booleans, `null`, `undefined`, and Int32 inline without bouncing.
     h_jump_if,
     |cx| {
         let x = cx.get(cx.a());
-        if !is_bool(x) {
+        let t = if is_bool(x) {
+            x & 1
+        } else if x == Value::NULL.bits() || x == Value::UNDEFINED.bits() {
+            0
+        } else if is_int(x) {
+            (x as i32 != 0) as u64
+        } else {
             return again!(cx, s_jump_if);
-        }
-        go(cx, if x & 1 == cx.k() { cx.target() } else { cx.after(1) })
+        };
+        go(cx, if t == cx.k() { cx.target() } else { cx.after(1) })
     }
 );
 
@@ -1411,10 +1556,10 @@ h!(
 // ── elements, properties, calls that are leaves ──
 
 heavy!(
-    /// `GetIndex`: `c = a[b]`, as the dispatch arm reads it: a numeric
-    /// typed array's element and a dense array's present one, its two
-    /// leaves, else the general read.
-    h_get_index,
+    /// `GetIndex` past its light fast path (`h_get_index`): populate
+    /// `ta_read_cache` / `arr_mirror`, fallback dense array read, or general `get_index`.
+    #[inline(never)]
+    h_get_index_heavy,
     b_get_index,
     |cx, go, out| {
         let vm = cx.vm();
@@ -1423,27 +1568,56 @@ heavy!(
             None
         } else {
             let idx = o.heap_index();
-            let slot = vm.ta_read_cache[super::ta_read_cache_slot(idx)];
-            if slot.ta_idx == idx && slot.epoch == vm.ab_detach_epoch && k.is_int() {
-                let ki = k.as_int();
-                if ki >= 0 {
-                    let i = ki as usize;
-                    let v = if i < slot.len {
-                        // SAFETY: `slot` is valid for the current `ab_detach_epoch` and `i < slot.len`.
-                        unsafe { slot.read_in_bounds(i) }
-                    } else {
-                        Value::UNDEFINED
-                    };
-                    cx.put(cx.c(), v.bits());
-                    return go(cx, cx.after(1));
-                }
-            }
             match vm.heap.get(idx) {
-                HeapObj::TypedArray { .. } => match array_index(k) {
-                    Some(i) => vm.ta_interp_numeric_get_idx(idx, i),
-                    None => None,
-                },
-                HeapObj::Array(_) => vm.interp_dense_int_get(o, k),
+                HeapObj::TypedArray { kind, .. } => {
+                    let kind = *kind;
+                    match array_index(k) {
+                        Some(i) => {
+                            let r = vm.ta_interp_numeric_get_idx(idx, i);
+                            if r.is_some() {
+                                let cur = (*cx.op).h as usize;
+                                if cur == h_get_index as usize {
+                                    (*(cx.op as *mut Op)).h = match kind {
+                                        7 => h_get_index_f32,
+                                        8 => h_get_index_f64,
+                                        _ => h_get_index_ta,
+                                    };
+                                } else if (cur == h_get_index_f32 as usize && kind != 7)
+                                    || (cur == h_get_index_f64 as usize && kind != 8)
+                                {
+                                    (*(cx.op as *mut Op)).h = h_get_index_ta;
+                                }
+                            }
+                            r
+                        }
+                        None => None,
+                    }
+                }
+                HeapObj::Object(_) if k.is_heap() => {
+                    if let Some(v) = vm.keyed_memo_get(idx, k.heap_index()) {
+                        if (*cx.op).h as usize == h_get_index as usize {
+                            (*(cx.op as *mut Op)).h = h_get_index_keyed;
+                        }
+                        Some(v)
+                    } else {
+                        None
+                    }
+                }
+                HeapObj::Array(_) => {
+                    let r = vm.interp_dense_int_get(o, k);
+                    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                    if r.is_some()
+                        && !vm.heap.arr_mirror_live(idx)
+                        && (vm.arr_props.is_empty() || !vm.arr_props.contains_key(&idx))
+                        && (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&idx))
+                        && (vm.array_js_len.is_empty() || !vm.array_js_len.contains_key(&idx))
+                        && (vm.array_length_nonwritable.is_empty()
+                            || !vm.array_length_nonwritable.contains(&idx))
+                    {
+                        vm.heap.repair_arr_mirror(idx);
+                    }
+                    r
+                }
                 _ => None,
             }
         };
@@ -1454,6 +1628,143 @@ heavy!(
             }
             None => finish(cx, vm.get_index(o, k)),
         }
+    }
+);
+
+h!(
+    /// `GetIndex`: `c = a[b]` light handler — dense settled array via
+    /// `arr_mirror` alone (tiny prologue, zero XMM/TypedArray register
+    /// pressure); anything else tail-calls `h_get_index_heavy` (which repairs
+    /// `arr_mirror` or self-specializes TypedArray sites to `h_get_index_ta`).
+    #[inline(never)]
+    h_get_index,
+    |cx| {
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        {
+            let (o, kb) = (Value::from_bits(cx.get(cx.a())), cx.get(cx.b()));
+            if o.is_heap() && is_int(kb) {
+                let ki = kb as i32;
+                if ki >= 0 {
+                    if let Some(v) = cx.vm().heap.arr_mirror_get_fast(o.heap_index(), ki as usize) {
+                        cx.put(cx.c(), v.bits());
+                        return go(cx, cx.after(1));
+                    }
+                }
+            }
+        }
+        again!(cx, h_get_index_heavy)
+    }
+);
+
+h!(
+    /// `GetIndex` specialized for `Float32Array` sites (`kind == 7`): avoids
+    /// `TaReadSlot::read_in_bounds`'s 9-way kind switch on neural/vector loops.
+    #[inline(never)]
+    h_get_index_f32,
+    |cx| {
+        let (o, kb) = (Value::from_bits(cx.get(cx.a())), cx.get(cx.b()));
+        if o.is_heap() && is_int(kb) {
+            let ki = kb as i32;
+            if ki >= 0 {
+                let vm = cx.vm();
+                let idx = o.heap_index();
+                let slot = vm.ta_read_cache[super::ta_read_cache_slot(idx)];
+                if slot.ta_idx == idx && slot.epoch == vm.ab_detach_epoch && slot.kind == 7 {
+                    let i = ki as usize;
+                    let bits = if i < slot.len {
+                        // SAFETY: `slot` is valid for `ab_detach_epoch`, `kind == 7`, and `i < slot.len`.
+                        let raw = unsafe { (slot.ptr as *const u32).add(i).read_unaligned().to_le() };
+                        if raw == 0 {
+                            int(0)
+                        } else {
+                            Value::num(f32::from_bits(raw) as f64).bits()
+                        }
+                    } else {
+                        Value::UNDEFINED.bits()
+                    };
+                    cx.put(cx.c(), bits);
+                    return go(cx, cx.after(1));
+                }
+            }
+        }
+        again!(cx, h_get_index_heavy)
+    }
+);
+
+h!(
+    /// `GetIndex` specialized for `Float64Array` sites (`kind == 8`).
+    #[inline(never)]
+    h_get_index_f64,
+    |cx| {
+        let (o, kb) = (Value::from_bits(cx.get(cx.a())), cx.get(cx.b()));
+        if o.is_heap() && is_int(kb) {
+            let ki = kb as i32;
+            if ki >= 0 {
+                let vm = cx.vm();
+                let idx = o.heap_index();
+                let slot = vm.ta_read_cache[super::ta_read_cache_slot(idx)];
+                if slot.ta_idx == idx && slot.epoch == vm.ab_detach_epoch && slot.kind == 8 {
+                    let i = ki as usize;
+                    let bits = if i < slot.len {
+                        // SAFETY: `slot` is valid for `ab_detach_epoch`, `kind == 8`, and `i < slot.len`.
+                        let raw = unsafe { (slot.ptr as *const u64).add(i).read_unaligned().to_le() };
+                        Value::num(f64::from_bits(raw)).bits()
+                    } else {
+                        Value::UNDEFINED.bits()
+                    };
+                    cx.put(cx.c(), bits);
+                    return go(cx, cx.after(1));
+                }
+            }
+        }
+        again!(cx, h_get_index_heavy)
+    }
+);
+
+h!(
+    /// `GetIndex` specialized for keyed object reads (Symbol / string keys via
+    /// `keyed_memo_get`) without `heavy!` call overhead.
+    #[inline(never)]
+    h_get_index_keyed,
+    |cx| {
+        let (o, k) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+        if o.is_heap() && k.is_heap() {
+            if let Some(v) = cx.vm().keyed_memo_get(o.heap_index(), k.heap_index()) {
+                cx.put(cx.c(), v.bits());
+                return go(cx, cx.after(1));
+            }
+        }
+        again!(cx, h_get_index_heavy)
+    }
+);
+
+h!(
+    /// `GetIndex` specialized for TypedArray sites (`ta_read_cache` hit without
+    /// `heavy!` call overhead); misses tail-call `h_get_index_heavy`.
+    #[inline(never)]
+    h_get_index_ta,
+    |cx| {
+        let (o, kb) = (Value::from_bits(cx.get(cx.a())), cx.get(cx.b()));
+        if o.is_heap() && is_int(kb) {
+            let ki = kb as i32;
+            if ki >= 0 {
+                let vm = cx.vm();
+                let idx = o.heap_index();
+                let slot = vm.ta_read_cache[super::ta_read_cache_slot(idx)];
+                if slot.ta_idx == idx && slot.epoch == vm.ab_detach_epoch {
+                    let i = ki as usize;
+                    let v = if i < slot.len {
+                        // SAFETY: `slot` is valid for `ab_detach_epoch` and `i < slot.len`.
+                        unsafe { slot.read_in_bounds(i) }
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    cx.put(cx.c(), v.bits());
+                    return go(cx, cx.after(1));
+                }
+            }
+        }
+        again!(cx, h_get_index_heavy)
     }
 );
 
@@ -1596,7 +1907,8 @@ slow!(s_to_prop_key, |cx| {
 slow!(s_has_prop, |cx| {
     // A hole of an array, or an index past its dense end: absent when
     // nothing else can supply it (`Vm::hole_index_absent`), as the arm
-    // answers. Anything else is the arm's.
+    // answers. Anything else (plain objects, prototypes, proxies) goes to
+    // `h_has_prop_heavy`.
     let (k, o) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
     if o.is_heap() {
         let vm = cx.vm();
@@ -1608,15 +1920,40 @@ slow!(s_has_prop, |cx| {
             }
         }
     }
-    out(cx)
+    again!(cx, h_has_prop_heavy)
 });
 
 heavy!(
-    /// `SetIndex`: `a[b] = c`, as the dispatch arm stores it: a numeric
-    /// typed array's element, its leaf, and the general store, whose first
-    /// step for an array is here too (a present element of one with nothing
-    /// in a side table, overwritten in place).
-    h_set_index,
+    /// `HasProp` past its array-index fast path: own-property hit on a plain
+    /// `Object` with a flat ASCII key without touching JS, else `interp_has_prop_slow`.
+    #[inline(never)]
+    h_has_prop_heavy,
+    b_has_prop_heavy,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let (k, o) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+        if o.is_heap() && k.is_heap() {
+            if let (HeapObj::Object(m), HeapObj::Str(js)) =
+                (vm.heap.get(o.heap_index()), vm.heap.get(k.heap_index()))
+            {
+                if js.is_ascii() && m.pos(js.as_str_wf()).is_some() {
+                    cx.put(cx.c(), Value::bool(true).bits());
+                    return go(cx, cx.after(1));
+                }
+            }
+        }
+        let r = vm
+            .interp_has_prop_slow(vm.lite.loops.func, cx.ip(), k, o, false)
+            .map(Value::bool);
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `SetIndex` past its light fast path (`h_set_index`): populate
+    /// `ta_read_cache`, heap-valued dense array overwrite, or general store.
+    #[inline(never)]
+    h_set_index_heavy,
     b_set_index,
     |cx, go, out| {
         let vm = cx.vm();
@@ -1648,6 +1985,9 @@ heavy!(
                                 *length,
                             );
                             stored = vm.ta_interp_numeric_set_view(view, i, v);
+                            if stored && (*cx.op).h as usize == h_set_index as usize {
+                                (*(cx.op as *mut Op)).h = h_set_index_ta;
+                            }
                         }
                     }
                 }
@@ -1670,6 +2010,64 @@ heavy!(
         }
         let strict = vm.func(vm.lite.loops.func as usize).is_strict;
         finish_unit(cx, vm.set_index(o, k, v, strict))
+    }
+);
+
+h!(
+    /// `SetIndex`: `a[b] = c` light handler — primitive overwrite in a plain
+    /// dense array alone (tiny prologue, zero TypedArray/XMM register pressure);
+    /// TypedArray sites self-specialize to `h_set_index_ta` in `h_set_index_heavy`.
+    #[inline(never)]
+    h_set_index,
+    |cx| {
+        let (o, kb, v) = (
+            Value::from_bits(cx.get(cx.a())),
+            cx.get(cx.b()),
+            Value::from_bits(cx.get(cx.c())),
+        );
+        if o.is_heap() && is_int(kb) && !v.is_heap() {
+            let ki = kb as i32;
+            if ki >= 0 {
+                let vm = cx.vm();
+                if vm.arr_props.is_empty()
+                    && vm.arguments_objs.is_empty()
+                    && vm.heap.array_overwrite_present(o.heap_index(), ki as usize, v)
+                {
+                    return go(cx, cx.after(1));
+                }
+            }
+        }
+        again!(cx, h_set_index_heavy)
+    }
+);
+
+h!(
+    /// `SetIndex` specialized for writable TypedArray sites (`ta_read_cache`
+    /// write without `heavy!` call overhead); misses tail-call `h_set_index_heavy`.
+    #[inline(never)]
+    h_set_index_ta,
+    |cx| {
+        let (o, kb, v) = (
+            Value::from_bits(cx.get(cx.a())),
+            cx.get(cx.b()),
+            Value::from_bits(cx.get(cx.c())),
+        );
+        if o.is_heap() && is_int(kb) {
+            let ki = kb as i32;
+            if ki >= 0 {
+                let vm = cx.vm();
+                let idx = o.heap_index();
+                let i = ki as usize;
+                let slot = vm.ta_read_cache[super::ta_read_cache_slot(idx)];
+                if slot.ta_idx == idx && slot.epoch == vm.ab_detach_epoch && slot.writable && i < slot.len {
+                    // SAFETY: `slot` is valid for `ab_detach_epoch`, writable, and `i < slot.len`.
+                    if unsafe { slot.write_in_bounds_fast(i, v) } {
+                        return go(cx, cx.after(1));
+                    }
+                }
+            }
+        }
+        again!(cx, h_set_index_heavy)
     }
 );
 
@@ -1708,8 +2106,38 @@ heavy!(
             act => act,
         };
         let v = match act {
-            GetAct::Value(v) => v,
+            GetAct::Value(v) => {
+                // If this site warmed to a prototype-chain read after the
+                // function was first decoded (e.g. a later loop in a script),
+                // re-target its position to `h_get_prop_proto` so subsequent
+                // reads stay on the light handler; otherwise, if it warmed to
+                // an own-data slot, self-specialize directly into `h_get_prop_mono`.
+                let cur_h = (*cx.op).h as usize;
+                if (cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize)
+                    && vm.ic_way0_is_proto(cx.d(), ip)
+                {
+                    (*(cx.op as *mut Op)).h = h_get_prop_proto;
+                } else {
+                    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                    if cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize {
+                        if let Some((shape, slot, _)) = vm.ic_get_prop_mono_resolve(cx.d(), ip, o, name) {
+                            let op_mut = cx.op as *mut Op;
+                            (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
+                            (*op_mut).h = h_get_prop_mono;
+                        }
+                    }
+                }
+                v
+            }
             GetAct::Accessor { fid, closure, getter } => {
+                // An accessor site skips `h_get_prop` and `h_get_prop_memo`
+                // on subsequent reads.
+                let cur_h = (*cx.op).h as usize;
+                if (cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize)
+                    && vm.ic_way0_is_acc(cx.d(), ip)
+                {
+                    (*(cx.op as *mut Op)).h = h_get_prop_heavy;
+                }
                 // An object receiver needs no boxing, even for a sloppy
                 // getter.
                 let this_is_object = vm.is_object_value(o);
@@ -1720,7 +2148,7 @@ heavy!(
                         if !this_is_object {
                             return out(cx);
                         }
-                        let desc = vm.lean_call_desc(fid);
+                        let desc = vm.loop_lean_desc(fid);
                         return match vm.loop_enter(fid, closure, desc, Some(o), base, 0, 0, cx.c() as u16, ip + 1, getter) {
                             Some(first) => go(cx, first),
                             None => out(cx),
@@ -1754,26 +2182,118 @@ heavy!(
     }
 );
 
+heavy!(
+    /// `JumpIfNotLt` at the head of a verified counted Float32/Float64
+    /// TypedArray MAC or SAXPY loop (`vm/typedarray.rs`): executes all
+    /// remaining iterations in pure Rust and jumps to `exit_ip` (`k`); if any
+    /// runtime guard declines, falls back to exact `JumpIfNotLt` semantics.
+    h_ta_loop,
+    b_ta_loop,
+    |cx, go, out| {
+        let vm = cx.vm();
+        if let Some(exit_ip) = vm.interp_ta_loop_at(cx.d(), cx.frame_base(), cx.ip()) {
+            let next = (vm.lite.loops.ops as *const Op).add(exit_ip);
+            return go(cx, next);
+        }
+        let x = Value::from_bits(cx.get(cx.a()));
+        let y = Value::from_bits(cx.get(cx.b()));
+        let lt = if x.is_int() && y.is_int() {
+            x.as_int() < y.as_int()
+        } else if x.is_number() && y.is_number() {
+            x.as_f64() < y.as_f64()
+        } else {
+            return out(cx);
+        };
+        let next = if lt {
+            cx.after(1)
+        } else {
+            (vm.lite.loops.ops as *const Op).add(cx.k() as usize)
+        };
+        go(cx, next)
+    }
+);
+
 h!(
-    /// `GetProp`: `c = a.<name>` by the site cache's own-data hit, with no
-    /// wrapper around it and nothing out of line before the hand-off
-    /// (`ic_get_prop_own_slot`). Anything else is `h_get_prop_memo`'s, a
-    /// jump away. Each kind of read has a handler of its own (a site that
-    /// reads through its prototype chain starts at `h_get_prop_proto`,
-    /// `decode`): asked in one, the three cost it six saved registers and
-    /// two spills at its entry, which every read paid (prop_read 9% slower),
-    /// and asked in a second, the inherited read and the memo paid each
-    /// other's (proto_read 142 ms against 117).
+    /// Adaptive self-specialized `GetProp` handler: `(shape, slot)` lives
+    /// directly inside `Op::k` (the same 32-byte cache line as the handler
+    /// pointer), eliminating `cx.ip()`, `site_ics[func_id]`, `IcTable`, and
+    /// `SiteCell` pointer chases on monomorphic & burst-polymorphic reads.
+    #[inline(never)]
+    h_get_prop_mono,
+    |cx| {
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            let o = Value::from_bits(cx.get(cx.a()));
+            let vm = cx.vm();
+            if o.is_heap() && vm.deferred_ns_state.is_empty() {
+                let mir = vm.heap.hot_mirror_of(o.heap_index());
+                let k = cx.k();
+                if mir.shape == (k as u32) && crate::heap::fid_mirror_plain(mir.fid) {
+                    // SAFETY: `k` was only populated from a verified non-DICT
+                    // own-data shape/slot pair; matching shape + plain mirror
+                    // proves `vals` is live and holds `slot`.
+                    let v = *(mir.vals as *const Value).add((k >> 32) as usize);
+                    cx.put(cx.c(), v.bits());
+                    return go(cx, cx.after(1));
+                }
+            }
+            return again!(cx, h_get_prop_mono_miss);
+        }
+        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+        again!(cx, h_get_prop_heavy)
+    }
+);
+
+h!(
+    /// Miss path of `h_get_prop_mono`: resolves polymorphic own-data shapes
+    /// across `SiteCell`, `site.entries[0..n]`, and `own_slot_cache` (all key
+    /// lengths up to 24B using `cx.b()` as `name`), updating `Op::k` in place
+    /// before falling back to `h_get_prop_heavy`.
+    #[inline(never)]
+    h_get_prop_mono_miss,
+    |cx| {
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            let o = Value::from_bits(cx.get(cx.a()));
+            let vm = cx.vm();
+            if let Some((shape, slot, v)) = vm.ic_get_prop_mono_resolve(cx.d(), cx.ip(), o, cx.b()) {
+                (*(cx.op as *mut Op)).k = (shape as u64) | ((slot as u64) << 32);
+                cx.put(cx.c(), v.bits());
+                return go(cx, cx.after(1));
+            }
+        }
+        again!(cx, h_get_prop_heavy)
+    }
+);
+
+h!(
+    /// `GetProp`: initial handler before adaptive specialization. On the first
+    /// own-data hit (with JIT mirrors), patches `Op` in place to
+    /// `h_get_prop_mono` with `(shape, slot)` cached in `Op::k`.
     #[inline(never)]
     h_get_prop,
     |cx| {
         let o = Value::from_bits(cx.get(cx.a()));
         let vm = cx.vm();
-        if let Some(v) = vm.ic_get_prop_own_slot(cx.d(), cx.ip(), o) {
-            cx.put(cx.c(), v.bits());
-            return go(cx, cx.after(1));
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            if let Some((shape, slot, v)) = vm.ic_get_prop_mono_resolve(cx.d(), cx.ip(), o, cx.b()) {
+                let op_mut = cx.op as *mut Op;
+                (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
+                (*op_mut).h = h_get_prop_mono;
+                cx.put(cx.c(), v.bits());
+                return go(cx, cx.after(1));
+            }
+            return again!(cx, h_get_prop_heavy);
         }
-        again!(cx, h_get_prop_memo)
+        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+        {
+            if let Some(v) = vm.ic_get_prop_own_slot(cx.d(), cx.ip(), o) {
+                cx.put(cx.c(), v.bits());
+                return go(cx, cx.after(1));
+            }
+            again!(cx, h_get_prop_memo)
+        }
     }
 );
 
@@ -1795,31 +2315,64 @@ h!(
     }
 );
 
+#[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
 h!(
-    /// `GetProp` past the own-data hit: for a name of up to 8 bytes,
-    /// another layout's own data property from the (shape, key) memo.
-    /// Anything else (an inherited property, an accessor, a receiver with no
-    /// shape) is `h_get_prop_heavy`'s. Out of line: a handler only one
-    /// other jumps to is inlined into it, prologue and all.
+    /// `GetProp` past the own-data hit for non-JIT builds.
     #[inline(never)]
     h_get_prop_memo,
     |cx| {
         let o = Value::from_bits(cx.get(cx.a()));
         let vm = cx.vm();
-        // Another layout's own data property, by the (shape, key) memo.
         if cx.b() & GETPROP_WORDS as u32 != 0 {
             if let Some(v) = vm.ic_get_prop_mega_short(cx.d(), cx.ip(), o, cx.k(), cx.b() & 0xFF) {
                 cx.put(cx.c(), v.bits());
                 return go(cx, cx.after(1));
             }
+        } else if let Some(v) = vm.ic_get_prop_mega_long(cx.d(), cx.ip(), o, cx.k() as u32) {
+            cx.put(cx.c(), v.bits());
+            return go(cx, cx.after(1));
         }
         again!(cx, h_get_prop_heavy)
     }
 );
 
-/// In `b` of a `GetProp` position: `k` holds the name's key word for the
-/// (shape, key) memo, and the low byte its length.
+/// In `b` of a `GetProp` position (non-JIT builds): `k` holds the name's key
+/// word for the (shape, key) memo, and the low byte its length.
+#[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
 const GETPROP_WORDS: u16 = 0x100;
+
+h!(
+    /// Adaptive self-specialized light `SetProp` handler: `(shape, slot)` lives
+    /// directly inside `Op::k` for write-proven own-data slots, bypassing
+    /// `heavy!` `b_set_prop` register save/restore and `site_ics` lookups for
+    /// primitive stores and young-generation object stores.
+    #[inline(never)]
+    h_set_prop_mono,
+    |cx| {
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            let o = Value::from_bits(cx.get(cx.a()));
+            let v = Value::from_bits(cx.get(cx.b()));
+            let vm = cx.vm();
+            if o.is_heap() && vm.deferred_ns_state.is_empty() {
+                let idx = o.heap_index();
+                if idx != vm.global_this && (!v.is_heap() || !vm.heap.holder_needs_barrier(idx)) {
+                    let mir = vm.heap.hot_mirror_of(idx);
+                    let k = cx.k();
+                    if mir.shape == (k as u32) && crate::heap::fid_mirror_plain(mir.fid) {
+                        // SAFETY: `k` was only populated from `SiteCell::own_write`
+                        // (verified non-DICT, writable own data slot); holder is
+                        // either not old-gen or `v` is non-heap so no write barrier
+                        // is needed.
+                        *(mir.vals as *mut Value).add((k >> 32) as usize) = v;
+                        return go(cx, cx.after(1));
+                    }
+                }
+            }
+        }
+        again!(cx, h_set_prop)
+    }
+);
 
 heavy!(
     /// `SetProp`: `a.<name> = b` by the dispatch arm's steps (a private
@@ -1829,13 +2382,16 @@ heavy!(
     /// data property; the
     /// cache's other writes (an append), or the setter it names, called in
     /// a frame the runner pushes; then the general store. `c` the site's
-    /// strictness, `d` the function, `k` the name's constant.
+    /// strictness, `d` the function.
     h_set_prop,
     b_set_prop,
     |cx, go, out| {
         let vm = cx.vm();
         let (o, v) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
         let ip = cx.ip();
+        let Instr::SetProp { name, .. } = *(vm.lite.loops.code as *const Instr).add(ip) else {
+            return out(cx);
+        };
         // A write to the global object can change how a global slot is
         // reached, which the runner asked once, at its entry.
         if o.is_heap() && o.heap_index() == vm.global_this {
@@ -1844,12 +2400,26 @@ heavy!(
         // The site's ways first, as the dispatch arm asks them: an own
         // slot of any layout the site has seen, an append, a setter.
         #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
-        match vm.ic_set_prop_way0(cx.d(), ip, o, v, cx.k() as u32) {
-            SetAct::Done => return go(cx, cx.after(1)),
+        match vm.ic_set_prop_way0(cx.d(), ip, o, v, name) {
+            SetAct::Done => {
+                if let Some((shape, slot)) = vm.ic_set_prop_mono_pair(cx.d(), ip, o) {
+                    let op_mut = cx.op as *mut Op;
+                    (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
+                    (*op_mut).h = h_set_prop_mono;
+                }
+                return go(cx, cx.after(1));
+            }
             SetAct::Setter { fid, closure, setter } => {
-                // A shaped receiver is an object: no boxing.
-                let desc = vm.lean_call_desc(fid);
+                if (*cx.op).h as usize == h_set_prop_mono as usize {
+                    (*(cx.op as *mut Op)).h = h_set_prop;
+                }
+                // A shaped receiver is an object: no boxing. Try frameless
+                // leaf setter first before pushing a frame.
                 let (base, val) = (cx.frame_base(), cx.b() as u16);
+                if vm.leaf_call(fid, closure, o, true, base, val, 1).is_some() {
+                    return go(cx, cx.after(1));
+                }
+                let desc = vm.loop_lean_desc(fid);
                 return match vm.loop_enter(fid, closure, desc, Some(o), base, val, 1, super::ic::RET_DISCARD, ip + 1, setter) {
                     Some(first) => go(cx, first),
                     None => out(cx),
@@ -1861,7 +2431,7 @@ heavy!(
         if vm.ic_set_prop_own_hit(cx.d(), ip, o, v) {
             return go(cx, cx.after(1));
         }
-        let key: &str = vm.func(cx.d() as usize).string_constants[cx.k() as usize].as_str();
+        let key: &str = vm.func(cx.d() as usize).string_constants[name as usize].as_str();
         let strict = vm.func(cx.d() as usize).is_strict || cx.c() != 0;
         if o.is_heap() {
             // 0 an ordinary object, 1 a Proxy, 2 anything else.
@@ -1878,15 +2448,29 @@ heavy!(
             }
         }
         match vm.ic_set_prop(cx.d(), ip, o, key, v) {
-            SetAct::Done => go(cx, cx.after(1)),
+            SetAct::Done => {
+                #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                if let Some((shape, slot)) = vm.ic_set_prop_mono_pair(cx.d(), ip, o) {
+                    let op_mut = cx.op as *mut Op;
+                    (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
+                    (*op_mut).h = h_set_prop_mono;
+                }
+                go(cx, cx.after(1))
+            }
             SetAct::Setter { fid, closure, setter } => {
+                if (*cx.op).h as usize == h_set_prop_mono as usize {
+                    (*(cx.op as *mut Op)).h = h_set_prop;
+                }
                 // The lean push, as for a getter: an object receiver needs
                 // no boxing. The value is the setter's one argument.
                 if !vm.is_object_value(o) {
                     return out(cx);
                 }
-                let desc = vm.lean_call_desc(fid);
                 let (base, val) = (cx.frame_base(), cx.b() as u16);
+                if vm.leaf_call(fid, closure, o, true, base, val, 1).is_some() {
+                    return go(cx, cx.after(1));
+                }
+                let desc = vm.loop_lean_desc(fid);
                 match vm.loop_enter(fid, closure, desc, Some(o), base, val, 1, super::ic::RET_DISCARD, ip + 1, setter) {
                     Some(first) => go(cx, first),
                     None => out(cx),
@@ -1957,7 +2541,7 @@ heavy!(
                         if !this_is_object {
                             return out(cx);
                         }
-                        let desc = vm.lean_call_desc(fid);
+                        let desc = vm.loop_lean_desc(fid);
                         return match vm.loop_enter(fid, closure, desc, Some(this), base, 0, 0, cx.c() as u16, ip + 1, getter) {
                             Some(first) => go(cx, first),
                             None => out(cx),
@@ -1969,6 +2553,55 @@ heavy!(
         };
         cx.put(cx.c(), v.bits());
         go(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// Fused `SuperGet { dst: cal, .. }` + `CallWithThis { dst: c, callee: cal,
+    /// this_v: a, arg_base: b, argc }`: resolves the stamped super method once,
+    /// preserves `cal` register parity, and executes a leaf or pushed frame
+    /// returning to `ip + 2` in a single `heavy!` step.
+    h_super_call,
+    b_super_call,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let ip = cx.ip();
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        let act = vm.ic_super_stamped(cx.d(), ip);
+        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+        let act = GetAct::None;
+        let GetAct::Value(callee) = act else {
+            return out(cx);
+        };
+        let cal_reg = (cx.k() & 0xFFFF) as u32;
+        let argc = ((cx.k() >> 16) & 0xFFFF) as u16;
+        cx.put(cal_reg, callee.bits());
+        let Some((fid, closure, desc)) = vm.loop_resolve_callee(callee) else {
+            return Done {
+                next: cx.after(1) as usize | LEAVE,
+                vm: cx.vm,
+            };
+        };
+        let this_val = Value::from_bits(cx.get(cx.a()));
+        let this_ok = vm.is_object_value(this_val) || vm.func(fid as usize).is_strict;
+        let (base, arg_base) = (cx.frame_base(), cx.b() as u16);
+        if let Some(v) = vm.leaf_call(fid, closure, this_val, this_ok, base, arg_base, argc) {
+            cx.put(cx.c(), v.bits());
+            return go(cx, cx.after(2));
+        }
+        if !this_ok {
+            return Done {
+                next: cx.after(1) as usize | LEAVE,
+                vm: cx.vm,
+            };
+        }
+        match vm.loop_enter(fid, closure, desc, Some(this_val), base, arg_base, argc, cx.c() as u16, ip + 2, callee) {
+            Some(first) => go(cx, first),
+            None => Done {
+                next: cx.after(1) as usize | LEAVE,
+                vm: cx.vm,
+            },
+        }
     }
 );
 
@@ -2001,8 +2634,11 @@ heavy!(
         if !vm.is_object_value(this) {
             return out(cx);
         }
-        let desc = vm.lean_call_desc(fid);
         let (base, val) = (cx.frame_base(), cx.b() as u16);
+        if vm.leaf_call(fid, closure, this, true, base, val, 1).is_some() {
+            return go(cx, cx.after(1));
+        }
+        let desc = vm.loop_lean_desc(fid);
         match vm.loop_enter(fid, closure, desc, Some(this), base, val, 1, super::ic::RET_DISCARD, ip + 1, setter) {
             Some(first) => go(cx, first),
             None => out(cx),
@@ -2011,9 +2647,10 @@ heavy!(
 );
 
 heavy!(
-    /// `GetProp` of `length`: the site cache's own-data hit, then the
-    /// internal length of a string, an array or a typed array.
-    h_get_length,
+    /// `GetProp` of `length` past its light fast path (`h_get_length`):
+    /// own-data hit, TypedArray/rope/sparse-array `length_fast`.
+    #[inline(never)]
+    h_get_length_heavy,
     b_get_length,
     |cx, go, out| {
         let vm = cx.vm();
@@ -2025,7 +2662,23 @@ heavy!(
                     return out(cx);
                 }
                 match vm.length_fast(o) {
-                    Some(v) => v,
+                    Some(v) => {
+                        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                        {
+                            let idx = o.heap_index();
+                            if !vm.heap.arr_mirror_live(idx)
+                                && matches!(vm.heap.get(idx), HeapObj::Array(_))
+                                && (vm.arr_props.is_empty() || !vm.arr_props.contains_key(&idx))
+                                && (vm.arguments_objs.is_empty() || !vm.arguments_objs.contains_key(&idx))
+                                && (vm.array_js_len.is_empty() || !vm.array_js_len.contains_key(&idx))
+                                && (vm.array_length_nonwritable.is_empty()
+                                    || !vm.array_length_nonwritable.contains(&idx))
+                            {
+                                vm.heap.repair_arr_mirror(idx);
+                            }
+                        }
+                        v
+                    }
                     None => return out(cx),
                 }
             }
@@ -2035,10 +2688,39 @@ heavy!(
     }
 );
 
+h!(
+    /// `GetProp` of `length` light handler: settled dense array via
+    /// `arr_mirror` or flat string units without `heavy!` call overhead.
+    #[inline(never)]
+    h_get_length,
+    |cx| {
+        let o = Value::from_bits(cx.get(cx.a()));
+        if o.is_heap() {
+            let vm = cx.vm();
+            let idx = o.heap_index();
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            if let Some(len) = vm.heap.arr_mirror_len_fast(idx) {
+                if len <= i32::MAX as usize {
+                    cx.put(cx.c(), int(len as i32));
+                    return go(cx, cx.after(1));
+                }
+            }
+            if let HeapObj::Str(s) = vm.heap.get(idx) {
+                let len = s.units();
+                if len <= i32::MAX as usize {
+                    cx.put(cx.c(), int(len as i32));
+                    return go(cx, cx.after(1));
+                }
+            }
+        }
+        again!(cx, h_get_length_heavy)
+    }
+);
+
 heavy!(
-    /// `GetPropDv`: the site cache's own-data hit, then a pristine
-    /// DataView's accessor read (`k` the accessor's entry).
-    h_get_prop_dv,
+    /// `GetPropDv` fallback when `h_get_prop_dv` misses (own shadow or non-DataView).
+    #[inline(never)]
+    h_get_prop_dv_heavy,
     b_get_prop_dv,
     |cx, go, out| {
         let vm = cx.vm();
@@ -2057,6 +2739,23 @@ heavy!(
         };
         cx.put(cx.c(), v);
         go(cx, cx.after(1))
+    }
+);
+
+h!(
+    /// `GetPropDv`: light handler for pristine DataView accessor lookup (`k`
+    /// the accessor's entry) without `heavy!` call overhead.
+    #[inline(never)]
+    h_get_prop_dv,
+    |cx| {
+        let o = Value::from_bits(cx.get(cx.a()));
+        if o.is_heap() {
+            if let Some(bits) = cx.vm().dataview_proto_read_slot(o.heap_index(), cx.k() as usize) {
+                cx.put(cx.c(), bits);
+                return go(cx, cx.after(1));
+            }
+        }
+        again!(cx, h_get_prop_dv_heavy)
     }
 );
 
@@ -2083,10 +2782,9 @@ heavy!(
 );
 
 heavy!(
-    /// `CallWithThisDv`: `c = callee.call(this, args)` when the captured
-    /// callee (`a`) is a numeric DataView accessor and `this` (`b`) a
-    /// DataView (`d` the first argument's register, `k` the count).
-    h_call_this_dv,
+    /// `CallWithThisDv` fallback when `h_call_this_dv` misses `dv_cache`.
+    #[inline(never)]
+    h_call_this_dv_heavy,
     b_call_this_dv,
     |cx, go, out| {
         let vm = cx.vm();
@@ -2102,6 +2800,513 @@ heavy!(
         }
         cx.put(cx.c(), bits);
         go(cx, cx.after(1))
+    }
+);
+
+h!(
+    /// `CallWithThisDv`: light handler hitting `dv_cache` directly without
+    /// `heavy!` call overhead (`a` callee, `b` this DataView, `d` arg_base, `k` argc).
+    #[inline(never)]
+    h_call_this_dv,
+    |cx| {
+        let bits = cx.vm().dataview_site_captured_cached(
+            Value::from_bits(cx.get(cx.b())),
+            Value::from_bits(cx.get(cx.a())),
+            cx.frame_base(),
+            cx.d() as u16,
+            cx.k() as u16,
+        );
+        if bits != crate::vm::typedarray::DV_SITE_DECLINE {
+            cx.put(cx.c(), bits);
+            return go(cx, cx.after(1));
+        }
+        again!(cx, h_call_this_dv_heavy)
+    }
+);
+
+h!(
+    /// Light `MathOp(Imul)` on two Int32s while `Math` and `Math.imul` are the
+    /// boot intrinsics (`a`: arg_base, `b`: callee, `c`: dst, `d`: this_v).
+    #[inline(never)]
+    h_math_imul,
+    |cx| {
+        let vm = cx.vm();
+        let math_slot = vm.builtin_ns_slots[0];
+        let expected = vm.math_method_bits[crate::bytecode::MathFn::Imul as usize];
+        if math_slot != u32::MAX
+            && expected != 0
+            && cx.get(cx.d()) == Value::heap(math_slot).bits()
+            && cx.get(cx.b()) == expected
+        {
+            let (x, y) = (cx.get(cx.a()), cx.get(cx.a() + 1));
+            if ints(x, y) {
+                cx.put(cx.c(), int((x as i32).wrapping_mul(y as i32)));
+                return go(cx, cx.after(1));
+            }
+        }
+        again!(cx, h_math)
+    }
+);
+
+h!(
+    /// Light `MathOp(Floor | Trunc | Ceil | Abs)` on a single Int32 or
+    /// non-negative small double without calling into `heavy!` or libm
+    /// (`a`: arg_base, `b`: callee, `c`: dst, `d`: this_v, `k`: `MathFn as u64`).
+    #[inline(never)]
+    h_math_unary,
+    |cx| {
+        let vm = cx.vm();
+        let math_slot = vm.builtin_ns_slots[0];
+        let op = cx.k() as usize;
+        let expected = vm.math_method_bits[op];
+        if math_slot != u32::MAX
+            && expected != 0
+            && cx.get(cx.d()) == Value::heap(math_slot).bits()
+            && cx.get(cx.b()) == expected
+        {
+            let x = cx.get(cx.a());
+            if is_int(x) {
+                let r = if op == crate::bytecode::MathFn::Abs as usize {
+                    let ix = x as i32;
+                    if ix >= 0 {
+                        x
+                    } else if ix == i32::MIN {
+                        Value::num(2_147_483_648.0).bits()
+                    } else {
+                        int(-ix)
+                    }
+                } else {
+                    x
+                };
+                cx.put(cx.c(), r);
+                return go(cx, cx.after(1));
+            }
+            if is_double(x) {
+                if op == crate::bytecode::MathFn::Abs as usize {
+                    cx.put(cx.c(), Value::num(f64::from_bits(x & !(1u64 << 63))).bits());
+                    return go(cx, cx.after(1));
+                }
+                if (x >> 63) == 0 {
+                    let f = f64::from_bits(x);
+                    if op == crate::bytecode::MathFn::Ceil as usize {
+                        if f > 0.0 && f <= 2_147_483_647.0 {
+                            let ti = f as i32;
+                            let r = if (ti as f64) < f { ti + 1 } else { ti };
+                            cx.put(cx.c(), int(r));
+                            return go(cx, cx.after(1));
+                        }
+                    } else if f < 2_147_483_648.0 {
+                        cx.put(cx.c(), int(f as i32));
+                        return go(cx, cx.after(1));
+                    }
+                }
+            }
+        }
+        again!(cx, h_math)
+    }
+);
+
+heavy!(
+    /// `StaticFn` (`Object.create`, `Object.assign`, `String.fromCharCode`,
+    /// `Number.isFinite`, etc.): runs `exec_static_fn` cleanly via `finish_unit`
+    /// so loops using static built-ins stay in the runner instead of striking out.
+    h_static_fn,
+    b_static_fn,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let Instr::StaticFn {
+            dst,
+            op,
+            callee,
+            this_v,
+            arg_base,
+            argc,
+        } = *(vm.lite.loops.code as *const Instr).add(cx.ip())
+        else {
+            return out(cx);
+        };
+        finish_unit(cx, vm.exec_static_fn(cx.frame_base(), dst, op, callee, this_v, arg_base, argc))
+    }
+);
+
+heavy!(
+    /// `RegExpMethod` (`re.test`, `re.exec`, `str.match`, `str.matchAll`,
+    /// `str.replace`): runs the direct RegExp lanes in-runner so regex-heavy
+    /// loops (`webforai`, `defuddle`) avoid striking out into `dispatch_cold`.
+    h_regexp_method,
+    b_regexp_method,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let Instr::RegExpMethod {
+            op,
+            callee,
+            this_v,
+            arg_base,
+            argc,
+            ..
+        } = *(vm.lite.loops.code as *const Instr).add(cx.ip())
+        else {
+            return out(cx);
+        };
+        let callee_v = Value::from_bits(cx.get(callee as u32));
+        let this_val = Value::from_bits(cx.get(this_v as u32));
+        let arg0 = if argc == 0 {
+            Value::UNDEFINED
+        } else {
+            Value::from_bits(cx.get(arg_base as u32))
+        };
+        let direct = match op {
+            crate::bytecode::RegExpMethod::Test | crate::bytecode::RegExpMethod::Exec
+                if super::proxy_regexp::regexp_call_direct_enabled() =>
+            {
+                vm.regexp_call_direct(
+                    callee_v,
+                    this_val,
+                    arg0,
+                    op == crate::bytecode::RegExpMethod::Test,
+                    false,
+                )
+            }
+            crate::bytecode::RegExpMethod::MatchAll
+            | crate::bytecode::RegExpMethod::Replace
+            | crate::bytecode::RegExpMethod::Match
+                if super::proxy_regexp::string_regexp_call_direct_enabled() =>
+            {
+                let replacement = if argc >= 2 {
+                    Value::from_bits(cx.get((arg_base + 1) as u32))
+                } else {
+                    Value::UNDEFINED
+                };
+                vm.string_regexp_call_direct(callee_v, this_val, arg0, replacement, op, false)
+            }
+            _ => Ok(None),
+        };
+        match direct {
+            Ok(Some(v)) => finish(cx, Ok(v)),
+            Ok(None) => {
+                let (cx, _) = settle(cx);
+                out(cx)
+            }
+            Err(e) => finish(cx, Err(e)),
+        }
+    }
+);
+
+heavy!(
+    /// `NewRegExp`: `c = /p/f` (`k != 0`) or `RegExp(p, f)` (`k == 0`).
+    h_new_regexp,
+    b_new_regexp,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let p = Value::from_bits(cx.get(cx.a()));
+        let f = Value::from_bits(cx.get(cx.b()));
+        let r = if cx.k() != 0 {
+            vm.new_regexp_literal((u64::from(cx.d()) << 32) | cx.ip() as u64, p, f)
+        } else {
+            vm.new_regexp_value(p, f, false)
+        };
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `RegExpLitProbe`: `c = regexp_literal_test_probe(d, pat, flags)`.
+    h_regexp_lit_probe,
+    b_regexp_lit_probe,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let pattern = cx.k() as u32;
+        let flags = (cx.k() >> 32) as u32;
+        let r = vm.regexp_literal_test_probe(cx.d(), pattern, flags).map(Value::bool);
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `RegExpLitTest`: `c = /p/f.test(a)` direct literal lane.
+    h_regexp_lit_test,
+    b_regexp_lit_test,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let a = Value::from_bits(cx.get(cx.a()));
+        let pattern = cx.k() as u32;
+        let flags = (cx.k() >> 32) as u32;
+        let r = vm.regexp_literal_test(cx.d(), pattern, flags, a);
+        finish(cx, r)
+    }
+);
+
+h!(
+    /// `IterPrime`: fast path for built-in iterables (`Array`/`Str`/`Map`/`Set`/`TypedArray`
+    /// or non-heap) writes `undefined` inline; custom iterators and non-pristine generators
+    /// tail-call `h_iter_prime_heavy`.
+    h_iter_prime,
+    |cx| {
+        let it = Value::from_bits(cx.get(cx.a()));
+        if !it.is_heap()
+            || matches!(
+                cx.vm().heap.get(it.heap_index()),
+                HeapObj::Array(_)
+                    | HeapObj::Str(_)
+                    | HeapObj::Cons { .. }
+                    | HeapObj::Map { .. }
+                    | HeapObj::Set(_)
+                    | HeapObj::TypedArray { .. }
+            )
+        {
+            cx.put(cx.c(), Value::UNDEFINED.bits());
+            return go(cx, cx.after(1));
+        }
+        again!(cx, h_iter_prime_heavy)
+    }
+);
+
+heavy!(
+    /// `IterPrime` slow path for `Object`/`Proxy`/`Iterator`/`IterHelper`/`Intl`/`Generator`.
+    #[inline(never)]
+    h_iter_prime_heavy,
+    b_iter_prime_heavy,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let it = Value::from_bits(cx.get(cx.a()));
+        let needs_next = it.is_heap()
+            && (matches!(
+                vm.heap.get(it.heap_index()),
+                HeapObj::Object(_)
+                    | HeapObj::Proxy { .. }
+                    | HeapObj::Iterator { .. }
+                    | HeapObj::IterHelper(_)
+                    | HeapObj::Intl { .. }
+            ) || (matches!(vm.heap.get(it.heap_index()), HeapObj::Generator(_))
+                && !vm.gen_method_pristine(it.heap_index(), "next")));
+        if needs_next {
+            let r = vm.get_prop(it, "next");
+            finish(cx, r)
+        } else {
+            cx.put(cx.c(), Value::UNDEFINED.bits());
+            go(cx, cx.after(1))
+        }
+    }
+);
+
+heavy!(
+    /// `IterToArray`: `c = [...a]` / destructuring rest (`d` count).
+    h_iter_to_array,
+    b_iter_to_array,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let s = Value::from_bits(cx.get(cx.a()));
+        if s.is_heap() {
+            vm.args_sync_dense(s.heap_index());
+        }
+        let r = vm.iter_to_array(s, cx.d());
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `GlobalFn` (`Boolean(x)`, `String(x)`, `Number(x)`, `parseInt`, etc.):
+    /// executes `global_fn_value` when the global binding is still intrinsic.
+    h_global_fn,
+    b_global_fn,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let Instr::GlobalFn {
+            op,
+            callee,
+            arg_base,
+            argc,
+            ..
+        } = *(vm.lite.loops.code as *const Instr).add(cx.ip())
+        else {
+            return out(cx);
+        };
+        let live = Value::from_bits(cx.get(callee as u32));
+        if !vm.global_fn_is_intrinsic(op, live) {
+            return out(cx);
+        }
+        let r = vm.global_fn_value(op, cx.frame_base(), arg_base, argc);
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `ArrayFrom`: `Array.from(src[, mapfn])` in-runner.
+    h_array_from,
+    b_array_from,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let Instr::ArrayFrom {
+            src,
+            mapfn,
+            callee,
+            this_v,
+            argc,
+            ..
+        } = *(vm.lite.loops.code as *const Instr).add(cx.ip())
+        else {
+            return out(cx);
+        };
+        let sv = Value::from_bits(cx.get(src as u32));
+        let fnv = Value::from_bits(cx.get(mapfn as u32));
+        let cv = Value::from_bits(cx.get(callee as u32));
+        let tv = Value::from_bits(cx.get(this_v as u32));
+        let r = if vm.static_builtin_is_intrinsic("Array", native::ARR_FROM, cv, tv) {
+            vm.array_from(tv, sv, fnv, Value::UNDEFINED)
+        } else if argc == 1 {
+            vm.call_value(cv, tv, &[sv])
+        } else {
+            vm.call_value(cv, tv, &[sv, fnv])
+        };
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `JumpFinally`: route a jump through active `finally` handlers (`d` target, `k` floor).
+    h_jump_finally,
+    b_jump_finally,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let ip = cx.ip();
+        let next = vm
+            .route_jump_through_finally(cx.d(), cx.k() as usize)
+            .unwrap_or(cx.d()) as usize;
+        let target = (vm.lite.loops.ops as *const Op).add(next);
+        if next < ip {
+            vm.maybe_gc();
+            if vm.heap.gc_requested()
+                || stack_ptr() < vm.lite.loops.stack_floor
+                || vm.lite.loops.fuel <= 1
+            {
+                return Done {
+                    next: target as usize | LEAVE | PAUSE,
+                    vm: cx.vm,
+                };
+            }
+            vm.lite.loops.fuel -= 1;
+        }
+        go(cx, target)
+    }
+);
+
+h!(
+    /// `ThisCheck`: fast no-op when `this_tdz` and `super_this` are empty or `a`
+    /// is non-heap; otherwise checks TDZ / substitutes `super()` result.
+    h_this_check,
+    |cx| {
+        let v = Value::from_bits(cx.get(cx.a()));
+        let vm = cx.vm();
+        if !v.is_heap() || (vm.this_tdz.is_empty() && vm.super_this.is_empty()) {
+            return go(cx, cx.after(1));
+        }
+        again!(cx, h_this_check_heavy)
+    }
+);
+
+heavy!(
+    #[inline(never)]
+    h_this_check_heavy,
+    b_this_check_heavy,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let v = Value::from_bits(cx.get(cx.a()));
+        if v.is_heap() {
+            let idx = v.heap_index();
+            if vm.this_tdz.contains(&idx) {
+                return raise(
+                    cx,
+                    Thrown::from_static(
+                        "ReferenceError: must call super constructor before accessing 'this' in a derived class constructor",
+                    ),
+                );
+            }
+            if let Some(&produced) = vm.super_this.get(&idx) {
+                cx.put(cx.a(), produced.bits());
+            }
+        }
+        go(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// Private `GetProp` (`obj.#field` / `obj.#method` / `obj.#getter`):
+    /// memoized direct field hit without touching JS, else `private_get_slow`.
+    h_get_prop_private,
+    b_get_prop_private,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let o = Value::from_bits(cx.get(cx.a()));
+        let name = cx.k() as u32;
+        let ctx = vm.frames[vm.frames.len() - 1].callee;
+        let site = super::values::private_site(cx.d(), name);
+        if let Some((brand, kind, _, pid)) = vm.private_memo_hit(ctx, site) {
+            if kind & 7 == 0 {
+                if let Some(v) = vm.private_field_get_id(o, brand, pid) {
+                    cx.put(cx.c(), v.bits());
+                    return go(cx, cx.after(1));
+                }
+            }
+        }
+        let key: &str = vm.func(cx.d() as usize).string_constants[name as usize].as_str();
+        match vm.private_get_slow(cx.d(), cx.ip(), name, o, key) {
+            Ok(Some(v)) => finish(cx, Ok(v)),
+            Ok(None) => {
+                let (cx, _) = settle(cx);
+                out(cx)
+            }
+            Err(e) => finish(cx, Err(e)),
+        }
+    }
+);
+
+heavy!(
+    /// Private `SetProp` (`obj.#field = v`, field initializer or compound write):
+    /// memoized direct field write, else `private_set_slow`.
+    h_set_prop_private,
+    b_set_prop_private,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let (o, v) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+        let name = cx.k() as u32;
+        let ctx = vm.frames[vm.frames.len() - 1].callee;
+        let site = super::values::private_site(cx.d(), name);
+        if let Some((brand, kind, _, pid)) = vm.private_memo_hit(ctx, site) {
+            if kind & 7 == 0 && vm.private_field_set_id(o, brand, pid, v, false) {
+                return go(cx, cx.after(1));
+            }
+        }
+        let key: &str = vm.func(cx.d() as usize).string_constants[name as usize].as_str();
+        match vm.private_set_slow(cx.d(), cx.ip(), name, o, key, v) {
+            Ok(true) => finish_unit(cx, Ok(())),
+            Ok(false) => {
+                let (cx, _) = settle(cx);
+                out(cx)
+            }
+            Err(e) => finish_unit(cx, Err(e)),
+        }
+    }
+);
+
+heavy!(
+    /// `SetPrivate` (strict `obj.#field = v` assignment): memoized direct field
+    /// write, else `private_set_strict`.
+    h_set_private,
+    b_set_private,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let (o, v) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+        let name = cx.k() as u32;
+        let ctx = vm.frames[vm.frames.len() - 1].callee;
+        let site = super::values::private_site(cx.d(), name);
+        if let Some((brand, kind, _, pid)) = vm.private_memo_hit(ctx, site) {
+            if kind & 7 == 0 && vm.private_field_set_id(o, brand, pid, v, false) {
+                return go(cx, cx.after(1));
+            }
+        }
+        let key: &str = vm.func(cx.d() as usize).string_constants[name as usize].as_str();
+        let r = vm.private_set_strict(cx.d(), cx.ip(), name, o, key, v);
+        finish_unit(cx, r)
     }
 );
 
@@ -2177,6 +3382,372 @@ heavy!(
 const METHOD_PUSH: u64 = 1;
 const METHOD_CHAR_CODE_AT: u64 = 2;
 const METHOD_POP: u64 = 3;
+const METHOD_CALL: u64 = 4;
+
+h!(
+    /// Light `s.charCodeAt(i)` handler for flat ASCII strings when
+    /// `%String.prototype%.charCodeAt` is pristine and diagnostics are off;
+    /// misses tail-call `h_call_method` with identical `Op` fields.
+    #[inline(never)]
+    h_char_code_at,
+    |cx| {
+        let (recv, arg) = (Value::from_bits(cx.get(cx.a())), cx.get(cx.b()));
+        if recv.is_heap() && is_int(arg) {
+            let vm = cx.vm();
+            if !vm.builtin_stats_enabled
+                && !crate::vm::prof::enabled()
+                && vm.str_memo_hit(super::builtins::STR_MEMO_CHAR_CODE_AT)
+            {
+                if let HeapObj::Str(s) = vm.heap.get(recv.heap_index()) {
+                    if s.is_ascii() {
+                        let i = arg as i32;
+                        let bytes = s.as_bytes();
+                        let out_bits = if i >= 0 && (i as usize) < bytes.len() {
+                            int(bytes[i as usize] as i32)
+                        } else {
+                            Value::num(f64::NAN).bits()
+                        };
+                        cx.put(cx.c(), out_bits);
+                        return go(cx, cx.after(1));
+                    }
+                }
+            }
+        }
+        again!(cx, h_call_method)
+    }
+);
+
+h!(
+    /// Light `s.toLowerCase()` no-op handler for already-lowercase flat ASCII
+    /// strings; any uppercase byte or non-ASCII string tail-calls `h_call_method`.
+    #[inline(never)]
+    h_str_to_lower,
+    |cx| {
+        let recv = Value::from_bits(cx.get(cx.a()));
+        if recv.is_heap() {
+            let vm = cx.vm();
+            if !vm.builtin_stats_enabled
+                && !crate::vm::prof::enabled()
+                && vm.str_memo_hit(super::builtins::STR_MEMO_TO_LOWER)
+            {
+                if let HeapObj::Str(s) = vm.heap.get(recv.heap_index()) {
+                    if s.is_ascii() && !s.as_bytes().iter().any(|b| b.is_ascii_uppercase()) {
+                        cx.put(cx.c(), recv.bits());
+                        return go(cx, cx.after(1));
+                    }
+                }
+            }
+        }
+        again!(cx, h_call_method)
+    }
+);
+
+h!(
+    /// Light `s.toUpperCase()` no-op handler for already-uppercase flat ASCII
+    /// strings; any lowercase byte or non-ASCII string tail-calls `h_call_method`.
+    #[inline(never)]
+    h_str_to_upper,
+    |cx| {
+        let recv = Value::from_bits(cx.get(cx.a()));
+        if recv.is_heap() {
+            let vm = cx.vm();
+            if !vm.builtin_stats_enabled
+                && !crate::vm::prof::enabled()
+                && vm.str_memo_hit(super::builtins::STR_MEMO_TO_UPPER)
+            {
+                if let HeapObj::Str(s) = vm.heap.get(recv.heap_index()) {
+                    if s.is_ascii() && !s.as_bytes().iter().any(|b| b.is_ascii_lowercase()) {
+                        cx.put(cx.c(), recv.bits());
+                        return go(cx, cx.after(1));
+                    }
+                }
+            }
+        }
+        again!(cx, h_call_method)
+    }
+);
+
+h!(
+    /// Light `IterCloseFinally` fast path: normal `for..of` completion has
+    /// `kind & 3 == 0` and is a pure no-op; abrupt completion tail-calls
+    /// `h_iter_close_finally_heavy`.
+    #[inline(never)]
+    h_iter_close_finally,
+    |cx| {
+        let k = cx.get(cx.b());
+        if is_int(k) && (k as i32 & 3) == 0 {
+            return go(cx, cx.after(1));
+        }
+        again!(cx, h_iter_close_finally_heavy)
+    }
+);
+
+heavy!(
+    #[inline(never)]
+    h_iter_close_finally_heavy,
+    b_iter_close_finally,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let it = Value::from_bits(cx.get(cx.a()));
+        match Value::from_bits(cx.get(cx.b())).as_int() & 3 {
+            1 => {
+                let r = vm.iterator_close(it);
+                finish_unit(cx, r)
+            }
+            2 => {
+                let _ = vm.iterator_close(it);
+                let (cx, _) = settle(cx);
+                after_alloc(cx, cx.after(1))
+            }
+            _ => go(cx, cx.after(1)),
+        }
+    }
+);
+
+heavy!(
+    /// `ArrayAppend` (`[a, ...b]` / spread element push): delegates to
+    /// `Vm::array_append_op` via `finish_unit` so loops building spread arrays
+    /// remain in the runner.
+    #[inline(never)]
+    h_array_append,
+    b_array_append,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let aidx = Value::from_bits(cx.get(cx.a())).heap_index();
+        let vv = Value::from_bits(cx.get(cx.b()));
+        let r = vm.array_append_op(aidx, vv, cx.d() != 0);
+        finish_unit(cx, r)
+    }
+);
+
+heavy!(
+    /// `ObjectSpread` (`{ ...src }`): copies own enumerable properties into
+    /// `target` via `Vm::object_spread` so loops constructing spread object
+    /// literals remain in the runner.
+    #[inline(never)]
+    h_object_spread,
+    b_object_spread,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let t = Value::from_bits(cx.get(cx.a()));
+        let s = Value::from_bits(cx.get(cx.b()));
+        let r = vm.object_spread(t, s);
+        finish_unit(cx, r)
+    }
+);
+
+heavy!(
+    /// `InitDataProp`: `CreateDataProperty` on a fresh object literal (`a` obj,
+    /// `b` val, `d` func_id, `k` name index).
+    #[inline(never)]
+    h_init_data_prop,
+    b_init_data_prop,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let o = Value::from_bits(cx.get(cx.a()));
+        let v = Value::from_bits(cx.get(cx.b()));
+        let key: &str = match vm.func(cx.d() as usize).string_constants.get(cx.k() as usize) {
+            Some(s) => s.as_str(),
+            None => return raise(cx, Thrown::from_static("InternalError: invalid static property name")),
+        };
+        if o.is_heap() {
+            let oi = o.heap_index();
+            if matches!(vm.heap.get(oi), HeapObj::Object(_)) {
+                vm.init_data_prop_static_object(oi, key, v);
+                return after_alloc(cx, cx.after(1));
+            }
+            let k = key.to_string();
+            let r = vm.set_prop(o, &k, v, false).map(|_| ());
+            return finish_unit(cx, r);
+        }
+        go(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// `TypeOf`: `c = typeof a`.
+    #[inline(never)]
+    h_typeof,
+    b_typeof,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let v = vm.typeof_value(Value::from_bits(cx.get(cx.a())));
+        cx.put(cx.c(), v.bits());
+        after_alloc(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// `LoadClassValue`: inner class-name binding (`d` class_id -> `c` dst).
+    #[inline(never)]
+    h_load_class_value,
+    b_load_class_value,
+    |cx, go, out| {
+        let vm = cx.vm();
+        match vm.class_value_for(cx.d()) {
+            Some(v) => {
+                let v = match vm.heap.get(v.heap_index()) {
+                    HeapObj::Class(c) => match &c.dec {
+                        Some(d) if d.replacement.is_heap() => d.replacement,
+                        _ => v,
+                    },
+                    _ => v,
+                };
+                cx.put(cx.c(), v.bits());
+                go(cx, cx.after(1))
+            }
+            None => raise(
+                cx,
+                Thrown::from_static("ReferenceError: class binding accessed before initialization"),
+            ),
+        }
+    }
+);
+
+heavy!(
+    /// `ForInKeys`: runs the three observation-free `for..in` loop reducers
+    /// first (matching `dispatch_cold.rs`), then builds the `for..in` key list.
+    #[inline(never)]
+    h_for_in_keys,
+    b_for_in_keys,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let func_id = cx.d();
+        let ip = cx.ip();
+        if let Some(exit) = vm
+            .try_sparse_forin_fold_reduce(func_id, ip)
+            .or_else(|| vm.try_forin_count_reduce(func_id, ip))
+            .or_else(|| vm.try_forin_sum_reduce(func_id, ip))
+        {
+            return after_alloc(cx, (vm.lite.loops.ops as *const Op).add(exit));
+        }
+        let o = Value::from_bits(cx.get(cx.a()));
+        let r = if o.is_nullish() {
+            Ok(Value::heap(vm.heap.alloc(HeapObj::Array(Vec::new()))))
+        } else {
+            vm.to_object(o).and_then(|obj| vm.for_in_keys(obj))
+        };
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `CallWithThisSpread`: `c = a.call(b, ...d)`.
+    #[inline(never)]
+    h_call_this_spread,
+    b_call_this_spread,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let callee_v = Value::from_bits(cx.get(cx.a()));
+        let this_v = Value::from_bits(cx.get(cx.b()));
+        let args_v = Value::from_bits(cx.get(cx.d()));
+        let arg_vec = vm.array_snapshot(args_v.heap_index());
+        let r = vm.call_value(callee_v, this_v, &arg_vec);
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `ObjectRest`: `{ a, b, ...rest } = src` (`a` src, `c` dst, `d` func_id,
+    /// `k` `exclude_start | (exclude_count << 32)`).
+    #[inline(never)]
+    h_object_rest,
+    b_object_rest,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let k = cx.k();
+        let r = vm.object_rest_value(cx.frame_base(), cx.d(), cx.a() as u16, k as u32, (k >> 32) as u32);
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `CallMethodComputed`: `c = a[b](args)` (`d` arg_base, `k` argc).
+    /// Probes `keyed_memo_get` directly for plain objects before falling back to
+    /// `Vm::loop_call_method_computed`.
+    #[inline(never)]
+    h_call_method_computed,
+    b_call_method_computed,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let recv = Value::from_bits(cx.get(cx.a()));
+        let key = Value::from_bits(cx.get(cx.b()));
+        let ip = cx.ip();
+        let (base, arg_base, argc) = (cx.frame_base(), cx.d() as u16, cx.k() as u16);
+        if recv.is_heap()
+            && key.is_heap()
+            && matches!(vm.heap.get(recv.heap_index()), HeapObj::Object(_))
+        {
+            if let Some(method) = vm.keyed_memo_get(recv.heap_index(), key.heap_index()) {
+                if let Some((fid, closure)) = vm.ic_plain_fn(method) {
+                    if let Some(v) = vm.leaf_call(fid, closure, recv, true, base, arg_base, argc) {
+                        cx.put(cx.c(), v.bits());
+                        return go(cx, cx.after(1));
+                    }
+                    let desc = vm.loop_lean_desc(fid);
+                    if let Some(first) = vm.loop_enter(
+                        fid,
+                        closure,
+                        desc,
+                        Some(recv),
+                        base,
+                        arg_base,
+                        argc,
+                        cx.c() as u16,
+                        ip + 1,
+                        method,
+                    ) {
+                        return go(cx, first);
+                    }
+                } else if method.is_heap() {
+                    if let HeapObj::Native(id) = *vm.heap.get(method.heap_index()) {
+                        let r = if vm.realm_global_objs.is_empty() && vm.realm_fns.is_empty() {
+                            vm.call_native_regs(id, recv, base, arg_base, argc)
+                        } else {
+                            vm.call_value_regs(method, recv, base, arg_base, argc)
+                        };
+                        return finish(cx, r);
+                    }
+                }
+            }
+        }
+        match vm.loop_call_method_computed(recv, key, base, arg_base, argc) {
+            Ok(LoopMethodRes::Value(v)) => finish(cx, Ok(v)),
+            Ok(LoopMethodRes::CallSettled(fid, closure, callee)) => {
+                let (cx, on) = settle(cx);
+                let base = cx.frame_base();
+                let this_ok = vm.is_object_value(recv) || vm.func(fid as usize).is_strict;
+                if on {
+                    if let Some(v) = vm.leaf_call(fid, closure, recv, this_ok, base, arg_base, argc) {
+                        cx.put(cx.c(), v.bits());
+                        return go(cx, cx.after(1));
+                    }
+                    if this_ok {
+                        let desc = vm.loop_lean_desc(fid);
+                        if let Some(first) = vm.loop_enter(
+                            fid,
+                            closure,
+                            desc,
+                            Some(recv),
+                            base,
+                            arg_base,
+                            argc,
+                            cx.c() as u16,
+                            ip + 1,
+                            callee,
+                        ) {
+                            return go(cx, first);
+                        }
+                    }
+                }
+                let r = vm.call_value_regs(callee, recv, base, arg_base, argc);
+                finish(cx, r)
+            }
+            Ok(LoopMethodRes::Call(_, _, _)) | Ok(LoopMethodRes::None) => out(cx),
+            Err(e) => finish(cx, Err(e)),
+        }
+    }
+);
 
 heavy!(
     /// `CallMethod`: `c = a.<name>(args)` by the dispatch arm's steps. An
@@ -2196,14 +3767,33 @@ heavy!(
         let vm = cx.vm();
         let recv = Value::from_bits(cx.get(cx.a()));
         let ip = cx.ip();
-        let at = &*(vm.lite.loops.code as *const Instr).add(ip);
-        let Instr::CallMethod { name, argc, .. } = *at else { return out(cx) };
         let (base, arg_base) = (cx.frame_base(), cx.b() as u16);
+        let argc = (cx.k() >> 16) as u16;
+        let which = cx.k() & 0xFFFF;
+        let mut at_opt: Option<&Instr> = None;
         let v = if !recv.is_heap() {
             None
         } else {
+            // Fast mirror-keyed lookup for ordinary objects and class
+            // instances (1-way through 8-way polymorphic sites hit in one
+            // probe without loading `Heap::objs[idx]` or `code[ip]`).
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            if let Some((fid, closure, callee, desc)) = vm.loop_method_hit(cx.d(), ip, recv) {
+                if let Some(v) = vm.leaf_call(fid, closure, recv, true, base, arg_base, argc) {
+                    cx.put(cx.c(), v.bits());
+                    return go(cx, cx.after(1));
+                }
+                let dst = cx.c() as u16;
+                return match vm.loop_enter(fid, closure, desc, Some(recv), base, arg_base, argc, dst, ip + 1, callee) {
+                    Some(first) => go(cx, first),
+                    None => out(cx),
+                };
+            }
+            let at = &*(vm.lite.loops.code as *const Instr).add(ip);
+            let Instr::CallMethod { name, .. } = *at else { return out(cx) };
+            at_opt = Some(at);
             match vm.heap.get(recv.heap_index()) {
-                HeapObj::Object(_) => {
+                HeapObj::Object(_) => 'obj_miss: {
                     // The lite loop's entry (the one layout a site
                     // usually has), then every other layout the site has
                     // seen (`Vm::loop_method_other`).
@@ -2212,15 +3802,14 @@ heavy!(
                         None => vm.loop_method_other(at, cx.d(), ip, recv, name),
                     };
                     let Some((fid, closure, callee, desc)) = hit else {
-                        // An own native method (`Reflect.get(t, k)`).
+                        // An own native method (`Reflect.get(t, k)`), else fall
+                        // through to `loop_method_builtin` for generic resolution.
                         let key: &str = vm.func(cx.d() as usize).string_constants[name as usize].as_str();
-                        return match vm.ic_call_native(cx.d(), ip, recv, key) {
-                            Some(id) => {
-                                let r = vm.with_argv(base, arg_base, argc, |vm, argv| vm.call_native(id, recv, argv));
-                                finish(cx, r)
-                            }
-                            None => out(cx),
-                        };
+                        if let Some(id) = vm.ic_call_native(cx.d(), ip, recv, key) {
+                            let r = vm.with_argv(base, arg_base, argc, |vm, argv| vm.call_native(id, recv, argv));
+                            return finish(cx, r);
+                        }
+                        break 'obj_miss None;
                     };
                     match vm.leaf_call(fid, closure, recv, true, base, arg_base, argc) {
                         Some(v) => Some(v),
@@ -2233,20 +3822,48 @@ heavy!(
                         }
                     }
                 }
-                HeapObj::Array(_) if cx.k() == METHOD_PUSH => {
+                HeapObj::Func(_) | HeapObj::Closure { .. } | HeapObj::Native(_)
+                    if which == METHOD_CALL
+                        && vm.realm_global_objs.is_empty()
+                        && vm.realm_fns.is_empty()
+                        && vm.fn_call_apply_pristine(recv, "call") =>
+                {
+                    let (t, at, n) = if argc == 0 {
+                        (Value::UNDEFINED, arg_base, 0)
+                    } else {
+                        (Value::from_bits(cx.get(arg_base as u32)), arg_base + 1, argc - 1)
+                    };
+                    if let Some((fid, closure, desc)) = vm.loop_resolve_callee(recv) {
+                        let this_ok = vm.is_object_value(t) || vm.func(fid as usize).is_strict;
+                        if let Some(v) = vm.leaf_call(fid, closure, t, this_ok, base, at, n) {
+                            cx.put(cx.c(), v.bits());
+                            return go(cx, cx.after(1));
+                        }
+                        if !this_ok {
+                            return out(cx);
+                        }
+                        return match vm.loop_enter(fid, closure, desc, Some(t), base, at, n, cx.c() as u16, ip + 1, recv) {
+                            Some(first) => go(cx, first),
+                            None => out(cx),
+                        };
+                    }
+                    if let HeapObj::Native(tid) = *vm.heap.get(recv.heap_index()) {
+                        let r = vm.call_native_regs(tid, t, base, at, n);
+                        return finish(cx, r);
+                    }
+                    return out(cx);
+                }
+                HeapObj::Array(_) if which == METHOD_PUSH => {
                     vm.interp_array_push_fast(recv, Value::from_bits(cx.get(cx.b())))
                 }
-                HeapObj::Array(_) if cx.k() == METHOD_POP => vm.interp_array_pop_fast(recv),
-                HeapObj::Str(_) if cx.k() == METHOD_CHAR_CODE_AT => {
+                HeapObj::Array(_) if which == METHOD_POP => vm.interp_array_pop_fast(recv),
+                HeapObj::Str(_) if which == METHOD_CHAR_CODE_AT => {
                     vm.interp_char_code_at_fast(recv, Value::from_bits(cx.get(cx.b())))
                 }
-                // A Map's or WeakMap's `get`, `set`, `has` and `delete` by
-                // the dispatch arm's lane, reached from here rather than
-                // through `Vm::loop_method_builtin`: nothing in it runs
-                // program code, so the registers stand and only a collection
-                // can be due (a `set` that grew the map). What the lane
-                // declines goes on to the builtin dispatcher as before.
-                HeapObj::Map { .. } | HeapObj::WeakMap { .. } if argc == 1 || argc == 2 => {
+                // A Map's, WeakMap's, or Set's direct fast lane (`get`/`set`/`has`/`add`/`delete`):
+                // nothing in it runs program code, so the registers stand and
+                // only a collection can be due (a `set`/`add` that grew it).
+                HeapObj::Map { .. } | HeapObj::WeakMap { .. } | HeapObj::Set(_) if argc == 1 || argc == 2 => {
                     let key: &str = vm.func(cx.d() as usize).string_constants[name as usize].as_str();
                     match vm.interp_map_method_fast(recv, key, base, arg_base, argc) {
                         Ok(Some(v)) => {
@@ -2265,22 +3882,63 @@ heavy!(
                 cx.put(cx.c(), v.bits());
                 go(cx, cx.after(1))
             }
-            None => match vm.loop_method_builtin(cx.d(), ip, recv, name, base, arg_base, argc) {
-                Ok(None) => {
-                    let (cx, _) = settle(cx);
-                    out(cx)
+            None => {
+                let at = match at_opt {
+                    Some(at) => at,
+                    None => &*(vm.lite.loops.code as *const Instr).add(ip),
+                };
+                let Instr::CallMethod { name, .. } = *at else { return out(cx) };
+                match vm.loop_method_builtin(cx.d(), ip, recv, name, base, arg_base, argc) {
+                    Ok(LoopMethodRes::None) => {
+                        let (cx, _) = settle(cx);
+                        out(cx)
+                    }
+                    Ok(LoopMethodRes::Value(v)) => finish(cx, Ok(v)),
+                    Ok(LoopMethodRes::Call(fid, closure, callee)) => {
+                        let this_ok = vm.is_object_value(recv) || vm.func(fid as usize).is_strict;
+                        if let Some(v) = vm.leaf_call(fid, closure, recv, this_ok, base, arg_base, argc) {
+                            cx.put(cx.c(), v.bits());
+                            return go(cx, cx.after(1));
+                        }
+                        if !this_ok {
+                            return out(cx);
+                        }
+                        let desc = vm.loop_lean_desc(fid);
+                        match vm.loop_enter(fid, closure, desc, Some(recv), base, arg_base, argc, cx.c() as u16, ip + 1, callee) {
+                            Some(first) => go(cx, first),
+                            None => out(cx),
+                        }
+                    }
+                    Ok(LoopMethodRes::CallSettled(fid, closure, callee)) => {
+                        let (cx, on) = settle(cx);
+                        let base = cx.frame_base();
+                        let this_ok = vm.is_object_value(recv) || vm.func(fid as usize).is_strict;
+                        if on {
+                            if let Some(v) = vm.leaf_call(fid, closure, recv, this_ok, base, arg_base, argc) {
+                                cx.put(cx.c(), v.bits());
+                                return go(cx, cx.after(1));
+                            }
+                            if this_ok {
+                                let desc = vm.loop_lean_desc(fid);
+                                if let Some(first) = vm.loop_enter(fid, closure, desc, Some(recv), base, arg_base, argc, cx.c() as u16, ip + 1, callee) {
+                                    return go(cx, first);
+                                }
+                            }
+                        }
+                        let r = vm.call_value_regs(callee, recv, base, arg_base, argc);
+                        finish(cx, r)
+                    }
+                    Err(e) => finish(cx, Err(e)),
                 }
-                Ok(Some(v)) => finish(cx, Ok(v)),
-                Err(e) => finish(cx, Err(e)),
-            },
+            }
         }
     }
 );
 
 heavy!(
-    /// `Call`: `c = a(args)` when the callee is a plain function: a leaf
-    /// run without a frame, any other in a frame the runner pushes and goes
-    /// on in (`b` the first argument's register, `d` the function, `k` the
+    /// `Call`: `c = a(args)` when the callee is a plain function (leaf or
+    /// runner-pushed frame) or a direct native/bound/native-closure callee
+    /// (`b` the first argument's register, `d` the function, `k` the
     /// argument count).
     h_call,
     b_call,
@@ -2288,13 +3946,78 @@ heavy!(
         let vm = cx.vm();
         let callee = Value::from_bits(cx.get(cx.a()));
         let ip = cx.ip();
-        let Some((fid, closure, desc)) = vm.loop_resolve(cx.d(), ip, callee) else { return out(cx) };
         let (base, arg_base, argc) = (cx.frame_base(), cx.b() as u16, cx.k() as u16);
-        if let Some(v) = vm.leaf_call(fid, closure, Value::UNDEFINED, false, base, arg_base, argc) {
-            cx.put(cx.c(), v.bits());
-            return go(cx, cx.after(1));
+        if let Some((fid, closure, desc)) = vm.loop_resolve(cx.d(), ip, callee) {
+            if let Some(v) = vm.leaf_call(fid, closure, Value::UNDEFINED, false, base, arg_base, argc) {
+                cx.put(cx.c(), v.bits());
+                return go(cx, cx.after(1));
+            }
+            return match vm.loop_enter(fid, closure, desc, None, base, arg_base, argc, cx.c() as u16, ip + 1, callee) {
+                Some(first) => go(cx, first),
+                None => out(cx),
+            };
         }
-        match vm.loop_enter(fid, closure, desc, None, base, arg_base, argc, cx.c() as u16, ip + 1, callee) {
+        if callee.is_heap() {
+            let cidx = callee.heap_index();
+            let native_id = match vm.heap.get(cidx) {
+                HeapObj::Native(id) => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = native_id {
+                let r = if vm.realm_global_objs.is_empty() && vm.realm_fns.is_empty() {
+                    vm.call_native_regs(id, Value::UNDEFINED, base, arg_base, argc)
+                } else {
+                    vm.call_value_regs(callee, Value::UNDEFINED, base, arg_base, argc)
+                };
+                return finish(cx, r);
+            }
+            let via_call_value = matches!(
+                vm.heap.get(cidx),
+                HeapObj::Bound { .. }
+                    | HeapObj::NativeClosure { .. }
+                    | HeapObj::Proxy { .. }
+                    | HeapObj::Wrapped { .. }
+                    | HeapObj::CombinatorResolver { .. }
+            ) || matches!(vm.heap.get(cidx), HeapObj::Object(m) if m.is_ctor)
+                || (vm.fn_proto != 0 && cidx == vm.fn_proto);
+            if via_call_value {
+                let r = vm.call_value_regs(callee, Value::UNDEFINED, base, arg_base, argc);
+                return finish(cx, r);
+            }
+        }
+        out(cx)
+    }
+);
+
+heavy!(
+    /// `TailCall`: proper tail call (`a` callee, `b` arg_base, `d` caller
+    /// func_id, `k` argc). Runs a leaf callee framelessly and returns to the
+    /// caller when inside a runner-pushed frame, or reuses the current frame
+    /// in place via `loop_tail_enter` (including the entry frame when it has
+    /// no active exception handlers).
+    h_tail_call,
+    b_tail_call,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let top = vm.frames.len() - 1;
+        if !vm.frames[top].handlers.is_empty() {
+            return out(cx);
+        }
+        let callee = Value::from_bits(cx.get(cx.a()));
+        let ip = cx.ip();
+        let Some((fid, closure, desc)) = vm.loop_resolve(cx.d(), ip, callee) else {
+            return out(cx);
+        };
+        let (base, arg_base, argc) = (cx.frame_base(), cx.b() as u16, cx.k() as u16);
+        if vm.loop_returns()
+            && !vm.frames[top].construct_this
+            && vm.frames[top].handlers.capacity() == 0
+        {
+            if let Some(v) = vm.leaf_call(fid, closure, Value::UNDEFINED, false, base, arg_base, argc) {
+                return go(cx, vm.loop_return_now(v));
+            }
+        }
+        match vm.loop_tail_enter(fid, closure, desc, base, arg_base, argc, callee) {
             Some(first) => go(cx, first),
             None => out(cx),
         }
@@ -2303,15 +4026,11 @@ heavy!(
 
 heavy!(
     /// `New`: `c = new a(…)` (`b` the first argument's register, `d` the
-    /// count) by the dispatch arm's first ways: a constructor whose body
-    /// only stores, whose finished instance is made at once
-    /// (`Vm::new_stored`); a plain constructor function, and a base class
-    /// with a constructor of its own and no field initializer, whose
-    /// instance is made as the arm makes it and whose constructor's frame
-    /// the runner pushes, its return handing back the instance
-    /// (`Frame::construct_this`). Anything else (a class with fields or a
-    /// parent, a native, a bound function, a frame the lean push declines)
-    /// is the arm's.
+    /// count) by the dispatch arm's ways: a store-only constructor
+    /// (`Vm::new_stored`); a plain constructor function or fieldless base
+    /// class pushed directly inside the runner; otherwise `Vm::construct` via
+    /// `finish` (derived classes, classes with fields, built-in constructors)
+    /// so enclosing parser/DOM loops stay in the runner.
     h_new,
     b_new,
     |cx, go, out| {
@@ -2324,33 +4043,48 @@ heavy!(
             cx.put(cx.c(), v.bits());
             return after_alloc(cx, cx.after(1));
         }
-        let (fid, closure, obj, callee) = match vm.flat_new_instance(cv) {
-            Some((fid, closure, obj)) => (fid, closure, obj, cv),
-            None => {
-                let Some(target) = vm.flat_new_class_target(cv) else { return out(cx) };
-                if !vm.loop_class_fieldless(cv) {
-                    return out(cx);
-                }
-                // No field initializer: the making runs no code.
-                match vm.flat_new_class_make(cv, target) {
-                    Ok(made) => made,
+        let flat = match vm.flat_new_instance(cv) {
+            Some((fid, closure, obj)) => Some((fid, closure, obj, cv)),
+            None => match vm.flat_new_class_target(cv) {
+                Some(target) if vm.loop_class_fieldless(cv) => match vm.flat_new_class_make(cv, target) {
+                    Ok(made) => Some(made),
                     Err(_) => return out(cx),
-                }
-            }
+                },
+                _ => None,
+            },
         };
-        let desc = vm.lean_call_desc(fid);
-        vm.pending_new_target = cv;
-        match vm.loop_enter(fid, closure, desc, Some(obj), base, arg_base, argc, cx.c() as u16, cx.ip() + 1, callee) {
-            Some(first) => {
-                let n = vm.frames.len();
-                vm.frames[n - 1].construct_this = true;
-                go(cx, first)
-            }
-            None => {
-                vm.pending_new_target = Value::UNDEFINED;
-                out(cx)
-            }
+        if let Some((fid, closure, obj, callee)) = flat {
+            let desc = vm.loop_lean_desc(fid);
+            vm.pending_new_target = cv;
+            return match vm.loop_enter(fid, closure, desc, Some(obj), base, arg_base, argc, cx.c() as u16, cx.ip() + 1, callee) {
+                Some(first) => {
+                    let n = vm.frames.len();
+                    vm.frames[n - 1].construct_this = true;
+                    go(cx, first)
+                }
+                None => {
+                    vm.pending_new_target = Value::UNDEFINED;
+                    out(cx)
+                }
+            };
         }
+        let ip = cx.ip();
+        let n = argc as usize;
+        let r = if n <= 8 {
+            let mut small = [Value::UNDEFINED; 8];
+            for (k, slot) in small[..n].iter_mut().enumerate() {
+                *slot = Value::from_bits(cx.get(arg_base as u32 + k as u32));
+            }
+            vm.sync_top_ip(ip);
+            vm.construct(cv, &small[..n])
+        } else {
+            let args: Vec<Value> = (0..argc)
+                .map(|k| Value::from_bits(cx.get(arg_base as u32 + k as u32)))
+                .collect();
+            vm.sync_top_ip(ip);
+            vm.construct(cv, &args)
+        };
+        finish(cx, r)
     }
 );
 
@@ -2408,6 +4142,38 @@ heavy!(
         let (callee, this_val) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
         let (base, arg_base, argc) = (cx.frame_base(), cx.d() as u16, cx.k() as u16);
         let Some((fid, closure)) = vm.ic_plain_fn(callee) else {
+            // `fn.call(thisArg, ...)` on a plain function, closure, or native.
+            if callee.is_heap()
+                && vm.realm_global_objs.is_empty()
+                && vm.realm_fns.is_empty()
+                && matches!(vm.heap.get(callee.heap_index()), HeapObj::Native(id) if *id == native::FN_CALL)
+            {
+                let (t, at, n) = if argc == 0 {
+                    (Value::UNDEFINED, arg_base, 0)
+                } else {
+                    (Value::from_bits(cx.get(arg_base as u32)), arg_base + 1, argc - 1)
+                };
+                if let Some((fid, closure, desc)) = vm.loop_resolve_callee(this_val) {
+                    let this_ok = vm.is_object_value(t) || vm.func(fid as usize).is_strict;
+                    if let Some(v) = vm.leaf_call(fid, closure, t, this_ok, base, at, n) {
+                        cx.put(cx.c(), v.bits());
+                        return go(cx, cx.after(1));
+                    }
+                    if !this_ok {
+                        return out(cx);
+                    }
+                    return match vm.loop_enter(fid, closure, desc, Some(t), base, at, n, cx.c() as u16, cx.ip() + 1, this_val) {
+                        Some(first) => go(cx, first),
+                        None => out(cx),
+                    };
+                }
+                if this_val.is_heap() {
+                    if let HeapObj::Native(tid) = *vm.heap.get(this_val.heap_index()) {
+                        let r = vm.call_native_regs(tid, t, base, at, n);
+                        return finish(cx, r);
+                    }
+                }
+            }
             let name = (cx.k() >> 32) as u32;
             // The two leaves first: nothing of theirs runs code.
             if let Some(v) = vm.captured_leaf_call(this_val, callee, base, arg_base, argc) {
@@ -2415,15 +4181,19 @@ heavy!(
                 return go(cx, cx.after(1));
             }
             return match vm.loop_call_this_native(vm.lite.loops.func, name, callee, this_val, base, arg_base, argc) {
-                Ok(None) => {
+                Ok(LoopNativeRes::None) => {
                     let (cx, _) = settle(cx);
                     out(cx)
                 }
-                Ok(Some(v)) => finish(cx, Ok(v)),
+                Ok(LoopNativeRes::Pure(v)) => {
+                    cx.put(cx.c(), v.bits());
+                    after_alloc(cx, cx.after(1))
+                }
+                Ok(LoopNativeRes::Full(v)) => finish(cx, Ok(v)),
                 Err(e) => finish(cx, Err(e)),
             };
         };
-        let this_ok = vm.func(fid as usize).is_strict || vm.is_object_value(this_val);
+        let this_ok = vm.is_object_value(this_val) || vm.func(fid as usize).is_strict;
         if let Some(v) = vm.leaf_call(fid, closure, this_val, this_ok, base, arg_base, argc) {
             cx.put(cx.c(), v.bits());
             return go(cx, cx.after(1));
@@ -2431,7 +4201,7 @@ heavy!(
         if !this_ok {
             return out(cx);
         }
-        let desc = vm.lean_call_desc(fid);
+        let desc = vm.loop_lean_desc(fid);
         match vm.loop_enter(fid, closure, desc, Some(this_val), base, arg_base, argc, cx.c() as u16, cx.ip() + 1, callee) {
             Some(first) => go(cx, first),
             None => out(cx),
@@ -2452,10 +4222,11 @@ heavy!(
 );
 
 /// Fill the running frame's relocation-safe upvalue cache on first access:
-/// - `1..=2` inline captures pack into `upv_tag` (`bit 63 | c0 | (c1 << 32)`)
-///   with `upv = 0` (zero memory load on reads, zero pointer into `Heap::objs`).
-/// - `>= 3` heap captures store `(Vec::as_ptr(), len)` (stable across `Heap::objs`
-///   growth).
+/// - `1..=3` inline captures pack into `upv_tag` (`bit 63 | (n << 32) | c0`)
+///   and `upv` (`c1 | (c2 << 32)`) — zero memory load on reads, zero pointer
+///   into `Heap::objs`, works for all 3 `Upvals::Inline` slots.
+/// - `>= 4` heap captures store `(Vec::as_ptr(), len)` (stable across
+///   `Heap::objs` growth).
 #[cold]
 #[inline(never)]
 unsafe fn upval_list(vm: *mut c_void) -> bool {
@@ -2470,12 +4241,13 @@ unsafe fn upval_list(vm: *mut c_void) -> bool {
             ..
         } => {
             let n = *len as usize;
-            if n == 0 || (n == 2 && slots[1] >= 0x8000_0000) {
+            if n == 0 || n > crate::heap::INLINE_UPVALS_CAP {
                 return false;
             }
-            let c1 = if n == 2 { slots[1] as u64 } else { 0 };
-            vm.lite.loops.upv = 0;
-            vm.lite.loops.upv_tag = (1u64 << 63) | (slots[0] as u64) | (c1 << 32);
+            let c1 = if n >= 2 { slots[1] as usize } else { 0 };
+            let c2 = if n >= 3 { slots[2] as usize } else { 0 };
+            vm.lite.loops.upv = c1 | (c2 << 32);
+            vm.lite.loops.upv_tag = (1u64 << 63) | ((n as u64) << 32) | (slots[0] as u64);
             true
         }
         HeapObj::Closure {
@@ -2512,16 +4284,14 @@ unsafe fn upval(cx: Cx, idx: u32) -> Option<(u32, Value)> {
     let t = &vm.lite.loops;
     let tag = t.upv_tag;
     let cell = if tag & (1u64 << 63) != 0 {
-        if idx == 0 {
-            tag as u32
-        } else if idx == 1 {
-            let c1 = ((tag >> 32) & 0x7FFF_FFFF) as u32;
-            if c1 == 0 {
-                return None;
-            }
-            c1
-        } else {
+        let n = ((tag >> 32) & 0x3) as u32;
+        if idx >= n {
             return None;
+        }
+        match idx {
+            0 => tag as u32,
+            1 => t.upv as u32,
+            _ => (t.upv >> 32) as u32,
         }
     } else if tag & (1u64 << 62) != 0 {
         let n = (tag & 0xFFFF_FFFF) as u32;
@@ -2786,15 +4556,83 @@ heavy!(
 
 h!(
     /// `EndFinally` after a `finally` entered in the ordinary course (its
-    /// kind register `a` holds 0): on. Any other completion is the dispatch
-    /// arm's to resume.
+    /// kind register `a` holds 0): on. Any abrupt completion tail-calls
+    /// `h_end_finally_heavy` (`b` is `val_reg`).
     h_end_finally,
     |cx| {
         let kind = cx.get(cx.a());
-        if !is_int(kind) || kind as u32 & 3 != 0 {
+        if is_int(kind) && (kind as u32 & 3) == 0 {
+            return go(cx, cx.after(1));
+        }
+        again!(cx, h_end_finally_heavy)
+    }
+);
+
+heavy!(
+    #[inline(never)]
+    h_end_finally_heavy,
+    b_end_finally,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let kind = cx.get(cx.a());
+        if !is_int(kind) {
             return out(cx);
         }
-        go(cx, cx.after(1))
+        let raw = kind as i32;
+        match raw & 3 {
+            1 => {
+                let v = Value::from_bits(cx.get(cx.b()));
+                let top = vm.frames.len() - 1;
+                if vm.frames[top]
+                    .handlers
+                    .iter()
+                    .any(|h| matches!(h, crate::heap::Handler::Finally { .. }))
+                {
+                    let target = vm.route_through_finally(1, v).unwrap() as usize;
+                    return go(cx, (vm.lite.loops.ops as *const Op).add(target));
+                }
+                let n = vm.frames.len();
+                if n > vm.lite.loops.floor
+                    && matches!(vm.lite.loops.fns.get(vm.frames[n - 2].func as usize), Some(Some(_)))
+                {
+                    vm.frames[top].handlers.clear();
+                    return go(cx, vm.loop_return_now(v));
+                }
+                out(cx)
+            }
+            2 => {
+                let v = Value::from_bits(cx.get(cx.b()));
+                let top = vm.frames.len() - 1;
+                vm.frames[top].ip = cx.ip();
+                vm.pending_throw = Some(v);
+                let msg = vm.throw_message(v);
+                raise(cx, Thrown(msg))
+            }
+            3 => {
+                let jump_target = Value::from_bits(cx.get(cx.b())).as_int() as u32;
+                let floor = (raw >> 2) as usize;
+                let ip = cx.ip();
+                let next = vm
+                    .route_jump_through_finally(jump_target, floor)
+                    .unwrap_or(jump_target) as usize;
+                let target = (vm.lite.loops.ops as *const Op).add(next);
+                if next < ip {
+                    vm.maybe_gc();
+                    if vm.heap.gc_requested()
+                        || stack_ptr() < vm.lite.loops.stack_floor
+                        || vm.lite.loops.fuel <= 1
+                    {
+                        return Done {
+                            next: target as usize | LEAVE | PAUSE,
+                            vm: cx.vm,
+                        };
+                    }
+                    vm.lite.loops.fuel -= 1;
+                }
+                go(cx, target)
+            }
+            _ => go(cx, cx.after(1)),
+        }
     }
 );
 
@@ -2938,11 +4776,282 @@ heavy!(
     }
 );
 
+h!(
+    /// `ToConcatKey`: `c = a` for primitives and strings (no user code);
+    /// non-string heap values (which run `ToPrimitive`) leave to dispatch.
+    h_to_concat_key,
+    |cx| {
+        let v = Value::from_bits(cx.get(cx.a()));
+        if !v.is_heap() || cx.vm().heap.is_str_like(v.heap_index()) {
+            cx.put(cx.c(), v.bits());
+            return go(cx, cx.after(1));
+        }
+        out(cx)
+    }
+);
+
+heavy!(
+    /// `GetIndexConcat`: `c = a[<const d> + b]`.
+    h_get_index_concat,
+    b_get_index_concat,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let (o, k) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+        let name = cx.d();
+        let fid = vm.lite.loops.func;
+        if let Some(v) = vm.try_get_index_concat_fast(o, name, k, fid) {
+            cx.put(cx.c(), v.bits());
+            return go(cx, cx.after(1));
+        }
+        finish(cx, vm.get_index_concat(o, name, k, fid))
+    }
+);
+
+heavy!(
+    /// `SetIndexConcat`: `a[<const d> + b] = c`.
+    h_set_index_concat,
+    b_set_index_concat,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let (o, k, v) = (
+            Value::from_bits(cx.get(cx.a())),
+            Value::from_bits(cx.get(cx.b())),
+            Value::from_bits(cx.get(cx.c())),
+        );
+        let name = cx.d();
+        let fid = vm.lite.loops.func;
+        if vm.try_set_index_concat_fast(o, name, k, v, fid) {
+            return go(cx, cx.after(1));
+        }
+        let strict = vm.func(fid as usize).is_strict;
+        finish_unit(cx, vm.set_index_concat(o, name, k, v, strict, fid))
+    }
+);
+
+heavy!(
+    /// `DeleteIndexConcat`: `c = delete a[<const d> + b]` (`k != 0`: strict).
+    h_delete_index_concat,
+    b_delete_index_concat,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let (o, k) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+        let fid = vm.lite.loops.func;
+        finish(cx, vm.delete_index_concat(o, cx.d(), k, cx.k() != 0, fid))
+    }
+);
+
+heavy!(
+    /// `DeleteIndex`: `c = delete a[b]` (`k != 0`: strict).
+    h_delete_index,
+    b_delete_index,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let (o, k) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+        let strict = cx.k() != 0;
+        let r = (|| {
+            let ks = vm.to_property_key(k)?;
+            vm.require_object_coercible(o)?;
+            let r = vm.delete_property(o, &ks)?;
+            if strict && r == Value::bool(false) {
+                return Err(Thrown::join3("TypeError: Cannot delete property '", &ks, "'"));
+            }
+            Ok(r)
+        })();
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `DeleteProp`: `c = delete a.<const d>` (`k != 0`: strict).
+    h_delete_prop,
+    b_delete_prop,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let o = Value::from_bits(cx.get(cx.a()));
+        let strict = cx.k() != 0;
+        let fid = vm.lite.loops.func;
+        let key: &str = vm.func(fid as usize).string_constants[cx.d() as usize].as_str();
+        let r = (|| {
+            vm.require_object_coercible(o)?;
+            let r = vm.delete_property(o, key)?;
+            if strict && r == Value::bool(false) {
+                return Err(Thrown::join3("TypeError: Cannot delete property '", key, "'"));
+            }
+            Ok(r)
+        })();
+        finish(cx, r)
+    }
+);
+
+heavy!(
+    /// `Pad2Concat`: `c = pad2_concat(a, k != 0)`.
+    h_pad2_concat,
+    b_pad2_concat,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let v = Value::from_bits(cx.get(cx.a()));
+        finish(cx, vm.pad2_concat(v, cx.k() != 0))
+    }
+);
+
+heavy!(
+    /// `Pad2Conditional`: `c = pad2_conditional(a)`.
+    h_pad2_cond,
+    b_pad2_cond,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let v = Value::from_bits(cx.get(cx.a()));
+        finish(cx, vm.pad2_conditional(v))
+    }
+);
+
+heavy!(
+    /// `ForInLive`: `c = forin_live(a, b)`.
+    h_for_in_live,
+    b_for_in_live,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let (o, k) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
+        let live = vm.forin_live(o, k);
+        cx.put(cx.c(), Value::bool(live).bits());
+        go(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// `LenOf`: `c = len_of(a)`.
+    h_len_of,
+    b_len_of,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let o = Value::from_bits(cx.get(cx.a()));
+        let v = if o.is_heap() {
+            let idx = o.heap_index();
+            match vm.heap.get(idx) {
+                HeapObj::Array(items) => super::helpers_numeric::len_value(
+                    vm.array_js_len.get(&idx).map_or(items.len(), |&n| n as usize),
+                ),
+                HeapObj::Str(s) => super::helpers_numeric::len_value(s.units()),
+                HeapObj::Cons { len, .. } => super::helpers_numeric::len_value(*len),
+                HeapObj::Map { .. } | HeapObj::Set(_) => {
+                    super::helpers_numeric::len_value(vm.coll_live_len(idx))
+                }
+                _ => Value::int(0),
+            }
+        } else {
+            Value::int(0)
+        };
+        cx.put(cx.c(), v.bits());
+        go(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// `MakeFunc`: `c = Func(d)`.
+    h_make_func,
+    b_make_func,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let v = Value::heap(vm.heap.alloc(HeapObj::Func(cx.d())));
+        let top = vm.frames.len() - 1;
+        if let Some(sc) = vm.ensure_frame_eval_scope(top) {
+            vm.closure_eval_scope.insert(v.heap_index(), sc);
+        }
+        vm.realm_tag_new(v.heap_index());
+        cx.put(cx.c(), v.bits());
+        after_alloc(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// `TypeOfSame`: `c = (typeof a == typeof b) != (k != 0)`.
+    h_typeof_same,
+    b_typeof_same,
+    |cx, go, out| {
+        let vm = cx.vm();
+        let same = vm.type_code(Value::from_bits(cx.get(cx.a())))
+            == vm.type_code(Value::from_bits(cx.get(cx.b())));
+        cx.put(cx.c(), Value::bool(same != (cx.k() != 0)).bits());
+        go(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// `TypeOfIs`: `c = (typeof a == code) != neg` (`k` packs `code | neg << 8`).
+    h_typeof_is,
+    b_typeof_is,
+    |cx, go, out| {
+        let k = cx.k();
+        let m = (cx.vm().type_code(Value::from_bits(cx.get(cx.a()))) == k as u8) != ((k >> 8) != 0);
+        cx.put(cx.c(), Value::bool(m).bits());
+        go(cx, cx.after(1))
+    }
+);
+
+heavy!(
+    /// `ArrayCtor`: intrinsic `new Array(n)` / `Array(a, b, ...)` in the root
+    /// realm. Non-intrinsic callee, non-int single-arg length, or other realm
+    /// leaves to dispatch.
+    h_array_ctor,
+    b_array_ctor,
+    |cx, go, out| {
+        let vm = cx.vm();
+        if !vm.realm_global_objs.is_empty() {
+            return out(cx);
+        }
+        let k = cx.k();
+        let has_callee = (k & 1) != 0;
+        if has_callee {
+            let live = Value::from_bits(cx.get(cx.b()));
+            if !vm.bare_builtin_is_intrinsic(vm.array_ctor, live) {
+                return out(cx);
+            }
+        }
+        let (arg_base, argc) = (cx.a(), cx.d());
+        let arr = if argc == 1 {
+            let arg0 = Value::from_bits(cx.get(arg_base));
+            if arg0.is_int() {
+                let n = arg0.as_int();
+                if n < 0 || n as usize > super::MAX_DENSE_ARRAY_LEN {
+                    return out(cx);
+                }
+                let mut v = vm.heap.take_arr_buf(n as usize);
+                v.resize(n as usize, Value::HOLE);
+                v
+            } else if arg0.is_double() {
+                return out(cx);
+            } else {
+                let mut v = vm.heap.take_arr_buf(1);
+                v.push(arg0);
+                v
+            }
+        } else {
+            let mut v = vm.heap.take_arr_buf(argc as usize);
+            for i in 0..argc {
+                v.push(Value::from_bits(cx.get(arg_base + i)));
+            }
+            v
+        };
+        let v = Value::heap(vm.heap.alloc(HeapObj::Array(arr)));
+        cx.put(cx.c(), v.bits());
+        after_alloc(cx, cx.after(1))
+    }
+);
+
 /// The position of instruction `ip` of function `func_id`: its handler and
 /// operands. An instruction with no handler, or in a shape its handler does
 /// not take (two operands in one register where the handler reads after it
 /// writes, a global slot past the `nglobals` there are), leaves.
-fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usize, proto_site: &dyn Fn(usize) -> bool) -> Op {
+fn decode(
+    f: &FuncProto,
+    code: &[Instr],
+    ip: usize,
+    func_id: u32,
+    global_ok: &dyn Fn(u32) -> bool,
+    proto_site: &dyn Fn(usize) -> bool,
+    acc_site: &dyn Fn(usize) -> bool,
+    jump_targets: &[bool],
+) -> Op {
     let op = |h: Handler, a: u16, b: u16, c: u16, d: u32, k: u64| Op {
         h,
         a: a as u32,
@@ -2956,7 +5065,7 @@ fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usiz
     let lit = |v: i32| INT | v as u32 as u64;
     let leave = op(h_out, 0, 0, 0, 0, 0);
     let fits = |target: u32| (target as usize) < code.len() && code.len() < (i32::MAX as usize) / 64;
-    let global = |idx: u32| (idx as usize) < nglobals;
+    let global = |idx: u32| global_ok(idx);
     let private = |name: u32| f.string_constants.get(name as usize).is_none_or(|n| is_private_key(n));
     let named = |name: u32, text: &str| f.string_constants.get(name as usize).is_some_and(|n| n == text);
     match code[ip] {
@@ -2994,6 +5103,12 @@ fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usiz
         Instr::FuseLoadIntBitwise { ldst, val, dst, a, b, op: bop } if b == ldst && a != ldst => {
             let h = bitwise_handler(bop, [h_li_and, h_li_or, h_li_xor, h_li_shl, h_li_shr, h_li_ushr]);
             op(h, a, ldst, dst, 0, lit(val))
+        }
+        Instr::FuseLoadIntBitwise { ldst, val, dst, a, b, op: bop }
+            if a == ldst && b != ldst && matches!(bop, BitwiseOp::And | BitwiseOp::Or | BitwiseOp::Xor) =>
+        {
+            let h = bitwise_handler(bop, [h_li_and, h_li_or, h_li_xor, h_li_shl, h_li_shr, h_li_ushr]);
+            op(h, b, ldst, dst, 0, lit(val))
         }
         Instr::Eq { dst, a, b } => op(h_eq, a, b, dst, 0, 0),
         Instr::Ne { dst, a, b } => op(h_eq, a, b, dst, 0, 1),
@@ -3034,7 +5149,9 @@ fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usiz
         Instr::FuseAddIntJump { dst, a, imm, target, .. } if fits(target) => {
             op(h_add_int_jump, a, 0, dst, at(target), imm as u32 as u64)
         }
-        Instr::LoadGlobal { dst, idx } if global(idx) => op(h_load_global, 0, 0, dst, idx, 0),
+        Instr::LoadGlobal { dst, idx } | Instr::LoadGlobalOrUndefined { dst, idx } if global(idx) => {
+            op(h_load_global, 0, 0, dst, idx, 0)
+        }
         Instr::StoreGlobal { idx, src } | Instr::StoreGlobalStrict { idx, src } | Instr::StoreGlobalResolved { idx, src }
             if global(idx) =>
         {
@@ -3091,24 +5208,48 @@ fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usiz
         // A private name's read or write is the dispatch arm's (brand
         // checks): it fills no way of the cache these two ask.
         Instr::GetProp { dst, obj, name } if !private(name) => {
-            // A name of at most 8 bytes: its key word for the (shape, key)
-            // memo, which the light handler asks inline (`GETPROP_WORDS`).
-            let key = f.string_constants[name as usize].as_bytes();
-            #[cfg(feature = "jit")]
-            let mega = super::ic::ic_mega_enabled();
-            #[cfg(not(feature = "jit"))]
-            let mega = false;
             // A site that has read through its prototype chain starts at
-            // the handler for that (`h_get_prop_proto`).
-            let h: Handler = if proto_site(ip) { h_get_prop_proto } else { h_get_prop };
-            if key.len() <= 8 && mega {
-                op(h, obj, GETPROP_WORDS | key.len() as u16, dst, func_id, super::ic::key_words(key).0)
+            // `h_get_prop_proto`; an accessor site starts at `h_get_prop_heavy`.
+            let h: Handler = if proto_site(ip) {
+                h_get_prop_proto
+            } else if acc_site(ip) {
+                h_get_prop_heavy
             } else {
-                op(h, obj, 0, dst, func_id, 0)
+                h_get_prop
+            };
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            {
+                Op {
+                    h,
+                    a: obj as u32,
+                    b: name,
+                    c: dst as u32,
+                    d: func_id,
+                    k: 0,
+                }
             }
+            #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+            {
+                let key = f.string_constants[name as usize].as_bytes();
+                let mega = false;
+                if key.len() <= 8 && mega {
+                    op(h, obj, GETPROP_WORDS | key.len() as u16, dst, func_id, super::ic::key_words(key).0)
+                } else {
+                    op(h, obj, 0, dst, func_id, name as u64)
+                }
+            }
+        }
+        Instr::GetProp { dst, obj, name } if private(name) => {
+            op(h_get_prop_private, obj, 0, dst, func_id, name as u64)
         }
         Instr::SetProp { obj, val, name, strict } if !private(name) => {
             op(h_set_prop, obj, val, strict as u16, func_id, name as u64)
+        }
+        Instr::SetProp { obj, val, name, .. } if private(name) => {
+            op(h_set_prop_private, obj, val, 0, func_id, name as u64)
+        }
+        Instr::SetPrivate { obj, val, name } => {
+            op(h_set_private, obj, val, 0, func_id, name as u64)
         }
         Instr::GetPropDv { dst, obj, slot, .. } => op(h_get_prop_dv, obj, 0, dst, func_id, slot as u64),
         Instr::CallMethodDv {
@@ -3127,7 +5268,79 @@ fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usiz
             argc,
             ..
         } => op(h_call_this_dv, callee, this_v, dst, arg_base as u32, argc as u64),
-        Instr::MathOp { .. } => op(h_math, 0, 0, 0, 0, 0),
+        Instr::MathOp {
+            dst,
+            op: mop,
+            callee,
+            this_v,
+            arg_base,
+            argc,
+        } => {
+            use crate::bytecode::MathFn as M;
+            if callee != crate::bytecode::NO_REG {
+                match (mop, argc) {
+                    (M::Imul, 2) => op(h_math_imul, arg_base, callee, dst, this_v as u32, mop as u64),
+                    (M::Floor | M::Trunc | M::Ceil | M::Abs, 1) => {
+                        op(h_math_unary, arg_base, callee, dst, this_v as u32, mop as u64)
+                    }
+                    _ => op(h_math, 0, 0, 0, 0, 0),
+                }
+            } else {
+                op(h_math, 0, 0, 0, 0, 0)
+            }
+        }
+        Instr::StaticFn { .. } => op(h_static_fn, 0, 0, 0, 0, 0),
+        Instr::RegExpMethod { dst, .. } => op(h_regexp_method, 0, 0, dst, 0, 0),
+        Instr::NewRegExp { dst, pattern, flags, is_construct } => {
+            op(h_new_regexp, pattern, flags, dst, func_id, is_construct as u64)
+        }
+        Instr::RegExpLitProbe { dst, pattern, flags } => {
+            op(h_regexp_lit_probe, 0, 0, dst, func_id, pattern as u64 | (flags as u64) << 32)
+        }
+        Instr::RegExpLitTest { dst, arg, pattern, flags } => {
+            op(h_regexp_lit_test, arg, 0, dst, func_id, pattern as u64 | (flags as u64) << 32)
+        }
+        Instr::IterPrime { dst, iter } => op(h_iter_prime, iter, 0, dst, 0, 0),
+        Instr::IterToArray { dst, src, count } => op(h_iter_to_array, src, 0, dst, count, 0),
+        Instr::IterCloseFinally { iter, kind_reg } => op(h_iter_close_finally, iter, kind_reg, 0, 0, 0),
+        Instr::ArrayAppend { arr, val, spread } => op(h_array_append, arr, val, 0, spread as u32, 0),
+        Instr::ObjectSpread { target, src } => op(h_object_spread, target, src, 0, 0, 0),
+        Instr::InitDataProp { obj, name, val } => op(h_init_data_prop, obj, val, 0, func_id, name as u64),
+        Instr::TypeOf { dst, a } => op(h_typeof, a, 0, dst, 0, 0),
+        Instr::LoadClassValue { dst, class_id } => op(h_load_class_value, 0, 0, dst, class_id, 0),
+        Instr::ForInKeys { dst, obj } => op(h_for_in_keys, obj, 0, dst, func_id, 0),
+        Instr::CallWithThisSpread {
+            dst,
+            callee,
+            this_v,
+            args,
+        } => op(h_call_this_spread, callee, this_v, dst, args as u32, 0),
+        Instr::ObjectRest {
+            dst,
+            src,
+            exclude_start,
+            exclude_count,
+        } => op(
+            h_object_rest,
+            src,
+            0,
+            dst,
+            func_id,
+            (exclude_start as u64) | ((exclude_count as u64) << 32),
+        ),
+        Instr::CallMethodComputed {
+            dst,
+            obj,
+            key,
+            arg_base,
+            argc,
+        } => op(h_call_method_computed, obj, key, dst, arg_base as u32, argc as u64),
+        Instr::GlobalFn { dst, .. } => op(h_global_fn, 0, 0, dst, 0, 0),
+        Instr::ArrayFrom { dst, .. } => op(h_array_from, 0, 0, dst, 0, 0),
+        Instr::JumpFinally { target, floor } if (target as usize) < code.len() => {
+            op(h_jump_finally, 0, 0, 0, target, floor as u64)
+        }
+        Instr::ThisCheck { src } => op(h_this_check, src, 0, 0, 0, 0),
         Instr::FuseIntSwitch { .. } | Instr::FuseStrSwitch { .. } => op(h_switch, 0, 0, 0, func_id, 0),
         // A private method's call is the dispatch arm's (its brand check).
         Instr::CallMethod {
@@ -3137,13 +5350,29 @@ fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usiz
             arg_base,
             argc,
         } if !private(name) => {
+            if argc == 1 && named(name, "charCodeAt") {
+                return op(
+                    h_char_code_at,
+                    obj,
+                    arg_base,
+                    dst,
+                    func_id,
+                    METHOD_CHAR_CODE_AT | (1u64 << 16),
+                );
+            }
+            if argc == 0 && named(name, "toLowerCase") {
+                return op(h_str_to_lower, obj, arg_base, dst, func_id, 0);
+            }
+            if argc == 0 && named(name, "toUpperCase") {
+                return op(h_str_to_upper, obj, arg_base, dst, func_id, 0);
+            }
             let which = match argc {
                 1 if named(name, "push") => METHOD_PUSH,
-                1 if named(name, "charCodeAt") => METHOD_CHAR_CODE_AT,
                 0 if named(name, "pop") => METHOD_POP,
+                _ if named(name, "call") => METHOD_CALL,
                 _ => 0,
             };
-            op(h_call_method, obj, arg_base, dst, func_id, which)
+            op(h_call_method, obj, arg_base, dst, func_id, which | (argc as u64) << 16)
         }
         Instr::Call {
             dst,
@@ -3215,7 +5444,7 @@ fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usiz
         Instr::FusePopHandlerJump { target } if fits(target) && target as usize > ip => {
             op(h_pop_handler, 0, 0, 0, at(target), 0)
         }
-        Instr::EndFinally { kind_reg, .. } => op(h_end_finally, kind_reg, 0, 0, 0, 0),
+        Instr::EndFinally { kind_reg, val_reg } => op(h_end_finally, kind_reg, val_reg, 0, 0, 0),
         Instr::FuseTypeOfJump { dst, a, code: c, neg, when, target } if fits(target) && target as usize > ip => {
             op(h_typeof_jump, a, 0, dst, at(target), c as u64 | (neg as u64) << 8 | (when as u64) << 9)
         }
@@ -3232,11 +5461,68 @@ fn decode(f: &FuncProto, code: &[Instr], ip: usize, func_id: u32, nglobals: usiz
         Instr::GetIterator { dst, src } => op(h_get_iterator, src, 0, dst, 0, 0),
         Instr::SuperBase { dst, home_class_id } => op(h_super_base, f.super_static as u16, 0, dst, home_class_id, 0),
         Instr::SuperGet { dst, home_class_id, name } => {
+            if ip + 1 < code.len() && !jump_targets[ip + 1] {
+                if let Instr::CallWithThis {
+                    dst: cdst,
+                    callee,
+                    this_v,
+                    arg_base,
+                    argc,
+                    ..
+                } = code[ip + 1]
+                {
+                    if callee == dst
+                        && dst != this_v
+                        && !(dst >= arg_base && dst < arg_base.saturating_add(argc))
+                    {
+                        return op(
+                            h_super_call,
+                            this_v,
+                            arg_base,
+                            cdst,
+                            func_id,
+                            dst as u64 | (argc as u64) << 16,
+                        );
+                    }
+                }
+            }
             op(h_super_get, f.super_static as u16, 0, dst, func_id, home_class_id as u64 | (name as u64) << 32)
         }
         Instr::SuperSet { home_class_id, name, val, .. } => {
             op(h_super_set, 0, val, f.super_static as u16, func_id, home_class_id as u64 | (name as u64) << 32)
         }
+        Instr::ToConcatKey { dst, src } => op(h_to_concat_key, src, 0, dst, 0, 0),
+        Instr::GetIndexConcat { dst, obj, name, key } => op(h_get_index_concat, obj, key, dst, name, 0),
+        Instr::SetIndexConcat { obj, name, key, val } => op(h_set_index_concat, obj, key, val, name, 0),
+        Instr::DeleteIndexConcat { dst, obj, name, key, strict } => {
+            op(h_delete_index_concat, obj, key, dst, name, strict as u64)
+        }
+        Instr::DeleteIndex { dst, obj, key, strict } => op(h_delete_index, obj, key, dst, 0, strict as u64),
+        Instr::DeleteProp { dst, obj, name, strict } if !private(name) => {
+            op(h_delete_prop, obj, 0, dst, name, strict as u64)
+        }
+        Instr::TailCall { callee, arg_base, argc } => op(h_tail_call, callee, arg_base, 0, func_id, argc as u64),
+        Instr::Pad2Concat { dst, src, zero } => op(h_pad2_concat, src, 0, dst, 0, zero as u64),
+        Instr::Pad2Conditional { dst, src } => op(h_pad2_cond, src, 0, dst, 0, 0),
+        Instr::ForInLive { dst, obj, key } => op(h_for_in_live, obj, key, dst, 0, 0),
+        Instr::LenOf { dst, obj } => op(h_len_of, obj, 0, dst, 0, 0),
+        Instr::MakeFunc { dst, func_id: fid } => op(h_make_func, 0, 0, dst, fid, 0),
+        Instr::TypeOfSame { dst, a, b, neg } => op(h_typeof_same, a, b, dst, 0, neg as u64),
+        Instr::TypeOfIs { dst, a, code: c, neg } => op(h_typeof_is, a, 0, dst, 0, c as u64 | (neg as u64) << 8),
+        Instr::ArrayCtor {
+            dst,
+            callee,
+            arg_base,
+            argc,
+            ..
+        } => op(
+            h_array_ctor,
+            arg_base,
+            callee.unwrap_or(0),
+            dst,
+            argc as u32,
+            callee.is_some() as u64,
+        ),
         _ => leave,
     }
 }
@@ -3246,6 +5532,9 @@ struct LoopFn {
     /// The dispatched code these were built from (a function's body can be
     /// replaced: `engine::lazy_install`).
     code: usize,
+    /// `Vm::global_route_epoch` when `ops` was decoded; any global op touching
+    /// a shadowed slot at this epoch decoded to `h_out`.
+    route_epoch: u32,
     ops: Box<[Op]>,
     /// Per position: the strikes of the entries at it (a loop's head),
     /// `MAX_STRIKES` of which leave that loop to the dispatch loop.
@@ -3283,6 +5572,51 @@ impl RunCall {
 
 /// `LoopTier::calls`' slots.
 const RUN_CALL_SLOTS: usize = 256;
+
+/// Shape-keyed method-call cache entry in `LoopTier::methods`: supports
+/// 1-way through 8-way polymorphic call sites with one mirror-guarded probe.
+#[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+#[derive(Clone, Copy)]
+struct RunMethod {
+    site_fid: u32,
+    site_ip: u32,
+    shape: u32,
+    slot: u32,
+    callee: u64,
+    ver: u32,
+    class_ver: u32,
+    epoch: u32,
+    fid: u32,
+    closure: u32,
+    desc: u32,
+}
+
+#[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+impl RunMethod {
+    const EMPTY: RunMethod = RunMethod {
+        site_fid: u32::MAX,
+        site_ip: u32::MAX,
+        shape: 0,
+        slot: 0,
+        callee: 0,
+        ver: 0,
+        class_ver: 0,
+        epoch: 0,
+        fid: 0,
+        closure: 0,
+        desc: 0,
+    };
+}
+
+#[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+const RUN_METHOD_SLOTS: usize = 512;
+
+#[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+#[inline(always)]
+fn run_method_slot(func_id: u32, ip: usize, shape: u32, fid_mir: u32) -> usize {
+    ((func_id.wrapping_mul(0x9E37_79B1) ^ ip as u32) ^ (shape ^ fid_mir).wrapping_mul(0x85EB_CA6B)) as usize
+        & (RUN_METHOD_SLOTS - 1)
+}
 
 /// Back-edges a function's loops take in the dispatch loop before the
 /// runner is asked. Building a function's positions costs about what a few
@@ -3352,6 +5686,15 @@ pub(crate) struct LoopTier {
     /// Callees the call handlers resolved (`Vm::loop_resolve`), each in the
     /// slot its heap index names. Empty until the first call.
     calls: Vec<RunCall>,
+    /// Shape-keyed polymorphic method-call cache (`Vm::loop_method_hit`).
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    methods: Vec<RunMethod>,
+    /// Per-function cached `lean_call_desc` (`0` = uncached, `1` = known 0).
+    lean_desc: Vec<u32>,
+    /// Whether superinstruction fusion is enabled (latched at `loop_run` entry).
+    fuse_ok: bool,
+    /// `Vm::global_route_epoch` latched at `loop_run` entry.
+    route_epoch: u32,
     /// The stack pointer below which a back-edge returns to the runner's
     /// loop (`back`).
     stack_floor: usize,
@@ -3385,12 +5728,31 @@ impl Default for LoopTier {
             upv: 0,
             upv_tag: 0,
             calls: Vec::new(),
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            methods: Vec::new(),
+            lean_desc: Vec::new(),
+            fuse_ok: false,
+            route_epoch: 0,
             stack_floor: 0,
             stack_trips: 0,
             entries: 0,
             floor: 0,
             pushes: 0,
             thrown: None,
+        }
+    }
+}
+
+impl LoopTier {
+    /// Drop cached decoded positions and lean call descriptor for `fid` after
+    /// a deferred body replaces its stub (`lite_forget`).
+    pub(super) fn forget(&mut self, fid: u32) {
+        let i = fid as usize;
+        if let Some(slot) = self.fns.get_mut(i) {
+            *slot = None;
+        }
+        if let Some(d) = self.lean_desc.get_mut(i) {
+            *d = 0;
         }
     }
 }
@@ -3418,6 +5780,27 @@ env_off_switch! {
     /// `ZIPP_NO_LOOP_FRAMES=1`: the runner pushes no frame; a call that
     /// needs one is the dispatch loop's (A/B).
     fn loop_frames_enabled() = "ZIPP_NO_LOOP_FRAMES"
+}
+
+/// Outcome of [`Vm::loop_call_this_native`]. `Pure` ran no JavaScript code
+/// (so `h_call_this` can resume via `after_alloc` without `settle`).
+enum LoopNativeRes {
+    None,
+    Pure(Value),
+    Full(Value),
+}
+
+/// Outcome of [`Vm::loop_method_builtin`]. `Call` enters a JS method resolved
+/// on a non-`Object` receiver (e.g. an `Array` subclass such as `NodeList`)
+/// directly inside the runner instead of exiting to the dispatch loop.
+enum LoopMethodRes {
+    None,
+    Value(Value),
+    Call(u32, u32, Value),
+    /// Resolved through `get_prop` (which may have executed a getter), so the
+    /// caller must `settle(cx)` before entering and fall back to
+    /// `call_value_regs` rather than `out(cx)` if runner entry declines.
+    CallSettled(u32, u32, Value),
 }
 
 /// What `Vm::loop_back_edge` answers when the runner left in another frame
@@ -3520,22 +5903,28 @@ impl<'p> Vm<'p> {
         head
     }
 
-    /// Whether every initialized global slot reads and writes as the slot:
-    /// no own property of the global object routes one, no evalScript
-    /// `const`, no pending unresolvable reference (what `LoadGlobal` and
-    /// `global_store_plain` test per slot). Only program code changes any
-    /// of it, and the runner's handlers run none.
-    fn loop_globals_plain(&self) -> bool {
-        self.global_route_epoch == 0 && self.eval_const_globals.is_empty() && self.strict_unresolvable_globals.is_empty()
+    /// Whether the global environment admits the loop runner: no evalScript
+    /// `const` and no pending unresolvable strict-mode global reference.
+    /// Individual shadowed own properties on `globalThis` (such as Node's
+    /// lazy `process`/`URL`/`Buffer` globals) are filtered per slot at decode
+    /// time keyed on `global_route_epoch` instead of disabling the whole runner.
+    #[inline(always)]
+    fn loop_globals_env_ok(&self) -> bool {
+        self.eval_const_globals.is_empty()
+            && self.strict_unresolvable_globals.is_empty()
+            && self.global_route_epoch < u32::MAX
     }
 
     /// The runner's positions for `func_id`, whose dispatched code is
-    /// `code`: built at the first ask, and again when that code is another
-    /// (a deferred body replaced its stub).
+    /// `code`: built at the first ask, and again when that code or
+    /// `global_route_epoch` changed.
     #[inline(always)]
     fn loop_fn(&mut self, func_id: u32, code: &'p [Instr]) -> *const Op {
-        match self.lite.loops.fns.get(func_id as usize) {
-            Some(Some(f)) if f.code == code.as_ptr() as usize => f.ops.as_ptr(),
+        let epoch = self.global_route_epoch;
+        match self.lite.loops.fns.get_mut(func_id as usize) {
+            Some(Some(f)) if f.code == code.as_ptr() as usize && f.route_epoch == epoch => {
+                f.ops.as_mut_ptr() as *const Op
+            }
             _ => self.loop_fn_build(func_id, code),
         }
     }
@@ -3547,7 +5936,7 @@ impl<'p> Vm<'p> {
         if self.lite.loops.fns.len() <= i {
             self.lite.loops.fns.resize_with(i + 1, || None);
         }
-        // The function's code changed: none of its loops is given back.
+        // The function's code or global routes changed: none of its loops is given back.
         if self.lite.loops.fns[i].is_some() {
             for k in self.lite.loops.dead.iter_mut() {
                 if (*k >> 32) as u32 == func_id {
@@ -3557,9 +5946,62 @@ impl<'p> Vm<'p> {
         }
         let f = self.func(i);
         let nglobals = self.globals.len();
+        let route_epoch = self.global_route_epoch;
+        let global_ok = |idx: u32| {
+            (idx as usize) < nglobals && (route_epoch == 0 || !self.global_real_own_route(idx))
+        };
         let proto_site = |ip: usize| self.ic_way0_is_proto(func_id, ip);
-        let ops: Box<[Op]> = (0..code.len()).map(|ip| decode(f, code, ip, func_id, nglobals, &proto_site)).collect();
-        let at = ops.as_ptr();
+        let acc_site = |ip: usize| self.ic_way0_is_acc(func_id, ip);
+        // Mark every instruction position that may be entered via a jump,
+        // exception handler, or switch so fused pairs (such as `h_super_call`)
+        // never span a branch target.
+        let mut jump_targets = vec![false; code.len()];
+        let mut has_switch = false;
+        for ins in code {
+            if let Some(t) = super::lite::jump_target(ins) {
+                if (t as usize) < jump_targets.len() {
+                    jump_targets[t as usize] = true;
+                }
+            }
+            match *ins {
+                Instr::PushHandler { catch_target: t, .. }
+                | Instr::PushFinally { target: t, .. }
+                | Instr::JumpFinally { target: t, .. } => {
+                    if (t as usize) < jump_targets.len() {
+                        jump_targets[t as usize] = true;
+                    }
+                }
+                Instr::FuseIntSwitch { .. } | Instr::FuseStrSwitch { .. } => {
+                    has_switch = true;
+                }
+                _ => {}
+            }
+        }
+        if has_switch {
+            jump_targets.fill(true);
+        }
+        let mut ops: Box<[Op]> = (0..code.len())
+            .map(|ip| decode(f, code, ip, func_id, &global_ok, &proto_site, &acc_site, &jump_targets))
+            .collect();
+        if self.interp_fuse_ok() {
+            let ta_loops = self.interp_ta_loops_for(func_id);
+            for l in ta_loops {
+                let head = l.head_ip as usize;
+                if let Some(Instr::JumpIfNotLt { a, b, target }) = code.get(head).copied() {
+                    if (target as usize) < code.len() && (target as usize) > head {
+                        ops[head] = Op {
+                            h: h_ta_loop,
+                            a: a as u32,
+                            b: b as u32,
+                            c: 0,
+                            d: func_id,
+                            k: target as u64,
+                        };
+                    }
+                }
+            }
+        }
+        let at = ops.as_mut_ptr() as *const Op;
         // Its loop heads: the distinct targets of its backward jumps.
         let mut heads: Vec<u32> = code
             .iter()
@@ -3570,6 +6012,7 @@ impl<'p> Vm<'p> {
         heads.dedup();
         self.lite.loops.fns[i] = Some(Box::new(LoopFn {
             code: code.as_ptr() as usize,
+            route_epoch,
             ops,
             strikes: vec![0; code.len()].into_boxed_slice(),
             heads: heads.into_boxed_slice(),
@@ -3577,6 +6020,59 @@ impl<'p> Vm<'p> {
             open: false,
         }));
         at
+    }
+
+    /// Cached `lean_call_desc(fid)` for loop-tier calls (`0` = uncached,
+    /// `1` = known 0). Avoids re-reading `FuncProto` on every call.
+    #[inline(always)]
+    fn loop_lean_desc(&mut self, fid: u32) -> u32 {
+        match self.lite.loops.lean_desc.get(fid as usize).copied() {
+            Some(d) if d > 1 => d,
+            Some(1) => 0,
+            _ => self.loop_lean_desc_fill(fid),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn loop_lean_desc_fill(&mut self, fid: u32) -> u32 {
+        let i = fid as usize;
+        if self.lite.loops.lean_desc.len() <= i {
+            self.lite.loops.lean_desc.resize(i + 1, 0);
+        }
+        let d = self.lean_call_desc(fid);
+        self.lite.loops.lean_desc[i] = if d == 0 { 1 } else { d };
+        d
+    }
+
+    /// Shape-keyed mirror-guarded method cache probe for `h_call_method`:
+    /// resolves 1-way through 8-way polymorphic sites on plain objects and
+    /// class instances without loading `Heap::objs[idx]`.
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    fn loop_method_hit(&self, func_id: u32, ip: usize, recv: Value) -> Option<(u32, u32, Value, u32)> {
+        if self.lite.loops.methods.is_empty() || !self.deferred_ns_state.is_empty() {
+            return None;
+        }
+        let mir = self.heap.hot_mirror_of(recv.heap_index());
+        if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
+            return None;
+        }
+        let e = &self.lite.loops.methods[run_method_slot(func_id, ip, mir.shape, mir.fid)];
+        if e.site_fid != func_id || e.site_ip != ip as u32 || e.shape != mir.shape {
+            return None;
+        }
+        let ok = if e.slot != u32::MAX {
+            // SAFETY: matching shape proves `vals` is the map's live value column
+            // and holds `e.slot`.
+            let cur = unsafe { *(mir.vals as *const Value).add(e.slot as usize) }.bits();
+            cur == e.callee && self.heap.version_of(Value::from_bits(e.callee).heap_index()) == e.ver
+        } else {
+            mir.fid == (crate::heap::FID_MIRROR_CLASS | e.ver)
+                && self.heap.version_of(e.ver) == e.class_ver
+                && self.class_proto_epoch == e.epoch
+        };
+        ok.then(|| (e.fid, e.closure, Value::from_bits(e.callee), e.desc))
     }
 
     /// `CallMethod` on an ordinary object or class instance past the lite
@@ -3588,10 +6084,72 @@ impl<'p> Vm<'p> {
     #[inline(never)]
     fn loop_method_other(&mut self, at: &Instr, func_id: u32, ip: usize, recv: Value, name: u32) -> Option<(u32, u32, Value, u32)> {
         #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
-        if let Some((fid, closure, callee)) = self.ic_call_method_mirror(func_id, ip, recv) {
-            return Some((fid, closure, callee, self.lean_call_desc(fid)));
+        let hit = if let Some((fid, closure, callee)) = self.ic_call_method_mirror(func_id, ip, recv) {
+            let desc = self.loop_lean_desc(fid);
+            Some((fid, closure, callee, desc))
+        } else {
+            self.lite_method(at, func_id, ip, recv, name)
+        };
+        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+        let hit = self.lite_method(at, func_id, ip, recv, name);
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        if let Some((fid, closure, callee, desc)) = hit {
+            if let Some((shape, own, class, class_ver, epoch)) = self.ic_method_way(func_id, ip, recv, callee) {
+                if self.lite.loops.methods.is_empty() {
+                    self.lite.loops.methods = vec![RunMethod::EMPTY; RUN_METHOD_SLOTS];
+                }
+                let ver = if own == u32::MAX {
+                    class
+                } else {
+                    self.heap.version_of(callee.heap_index())
+                };
+                let fid_mir = self.heap.hot_mirror_of(recv.heap_index()).fid;
+                self.lite.loops.methods[run_method_slot(func_id, ip, shape, fid_mir)] = RunMethod {
+                    site_fid: func_id,
+                    site_ip: ip as u32,
+                    shape,
+                    slot: own,
+                    callee: callee.bits(),
+                    ver,
+                    class_ver,
+                    epoch,
+                    fid,
+                    closure,
+                    desc,
+                };
+            }
         }
-        self.lite_method(at, func_id, ip, recv, name)
+        hit
+    }
+
+    /// Resolve a plain callable `callee` through `LoopTier::calls` (used by
+    /// `h_super_call` where no `Call` site IC exists).
+    #[inline(always)]
+    fn loop_resolve_callee(&mut self, callee: Value) -> Option<(u32, u32, u32)> {
+        if callee.is_heap() {
+            let idx = callee.heap_index();
+            if let Some(e) = self.lite.loops.calls.get(idx as usize & (RUN_CALL_SLOTS - 1)) {
+                if e.bits == callee.bits() && e.ver == self.heap.version_of(idx) {
+                    return Some((e.fid, e.closure, e.desc));
+                }
+            }
+        }
+        let (fid, closure) = self.ic_plain_fn(callee)?;
+        let desc = self.loop_lean_desc(fid);
+        if callee.is_heap() {
+            let idx = callee.heap_index();
+            if self.lite.loops.calls.is_empty() {
+                self.lite.loops.calls = vec![RunCall::EMPTY; RUN_CALL_SLOTS];
+            }
+            self.lite.loops.calls[idx as usize & (RUN_CALL_SLOTS - 1)] = RunCall {
+                bits: callee.bits(),
+                ver: self.heap.version_of(idx),
+                fid,
+                closure,
+                desc,
+            };
+        }
+        Some((fid, closure, desc))
     }
 
     /// A `Call`'s plain-function callee: its function, closure and frame
@@ -3624,7 +6182,7 @@ impl<'p> Vm<'p> {
             Some(call) => (call.fid, call.closure),
             None => self.ic_plain_fn(callee)?,
         };
-        let desc = self.lean_call_desc(fid);
+        let desc = self.loop_lean_desc(fid);
         if callee.is_heap() {
             let idx = callee.heap_index();
             if self.lite.loops.calls.is_empty() {
@@ -3687,8 +6245,9 @@ impl<'p> Vm<'p> {
 
     /// `CallWithThis` of a native callee, as the dispatch arm runs one with
     /// no other realm in existence, in its order: a Map's or Set's method on
-    /// a receiver of its kind; the captured-intrinsic lanes; the native
-    /// itself. `None`, with nothing done, for anything else (`f.call`,
+    /// a receiver of its kind (directly without `with_argv`/`call_native` for
+    /// `get`/`set`/`has`/`add`/`delete`); the captured-intrinsic lanes; the
+    /// native itself. `None`, with nothing done, for anything else (`f.call`,
     /// `f.apply`, a callee that is not a native, another realm): the arm's.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
@@ -3701,35 +6260,105 @@ impl<'p> Vm<'p> {
         base: usize,
         arg_base: u16,
         argc: u16,
-    ) -> Result<Option<Value>, Thrown> {
+    ) -> Result<LoopNativeRes, Thrown> {
         if !callee.is_heap() || !self.realm_global_objs.is_empty() || !self.realm_fns.is_empty() {
-            return Ok(None);
+            return Ok(LoopNativeRes::None);
         }
         let HeapObj::Native(id) = *self.heap.get(callee.heap_index()) else {
-            return Ok(None);
+            return Ok(LoopNativeRes::None);
         };
-        if id == native::FN_CALL || id == native::FN_APPLY {
-            return Ok(None);
-        }
         if this_val.is_heap() {
-            let kind_ok = match native::proto_method(id) {
-                Some((_, 3, _)) => matches!(self.heap.get(this_val.heap_index()), HeapObj::Set(_)),
-                Some((_, 4, _)) => matches!(self.heap.get(this_val.heap_index()), HeapObj::Map { .. }),
-                _ => false,
-            };
-            if kind_ok {
-                return self
-                    .with_argv(base, arg_base, argc, |vm, argv| vm.call_native(id, this_val, argv))
-                    .map(Some);
+            let idx = this_val.heap_index();
+            match native::proto_method(id) {
+                Some((mname, 3, _)) if matches!(self.heap.get(idx), HeapObj::Set(_)) => {
+                    let a0 = if argc >= 1 { self.get(base, arg_base) } else { Value::UNDEFINED };
+                    match mname {
+                        "has" => {
+                            super::builtins::builtin_stats_count(self, this_val, "has");
+                            return Ok(LoopNativeRes::Pure(Value::bool(self.coll_find(idx, a0).is_some())));
+                        }
+                        "add" => {
+                            super::builtins::builtin_stats_count(self, this_val, "add");
+                            let val = if a0.is_double() && a0.as_f64() == 0.0 { Value::int(0) } else { a0 };
+                            self.set_add_fast(idx, val);
+                            return Ok(LoopNativeRes::Pure(this_val));
+                        }
+                        "delete" => {
+                            super::builtins::builtin_stats_count(self, this_val, "delete");
+                            let removed = if let Some(i) = self.coll_find(idx, a0) {
+                                if let HeapObj::Set(items) = self.heap.get_mut(idx) {
+                                    items[i] = Value::HOLE;
+                                }
+                                self.coll_index_remove(idx, a0, i);
+                                true
+                            } else {
+                                false
+                            };
+                            return Ok(LoopNativeRes::Pure(Value::bool(removed)));
+                        }
+                        _ => {
+                            return self
+                                .with_argv(base, arg_base, argc, |vm, argv| vm.call_native(id, this_val, argv))
+                                .map(LoopNativeRes::Full);
+                        }
+                    }
+                }
+                Some((mname, 4, _)) if matches!(self.heap.get(idx), HeapObj::Map { .. }) => {
+                    let a0 = if argc >= 1 { self.get(base, arg_base) } else { Value::UNDEFINED };
+                    match mname {
+                        "get" => {
+                            super::builtins::builtin_stats_count(self, this_val, "get");
+                            let v = match self.coll_find(idx, a0) {
+                                Some(i) => match self.heap.get(idx) {
+                                    HeapObj::Map { vals, .. } => vals[i],
+                                    _ => Value::UNDEFINED,
+                                },
+                                None => Value::UNDEFINED,
+                            };
+                            return Ok(LoopNativeRes::Pure(v));
+                        }
+                        "has" => {
+                            super::builtins::builtin_stats_count(self, this_val, "has");
+                            return Ok(LoopNativeRes::Pure(Value::bool(self.coll_find(idx, a0).is_some())));
+                        }
+                        "set" => {
+                            super::builtins::builtin_stats_count(self, this_val, "set");
+                            let key = if a0.is_double() && a0.as_f64() == 0.0 { Value::int(0) } else { a0 };
+                            let val = if argc >= 2 { self.get(base, arg_base + 1) } else { Value::UNDEFINED };
+                            self.map_set_fast(idx, key, val);
+                            return Ok(LoopNativeRes::Pure(this_val));
+                        }
+                        "delete" => {
+                            super::builtins::builtin_stats_count(self, this_val, "delete");
+                            let removed = if let Some(i) = self.coll_find(idx, a0) {
+                                if let HeapObj::Map { keys, vals } = self.heap.get_mut(idx) {
+                                    keys[i] = Value::HOLE;
+                                    vals[i] = Value::UNDEFINED;
+                                }
+                                self.coll_index_remove(idx, a0, i);
+                                true
+                            } else {
+                                false
+                            };
+                            return Ok(LoopNativeRes::Pure(Value::bool(removed)));
+                        }
+                        _ => {
+                            return self
+                                .with_argv(base, arg_base, argc, |vm, argv| vm.call_native(id, this_val, argv))
+                                .map(LoopNativeRes::Full);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if name != crate::bytecode::NO_NAME {
             if let Some(v) = self.captured_intrinsic_lane(func_id, base, this_val, callee, name, arg_base, argc)? {
-                return Ok(Some(v));
+                return Ok(LoopNativeRes::Full(v));
             }
         }
         self.with_argv(base, arg_base, argc, |vm, argv| vm.call_native(id, this_val, argv))
-            .map(Some)
+            .map(LoopNativeRes::Full)
     }
 
     /// `CallMethod` on a receiver that is not an ordinary object, past the
@@ -3750,51 +6379,177 @@ impl<'p> Vm<'p> {
         base: usize,
         arg_base: u16,
         argc: u16,
-    ) -> Result<Option<Value>, Thrown> {
+    ) -> Result<LoopMethodRes, Thrown> {
         let key: &'p str = self.func(func_id as usize).string_constants[name as usize].as_str();
+        let mut is_plain_obj = false;
         if recv.is_heap() {
             let idx = recv.heap_index();
-            // 0 a string, 1 an array, 2 a Map or WeakMap, 3 a Set.
+            // 0 a string, 1 an array, 2 a Map or WeakMap, 3 a Set, 4 a TypedArray,
+            // 5 a plain Object (already tried IC in `h_call_method`), 6 other heap objects.
             let kind = match self.heap.get(idx) {
                 HeapObj::Str(_) | HeapObj::Cons { .. } => 0,
                 HeapObj::Array(_) => 1,
                 HeapObj::Map { .. } | HeapObj::WeakMap { .. } => 2,
                 HeapObj::Set(_) => 3,
-                _ => return Ok(None),
+                HeapObj::TypedArray { .. } => 4,
+                HeapObj::Object(_) => {
+                    is_plain_obj = true;
+                    5
+                }
+                HeapObj::DataView { .. } | HeapObj::Generator(_) => return Ok(LoopMethodRes::None),
+                _ => 6,
             };
             match kind {
                 0 => {
                     if argc == 1 && key == "charCodeAt" {
                         let arg = self.get(base, arg_base);
                         if let Some(v) = self.interp_char_code_at_fast(recv, arg) {
-                            return Ok(Some(v));
+                            return Ok(LoopMethodRes::Value(v));
                         }
                     }
                     if let Some(v) = self.interp_string_method_fast(idx, key, base, arg_base, argc)? {
-                        return Ok(Some(v));
+                        return Ok(LoopMethodRes::Value(v));
                     }
                 }
                 1 => {
                     if let Some(v) = self.interp_array_lane(recv, key, base, arg_base, argc) {
-                        return Ok(Some(v));
+                        return Ok(LoopMethodRes::Value(v));
                     }
                 }
                 2 if argc == 1 || argc == 2 => {
                     if let Some(v) = self.interp_map_method_fast(recv, key, base, arg_base, argc)? {
-                        return Ok(Some(v));
+                        return Ok(LoopMethodRes::Value(v));
+                    }
+                }
+                6 => {
+                    if let Some(f) = self
+                        .class_static_data_read(recv, key)
+                        .or_else(|| self.fn_own_data_read(recv, key))
+                    {
+                        if let Some((fid, closure)) = self.ic_plain_fn(f) {
+                            return Ok(LoopMethodRes::Call(fid, closure, f));
+                        }
                     }
                 }
                 _ => {}
             }
-        } else if !recv.is_number() {
-            return Ok(None);
         }
-        // `f.call`, `f.bind` and `f.apply` are a function receiver's, which
-        // is none of these; a user's method takes the arm's frame.
-        if self.ic_call_method(func_id, ip, recv, key).is_some() {
-            return Ok(None);
+        // A user's method on a subclass or prototype enters directly inside the
+        // runner rather than leaving for the dispatch loop.
+        if !is_plain_obj {
+            if let Some((fid, closure, callee)) = self.ic_call_method(func_id, ip, recv, key) {
+                return Ok(LoopMethodRes::Call(fid, closure, callee));
+            }
         }
-        self.try_builtin_method(recv, key, base, arg_base, argc)
+        if let Some(v) = self.try_builtin_method(recv, key, base, arg_base, argc)? {
+            return Ok(LoopMethodRes::Value(v));
+        }
+        // Generic `get_prop` + call fallback (matches `interp_call_method_slow`):
+        // covers subclass inherited builtins (`NodeList.push`, `DOMTokenList.contains`),
+        // `toString`/`valueOf`, getters returning callables, `Bound`/`NativeClosure`, etc.
+        let prop = match self.get_prop(recv, key) {
+            Ok(v) => v,
+            Err(err) => return Err(self.throw_in_fn(func_id, err)),
+        };
+        if let Some((fid, closure)) = self.ic_plain_fn(prop) {
+            return Ok(LoopMethodRes::CallSettled(fid, closure, prop));
+        }
+        if prop.is_heap() {
+            let pidx = prop.heap_index();
+            if matches!(self.heap.get(pidx), HeapObj::Object(m) if m.is_ctor) {
+                let r = self.call_value_regs(prop, Value::UNDEFINED, base, arg_base, argc)?;
+                return Ok(LoopMethodRes::Value(r));
+            }
+            if let HeapObj::Native(id) = *self.heap.get(pidx) {
+                let r = if self.realm_global_objs.is_empty() && self.realm_fns.is_empty() {
+                    self.call_native_regs(id, recv, base, arg_base, argc)?
+                } else {
+                    self.call_value_regs(prop, recv, base, arg_base, argc)?
+                };
+                return Ok(LoopMethodRes::Value(r));
+            }
+            if matches!(
+                self.heap.get(pidx),
+                HeapObj::NativeClosure { .. }
+                    | HeapObj::Bound { .. }
+                    | HeapObj::BoundResolver { .. }
+                    | HeapObj::Proxy { .. }
+            ) || (self.fn_proto != 0 && pidx == self.fn_proto)
+            {
+                let r = self.call_value_regs(prop, recv, base, arg_base, argc)?;
+                return Ok(LoopMethodRes::Value(r));
+            }
+        }
+        let _ = self.resolve_callable_named(prop, key)?;
+        let r = self.call_value_regs(prop, recv, base, arg_base, argc)?;
+        Ok(LoopMethodRes::Value(r))
+    }
+
+    /// General fallback for `h_call_method_computed` (`recv[k](args)`), matching
+    /// `Instr::CallMethodComputed` in `dispatch_cold.rs`.
+    #[inline(never)]
+    fn loop_call_method_computed(
+        &mut self,
+        recv: Value,
+        k: Value,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> Result<LoopMethodRes, Thrown> {
+        let numeric_key = k.is_int() || k.is_double();
+        let try_builtin = !numeric_key
+            && !self.is_object_value(k)
+            && !(recv.is_heap() && matches!(self.heap.get(recv.heap_index()), HeapObj::Object(_)))
+            && !(k.is_heap() && matches!(self.heap.get(k.heap_index()), HeapObj::Symbol { .. }));
+        let kstr = if try_builtin {
+            self.display(k)
+        } else {
+            String::new()
+        };
+        if try_builtin {
+            if let Some(v) = self.try_builtin_method(recv, &kstr, base, arg_base, argc)? {
+                return Ok(LoopMethodRes::Value(v));
+            }
+        }
+        let method = self.get_index(recv, k)?;
+        if let Some((fid, closure)) = self.ic_plain_fn(method) {
+            return Ok(LoopMethodRes::CallSettled(fid, closure, method));
+        }
+        if method.is_heap() {
+            let midx = method.heap_index();
+            if let HeapObj::Native(id) = *self.heap.get(midx) {
+                let r = if self.realm_global_objs.is_empty() && self.realm_fns.is_empty() {
+                    self.call_native_regs(id, recv, base, arg_base, argc)?
+                } else {
+                    self.call_value_regs(method, recv, base, arg_base, argc)?
+                };
+                return Ok(LoopMethodRes::Value(r));
+            }
+            if matches!(
+                self.heap.get(midx),
+                HeapObj::NativeClosure { .. }
+                    | HeapObj::Bound { .. }
+                    | HeapObj::BoundResolver { .. }
+                    | HeapObj::Proxy { .. }
+            ) || (self.fn_proto != 0 && midx == self.fn_proto)
+            {
+                let r = self.call_value_regs(method, recv, base, arg_base, argc)?;
+                return Ok(LoopMethodRes::Value(r));
+            }
+        }
+        if !try_builtin {
+            match self.resolve_callable(method) {
+                Ok(_) => {}
+                Err(Thrown(msg)) => {
+                    let name = self.display(k);
+                    return Err(Thrown(format!("{msg} (property \"{name}\")")));
+                }
+            }
+        } else {
+            let _ = self.resolve_callable_named(method, &kstr)?;
+        }
+        let r = self.call_value_regs(method, recv, base, arg_base, argc)?;
+        Ok(LoopMethodRes::Value(r))
     }
 
     /// The runner is in the top frame from here on: `func_id`'s, whose
@@ -3843,11 +6598,16 @@ impl<'p> Vm<'p> {
             self.lite.loops.stack_trips += 1;
             return None;
         }
-        let p: &'p FuncProto = self.func(fid as usize);
-        let code: &'p [Instr] = if self.interp_fuse_ok() {
-            self.entered_code(fid, p)
+        let code: &'p [Instr] = if self.lite.loops.fuse_ok {
+            match self.entered_code.get(fid as usize) {
+                Some(&Some(c)) => c,
+                _ => {
+                    let p: &'p FuncProto = self.func(fid as usize);
+                    self.entered_code(fid, p)
+                }
+            }
         } else {
-            p.code.as_slice()
+            self.func(fid as usize).code.as_slice()
         };
         let new_base = self.regs.len();
         if !self.lean_push_or_decline(fid, closure, desc, recv, base, arg_base, argc, dst, ip_next, callee) {
@@ -3858,6 +6618,51 @@ impl<'p> Vm<'p> {
         self.maybe_gc();
         self.loop_frame_is(fid, closure, code.as_ptr() as usize, ops, new_base);
         self.lite.loops.pushes += 1;
+        Some(ops)
+    }
+
+    /// Proper tail call inside a runner-pushed frame (`h_tail_call`): reuses
+    /// the current frame in place when the callee takes the lean path.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn loop_tail_enter(
+        &mut self,
+        fid: u32,
+        closure: u32,
+        desc: u32,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+        callee: Value,
+    ) -> Option<*const Op> {
+        if !loop_frames_enabled() {
+            return None;
+        }
+        if stack_ptr() < self.lite.loops.stack_floor {
+            self.lite.loops.stack_trips += 1;
+            return None;
+        }
+        let code: &'p [Instr] = if self.lite.loops.fuse_ok {
+            match self.entered_code.get(fid as usize) {
+                Some(&Some(c)) => c,
+                _ => {
+                    let p: &'p FuncProto = self.func(fid as usize);
+                    self.entered_code(fid, p)
+                }
+            }
+        } else {
+            self.func(fid as usize).code.as_slice()
+        };
+        if !self.tail_reuse_for_loop(base, fid, closure, desc, callee, arg_base, argc) {
+            return None;
+        }
+        let ops = self.loop_fn(fid, code);
+        self.maybe_gc();
+        self.loop_frame_is(fid, closure, code.as_ptr() as usize, ops, base);
+        let t = &mut self.lite.loops;
+        if t.fuel > 1 {
+            t.fuel -= 1;
+        }
         Some(ops)
     }
 
@@ -3885,8 +6690,8 @@ impl<'p> Vm<'p> {
             let c = &self.frames[n - 2];
             (c.func, c.base, c.ip, c.closure)
         };
-        let (ops, code) = match self.lite.loops.fns.get(func as usize) {
-            Some(Some(f)) => (f.ops.as_ptr(), f.code),
+        let (ops, code) = match self.lite.loops.fns.get_mut(func as usize) {
+            Some(Some(f)) => (f.ops.as_mut_ptr() as *const Op, f.code),
             _ => unreachable!("the caller's positions"),
         };
         self.pop_frame_fast(v, usize::MAX);
@@ -3962,11 +6767,16 @@ impl<'p> Vm<'p> {
 
     #[inline(never)]
     fn loop_run(&mut self, func_id: u32, base: usize, head: usize, code: &'p [Instr]) -> usize {
+        self.lite_ensure_tables();
         let i = func_id as usize;
+        let epoch = self.global_route_epoch;
         // A loop the runner gave back stays the dispatch loop's: its every
         // back-edge comes here until the table holds it, so this is first.
         if let Some(Some(f)) = self.lite.loops.fns.get_mut(i) {
-            if f.code == code.as_ptr() as usize && f.strikes[head] >= MAX_STRIKES {
+            if f.code == code.as_ptr() as usize
+                && f.route_epoch == epoch
+                && f.strikes[head] >= MAX_STRIKES
+            {
                 // Counted once (the strikes then read `GONE`); with every
                 // loop of the function gone, its back-edges stop asking.
                 let all = if f.strikes[head] != GONE {
@@ -3992,9 +6802,12 @@ impl<'p> Vm<'p> {
         }
         // A collection due now is the dispatch loop's to run, and under the
         // collector's stress mode every back-edge is.
-        if self.heap.gc_requested() || self.gc_stress || !self.loop_globals_plain() {
+        if self.heap.gc_requested() || self.gc_stress || !self.loop_globals_env_ok() {
             return head;
         }
+        self.lite.loops.fuse_ok = self.interp_fuse_ok();
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        self.refresh_ci_pristine();
         let ops = self.loop_fn(func_id, code);
         let floor = self.frames.len();
         let closure = self.frames[floor - 1].closure;
@@ -4002,8 +6815,9 @@ impl<'p> Vm<'p> {
         // back what the handlers of the entry above it go on with.
         let outer = {
             let t = &self.lite.loops;
-            (t.code, t.ops, t.regs, t.closure, t.func, t.floor, t.fuel, t.stack_floor)
+            (t.code, t.ops, t.regs, t.closure, t.func, t.floor, t.fuel, t.stack_floor, t.route_epoch)
         };
+        self.lite.loops.route_epoch = epoch;
         self.loop_frame_is(func_id, closure, code.as_ptr() as usize, ops, base);
         let trips = self.lite.loops.stack_trips;
         let vm = self as *mut Self as *mut c_void;
@@ -4044,7 +6858,10 @@ impl<'p> Vm<'p> {
         let left = left & !(LEAVE | THREW | PAUSE);
         let ip = (left - self.lite.loops.ops) / std::mem::size_of::<Op>();
         let top = self.frames.len() - 1;
-        let moved = top + 1 != floor;
+        let moved = top + 1 != floor
+            || self.frames[top].func != func_id
+            || self.frames[top].closure != closure
+            || self.frames[top].base != base;
         if moved || threw {
             self.frames[top].ip = ip;
         }
@@ -4079,7 +6896,7 @@ impl<'p> Vm<'p> {
         }
         {
             let t = &mut self.lite.loops;
-            (t.code, t.ops, t.regs, t.closure, t.func, t.floor, t.fuel, t.stack_floor) = outer;
+            (t.code, t.ops, t.regs, t.closure, t.func, t.floor, t.fuel, t.stack_floor, t.route_epoch) = outer;
             t.upv_tag = 0;
         }
         if threw {

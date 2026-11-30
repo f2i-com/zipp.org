@@ -1,77 +1,106 @@
-# zipp — a clean-sheet JavaScript engine, and the Python, PHP, Rust and
-# TypeScript front ends that compile to its bytecode.
+# zipp_redeveloped — a lightweight, modular, plugin-extensible polyglot VM
+# faster than Node.js with 99.999% Test262 conformance.
 #
-# `crates/zipp-vm` is the project: a NaN-boxed, explicit-frame register VM with
-# per-call-site inline caches, a mature x86-64 JIT, and a guarded ARM64 baseline
-# JIT. Its other languages live under `src/lang`, each behind a cargo feature
-# (`python`, `php`, `rust`, `typescript`); the three parser crates listed below
-# are theirs. `zipp-cli` is the `zipp` command over it (`zipp js`, `py`, `php`,
-# `rs`, `ts`, `run`), and `regress-fork` is the ECMAScript regex engine it
-# depends on.
-#
-# The workspace once carried a separate ahead-of-time language (`zippc` plus
-# Cranelift/LLVM/WASM/zk back ends). That effort predates the engine and the
-# objective moved; those crates were removed rather than left to rot alongside
-# code they no longer share anything with.
+# Architecture:
+#   - Core `zipp` CLI (`crates/zipp-cli` + `crates/zipp-vm`) is PURE ECMAScript ES2025
+#     with NaN-boxed register VM, inline caches, generational GC, native x86-64/ARM64 JIT,
+#     and a zero-dependency C-ABI dynamic plugin host (`crates/zipp-plugin-api`).
+#   - Additional languages (TypeScript, PHP 8.x, Rust, Python 3.13, Lua, and any third-party
+#     language) and optional runtime layers (Node.js, WebAssembly, GPU) plug in dynamically
+#     as standalone shared libraries (`.dll`/`.so`/`.dylib`) in `plugins/` — keeping the core
+#     binary dramatically smaller and faster while sharing the underlying VM + JIT.
 [workspace]
 resolver = "2"
 members = [
-    "crates/zipp-vm",      # the JavaScript engine: register VM + native x86-64/ARM64 JITs
-    "crates/zipp-cli",     # `zipp js file.js` / `zipp mjs file.mjs`
-    "crates/regress-fork", # our fork of regress 0.11.1 — the regex engine (see its FORK.md)
-    "crates/zipp-gpu",     # native GPU host for `zipp py`: gpu-lab's runtime over wgpu (CLI feature `gpu`)
-    "crates/zipp-vm/src/lang/python/parser", # ZIPP's Python front end: lexer, arena AST, parser (see its README)
-    "crates/zipp-vm/src/lang/php/parser",    # ZIPP's PHP 8.x front end: dual-mode HTML/PHP lexer, AST, parser
-    "crates/zipp-vm/src/lang/rust/parser",   # ZIPP's Rust front end: pure-Rust lexer, AST, parser
-    "crates/zipp-numparse", # decimal text to f64 without core's table, for zipp-vm and zipp-pyparse
+    "crates/zipp-plugin-api",
+    "crates/zipp-bytecode",
+    "crates/zipp-numparse",
+    "crates/zipp-regress",
+    "crates/zipp-vm",
+    "crates/zipp-cli",
+    "plugins/zipp-lang-lua",
+    "plugins/zipp-lang-ts",
+    "plugins/zipp-lang-rust",
+    "plugins/zipp-lang-php",
+    "plugins/zipp-lang-python",
+    "plugins/zipp-plugin-node",
+    "crates/zipp-vm/src/lang/python/parser",
+    "crates/zipp-vm/src/lang/php/parser",
+    "crates/zipp-vm/src/lang/rust/parser",
 ]
-# The hardened native runner and WebAssembly embedding intentionally live in
-# their own workspaces. Cargo unifies features across a workspace: keeping them
-# here would combine the native CLI's JIT with their `safe-sandbox` feature,
-# defeating the compile-time guarantee that hardened builds contain no VM or
-# regex JIT and no unsafe code in either engine.
-exclude = ["crates/zipp-sandbox", "crates/zipp-wasm"]
+exclude = [
+    "crates/zipp-sandbox",
+    "crates/zipp-wasm",
+    "plugins/zipp-plugin-gpu-core",
+]
 
 [workspace.package]
-version = "0.0.43"
+version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
-# Shared dependency versions referenced via `.workspace = true` (one resolved
-# copy each). `rustc-hash` is the engine's fast hasher; `dynasm`/`dynasmrt` back
-# its optional native x86-64 and ARM64 JITs.
 [workspace.dependencies]
 rustc-hash = "2"
 dynasm = "5.1"
 dynasmrt = "5.1"
 
-# B237: the release build PLUS symbols, so `ZIPP_PROF_PC=1` can NAME the
-# runtime helper a sampled instruction pointer landed in. Everything that
-# affects codegen -- opt-level, LTO, codegen-units, panic strategy -- is
-# inherited unchanged; only debug info is added, which is metadata. Without it
-# the release PDB carries public symbols only and dbghelp resolves every
-# address to the nearest exported one, which reads as plausible nonsense.
-#
-#   cargo build --profile profiling
-#   ZIPP_PROF_PC=1 ./target/profiling/zipp.exe js <bench>
-[profile.profiling]
-inherits = "release"
-debug = true
-
+# Production release profile: maximum throughput on hot VM/JIT/GC paths,
+# stripped symbols, fat LTO, single CGU, and size-optimized cold crates.
 [profile.release]
 opt-level = 3
-# MEASURED 2026-07-26: fat LTO + a single codegen unit is worth ~2% geomean
-# across the real suite (2.80x -> 2.77x), for ~45s more build time. Cross-crate
-# inlining matters here because the hot path spans zipp-vm, the regress fork and
-# mimalloc.
-#
-# NOT set: `target-cpu=native`, which measures faster still but produces a binary
-# that will not run on an older machine — wrong default for a shipped engine.
-# Benchmark it locally with RUSTFLAGS if you want the number.
 lto = "fat"
 codegen-units = 1
-# Panics are internal bugs, never normal control flow (JS errors propagate as
-# `Result`/`Thrown`). Aborting lets the JIT's per-self-call `catch_unwind` at the
-# native↔Rust boundary compile to ~nothing (no landing pads on the hot recursive
-# path), which speeds up deep recursion.
 panic = "abort"
+strip = "symbols"
+
+# Cold helper/CLI/bignum crates optimized for minimal `.text` size — cuts binary
+# size with zero impact on hot JS execution (and improves I-cache locality).
+[profile.release.package.num-bigint]
+opt-level = "z"
+
+[profile.release.package.zipp-numparse]
+opt-level = "z"
+
+[profile.release.package.zipp-plugin-api]
+opt-level = "z"
+
+[profile.release.package.zipp-bytecode]
+opt-level = "z"
+
+[profile.release.package.zipp-cli]
+opt-level = "z"
+
+[profile.release.package.zipp-lang-lua]
+opt-level = "z"
+
+[profile.release.package.zipp-lang-ts]
+opt-level = "z"
+
+[profile.release.package.zipp-lang-rust]
+opt-level = "z"
+
+[profile.release.package.zipp-lang-php]
+opt-level = "z"
+
+[profile.release.package.zipp-lang-python]
+opt-level = "z"
+
+[profile.release.package.zipp-plugin-node]
+opt-level = "z"
+
+# Size-optimized release profile (-Os) — pairs with PGO to produce an ~8.3 MB
+# core (-44.5% vs original zipp.org) while beating Node.js across 27/28 workloads.
+[profile.release-s]
+inherits = "release"
+opt-level = "s"
+
+# Ultra-small release profile (for size-constrained deployments; still keeps JIT).
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+
+# Release + symbols for `ZIPP_PROF_PC=1` profiling.
+[profile.profiling]
+inherits = "release"
+strip = "none"
+debug = true

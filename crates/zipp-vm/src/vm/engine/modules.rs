@@ -254,6 +254,80 @@ impl<'p> Vm<'p> {
         resolved
     }
 
+    fn is_real_non_symlink_dir(&mut self, dir: &std::path::Path) -> bool {
+        if let Some(&ok) = self.module_real_dirs.get(dir) {
+            return ok;
+        }
+        let ok = std::fs::symlink_metadata(dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+        self.module_real_dirs.insert(dir.to_path_buf(), ok);
+        ok
+    }
+
+    /// Lexically collapse `.` and `..` in `raw_path` ONLY when every popped
+    /// directory component is verified not to be a symlink. Returns `None` if
+    /// `raw_path` had no `.`/`..` to collapse or any popped directory may be a
+    /// symlink.
+    fn safe_collapse_relative_path(
+        &mut self,
+        raw_path: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        let mut had_dot = false;
+        for c in raw_path.components() {
+            if matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            ) {
+                had_dot = true;
+                break;
+            }
+        }
+        if !had_dot {
+            return None;
+        }
+        let mut path = std::path::PathBuf::new();
+        for component in raw_path.components() {
+            match component {
+                std::path::Component::Prefix(prefix) => path.push(prefix.as_os_str()),
+                std::path::Component::RootDir => path.push(component.as_os_str()),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if !self.is_real_non_symlink_dir(&path) || !path.pop() {
+                        return None;
+                    }
+                }
+                std::path::Component::Normal(part) => path.push(part),
+            }
+        }
+        Some(path)
+    }
+
+    /// Canonicalize a resolved existing file path using `module_canon_memo`
+    /// (and symlink-verified `.`/`..` collapse) so repeated `require()` calls
+    /// avoid redundant OS canonicalization syscalls.
+    #[cfg(feature = "node")]
+    pub(crate) fn canonicalize_cached_node_file(&mut self, p: std::path::PathBuf) -> std::path::PathBuf {
+        if let Some(hit) = self.module_canon_memo.get(&p) {
+            return hit.clone();
+        }
+        let collapsed = self.safe_collapse_relative_path(&p);
+        if let Some(ref cpath) = collapsed {
+            if let Some(hit) = self.module_canon_memo.get(cpath) {
+                let hit = hit.clone();
+                self.module_canon_memo.insert(p, hit.clone());
+                return hit;
+            }
+        }
+        let target = collapsed.as_deref().unwrap_or(p.as_path());
+        let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        self.module_canon_memo.insert(p, canon.clone());
+        if let Some(cpath) = collapsed {
+            self.module_canon_memo.insert(cpath, canon.clone());
+        }
+        self.module_canon_memo.insert(canon.clone(), canon.clone());
+        canon
+    }
+
     pub(crate) fn resolve_module_path(
         &mut self,
         raw_path: &std::path::Path,
@@ -267,8 +341,24 @@ impl<'p> Vm<'p> {
         if let Some(c) = self.module_canon_memo.get(raw_path) {
             return Ok(c.clone());
         }
+        // Sibling relative imports (`../interface/node.js` from 70 files in
+        // `esm/html/`) collapse to the same canonical path once the popped
+        // directory is proven non-symlink, avoiding repeated `canonicalize`.
+        let collapsed = self.safe_collapse_relative_path(raw_path);
+        if let Some(ref lex) = collapsed {
+            if let Some(c) = self.module_canon_memo.get(lex).cloned() {
+                if self.module_root.as_deref().is_none_or(|r| c.starts_with(r)) {
+                    self.module_canon_memo.insert(raw_path.to_path_buf(), c.clone());
+                    return Ok(c);
+                }
+            }
+        }
         let c = canonical_module_path(self.module_root.as_deref(), raw_path)?;
         self.module_canon_memo.insert(raw_path.to_path_buf(), c.clone());
+        if let Some(lex) = collapsed {
+            self.module_canon_memo.entry(lex).or_insert_with(|| c.clone());
+        }
+        self.module_canon_memo.entry(c.clone()).or_insert_with(|| c.clone());
         Ok(c)
     }
 
@@ -456,7 +546,7 @@ impl<'p> Vm<'p> {
             if let Some(&(_, _, ns)) = self
                 .module_func_ranges
                 .iter()
-                .find(|&&(s, e, _)| fid >= s && fid < e)
+                .find(|&&(s, e, ns)| fid >= s && fid < e && ns != u32::MAX)
             {
                 Some(Some(ns))
             } else if (fid as usize) < self.main_func_count {
@@ -766,14 +856,25 @@ impl<'p> Vm<'p> {
             return Ok(Value::heap(ns_idx));
         }
         // Node's builtins and CommonJS files, for a program run with Node's
-        // globals: a namespace over what they export.
+        // globals: a namespace over what they export. Reuse source text if
+        // `node_format` already read the file to detect ES module syntax.
         #[cfg(feature = "node")]
-        if self.node_installed {
-            if let Some(ns) = self.node_import_special(&path)? {
+        let prefetched_code = if self.node_installed {
+            let (special, src) =
+                self.node_import_special_or_source(&path, self.module_max_bytes.is_none())?;
+            if let Some(ns) = special {
                 return Ok(ns);
             }
-        }
-        let code = self.read_module_text(&path)?;
+            src
+        } else {
+            None
+        };
+        #[cfg(not(feature = "node"))]
+        let prefetched_code: Option<String> = None;
+        let code = match prefetched_code {
+            Some(s) => s,
+            None => self.read_module_text(&path)?,
+        };
         let ast = crate::lang::ts::parse_module_file(&path, &code).map_err(Thrown)?;
         let mut prog = match crate::compile::compile_eval(
             &ast,
@@ -1027,7 +1128,7 @@ impl<'p> Vm<'p> {
             match prepared {
                 Ok((gmap, base_func)) => {
                     let end = (self.main_func_count + self.eval_funcs.len()) as u32;
-                    self.module_func_ranges.push((base_func, end, ns_idx));
+                    self.push_module_func_range(base_func, end, ns_idx);
                     full = self.register_module_own(ns_idx, &path, &exports, &names, &gmap);
                     gmap_base = Some((gmap, base_func));
                 }
@@ -1335,7 +1436,7 @@ impl<'p> Vm<'p> {
                 match prepared {
                     Ok((gmap, base_func)) => {
                         let end = (self.main_func_count + self.eval_funcs.len()) as u32;
-                        self.module_func_ranges.push((base_func, end, ns_idx));
+                        self.push_module_func_range(base_func, end, ns_idx);
                         full = self.register_module_own(ns_idx, &path, &exports, &names, &gmap);
                         (gmap, base_func)
                     }

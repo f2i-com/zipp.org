@@ -23,6 +23,7 @@ argon2 = { version = "0.5", features = ["std"], optional = true }
 # Decimal text to f64 without core's 10 KB power-of-five table (`num_parse`).
 # A crate of its own because zipp-pyparse uses it too.
 zipp-numparse = { path = "../zipp-numparse" }
+zipp-bytecode = { path = "../zipp-bytecode" }
 rustc-hash = { workspace = true }
 # Substring search over a string's own WTF-8 bytes (`indexOf` and friends on a
 # string holding a lone surrogate). Already in the graph through the regex and
@@ -34,7 +35,8 @@ memchr = "2.8"
 # crate does not even compile against this code. See crates/regress-fork/FORK.md.
 # `utf16`: find_from_utf16/find_from_ucs2 — regex execution directly over
 # UTF-16 code units (ES semantics; ranges/positions are unit indices).
-regress = { package = "zipp-regress", path = "../regress-fork", features = ["utf16"] }
+regress = { package = "zipp-regress", path = "../zipp-regress", features = ["utf16"] }
+zipp-plugin-api = { path = "../zipp-plugin-api", optional = true }
 # Arbitrary-precision BigInt (pure Rust). The common path stays `i128`
 # (`HeapObj::BigInt`); `num-bigint` only backs values outside i128 range
 # (`HeapObj::BigIntBig`) — see vm/bigint.rs for the canonical-form invariant.
@@ -73,6 +75,9 @@ dynasm = { workspace = true, optional = true }
 dynasmrt = { workspace = true, optional = true }
 self_cell = "1.3.0"
 
+[build-dependencies]
+zipp-plugin-api = { path = "../zipp-plugin-api" }
+
 [dev-dependencies]
 # The reference `src/unorm.rs` is generated from and checked against, code
 # point by code point. Not linked into the engine.
@@ -85,7 +90,7 @@ wat = "1"
 # Artifact-internal, subtractive profile for the standalone ZIPP Lite WASM.
 # Retains ECMAScript core; omits ECMA-402 and Temporal. Do not feature-unify
 # with full embedders. Python and JIT are deliberately incompatible.
-wasm-lite = ["safe-sandbox", "wasm-no-fs-loader", "wasm-single-agent", "regress/compact-utf16"]
+wasm-lite = ["safe-sandbox", "wasm-no-fs-loader", "wasm-single-agent", "regress/compact-utf16", "zipp-bytecode/wasm-lite"]
 # The full WebAssembly artifacts share the UTF-16 and UCS-2 matcher bodies
 # too. The ASCII matcher, which serves every ASCII subject, stays its own.
 wasm-compact-regex = ["regress/compact-utf16"]
@@ -95,13 +100,13 @@ wasm-compact-regex = ["regress/compact-utf16"]
 # `zipp py`/`zipp run`, turns on its Python loop tier with
 # `ScriptState::enable_vm_jit`). Off by default so the JavaScript engine is
 # unchanged.
-python = ["dep:zipp-pyparse", "instrument"]
+python = ["dep:zipp-pyparse", "instrument", "zipp-bytecode/python"]
 # Experimental PHP 8.x frontend & HTTP SAPI runtime (`lang/php`).
 # Off by default so the JavaScript engine is unchanged.
-php = ["dep:zipp-phpparse", "instrument"]
+php = ["dep:zipp-phpparse", "instrument", "zipp-bytecode/php"]
 # Experimental Rust language frontend & backend runtime (`lang/rust`).
 # Off by default so the JavaScript engine is unchanged.
-rust = ["dep:zipp-rsparse", "instrument"]
+rust = ["dep:zipp-rsparse", "instrument", "zipp-bytecode/rust"]
 # Pure safe Rust Argon2id password hashing for `zipp rs` backend apps.
 rust-argon2 = ["rust", "dep:argon2"]
 # Optional bundled C SQLite (FTS5/R-Tree/JSON1) fallback for `zipp rs` backend
@@ -126,11 +131,21 @@ python-native-gpu = ["python"]
 # Native x86-64 and ARM64 JIT tiers (dynasm). On by default on supported targets; the
 # `codegen` module is `#[cfg(feature = "jit")]` so a `--no-default-features`
 # build is a pure interpreter with no unsafe codegen.
-default = ["jit", "typescript", "webassembly", "node"]
+# Lean core defaults: pure ES2025 JS VM + native JIT + C-ABI plugin host.
+# Additional languages (TypeScript, Python, PHP, Rust, Lua) and capabilities
+# (Node, WebAssembly, GPU) plug in dynamically as separate modular plugins, or
+# may be opted in statically via Cargo features for single-binary/WASM builds.
+default = ["jit", "plugin-host", "node"]
+# C-ABI dynamic plugin host bridge (`vm/plugin_host.rs`).
+plugin-host = ["dep:zipp-plugin-api", "zipp-bytecode/plugin-host"]
+# Keep all ~340 historical B001-B279 same-binary A/B `ZIPP_NO_*` switches
+# runtime-readable. Off by default in production builds so LLVM dead-code-
+# eliminates legacy fallback paths and removes atomic loads from hot paths.
+dev-switches = []
 # Node's globals and core modules (`lang/js/node`) for a program the `zipp`
-# command runs from a file: about 400 KB of embedded JavaScript. Off in the
-# WebAssembly engines and the hardened sandbox, which never run the layer.
-node = []
+# command runs from a file: ZLZ1-compressed (~115 KB in .rdata vs 386 KB raw).
+# Off in the WebAssembly engines and the hardened sandbox.
+node = ["dep:zipp-plugin-api"]
 # The `WebAssembly` global (see the `wasmi` dependency).
 webassembly = ["dep:wasmi", "dep:wasmi_core"]
 # Loop dispatch for WebAssembly, whatever the build: for optimised builds that
@@ -169,7 +184,7 @@ meter-only = ["instrument"]
 # ScriptState has no filesystem-module-loader host surface, so retaining that
 # unreachable loader only enlarges the artifact and its interpreter dispatch.
 # Like `meter-only`, keep this out of feature-unified general zipp-vm graphs.
-wasm-no-fs-loader = ["meter-only"]
+wasm-no-fs-loader = ["meter-only", "zipp-bytecode/wasm-no-fs-loader"]
 # Artifact-internal specialization for the standalone zipp-wasm build. Browser
 # Workers provide the process/isolation boundary, so the embedded VM never
 # creates test262 `$262.agent.start` threads. The Atomics waiter machinery is
@@ -181,6 +196,7 @@ wasm-single-agent = ["meter-only"]
 # its index-based/safe implementations.
 safe-sandbox = [
     "instrument",
+    "zipp-bytecode/safe-sandbox",
     "regress/prohibit-unsafe",
     "regress/bounded-backtracking",
 ]

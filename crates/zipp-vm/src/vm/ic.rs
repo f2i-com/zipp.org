@@ -107,21 +107,39 @@ pub(crate) const OWN_SLOT_CACHE_SLOTS: usize = 16384;
 #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
 pub(crate) const OWN_SLOT_CACHE_SLOTS: usize = 4096;
 
-/// One answer of [`Vm::own_pos`]: in an object of shape `shape`, the key of
-/// `len` bytes held zero-padded in `w0`/`w1` is at `slot`, or absent when
-/// `slot` is `u32::MAX`. `shape` is never `DICT`, so the empty entry (shape
-/// 0) matches nothing.
+/// One answer of [`Vm::own_pos`]: in an object of shape `shape` (< 2^27), the
+/// key of `len` (<= 24) bytes held zero-padded in `w0`/`w1`/`w2` is at `slot`,
+/// or absent when `slot` is `u32::MAX`. Packing `shape` (27 bits) and `len`
+/// (5 bits) into `shape_len` keeps `OwnSlot` at exactly 32 bytes while caching
+/// 17–24 byte DOM/AST property names (`firstElementChild`, `nextElementSibling`,
+/// `previousElementSibling`, `getElementsByTagName`, `getElementsByClassName`).
 #[derive(Clone, Copy)]
 pub(crate) struct OwnSlot {
-    shape: u32,
-    len: u32,
+    shape_len: u32,
     slot: u32,
     w0: u64,
     w1: u64,
+    w2: u64,
+}
+
+const OWN_SLOT_MAX_KEY_LEN: usize = 24;
+const OWN_SLOT_MAX_SHAPE: u32 = (1 << 27) - 1;
+const _: () = assert!(std::mem::size_of::<OwnSlot>() == 32);
+const _: () = assert!(crate::shape::DICT == 0);
+
+#[inline(always)]
+const fn pack_shape_len(shape: u32, len: usize) -> u32 {
+    shape | ((len as u32) << 27)
 }
 
 impl OwnSlot {
-    pub(crate) const EMPTY: OwnSlot = OwnSlot { shape: crate::shape::DICT, len: 0, slot: 0, w0: 0, w1: 0 };
+    pub(crate) const EMPTY: OwnSlot = OwnSlot {
+        shape_len: crate::shape::DICT,
+        slot: 0,
+        w0: 0,
+        w1: 0,
+        w2: 0,
+    };
     /// In `slot`: the property there is an accessor. A shape fixes its
     /// properties' attributes, so the bit holds as long as the answer does.
     const ACCESSOR: u32 = 1 << 31;
@@ -130,7 +148,31 @@ impl OwnSlot {
     const FLAGS: u32 = Self::ACCESSOR | Self::READONLY;
 }
 
-/// A key of at most 16 bytes as two little-endian words, zero-padded.
+/// A key of at most 24 bytes as three little-endian words, zero-padded.
+#[inline(always)]
+pub(crate) fn key_words3(b: &[u8]) -> (u64, u64, u64) {
+    let n = b.len();
+    if n <= 8 {
+        (load_le_short(b), 0, 0)
+    } else if n <= 16 {
+        let (lo, hi) = b.split_at(8);
+        (
+            u64::from_le_bytes(lo.try_into().expect("8 bytes")),
+            load_le_short(hi),
+            0,
+        )
+    } else {
+        let (w0, rest) = b.split_at(8);
+        let (w1, w2) = rest.split_at(8);
+        (
+            u64::from_le_bytes(w0.try_into().expect("8 bytes")),
+            u64::from_le_bytes(w1.try_into().expect("8 bytes")),
+            load_le_short(w2),
+        )
+    }
+}
+
+/// A key of at most 16 bytes as two little-endian words, zero-padded (still used by short-key callers).
 #[inline(always)]
 pub(crate) fn key_words(b: &[u8]) -> (u64, u64) {
     if b.len() > 8 {
@@ -164,9 +206,9 @@ fn load_le_short(b: &[u8]) -> u64 {
 }
 
 #[inline(always)]
-fn own_slot_index(shape: u32, w0: u64, len: usize) -> usize {
-    let h = (shape as u64 | (len as u64) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ w0.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+fn own_slot_index(shape_len: u32, w0: u64, w1: u64) -> usize {
+    let h = (shape_len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (w0 ^ w1.rotate_left(17)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     (h >> (64 - OWN_SLOT_CACHE_SLOTS.trailing_zeros())) as usize
 }
 #[cfg(all(feature = "meter-only", not(feature = "jit")))]
@@ -1084,7 +1126,7 @@ impl<'p> Vm<'p> {
                     return None;
                 };
                 let s = slot as usize;
-                if hm.is_ctor || hm.key_get(s).is_none() || !hm.attr_at(s).accessor {
+                if hm.is_ctor || hm.key_get(s).is_none() || !hm.is_accessor_at(s) {
                     return None;
                 }
                 let f = if set { hm.attr_at(s).setter } else { hm.val_at(s) };
@@ -1268,6 +1310,76 @@ impl<'p> Vm<'p> {
         None
     }
 
+    /// Polymorphic same-callee class-method ways for Tier O: harvests up to
+    /// `IC_WAYS` distinct `(recv_shape, class, ver)` guards from `site.entries`
+    /// that all resolve to the same `(fid, callee.bits())`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn ic_class_method_poly(&self, func_id: u32, ip: usize) -> Option<crate::codegen::ClassPolyLane> {
+        let site = self.ic_site(func_id, ip)?;
+        if site.n < 2 {
+            return None;
+        }
+        let entries = &site.entries[..site.n as usize];
+        let proto = self.func(func_id as usize);
+        let name_idx = match proto.code.get(ip).copied()? {
+            Instr::CallMethod { name, .. } => name,
+            _ => return None,
+        };
+        let key = proto.string_constants.get(name_idx as usize)?.as_str();
+        let cur_epoch = self.class_proto_epoch;
+        let mut cands: Vec<(u32, u32, u32, u32, u64)> = Vec::new();
+        for e in entries {
+            if let IcEntry::ClassMethod {
+                class,
+                ver,
+                epoch,
+                callee,
+                recv_shape,
+                fid,
+                ..
+            } = *e
+            {
+                if recv_shape != crate::shape::DICT
+                    && crate::heap::class_mirror_fid(class) != crate::heap::FID_MIRROR_NONE
+                    && ver == self.heap.version_of(class)
+                    && (epoch == cur_epoch
+                        || self.class_chain_member_still_valid(class, key, callee.bits(), false))
+                    && !cands.iter().any(|&(sh, cl, _, _, _)| sh == recv_shape && cl == class)
+                {
+                    cands.push((recv_shape, class, ver, fid, callee.bits()));
+                }
+            }
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(u32, u64, usize)> = None;
+        for &(_, _, _, fid, val) in &cands {
+            if best.is_some_and(|(bf, bv, _)| bf == fid && bv == val) {
+                continue;
+            }
+            let cnt = cands
+                .iter()
+                .filter(|&&(_, _, _, f, v)| f == fid && v == val)
+                .count();
+            if cnt >= 2 && best.is_none_or(|(_, _, bc)| cnt > bc) {
+                best = Some((fid, val, cnt));
+            }
+        }
+        let (fid, value, _) = best?;
+        let ways: Vec<(u32, u32, u32)> = cands
+            .into_iter()
+            .filter(|&(_, _, _, f, v)| f == fid && v == value)
+            .map(|(sh, cl, ver, _, _)| (sh, cl, ver))
+            .collect();
+        Some(crate::codegen::ClassPolyLane {
+            ways,
+            epoch: cur_epoch,
+            value,
+            fid,
+        })
+    }
+
     /// The own data (and optionally proved-absent default-proto) properties the
     /// `GetProp` at `(func_id, ip)`'s interpreter cache and Tier-C/OSR 32-way
     /// native shape-pair IC hold, as `(receiver shape, slot)` pairs (with
@@ -1303,6 +1415,31 @@ impl<'p> Vm<'p> {
             );
         self.jit
             .harvest_ic_shape_pairs(func_id, ip as u32, allow_absent, &mut ways, MAX_POLY_WAYS);
+        ways
+    }
+
+    /// Up to 8 writable own-data `(shape, slot)` ways for an `Instr::SetProp`
+    /// site, harvested from both its interpreter IC and its direct-form native
+    /// shape-pair IC (both of which only admit writable own-data non-`class_proto`
+    /// slots on `SetProp` sites).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn ic_own_writable_ways(&self, func_id: u32, ip: usize) -> Vec<(u32, u32)> {
+        const MAX_POLY_WAYS: usize = 8;
+        let mut ways: Vec<(u32, u32)> = Vec::new();
+        if let Some(site) = self.ic_site(func_id, ip) {
+            for e in &site.entries[..site.n as usize] {
+                if let IcEntry::OwnData { shape, slot } = *e {
+                    if shape != crate::shape::DICT && !ways.iter().any(|&(sh, _)| sh == shape) {
+                        ways.push((shape, slot));
+                        if ways.len() >= MAX_POLY_WAYS {
+                            return ways;
+                        }
+                    }
+                }
+            }
+        }
+        self.jit
+            .harvest_ic_shape_pairs(func_id, ip as u32, false, &mut ways, MAX_POLY_WAYS);
         ways
     }
 
@@ -1465,6 +1602,76 @@ impl<'p> Vm<'p> {
             }
         }
         None
+    }
+
+    /// Polymorphic same-callee class-getter ways for Tier O: harvests up to
+    /// `IC_WAYS` distinct `(recv_shape, class, ver)` guards from `site.entries`
+    /// that all resolve to the same plain user getter `(fid, getter.bits())`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn ic_class_getter_poly(&self, func_id: u32, ip: usize) -> Option<crate::codegen::ClassPolyLane> {
+        let site = self.ic_site(func_id, ip)?;
+        if site.n < 2 {
+            return None;
+        }
+        let entries = &site.entries[..site.n as usize];
+        let proto = self.func(func_id as usize);
+        let name_idx = match proto.code.get(ip).copied()? {
+            Instr::GetProp { name, .. } => name,
+            _ => return None,
+        };
+        let key = proto.string_constants.get(name_idx as usize)?.as_str();
+        let cur_epoch = self.class_proto_epoch;
+        let mut cands: Vec<(u32, u32, u32, u32, u64)> = Vec::new();
+        for e in entries {
+            if let IcEntry::ClassGetter {
+                class,
+                ver,
+                epoch,
+                getter,
+                recv_shape,
+            } = *e
+            {
+                if recv_shape != crate::shape::DICT
+                    && crate::heap::class_mirror_fid(class) != crate::heap::FID_MIRROR_NONE
+                    && ver == self.heap.version_of(class)
+                    && (epoch == cur_epoch
+                        || self.class_chain_member_still_valid(class, key, getter.bits(), true))
+                    && !cands.iter().any(|&(sh, cl, _, _, _)| sh == recv_shape && cl == class)
+                {
+                    if let Some((fid, _)) = self.ic_plain_fn(getter) {
+                        cands.push((recv_shape, class, ver, fid, getter.bits()));
+                    }
+                }
+            }
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(u32, u64, usize)> = None;
+        for &(_, _, _, fid, val) in &cands {
+            if best.is_some_and(|(bf, bv, _)| bf == fid && bv == val) {
+                continue;
+            }
+            let cnt = cands
+                .iter()
+                .filter(|&&(_, _, _, f, v)| f == fid && v == val)
+                .count();
+            if cnt >= 2 && best.is_none_or(|(_, _, bc)| cnt > bc) {
+                best = Some((fid, val, cnt));
+            }
+        }
+        let (fid, value, _) = best?;
+        let ways: Vec<(u32, u32, u32)> = cands
+            .into_iter()
+            .filter(|&(_, _, _, f, v)| f == fid && v == value)
+            .map(|(sh, cl, ver, _, _)| (sh, cl, ver))
+            .collect();
+        Some(crate::codegen::ClassPolyLane {
+            ways,
+            epoch: cur_epoch,
+            value,
+            fid,
+        })
     }
 
     /// Remember that the key of the property instruction at `(func_id, ip)`
@@ -1665,7 +1872,7 @@ impl<'p> Vm<'p> {
             _ => return Walked::No,
         };
         if let Some(i) = self.own_pos(m, key) {
-            return if m.attr_at(i).accessor {
+            return if m.is_accessor_at(i) {
                 Walked::OwnAcc { slot: i }
             } else {
                 Walked::OwnData { slot: i }
@@ -1706,36 +1913,35 @@ impl<'p> Vm<'p> {
     }
 }
 
-/// `m.pos(key)`, answered from `own_slot_cache` when `m` has a shape and
-/// `key` is at most 16 bytes.
+/// `m.pos(key)`, answered from `own_slot_cache` when `m` has a shape (< 2^27)
+/// and `key` is at most 24 bytes.
 ///
-/// A site that sees many layouts — Babel's `node.type`, `path.node`, the
-/// AST walkers of every bundled compiler — misses its shape-keyed ways on
-/// most reads, and each miss hashed the key and compared it against the
-/// object's heap-allocated key string (a quarter of a miss-heavy profile,
-/// and the set path asked twice). An object's shape fixes its key
-/// sequence, and shapes are never reissued, so one (shape, key) answer —
-/// a slot, or absent — holds for every object of that shape for the
-/// VM's life. Keys are compared by their bytes, not by address.
+/// A site that sees many layouts — Babel's `node.type`, `path.node`, DOM/AST
+/// walkers (`firstElementChild`, `nextElementSibling`, `getElementsByTagName`) —
+/// misses its shape-keyed ways on most reads, and each miss hashed the key and
+/// compared it against the object's heap-allocated key string. An object's
+/// shape fixes its key sequence, and shapes are never reissued, so one
+/// (shape, key) answer — a slot, or absent — holds for every object of that
+/// shape for the VM's life. Keys are compared by their bytes, not by address.
 #[inline]
 pub(crate) fn own_pos_in(cache: &[std::cell::Cell<OwnSlot>], m: &ObjMap, key: &str) -> Option<usize> {
     let sh = m.shape();
     let b = key.as_bytes();
-    if sh == crate::shape::DICT || b.len() > 16 {
+    if sh == crate::shape::DICT || sh > OWN_SLOT_MAX_SHAPE || b.len() > OWN_SLOT_MAX_KEY_LEN {
         return m.pos(key);
     }
-    let (w0, w1) = key_words(b);
-    let cell = &cache[own_slot_index(sh, w0, b.len())];
+    let sl = pack_shape_len(sh, b.len());
+    let (w0, w1, w2) = key_words3(b);
+    let cell = &cache[own_slot_index(sl, w0, w1)];
     let e = cell.get();
-    if e.shape == sh && e.len == b.len() as u32 && e.w0 == w0 && e.w1 == w1 {
+    if e.shape_len == sl && e.w0 == w0 && e.w1 == w1 && e.w2 == w2 {
         let r = (e.slot != u32::MAX).then_some((e.slot & !OwnSlot::FLAGS) as usize);
         debug_assert_eq!(r, m.pos(key), "own_slot_cache: a stale answer for {key:?}");
         return r;
     }
     let r = m.pos(key);
     cell.set(OwnSlot {
-        shape: sh,
-        len: b.len() as u32,
+        shape_len: sl,
         slot: r.map_or(u32::MAX, |s| {
             let a = m.attr_at(s);
             s as u32
@@ -1749,6 +1955,7 @@ pub(crate) fn own_pos_in(cache: &[std::cell::Cell<OwnSlot>], m: &ObjMap, key: &s
         }),
         w0,
         w1,
+        w2,
     });
     r
 }
@@ -1777,12 +1984,13 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn own_slot_probe(&self, sh: u32, key: &str) -> OwnSlotProbe {
         let b = key.as_bytes();
-        if sh == crate::shape::DICT || b.len() > 16 {
+        if sh == crate::shape::DICT || sh > OWN_SLOT_MAX_SHAPE || b.len() > OWN_SLOT_MAX_KEY_LEN {
             return OwnSlotProbe::Unknown;
         }
-        let (w0, w1) = key_words(b);
-        let e = self.own_slot_cache[own_slot_index(sh, w0, b.len())].get();
-        if e.shape == sh && e.len == b.len() as u32 && e.w0 == w0 && e.w1 == w1 {
+        let sl = pack_shape_len(sh, b.len());
+        let (w0, w1, w2) = key_words3(b);
+        let e = self.own_slot_cache[own_slot_index(sl, w0, w1)].get();
+        if e.shape_len == sl && e.w0 == w0 && e.w1 == w1 && e.w2 == w2 {
             if e.slot == u32::MAX {
                 OwnSlotProbe::Miss
             } else if e.slot & OwnSlot::ACCESSOR == 0 {
@@ -1822,12 +2030,17 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn own_writable_slot_cached(&self, sh: u32, key: &str) -> Option<u32> {
         let b = key.as_bytes();
-        if sh == crate::shape::DICT || b.len() > 16 {
+        if sh == crate::shape::DICT || sh > OWN_SLOT_MAX_SHAPE || b.len() > OWN_SLOT_MAX_KEY_LEN {
             return None;
         }
-        let (w0, w1) = key_words(b);
-        let e = self.own_slot_cache[own_slot_index(sh, w0, b.len())].get();
-        (e.shape == sh && e.len == b.len() as u32 && e.w0 == w0 && e.w1 == w1 && e.slot & OwnSlot::FLAGS == 0)
+        let sl = pack_shape_len(sh, b.len());
+        let (w0, w1, w2) = key_words3(b);
+        let e = self.own_slot_cache[own_slot_index(sl, w0, w1)].get();
+        (e.shape_len == sl
+            && e.w0 == w0
+            && e.w1 == w1
+            && e.w2 == w2
+            && e.slot & OwnSlot::FLAGS == 0)
             .then_some(e.slot)
     }
 
@@ -1880,15 +2093,16 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn own_data_slot_cached(&self, sh: u32, key: &str) -> Option<u32> {
         let b = key.as_bytes();
-        if sh == crate::shape::DICT || b.len() > 16 {
+        if sh == crate::shape::DICT || sh > OWN_SLOT_MAX_SHAPE || b.len() > OWN_SLOT_MAX_KEY_LEN {
             return None;
         }
-        let (w0, w1) = key_words(b);
-        let e = self.own_slot_cache[own_slot_index(sh, w0, b.len())].get();
-        (e.shape == sh
-            && e.len == b.len() as u32
+        let sl = pack_shape_len(sh, b.len());
+        let (w0, w1, w2) = key_words3(b);
+        let e = self.own_slot_cache[own_slot_index(sl, w0, w1)].get();
+        (e.shape_len == sl
             && e.w0 == w0
             && e.w1 == w1
+            && e.w2 == w2
             && e.slot & OwnSlot::ACCESSOR == 0)
             .then_some(e.slot & !OwnSlot::FLAGS)
     }
@@ -1926,38 +2140,84 @@ impl<'p> Vm<'p> {
         Some(v)
     }
 
-    /// [`Self::ic_get_prop_mega`] for a name of at most 8 bytes whose key word
-    /// the caller computed once (`key_words`: `w0`, the second word 0): the
-    /// (shape, key) memo's own data slot, with nothing out of line and the
-    /// site's cell left as it is. The loop runner's light `GetProp` handler
-    /// asks it; the memo's switch (`ic_mega_enabled`) was asked when the
-    /// handler's position was built.
+    /// Adaptive inline-cache resolver for `loop_tier`'s `h_get_prop` /
+    /// `h_get_prop_mono_miss`: resolves own-data reads via `SiteCell::own_read`,
+    /// `site.entries[0..site.n]`, and `own_slot_cache` (all key lengths up to
+    /// 24 bytes), returning `(shape, slot, value)` so the caller can cache
+    /// `(shape, slot)` directly inside its 32-byte `Op` struct.
     #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
-    #[inline(always)]
-    pub(crate) fn ic_get_prop_mega_short(&self, func_id: u32, ip: usize, recv: Value, w0: u64, len: u32) -> Option<Value> {
-        if !recv.is_heap() || !self.deferred_ns_state.is_empty() || !self.interp_own_resolve_vm_is_interpreter() {
-            return None;
-        }
-        if !self.ic_cell(func_id, ip).is_some_and(SiteCell::knows_own) {
+    #[inline(never)]
+    pub(crate) fn ic_get_prop_mono_resolve(
+        &self,
+        func_id: u32,
+        ip: usize,
+        recv: Value,
+        name: u32,
+    ) -> Option<(u32, u32, Value)> {
+        if !recv.is_heap() || !self.deferred_ns_state.is_empty() {
             return None;
         }
         let mir = self.heap.hot_mirror_of(recv.heap_index());
         if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
             return None;
         }
-        let e = self.own_slot_cache[own_slot_index(mir.shape, w0, len as usize)].get();
-        if e.shape != mir.shape || e.len != len || e.w0 != w0 || e.w1 != 0 || e.slot & OwnSlot::ACCESSOR != 0 {
+        let cell = self.ic_cell(func_id, ip)?;
+        if let Some(slot) = cell.own_read(mir.shape) {
+            // SAFETY: matching shape proves `vals` is live and holds `slot`.
+            let v = unsafe { *(mir.vals as *const Value).add(slot as usize) };
+            return Some((mir.shape, slot, v));
+        }
+        if let Some(site) = cell.site_ref() {
+            for e in &site.entries[..site.n as usize] {
+                if let IcEntry::OwnData { shape, slot } = *e {
+                    if shape == mir.shape {
+                        cell.set_own(mir.shape, slot, false);
+                        // SAFETY: matching shape proves `vals` is live and holds `slot`.
+                        let v = unsafe { *(mir.vals as *const Value).add(slot as usize) };
+                        return Some((mir.shape, slot, v));
+                    }
+                }
+            }
+        }
+        if !cell.knows_own() || !ic_mega_enabled() || !self.interp_own_resolve_vm_is_interpreter() {
             return None;
         }
-        // SAFETY: the mirror's shape proves `vals` is the map's live value
-        // column, and the memo's answer for that shape that it holds the slot.
-        Some(unsafe { *(mir.vals as *const Value).add((e.slot & !OwnSlot::FLAGS) as usize) })
+        let key: &'p str = self.func(func_id as usize).string_constants[name as usize].as_str();
+        let slot = self.own_data_slot_cached(mir.shape, key)?;
+        cell.set_own(mir.shape, slot, false);
+        // SAFETY: matching shape proves `vals` is live and holds `slot`.
+        let v = unsafe { *(mir.vals as *const Value).add(slot as usize) };
+        Some((mir.shape, slot, v))
+    }
+
+    /// Returns `(shape, slot)` when `(func_id, ip)` has a write-proven own-data
+    /// cache entry matching `recv`'s live shape (`SiteCell::own_write`), so
+    /// `loop_tier::b_set_prop` can self-specialize into `h_set_prop_mono`.
+    #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    #[inline]
+    pub(crate) fn ic_set_prop_mono_pair(&self, func_id: u32, ip: usize, recv: Value) -> Option<(u32, u32)> {
+        if !recv.is_heap() || !self.deferred_ns_state.is_empty() {
+            return None;
+        }
+        let mir = self.heap.hot_mirror_of(recv.heap_index());
+        if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
+            return None;
+        }
+        let slot = self.ic_cell(func_id, ip)?.own_write(mir.shape)?;
+        Some((mir.shape, slot))
     }
 
     /// [`Self::ic_get_prop_mega_short`] without the JIT's mirrors: no memo.
     #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(always)]
     pub(crate) fn ic_get_prop_mega_short(&self, _func_id: u32, _ip: usize, _recv: Value, _w0: u64, _len: u32) -> Option<Value> {
+        None
+    }
+
+    /// [`Self::ic_get_prop_mega_long`] without the JIT's mirrors: no memo.
+    #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    #[inline(always)]
+    pub(crate) fn ic_get_prop_mega_long(&self, _func_id: u32, _ip: usize, _recv: Value, _name: u32) -> Option<Value> {
         None
     }
 
@@ -2012,7 +2272,7 @@ impl<'p> Vm<'p> {
                         };
                         self.heap.guard_version(cur_next);
                         if let Some(i) = self.own_pos(m2, key) {
-                            if !m2.attr_at(i).accessor && self.heap.chain_epoch != 0 {
+                            if !m2.is_accessor_at(i) && self.heap.chain_epoch != 0 {
                                 return Walked::ChainDeepData {
                                     first,
                                     first_hop,
@@ -2050,7 +2310,7 @@ impl<'p> Vm<'p> {
             hops.0[hops.1 as usize] = (next, self.heap.guard_version(next));
             hops.1 += 1;
             if let Some(i) = self.own_pos(m2, key) {
-                return if m2.attr_at(i).accessor {
+                return if m2.is_accessor_at(i) {
                     Walked::ChainAcc {
                         first,
                         hops,
@@ -2235,7 +2495,7 @@ impl<'p> Vm<'p> {
         }
         let hm = self.ic_proto_deep_ok(idx, first, first_hop, holder, epoch)?;
         let s = slot as usize;
-        (s < hm.vals_len() && !hm.attr_at(s).accessor).then(|| hm.val_at(s))
+        (s < hm.vals_len() && !hm.is_accessor_at(s)).then(|| hm.val_at(s))
     }
 
     /// Whether object `idx`'s own [[Prototype]] link is still what a chain
@@ -3048,57 +3308,17 @@ impl<'p> Vm<'p> {
             return Some(Value::UNDEFINED);
         }
         let s = slot as usize;
-        (hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor).then(|| hm.val_at(s))
+        (hm.key_get(s) == Some(key) && !hm.is_accessor_at(s)).then(|| hm.val_at(s))
     }
 
-    /// [`Self::ic_get_prop_own_hit`]'s own-data half alone, with nothing out
-    /// of line: the receiver's own data slot by the site's own read or its
-    /// first way, in one of the program's own functions (`ic_func_eligible`'s
-    /// first answer; an eval's or a module's code is the heavy handler's).
-    /// The loop runner's light `GetProp` handler asks it. A handler that
-    /// calls out of line before its hand-off, or holds a stack address a call
-    /// took (`ic_func_eligible`'s switches initialize a `OnceLock` through a
-    /// closure on the stack), loses the hand-off's jump in a profile-guided
-    /// build.
-    #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
-    #[inline(always)]
-    pub(crate) fn ic_get_prop_own_slot(&self, func_id: u32, ip: usize, recv: Value) -> Option<Value> {
-        if !recv.is_heap() || !self.is_main_func(func_id) {
-            return None;
-        }
-        let mir = self.heap.hot_mirror_of(recv.heap_index());
-        if mir.shape == crate::shape::DICT
-            || !crate::heap::fid_mirror_plain(mir.fid)
-            || !self.deferred_ns_state.is_empty()
-        {
-            return None;
-        }
-        let cell = self.ic_cell(func_id, ip)?;
-        if let Some(slot) = cell.own_read(mir.shape) {
-            // SAFETY: as in `ic_get_prop_own_hit`.
-            return Some(unsafe { *(mir.vals as *const Value).add(slot as usize) });
-        }
-        let site = cell.site_ref()?;
-        if site.n == 0 {
-            return None;
-        }
-        match site.entries[0] {
-            // SAFETY: as in `ic_get_prop_own_hit`.
-            IcEntry::OwnData { shape, slot } if shape == mir.shape => {
-                Some(unsafe { *(mir.vals as *const Value).add(slot as usize) })
-            }
-            _ => None,
-        }
-    }
-
-    /// The loop runner's second `GetProp` check, after
-    /// [`Self::ic_get_prop_own_slot`] missed: the site's way 0 when it is a
-    /// stamped inherited-data way, as `ic_get_prop_way0` answers it, every
-    /// step of `ic_proto_stamped` inline. `None` for anything else.
+    /// The loop runner's inherited-data `GetProp` handler (`h_get_prop_proto`):
+    /// the site's way 0 when it is a stamped inherited-data way, as
+    /// `ic_get_prop_way0` answers it, every step of `ic_proto_stamped` inline.
+    /// `None` for anything else.
     #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(always)]
     pub(crate) fn ic_get_prop_proto_slot(&self, func_id: u32, ip: usize, recv: Value) -> Option<Value> {
-        if !recv.is_heap() || !self.is_main_func(func_id) {
+        if !recv.is_heap() {
             return None;
         }
         let mir = self.heap.hot_mirror_of(recv.heap_index());
@@ -3165,6 +3385,156 @@ impl<'p> Vm<'p> {
             })
     }
 
+    /// Whether the `GetProp` site at `ip` of function `func_id` has an
+    /// accessor or class-member entry in way 0 (`h_get_prop_heavy` directly).
+    #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    pub(crate) fn ic_way0_is_acc(&self, func_id: u32, ip: usize) -> bool {
+        self.ic_cell(func_id, ip)
+            .and_then(SiteCell::site_ref)
+            .is_some_and(|s| {
+                s.n > 0
+                    && matches!(
+                        s.entries[0],
+                        IcEntry::OwnAcc { .. }
+                            | IcEntry::ProtoAcc { .. }
+                            | IcEntry::ClassGetter { .. }
+                            | IcEntry::ClassMethod { .. }
+                    )
+            })
+    }
+
+    #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    pub(crate) fn ic_way0_is_acc(&self, _func_id: u32, _ip: usize) -> bool {
+        false
+    }
+
+    /// Polymorphic own-data read for frameless leaf execution (`lite_leaf_run`):
+    /// checks the site's ways `1..site.n` and the `(shape, key)` memo via the
+    /// receiver's hot mirror, updating `cell` on hit so rotating shapes inside
+    /// a leaf getter/method (like `Shape.area()` or `Shape.get v()`) never
+    /// bail out to a frame call.
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    #[inline(never)]
+    pub(crate) fn ic_get_prop_leaf_poly(&self, func_id: u32, ip: usize, recv: Value, name: u32) -> Option<Value> {
+        if !recv.is_heap() || !self.deferred_ns_state.is_empty() || !self.ic_func_eligible(func_id) {
+            return None;
+        }
+        let mir = self.heap.hot_mirror_of(recv.heap_index());
+        if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
+            return None;
+        }
+        let cell = self.ic_cell(func_id, ip)?;
+        if let Some(site) = cell.site_ref() {
+            for e in &site.entries[..site.n as usize] {
+                if let IcEntry::OwnData { shape, slot } = *e {
+                    if shape == mir.shape {
+                        // SAFETY: matching shape proves `vals` is live and holds `slot`.
+                        let v = unsafe { *(mir.vals as *const Value).add(slot as usize) };
+                        cell.set_own(mir.shape, slot, false);
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        if !ic_mega_enabled() || !cell.knows_own() || !self.interp_own_resolve_site_ok(cell.site_ref()) {
+            return None;
+        }
+        let key: &'p str = self.func(func_id as usize).string_constants[name as usize].as_str();
+        if is_private_key(key) {
+            return None;
+        }
+        let slot = self.own_data_slot_cached(mir.shape, key)?;
+        // SAFETY: matching shape proves `vals` is live and holds `slot`.
+        let v = unsafe { *(mir.vals as *const Value).add(slot as usize) };
+        cell.set_own(mir.shape, slot, false);
+        Some(v)
+    }
+
+    #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    #[inline(never)]
+    pub(crate) fn ic_get_prop_leaf_poly(&self, func_id: u32, ip: usize, recv: Value, _name: u32) -> Option<Value> {
+        let (_, m) = self.ic_recv_map(recv)?;
+        let sh = m.shape();
+        if sh == crate::shape::DICT || !self.ic_func_eligible(func_id) {
+            return None;
+        }
+        let cell = self.ic_cell(func_id, ip)?;
+        let site = cell.site_ref()?;
+        for e in &site.entries[..site.n as usize] {
+            if let IcEntry::OwnData { shape, slot } = *e {
+                if shape == sh {
+                    cell.set_own(sh, slot, false);
+                    return Some(m.val_at(slot as usize));
+                }
+            }
+        }
+        None
+    }
+
+    /// Polymorphic own-data write for frameless leaf setters (`lite_leaf_run`):
+    /// writes only to a proven writable own-data slot of a shaped plain/instance
+    /// object (never appends, never runs a setter, never modifies `global_this`).
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn ic_set_prop_leaf(&mut self, func_id: u32, ip: usize, recv: Value, name: u32, val: Value) -> bool {
+        if self.ic_set_prop_own_hit(func_id, ip, recv, val) {
+            return true;
+        }
+        self.ic_set_prop_leaf_poly(func_id, ip, recv, name, val)
+    }
+
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    #[inline(never)]
+    fn ic_set_prop_leaf_poly(&mut self, func_id: u32, ip: usize, recv: Value, name: u32, val: Value) -> bool {
+        if !recv.is_heap() || !self.deferred_ns_state.is_empty() || !self.ic_func_eligible(func_id) {
+            return false;
+        }
+        let idx = recv.heap_index();
+        if idx == self.global_this && self.global_this != 0 {
+            return false;
+        }
+        let mir = self.heap.hot_mirror_of(idx);
+        if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
+            return false;
+        }
+        let Some(cell) = self.ic_cell(func_id, ip) else {
+            return false;
+        };
+        let mut found = None;
+        if let Some(site) = cell.site_ref() {
+            for e in &site.entries[..site.n as usize] {
+                if let IcEntry::OwnData { shape, slot } = *e {
+                    if shape == mir.shape {
+                        found = Some(slot);
+                        break;
+                    }
+                }
+            }
+        }
+        if found.is_none() && ic_mega_enabled() && cell.knows_own() && self.interp_own_resolve_site_ok(cell.site_ref()) {
+            let key: &'p str = self.func(func_id as usize).string_constants[name as usize].as_str();
+            if !is_private_key(key) {
+                found = self.own_writable_slot_cached(mir.shape, key);
+            }
+        }
+        let Some(slot) = found else {
+            return false;
+        };
+        cell.set_own(mir.shape, slot, true);
+        if val.is_heap() {
+            self.heap.write_barrier_val(idx, val);
+        }
+        // SAFETY: matching shape proves `vals` is live and `slot` is writable own data.
+        unsafe { *(mir.vals as *mut Value).add(slot as usize) = val };
+        true
+    }
+
+    #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    #[inline(always)]
+    pub(crate) fn ic_set_prop_leaf(&mut self, func_id: u32, ip: usize, recv: Value, _name: u32, val: Value) -> bool {
+        self.ic_set_prop_own_hit(func_id, ip, recv, val)
+    }
+
     /// [`Self::ic_way0_is_proto`] without stamped ways to read.
     #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     pub(crate) fn ic_way0_is_proto(&self, _func_id: u32, _ip: usize) -> bool {
@@ -3219,9 +3589,6 @@ impl<'p> Vm<'p> {
     #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(always)]
     pub(crate) fn ic_get_prop_own_slot(&self, func_id: u32, ip: usize, recv: Value) -> Option<Value> {
-        if !self.is_main_func(func_id) {
-            return None;
-        }
         let (_, m) = self.ic_recv_map(recv)?;
         let cell = self.ic_cell(func_id, ip)?;
         let sh = m.shape();
@@ -3255,7 +3622,7 @@ impl<'p> Vm<'p> {
             return None;
         }
         let (_, m) = self.ic_recv_map(recv)?;
-        if m.shape() != crate::shape::DICT || m.key_get(s) != Some(key) || m.attr_at(s).accessor {
+        if m.shape() != crate::shape::DICT || m.is_accessor_at(s) || m.key_get(s) != Some(key) {
             return None;
         }
         Some(m.val_at(s))
@@ -3345,7 +3712,7 @@ impl<'p> Vm<'p> {
         // (an audit build that panicked on any disagreement passed Test262 in
         // both modes and the 78-program check).
         debug_assert!(
-            hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor,
+            hm.key_get(s) == Some(key) && !hm.is_accessor_at(s),
             "holder slot {s} changed under a matching version"
         );
         Some(hm.val_at(s))
@@ -3511,7 +3878,7 @@ impl<'p> Vm<'p> {
                                     if let Some(hm) = self.ic_chain_ok(idx, first, &hops) {
                                         let s = slot as usize;
                                         if hm.key_get(s) == Some(key)
-                                            && !hm.attr_at(s).accessor
+                                            && !hm.is_accessor_at(s)
                                         {
                                             return GetAct::Value(hm.val_at(s));
                                         }
@@ -3533,7 +3900,7 @@ impl<'p> Vm<'p> {
                                     {
                                         let s = slot as usize;
                                         if hm.key_get(s) == Some(key)
-                                            && !hm.attr_at(s).accessor
+                                            && !hm.is_accessor_at(s)
                                         {
                                             return GetAct::Value(hm.val_at(s));
                                         }
@@ -3572,7 +3939,7 @@ impl<'p> Vm<'p> {
                     {
                         if let Some(s) = self.ic_cell(func_id, ip).and_then(SiteCell::dict_hint) {
                             if m.key_get(s) == Some(key) {
-                                return if m.attr_at(s).accessor {
+                                return if m.is_accessor_at(s) {
                                     self.ic_acc_get_from(m, s)
                                 } else {
                                     GetAct::Value(m.val_at(s))
@@ -3594,7 +3961,7 @@ impl<'p> Vm<'p> {
                     // training feedback for native property plans.
                     if let Some(slot) = own {
                         if sh == crate::shape::DICT || self.interp_own_resolve_site_ok(Some(site)) {
-                            if m.attr_at(slot).accessor {
+                            if m.is_accessor_at(slot) {
                                 return self.ic_acc_get_from(m, slot);
                             }
                             // The cell's pair answers this layout's next read
@@ -3927,7 +4294,7 @@ impl<'p> Vm<'p> {
         match *e {
             IcEntry::OwnData { slot, .. } => {
                 let s = slot as usize;
-                if own == Some(s) && !m.attr_at(s).accessor {
+                if own == Some(s) && !m.is_accessor_at(s) {
                     GetAct::Value(m.val_at(s))
                 } else {
                     GetAct::None
@@ -3935,7 +4302,7 @@ impl<'p> Vm<'p> {
             }
             IcEntry::OwnAcc { slot, .. } => {
                 let s = slot as usize;
-                if own == Some(s) && m.attr_at(s).accessor {
+                if own == Some(s) && m.is_accessor_at(s) {
                     self.ic_acc_get_from(m, s)
                 } else {
                     GetAct::None
@@ -4002,7 +4369,7 @@ impl<'p> Vm<'p> {
                     return GetAct::Value(Value::UNDEFINED); // guarded chain miss
                 }
                 let s = slot as usize;
-                if hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor {
+                if hm.key_get(s) == Some(key) && !hm.is_accessor_at(s) {
                     GetAct::Value(hm.val_at(s))
                 } else {
                     GetAct::None
@@ -4024,7 +4391,7 @@ impl<'p> Vm<'p> {
                     return GetAct::None;
                 };
                 let s = slot as usize;
-                if hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor {
+                if hm.key_get(s) == Some(key) && !hm.is_accessor_at(s) {
                     GetAct::Value(hm.val_at(s))
                 } else {
                     GetAct::None
@@ -4072,7 +4439,7 @@ impl<'p> Vm<'p> {
             return GetAct::None;
         };
         let s = slot as usize;
-        if m.key_get(s) != Some(key) || !m.attr_at(s).accessor {
+        if m.key_get(s) != Some(key) || !m.is_accessor_at(s) {
             return GetAct::None;
         }
         self.ic_acc_get_from(m, s)
@@ -4087,7 +4454,7 @@ impl<'p> Vm<'p> {
             _ => return GetAct::None,
         };
         let s = slot as usize;
-        if hm.key_get(s).is_none() || !hm.attr_at(s).accessor {
+        if hm.key_get(s).is_none() || !hm.is_accessor_at(s) {
             return GetAct::None;
         }
         let g = hm.val_at(s);
@@ -4586,8 +4953,7 @@ impl<'p> Vm<'p> {
                             if self.interp_own_resolve_site_ok(Some(site))
                                 && !is_private_key(key)
                                 && m.shape_guardable()
-                                && !m.attr_at(s).accessor
-                                && m.attr_at(s).writable
+                                && m.is_writable_data_at(s)
                                 && !m.class_proto
                             {
                                 own_rec = Some((shape, s as u32));
@@ -4752,8 +5118,7 @@ impl<'p> Vm<'p> {
             Walked::ChainData { first, hops, slot }
                 if matches!(self.heap.get(hops.0[hops.1 as usize - 1].0), HeapObj::Object(hm)
                     if hm.key_get(slot as usize).is_some()
-                        && !hm.attr_at(slot as usize).accessor
-                        && hm.attr_at(slot as usize).writable) =>
+                        && hm.is_writable_data_at(slot as usize)) =>
             {
                 // A writable inherited data property is shadowed by the add.
                 if let Some(p) = self.ic_add_fill(func_id, ip, recv, key, first, hops) {
@@ -4894,7 +5259,7 @@ impl<'p> Vm<'p> {
             if let Some(i) = m.pos(key) {
                 // A writable data property is shadowed by the append; anything
                 // else governs the write. A read would find any of them.
-                if read || m.attr_at(i).accessor || !m.attr_at(i).writable {
+                if read || !m.is_writable_data_at(i) {
                     return None;
                 }
                 break;
@@ -5082,8 +5447,7 @@ impl<'p> Vm<'p> {
                 // A class prototype's writes must reach `set_prop`, which
                 // records a divergence from its class's member tables.
                 if own == Some(s)
-                    && !m.attr_at(s).accessor
-                    && m.attr_at(s).writable
+                    && m.is_writable_data_at(s)
                     && !m.class_proto
                 {
                     Some(SetPlan::WriteOwn { idx, slot })
@@ -5093,7 +5457,7 @@ impl<'p> Vm<'p> {
             }
             IcEntry::OwnAcc { slot, .. } => {
                 let s = slot as usize;
-                if own == Some(s) && m.attr_at(s).accessor {
+                if own == Some(s) && m.is_accessor_at(s) {
                     let setter = m.attr_at(s).setter;
                     let (fid, closure) = self.ic_plain_fn(setter)?;
                     Some(SetPlan::Setter {
@@ -5168,6 +5532,7 @@ impl<'p> Vm<'p> {
                         super::helpers_misc::shape_key_plan(self, after);
                     }
                     let borrow = crate::bytecode::plan_borrow_enabled();
+                    self.heap.ensure_slab_room_for_push(idx);
                     let plan = self.shape_key_plans.get(after as usize).and_then(Option::as_ref);
                     if let HeapObj::Object(m) = self.heap.get_mut(idx) {
                         match plan {
@@ -5296,8 +5661,7 @@ impl<'p> Vm<'p> {
         let (idx, m) = self.ic_recv_map(recv)?;
         let s = slot as usize;
         if m.key_get(s) == Some(key)
-            && !m.attr_at(s).accessor
-            && m.attr_at(s).writable
+            && m.is_writable_data_at(s)
             && !m.class_proto
         {
             Some(SetPlan::WriteOwn { idx, slot })
@@ -5327,7 +5691,7 @@ impl<'p> Vm<'p> {
             return SetAct::None;
         };
         let s = slot as usize;
-        if m.key_get(s) != Some(key) || !m.attr_at(s).accessor {
+        if m.key_get(s) != Some(key) || !m.is_accessor_at(s) {
             return SetAct::None;
         }
         let setter = m.attr_at(s).setter;
@@ -5350,7 +5714,7 @@ impl<'p> Vm<'p> {
             _ => return SetAct::None,
         };
         let s = slot as usize;
-        if hm.key_get(s).is_none() || !hm.attr_at(s).accessor {
+        if hm.key_get(s).is_none() || !hm.is_accessor_at(s) {
             return SetAct::None;
         }
         let setter = hm.attr_at(s).setter;
@@ -5446,42 +5810,40 @@ impl<'p> Vm<'p> {
         if site.n == 0 {
             return None;
         }
-        let bits = self.ic_call_method_mirror_ways_site(site, idx, mir);
-        if bits == Value::UNDEFINED.bits() {
-            return None;
-        }
-        let callee = Value::from_bits(bits);
-        self.ic_plain_fn(callee).map(|(fid, closure)| (fid, closure, callee))
+        self.ic_call_method_mirror_ways_site(site, idx, mir)
     }
 
     /// Out-of-line multi-way / unstamped-way-0 tail of
-    /// [`Self::ic_call_method_mirror_cell`]. Returns the resolved value bits
-    /// (or `Value::UNDEFINED.bits()`); the caller validates `ic_plain_fn` once.
+    /// [`Self::ic_call_method_mirror_cell`]. Returns `(fid, closure, callee)`
+    /// directly for `ClassMethod` entries (skipping `ic_plain_fn`!) and
+    /// validates `ic_plain_fn` only for `OwnData`/`ProtoData`/`ProtoDeep`.
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
     #[inline(never)]
-    fn ic_call_method_mirror_ways_site(&self, site: &SiteIc, idx: u32, mir: crate::heap::HotMirror) -> u64 {
-        const NONE: u64 = Value::UNDEFINED.bits();
+    fn ic_call_method_mirror_ways_site(&self, site: &SiteIc, idx: u32, mir: crate::heap::HotMirror) -> Option<(u32, u32, Value)> {
         let sh = mir.shape;
+        let mut bits = Value::UNDEFINED.bits();
         for (way, e) in site.entries[..site.n as usize].iter().enumerate() {
             match *e {
                 IcEntry::OwnData { shape, slot } if shape == sh => {
                     // SAFETY: the matching shape proves `vals` is the map's
                     // live value column and that it holds `slot`.
-                    return unsafe { *(mir.vals as *const Value).add(slot as usize) }.bits();
+                    bits = unsafe { *(mir.vals as *const Value).add(slot as usize) }.bits();
+                    break;
                 }
                 IcEntry::ClassMethod {
                     class,
                     ver,
                     epoch,
                     callee,
+                    fid,
+                    closure,
                     recv_shape,
-                    ..
                 } if recv_shape == sh => {
                     if mir.fid == crate::heap::FID_MIRROR_CLASS | class
                         && self.heap.version_of(class) == ver
                         && self.class_proto_epoch == epoch
                     {
-                        return callee.bits();
+                        return Some((fid, closure, callee));
                     }
                 }
                 IcEntry::ProtoData {
@@ -5492,12 +5854,14 @@ impl<'p> Vm<'p> {
                 } if recv_shape == sh && slot != u32::MAX && mir.fid == crate::heap::FID_MIRROR_NONE => {
                     if site.stamp(way) == self.heap.chain_epoch {
                         if let Some(v) = self.ic_proto_stamped(idx, mir.fid, first, &hops, slot) {
-                            return v.bits();
+                            bits = v.bits();
+                            break;
                         }
                     }
                     if let Some(hm) = self.ic_chain_ok(idx, first, &hops) {
                         self.ic_stamp_way(site, way, &hops);
-                        return hm.val_at(slot as usize).bits();
+                        bits = hm.val_at(slot as usize).bits();
+                        break;
                     }
                 }
                 IcEntry::ProtoDeep {
@@ -5511,13 +5875,18 @@ impl<'p> Vm<'p> {
                     if let Some(v) = self.ic_proto_deep_stamped(
                         idx, mir.fid, first, first_hop, holder, slot, epoch,
                     ) {
-                        return v.bits();
+                        bits = v.bits();
+                        break;
                     }
                 }
                 _ => {}
             }
         }
-        NONE
+        if bits == Value::UNDEFINED.bits() {
+            return None;
+        }
+        let callee = Value::from_bits(bits);
+        self.ic_plain_fn(callee).map(|(fid, closure)| (fid, closure, callee))
     }
 
     /// IC lookup + fill for a `CallMethod` site: resolves `recv.key` to a
@@ -5624,7 +5993,7 @@ impl<'p> Vm<'p> {
                             if obj == idx
                                 && self.heap.version_of(idx) == ver
                                 && m.val_get(slot as usize).is_some_and(|v| v.bits() == bits)
-                                && !m.attr_at(slot as usize).accessor)
+                                && !m.is_accessor_at(slot as usize))
                     }) {
                         return None;
                     }
@@ -5871,7 +6240,7 @@ impl<'p> Vm<'p> {
                     if obj == idx && self.heap.version_of(idx) == ver {
                         if let HeapObj::Object(m) = self.heap.get(idx) {
                             let s = slot as usize;
-                            if m.val_get(s).is_some_and(|v| v.bits() == bits) && !m.attr_at(s).accessor {
+                            if m.val_get(s).is_some_and(|v| v.bits() == bits) && !m.is_accessor_at(s) {
                                 return Some(id);
                             }
                         }
@@ -5947,7 +6316,7 @@ impl<'p> Vm<'p> {
                 || slot >= m.vals_len()
                 || slot >= m.attrs_len()
                 || m.key_at(slot) != key
-                || m.attr_at(slot).accessor
+                || m.is_accessor_at(slot)
             {
                 return None;
             }
@@ -5969,7 +6338,7 @@ impl<'p> Vm<'p> {
         match *e {
             IcEntry::OwnData { slot, .. } => {
                 let s = slot as usize;
-                if own == Some(s) && !m.attr_at(s).accessor {
+                if own == Some(s) && !m.is_accessor_at(s) {
                     let v = m.val_at(s);
                     let (fid, closure) = self.ic_plain_fn(v)?;
                     Some((fid, closure, v))
@@ -6004,7 +6373,7 @@ impl<'p> Vm<'p> {
                 }
                 let hm = self.ic_chain_ok(idx, first, &hops)?;
                 let s = slot as usize;
-                if hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor {
+                if hm.key_get(s) == Some(key) && !hm.is_accessor_at(s) {
                     let v = hm.val_at(s);
                     let (fid, closure) = self.ic_plain_fn(v)?;
                     Some((fid, closure, v))
@@ -6026,7 +6395,7 @@ impl<'p> Vm<'p> {
                 }
                 let hm = self.ic_proto_deep_ok(idx, first, first_hop, holder, epoch)?;
                 let s = slot as usize;
-                if hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor {
+                if hm.key_get(s) == Some(key) && !hm.is_accessor_at(s) {
                     let v = hm.val_at(s);
                     let (fid, closure) = self.ic_plain_fn(v)?;
                     Some((fid, closure, v))
@@ -6111,7 +6480,7 @@ impl<'p> Vm<'p> {
                     let holder = hops.0[n - 1].0;
                     if let HeapObj::Object(hm) = self.heap.get(holder) {
                         let s = slot as usize;
-                        if s < hm.vals_len() && !hm.attr_at(s).accessor {
+                        if s < hm.vals_len() && !hm.is_accessor_at(s) {
                             if let Some((fid, _)) = self.ic_plain_fn(hm.val_at(s)) {
                                 if !fids.contains(&fid) {
                                     fids.push(fid);
@@ -6132,7 +6501,7 @@ impl<'p> Vm<'p> {
                     }
                     if let HeapObj::Object(hm) = self.heap.get(holder) {
                         let s = slot as usize;
-                        if s < hm.vals_len() && !hm.attr_at(s).accessor {
+                        if s < hm.vals_len() && !hm.is_accessor_at(s) {
                             if let Some((fid, _)) = self.ic_plain_fn(hm.val_at(s)) {
                                 if !fids.contains(&fid) {
                                     fids.push(fid);
@@ -6298,7 +6667,7 @@ impl<'p> Vm<'p> {
             };
             let holder_slot_addr = match self.heap.get(holder) {
                 HeapObj::Object(hm)
-                    if (slot as usize) < hm.vals_len() && !hm.attr_at(slot as usize).accessor =>
+                    if (slot as usize) < hm.vals_len() && !hm.is_accessor_at(slot as usize) =>
                 {
                     hm.vals_ptr_raw() as u64 + (slot as u64) * 8
                 }
@@ -6627,7 +6996,7 @@ impl<'p> Vm<'p> {
                 if h == home && self.ic_super_chain_ok(&hops) {
                     if let HeapObj::Object(hm) = self.heap.get(hops.0[hops.1 as usize - 1].0) {
                         let s = slot as usize;
-                        if hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor {
+                        if hm.key_get(s) == Some(key) && !hm.is_accessor_at(s) {
                             let v = hm.val_at(s);
                             if let Some((fid, _closure)) = self.ic_plain_fn(v) {
                                 return Some(MiSuperResolved {
@@ -6689,7 +7058,7 @@ impl<'p> Vm<'p> {
                         // The key must still name THIS slot and still be an
                         // accessor: a `delete` + re-add shifts slots, and a
                         // redefine to a data property changes what `vals[s]` means.
-                        if hm.key_get(s) == Some(key) && hm.attr_at(s).accessor {
+                        if hm.key_get(s) == Some(key) && hm.is_accessor_at(s) {
                             let g = hm.val_at(s);
                             // A getter-less accessor (`set` only) reads as
                             // `undefined` rather than calling anything — not
@@ -6752,7 +7121,7 @@ impl<'p> Vm<'p> {
                 if h == home && self.ic_super_chain_ok(&hops) {
                     if let HeapObj::Object(hm) = self.heap.get(hops.0[hops.1 as usize - 1].0) {
                         let s = slot as usize;
-                        if hm.key_get(s) == Some(key) && hm.attr_at(s).accessor {
+                        if hm.key_get(s) == Some(key) && hm.is_accessor_at(s) {
                             let setter = hm.attr_at(s).setter;
                             // A setter-less accessor (`get` only) is a strict
                             // TypeError / sloppy no-op — helper only.
@@ -6937,6 +7306,22 @@ impl<'p> Vm<'p> {
     /// [`Self::ic_call`] past its first way: every way, then the fill.
     #[inline(never)]
     fn ic_call_ways(&mut self, func_id: u32, ip: usize, callee: Value) -> Option<CallIcHit> {
+        // Fast path for already-megamorphic call sites (e.g. `css-select`
+        // combinators calling many distinct closures): skip scanning all 8
+        // stale ways and reuse `frame_desc_cached(fid)` instead of
+        // recomputing `lean_call_desc(fid)` from `FuncProto` every call.
+        #[cfg(not(feature = "meter-only"))]
+        if self
+            .ic_site(func_id, ip)
+            .is_some_and(|site| site.misses >= IC_MISS_LIMIT)
+            && self.ic_still_disabled(func_id, ip)
+        {
+            if let Some((fid, closure)) = self.ic_plain_fn(callee) {
+                let desc = self.frame_desc_cached(fid);
+                return Some(CallIcHit { fid, closure, desc });
+            }
+            return None;
+        }
         if let Some(site) = self.ic_site(func_id, ip) {
             for e in &site.entries[..site.n as usize] {
                 if let IcEntry::Callee {
@@ -6960,12 +7345,8 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
+            #[cfg(feature = "meter-only")]
             if site.misses >= IC_MISS_LIMIT && self.ic_still_disabled(func_id, ip) {
-                // Megamorphic plain-closure call site (e.g. selector/callback
-                // combinators): skip the IC fill, but still resolve plain
-                // functions/closures into `CallIcHit` so the dispatch loop takes
-                // `setup_call_lean_desc` / `setup_call_arrow` instead of falling
-                // through every exotic callable check into slow `setup_call`.
                 if let Some((fid, closure)) = self.ic_plain_fn(callee) {
                     let desc = self.lean_call_desc(fid);
                     return Some(CallIcHit {
@@ -7049,7 +7430,7 @@ impl<'p> Vm<'p> {
                             _ => continue,
                         };
                         let s = slot as usize;
-                        if hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor {
+                        if hm.key_get(s) == Some(key) && !hm.is_accessor_at(s) {
                             let v = hm.val_at(s);
                             if let Some((fid, closure)) = self.ic_plain_fn(v) {
                                 return Some((fid, closure, v));
@@ -7193,7 +7574,7 @@ impl<'p> Vm<'p> {
                                 // as a data property (`ic_get_prop_proto_hit`
                                 // reads its holder the same way).
                                 debug_assert!(
-                                    hm.key_get(s) == Some(key) && !hm.attr_at(s).accessor,
+                                    hm.key_get(s) == Some(key) && !hm.is_accessor_at(s),
                                     "super holder slot {s} changed under a matching version"
                                 );
                                 return GetAct::Value(hm.val_at(s));
@@ -7375,7 +7756,7 @@ impl<'p> Vm<'p> {
             hops.0[hops.1 as usize] = (cur, self.heap.guard_version(cur));
             hops.1 += 1;
             if let Some(i) = m.pos(key) {
-                return Some((hops, i as u32, m.attr_at(i).accessor));
+                return Some((hops, i as u32, m.is_accessor_at(i)));
             }
             cur = match self.proto_of.get_copied(cur) {
                 Some(p) if p.is_heap() => p.heap_index(),

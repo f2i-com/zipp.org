@@ -1415,9 +1415,10 @@
             if ((rt0 === 1 && typeof r === "bigint") || (rt0 === 2 && typeof r === "string") || (rt0 === 3 && typeof r === "boolean")) return r;
             return fastRetVal(r, fn, null);
         }
-        if (fn.builtin && !fn.refMask) {
-            if (a0 !== null && typeof a0 === "object" && a0.__php === 5) a0 = a0.v;
-            if (a1 !== null && typeof a1 === "object" && a1.__php === 5) a1 = a1.v;
+        if (fn.builtin) {
+            const rm = fn.refMask || 0;
+            if ((rm & 1) === 0 && a0 !== null && typeof a0 === "object" && a0.__php === 5) a0 = a0.v;
+            if ((rm & 2) === 0 && a1 !== null && typeof a1 === "object" && a1.__php === 5) a1 = a1.v;
             if (callerScopeCls) {
                 const prev = rt.curScopeCls;
                 rt.curScopeCls = callerScopeCls;
@@ -1427,13 +1428,28 @@
             const r = fn.builtin(a0, a1);
             return r === undefined ? null : r;
         }
-        if (fn.builtin && callerScopeCls) {
-            const prev = rt.curScopeCls;
-            rt.curScopeCls = callerScopeCls;
-            try { return invokeFnObj(fn, [a0, a1], null, null, null, callerStrict); }
-            finally { rt.curScopeCls = prev; }
-        }
         return invokeFnObj(fn, [a0, a1], null, null, null, callerStrict);
+    };
+
+    R.callName3 = function (loFqn, loFb, a0, a1, a2, callerScopeCls, callerStrict) {
+        let fn = rt.funcs.get(loFqn);
+        if (fn === undefined && loFb !== null) fn = rt.funcs.get(loFb);
+        if (fn === undefined) rt.throwError("Error", "Call to undefined function " + loFqn + "()");
+        if (fn.builtin) {
+            const rm = fn.refMask || 0;
+            if ((rm & 1) === 0 && a0 !== null && typeof a0 === "object" && a0.__php === 5) a0 = a0.v;
+            if ((rm & 2) === 0 && a1 !== null && typeof a1 === "object" && a1.__php === 5) a1 = a1.v;
+            if ((rm & 4) === 0 && a2 !== null && typeof a2 === "object" && a2.__php === 5) a2 = a2.v;
+            if (callerScopeCls) {
+                const prev = rt.curScopeCls;
+                rt.curScopeCls = callerScopeCls;
+                try { const r = fn.builtin(a0, a1, a2); return r === undefined ? null : r; }
+                finally { rt.curScopeCls = prev; }
+            }
+            const r = fn.builtin(a0, a1, a2);
+            return r === undefined ? null : r;
+        }
+        return invokeFnObj(fn, [a0, a1, a2], null, null, null, callerStrict);
     };
 
     R.mCall0 = function (obj, loName, callerScopeCls, callerStrict) {

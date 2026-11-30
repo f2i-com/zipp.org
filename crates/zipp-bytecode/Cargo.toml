@@ -1,0 +1,20 @@
+[package]
+name = "zipp-bytecode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared NaN-boxed value representation, register bytecode IR, and ZBC wire codec shared between zipp-vm and modular language plugins (zero VM duplication)."
+
+[dependencies]
+num-bigint = "0.5"
+rustc-hash = { workspace = true }
+
+[features]
+default = []
+wasm-lite = []
+wasm-no-fs-loader = []
+safe-sandbox = []
+plugin-host = []
+python = []
+php = []
+rust = []

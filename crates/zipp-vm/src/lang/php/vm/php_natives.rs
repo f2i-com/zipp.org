@@ -15,12 +15,20 @@ const MAX_PHP_VFS_OVERLAY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Convert a PHP byte-string (Latin-1 code units U+0000..=U+00FF) to raw bytes.
 fn js_bstr_to_bytes(s: &str) -> Vec<u8> {
+    if s.is_ascii() {
+        return s.as_bytes().to_vec();
+    }
     s.chars().map(|c| (c as u32 & 0xFF) as u8).collect()
 }
 
 /// Convert raw bytes into a PHP byte-string (Latin-1 code units U+0000..=U+00FF).
 fn bytes_to_js_bstr(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+    if bytes.is_ascii() {
+        if let Ok(s) = String::from_utf8(bytes.to_vec()) {
+            return s;
+        }
+    }
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 2);
     for &b in bytes {
         out.push(char::from(b));
     }
@@ -49,6 +57,20 @@ impl<'p> Vm<'p> {
             native::PHP_SAPI => self.php_sapi_native(arg(0)),
             native::PHP_MAP_KV => self.php_map_kv_native(arg(0)),
             native::PHP_SQL => self.php_sql_native(arg(0), arg(1), arg(2), arg(3)),
+            native::PHP_GD => self.php_gd_native(args),
+            native::PHP_FAST_INIT => self.php_fast_init_native(args),
+            native::PHP_ARR_LIT => self.php_arr_lit_native(args),
+            native::PHP_ARR_MAP_LIT => self.php_arr_map_lit_native(args),
+            native::PHP_UNPACK => self.php_unpack_native(args),
+            native::PHP_JSON_ENCODE => self.php_json_encode_native(args),
+            native::PHP_JSON_DECODE => self.php_json_decode_native(args),
+            native::PHP_STR_REPLACE => self.php_str_replace_native(args),
+            native::PHP_PREG_MATCH => self.php_preg_match_native(args),
+            native::PHP_OPENSSL_ENC => self.php_openssl_enc_native(args),
+            native::PHP_OPENSSL_DEC => self.php_openssl_dec_native(args),
+            native::PHP_STRLEN => self.php_strlen_native(args),
+            native::PHP_COUNT => self.php_count_native(args),
+            native::PHP_ARR_GET => self.php_arr_get_native(args),
             _ => Err(Thrown::from_static("InternalError: unknown PHP native")),
         }
     }
@@ -328,6 +350,66 @@ impl<'p> Vm<'p> {
                         return Ok(Value::NULL);
                     }
                 }
+                "stat" => {
+                    let file_bytes = read_vfs(&norm);
+                    let dir_hit = file_bytes.is_none() && is_vfs_dir(&norm);
+                    if file_bytes.is_some() || dir_hit {
+                        let sz = file_bytes.map(|v| v.len() as f64).unwrap_or(0.0);
+                        let mode = if dir_hit { 0o040755u32 as f64 } else { 0o100644u32 as f64 };
+                        let now = (crate::vm::clock::now_epoch_ms() / 1000.0).floor();
+                        let vals = vec![
+                            Value::num(0.0), Value::num(0.0), Value::num(mode), Value::num(1.0),
+                            Value::num(0.0), Value::num(0.0), Value::num(0.0), Value::num(sz),
+                            Value::num(now), Value::num(now), Value::num(now), Value::num(-1.0), Value::num(-1.0),
+                        ];
+                        return Ok(self.alloc_array_current_realm(vals));
+                    }
+                    if !allow_native {
+                        return Ok(Value::NULL);
+                    }
+                }
+                "glob" => {
+                    let flags: u32 = b.parse().unwrap_or(0);
+                    let mut all_files: HashSet<String> = HashSet::new();
+                    let mut all_dirs: HashSet<String> = HashSet::new();
+                    if let Some(ref ov_arc) = overlay_opt {
+                        let ov = ov_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(v) = vfs_opt.as_deref() {
+                            for k in v.keys() {
+                                if !ov.deleted.contains(k) {
+                                    all_files.insert(k.clone());
+                                }
+                            }
+                        }
+                        for k in ov.writes.keys() {
+                            if !ov.deleted.contains(k) {
+                                all_files.insert(k.clone());
+                            }
+                        }
+                        for d in &ov.dirs {
+                            all_dirs.insert(d.clone());
+                        }
+                    } else if let Some(v) = vfs_opt.as_deref() {
+                        for k in v.keys() {
+                            all_files.insert(k.clone());
+                        }
+                    }
+                    for f in &all_files {
+                        let mut cur = f.as_str();
+                        while let Some((parent, _)) = cur.rsplit_once('/') {
+                            if parent.is_empty() {
+                                break;
+                            }
+                            all_dirs.insert(parent.to_owned());
+                            cur = parent;
+                        }
+                    }
+                    let matched = php_glob_vfs(&a, base_dir, flags, &all_files, &all_dirs);
+                    if !matched.is_empty() || !allow_native {
+                        let vals: Vec<Value> = matched.into_iter().map(|s| self.alloc_str(s)).collect();
+                        return Ok(self.alloc_array_current_realm(vals));
+                    }
+                }
                 "realpath" => {
                     if read_vfs(&norm).is_some() || is_vfs_dir(&norm) {
                         return Ok(self.alloc_str(if norm.is_empty() { "/".to_owned() } else { format!("/{norm}") }));
@@ -560,6 +642,37 @@ impl<'p> Vm<'p> {
                     Some(d) => Value::num(d.as_secs() as f64),
                     None => Value::NULL,
                 },
+                "stat" => match std::fs::metadata(resolve(&a)) {
+                    Ok(m) => {
+                        let sz = m.len() as f64;
+                        let mode = if m.is_dir() { 0o040755u32 as f64 } else { 0o100644u32 as f64 };
+                        let mtime = m.modified().ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as f64)
+                            .unwrap_or(0.0);
+                        let atime = m.accessed().ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as f64)
+                            .unwrap_or(mtime);
+                        let ctime = m.created().ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as f64)
+                            .unwrap_or(mtime);
+                        let vals = vec![
+                            Value::num(0.0), Value::num(0.0), Value::num(mode), Value::num(1.0),
+                            Value::num(0.0), Value::num(0.0), Value::num(0.0), Value::num(sz),
+                            Value::num(atime), Value::num(mtime), Value::num(ctime), Value::num(-1.0), Value::num(-1.0),
+                        ];
+                        self.alloc_array_current_realm(vals)
+                    }
+                    Err(_) => Value::NULL,
+                },
+                "glob" => {
+                    let flags: u32 = b.parse().unwrap_or(0);
+                    let matched = php_glob_native(&a, base, flags);
+                    let vals: Vec<Value> = matched.into_iter().map(|s| self.alloc_str(s)).collect();
+                    self.alloc_array_current_realm(vals)
+                }
                 "mkdir" => {
                     let p = resolve(&a);
                     let ok = if b == "1" {
@@ -669,7 +782,324 @@ impl<'p> Vm<'p> {
                 let bytes = csprng_bytes(n);
                 Ok(self.alloc_str(bytes_to_js_bstr(&bytes)))
             }
+            "aes_encrypt" | "aes_decrypt" => {
+                let items = self.php_read_js_array(a_v)?;
+                if items.len() < 7 {
+                    return Ok(Value::FALSE);
+                }
+                let algo = self.to_js_string(items[0])?;
+                let data = js_bstr_to_bytes(&self.to_js_string(items[1])?);
+                let key = js_bstr_to_bytes(&self.to_js_string(items[2])?);
+                let iv = js_bstr_to_bytes(&self.to_js_string(items[3])?);
+                let opts = self.to_number_coerce(items[4])? as u32;
+                let aad = js_bstr_to_bytes(&self.to_js_string(items[5])?);
+                if op == "aes_encrypt" {
+                    let tag_len = self.to_number_coerce(items[6])? as usize;
+                    match php_aes::aes_encrypt(&algo, &data, &key, &iv, opts, &aad, tag_len) {
+                        Some((ct, Some(tag))) => {
+                            let ct_v = self.alloc_str(bytes_to_js_bstr(&ct));
+                            let tag_v = self.alloc_str(bytes_to_js_bstr(&tag));
+                            Ok(self.alloc_array_current_realm(vec![ct_v, tag_v]))
+                        }
+                        Some((ct, None)) => Ok(self.alloc_str(bytes_to_js_bstr(&ct))),
+                        None => Ok(Value::FALSE),
+                    }
+                } else {
+                    let tag = js_bstr_to_bytes(&self.to_js_string(items[6])?);
+                    match php_aes::aes_decrypt(&algo, &data, &key, &iv, opts, &aad, &tag) {
+                        Some(pt) => Ok(self.alloc_str(bytes_to_js_bstr(&pt))),
+                        None => Ok(Value::FALSE),
+                    }
+                }
+            }
             _ => Err(Thrown::from_static("Error: unknown crypto op")),
+        }
+    }
+
+    fn php_read_js_array(&self, v: Value) -> Result<Vec<Value>, Thrown> {
+        if !v.is_heap() {
+            return Ok(Vec::new());
+        }
+        match self.heap.get(v.heap_index()) {
+            HeapObj::Array(items) => Ok(items.clone()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn php_gd_store(&mut self, img: php_gd::GdImage) -> Option<usize> {
+        let total: usize = self
+            .php_gd_images
+            .iter()
+            .filter_map(|s| s.as_ref().map(|im| im.byte_len()))
+            .sum();
+        if total.saturating_add(img.byte_len()) > php_gd::MAX_TOTAL_BYTES {
+            return None;
+        }
+        for (i, slot) in self.php_gd_images.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(img);
+                return Some(i + 1);
+            }
+        }
+        if self.php_gd_images.len() >= php_gd::MAX_IMAGES {
+            return None;
+        }
+        self.php_gd_images.push(Some(img));
+        Some(self.php_gd_images.len())
+    }
+
+    fn php_gd_get(&self, id: usize) -> Option<&php_gd::GdImage> {
+        if id == 0 {
+            return None;
+        }
+        self.php_gd_images.get(id - 1)?.as_ref()
+    }
+
+    fn php_gd_get_mut(&mut self, id: usize) -> Option<&mut php_gd::GdImage> {
+        if id == 0 {
+            return None;
+        }
+        self.php_gd_images.get_mut(id - 1)?.as_mut()
+    }
+
+    fn php_gd_native(&mut self, args: &[Value]) -> Result<Value, Thrown> {
+        let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+        let op = self.to_js_string(arg(0))?;
+        match op.as_str() {
+            "probe" => {
+                let bytes = js_bstr_to_bytes(&self.to_js_string(arg(1))?);
+                let Some(info) = php_gd::probe_image_info(&bytes) else {
+                    return Ok(Value::NULL);
+                };
+                let ch_v = match info.channels {
+                    Some(c) => Value::num(c as f64),
+                    None => Value::NULL,
+                };
+                let mime_v = self.alloc_str(info.mime.to_owned());
+                Ok(self.alloc_array_current_realm(vec![
+                    Value::num(info.width as f64),
+                    Value::num(info.height as f64),
+                    Value::num(info.imagetype as f64),
+                    Value::num(info.bits as f64),
+                    ch_v,
+                    mime_v,
+                ]))
+            }
+            "decode" => {
+                let bytes = js_bstr_to_bytes(&self.to_js_string(arg(1))?);
+                let kind = self.to_js_string(arg(2))?;
+                let res = match kind.as_str() {
+                    "jpeg" => php_gd::decode_jpeg(&bytes),
+                    "png" => php_gd::decode_png(&bytes),
+                    "gif" => php_gd::decode_gif(&bytes),
+                    "bmp" => php_gd::decode_bmp(&bytes),
+                    _ => php_gd::decode_any(&bytes),
+                };
+                let Ok(img) = res else {
+                    return Ok(Value::NULL);
+                };
+                let (w, h) = (img.width, img.height);
+                let Some(id) = self.php_gd_store(img) else {
+                    return Ok(Value::NULL);
+                };
+                Ok(self.alloc_array_current_realm(vec![
+                    Value::num(id as f64),
+                    Value::num(w as f64),
+                    Value::num(h as f64),
+                ]))
+            }
+            "create" => {
+                let w = self.to_number_coerce(arg(1))? as i64;
+                let h = self.to_number_coerce(arg(2))? as i64;
+                if w <= 0 || h <= 0 {
+                    return Ok(Value::NULL);
+                }
+                let Some(img) = php_gd::GdImage::new_truecolor(w as u32, h as u32) else {
+                    return Ok(Value::NULL);
+                };
+                let Some(id) = self.php_gd_store(img) else {
+                    return Ok(Value::NULL);
+                };
+                Ok(Value::num(id as f64))
+            }
+            "size" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                let Some(img) = self.php_gd_get(id) else {
+                    return Ok(Value::NULL);
+                };
+                let (w, h) = (img.width, img.height);
+                Ok(self.alloc_array_current_realm(vec![Value::num(w as f64), Value::num(h as f64)]))
+            }
+            "copy_resampled" | "copy_resized" => {
+                let p = self.php_read_js_array(arg(1))?;
+                if p.len() < 10 {
+                    return Ok(Value::FALSE);
+                }
+                let dst_id = self.to_number_coerce(p[0])? as usize;
+                let src_id = self.to_number_coerce(p[1])? as usize;
+                let dx = self.to_number_coerce(p[2])? as i32;
+                let dy = self.to_number_coerce(p[3])? as i32;
+                let sx = self.to_number_coerce(p[4])? as i32;
+                let sy = self.to_number_coerce(p[5])? as i32;
+                let dw = self.to_number_coerce(p[6])? as i32;
+                let dh = self.to_number_coerce(p[7])? as i32;
+                let sw = self.to_number_coerce(p[8])? as i32;
+                let sh = self.to_number_coerce(p[9])? as i32;
+                let Some(src_ref) = self.php_gd_get(src_id) else {
+                    return Ok(Value::FALSE);
+                };
+                let (src_w_full, src_h_full, src_rgba) = (src_ref.width, src_ref.height, src_ref.rgba.clone());
+                let Some(dst) = self.php_gd_get_mut(dst_id) else {
+                    return Ok(Value::FALSE);
+                };
+                if op == "copy_resampled" {
+                    php_gd::copy_resampled(dst, src_w_full, src_h_full, &src_rgba, dx, dy, sx, sy, dw, dh, sw, sh);
+                } else {
+                    php_gd::copy_resized(dst, src_w_full, src_h_full, &src_rgba, dx, dy, sx, sy, dw, dh, sw, sh);
+                }
+                Ok(Value::TRUE)
+            }
+            "rotate" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                let angle = self.to_number_coerce(arg(2))?;
+                let bg = self.to_number_coerce(arg(3))? as i64;
+                let Some(src) = self.php_gd_get(id) else {
+                    return Ok(Value::NULL);
+                };
+                let Some(rot) = php_gd::rotate(src, angle, bg) else {
+                    return Ok(Value::NULL);
+                };
+                let (w, h) = (rot.width, rot.height);
+                let Some(new_id) = self.php_gd_store(rot) else {
+                    return Ok(Value::NULL);
+                };
+                Ok(self.alloc_array_current_realm(vec![
+                    Value::num(new_id as f64),
+                    Value::num(w as f64),
+                    Value::num(h as f64),
+                ]))
+            }
+            "flip" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                let mode = self.to_number_coerce(arg(2))? as i32;
+                let Some(img) = self.php_gd_get_mut(id) else {
+                    return Ok(Value::FALSE);
+                };
+                Ok(Value::bool(php_gd::flip(img, mode)))
+            }
+            "encode_jpeg" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                let quality = self.to_number_coerce(arg(2))? as i32;
+                let Some(img) = self.php_gd_get(id) else {
+                    return Ok(Value::NULL);
+                };
+                let bytes = php_gd::encode_jpeg(img, quality);
+                Ok(self.alloc_str(bytes_to_js_bstr(&bytes)))
+            }
+            "encode_png" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                let quality = self.to_number_coerce(arg(2))? as i32;
+                let Some(img) = self.php_gd_get(id) else {
+                    return Ok(Value::NULL);
+                };
+                match php_gd::encode_png(img, quality) {
+                    Ok(bytes) => Ok(self.alloc_str(bytes_to_js_bstr(&bytes))),
+                    Err(_) => Ok(Value::NULL),
+                }
+            }
+            "destroy" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                if id == 0 || id > self.php_gd_images.len() {
+                    return Ok(Value::FALSE);
+                }
+                let had = self.php_gd_images[id - 1].take().is_some();
+                Ok(Value::bool(had))
+            }
+            "fill" => {
+                let p = self.php_read_js_array(arg(1))?;
+                if p.len() < 4 {
+                    return Ok(Value::FALSE);
+                }
+                let id = self.to_number_coerce(p[0])? as usize;
+                let x = self.to_number_coerce(p[1])? as i32;
+                let y = self.to_number_coerce(p[2])? as i32;
+                let color = self.to_number_coerce(p[3])? as i64;
+                let Some(img) = self.php_gd_get_mut(id) else {
+                    return Ok(Value::FALSE);
+                };
+                php_gd::flood_fill(img, x, y, color);
+                Ok(Value::TRUE)
+            }
+            "filled_rect" => {
+                let p = self.php_read_js_array(arg(1))?;
+                if p.len() < 6 {
+                    return Ok(Value::FALSE);
+                }
+                let id = self.to_number_coerce(p[0])? as usize;
+                let x1 = self.to_number_coerce(p[1])? as i32;
+                let y1 = self.to_number_coerce(p[2])? as i32;
+                let x2 = self.to_number_coerce(p[3])? as i32;
+                let y2 = self.to_number_coerce(p[4])? as i32;
+                let color = self.to_number_coerce(p[5])? as i64;
+                let Some(img) = self.php_gd_get_mut(id) else {
+                    return Ok(Value::FALSE);
+                };
+                php_gd::fill_rect(img, x1, y1, x2, y2, color);
+                Ok(Value::TRUE)
+            }
+            "color_at" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                let x = self.to_number_coerce(arg(2))? as i32;
+                let y = self.to_number_coerce(arg(3))? as i32;
+                let Some(img) = self.php_gd_get(id) else {
+                    return Ok(Value::FALSE);
+                };
+                if x < 0 || y < 0 || (x as u32) >= img.width || (y as u32) >= img.height {
+                    return Ok(Value::FALSE);
+                }
+                let o = ((y as usize) * (img.width as usize) + (x as usize)) * 4;
+                let px = [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2], img.rgba[o + 3]];
+                Ok(self.make_bigint(php_gd::rgba_to_gd_color(px) as i128))
+            }
+            "set_pixel" => {
+                let p = self.php_read_js_array(arg(1))?;
+                if p.len() < 4 {
+                    return Ok(Value::FALSE);
+                }
+                let id = self.to_number_coerce(p[0])? as usize;
+                let x = self.to_number_coerce(p[1])? as i32;
+                let y = self.to_number_coerce(p[2])? as i32;
+                let color = self.to_number_coerce(p[3])? as i64;
+                let Some(img) = self.php_gd_get_mut(id) else {
+                    return Ok(Value::FALSE);
+                };
+                if x < 0 || y < 0 || (x as u32) >= img.width || (y as u32) >= img.height {
+                    return Ok(Value::FALSE);
+                }
+                let o = ((y as usize) * (img.width as usize) + (x as usize)) * 4;
+                let px = php_gd::gd_color_to_rgba(color);
+                img.rgba[o..o + 4].copy_from_slice(&px);
+                Ok(Value::TRUE)
+            }
+            "set_alpha_blending" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                let enable = self.truthy(arg(2));
+                let Some(img) = self.php_gd_get_mut(id) else {
+                    return Ok(Value::FALSE);
+                };
+                img.alpha_blending = enable;
+                Ok(Value::TRUE)
+            }
+            "set_save_alpha" => {
+                let id = self.to_number_coerce(arg(1))? as usize;
+                let enable = self.truthy(arg(2));
+                let Some(img) = self.php_gd_get_mut(id) else {
+                    return Ok(Value::FALSE);
+                };
+                img.save_alpha = enable;
+                Ok(Value::TRUE)
+            }
+            _ => Ok(Value::NULL),
         }
     }
 
@@ -795,6 +1225,364 @@ fn push_json_escaped(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+// ---- POSIX-compatible `glob()` implementation for both VFS and native FS ----
+
+const PHP_GLOB_MARK: u32 = 2;
+const PHP_GLOB_NOSORT: u32 = 4;
+const PHP_GLOB_NOCHECK: u32 = 16;
+const PHP_GLOB_NOESCAPE: u32 = 64;
+const PHP_GLOB_BRACE: u32 = 1024;
+const PHP_GLOB_ONLYDIR: u32 = 8192;
+
+fn expand_glob_braces(pattern: &str, no_escape: bool) -> Vec<String> {
+    let bytes = pattern.as_bytes();
+    let mut open = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !no_escape && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            open = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(start) = open else {
+        return vec![pattern.to_owned()];
+    };
+    let mut depth = 0usize;
+    let mut splits = Vec::new();
+    let mut end = None;
+    let mut j = start + 1;
+    let mut seg_start = j;
+    while j < bytes.len() {
+        if !no_escape && bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'{' {
+            depth += 1;
+        } else if bytes[j] == b'}' {
+            if depth == 0 {
+                splits.push(&pattern[seg_start..j]);
+                end = Some(j);
+                break;
+            }
+            depth -= 1;
+        } else if bytes[j] == b',' && depth == 0 {
+            splits.push(&pattern[seg_start..j]);
+            seg_start = j + 1;
+        }
+        j += 1;
+    }
+    let Some(close) = end else {
+        return vec![pattern.to_owned()];
+    };
+    let prefix = &pattern[..start];
+    let suffix = &pattern[close + 1..];
+    let mut out = Vec::new();
+    for alt in splits {
+        let joined = format!("{prefix}{alt}{suffix}");
+        for expanded in expand_glob_braces(&joined, no_escape) {
+            if out.len() >= 1024 {
+                return out;
+            }
+            out.push(expanded);
+        }
+    }
+    out
+}
+
+fn glob_match_segment(pat: &str, text: &str, no_escape: bool) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    // Standard POSIX rule: leading '.' only matches an explicit leading '.' in pattern.
+    if t.first() == Some(&'.') && p.first() != Some(&'.') {
+        return false;
+    }
+    fn rec(p: &[char], t: &[char], no_escape: bool) -> bool {
+        let mut pi = 0;
+        let mut ti = 0;
+        while pi < p.len() {
+            let pc = p[pi];
+            if !no_escape && pc == '\\' && pi + 1 < p.len() {
+                pi += 1;
+                if ti >= t.len() || t[ti] != p[pi] {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if pc == '*' {
+                while pi + 1 < p.len() && p[pi + 1] == '*' {
+                    pi += 1;
+                }
+                pi += 1;
+                if pi == p.len() {
+                    return true;
+                }
+                for k in ti..=t.len() {
+                    if rec(&p[pi..], &t[k..], no_escape) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if ti >= t.len() {
+                return false;
+            }
+            if pc == '?' {
+                pi += 1;
+                ti += 1;
+            } else if pc == '[' {
+                let mut j = pi + 1;
+                let neg = j < p.len() && (p[j] == '!' || p[j] == '^');
+                if neg {
+                    j += 1;
+                }
+                let mut matched = false;
+                let mut closed = false;
+                while j < p.len() {
+                    if p[j] == ']' && j > pi + 1 + usize::from(neg) {
+                        closed = true;
+                        break;
+                    }
+                    let c1 = p[j];
+                    if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                        let c2 = p[j + 2];
+                        if t[ti] >= c1 && t[ti] <= c2 {
+                            matched = true;
+                        }
+                        j += 3;
+                    } else {
+                        if t[ti] == c1 {
+                            matched = true;
+                        }
+                        j += 1;
+                    }
+                }
+                if !closed {
+                    if t[ti] != '[' {
+                        return false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                } else {
+                    if matched == neg {
+                        return false;
+                    }
+                    pi = j + 1;
+                    ti += 1;
+                }
+            } else {
+                if t[ti] != pc {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+        }
+        ti == t.len()
+    }
+    rec(&p, &t, no_escape)
+}
+
+fn php_glob_vfs(
+    pattern: &str,
+    base_dir: &str,
+    flags: u32,
+    all_files: &HashSet<String>,
+    all_dirs: &HashSet<String>,
+) -> Vec<String> {
+    let no_escape = (flags & PHP_GLOB_NOESCAPE) != 0;
+    let only_dir = (flags & PHP_GLOB_ONLYDIR) != 0;
+    let mark = (flags & PHP_GLOB_MARK) != 0;
+    let patterns = if (flags & PHP_GLOB_BRACE) != 0 {
+        expand_glob_braces(pattern, no_escape)
+    } else {
+        vec![pattern.to_owned()]
+    };
+    let norm_base = normalize_rel(base_dir);
+    let mut results: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for pat in &patterns {
+        let p_slash = pat.replace('\\', "/");
+        let is_abs = p_slash.starts_with('/');
+        let has_dot_slash = p_slash.starts_with("./");
+        let eff_pat = if !is_abs && !norm_base.is_empty() {
+            normalize_rel(&format!("{norm_base}/{p_slash}"))
+        } else {
+            normalize_rel(&p_slash)
+        };
+        let pat_segs: Vec<&str> = eff_pat.split('/').filter(|s| !s.is_empty()).collect();
+        if pat_segs.is_empty() {
+            continue;
+        }
+        let mut check_cand = |cand: &str, is_dir: bool| {
+            if only_dir && !is_dir {
+                return;
+            }
+            let c_segs: Vec<&str> = cand.split('/').filter(|s| !s.is_empty()).collect();
+            if c_segs.len() != pat_segs.len() {
+                return;
+            }
+            for (ps, cs) in pat_segs.iter().zip(c_segs.iter()) {
+                if !glob_match_segment(ps, cs, no_escape) {
+                    return;
+                }
+            }
+            let mut disp = if is_abs {
+                format!("/{cand}")
+            } else if !norm_base.is_empty() {
+                let rel = cand
+                    .strip_prefix(&format!("{norm_base}/"))
+                    .unwrap_or(cand);
+                if has_dot_slash {
+                    format!("./{rel}")
+                } else {
+                    rel.to_owned()
+                }
+            } else if has_dot_slash {
+                format!("./{cand}")
+            } else {
+                cand.to_owned()
+            };
+            if mark && is_dir && !disp.ends_with('/') {
+                disp.push('/');
+            }
+            if seen.insert(disp.clone()) {
+                results.push(disp);
+            }
+        };
+        if !only_dir {
+            for f in all_files {
+                check_cand(f, false);
+            }
+        }
+        for d in all_dirs {
+            check_cand(d, true);
+        }
+    }
+    if results.is_empty() && (flags & PHP_GLOB_NOCHECK) != 0 {
+        return patterns;
+    }
+    if (flags & PHP_GLOB_NOSORT) == 0 {
+        results.sort();
+    }
+    results
+}
+
+#[cfg(not(any(feature = "safe-sandbox", target_arch = "wasm32")))]
+fn php_glob_native(pattern: &str, base_dir: &str, flags: u32) -> Vec<String> {
+    let no_escape = (flags & PHP_GLOB_NOESCAPE) != 0;
+    let only_dir = (flags & PHP_GLOB_ONLYDIR) != 0;
+    let mark = (flags & PHP_GLOB_MARK) != 0;
+    let patterns = if (flags & PHP_GLOB_BRACE) != 0 {
+        expand_glob_braces(pattern, no_escape)
+    } else {
+        vec![pattern.to_owned()]
+    };
+    let mut results: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for pat in &patterns {
+        let p_slash = pat.replace('\\', "/");
+        let (root_disk, root_disp, rest): (PathBuf, String, &str) =
+            if p_slash.len() >= 2 && p_slash.as_bytes()[1] == b':' {
+                let drv = &p_slash[..2];
+                let after = p_slash[2..].trim_start_matches('/');
+                (PathBuf::from(format!("{drv}/")), format!("{drv}/"), after)
+            } else if let Some(after) = p_slash.strip_prefix('/') {
+                (PathBuf::from("/"), "/".to_owned(), after)
+            } else {
+                let b = if base_dir.is_empty() || base_dir == "." {
+                    PathBuf::from(".")
+                } else {
+                    PathBuf::from(base_dir)
+                };
+                (b, String::new(), p_slash.as_str())
+            };
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        let mut stack: Vec<(PathBuf, String, usize)> = vec![(root_disk, root_disp, 0)];
+        while let Some((cur_disk, cur_disp, depth)) = stack.pop() {
+            let seg = segs[depth];
+            let is_last = depth + 1 == segs.len();
+            let has_magic = seg.contains('*') || seg.contains('?') || seg.contains('[');
+            if !has_magic {
+                let next_disk = cur_disk.join(seg);
+                let Ok(meta) = std::fs::metadata(&next_disk) else {
+                    continue;
+                };
+                let next_disp = if cur_disp.is_empty() || cur_disp.ends_with('/') {
+                    format!("{cur_disp}{seg}")
+                } else {
+                    format!("{cur_disp}/{seg}")
+                };
+                if is_last {
+                    let is_dir = meta.is_dir();
+                    if only_dir && !is_dir {
+                        continue;
+                    }
+                    let mut final_disp = next_disp;
+                    if mark && is_dir && !final_disp.ends_with('/') {
+                        final_disp.push('/');
+                    }
+                    if seen.insert(final_disp.clone()) {
+                        results.push(final_disp);
+                    }
+                } else if meta.is_dir() {
+                    stack.push((next_disk, next_disp, depth + 1));
+                }
+            } else if let Ok(rd) = std::fs::read_dir(&cur_disk) {
+                for ent in rd.flatten() {
+                    let Some(name) = ent.file_name().to_str().map(|s| s.to_owned()) else {
+                        continue;
+                    };
+                    if !glob_match_segment(seg, &name, no_escape) {
+                        continue;
+                    }
+                    let next_disk = ent.path();
+                    let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                        || next_disk.is_dir();
+                    let next_disp = if cur_disp.is_empty() || cur_disp.ends_with('/') {
+                        format!("{cur_disp}{name}")
+                    } else {
+                        format!("{cur_disp}/{name}")
+                    };
+                    if is_last {
+                        if only_dir && !is_dir {
+                            continue;
+                        }
+                        let mut final_disp = next_disp;
+                        if mark && is_dir && !final_disp.ends_with('/') {
+                            final_disp.push('/');
+                        }
+                        if seen.insert(final_disp.clone()) {
+                            results.push(final_disp);
+                        }
+                    } else if is_dir {
+                        stack.push((next_disk, next_disp, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    if results.is_empty() && (flags & PHP_GLOB_NOCHECK) != 0 {
+        return patterns;
+    }
+    if (flags & PHP_GLOB_NOSORT) == 0 {
+        results.sort();
+    }
+    results
 }
 
 enum ResolvedPhpFile {

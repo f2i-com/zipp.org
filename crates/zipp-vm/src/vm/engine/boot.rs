@@ -177,6 +177,26 @@ impl<'p> Vm<'p> {
         module_func_range_contains(&self.module_func_ranges, func_id)
     }
 
+    /// Record an immutable module function id range `[start, end)` while
+    /// preserving sorted order for `module_func_range_contains`'s binary search.
+    pub(crate) fn push_module_func_range(&mut self, start: u32, end: u32, ns: u32) {
+        if start >= end {
+            return;
+        }
+        if self
+            .module_func_ranges
+            .last()
+            .is_none_or(|&(_, last_end, _)| last_end <= start)
+        {
+            self.module_func_ranges.push((start, end, ns));
+        } else {
+            let pos = self
+                .module_func_ranges
+                .partition_point(|&(s, _, _)| s < start);
+            self.module_func_ranges.insert(pos, (start, end, ns));
+        }
+    }
+
     /// Whether `func_id` belongs to the main program (either initially compiled
     /// under `main_func_count`, or a nested function of a pre-parser-skipped
     /// main-program body lazily installed at runtime).
@@ -342,8 +362,10 @@ impl<'p> Vm<'p> {
             eval_funcs: Vec::new(),
             funcs: program.functions.iter().collect(),
             entered_code: Vec::new(),
-            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            #[cfg(not(feature = "meter-only"))]
             frame_descs: Vec::new(),
+            #[cfg(not(feature = "meter-only"))]
+            interp_ta_loops: Vec::new(),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             lazy: None,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -371,6 +393,8 @@ impl<'p> Vm<'p> {
             builtin_globals: rustc_hash::FxHashMap::default(),
             builtin_ns_slots: [u32::MAX; crate::vm::helpers_misc::BUILTIN_NS_COUNT],
             math_bare_memo: [(u32::MAX, u32::MAX); crate::bytecode::MATH_FN_COUNT],
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            math_method_bits: [0; crate::bytecode::MATH_FN_COUNT],
             class_values: vec![ClassSlot::default(); program.classes.len()],
             mi_class_epoch: 0,
             class_proto_epoch: 0,
@@ -423,7 +447,7 @@ impl<'p> Vm<'p> {
             global_gens,
             bytecode_stored_slots,
             regs: RegisterFile::new(),
-            frames: Vec::new(),
+            frames: FrameStack::new(),
             #[cfg(feature = "instrument")]
             instr_rec: None,
             #[cfg(all(feature = "instrument", not(feature = "meter-only")))]
@@ -570,11 +594,7 @@ impl<'p> Vm<'p> {
             brand_private_names: rustc_hash::FxHashMap::default(),
             brand_names_pruned_len: 0,
             brand_owner: rustc_hash::FxHashMap::default(),
-            private_memo: vec![
-                crate::vm::values::PrivateMemo::EMPTY;
-                crate::vm::values::PRIVATE_MEMO_SLOTS
-            ]
-            .into_boxed_slice(),
+            private_memo: Vec::new(),
             private_epoch: 0,
             prototypes: crate::slot_table::SlotTable::default(),
             class_proto_owner: rustc_hash::FxHashMap::default(),
@@ -598,7 +618,9 @@ impl<'p> Vm<'p> {
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             ab_detach_epoch: 1,
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
-            ta_read_cache: [TaReadSlot::EMPTY; TA_READ_CACHE_LEN],
+            ta_read_cache: Box::new([TaReadSlot::EMPTY; TA_READ_CACHE_LEN]),
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            dv_cache: DvCacheSlot::EMPTY,
             jit_route_dirty: 0,
             jit_global_route_ok: Vec::new(),
             strict_unresolvable_globals: Vec::new(),
@@ -685,6 +707,8 @@ impl<'p> Vm<'p> {
             #[cfg(not(feature = "wasm-no-fs-loader"))]
             module_canon_memo: std::collections::HashMap::new(),
             #[cfg(not(feature = "wasm-no-fs-loader"))]
+            module_real_dirs: rustc_hash::FxHashMap::default(),
+            #[cfg(not(feature = "wasm-no-fs-loader"))]
             module_spec_memo: std::collections::HashMap::new(),
             #[cfg(not(feature = "wasm-no-fs-loader"))]
             module_pending_resolved: std::collections::HashMap::new(),
@@ -747,6 +771,12 @@ impl<'p> Vm<'p> {
             dataview_ctor: 0,
             dataview_proto: 0,
             dataview_proto_shape: crate::shape::DICT,
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            dataview_proto_clean_ver: u32::MAX,
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            dataview_proto_vals_ptr: std::ptr::null(),
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            dataview_native_base: 0,
             dataview_numeric_getter_bits: [Value::UNDEFINED.bits(); 8],
             dataview_numeric_setter_bits: [Value::UNDEFINED.bits(); 8],
             dataview_bigint_bits: [Value::UNDEFINED.bits(); 4],
@@ -772,6 +802,7 @@ impl<'p> Vm<'p> {
             pending_gen_callee: Value::UNDEFINED,
             gen_callee: crate::slot_table::SlotTable::default(),
             eval_script_gdi: false,
+            eval_cjs_module: false,
             eval_lexical_globals: Default::default(),
             eval_const_globals: Default::default(),
             eval_var_globals: Default::default(),
@@ -801,6 +832,7 @@ impl<'p> Vm<'p> {
             finalize_memo: [(u32::MAX, u16::MAX, 0); crate::vm::natives::FINALIZE_MEMO_SLOTS],
             species_memo: core::cell::Cell::new((u32::MAX, 0, u32::MAX, 0, 0)),
             spreadable_memo: core::cell::Cell::new((u32::MAX, u32::MAX)),
+            obj_proto_add_clear_ver: core::cell::Cell::new(u32::MAX),
             iter_result_shape: None,
             step_tokens: vec![(u32::MAX, 0, 0); crate::vm::STEP_TOKEN_SLOTS].into_boxed_slice(),
             from_async_fn: None,
@@ -872,6 +904,16 @@ impl<'p> Vm<'p> {
             shape_prop_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             shape_prop_memo_raw: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            arr_push_sub_cache: (0, 0, 0),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            arr_sub_proto_bits: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            arr_sub_proto_ver: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            arr_sub_proto_epoch: 0,
+            init_prop_cache: [(0, 0); 1024],
+            obj_proto_desc_clean_ver: std::cell::Cell::new(0),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             class_prop_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -969,6 +1011,7 @@ impl<'p> Vm<'p> {
             iter_method_memo: Default::default(),
             #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
             array_iter_witness: Default::default(),
+            array_subproto_iter_memo: Default::default(),
             regexp_proto_slots: Default::default(),
             throw_type_error: Value::UNDEFINED,
             iterator_ctor: 0,
@@ -1071,11 +1114,18 @@ impl<'p> Vm<'p> {
             node_host: Value::UNDEFINED,
             #[cfg(feature = "node")]
             node_cjs: Value::UNDEFINED,
+            #[cfg(feature = "node")]
+            node_last_format_source: None,
             #[cfg(feature = "php")]
             php_output: Vec::new(),
             #[cfg(feature = "php")]
-            #[cfg(feature = "php")]
             php_included: rustc_hash::FxHashSet::default(),
+            #[cfg(feature = "php")]
+            php_gd_images: Vec::new(),
+            #[cfg(feature = "php")]
+            php_fast: None,
+            #[cfg(feature = "php")]
+            php_empty_cow_arr: Value::UNDEFINED,
             #[cfg(feature = "rust")]
             rust_output: Vec::new(),
             #[cfg(feature = "rust")]
@@ -1091,6 +1141,14 @@ impl<'p> Vm<'p> {
             #[cfg(feature = "webassembly")]
             wasm_layer: Value::UNDEFINED,
             uncaught_timer_throw: None,
+            #[cfg(feature = "plugin-host")]
+            plugin_natives: Vec::new(),
+            #[cfg(feature = "plugin-host")]
+            plugin_states: rustc_hash::FxHashMap::default(),
+            #[cfg(feature = "plugin-host")]
+            plugin_last_error: None,
+            #[cfg(feature = "plugin-host")]
+            plugin_raw_output: String::new(),
         };
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {

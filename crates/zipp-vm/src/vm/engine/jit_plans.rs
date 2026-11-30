@@ -1874,6 +1874,14 @@ impl<'p> Vm<'p> {
         if n < 17 {
             return out;
         }
+        // Each case ends in JumpIfTrue and occupies four instructions. Most
+        // functions have no such chain. Skip the liveness and closure work
+        // unless four consecutive cases are structurally possible.
+        let Some(mut ip) = code.windows(16).position(|group| {
+            (3..16).step_by(4).all(|branch| matches!(group[branch], Instr::JumpIfTrue { .. }))
+        }) else {
+            return out;
+        };
         // Build interior jump-target mask and per-register read counts so we
         // never jump over a branch landing and can skip storing dead `u_reg`s
         // (JS switch compilation allocates fresh dead temps per case for
@@ -1928,7 +1936,6 @@ impl<'p> Vm<'p> {
             targets: Vec<Option<u32>>,
         }
         let mut cands: Vec<Cand> = Vec::new();
-        let mut ip = 0usize;
         while ip + 16 <= n {
             let (u0, up0, g0) = match code[ip] {
                 Instr::UpvalGet { dst, idx } => (dst, Some(idx), 0u32),
@@ -3053,11 +3060,7 @@ impl<'p> Vm<'p> {
             return (plan, pending, baked);
         }
         let caller = self.func(func_id as usize);
-        let writers = if crate::codegen::cross_def_callee_enabled() {
-            call_callee_writers(&caller.code)
-        } else {
-            rustc_hash::FxHashMap::default()
-        };
+        let mut writers = None;
         for (ip, instr) in caller.code.iter().enumerate() {
             let Instr::Call { argc, .. } = *instr else {
                 continue;
@@ -3101,7 +3104,13 @@ impl<'p> Vm<'p> {
             // to bake against; every lane it produces revalidates the live
             // callee per call and falls through to the helper on a mismatch.
             let live = live.or_else(|| {
-                let writer = writers.get(&ip).copied();
+                if !crate::codegen::cross_def_callee_enabled() {
+                    return None;
+                }
+                let writer = writers
+                    .get_or_insert_with(|| call_callee_writers(&caller.code))
+                    .get(&ip)
+                    .copied();
                 self.cross_callee_from_definition(func_id, ip, writer, exemplar_base)
             });
             let Some((_bits, _ver, fid, _closure)) = live else {

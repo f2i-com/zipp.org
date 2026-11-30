@@ -334,11 +334,25 @@ env_off_switch! {
 
 /// A function's class as a frameless leaf (`LiteState::leaf`).
 const LEAF_UNDECIDED: u8 = 0;
-/// A leaf whatever its `this`.
+/// A pure leaf whatever its `this`.
 const LEAF_ANY: u8 = 1;
-/// A leaf when its caller passes its `this` (it reads it).
+/// A pure leaf when its caller passes its `this` (it reads it).
 const LEAF_THIS: u8 = 2;
 const LEAF_NO: u8 = 3;
+/// A leaf with one commit effect (`UpvalSet`, `SetProp`, `SuperSet`), whatever its `this`.
+const LEAF_ANY_EFF: u8 = 4;
+/// A leaf with one commit effect that reads its `this`.
+const LEAF_THIS_EFF: u8 = 5;
+
+#[inline(always)]
+fn leaf_reads_this(state: u8) -> bool {
+    state == LEAF_THIS || state == LEAF_THIS_EFF
+}
+
+#[inline(always)]
+fn leaf_has_effect(state: u8) -> bool {
+    state == LEAF_ANY_EFF || state == LEAF_THIS_EFF
+}
 /// Registers a leaf may have: its window is on the stack.
 const LEAF_MAX_REGS: usize = 16;
 /// `LEAF_MAX_REGS - 1`: a leaf's register operand, masked, indexes its window
@@ -347,6 +361,9 @@ const LEAF_REG_MASK: usize = LEAF_MAX_REGS - 1;
 const _: () = assert!(LEAF_MAX_REGS.is_power_of_two());
 /// Declines (`Vm::lite_leaf_run`) after which a leaf takes a frame for good.
 const LEAF_BAIL_LIMIT: u8 = 32;
+/// Maximum nested pure-leaf call depth inside `lite_leaf_run_inner` (e.g.
+/// long `css-select` OR chains -> tag -> getName -> ignoreCase).
+const LEAF_MAX_DEPTH: u8 = 24;
 
 /// Whether `p` is a leaf the lite loop runs without a frame: number
 /// arithmetic, comparisons, strict equality, moves, captured-variable,
@@ -410,6 +427,19 @@ fn leaf_scan(p: &crate::bytecode::FuncProto) -> u8 {
             written = Some(vec![idx]);
             continue;
         }
+        if let Instr::SetProp { obj, val, name, .. } = *i {
+            if is_private_key(&p.string_constants[name as usize]) {
+                return LEAF_NO;
+            }
+            reads_this |= obj == 0 || val == 0;
+            written = Some(Vec::new());
+            continue;
+        }
+        if let Instr::SuperSet { .. } = *i {
+            reads_this = true;
+            written = Some(Vec::new());
+            continue;
+        }
         let forward = |t: u32| t as usize > ip && (t as usize) < p.code.len();
         let srcs: &[u16] = match *i {
             Instr::LoadInt { .. }
@@ -419,9 +449,13 @@ fn leaf_scan(p: &crate::bytecode::FuncProto) -> u8 {
             | Instr::LoadGlobal { .. }
             | Instr::UpvalGet { .. }
             | Instr::ReturnUndefined => &[],
-            Instr::LoadConst { idx, .. } if p.constants.get(idx as usize).is_some_and(|c| c.is_number()) => &[],
+            Instr::LoadConst { idx, .. } if p.constants.get(idx as usize).is_some_and(|c| !c.is_uninitialized()) => &[],
             Instr::Move { src, .. } | Instr::Return { src } => &[src],
-            Instr::AddInt { a, .. } | Instr::Neg { a, .. } | Instr::Not { a, .. } => &[a],
+            Instr::AddInt { a, .. }
+            | Instr::Neg { a, .. }
+            | Instr::Not { a, .. }
+            | Instr::BitNot { a, .. }
+            | Instr::TypeOfIs { a, .. } => &[a],
             Instr::Add { a, b, .. }
             | Instr::Sub { a, b, .. }
             | Instr::Mul { a, b, .. }
@@ -433,8 +467,46 @@ fn leaf_scan(p: &crate::bytecode::FuncProto) -> u8 {
             | Instr::Ge { a, b, .. }
             | Instr::Eq { a, b, .. }
             | Instr::Ne { a, b, .. }
+            | Instr::TypeOfSame { a, b, .. }
             | Instr::Bitwise { a, b, .. } => &[a, b],
+            Instr::GetIndex { obj, key, .. } => &[obj, key],
             Instr::GetProp { obj, name, .. } if !is_private_key(&p.string_constants[name as usize]) => &[obj],
+            Instr::SuperGet { .. } => {
+                reads_this = true;
+                &[]
+            }
+            Instr::Call {
+                callee,
+                arg_base,
+                argc,
+                ..
+            } if argc <= 4 && arg_base as usize + argc as usize <= LEAF_MAX_REGS => {
+                reads_this |= callee == 0 || (arg_base..arg_base + argc).any(|x| x == 0);
+                &[]
+            }
+            Instr::CallMethod {
+                obj,
+                name,
+                arg_base,
+                argc,
+                ..
+            } if !is_private_key(&p.string_constants[name as usize])
+                && argc <= 4
+                && arg_base as usize + argc as usize <= LEAF_MAX_REGS =>
+            {
+                reads_this |= obj == 0 || (arg_base..arg_base + argc).any(|x| x == 0);
+                &[]
+            }
+            Instr::CallWithThis {
+                callee,
+                this_v,
+                arg_base,
+                argc,
+                ..
+            } if argc <= 4 && arg_base as usize + argc as usize <= LEAF_MAX_REGS => {
+                reads_this |= callee == 0 || this_v == 0 || (arg_base..arg_base + argc).any(|x| x == 0);
+                &[]
+            }
             // A `Math` method (every `MathFn` is a pure function of its
             // arguments), with its arguments in the window.
             Instr::MathOp {
@@ -459,10 +531,12 @@ fn leaf_scan(p: &crate::bytecode::FuncProto) -> u8 {
     if !matches!(p.code.last(), Some(Instr::Return { .. } | Instr::ReturnUndefined)) {
         return LEAF_NO;
     }
-    match (reads_this, p.lexical_this) {
-        (false, _) => LEAF_ANY,
-        (true, false) => LEAF_THIS,
-        (true, true) => LEAF_NO,
+    match (reads_this, p.lexical_this, written.is_some()) {
+        (false, _, false) => LEAF_ANY,
+        (false, _, true) => LEAF_ANY_EFF,
+        (true, false, false) => LEAF_THIS,
+        (true, false, true) => LEAF_THIS_EFF,
+        (true, true, _) => LEAF_NO,
     }
 }
 
@@ -484,8 +558,8 @@ pub(crate) struct LiteState<'p> {
     /// Per function id the lite loop runs: the hand-overs it has left
     /// (`LITE_HANDOVER_BUDGET`).
     budget: Vec<u16>,
-    calls: Box<[LiteCall]>,
-    methods: Box<[LiteMethod]>,
+    calls: Vec<LiteCall>,
+    methods: Vec<LiteMethod>,
     /// Per function id: its class as a frameless leaf (`LEAF_*`).
     leaf: Vec<u8>,
     /// Per function id: the declines its leaf runs have had.
@@ -523,14 +597,23 @@ impl Default for LiteState<'_> {
             budget: Vec::new(),
             leaf: Vec::new(),
             leaf_bails: Vec::new(),
-            calls: vec![LiteCall::EMPTY; LITE_CALL_SLOTS].into_boxed_slice(),
-            methods: vec![LiteMethod::EMPTY; LITE_METHOD_SLOTS].into_boxed_slice(),
+            calls: Vec::new(),
+            methods: Vec::new(),
             loops: Default::default(),
         }
     }
 }
 
 impl<'p> Vm<'p> {
+    /// Materialize the lite loop's call/method cache tables lazily on first
+    /// non-JIT entry so JIT-enabled VMs never allocate or zero them on startup.
+    #[inline]
+    pub(super) fn lite_ensure_tables(&mut self) {
+        if self.lite.calls.is_empty() {
+            self.lite.calls = vec![LiteCall::EMPTY; LITE_CALL_SLOTS];
+            self.lite.methods = vec![LiteMethod::EMPTY; LITE_METHOD_SLOTS];
+        }
+    }
     /// Whether this VM may run frames in the lite loop now: no native tier
     /// to enter at a fresh frame, no recorder counting instructions, no
     /// per-frame statistics.
@@ -571,6 +654,7 @@ impl<'p> Vm<'p> {
         if let Some(l) = self.lite.leaf.get_mut(fid as usize) {
             *l = LEAF_UNDECIDED;
         }
+        self.lite.loops.forget(fid);
     }
 
     /// Run `fid`'s body without a frame when it is a leaf (`leaf_scan`):
@@ -634,7 +718,7 @@ impl<'p> Vm<'p> {
             Some(&s) if s != LEAF_UNDECIDED => s,
             _ => self.lite_leaf_decide(fid),
         };
-        if state == LEAF_NO || (state == LEAF_THIS && !this_ok) || self.frames.len() >= MAX_FRAMES {
+        if state == LEAF_NO || (leaf_reads_this(state) && !this_ok) || self.frames.len() >= MAX_FRAMES {
             return None;
         }
         self.lite_leaf_run(fid, closure, this, LeafArgs::Window { base, arg_base, argc })
@@ -695,7 +779,7 @@ impl<'p> Vm<'p> {
         if state == LEAF_NO || self.frames.len() >= MAX_FRAMES {
             return None;
         }
-        if state == LEAF_THIS && !(self.func(fid as usize).is_strict || self.is_object_value(this_arg)) {
+        if leaf_reads_this(state) && !(self.func(fid as usize).is_strict || self.is_object_value(this_arg)) {
             return None;
         }
         self.lite_leaf_run(fid, closure, this_arg, LeafArgs::Slice(args))
@@ -728,6 +812,154 @@ impl<'p> Vm<'p> {
     /// call.
     #[inline(always)]
     fn lite_leaf_run(&mut self, fid: u32, closure: u32, this: Value, args: LeafArgs<'_>) -> Option<Value> {
+        let r = self.lite_leaf_run_inner(fid, closure, this, args, 0);
+        if r.is_some() {
+            let b = &mut self.lite.leaf_bails[fid as usize];
+            if *b != 0 {
+                *b = 0;
+            }
+        }
+        r
+    }
+
+    /// Bounded nested leaf call from `SuperGet` / `CallWithThis` / `SuperSet` /
+    /// `Call` / `CallMethod` inside a leaf. Pure-only (`allow_effect == false`)
+    /// before a commit point so any later decline leaves zero side effects.
+    #[inline(never)]
+    fn lite_leaf_nested(
+        &mut self,
+        fid: u32,
+        closure: u32,
+        this: Value,
+        this_ok: bool,
+        args: &[Value],
+        allow_effect: bool,
+        depth: u8,
+    ) -> Option<Value> {
+        if depth > LEAF_MAX_DEPTH || !self.closure_eval_scope.is_empty() {
+            return None;
+        }
+        let state = match self.lite.leaf.get(fid as usize) {
+            Some(&s) if s != LEAF_UNDECIDED => s,
+            _ => self.lite_leaf_decide(fid),
+        };
+        if state == LEAF_NO
+            || (!allow_effect && leaf_has_effect(state))
+            || (leaf_reads_this(state) && !this_ok)
+            || self.frames.len() + depth as usize >= MAX_FRAMES
+        {
+            return None;
+        }
+        let r = self.lite_leaf_run_inner(fid, closure, this, LeafArgs::Slice(args), depth);
+        if r.is_some() {
+            let b = &mut self.lite.leaf_bails[fid as usize];
+            if *b != 0 {
+                *b = 0;
+            }
+        }
+        r
+    }
+
+    /// Allocation-free `GetIndex` inside a leaf: dense settled array via
+    /// `arr_mirror`, or own-data Symbol/string key via `keyed_memo_get`.
+    #[inline(never)]
+    fn lite_leaf_get_index(&self, o: Value, k: Value) -> Option<Value> {
+        if !o.is_heap() {
+            return None;
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        if k.is_int() {
+            let ki = k.as_int();
+            if ki >= 0 {
+                return self.heap.arr_mirror_get_fast(o.heap_index(), ki as usize);
+            }
+            return None;
+        }
+        if k.is_heap() {
+            return self.keyed_memo_get(o.heap_index(), k.heap_index());
+        }
+        None
+    }
+
+    /// Pure nested `Call` inside a leaf (e.g. `ignoreCase(el)`, `next(el)`).
+    #[inline(never)]
+    fn lite_leaf_call_plain(&mut self, cal: Value, args: &[Value], depth: u8) -> Option<Value> {
+        let (cfid, cclo) = self.ic_plain_fn(cal)?;
+        let cf = self.func(cfid as usize);
+        let (tv, this_ok) = if cf.is_strict {
+            (Value::UNDEFINED, true)
+        } else if self.global_this != 0 && self.obj_realm.is_empty() {
+            (Value::heap(self.global_this), true)
+        } else {
+            (Value::UNDEFINED, false)
+        };
+        self.lite_leaf_nested(cfid, cclo, tv, this_ok, args, false, depth)
+    }
+
+    /// Pure `CallMethod` inside a leaf: allocation-free ASCII `toLowerCase` /
+    /// `toUpperCase` / `charCodeAt`, or mirror-cached JS leaf method (e.g.
+    /// `adapter.getName(el)`).
+    #[inline(never)]
+    fn lite_leaf_call_method(
+        &mut self,
+        fid: u32,
+        ip: usize,
+        recv: Value,
+        name: &str,
+        args: &[Value],
+        depth: u8,
+    ) -> Option<Value> {
+        if !recv.is_heap() {
+            return None;
+        }
+        if !self.builtin_stats_enabled && !crate::vm::prof::enabled() {
+            if args.is_empty() && name == "toLowerCase" && self.str_memo_hit(super::builtins::STR_MEMO_TO_LOWER) {
+                if let HeapObj::Str(s) = self.heap.get(recv.heap_index()) {
+                    if s.is_ascii() && !s.as_bytes().iter().any(|b| b.is_ascii_uppercase()) {
+                        return Some(recv);
+                    }
+                }
+                return None;
+            }
+            if args.is_empty() && name == "toUpperCase" && self.str_memo_hit(super::builtins::STR_MEMO_TO_UPPER) {
+                if let HeapObj::Str(s) = self.heap.get(recv.heap_index()) {
+                    if s.is_ascii() && !s.as_bytes().iter().any(|b| b.is_ascii_lowercase()) {
+                        return Some(recv);
+                    }
+                }
+                return None;
+            }
+            if args.len() == 1
+                && name == "charCodeAt"
+                && args[0].is_int()
+                && self.str_memo_hit(super::builtins::STR_MEMO_CHAR_CODE_AT)
+            {
+                if let HeapObj::Str(s) = self.heap.get(recv.heap_index()) {
+                    if s.is_ascii() {
+                        let i = args[0].as_int();
+                        let bytes = s.as_bytes();
+                        return Some(if i >= 0 && (i as usize) < bytes.len() {
+                            Value::int(bytes[i as usize] as i32)
+                        } else {
+                            Value::num(f64::NAN)
+                        });
+                    }
+                }
+                return None;
+            }
+        }
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        if depth <= LEAF_MAX_DEPTH {
+            if let Some((cfid, cclo, _)) = self.ic_call_method_mirror(fid, ip, recv) {
+                return self.lite_leaf_nested(cfid, cclo, recv, true, args, false, depth);
+            }
+        }
+        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+        let _ = (fid, ip, depth);
+        None
+    }
+
+    fn lite_leaf_run_inner(&mut self, fid: u32, closure: u32, this: Value, args: LeafArgs<'_>, depth: u8) -> Option<Value> {
         use crate::bytecode::BitwiseOp as B;
         let p = self.func(fid as usize);
         let code: &'p [Instr] = &p.code;
@@ -738,13 +970,15 @@ impl<'p> Vm<'p> {
             LeafArgs::Slice(s) => s.len(),
         };
         let n = argc.min(p.param_count as usize).min(LEAF_MAX_REGS - 1);
-        match args {
-            LeafArgs::Window { base, arg_base, .. } => {
-                for (k, slot) in r[1..=n].iter_mut().enumerate() {
-                    *slot = self.get(base, arg_base + k as u16);
+        if n != 0 {
+            match args {
+                LeafArgs::Window { base, arg_base, .. } => {
+                    for (k, slot) in r[1..=n].iter_mut().enumerate() {
+                        *slot = self.get(base, arg_base + k as u16);
+                    }
                 }
+                LeafArgs::Slice(s) => r[1..=n].copy_from_slice(&s[..n]),
             }
-            LeafArgs::Slice(s) => r[1..=n].copy_from_slice(&s[..n]),
         }
         // `arguments` for its length alone (`leaf_scan`): the count.
         if let Some(areg) = p.arguments_reg {
@@ -777,7 +1011,25 @@ impl<'p> Vm<'p> {
         loop {
             match code[ip] {
                 Instr::LoadInt { dst, val } => r[dst as usize & LEAF_REG_MASK] = Value::int(val),
-                Instr::LoadConst { dst, idx } => r[dst as usize & LEAF_REG_MASK] = p.constants[idx as usize],
+                Instr::LoadConst { dst, idx } => {
+                    let raw = p.constants[idx as usize];
+                    let v = if raw.is_number() {
+                        raw
+                    } else if self.const_string_cache_enabled {
+                        match self
+                            .const_string_dense
+                            .get(fid as usize)
+                            .and_then(|f| f.get(idx as usize))
+                            .copied()
+                        {
+                            Some(v) if !v.is_undefined() => v,
+                            _ => decline!(),
+                        }
+                    } else {
+                        decline!()
+                    };
+                    r[dst as usize & LEAF_REG_MASK] = v;
+                }
                 Instr::LoadBool { dst, val } => r[dst as usize & LEAF_REG_MASK] = Value::bool(val),
                 Instr::LoadNull { dst } => r[dst as usize & LEAF_REG_MASK] = Value::NULL,
                 Instr::LoadUndefined { dst } => r[dst as usize & LEAF_REG_MASK] = Value::UNDEFINED,
@@ -819,18 +1071,37 @@ impl<'p> Vm<'p> {
                 }
                 Instr::Eq { dst, a, b } | Instr::Ne { dst, a, b } => {
                     let (x, y) = (r[a as usize & LEAF_REG_MASK], r[b as usize & LEAF_REG_MASK]);
-                    // Two different heap values may be equal strings, which
-                    // a comparison may flatten: the frame's.
-                    if x.is_heap() && y.is_heap() && x.bits() != y.bits() {
-                        decline!();
-                    }
-                    let eq = self.strict_eq_fast(x, y);
+                    let eq = if x.is_heap() && y.is_heap() && x.bits() != y.bits() {
+                        self.strict_eq_vals(x, y)
+                    } else {
+                        self.strict_eq_fast(x, y)
+                    };
                     r[dst as usize & LEAF_REG_MASK] = Value::bool(eq == matches!(code[ip], Instr::Eq { .. }));
                 }
-                Instr::Not { dst, a } => match r[a as usize & LEAF_REG_MASK].truthy_primitive() {
-                    Some(t) => r[dst as usize & LEAF_REG_MASK] = Value::bool(!t),
-                    None => decline!(),
-                },
+                Instr::Not { dst, a } => {
+                    let v = r[a as usize & LEAF_REG_MASK];
+                    let t = v.truthy_primitive().unwrap_or_else(|| self.truthy(v));
+                    r[dst as usize & LEAF_REG_MASK] = Value::bool(!t);
+                }
+                Instr::TypeOfIs { dst, a, code: tc, neg } => {
+                    let m = self.type_code(r[a as usize & LEAF_REG_MASK]) == tc;
+                    r[dst as usize & LEAF_REG_MASK] = Value::bool(m != neg);
+                }
+                Instr::TypeOfSame { dst, a, b, neg } => {
+                    let same = self.type_code(r[a as usize & LEAF_REG_MASK])
+                        == self.type_code(r[b as usize & LEAF_REG_MASK]);
+                    r[dst as usize & LEAF_REG_MASK] = Value::bool(same != neg);
+                }
+                Instr::BitNot { dst, a } => {
+                    let x = r[a as usize & LEAF_REG_MASK];
+                    r[dst as usize & LEAF_REG_MASK] = if x.is_int() {
+                        Value::int(!x.as_int())
+                    } else if x.is_double() {
+                        Value::int(!super::helpers_num2::to_int32(x.as_f64()))
+                    } else {
+                        decline!();
+                    };
+                }
                 Instr::Neg { dst, a } => {
                     let x = r[a as usize & LEAF_REG_MASK];
                     r[dst as usize & LEAF_REG_MASK] = if x.is_int() {
@@ -852,9 +1123,8 @@ impl<'p> Vm<'p> {
                     continue;
                 }
                 Instr::JumpIfFalse { cond, target } | Instr::JumpIfTrue { cond, target } => {
-                    let Some(t) = r[cond as usize & LEAF_REG_MASK].truthy_primitive() else {
-                        decline!();
-                    };
+                    let v = r[cond as usize & LEAF_REG_MASK];
+                    let t = v.truthy_primitive().unwrap_or_else(|| self.truthy(v));
                     if t == matches!(code[ip], Instr::JumpIfTrue { .. }) {
                         ip = target as usize;
                         continue;
@@ -928,12 +1198,30 @@ impl<'p> Vm<'p> {
                         B::Xor => Value::int(x ^ y),
                         B::Shl => Value::int(x.wrapping_shl(y as u32 & 31)),
                         B::Shr => Value::int(x >> (y as u32 & 31)),
-                        B::Ushr => Value::num(((x as u32) >> (y as u32 & 31)) as f64),
+                        B::Ushr => {
+                            let u = (x as u32) >> (y as u32 & 31);
+                            if u <= i32::MAX as u32 {
+                                Value::int(u as i32)
+                            } else {
+                                Value::num(u as f64)
+                            }
+                        }
                     };
+                }
+                Instr::GetIndex { dst, obj, key } => {
+                    let Some(v) = self.lite_leaf_get_index(
+                        r[obj as usize & LEAF_REG_MASK],
+                        r[key as usize & LEAF_REG_MASK],
+                    ) else {
+                        decline!();
+                    };
+                    r[dst as usize & LEAF_REG_MASK] = v;
                 }
                 Instr::GetProp { dst, obj, name } => {
                     let o = r[obj as usize & LEAF_REG_MASK];
                     if let Some(v) = self.ic_get_prop_own_hit(fid, ip, o) {
+                        r[dst as usize & LEAF_REG_MASK] = v;
+                    } else if let Some(v) = self.ic_get_prop_leaf_poly(fid, ip, o, name) {
                         r[dst as usize & LEAF_REG_MASK] = v;
                     } else {
                         // The site's inherited or dictionary-hint way (a
@@ -947,6 +1235,169 @@ impl<'p> Vm<'p> {
                             }
                             None => decline!(),
                         }
+                    }
+                }
+                Instr::SetProp { obj, val, name, .. } => {
+                    let o = r[obj as usize & LEAF_REG_MASK];
+                    let v = r[val as usize & LEAF_REG_MASK];
+                    if !self.ic_set_prop_leaf(fid, ip, o, name, v) {
+                        decline!();
+                    }
+                }
+                Instr::SuperGet { dst, .. } => {
+                    if depth != 0 {
+                        decline!();
+                    }
+                    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                    let act = self.ic_super_stamped(fid, ip);
+                    #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+                    let act = GetAct::None;
+                    match act {
+                        GetAct::Value(v) => {
+                            r[dst as usize & LEAF_REG_MASK] = v;
+                            // Fuse `SuperGet` + immediately-following `CallWithThis`
+                            // on the same callee register (e.g. `super.area()`),
+                            // avoiding a dispatch turn and `cargs` copy when argc == 0.
+                            if let Some(Instr::CallWithThis {
+                                dst: cdst,
+                                callee,
+                                this_v,
+                                arg_base,
+                                argc,
+                                ..
+                            }) = code.get(ip + 1).copied()
+                            {
+                                if callee == dst {
+                                    let Some((cfid, cclo)) = self.ic_plain_fn(v) else {
+                                        decline!();
+                                    };
+                                    let tv = r[this_v as usize & LEAF_REG_MASK];
+                                    let this_ok =
+                                        self.is_object_value(tv) || self.func(cfid as usize).is_strict;
+                                    let ab = arg_base as usize & LEAF_REG_MASK;
+                                    let ac = argc as usize;
+                                    if ab + ac > LEAF_MAX_REGS || ac > 4 {
+                                        decline!();
+                                    }
+                                    let res = if ac == 0 {
+                                        self.lite_leaf_nested(cfid, cclo, tv, this_ok, &[], false, depth + 1)
+                                    } else {
+                                        let mut cargs = [Value::UNDEFINED; 4];
+                                        cargs[..ac].copy_from_slice(&r[ab..ab + ac]);
+                                        self.lite_leaf_nested(
+                                            cfid,
+                                            cclo,
+                                            tv,
+                                            this_ok,
+                                            &cargs[..ac],
+                                            false,
+                                            depth + 1,
+                                        )
+                                    };
+                                    let Some(res) = res else {
+                                        decline!();
+                                    };
+                                    r[cdst as usize & LEAF_REG_MASK] = res;
+                                    ip += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        GetAct::Accessor { fid: gfid, closure: gclo, .. } => {
+                            let this_ok = self.is_object_value(r[0]) || self.func(gfid as usize).is_strict;
+                            let Some(v) = self.lite_leaf_nested(gfid, gclo, r[0], this_ok, &[], false, depth + 1) else {
+                                decline!();
+                            };
+                            r[dst as usize & LEAF_REG_MASK] = v;
+                        }
+                        GetAct::None => decline!(),
+                    }
+                }
+                Instr::Call {
+                    dst,
+                    callee,
+                    arg_base,
+                    argc,
+                } => {
+                    if depth >= LEAF_MAX_DEPTH {
+                        decline!();
+                    }
+                    let cal = r[callee as usize & LEAF_REG_MASK];
+                    let ab = arg_base as usize & LEAF_REG_MASK;
+                    let ac = argc as usize;
+                    if ab + ac > LEAF_MAX_REGS || ac > 4 {
+                        decline!();
+                    }
+                    let Some(v) = self.lite_leaf_call_plain(cal, &r[ab..ab + ac], depth + 1) else {
+                        decline!();
+                    };
+                    r[dst as usize & LEAF_REG_MASK] = v;
+                }
+                Instr::CallMethod {
+                    dst,
+                    obj,
+                    name,
+                    arg_base,
+                    argc,
+                } => {
+                    let recv = r[obj as usize & LEAF_REG_MASK];
+                    let ab = arg_base as usize & LEAF_REG_MASK;
+                    let ac = argc as usize;
+                    if ab + ac > LEAF_MAX_REGS || ac > 4 {
+                        decline!();
+                    }
+                    let name_str: &'p str = p.string_constants[name as usize].as_str();
+                    let Some(v) = self.lite_leaf_call_method(fid, ip, recv, name_str, &r[ab..ab + ac], depth + 1) else {
+                        decline!();
+                    };
+                    r[dst as usize & LEAF_REG_MASK] = v;
+                }
+                Instr::CallWithThis {
+                    dst,
+                    callee,
+                    this_v,
+                    arg_base,
+                    argc,
+                    ..
+                } => {
+                    if depth != 0 {
+                        decline!();
+                    }
+                    let cal = r[callee as usize & LEAF_REG_MASK];
+                    let Some((cfid, cclo)) = self.ic_plain_fn(cal) else {
+                        decline!();
+                    };
+                    let tv = r[this_v as usize & LEAF_REG_MASK];
+                    let this_ok = self.is_object_value(tv) || self.func(cfid as usize).is_strict;
+                    let ab = arg_base as usize & LEAF_REG_MASK;
+                    let ac = argc as usize;
+                    if ab + ac > LEAF_MAX_REGS || ac > 4 {
+                        decline!();
+                    }
+                    let mut cargs = [Value::UNDEFINED; 4];
+                    cargs[..ac].copy_from_slice(&r[ab..ab + ac]);
+                    let Some(v) = self.lite_leaf_nested(cfid, cclo, tv, this_ok, &cargs[..ac], false, depth + 1) else {
+                        decline!();
+                    };
+                    r[dst as usize & LEAF_REG_MASK] = v;
+                }
+                Instr::SuperSet { val, .. } => {
+                    if depth != 0 {
+                        decline!();
+                    }
+                    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                    let act = self.ic_super_set_stamped(fid, ip);
+                    #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+                    let act = SetAct::None;
+                    let SetAct::Setter { fid: sfid, closure: sclo, .. } = act else {
+                        decline!();
+                    };
+                    if !self.is_object_value(r[0]) {
+                        decline!();
+                    }
+                    let sv = r[val as usize & LEAF_REG_MASK];
+                    if self.lite_leaf_nested(sfid, sclo, r[0], true, &[sv], true, depth + 1).is_none() {
+                        decline!();
                     }
                 }
                 Instr::Div { dst, a, b } => {
@@ -1230,6 +1681,7 @@ impl<'p> Vm<'p> {
     /// classes, from the first full-class function on.
     #[inline(never)]
     pub(crate) fn run_lite(&mut self, stop_depth: usize) -> Result<LiteExit, Thrown> {
+        self.lite_ensure_tables();
         // The entered function and the instructions this entry has run
         // (`LITE_MIN_ENTRY_STEPS`), across both copies.
         let entry_fid = self.frames[self.frames.len() - 1].func;
@@ -1531,11 +1983,21 @@ impl<'p> Vm<'p> {
                     let v = self.get(base, cond);
                     let t = self.jump_condition(v);
                     if !t {
+                        let tgt = target as usize;
                         // A taken backward branch closes a loop (`do … while`).
-                        if (target as usize) < ip {
+                        if tgt < ip {
+                            steps += LITE_LOOP_STEPS;
                             self.maybe_gc();
+                            ip = self.loop_back_edge(func_id, base, tgt, code);
+                            if ip >= super::loop_tier::LOOP_THROWN {
+                                if ip != super::loop_tier::LOOP_FRAMES {
+                                    return Err(self.loop_thrown());
+                                }
+                                reframe!();
+                            }
+                            continue;
                         }
-                        ip = target as usize;
+                        ip = tgt;
                     } else {
                         ip += 1;
                     }
@@ -1544,10 +2006,20 @@ impl<'p> Vm<'p> {
                     let v = self.get(base, cond);
                     let t = self.jump_condition(v);
                     if t {
-                        if (target as usize) < ip {
+                        let tgt = target as usize;
+                        if tgt < ip {
+                            steps += LITE_LOOP_STEPS;
                             self.maybe_gc();
+                            ip = self.loop_back_edge(func_id, base, tgt, code);
+                            if ip >= super::loop_tier::LOOP_THROWN {
+                                if ip != super::loop_tier::LOOP_FRAMES {
+                                    return Err(self.loop_thrown());
+                                }
+                                reframe!();
+                            }
+                            continue;
                         }
-                        ip = target as usize;
+                        ip = tgt;
                     } else {
                         ip += 1;
                     }
@@ -2244,7 +2716,7 @@ mod tests {
     #[test]
     fn loops_run_here_until_they_hand_over_too_often() {
         let src = "function loopSum(n) { var s = 0; for (var i = 0; i < n; i++) { s = s + i; } return s; } \
-                   function other(o) { return typeof o === 'number' ? 1 : 0; } \
+                   function other(o) { return (typeof o).length === 6 ? 1 : 0; } \
                    function callsOut(n) { var s = 0; for (var i = 0; i < n; i++) { s = s + other(i); } return s; } \
                    function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } \
                    function tiny(x) { return x + 1; } \

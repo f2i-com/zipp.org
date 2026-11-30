@@ -455,15 +455,51 @@
     reg("str_starts_with", function (h, n) { return rt.toStr(h).startsWith(rt.toStr(n)); });
     reg("str_ends_with", function (h, n) { return rt.toStr(h).endsWith(rt.toStr(n)); });
 
+    function strReplaceOneFast(out, needle, rep) {
+        if (needle.length === 0) return out;
+        if (out.indexOf(needle) < 0) return out;
+        return out.replaceAll(needle, rep);
+    }
     function strReplaceImpl(search, replace, subject, ci, countRef) {
+        search = rt.deref(search); replace = rt.deref(replace); subject = rt.deref(subject);
+        // Fast path: case-sensitive without &$count on string subject (99% of calls!)
+        if (!ci && !countRef && typeof subject === "string") {
+            if (typeof search === "string" && typeof replace === "string") {
+                return strReplaceOneFast(subject, search, replace);
+            }
+            if (search && search.__php === 1 && replace && replace.__php === 1) {
+                let out = subject;
+                const rIter = replace.m.values();
+                for (const sv of search.m.values()) {
+                    const needle = typeof sv === "string" ? sv : rt.toStr(sv);
+                    const rvStep = rIter.next();
+                    const rv = rvStep.done ? "" : rvStep.value;
+                    const rep = typeof rv === "string" ? rv : rt.toStr(rv);
+                    if (needle.length > 0 && out.indexOf(needle) >= 0) out = out.replaceAll(needle, rep);
+                }
+                return out;
+            }
+            if (search && search.__php === 1 && typeof replace === "string") {
+                let out = subject;
+                for (const sv of search.m.values()) {
+                    const needle = typeof sv === "string" ? sv : rt.toStr(sv);
+                    if (needle.length > 0 && out.indexOf(needle) >= 0) out = out.replaceAll(needle, replace);
+                }
+                return out;
+            }
+        }
         let total = 0;
-        function repOne(subj, sList, rList) {
-            let out = rt.toStr(subj);
-            for (let i = 0; i < sList.length; i++) {
-                const needle = rt.toStr(sList[i]);
+        const sArr = search && search.__php === 1 ? Array.from(search.m.values()) : [search];
+        const rIsArr = replace && replace.__php === 1;
+        const rArr = rIsArr ? Array.from(replace.m.values()) : sArr.map(() => replace);
+        function repOne(subj) {
+            let out = typeof subj === "string" ? subj : rt.toStr(subj);
+            for (let i = 0; i < sArr.length; i++) {
+                const needle = rt.toStr(sArr[i]);
                 if (needle.length === 0) continue;
-                const rep = i < rList.length ? rt.toStr(rList[i]) : (rList.length === 1 && !Array.isArray(replace) ? rt.toStr(rList[0]) : "");
+                const rep = i < rArr.length ? rt.toStr(rArr[i]) : (rArr.length === 1 && !rIsArr ? rt.toStr(rArr[0]) : "");
                 if (!ci) {
+                    if (out.indexOf(needle) < 0) continue;
                     const parts = out.split(needle);
                     total += parts.length - 1;
                     out = parts.join(rep);
@@ -482,21 +518,21 @@
             }
             return out;
         }
-        search = rt.deref(search); replace = rt.deref(replace); subject = rt.deref(subject);
-        const sArr = search && search.__php === 1 ? Array.from(search.m.values()) : [search];
-        const rIsArr = replace && replace.__php === 1;
-        const rArr = rIsArr ? Array.from(replace.m.values()) : sArr.map(() => replace);
         let result;
         if (subject && subject.__php === 1) {
             result = rt.makeArr();
-            for (const [k, v] of subject.m) rt.arrSetInPlace(result, k, repOne(v, sArr, rArr));
+            for (const [k, v] of subject.m) rt.arrSetInPlace(result, k, repOne(v));
         } else {
-            result = repOne(subject, sArr, rArr);
+            result = repOne(subject);
         }
         if (countRef && rt.isRef(countRef)) countRef.v = BigInt(total);
         return result;
     }
-    reg("str_replace", function (s, r, subj, cnt) { return strReplaceImpl(s, r, subj, false, cnt); }, 8);
+    reg("str_replace", function (s, r, subj, cnt) {
+        const fast = R.__nStrRep(s, r, subj, cnt);
+        if (fast !== undefined) return fast;
+        return strReplaceImpl(s, r, subj, false, cnt);
+    }, 8);
     reg("str_ireplace", function (s, r, subj, cnt) { return strReplaceImpl(s, r, subj, true, cnt); }, 8);
 
     reg("explode", function (sep, str, limit) {
@@ -964,7 +1000,43 @@
     reg("sin", function (v) { return Math.sin(rt.toFloat(v)); });
     reg("cos", function (v) { return Math.cos(rt.toFloat(v)); });
     reg("tan", function (v) { return Math.tan(rt.toFloat(v)); });
+    reg("asin", function (v) { return Math.asin(rt.toFloat(v)); });
+    reg("acos", function (v) { return Math.acos(rt.toFloat(v)); });
+    reg("atan", function (v) { return Math.atan(rt.toFloat(v)); });
+    reg("atan2", function (y, x) { return Math.atan2(rt.toFloat(y), rt.toFloat(x)); });
+    reg("sinh", function (v) { return Math.sinh(rt.toFloat(v)); });
+    reg("cosh", function (v) { return Math.cosh(rt.toFloat(v)); });
+    reg("tanh", function (v) { return Math.tanh(rt.toFloat(v)); });
+    reg("hypot", function (x, y) { return Math.hypot(rt.toFloat(x), rt.toFloat(y)); });
+    reg("deg2rad", function (v) { return rt.toFloat(v) * (Math.PI / 180); });
+    reg("rad2deg", function (v) { return rt.toFloat(v) * (180 / Math.PI); });
+    reg("is_finite", function (v) { return Number.isFinite(rt.toFloat(v)); });
+    reg("is_infinite", function (v) { const f = rt.toFloat(v); return !Number.isFinite(f) && !Number.isNaN(f); });
+    reg("is_nan", function (v) { return Number.isNaN(rt.toFloat(v)); });
     reg("log", function (v, base) { return base === undefined ? Math.log(rt.toFloat(v)) : Math.log(rt.toFloat(v)) / Math.log(rt.toFloat(base)); });
+
+    // `strtok` (stateful 2-arg / 1-arg string tokenizer)
+    let strtokStr = "";
+    let strtokPos = 0;
+    rt._resetStrtok = function () { strtokStr = ""; strtokPos = 0; };
+    reg("strtok", function (a, b) {
+        let delims;
+        if (arguments.length >= 2) {
+            strtokStr = rt.toStr(a);
+            strtokPos = 0;
+            delims = rt.toStr(b);
+        } else {
+            delims = rt.toStr(a);
+        }
+        const len = strtokStr.length;
+        while (strtokPos < len && delims.indexOf(strtokStr[strtokPos]) >= 0) strtokPos++;
+        if (strtokPos >= len) return false;
+        const start = strtokPos;
+        while (strtokPos < len && delims.indexOf(strtokStr[strtokPos]) < 0) strtokPos++;
+        const tok = strtokStr.slice(start, strtokPos);
+        if (strtokPos < len) strtokPos++;
+        return tok;
+    });
     reg("log10", function (v) { return Math.log10(rt.toFloat(v)); });
     reg("log2", function (v) { return Math.log2(rt.toFloat(v)); });
     reg("exp", function (v) { return Math.exp(rt.toFloat(v)); });
@@ -991,21 +1063,29 @@
     let lastJsonErr = 0n;
     let lastJsonMsg = "No error";
 
-    function phpToJsonVal(v, flags) {
-        v = rt.deref(v);
-        if (v === null || v === undefined || typeof v === "boolean") return v;
-        if (typeof v === "bigint") {
-            if (v >= -9007199254740991n && v <= 9007199254740991n) return Number(v);
-            return Number(v);
+    function isAsciiStr(s) {
+        for (let i = 0, n = s.length; i < n; i++) {
+            if (s.charCodeAt(i) >= 0x80) return false;
         }
+        return true;
+    }
+
+    function phpToJsonVal(v, flags) {
+        if (v !== null && typeof v === "object" && v.__php === 5) v = v.v;
+        if (v === null || v === undefined || typeof v === "boolean") return v;
+        if (typeof v === "bigint") return Number(v);
         if (typeof v === "number") return Number.isFinite(v) ? v : 0;
         if (typeof v === "string") return rt.bytesToUtf8(v);
         if (v.__php === 1) {
             const forceObj = (flags & 16) !== 0;
             let isList = !forceObj;
             if (isList) {
-                let i = 0n;
-                for (const k of v.m.keys()) { if (k !== i) { isList = false; break; } i++; }
+                if (v._list && v.m.size === Number(v.next)) {
+                    // O(1) verified dense 0..n-1 list!
+                } else {
+                    let i = 0n;
+                    for (const k of v.m.keys()) { if (k !== i) { isList = false; break; } i++; }
+                }
             }
             if (isList) {
                 const out = [];
@@ -1013,7 +1093,10 @@
                 return out;
             }
             const obj = {};
-            for (const [k, val] of v.m) obj[rt.bytesToUtf8(String(k))] = phpToJsonVal(val, flags);
+            for (const [k, val] of v.m) {
+                const ks = typeof k === "string" ? rt.bytesToUtf8(k) : String(k);
+                obj[ks] = phpToJsonVal(val, flags);
+            }
             return obj;
         }
         if (v.__php === 2) {
@@ -1029,70 +1112,188 @@
         return null;
     }
 
-    function jsonValToPhp(v, assoc) {
-        if (v === null || v === undefined) return null;
-        if (typeof v === "boolean") return v;
+    function jsonEncStr(s, escSlash, escUni) {
+        // Fast scan: if no special/control/quote/backslash/slash/non-ASCII chars, wrap directly in quotes!
+        let simple = true;
+        for (let i = 0, n = s.length; i < n; i++) {
+            const c = s.charCodeAt(i);
+            if (c < 0x20 || c === 0x22 || c === 0x5C || c >= 0x80 || (escSlash && c === 0x2F)) {
+                simple = false;
+                break;
+            }
+        }
+        if (simple) return '"' + s + '"';
+        let out = JSON.stringify(rt.bytesToUtf8(s));
+        if (escSlash && out.indexOf("/") >= 0) out = out.replaceAll("/", "\\/");
+        if (escUni) {
+            if (!isAsciiStr(out)) {
+                out = out.replace(/[\u0080-\uFFFF]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+            }
+        } else if (!isAsciiStr(out)) {
+            out = rt.utf8ToBytes(out);
+        }
+        return out;
+    }
+
+    function encodePhpJsonDirect(v, flags, escSlash, escUni) {
+        if (v !== null && typeof v === "object" && v.__php === 5) v = v.v;
+        if (v === null || v === undefined) return "null";
+        if (typeof v === "boolean") return v ? "true" : "false";
+        if (typeof v === "bigint") return v.toString();
+        if (typeof v === "number") return Number.isFinite(v) ? String(v) : "0";
+        if (typeof v === "string") return jsonEncStr(v, escSlash, escUni);
+        if (v.__php === 1) {
+            const m = v.m;
+            const sz = m.size;
+            if (sz === 0) return (flags & 16) !== 0 ? "{}" : "[]";
+            let isList = (flags & 16) === 0;
+            if (isList && !(v._list && sz === Number(v.next))) {
+                let i = 0n;
+                for (const k of m.keys()) { if (k !== i) { isList = false; break; } i++; }
+            }
+            if (isList) {
+                let out = "[";
+                let first = true;
+                m.forEach(function (val) {
+                    if (!first) out += ",";
+                    first = false;
+                    out += encodePhpJsonDirect(val, flags, escSlash, escUni);
+                });
+                return out + "]";
+            }
+            let out = "{";
+            let first = true;
+            m.forEach(function (val, k) {
+                if (!first) out += ",";
+                first = false;
+                const ks = typeof k === "string" ? k : String(k);
+                out += jsonEncStr(ks, escSlash, escUni) + ":" + encodePhpJsonDirect(val, flags, escSlash, escUni);
+            });
+            return out + "}";
+        }
+        if (v.__php === 2) {
+            if (v.enumVal !== undefined) return encodePhpJsonDirect(v.enumVal, flags, escSlash, escUni);
+            const js = rt.findMethod(v.cls, "jsonserialize");
+            if (js) return encodePhpJsonDirect(rt.invokeMethod(v, js, [], null, v.cls, v.cls, false), flags, escSlash, escUni);
+            let out = "{";
+            let first = true;
+            for (const k in v.props) {
+                if (k.charCodeAt(0) === 0) continue;
+                if (!first) out += ",";
+                first = false;
+                out += jsonEncStr(k, escSlash, escUni) + ":" + encodePhpJsonDirect(v.props[k], flags, escSlash, escUni);
+            }
+            return out + "}";
+        }
+        return "null";
+    }
+
+    function jsonValToPhp(v, assoc, ascii) {
+        if (v === null || v === undefined || typeof v === "boolean") return v === undefined ? null : v;
         if (typeof v === "number") return Number.isInteger(v) && v >= -9007199254740991 && v <= 9007199254740991 ? BigInt(v) : v;
-        if (typeof v === "string") return rt.utf8ToBytes(v);
+        if (typeof v === "string") return ascii ? v : rt.utf8ToBytes(v);
         if (Array.isArray(v)) {
-            const a = rt.makeArr();
-            for (let i = 0; i < v.length; i++) rt.arrPushInPlace(a, jsonValToPhp(v[i], assoc));
-            return a;
+            const m = new Map();
+            const n = v.length;
+            for (let i = 0; i < n; i++) m.set(BigInt(i), jsonValToPhp(v[i], assoc, ascii));
+            return { __php: 1, m: m, next: BigInt(n), shared: false, hasRefs: false, pos: 0, _list: true, _e: null };
         }
         if (assoc) {
-            const a = rt.makeArr();
-            for (const [k, val] of Object.entries(v)) rt.arrSetInPlace(a, rt.utf8ToBytes(k), jsonValToPhp(val, assoc));
+            const m = new Map();
+            const a = { __php: 1, m: m, next: 0n, shared: false, hasRefs: false, pos: 0, _list: false, _e: null };
+            for (const k in v) {
+                const bk = ascii ? k : rt.utf8ToBytes(k);
+                const c0 = bk.length > 0 ? bk.charCodeAt(0) : 0;
+                if (bk.length === 0 || bk.length > 20 || c0 > 57 || (c0 < 48 && c0 !== 45)) {
+                    m.set(bk, jsonValToPhp(v[k], true, ascii));
+                } else {
+                    rt.arrSetInPlace(a, bk, jsonValToPhp(v[k], true, ascii));
+                }
+            }
             return a;
         }
         const o = rt.allocInstance(rt.classes.get("stdclass"));
-        for (const [k, val] of Object.entries(v)) o.props[rt.utf8ToBytes(k)] = jsonValToPhp(val, assoc);
+        for (const k in v) o.props[ascii ? k : rt.utf8ToBytes(k)] = jsonValToPhp(v[k], false, ascii);
         return o;
     }
     rt.jsonValToPhp = jsonValToPhp;
 
+    const _hasFastInit = typeof __zipp_php_fast_init === "function";
+    function setJsonErr(code, msg) {
+        lastJsonErr = code;
+        lastJsonMsg = msg;
+        if (_hasFastInit) __zipp_php_fast_init(1, Number(code));
+    }
+
     reg("json_encode", function (val, flags) {
+        const fast = R.__nJsonEnc(val, flags);
+        if (fast !== undefined) return fast;
         const f = flags === undefined ? 0 : Number(rt.toInt(flags));
         try {
-            const jsVal = phpToJsonVal(val, f);
-            let s = (f & 128) !== 0 ? JSON.stringify(jsVal, null, 4) : JSON.stringify(jsVal);
-            if ((f & 64) === 0) s = s.replace(/\//g, "\\/");
-            if ((f & 256) === 0) {
-                s = s.replace(/[\u0080-\uFFFF]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+            if ((f & 128) === 0) {
+                const s = encodePhpJsonDirect(val, f, (f & 64) === 0, (f & 256) === 0);
+                setJsonErr(0n, "No error");
+                return s;
             }
-            lastJsonErr = 0n; lastJsonMsg = "No error";
-            return rt.utf8ToBytes(s);
+            const jsVal = phpToJsonVal(val, f);
+            let s = JSON.stringify(jsVal, null, 4);
+            if ((f & 64) === 0 && s.indexOf("/") >= 0) s = s.replaceAll("/", "\\/");
+            if (!isAsciiStr(s)) {
+                if ((f & 256) === 0) {
+                    s = s.replace(/[\u0080-\uFFFF]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+                } else {
+                    s = rt.utf8ToBytes(s);
+                }
+            }
+            setJsonErr(0n, "No error");
+            return s;
         } catch (e) {
-            lastJsonErr = 4n; lastJsonMsg = e.message || "Encoding error";
+            setJsonErr(4n, e.message || "Encoding error");
             if ((f & 4194304) !== 0) rt.throwError("JsonException", lastJsonMsg);
             return false;
         }
     });
     reg("json_decode", function (json, assoc, depth, flags) {
+        const fast = R.__nJsonDec(json, assoc, depth, flags);
+        if (fast !== undefined) return fast;
         const f = flags === undefined ? 0 : Number(rt.toInt(flags));
         const asArr = assoc !== undefined && rt.truthy(assoc);
         try {
-            const parsed = JSON.parse(rt.bytesToUtf8(rt.toStr(json)));
-            lastJsonErr = 0n; lastJsonMsg = "No error";
-            return jsonValToPhp(parsed, asArr);
+            const raw = typeof json === "string" ? json : rt.toStr(json);
+            const ascii = isAsciiStr(raw);
+            const parsed = JSON.parse(ascii ? raw : rt.bytesToUtf8(raw));
+            setJsonErr(0n, "No error");
+            return jsonValToPhp(parsed, asArr, ascii);
         } catch (e) {
-            lastJsonErr = 4n; lastJsonMsg = "Syntax error";
+            setJsonErr(4n, "Syntax error");
             if ((f & 4194304) !== 0) rt.throwError("JsonException", lastJsonMsg);
             return null;
         }
     });
-    reg("json_last_error", function () { return lastJsonErr; });
-    reg("json_last_error_msg", function () { return lastJsonMsg; });
+    reg("json_last_error", function () {
+        return _hasFastInit ? __zipp_php_fast_init(0) : lastJsonErr;
+    });
+    reg("json_last_error_msg", function () {
+        if (_hasFastInit && __zipp_php_fast_init(0) === 0n) return "No error";
+        return lastJsonMsg;
+    });
 
     // ---- PCRE (preg_match / preg_match_all / preg_replace / preg_replace_callback / preg_split / preg_quote) ----
+    const pcreCache0 = new Map();
     const pcreCache = new Map();
     function compilePcre(pattern, extraFlags) {
-        const p = rt.toStr(pattern);
-        const cacheKey = p + "\0" + (extraFlags || "");
-        const cached = pcreCache.get(cacheKey);
-        if (cached) {
+        const p = typeof pattern === "string" ? pattern : rt.toStr(pattern);
+        let cached;
+        if (!extraFlags) {
+            cached = pcreCache0.get(p);
+        } else {
+            cached = pcreCache.get(p + "\0" + extraFlags);
+        }
+        if (cached !== undefined) {
             cached.re.lastIndex = 0;
             return cached;
         }
+        const cacheKey = !extraFlags ? p : (p + "\0" + extraFlags);
         if (p.length < 2) rt.throwError("ValueError", "Empty or invalid PCRE pattern");
         const open = p[0];
         const closeMap = { "(": ")", "[": "]", "{": "}", "<": ">" };
@@ -1415,8 +1616,13 @@
         }
         if (hasSkip && groupCount > 0) groupCount--;
         const entry = { re: new RegExp(norm, jsFlags), isUnicode: isUnicode, groupCount: groupCount, groupNames: groupNames, hasSkip: hasSkip, branchRemap: branchRemap };
-        if (pcreCache.size > 512) pcreCache.clear();
-        pcreCache.set(cacheKey, entry);
+        if (!extraFlags) {
+            if (pcreCache0.size > 512) pcreCache0.clear();
+            pcreCache0.set(p, entry);
+        } else {
+            if (pcreCache.size > 512) pcreCache.clear();
+            pcreCache.set(cacheKey, entry);
+        }
         return entry;
     }
 
@@ -1452,30 +1658,44 @@
         return out;
     }
 
+    // Shared CoW empty array singleton for zero-allocation `preg_match` misses!
+    const EMPTY_COW_ARR = rt.EMPTY_COW_ARR || { __php: 1, m: new Map(), next: 0n, shared: true, hasRefs: false, pos: 0, _list: true, _e: null };
+
     function buildMatchArray(m, isUnicode, flags) {
+        if (flags === 0 && !isUnicode && !m.groups) {
+            let limit = m.length;
+            while (limit > 1 && m[limit - 1] === undefined) limit--;
+            const map = new Map();
+            for (let i = 0; i < limit; i++) {
+                const v = m[i];
+                map.set(BigInt(i), v === undefined ? "" : v);
+            }
+            return { __php: 1, m: map, next: BigInt(limit), shared: false, hasRefs: false, pos: 0, _list: true, _e: null };
+        }
         const arr = rt.makeArr();
         const capOff = (flags & 256) !== 0;
         const unmNull = (flags & 512) !== 0;
-        const conv = s => s === undefined ? (unmNull ? null : "") : (isUnicode ? rt.utf8ToBytes(s) : s);
         let limit = m.length;
         if (!unmNull) {
             while (limit > 1 && m[limit - 1] === undefined) limit--;
         }
         for (let i = 0; i < limit; i++) {
-            const val = conv(m[i]);
+            const raw = m[i];
+            const val = raw === undefined ? (unmNull ? null : "") : (isUnicode ? rt.utf8ToBytes(raw) : raw);
             if (capOff) {
                 const pair = rt.makeArr();
                 rt.arrPushInPlace(pair, val);
-                rt.arrPushInPlace(pair, BigInt(m[i] === undefined ? -1 : m.index));
+                rt.arrPushInPlace(pair, BigInt(raw === undefined ? -1 : m.index));
                 rt.arrSetInPlace(arr, BigInt(i), pair);
             } else {
                 rt.arrSetInPlace(arr, BigInt(i), val);
             }
         }
         if (m.groups) {
-            for (const [k, v] of Object.entries(m.groups)) {
+            for (const k in m.groups) {
+                const v = m.groups[k];
                 if (!unmNull && v === undefined) continue;
-                const val = conv(v);
+                const val = v === undefined ? (unmNull ? null : "") : (isUnicode ? rt.utf8ToBytes(v) : v);
                 if (capOff) {
                     const pair = rt.makeArr();
                     rt.arrPushInPlace(pair, val);
@@ -1490,11 +1710,15 @@
     }
 
     reg("preg_match", function (pat, subj, matchesRef, flags, offset) {
+        const fast = R.__nPregMatch(pat, subj, matchesRef, flags, offset);
+        if (fast !== undefined) return fast;
         const c = compilePcre(pat, "");
-        const f = flags !== undefined ? Number(rt.toInt(flags)) : 0;
-        let s = rt.toStr(subj);
-        const off = offset !== undefined ? Number(rt.toInt(offset)) : 0;
-        if (off > 0) s = s.slice(off);
+        let s = typeof subj === "string" ? subj : rt.toStr(subj);
+        const f = flags === undefined ? 0 : Number(rt.toInt(flags));
+        if (offset !== undefined) {
+            const off = Number(rt.toInt(offset));
+            if (off > 0) s = s.slice(off);
+        }
         const text = c.isUnicode ? rt.bytesToUtf8(s) : s;
         let m;
         if (c.hasSkip) {
@@ -1507,11 +1731,11 @@
             m = c.re.exec(text);
         }
         if (!m) {
-            if (matchesRef && rt.isRef(matchesRef)) matchesRef.v = rt.makeArr();
+            if (matchesRef && matchesRef.__php === 5) matchesRef.v = EMPTY_COW_ARR;
             return 0n;
         }
         if (c.branchRemap) m = remapBranchReset(m, c.branchRemap);
-        if (matchesRef && rt.isRef(matchesRef)) matchesRef.v = buildMatchArray(m, c.isUnicode, f);
+        if (matchesRef && matchesRef.__php === 5) matchesRef.v = buildMatchArray(m, c.isUnicode, f);
         return 1n;
     }, 4);
 
@@ -1697,15 +1921,88 @@
 
     // ---- Date / Time ----
     let defaultTz = "UTC";
-    function formatPhpDate(fmt, tsSec, utc) {
-        const d = new Date(tsSec * 1000);
-        const Y = utc ? d.getUTCFullYear() : d.getFullYear();
-        const M = (utc ? d.getUTCMonth() : d.getMonth()) + 1;
-        const D = utc ? d.getUTCDate() : d.getDate();
-        const W = utc ? d.getUTCDay() : d.getDay();
-        const H = utc ? d.getUTCHours() : d.getHours();
-        const I = utc ? d.getUTCMinutes() : d.getMinutes();
-        const S = utc ? d.getUTCSeconds() : d.getSeconds();
+    rt._lastDateErrors = null;
+
+    function isLeapYear(y) {
+        return (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0);
+    }
+    function daysInMonth(y, m) {
+        const md = [0, 31, isLeapYear(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        return (m >= 1 && m <= 12) ? md[m] : 0;
+    }
+
+    function resolveTzOffsetSec(tzName, tsSec) {
+        if (!tzName || tzName === "UTC" || tzName === "GMT" || tzName === "Etc/UTC" || tzName === "Etc/GMT" || tzName === "Z") {
+            return 0;
+        }
+        const fixed = /^([+-])(\d{2}):?(\d{2})(?::?(\d{2}))?$/.exec(tzName);
+        if (fixed) {
+            const sign = fixed[1] === "-" ? -1 : 1;
+            return sign * (Number(fixed[2]) * 3600 + Number(fixed[3]) * 60 + Number(fixed[4] || 0));
+        }
+        try {
+            if (typeof Intl === "object" && Intl && typeof Intl.DateTimeFormat === "function") {
+                const d = new Date(tsSec * 1000);
+                const dtf = new Intl.DateTimeFormat("en-US", {
+                    timeZone: tzName,
+                    year: "numeric", month: "2-digit", day: "2-digit",
+                    hour: "2-digit", minute: "2-digit", second: "2-digit",
+                    hourCycle: "h23"
+                });
+                const parts = dtf.formatToParts(d);
+                let y = 0, mo = 1, da = 1, h = 0, mi = 0, se = 0;
+                for (let i = 0; i < parts.length; i++) {
+                    const p = parts[i];
+                    if (p.type === "year") y = Number(p.value);
+                    else if (p.type === "month") mo = Number(p.value);
+                    else if (p.type === "day") da = Number(p.value);
+                    else if (p.type === "hour") h = Number(p.value) % 24;
+                    else if (p.type === "minute") mi = Number(p.value);
+                    else if (p.type === "second") se = Number(p.value);
+                }
+                const wallMs = Date.UTC(y, mo - 1, da, h, mi, se);
+                return Math.round((wallMs - Math.floor(tsSec) * 1000) / 1000);
+            }
+        } catch (_) {}
+        return 0;
+    }
+    rt._resolveTzOffsetSec = resolveTzOffsetSec;
+
+    function formatOffsetStr(offSec, withColon) {
+        const sign = offSec < 0 ? "-" : "+";
+        const abs = Math.abs(Math.trunc(offSec));
+        const hh = String(Math.floor(abs / 3600)).padStart(2, "0");
+        const mm = String(Math.floor((abs % 3600) / 60)).padStart(2, "0");
+        return withColon ? (sign + hh + ":" + mm) : (sign + hh + mm);
+    }
+
+    function isoWeekInfo(Y, M, D) {
+        const target = new Date(Date.UTC(Y, M - 1, D));
+        const dayNr = (target.getUTCDay() + 6) % 7;
+        target.setUTCDate(target.getUTCDate() - dayNr + 3);
+        const firstThu = target.valueOf();
+        const isoYear = target.getUTCFullYear();
+        target.setUTCMonth(0, 1);
+        if (target.getUTCDay() !== 4) {
+            target.setUTCMonth(0, 1 + ((4 - target.getUTCDay()) + 7) % 7);
+        }
+        const week = 1 + Math.ceil((firstThu - target.valueOf()) / 604800000);
+        return { week: week, year: isoYear };
+    }
+
+    function formatPhpDate(fmt, tsSec, tzOrUtc, us) {
+        const tzName = (tzOrUtc === true) ? "UTC" : (tzOrUtc === false || tzOrUtc === undefined || tzOrUtc === null) ? defaultTz : String(tzOrUtc);
+        const offSec = resolveTzOffsetSec(tzName, tsSec);
+        const usec = ((Math.trunc(us || 0) % 1000000) + 1000000) % 1000000;
+        const msec = Math.floor(usec / 1000);
+        const d = new Date((Math.floor(tsSec) + offSec) * 1000);
+        const Y = d.getUTCFullYear();
+        const M = d.getUTCMonth() + 1;
+        const D = d.getUTCDate();
+        const W = d.getUTCDay();
+        const H = d.getUTCHours();
+        const I = d.getUTCMinutes();
+        const S = d.getUTCSeconds();
         const pad2 = n => String(n).padStart(2, "0");
         const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         const daysFull = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -1716,43 +2013,404 @@
             const ch = fmt[i];
             if (ch === "\\" && i + 1 < fmt.length) { out += fmt[++i]; continue; }
             switch (ch) {
-                case "Y": out += String(Y).padStart(4, "0"); break;
-                case "y": out += String(Y).slice(-2); break;
+                case "Y": out += (Y < 0 ? "-" + String(-Y).padStart(4, "0") : String(Y).padStart(4, "0")); break;
+                case "y": out += String(Math.abs(Y)).padStart(2, "0").slice(-2); break;
                 case "m": out += pad2(M); break;
                 case "n": out += String(M); break;
                 case "M": out += mons[M - 1]; break;
                 case "F": out += monsFull[M - 1]; break;
+                case "t": out += String(daysInMonth(Y, M)); break;
+                case "L": out += isLeapYear(Y) ? "1" : "0"; break;
                 case "d": out += pad2(D); break;
                 case "j": out += String(D); break;
+                case "S": out += (D >= 11 && D <= 13) ? "th" : (D % 10 === 1 ? "st" : D % 10 === 2 ? "nd" : D % 10 === 3 ? "rd" : "th"); break;
                 case "D": out += days[W]; break;
                 case "l": out += daysFull[W]; break;
                 case "w": out += String(W); break;
                 case "N": out += String(W === 0 ? 7 : W); break;
+                case "z": {
+                    const startYr = Date.UTC(Y, 0, 1);
+                    const curDay = Date.UTC(Y, M - 1, D);
+                    out += String(Math.floor((curDay - startYr) / 86400000));
+                    break;
+                }
+                case "W": out += pad2(isoWeekInfo(Y, M, D).week); break;
+                case "o": out += String(isoWeekInfo(Y, M, D).year).padStart(4, "0"); break;
                 case "H": out += pad2(H); break;
                 case "G": out += String(H); break;
                 case "h": out += pad2((H % 12) || 12); break;
                 case "g": out += String((H % 12) || 12); break;
                 case "i": out += pad2(I); break;
                 case "s": out += pad2(S); break;
+                case "v": out += String(msec).padStart(3, "0"); break;
+                case "u": out += String(usec).padStart(6, "0"); break;
                 case "a": out += H < 12 ? "am" : "pm"; break;
                 case "A": out += H < 12 ? "AM" : "PM"; break;
                 case "U": out += String(Math.floor(tsSec)); break;
-                case "c": out += formatPhpDate("Y-m-d\\TH:i:s+00:00", tsSec, true); break;
-                case "r": out += formatPhpDate("D, d M Y H:i:s +0000", tsSec, true); break;
-                case "P": out += "+00:00"; break;
-                case "O": out += "+0000"; break;
-                case "T": case "e": out += utc ? "UTC" : defaultTz; break;
+                case "Z": out += String(offSec); break;
+                case "c": out += formatPhpDate("Y-m-d\\TH:i:sP", tsSec, tzName, usec); break;
+                case "r": out += formatPhpDate("D, d M Y H:i:s O", tsSec, tzName, usec); break;
+                case "P": out += formatOffsetStr(offSec, true); break;
+                case "p": out += offSec === 0 ? "Z" : formatOffsetStr(offSec, true); break;
+                case "O": out += formatOffsetStr(offSec, false); break;
+                case "e": out += tzName || "UTC"; break;
+                case "T": {
+                    if (tzName === "UTC" || tzName === "GMT") out += tzName;
+                    else if (/^[+-]/.test(tzName)) out += "GMT" + formatOffsetStr(offSec, true);
+                    else {
+                        let abbr = formatOffsetStr(offSec, false);
+                        try {
+                            const ps = new Intl.DateTimeFormat("en-US", { timeZone: tzName, timeZoneName: "short" }).formatToParts(new Date(Math.floor(tsSec) * 1000));
+                            for (let k = 0; k < ps.length; k++) if (ps[k].type === "timeZoneName") { abbr = ps[k].value; break; }
+                        } catch (_) {}
+                        out += abbr;
+                    }
+                    break;
+                }
+                case "I": {
+                    const jan = resolveTzOffsetSec(tzName, Date.UTC(Y, 0, 1) / 1000);
+                    const jul = resolveTzOffsetSec(tzName, Date.UTC(Y, 6, 1) / 1000);
+                    out += (jan !== jul && offSec === Math.max(jan, jul)) ? "1" : "0";
+                    break;
+                }
                 default: out += ch; break;
             }
         }
         return out;
     }
+    rt._formatPhpDate = formatPhpDate;
+
+    function buildLastErrorsArr(spec) {
+        if (!spec || (spec.warnings.length === 0 && spec.errors.length === 0)) return false;
+        const a = rt.makeArr();
+        const wa = rt.makeArr();
+        const ea = rt.makeArr();
+        for (let i = 0; i < spec.warnings.length; i++) rt.arrSetInPlace(wa, BigInt(spec.warnings[i][0]), spec.warnings[i][1]);
+        for (let i = 0; i < spec.errors.length; i++) rt.arrSetInPlace(ea, BigInt(spec.errors[i][0]), spec.errors[i][1]);
+        rt.arrSetInPlace(a, "warning_count", BigInt(spec.warnings.length));
+        rt.arrSetInPlace(a, "warnings", wa);
+        rt.arrSetInPlace(a, "error_count", BigInt(spec.errors.length));
+        rt.arrSetInPlace(a, "errors", ea);
+        return a;
+    }
+    rt._getDateLastErrors = function () {
+        return buildLastErrorsArr(rt._lastDateErrors);
+    };
+
     const _hasPerf = typeof performance === "object" && performance !== null && typeof performance.now === "function";
     const _epochBaseMs = Date.now();
     const _perfBaseMs = _hasPerf ? performance.now() : 0;
     function nowHighResMs() {
         return _hasPerf ? (_epochBaseMs + (performance.now() - _perfBaseMs)) : Date.now();
     }
+    rt._nowHighResMs = nowHighResMs;
+
+    function extractTzName(tzArg) {
+        tzArg = rt.deref(tzArg);
+        if (tzArg && tzArg.__php === 2 && tzArg.__name) return tzArg.__name;
+        if (typeof tzArg === "string" && tzArg.length > 0) return tzArg;
+        return null;
+    }
+
+    function parseFracUs(fracStr) {
+        if (!fracStr) return 0;
+        const s = fracStr.slice(0, 6).padEnd(6, "0");
+        return Number(s) || 0;
+    }
+
+    function parsePhpDateTime(str, tzName, baseSec, baseUs) {
+        const s = String(str).trim();
+        const effTz = tzName || defaultTz || "UTC";
+        if (s === "" || s.toLowerCase() === "now") {
+            const ms = baseSec !== undefined ? (baseSec * 1000 + (baseUs || 0) / 1000) : nowHighResMs();
+            const sec = Math.floor(ms / 1000);
+            const us = baseSec !== undefined ? (baseUs || 0) : Math.floor(((ms - sec * 1000) * 1000)) % 1000000;
+            return { ok: true, ts: sec, us: Math.max(0, Math.min(999999, us)), tz: effTz };
+        }
+        // Unix timestamp `@1700000000` or `@1700000000.123456`
+        const atM = /^@([+-]?\d+)(?:\.(\d+))?$/.exec(s);
+        if (atM) {
+            return { ok: true, ts: Number(atM[1]), us: parseFracUs(atM[2]), tz: "+00:00" };
+        }
+        // Relative keywords
+        const lo = s.toLowerCase();
+        const bSec = baseSec !== undefined ? baseSec : Math.floor(nowHighResMs() / 1000);
+        const bUs = baseUs !== undefined ? baseUs : 0;
+        if (lo === "today" || lo === "midnight") {
+            const off = resolveTzOffsetSec(effTz, bSec);
+            const d = new Date((bSec + off) * 1000);
+            const mid = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000) - off;
+            return { ok: true, ts: mid, us: 0, tz: effTz };
+        }
+        if (lo === "tomorrow" || lo === "yesterday") {
+            const off = resolveTzOffsetSec(effTz, bSec);
+            const d = new Date((bSec + off) * 1000);
+            const delta = lo === "tomorrow" ? 1 : -1;
+            const mid = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + delta) / 1000) - off;
+            return { ok: true, ts: mid, us: 0, tz: effTz };
+        }
+        // Relative offsets like `+1 day`, `-30 minutes`, `+2 months`, `-1 year`
+        const rel = /^([+-]?\d+)\s*(second|sec|minute|min|hour|day|week|month|year)s?$/i.exec(s);
+        if (rel) {
+            const n = Number(rel[1]);
+            const unit = rel[2].toLowerCase();
+            if (unit === "month" || unit === "year") {
+                const off = resolveTzOffsetSec(effTz, bSec);
+                const d = new Date((bSec + off) * 1000);
+                const y = d.getUTCFullYear() + (unit === "year" ? n : 0);
+                const m = d.getUTCMonth() + (unit === "month" ? n : 0);
+                const sec = Math.floor(Date.UTC(y, m, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()) / 1000);
+                const newOff = resolveTzOffsetSec(effTz, sec - off);
+                return { ok: true, ts: sec - newOff, us: bUs, tz: effTz };
+            }
+            const mult = { second: 1, sec: 1, minute: 60, min: 60, hour: 3600, day: 86400, week: 604800 }[unit];
+            return { ok: true, ts: bSec + n * mult, us: bUs, tz: effTz };
+        }
+        // ISO-8601 / SQL date-time with optional fractional seconds and timezone
+        const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(?:\s*(Z|[+-]\d{2}:?\d{2}|UTC|GMT|[A-Za-z_]+\/[A-Za-z0-9_\/+-]+))?$/i.exec(s);
+        if (iso) {
+            const Y = Number(iso[1]), M = Number(iso[2]), D = Number(iso[3]);
+            const H = iso[4] !== undefined ? Number(iso[4]) : 0;
+            const I = iso[5] !== undefined ? Number(iso[5]) : 0;
+            const S = iso[6] !== undefined ? Number(iso[6]) : 0;
+            const us = parseFracUs(iso[7]);
+            let parsedTz = effTz;
+            if (iso[8]) {
+                parsedTz = iso[8] === "Z" || iso[8] === "z" ? "Z" : iso[8];
+            }
+            const wallUtc = Math.floor(Date.UTC(Y, M - 1, D, H, I, S) / 1000);
+            const off1 = resolveTzOffsetSec(parsedTz, wallUtc);
+            const off2 = resolveTzOffsetSec(parsedTz, wallUtc - off1);
+            return { ok: true, ts: wallUtc - off2, us: us, tz: parsedTz };
+        }
+        // Fallback: Date.parse (extracting fractional seconds if present)
+        let fracUs = 0;
+        const fm = /\.(\d{1,9})/.exec(s);
+        if (fm) fracUs = parseFracUs(fm[1]);
+        const ms = Date.parse(s);
+        if (!Number.isNaN(ms)) {
+            return { ok: true, ts: Math.floor(ms / 1000), us: fm ? fracUs : Math.floor(((ms % 1000) + 1000) % 1000) * 1000, tz: effTz };
+        }
+        return { ok: false, ts: 0, us: 0, tz: effTz };
+    }
+    rt._parsePhpDateTime = parsePhpDateTime;
+
+    function parseDateByFormat(fmt, str, tzArg) {
+        const effTz = extractTzName(tzArg) || defaultTz || "UTC";
+        const nowMs = nowHighResMs();
+        const nowSec = Math.floor(nowMs / 1000);
+        const nowOff = resolveTzOffsetSec(effTz, nowSec);
+        const nowD = new Date((nowSec + nowOff) * 1000);
+        let Y = nowD.getUTCFullYear(), M = nowD.getUTCMonth() + 1, D = nowD.getUTCDate();
+        let H = nowD.getUTCHours(), I = nowD.getUTCMinutes(), S = nowD.getUTCSeconds();
+        let us = Math.floor(((nowMs - nowSec * 1000) * 1000)) % 1000000;
+        let hasY = false, hasM = false, hasD = false, hasH = false, hasI = false, hasS = false, hasUs = false;
+        let hasUnix = false, unixTs = 0;
+        let ampm = null; // "am" | "pm"
+        let parsedTz = effTz;
+        let allowTrailing = false;
+        let resetMissing = false;
+        const warnings = [];
+        const errors = [];
+
+        const monsShort = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+        const monsLong = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+
+        let si = 0;
+        const slen = str.length;
+        function readDigits(minD, maxD) {
+            const start = si;
+            while (si < slen && si - start < maxD && str[si] >= "0" && str[si] <= "9") si++;
+            const got = si - start;
+            if (got < minD) { si = start; return null; }
+            return str.slice(start, si);
+        }
+
+        for (let fi = 0; fi < fmt.length; fi++) {
+            const ch = fmt[fi];
+            if (ch === "\\" && fi + 1 < fmt.length) {
+                const lit = fmt[++fi];
+                if (si >= slen || str[si] !== lit) {
+                    errors.push([si, "The separation symbol could not be found"]);
+                } else si++;
+                continue;
+            }
+            if (ch === "!") {
+                Y = 1970; M = 1; D = 1; H = 0; I = 0; S = 0; us = 0;
+                continue;
+            }
+            if (ch === "|") {
+                resetMissing = true;
+                continue;
+            }
+            if (ch === "+") {
+                allowTrailing = true;
+                continue;
+            }
+            if (ch === " ") {
+                while (si < slen && (str[si] === " " || str[si] === "\t")) si++;
+                continue;
+            }
+            switch (ch) {
+                case "Y": {
+                    const d = readDigits(4, 4);
+                    if (d === null) errors.push([si, "A four digit year could not be found"]);
+                    else { Y = Number(d); hasY = true; }
+                    break;
+                }
+                case "y": {
+                    const d = readDigits(2, 2);
+                    if (d === null) errors.push([si, "A two digit year could not be found"]);
+                    else { const n = Number(d); Y = n >= 70 ? 1900 + n : 2000 + n; hasY = true; }
+                    break;
+                }
+                case "m": case "n": {
+                    const d = readDigits(1, 2);
+                    if (d === null) errors.push([si, "A two digit month could not be found"]);
+                    else { M = Number(d); hasM = true; }
+                    break;
+                }
+                case "M": case "F": {
+                    const rest = str.slice(si).toLowerCase();
+                    let found = -1, mlen = 0;
+                    for (let k = 0; k < 12; k++) {
+                        if (rest.startsWith(monsLong[k]) && monsLong[k].length > mlen) { found = k + 1; mlen = monsLong[k].length; }
+                        else if (rest.startsWith(monsShort[k]) && monsShort[k].length > mlen) { found = k + 1; mlen = monsShort[k].length; }
+                    }
+                    if (found < 0) errors.push([si, "A textual month could not be found"]);
+                    else { M = found; si += mlen; hasM = true; }
+                    break;
+                }
+                case "d": case "j": {
+                    const d = readDigits(1, 2);
+                    if (d === null) errors.push([si, "A two digit day could not be found"]);
+                    else { D = Number(d); hasD = true; }
+                    break;
+                }
+                case "H": case "G": {
+                    const d = readDigits(1, 2);
+                    if (d === null) errors.push([si, "A two digit hour could not be found"]);
+                    else { H = Number(d); hasH = true; }
+                    break;
+                }
+                case "h": case "g": {
+                    const d = readDigits(1, 2);
+                    if (d === null) errors.push([si, "A two digit hour could not be found"]);
+                    else { H = Number(d); hasH = true; }
+                    break;
+                }
+                case "a": case "A": {
+                    const sub = str.slice(si, si + 2).toLowerCase();
+                    if (sub === "am" || sub === "pm") { ampm = sub; si += 2; }
+                    else errors.push([si, "A meridian could not be found"]);
+                    break;
+                }
+                case "i": {
+                    const d = readDigits(2, 2);
+                    if (d === null) errors.push([si, "A two digit minute could not be found"]);
+                    else { I = Number(d); hasI = true; }
+                    break;
+                }
+                case "s": {
+                    const d = readDigits(2, 2);
+                    if (d === null) errors.push([si, "A two digit second could not be found"]);
+                    else { S = Number(d); hasS = true; }
+                    break;
+                }
+                case "v": {
+                    const d = readDigits(3, 3);
+                    if (d === null) errors.push([si, "A three digit millisecond could not be found"]);
+                    else { us = Number(d) * 1000; hasUs = true; }
+                    break;
+                }
+                case "u": {
+                    const d = readDigits(1, 6);
+                    if (d === null) errors.push([si, "Microseconds could not be found"]);
+                    else { us = parseFracUs(d); hasUs = true; }
+                    break;
+                }
+                case "U": {
+                    const m = /^([+-]?\d+)/.exec(str.slice(si));
+                    if (!m) errors.push([si, "A unix timestamp could not be found"]);
+                    else { unixTs = Number(m[1]); hasUnix = true; parsedTz = "+00:00"; si += m[0].length; }
+                    break;
+                }
+                case "P": case "O": case "p": case "e": case "T": {
+                    const m = /^(Z|[+-]\d{2}:?\d{2}|UTC|GMT|[A-Za-z_]+\/[A-Za-z0-9_\/+-]+)/i.exec(str.slice(si));
+                    if (!m) errors.push([si, "The timezone could not be found in the database"]);
+                    else { parsedTz = m[1] === "z" ? "Z" : m[1]; si += m[0].length; }
+                    break;
+                }
+                case "D": case "l": {
+                    const m = /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sun|Mon|Tue|Wed|Thu|Fri|Sat)/i.exec(str.slice(si));
+                    if (!m) errors.push([si, "A textual day could not be found"]);
+                    else si += m[0].length;
+                    break;
+                }
+                case "S": {
+                    const m = /^(st|nd|rd|th)/i.exec(str.slice(si));
+                    if (m) si += m[0].length;
+                    break;
+                }
+                case "?": case "*": {
+                    if (ch === "?" && si < slen) si++;
+                    else if (ch === "*") { while (si < slen && /[A-Za-z0-9]/.test(str[si])) si++; }
+                    break;
+                }
+                default: {
+                    if (si >= slen) {
+                        errors.push([si, "Not enough data available to satisfy format"]);
+                    } else if (str[si] !== ch) {
+                        errors.push([si, "The separation symbol could not be found"]);
+                    } else {
+                        si++;
+                    }
+                    break;
+                }
+            }
+        }
+        if (si < slen) {
+            if (allowTrailing) warnings.push([si, "Trailing data"]);
+            else errors.push([si, "Trailing data"]);
+        }
+        if (resetMissing) {
+            if (!hasY) Y = 1970;
+            if (!hasM) M = 1;
+            if (!hasD) D = 1;
+            if (!hasH) H = 0;
+            if (!hasI) I = 0;
+            if (!hasS) S = 0;
+            if (!hasUs) us = 0;
+        }
+        if (ampm !== null) {
+            if (ampm === "am" && H === 12) H = 0;
+            else if (ampm === "pm" && H < 12) H += 12;
+        }
+        if (errors.length > 0) {
+            rt._lastDateErrors = { warnings: warnings, errors: errors };
+            return null;
+        }
+        let ts;
+        if (hasUnix) {
+            ts = unixTs;
+            if (!hasUs) us = 0;
+        } else {
+            // Check date/time overflow (rollover produces a warning in PHP)
+            const invalidDate = M < 1 || M > 12 || D < 1 || D > daysInMonth(Y, M);
+            const invalidTime = H < 0 || H > 23 || I < 0 || I > 59 || S < 0 || S > 59;
+            if (invalidDate || invalidTime) {
+                warnings.push([si, invalidDate ? "The parsed date was invalid" : "The parsed time was invalid"]);
+            }
+            const wallUtc = Math.floor(Date.UTC(Y, M - 1, D, H, I, S) / 1000);
+            const off1 = resolveTzOffsetSec(parsedTz, wallUtc);
+            const off2 = resolveTzOffsetSec(parsedTz, wallUtc - off1);
+            ts = wallUtc - off2;
+        }
+        rt._lastDateErrors = (warnings.length > 0 || errors.length > 0) ? { warnings: warnings, errors: errors } : null;
+        return { ts: ts, us: us, tz: parsedTz };
+    }
+    rt._parseDateByFormat = parseDateByFormat;
+
     reg("time", function () { return BigInt(Math.floor(Date.now() / 1000)); });
     reg("microtime", function (asFloat) {
         const ms = nowHighResMs();
@@ -1773,26 +2431,39 @@
     });
     reg("date", function (fmt, ts) {
         const t = (ts === undefined || rt.deref(ts) === null) ? Math.floor(Date.now() / 1000) : Number(rt.toInt(ts));
-        return formatPhpDate(rt.toStr(fmt), t, defaultTz === "UTC");
+        return formatPhpDate(rt.toStr(fmt), t, defaultTz, 0);
     });
     reg("gmdate", function (fmt, ts) {
         const t = (ts === undefined || rt.deref(ts) === null) ? Math.floor(Date.now() / 1000) : Number(rt.toInt(ts));
-        return formatPhpDate(rt.toStr(fmt), t, true);
+        return formatPhpDate(rt.toStr(fmt), t, "UTC", 0);
+    });
+    reg("checkdate", function (month, day, year) {
+        const m = Number(rt.toInt(month));
+        const d = Number(rt.toInt(day));
+        const y = Number(rt.toInt(year));
+        if (y < 1 || y > 32767 || m < 1 || m > 12 || d < 1) return false;
+        return d <= daysInMonth(y, m);
     });
     reg("strtotime", function (s, base) {
-        s = rt.toStr(s).trim();
-        const b = base !== undefined ? Number(rt.toInt(base)) * 1000 : Date.now();
-        if (s.toLowerCase() === "now") return BigInt(Math.floor(b / 1000));
-        const rel = /^([+-]?\d+)\s*(second|minute|hour|day|week)s?$/i.exec(s);
-        if (rel) {
-            const mult = { second: 1, minute: 60, hour: 3600, day: 86400, week: 604800 }[rel[2].toLowerCase()];
-            return BigInt(Math.floor(b / 1000) + Number(rel[1]) * mult);
-        }
-        const ms = Date.parse(s);
-        return Number.isNaN(ms) ? false : BigInt(Math.floor(ms / 1000));
+        const b = (base !== undefined && rt.deref(base) !== null) ? Number(rt.toInt(base)) : Math.floor(Date.now() / 1000);
+        const res = parsePhpDateTime(rt.toStr(s), defaultTz, b, 0);
+        return res.ok ? BigInt(res.ts) : false;
     });
     reg("date_default_timezone_set", function (tz) { defaultTz = rt.toStr(tz); return true; });
     reg("date_default_timezone_get", function () { return defaultTz; });
+    reg("date_get_last_errors", function () { return rt._getDateLastErrors(); });
+    reg("date_format", function (obj, fmt) {
+        obj = rt.deref(obj);
+        if (!obj || obj.__ts === undefined) return false;
+        const tz = obj.__tz && obj.__tz.__name ? obj.__tz.__name : (obj.__tzName || defaultTz);
+        return formatPhpDate(rt.toStr(fmt), obj.__ts, tz, obj.__us || 0);
+    });
+    reg("date_create", function (timeStr, tz) {
+        return R.newObj("DateTime", arguments.length >= 2 ? [timeStr, tz] : (arguments.length === 1 ? [timeStr] : []), null, null, null, false);
+    });
+    reg("date_create_immutable", function (timeStr, tz) {
+        return R.newObj("DateTimeImmutable", arguments.length >= 2 ? [timeStr, tz] : (arguments.length === 1 ? [timeStr] : []), null, null, null, false);
+    });
 
     function makeDateTimeClass(name, immutable) {
         return R.defClass({
@@ -1800,28 +2471,51 @@
             methods: [
                 {
                     name: "__construct", vis: 0,
-                    builtin: function (timeStr) {
-                        const s = timeStr === undefined || rt.deref(timeStr) === null ? "now" : rt.toStr(timeStr);
-                        if (s === "now" || s === "") this.__ts = Math.floor(Date.now() / 1000);
-                        else {
-                            const t = rt.funcs.get("strtotime").builtin(s);
-                            this.__ts = t === false ? Math.floor(Date.now() / 1000) : Number(t);
+                    builtin: function (timeStr, tz) {
+                        const s = (timeStr === undefined || rt.deref(timeStr) === null) ? "now" : rt.toStr(timeStr);
+                        const tzName = extractTzName(tz) || defaultTz || "UTC";
+                        const parsed = parsePhpDateTime(s, tzName);
+                        if (!parsed.ok) {
+                            rt._lastDateErrors = { warnings: [], errors: [[0, "Failed to parse time string (" + s + ")"]] };
+                            rt.throwError("DateMalformedStringException", "Failed to parse time string (" + s + ") at position 0");
+                        }
+                        rt._lastDateErrors = null;
+                        this.__ts = parsed.ts;
+                        this.__us = parsed.us;
+                        this.__tzName = parsed.tz;
+                        if (tz && rt.deref(tz) && rt.deref(tz).__php === 2 && parsed.tz === tzName) {
+                            this.__tz = rt.deref(tz);
+                        } else {
+                            this.__tz = null;
                         }
                     }
                 },
-                { name: "format", vis: 0, builtin: function (fmt) { return formatPhpDate(rt.toStr(fmt), this.__ts, true); } },
+                {
+                    name: "format", vis: 0,
+                    builtin: function (fmt) {
+                        const tz = this.__tz && this.__tz.__name ? this.__tz.__name : (this.__tzName || defaultTz);
+                        return formatPhpDate(rt.toStr(fmt), this.__ts, tz, this.__us || 0);
+                    }
+                },
                 { name: "getTimestamp", vis: 0, builtin: function () { return BigInt(this.__ts); } },
+                { name: "getMicrosecond", vis: 0, builtin: function () { return BigInt(this.__us || 0); } },
                 {
                     name: "modify", vis: 0,
                     builtin: function (mod) {
-                        const nt = rt.funcs.get("strtotime").builtin(rt.toStr(mod), BigInt(this.__ts));
-                        const ts = nt === false ? this.__ts : Number(nt);
+                        const tz = this.__tz && this.__tz.__name ? this.__tz.__name : (this.__tzName || defaultTz);
+                        const res = parsePhpDateTime(rt.toStr(mod), tz, this.__ts, this.__us || 0);
+                        const ts = res.ok ? res.ts : this.__ts;
+                        const us = res.ok ? res.us : (this.__us || 0);
                         if (immutable) {
                             const copy = rt.allocInstance(this.cls);
                             copy.__ts = ts;
+                            copy.__us = us;
+                            copy.__tz = this.__tz || null;
+                            copy.__tzName = this.__tzName || tz;
                             return copy;
                         }
                         this.__ts = ts;
+                        this.__us = us;
                         return this;
                     }
                 }
@@ -1879,6 +2573,74 @@
         const expected = parts[5];
         const dk = cryptoCall("pbkdf2", rt.toStr(pw), saltHex, iter);
         return rt.funcs.get("hash_equals").builtin(expected, dk);
+    });
+
+    // ---- OpenSSL symmetric encryption (`openssl_encrypt` / `openssl_decrypt`) ----
+    defC("OPENSSL_RAW_DATA", 1n);
+    defC("OPENSSL_ZERO_PADDING", 2n);
+    const opensslCiphers = {
+        "aes-128-cbc": 16n, "aes-192-cbc": 16n, "aes-256-cbc": 16n,
+        "aes-128-gcm": 12n, "aes-192-gcm": 12n, "aes-256-gcm": 12n,
+        "aes-128-ctr": 16n, "aes-192-ctr": 16n, "aes-256-ctr": 16n,
+        "aes-128-ecb": 0n, "aes-192-ecb": 0n, "aes-256-ecb": 0n
+    };
+    reg("openssl_cipher_iv_length", function (cipher) {
+        const c = rt.toStr(cipher).toLowerCase();
+        return Object.prototype.hasOwnProperty.call(opensslCiphers, c) ? opensslCiphers[c] : false;
+    });
+    reg("openssl_get_cipher_methods", function (aliases) {
+        const a = rt.makeArr();
+        const keys = Object.keys(opensslCiphers);
+        for (let i = 0; i < keys.length; i++) rt.arrPushInPlace(a, keys[i]);
+        if (aliases && rt.truthy(aliases)) {
+            for (let i = 0; i < keys.length; i++) rt.arrPushInPlace(a, keys[i].toUpperCase());
+        }
+        return a;
+    });
+    reg("openssl_random_pseudo_bytes", function (len, strongRef) {
+        const n = Number(rt.toInt(len));
+        if (n < 1) rt.throwError("ValueError", "openssl_random_pseudo_bytes(): Argument #1 ($length) must be greater than 0");
+        if (strongRef && strongRef.__php === 5) strongRef.v = true;
+        return cryptoCall("random_bytes", n, "", false);
+    }, 2);
+    reg("openssl_encrypt", function (data, cipher, key, options, iv, tagRef, aad, tagLen) {
+        const fast = R.__nOsslEnc(data, cipher, key, options, iv, tagRef, aad, tagLen);
+        if (fast !== undefined) return fast;
+        const algo = rt.toStr(cipher).toLowerCase();
+        if (!Object.prototype.hasOwnProperty.call(opensslCiphers, algo)) return false;
+        const opts = (options !== undefined && rt.deref(options) !== null) ? Number(rt.toInt(options)) : 0;
+        const ivStr = (iv !== undefined && rt.deref(iv) !== null) ? rt.toStr(iv) : "";
+        const aadStr = (aad !== undefined && rt.deref(aad) !== null) ? rt.toStr(aad) : "";
+        const tLen = (tagLen !== undefined && rt.deref(tagLen) !== null) ? Number(rt.toInt(tagLen)) : 16;
+        const res = cryptoCall("aes_encrypt", [algo, rt.toStr(data), rt.toStr(key), ivStr, opts, aadStr, tLen], "", false);
+        if (res === null || res === undefined || res === false) return false;
+        let ct;
+        if (Array.isArray(res)) {
+            ct = res[0];
+            if (tagRef && tagRef.__php === 5) tagRef.v = res[1];
+        } else {
+            ct = res;
+        }
+        if ((opts & 1) !== 0) return ct;
+        return rt.funcs.get("base64_encode").builtin(ct);
+    }, 32);
+    reg("openssl_decrypt", function (data, cipher, key, options, iv, tag, aad) {
+        const fast = R.__nOsslDec(data, cipher, key, options, iv, tag, aad);
+        if (fast !== undefined) return fast;
+        const algo = rt.toStr(cipher).toLowerCase();
+        if (!Object.prototype.hasOwnProperty.call(opensslCiphers, algo)) return false;
+        const opts = (options !== undefined && rt.deref(options) !== null) ? Number(rt.toInt(options)) : 0;
+        let raw = rt.toStr(data);
+        if ((opts & 1) === 0) {
+            const dec = rt.funcs.get("base64_decode").builtin(raw, true);
+            if (dec === false) return false;
+            raw = dec;
+        }
+        const ivStr = (iv !== undefined && rt.deref(iv) !== null) ? rt.toStr(iv) : "";
+        const tagStr = (tag !== undefined && rt.deref(tag) !== null) ? rt.toStr(tag) : "";
+        const aadStr = (aad !== undefined && rt.deref(aad) !== null) ? rt.toStr(aad) : "";
+        const res = cryptoCall("aes_decrypt", [algo, raw, rt.toStr(key), ivStr, opts, aadStr, tagStr], "", false);
+        return (res === null || res === undefined || res === false) ? false : res;
     });
 
     // ---- Output buffering builtins ----
@@ -1972,6 +2734,32 @@
         for (const item of list) rt.arrPushInPlace(out, item);
         return out;
     });
+    defC("GLOB_ERR", 1n);
+    defC("GLOB_MARK", 2n);
+    defC("GLOB_NOSORT", 4n);
+    defC("GLOB_NOCHECK", 16n);
+    defC("GLOB_NOESCAPE", 64n);
+    defC("GLOB_BRACE", 1024n);
+    defC("GLOB_ONLYDIR", 8192n);
+    defC("GLOB_AVAILABLE_FLAGS", 9303n);
+    reg("glob", function (pattern, flags) {
+        const fl = (flags !== undefined && rt.deref(flags) !== null) ? Number(rt.toInt(flags)) : 0;
+        const list = fsCall("glob", rt.toStr(pattern), String(fl), "");
+        if (!Array.isArray(list)) return false;
+        const out = rt.makeArr();
+        for (let i = 0; i < list.length; i++) rt.arrPushInPlace(out, list[i]);
+        return out;
+    });
+    function buildStatArr(raw) {
+        if (!Array.isArray(raw) || raw.length < 13) return false;
+        const a = rt.makeArr();
+        const keys = ["dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime", "ctime", "blksize", "blocks"];
+        for (let i = 0; i < 13; i++) rt.arrSetInPlace(a, BigInt(i), BigInt(Math.trunc(raw[i])));
+        for (let i = 0; i < 13; i++) rt.arrSetInPlace(a, keys[i], BigInt(Math.trunc(raw[i])));
+        return a;
+    }
+    reg("stat", function (p) { return buildStatArr(fsCall("stat", rt.toStr(p), "", "")); });
+    reg("lstat", function (p) { return buildStatArr(fsCall("stat", rt.toStr(p), "", "")); });
     reg("dirname", function (p, levels) {
         let s = rt.toStr(p).replace(/\\/g, "/");
         const n = levels === undefined ? 1 : Math.max(1, Number(rt.toInt(levels)));
@@ -2087,6 +2875,14 @@
         if (res.dirty && !res.mem && !res.stdout) fsCall("write", res.path, res.data, "");
         res.closed = true;
         return true;
+    });
+    reg("fpassthru", function (res) {
+        res = rt.deref(res);
+        if (!res || res.__php !== 4 || res.closed) return false;
+        const rem = res.data.slice(res.pos);
+        res.pos = res.data.length;
+        if (rem.length > 0) rt.echoStr(rem);
+        return BigInt(rem.length);
     });
     reg("pclose", function (res) {
         res = rt.deref(res);

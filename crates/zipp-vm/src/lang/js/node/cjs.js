@@ -11,6 +11,7 @@
   const ObjectKeys = Object.keys;
   const hasOwn = Object.prototype.hasOwnProperty;
   const cache = ObjectCreate(null);
+  const resolveCache = ObjectCreate(null);
   const builtinCache = ObjectCreate(null);
   const builtinModules = [
     "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform",
@@ -91,7 +92,15 @@
     }
     if (id === "") throw new TypeError("The argument 'id' must be a non-empty string. Received ''");
     if (isBuiltin(id)) return builtin(id.startsWith("node:") ? id.slice(5) : id);
-    return loadFile(resolve(id, parent), parent);
+    const rk = parent.path + "\0" + id;
+    const cachedFile = resolveCache[rk];
+    if (cachedFile !== undefined) {
+      const hit = cache[cachedFile];
+      if (hit) return hit.exports;
+    }
+    const filename = resolve(id, parent);
+    resolveCache[rk] = filename;
+    return loadFile(filename, parent);
   }
   function stripBOM(s) {
     return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
@@ -107,7 +116,7 @@
       if (format === "json") {
         m.exports = JSON.parse(stripBOM(host.readFile(filename, true)));
       } else {
-        const fn = host.compileCjs(host.readFile(filename, true), filename);
+        const fn = host.compileCjs(null, filename);
         call(fn, m.exports, m.exports, makeRequire(m), m, filename, m.path);
       }
     } catch (e) {

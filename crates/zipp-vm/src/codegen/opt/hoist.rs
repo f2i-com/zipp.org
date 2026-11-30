@@ -15,15 +15,753 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::build::{Block, FrameState, Func, Inst, Op, Term, B, V};
+use super::build::{Block, Cmp, FrameState, Func, Inst, Op, Rep, Term, B, V};
+use crate::value::Value;
 
-/// Run LICM and dominance-based GVN in place on `f`.
+/// Run trivial-phi elimination, short-circuit threading, dominance-based GVN
+/// (including dominated `GetPropShape`/`SetPropShape` lowering), natural-loop
+/// LICM, and pure DCE in place on `f`.
 pub(crate) fn optimize(f: &mut Func) {
     if f.blocks.is_empty() || f.insts.len() < 2 {
         return;
     }
+    simplify_phis(f);
+    thread_short_circuit(f);
+    simplify_phis(f);
+    let lowered = dom_gvn(f);
+    if lowered {
+        dom_gvn(f);
+    }
     licm(f);
     dom_gvn(f);
+    simplify_phis(f);
+    dce_pure(f);
+}
+
+#[inline]
+fn invert_int_cmp(c: Cmp) -> Cmp {
+    match c {
+        Cmp::Lt => Cmp::Ge,
+        Cmp::Le => Cmp::Gt,
+        Cmp::Gt => Cmp::Le,
+        Cmp::Ge => Cmp::Lt,
+        Cmp::Eq => Cmp::Ne,
+        Cmp::Ne => Cmp::Eq,
+    }
+}
+
+/// Evaluate a constant SSA value through an optional unary boolean op (`None`,
+/// `NotB`, `TaggedTruthy`, `I32Truthy`, `F64Truthy`) when statically decidable.
+fn eval_const_cond(f: &Func, v: V, unary: Option<&Op>) -> Option<bool> {
+    let inst = &f.insts[v as usize];
+    match unary {
+        None => match inst.op {
+            Op::ConstBool(b) => Some(b),
+            _ => None,
+        },
+        Some(Op::NotB(_)) => match inst.op {
+            Op::ConstBool(b) => Some(!b),
+            _ => None,
+        },
+        Some(Op::I32Truthy(_)) => match inst.op {
+            Op::ConstI32(n) => Some(n != 0),
+            _ => None,
+        },
+        Some(Op::F64Truthy(_)) => match inst.op {
+            Op::ConstF64(x) => Some(x != 0.0 && !x.is_nan()),
+            _ => None,
+        },
+        Some(Op::TaggedTruthy(_)) => match inst.op {
+            Op::ConstTagged(bits) => {
+                if bits == Value::TRUE.bits() {
+                    Some(true)
+                } else if bits == Value::FALSE.bits()
+                    || bits == Value::NULL.bits()
+                    || bits == Value::UNDEFINED.bits()
+                {
+                    Some(false)
+                } else {
+                    let val = Value::from_bits(bits);
+                    if val.is_int() {
+                        Some(val.as_int() != 0)
+                    } else if val.is_double() {
+                        let x = val.as_f64();
+                        Some(x != 0.0 && !x.is_nan())
+                    } else {
+                        None
+                    }
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Propagate branch-known boolean/boxed-boolean constants into merge phis,
+/// thread short-circuit `&&`/`||` merge blocks directly to their known targets,
+/// fold constant branches, and invert `NotB` over integer/equality compares.
+fn thread_short_circuit(f: &mut Func) {
+    let mut c_bool: [Option<V>; 2] = [None, None];
+    let mut c_tag: [Option<V>; 2] = [None, None];
+    for (vi, inst) in f.insts.iter().enumerate() {
+        match inst.op {
+            Op::ConstBool(false) => c_bool[0] = Some(vi as V),
+            Op::ConstBool(true) => c_bool[1] = Some(vi as V),
+            Op::ConstTagged(b) if b == Value::FALSE.bits() => c_tag[0] = Some(vi as V),
+            Op::ConstTagged(b) if b == Value::TRUE.bits() => c_tag[1] = Some(vi as V),
+            _ => {}
+        }
+    }
+    let get_const_bool = |f: &mut Func, cache: &mut [Option<V>; 2], val: bool| -> V {
+        let idx = usize::from(val);
+        if let Some(v) = cache[idx] {
+            return v;
+        }
+        let v = f.insts.len() as V;
+        f.insts.push(Inst {
+            op: Op::ConstBool(val),
+            rep: Rep::Bool,
+            fs: None,
+            block: 0,
+        });
+        cache[idx] = Some(v);
+        v
+    };
+    let get_const_tag = |f: &mut Func, cache: &mut [Option<V>; 2], val: bool| -> V {
+        let idx = usize::from(val);
+        if let Some(v) = cache[idx] {
+            return v;
+        }
+        let bits = if val { Value::TRUE.bits() } else { Value::FALSE.bits() };
+        let v = f.insts.len() as V;
+        f.insts.push(Inst {
+            op: Op::ConstTagged(bits),
+            rep: Rep::Tagged,
+            fs: None,
+            block: 0,
+        });
+        cache[idx] = Some(v);
+        v
+    };
+
+    // Step 1: On every `Term::Branch { cond, t, f: fb }` with `t != fb`, replace
+    // `cond` (and `Box(cond)` / `NotB` inner) in target merge phis with the
+    // edge-known boolean constant.
+    let nb = f.blocks.len();
+    for b in 0..nb {
+        let Term::Branch { cond, t, f: fb } = f.blocks[b].term else {
+            continue;
+        };
+        if t == fb {
+            continue;
+        }
+        // `(ssa_val, is_tagged, val_on_true_edge)`
+        let mut known: [(V, bool, bool); 4] = [(0, false, false); 4];
+        let mut nknown = 0usize;
+        if f.insts[cond as usize].rep == Rep::Bool {
+            known[nknown] = (cond, false, true);
+            nknown += 1;
+        }
+        let not_inner = match f.insts[cond as usize].op {
+            Op::NotB(inner) if f.insts[inner as usize].rep == Rep::Bool => {
+                known[nknown] = (inner, false, false);
+                nknown += 1;
+                Some(inner)
+            }
+            _ => None,
+        };
+        for &iv in &f.blocks[b].insts {
+            if let Op::Box(inner) = f.insts[iv as usize].op {
+                if inner == cond && nknown < 4 {
+                    known[nknown] = (iv, true, true);
+                    nknown += 1;
+                } else if not_inner == Some(inner) && nknown < 4 {
+                    known[nknown] = (iv, true, false);
+                    nknown += 1;
+                }
+            }
+        }
+        for (tgt, edge_is_true) in [(t as usize, true), (fb as usize, false)] {
+            let mut pidx_opt = None;
+            let mut pcount = 0usize;
+            for (k, &p) in f.blocks[tgt].preds.iter().enumerate() {
+                if p as usize == b {
+                    pidx_opt = Some(k);
+                    pcount += 1;
+                }
+            }
+            if pcount != 1 {
+                continue;
+            }
+            let pidx = pidx_opt.expect("pcount == 1");
+            let phis: Vec<V> = f.blocks[tgt]
+                .insts
+                .iter()
+                .copied()
+                .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                .collect();
+            for phi in phis {
+                let raw_in = match &f.insts[phi as usize].op {
+                    Op::Phi(ins) => ins[pidx],
+                    _ => continue,
+                };
+                let phi_rep = f.insts[phi as usize].rep;
+                for &(kv, is_tag, val_on_true) in &known[..nknown] {
+                    if raw_in == kv {
+                        let edge_val = if edge_is_true { val_on_true } else { !val_on_true };
+                        if !is_tag && phi_rep == Rep::Bool {
+                            let cv = get_const_bool(f, &mut c_bool, edge_val);
+                            if let Op::Phi(ins) = &mut f.insts[phi as usize].op {
+                                ins[pidx] = cv;
+                            }
+                        } else if is_tag && phi_rep == Rep::Tagged {
+                            let cv = get_const_tag(f, &mut c_tag, edge_val);
+                            if let Op::Phi(ins) = &mut f.insts[phi as usize].op {
+                                ins[pidx] = cv;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2: Thread short-circuit merge blocks (`Phi* [UnaryBool(phi)] Branch`)
+    // whenever an incoming predecessor delivers a statically decidable constant.
+    let mut any_cfg_changed = false;
+    for _round in 0..4 {
+        let nb = f.blocks.len();
+        let nv = f.insts.len();
+        // Track all uses of every SSA value outside direct successor-phi forwarding.
+        let mut state_or_entry_used = vec![false; nv];
+        for st in &f.states {
+            for &(_, u) in &st.regs {
+                state_or_entry_used[u as usize] = true;
+            }
+        }
+        for blk in &f.blocks {
+            if let Some((_, regs)) = &blk.entry_state {
+                for &(_, u) in regs {
+                    state_or_entry_used[u as usize] = true;
+                }
+            }
+        }
+        let mut round_changed = false;
+        for m in 1..nb {
+            if f.blocks[m].preds.len() < 2 {
+                continue;
+            }
+            let Term::Branch { cond, t: mt, f: mf } = f.blocks[m].term else {
+                continue;
+            };
+            if mt == mf || mt as usize == m || mf as usize == m {
+                continue;
+            }
+            let mut n_phis = 0usize;
+            while n_phis < f.blocks[m].insts.len()
+                && matches!(f.insts[f.blocks[m].insts[n_phis] as usize].op, Op::Phi(_))
+            {
+                n_phis += 1;
+            }
+            if n_phis == 0 {
+                continue;
+            }
+            let tail_len = f.blocks[m].insts.len() - n_phis;
+            let (branch_phi, unary_v): (V, Option<V>) = if tail_len == 0 {
+                if !f.blocks[m].insts[..n_phis].contains(&cond) {
+                    continue;
+                }
+                (cond, None)
+            } else if tail_len == 1 {
+                let u = f.blocks[m].insts[n_phis];
+                if u != cond || f.insts[u as usize].fs.is_some() {
+                    continue;
+                }
+                let src_phi = match f.insts[u as usize].op {
+                    Op::TaggedTruthy(p)
+                    | Op::I32Truthy(p)
+                    | Op::F64Truthy(p)
+                    | Op::NotB(p) => p,
+                    _ => continue,
+                };
+                if !f.blocks[m].insts[..n_phis].contains(&src_phi) {
+                    continue;
+                }
+                (src_phi, Some(u))
+            } else {
+                continue;
+            };
+
+            // Verify no phi of `m` (nor `unary_v`) escapes outside `m` except
+            // into `mt`/`mf`'s phis at `m`'s predecessor slot.
+            let m_defs = &f.blocks[m].insts;
+            let mut escapes = false;
+            for &dv in m_defs {
+                if state_or_entry_used[dv as usize] {
+                    escapes = true;
+                    break;
+                }
+            }
+            if escapes {
+                continue;
+            }
+            let mt_midx = {
+                let mut idx = None;
+                let mut cnt = 0usize;
+                for (k, &q) in f.blocks[mt as usize].preds.iter().enumerate() {
+                    if q as usize == m {
+                        idx = Some(k);
+                        cnt += 1;
+                    }
+                }
+                if cnt == 1 { idx } else { None }
+            };
+            let mf_midx = {
+                let mut idx = None;
+                let mut cnt = 0usize;
+                for (k, &q) in f.blocks[mf as usize].preds.iter().enumerate() {
+                    if q as usize == m {
+                        idx = Some(k);
+                        cnt += 1;
+                    }
+                }
+                if cnt == 1 { idx } else { None }
+            };
+            'chk: for (bi, blk) in f.blocks.iter().enumerate() {
+                if bi == m {
+                    continue;
+                }
+                for &iv in &blk.insts {
+                    if let Op::Phi(ref ins) = f.insts[iv as usize].op {
+                        for (k, &u) in ins.iter().enumerate() {
+                            if m_defs.contains(&u) {
+                                // Only phis of `m` (never `unary_v`) may feed `mt`/`mf` at `m`'s slot.
+                                let ok_slot = unary_v != Some(u)
+                                    && ((bi == mt as usize && mt_midx == Some(k))
+                                        || (bi == mf as usize && mf_midx == Some(k)));
+                                if !ok_slot {
+                                    escapes = true;
+                                    break 'chk;
+                                }
+                            }
+                        }
+                    } else {
+                        f.insts[iv as usize].op.for_each_operand(|u| {
+                            if m_defs.contains(&u) {
+                                escapes = true;
+                            }
+                        });
+                        if escapes {
+                            break 'chk;
+                        }
+                    }
+                }
+                match blk.term {
+                    Term::Branch { cond: c, .. } if m_defs.contains(&c) => {
+                        escapes = true;
+                        break 'chk;
+                    }
+                    Term::Switch { val: sv, .. } if m_defs.contains(&sv) => {
+                        escapes = true;
+                        break 'chk;
+                    }
+                    Term::Return(rv) if m_defs.contains(&rv) => {
+                        escapes = true;
+                        break 'chk;
+                    }
+                    _ => {}
+                }
+            }
+            if escapes {
+                continue;
+            }
+
+            let unary_op = unary_v.map(|u| f.insts[u as usize].op.clone());
+            let mut pidx = f.blocks[m].preds.len();
+            while pidx > 0 {
+                pidx -= 1;
+                let p = f.blocks[m].preds[pidx] as usize;
+                if p == m
+                    || f.blocks[m]
+                        .preds
+                        .iter()
+                        .filter(|&&q| q as usize == p)
+                        .count()
+                        != 1
+                {
+                    continue;
+                }
+                let can_redirect = match f.blocks[p].term {
+                    Term::Jump(j) => j as usize == m,
+                    Term::Branch { t: pt, f: pf, .. } => {
+                        pt != pf && ((pt as usize == m) ^ (pf as usize == m))
+                    }
+                    _ => false,
+                };
+                if !can_redirect {
+                    continue;
+                }
+                let raw_in = match &f.insts[branch_phi as usize].op {
+                    Op::Phi(ins) => ins[pidx],
+                    _ => continue,
+                };
+                let Some(is_true) = eval_const_cond(f, raw_in, unary_op.as_ref()) else {
+                    continue;
+                };
+                let (target, midx_opt) = if is_true {
+                    (mt as usize, mt_midx)
+                } else {
+                    (mf as usize, mf_midx)
+                };
+                let Some(midx) = midx_opt else {
+                    continue;
+                };
+                if f.blocks[target].preds.contains(&(p as B)) {
+                    continue;
+                }
+                // Redirect `p -> m` to `p -> target`.
+                redirect_term(&mut f.blocks[p].term, m as B, target as B);
+                f.blocks[target].preds.push(p as B);
+                let t_phis: Vec<V> = f.blocks[target]
+                    .insts
+                    .iter()
+                    .copied()
+                    .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                    .collect();
+                let m_phis_snapshot: Vec<V> = f.blocks[m].insts[..n_phis].to_vec();
+                for tphi in t_phis {
+                    let from_m = match &f.insts[tphi as usize].op {
+                        Op::Phi(ins) => ins[midx],
+                        _ => continue,
+                    };
+                    let forwarded = if m_phis_snapshot.contains(&from_m) {
+                        match &f.insts[from_m as usize].op {
+                            Op::Phi(mins) => mins[pidx],
+                            _ => from_m,
+                        }
+                    } else {
+                        from_m
+                    };
+                    if let Op::Phi(ins) = &mut f.insts[tphi as usize].op {
+                        ins.push(forwarded);
+                    }
+                }
+                f.blocks[m].preds.remove(pidx);
+                for &mphi in &m_phis_snapshot {
+                    if let Op::Phi(ins) = &mut f.insts[mphi as usize].op {
+                        ins.remove(pidx);
+                    }
+                }
+                round_changed = true;
+                any_cfg_changed = true;
+                if f.blocks[m].preds.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !round_changed {
+            break;
+        }
+    }
+
+    // Step 3: Fold `NotB` over pure invertible compares (`CmpI`, `CmpB`,
+    // `StrictEqBits`, `StrictEqAtom`, `NotB`) and fold constant `Term::Branch`.
+    let nv = f.insts.len();
+    let mut subst: Vec<V> = (0..nv as V).collect();
+    let mut dead = vec![false; nv];
+    let mut any_subst = false;
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].insts.len() {
+            let v = f.blocks[b].insts[k];
+            if let Op::NotB(raw_inner) = f.insts[v as usize].op {
+                let inner = resolve(&subst, raw_inner);
+                match f.insts[inner as usize].op {
+                    Op::ConstBool(c) => {
+                        let cv = get_const_bool(f, &mut c_bool, !c);
+                        if subst.len() <= cv as usize {
+                            let old_len = subst.len();
+                            subst.resize(cv as usize + 1, 0);
+                            for k in old_len..subst.len() {
+                                subst[k] = k as V;
+                            }
+                            dead.resize(subst.len(), false);
+                        }
+                        subst[v as usize] = cv;
+                        dead[v as usize] = true;
+                        any_subst = true;
+                    }
+                    Op::NotB(x) => {
+                        subst[v as usize] = resolve(&subst, x);
+                        dead[v as usize] = true;
+                        any_subst = true;
+                    }
+                    Op::CmpI(c, x, y) => {
+                        f.insts[v as usize].op = Op::CmpI(invert_int_cmp(c), x, y);
+                    }
+                    Op::CmpB(eq, x, y) => {
+                        f.insts[v as usize].op = Op::CmpB(!eq, x, y);
+                    }
+                    Op::StrictEqBits(eq, a, bits) => {
+                        f.insts[v as usize].op = Op::StrictEqBits(!eq, a, bits);
+                    }
+                    Op::StrictEqAtom {
+                        eq,
+                        a,
+                        atom_bits,
+                        atom_ok,
+                    } => {
+                        f.insts[v as usize].op = Op::StrictEqAtom {
+                            eq: !eq,
+                            a,
+                            atom_bits,
+                            atom_ok,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if any_subst {
+        for blk in &mut f.blocks {
+            blk.insts.retain(|&v| !dead[v as usize]);
+            match &mut blk.term {
+                Term::Branch { cond, .. } => *cond = resolve(&subst, *cond),
+                Term::Switch { val, .. } => *val = resolve(&subst, *val),
+                Term::Return(v) => *v = resolve(&subst, *v),
+                Term::Jump(_) | Term::Exit => {}
+            }
+            if let Some((_, regs)) = &mut blk.entry_state {
+                for (_, u) in regs.iter_mut() {
+                    *u = resolve(&subst, *u);
+                }
+            }
+        }
+        for (vi, inst) in f.insts.iter_mut().enumerate() {
+            if !dead[vi] {
+                inst.op.map_operands(|u| resolve(&subst, u));
+            }
+        }
+        for st in &mut f.states {
+            for (_, u) in &mut st.regs {
+                *u = resolve(&subst, *u);
+            }
+        }
+    }
+
+    for b in 0..f.blocks.len() {
+        if let Term::Branch { cond, t, f: fb } = f.blocks[b].term {
+            if let Op::ConstBool(c) = f.insts[cond as usize].op {
+                let (taken, untaken) = if c { (t, fb) } else { (fb, t) };
+                if taken != untaken {
+                    if let Some(pidx) = f.blocks[untaken as usize]
+                        .preds
+                        .iter()
+                        .position(|&p| p as usize == b)
+                    {
+                        f.blocks[untaken as usize].preds.remove(pidx);
+                        let phis: Vec<V> = f.blocks[untaken as usize]
+                            .insts
+                            .iter()
+                            .copied()
+                            .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                            .collect();
+                        for phi in phis {
+                            if let Op::Phi(ins) = &mut f.insts[phi as usize].op {
+                                ins.remove(pidx);
+                            }
+                        }
+                    }
+                }
+                f.blocks[b].term = Term::Jump(taken);
+                any_cfg_changed = true;
+            }
+        }
+    }
+
+    if any_cfg_changed {
+        rebuild_rpo(f);
+    }
+}
+
+/// Remove side-effect-free, non-deopting instructions whose SSA results have
+/// zero uses (such as `Op::Box` or `Op::CmpI` orphaned by short-circuit jump
+/// threading or `NotB` compare inversion).
+fn dce_pure(f: &mut Func) {
+    loop {
+        let nv = f.insts.len();
+        let mut used = vec![false; nv];
+        for blk in &f.blocks {
+            for &v in &blk.insts {
+                let op = &f.insts[v as usize].op;
+                op.for_each_operand(|u| {
+                    used[u as usize] = true;
+                });
+                if let Op::Phi(ins) = op {
+                    for &u in ins {
+                        used[u as usize] = true;
+                    }
+                }
+            }
+            match blk.term {
+                Term::Branch { cond, .. } => used[cond as usize] = true,
+                Term::Switch { val, .. } => used[val as usize] = true,
+                Term::Return(v) => used[v as usize] = true,
+                Term::Jump(_) | Term::Exit => {}
+            }
+            if let Some((_, regs)) = &blk.entry_state {
+                for &(_, u) in regs {
+                    used[u as usize] = true;
+                }
+            }
+        }
+        for st in &f.states {
+            for &(_, u) in &st.regs {
+                used[u as usize] = true;
+            }
+        }
+        let mut removed = false;
+        for blk in &mut f.blocks {
+            let before = blk.insts.len();
+            blk.insts.retain(|&v| {
+                if used[v as usize] {
+                    return true;
+                }
+                let inst = &f.insts[v as usize];
+                if inst.fs.is_some() {
+                    return true;
+                }
+                !matches!(
+                    inst.op,
+                    Op::Phi(_)
+                        | Op::Box(_)
+                        | Op::NotB(_)
+                        | Op::BitNotI(_)
+                        | Op::NegF(_)
+                        | Op::I32ToF64(_)
+                        | Op::AddF(..)
+                        | Op::SubF(..)
+                        | Op::MulF(..)
+                        | Op::DivF(..)
+                        | Op::Bit(..)
+                        | Op::UshrI(..)
+                        | Op::UshrF(..)
+                        | Op::ImulI(..)
+                        | Op::CmpF(..)
+                        | Op::CmpI(..)
+                        | Op::CmpB(..)
+                        | Op::StrictEqBits(..)
+                        | Op::StrictEqAtom { .. }
+                        | Op::F64Truthy(_)
+                        | Op::I32Truthy(_)
+                        | Op::TaggedTruthy(_)
+                        | Op::IsAtomOrPrim(_)
+                        | Op::IsFid { .. }
+                        | Op::TypeOfIs { .. }
+                        | Op::MathF1(..)
+                        | Op::LoadSlot { .. }
+                        | Op::HotVals(_)
+                        | Op::CharCodeStr(_)
+                )
+            });
+            if blk.insts.len() < before {
+                removed = true;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+}
+
+/// Eliminate trivial phis (`Phi(x, x, ...)` and self-looping invariant phis
+/// `Phi(x, phi)` created by `build.rs` for unmodified live registers at merge
+/// blocks and loop headers).
+///
+/// Running this before `licm` exposes true loop-invariant operands (`Param`,
+/// preheader defs) so `Op::Length`, `Op::CharCodeStr`, `ShapeVals`, `LoadSlot`,
+/// `GuardClass`, etc. actually hoist; running it again after `dom_gvn` cleans
+/// up any phis whose inputs became identical after GVN.
+fn simplify_phis(f: &mut Func) {
+    let nv = f.insts.len();
+    if nv == 0 {
+        return;
+    }
+    let mut subst: Vec<V> = (0..nv as V).collect();
+    let mut dead = vec![false; nv];
+    let mut any_changed = false;
+    loop {
+        let mut progress = false;
+        for b in 0..f.blocks.len() {
+            for &v in &f.blocks[b].insts {
+                let vi = v as usize;
+                if dead[vi] {
+                    continue;
+                }
+                let Op::Phi(ref ins) = f.insts[vi].op else {
+                    break;
+                };
+                let mut unique: Option<V> = None;
+                let mut trivial = true;
+                for &raw in ins {
+                    let u = resolve(&subst, raw);
+                    if u == v {
+                        continue;
+                    }
+                    match unique {
+                        None => unique = Some(u),
+                        Some(prev) if prev == u => {}
+                        Some(_) => {
+                            trivial = false;
+                            break;
+                        }
+                    }
+                }
+                if trivial {
+                    if let Some(u) = unique {
+                        if f.insts[u as usize].rep == f.insts[vi].rep {
+                            subst[vi] = u;
+                            dead[vi] = true;
+                            progress = true;
+                            any_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    if !any_changed {
+        return;
+    }
+    for blk in &mut f.blocks {
+        blk.insts.retain(|&v| !dead[v as usize]);
+        match &mut blk.term {
+            Term::Branch { cond, .. } => *cond = resolve(&subst, *cond),
+            Term::Switch { val, .. } => *val = resolve(&subst, *val),
+            Term::Return(v) => *v = resolve(&subst, *v),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &mut blk.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = resolve(&subst, *u);
+            }
+        }
+    }
+    for (vi, inst) in f.insts.iter_mut().enumerate() {
+        if !dead[vi] {
+            inst.op.map_operands(|u| resolve(&subst, u));
+        }
+    }
+    for st in &mut f.states {
+        for (_, u) in &mut st.regs {
+            *u = resolve(&subst, *u);
+        }
+    }
 }
 
 // ── Dominators & RPO ────────────────────────────────────────────────────────
@@ -112,9 +850,30 @@ fn rebuild_rpo(f: &mut Func) {
     let mut new_blocks = Vec::with_capacity(order.len());
     for &old_id in &order {
         let mut blk = old_blocks[old_id].take().expect("unique in RPO");
-        for p in &mut blk.preds {
-            *p = old_to_new[*p as usize];
+        let mut new_preds = Vec::with_capacity(blk.preds.len());
+        let mut keep_idx: Option<Vec<usize>> = None;
+        for (k, &p) in blk.preds.iter().enumerate() {
+            let mapped = old_to_new[p as usize];
+            if mapped != B::MAX {
+                new_preds.push(mapped);
+            } else if keep_idx.is_none() {
+                keep_idx = Some((0..k).collect());
+            }
+            if mapped != B::MAX {
+                if let Some(ref mut ki) = keep_idx {
+                    ki.push(k);
+                }
+            }
         }
+        if let Some(ref ki) = keep_idx {
+            for &iv in &blk.insts {
+                let Op::Phi(ref mut ins) = f.insts[iv as usize].op else {
+                    break;
+                };
+                *ins = ki.iter().map(|&k| ins[k]).collect();
+            }
+        }
+        blk.preds = new_preds;
         match &mut blk.term {
             Term::Jump(t) => *t = old_to_new[*t as usize],
             Term::Branch { t, f: fb, .. } => {
@@ -350,7 +1109,24 @@ fn licm(f: &mut Func) {
                         continue;
                     }
                     let inst = &f.insts[v as usize];
-                    let eligible = if inst.fs.is_none() {
+                    let eligible = if let Op::HotVals(obj) = inst.op {
+                        // Never hoist `HotVals(obj)` ahead of an unhoisted
+                        // `GuardClass`/`ShapeVals` in the loop body that proves
+                        // `obj` is a heap object of the expected shape.
+                        !loop_reshapes
+                            && !(0..f.blocks.len()).any(|lb| {
+                                loops[li].body[lb]
+                                    && f.blocks[lb].insts.iter().any(|&iv| {
+                                        !hoisted_set.contains(&iv)
+                                            && matches!(
+                                                f.insts[iv as usize].op,
+                                                Op::GuardClass { obj: o, .. }
+                                                    | Op::ShapeVals { obj: o, .. }
+                                                    if o == obj
+                                            )
+                                    })
+                            })
+                    } else if inst.fs.is_none() {
                         is_pure_licm_op(&inst.op, loop_stores_slot)
                     } else {
                         entry_ok && is_guard_licm_op(&inst.op, loop_reshapes, loop_stores_global)
@@ -517,6 +1293,9 @@ struct GvnEnv {
     fids: FxHashSet<(V, u32)>,
     // Reshape-sensitive expressions.
     shapes: FxHashMap<(V, u32), V>,
+    /// Shapes proven by a dominating `ShapeVals` (`Some(vals_v)`) or `GuardClass`
+    /// (`None` until lazily materialized as `Op::HotVals(obj)`).
+    proven_shapes: FxHashMap<(V, u32), Option<V>>,
     const_objs: FxHashSet<(V, u32, u32)>,
     classes: FxHashSet<(V, u32, u32, u32, u32)>,
     class_consts: FxHashMap<(u64, u32), V>,
@@ -533,6 +1312,7 @@ struct GvnEnv {
 impl GvnEnv {
     fn clear_reshape(&mut self) {
         self.shapes.clear();
+        self.proven_shapes.clear();
         self.const_objs.clear();
         self.classes.clear();
         self.class_consts.clear();
@@ -608,7 +1388,7 @@ fn between_effects(
     (any_reshape, any_global, any_slot)
 }
 
-fn dom_gvn(f: &mut Func) {
+fn dom_gvn(f: &mut Func) -> bool {
     let nb = f.blocks.len();
     let idom = compute_idom(f);
     let mut children = vec![Vec::new(); nb];
@@ -642,11 +1422,16 @@ fn dom_gvn(f: &mut Func) {
     let mut subst: Vec<V> = (0..nv as V).collect();
     let mut dead = vec![false; nv];
     let mut any_changed = false;
+    let mut any_lowered_shape = false;
+    let mut inserts_before: Vec<(usize, V, V)> = Vec::new();
+    let mut rewrites: Vec<(V, Op)> = Vec::new();
 
     // Iterative DFS over the dominator tree.
     let mut stack: Vec<(usize, GvnEnv)> = vec![(0, GvnEnv::default())];
     while let Some((b, mut env)) = stack.pop() {
-        for &v in &f.blocks[b].insts {
+        let blen = f.blocks[b].insts.len();
+        for idx in 0..blen {
+            let v = f.blocks[b].insts[idx];
             let op = &f.insts[v as usize].op;
             let hit: Option<Option<V>> = match *op {
                 Op::IsAtomOrPrim(a) => {
@@ -718,6 +1503,20 @@ fn dom_gvn(f: &mut Func) {
                         Some(Some(prev))
                     } else {
                         env.shapes.insert((obj, shape), v);
+                        env.proven_shapes.insert((obj, shape), Some(v));
+                        None
+                    }
+                }
+                Op::HotVals(obj) => {
+                    let obj = resolve(&subst, obj);
+                    if let Some((_, &prev)) = env.shapes.iter().find(|&(&(o, _), _)| o == obj) {
+                        Some(Some(prev))
+                    } else {
+                        for (&(o, _), slot) in &mut env.proven_shapes {
+                            if o == obj && slot.is_none() {
+                                *slot = Some(v);
+                            }
+                        }
                         None
                     }
                 }
@@ -738,11 +1537,95 @@ fn dom_gvn(f: &mut Func) {
                     epoch,
                 } => {
                     let obj = resolve(&subst, obj);
+                    if recv_shape != crate::shape::DICT && recv_shape != crate::shape::EMPTY {
+                        env.proven_shapes.entry((obj, recv_shape)).or_insert(None);
+                    }
                     let key = (obj, recv_shape, class, ver, epoch);
                     if env.classes.contains(&key) {
                         Some(None)
                     } else {
                         env.classes.insert(key);
+                        None
+                    }
+                }
+                Op::GetPropShape { obj, shape, slot, .. } => {
+                    let obj = resolve(&subst, obj);
+                    if let Some(&opt_vals) = env.proven_shapes.get(&(obj, shape)) {
+                        let vals_v = if let Some(vv) = opt_vals {
+                            vv
+                        } else {
+                            let hv = f.insts.len() as V;
+                            f.insts.push(Inst {
+                                op: Op::HotVals(obj),
+                                rep: Rep::Raw,
+                                fs: None,
+                                block: b as B,
+                            });
+                            subst.push(hv);
+                            dead.push(false);
+                            inserts_before.push((b, v, hv));
+                            env.shapes.insert((obj, shape), hv);
+                            env.proven_shapes.insert((obj, shape), Some(hv));
+                            hv
+                        };
+                        rewrites.push((v, Op::LoadSlot { vals: vals_v, slot }));
+                        any_changed = true;
+                        any_lowered_shape = true;
+                        if let Some(&prev) = env.slots.get(&(vals_v, slot)) {
+                            Some(Some(prev))
+                        } else {
+                            env.slots.insert((vals_v, slot), v);
+                            None
+                        }
+                    } else {
+                        if op.may_reshape() {
+                            env.clear_reshape();
+                        }
+                        None
+                    }
+                }
+                Op::SetPropShape {
+                    obj,
+                    val,
+                    shape,
+                    slot,
+                    ..
+                } => {
+                    let obj = resolve(&subst, obj);
+                    let val = resolve(&subst, val);
+                    if let Some(&opt_vals) = env.proven_shapes.get(&(obj, shape)) {
+                        let vals_v = if let Some(vv) = opt_vals {
+                            vv
+                        } else {
+                            let hv = f.insts.len() as V;
+                            f.insts.push(Inst {
+                                op: Op::HotVals(obj),
+                                rep: Rep::Raw,
+                                fs: None,
+                                block: b as B,
+                            });
+                            subst.push(hv);
+                            dead.push(false);
+                            inserts_before.push((b, v, hv));
+                            env.shapes.insert((obj, shape), hv);
+                            env.proven_shapes.insert((obj, shape), Some(hv));
+                            hv
+                        };
+                        rewrites.push((
+                            v,
+                            Op::StoreSlot {
+                                vals: vals_v,
+                                obj,
+                                val,
+                                slot,
+                            },
+                        ));
+                        any_changed = true;
+                        any_lowered_shape = true;
+                        env.clear_slots();
+                        None
+                    } else {
+                        env.clear_reshape();
                         None
                     }
                 }
@@ -849,7 +1732,30 @@ fn dom_gvn(f: &mut Func) {
     }
 
     if !any_changed {
-        return;
+        return false;
+    }
+    for (v, new_op) in rewrites {
+        f.insts[v as usize].op = new_op;
+        f.insts[v as usize].fs = None;
+    }
+    if !inserts_before.is_empty() {
+        let mut by_blk: FxHashMap<usize, Vec<(V, V)>> = FxHashMap::default();
+        for (bi, before_v, hv) in inserts_before {
+            by_blk.entry(bi).or_default().push((before_v, hv));
+        }
+        for (bi, items) in by_blk {
+            let old = std::mem::take(&mut f.blocks[bi].insts);
+            let mut out = Vec::with_capacity(old.len() + items.len());
+            for iv in old {
+                for &(before_v, hv) in &items {
+                    if before_v == iv {
+                        out.push(hv);
+                    }
+                }
+                out.push(iv);
+            }
+            f.blocks[bi].insts = out;
+        }
     }
     for blk in &mut f.blocks {
         blk.insts.retain(|&v| !dead[v as usize]);
@@ -875,4 +1781,5 @@ fn dom_gvn(f: &mut Func) {
             *u = resolve(&subst, *u);
         }
     }
+    any_lowered_shape
 }

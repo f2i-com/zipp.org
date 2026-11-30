@@ -209,6 +209,7 @@ var __zipp_php = (function () {
     rt.superglobals = superglobals;
 
     function getGlobalRef(name) {
+        name = rt.toStr(name);
         let cell = globalScope.get(name);
         if (cell === undefined) {
             cell = mkRef(null);
@@ -218,6 +219,50 @@ var __zipp_php = (function () {
     }
     rt.getGlobalRef = getGlobalRef;
     R.gref = getGlobalRef;
+    R.gget = function (key, quiet) {
+        const name = rt.toStr(key);
+        if (name === "GLOBALS") return makeGlobalsArray();
+        const cell = globalScope.get(name);
+        if (cell === undefined) return null;
+        return cell.v;
+    };
+    R.gisset = function (key) {
+        const name = rt.toStr(key);
+        if (name === "GLOBALS") return true;
+        const cell = globalScope.get(name);
+        return cell !== undefined && cell.v !== null;
+    };
+    R.gset = function (key, val) {
+        const name = rt.toStr(key);
+        val = share(val);
+        let cell = globalScope.get(name);
+        if (cell === undefined) {
+            cell = { __php: 5, v: val };
+            globalScope.set(name, cell);
+        } else {
+            cell.v = val;
+        }
+        return val;
+    };
+    R.gsetOwned = function (key, val) {
+        const name = rt.toStr(key);
+        let cell = globalScope.get(name);
+        if (cell === undefined) {
+            cell = { __php: 5, v: val };
+            globalScope.set(name, cell);
+        } else {
+            cell.v = val;
+        }
+        return val;
+    };
+    R.gbind = function (key, ref) {
+        const name = rt.toStr(key);
+        globalScope.set(name, isRef(ref) ? ref : mkRef(ref));
+    };
+    R.gunset = function (key) {
+        const name = rt.toStr(key);
+        if (name !== "GLOBALS") globalScope.delete(name);
+    };
     R.newScope = function () { return new Map(); };
 
     // `$GLOBALS` returns a live PhpArray snapshot/proxy over globalScope.

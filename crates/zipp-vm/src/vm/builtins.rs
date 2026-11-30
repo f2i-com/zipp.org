@@ -85,10 +85,12 @@ env_off_switch! {
 }
 
 /// `charCodeAt`'s index in the B191 memo (`str_memo_id`).
-const STR_MEMO_CHAR_CODE_AT: usize = 0;
+pub(super) const STR_MEMO_CHAR_CODE_AT: usize = 0;
 const STR_MEMO_CHAR_AT: usize = 1;
 const STR_MEMO_INDEX_OF: usize = 2;
 const STR_MEMO_AT: usize = 18;
+pub(super) const STR_MEMO_TO_UPPER: usize = 19;
+pub(super) const STR_MEMO_TO_LOWER: usize = 20;
 
 /// B191 memo indices for the hot string names (see `STR_MEMO_NAMES`).
 fn str_memo_id(name: &str) -> Option<usize> {
@@ -112,8 +114,8 @@ fn str_memo_id(name: &str) -> Option<usize> {
         "trimStart" => 16,
         "trimEnd" => 17,
         "at" => STR_MEMO_AT,
-        "toUpperCase" => 19,
-        "toLowerCase" => 20,
+        "toUpperCase" => STR_MEMO_TO_UPPER,
+        "toLowerCase" => STR_MEMO_TO_LOWER,
         "concat" => 21,
         "replaceAll" => 22,
         "match" => 23,
@@ -532,7 +534,7 @@ impl<'p> Vm<'p> {
                 }
                 let slot = self.own_pos(m, name);
                 slot.is_some_and(|slot| {
-                    !m.attr_at(slot).accessor
+                    !m.is_accessor_at(slot)
                         && m.val_at(slot).is_heap()
                         && matches!(
                             self.heap.get(m.val_at(slot).heap_index()),
@@ -951,7 +953,7 @@ impl<'p> Vm<'p> {
         }
         match self.heap.get(self.arr_proto) {
             HeapObj::Object(map) => map.pos(name).is_some_and(|slot| {
-                !map.attr_at(slot).accessor
+                !map.is_accessor_at(slot)
                     && map.val_at(slot).is_heap()
                     && matches!(self.heap.get(map.val_at(slot).heap_index()), HeapObj::Native(id)
                         if native::proto_method(*id)
@@ -1139,6 +1141,29 @@ impl<'p> Vm<'p> {
     #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
     pub(crate) fn str_at_is_intrinsic(&mut self) -> bool {
         self.string_memo_is_intrinsic(STR_MEMO_AT, "at")
+    }
+
+    /// Read-only fast probe of `str_intrinsic_memo[memo_id]`: returns `true`
+    /// only when the main realm is active and `%String.prototype%` is proven
+    /// to still hold the recorded boot intrinsic at its memoized slot.
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(super) fn str_memo_hit(&self, memo_id: usize) -> bool {
+        if !self.realm_global_objs.is_empty() {
+            return false;
+        }
+        let Some((ver, slot, fn_bits)) = self.str_intrinsic_memo[memo_id] else {
+            return false;
+        };
+        let proto = self.str_proto;
+        if self.heap.version_of(proto) != ver {
+            return false;
+        }
+        matches!(
+            self.heap.get_for_ic(proto),
+            HeapObj::Object(map)
+                if map.val_get_ref(slot as usize).is_some_and(|v| v.bits() == fn_bits)
+        )
     }
 
     #[inline(always)]
@@ -1975,6 +2000,25 @@ impl<'p> Vm<'p> {
         let idx = recv.heap_index();
         match self.heap.get(idx) {
             HeapObj::Map { .. } => {}
+            HeapObj::Set(_) => {
+                if argc != 1 || !matches!(name, "has" | "add" | "delete") {
+                    return Ok(None);
+                }
+                if !self.arr_props.is_empty()
+                    && self
+                        .arr_props
+                        .get(&idx)
+                        .is_some_and(|m| m.pos(name).is_some())
+                {
+                    return Ok(None);
+                }
+                if !self.collection_method_is_intrinsic(idx, name, 3) {
+                    return Ok(None);
+                }
+                builtin_stats_count(self, recv, name);
+                let a0 = self.regs[base + arg_base as usize];
+                return self.set_method(idx, name, &[a0]);
+            }
             // `wm.get(o)`, `wm.set(o, v)`, `wm.has(o)` and `wm.delete(o)`:
             // the dispatcher's WeakMap arm, on the same terms.
             HeapObj::WeakMap { .. } => {
@@ -2267,7 +2311,7 @@ impl<'p> Vm<'p> {
     /// the interpreter's `CallWithThis` arm, it moved the profile-guided layout
     /// of the loop's hot code (parse-large-js 10% slower interpreted).
     #[inline(never)]
-    fn captured_own_call(
+    pub(crate) fn captured_own_call(
         &mut self,
         recv: Value,
         own: &'static str,
@@ -2337,7 +2381,7 @@ impl<'p> Vm<'p> {
     /// `Array.prototype.push` or a `PROTO_METHODS` row of the receiver's
     /// kind. `None` for anything else.
     #[inline(always)]
-    fn captured_own_method(&self, native_id: u16, is_arr: bool) -> Option<&'static str> {
+    pub(crate) fn captured_own_method(&self, native_id: u16, is_arr: bool) -> Option<&'static str> {
         if !self.realm_global_objs.is_empty() || !captured_own_enabled() {
             return None;
         }
@@ -2744,8 +2788,8 @@ impl<'p> Vm<'p> {
     /// that realm's prototype image through ordinary Get+Call.
     pub(crate) fn string_case_method_is_intrinsic(&self, name: &str) -> bool {
         let memo_id = match name {
-            "toUpperCase" => 19,
-            "toLowerCase" => 20,
+            "toUpperCase" => STR_MEMO_TO_UPPER,
+            "toLowerCase" => STR_MEMO_TO_LOWER,
             _ => return false,
         };
         if self.str_proto == 0 {
@@ -2767,7 +2811,7 @@ impl<'p> Vm<'p> {
         }
         match self.heap.get(self.str_proto) {
             HeapObj::Object(map) => map.pos(name).is_some_and(|slot| {
-                !map.attr_at(slot).accessor
+                !map.is_accessor_at(slot)
                     && map.val_at(slot).is_heap()
                     && matches!(
                         self.heap.get(map.val_at(slot).heap_index()),
@@ -2836,7 +2880,7 @@ impl<'p> Vm<'p> {
             return None;
         }
         let slot = m.pos(name)?;
-        if m.attr_at(slot).accessor
+        if m.is_accessor_at(slot)
             || (!self.module_namespaces.is_empty() && self.module_namespaces.contains_key(&idx))
         {
             return None;
@@ -4220,7 +4264,7 @@ impl<'p> Vm<'p> {
                 if !is_big {
                     // `v` is a Number: storing it runs no user code.
                     let f = v.as_f64();
-                    self.ta_store_numbers(idx, start, (start..end).map(|_| f));
+                    self.ta_fill_number(idx, start, end, f);
                 } else {
                     for i in start..end {
                         self.ta_element_set(idx, i, v)?;

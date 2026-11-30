@@ -25,7 +25,11 @@ const OBJECT_SOURCE: &str = r#"
     const retained = [];
     let checksum = 0;
     for (let i = 0; i < 1200; i++) {
-      const o = make(i);
+      const empty = {};
+      if (Reflect.ownKeys(empty).length !== 0 || !Object.isExtensible(empty))
+        throw new Error("new literal inherited own properties or attributes");
+      empty.value = i;
+      const o = make(empty.value);
       if ((i & 63) === 0) retained.push(o);
       checksum = (checksum + o.alpha + o.child.next + (o.truth ? 1 : 0) + o.omega) | 0;
     }
@@ -49,7 +53,9 @@ const OBJECT_SOURCE: &str = r#"
     const realm = $262.createRealm().global;
     realm.eval(`
       function realmMake(i) {
-        return { local: i, nested: { value: i + 1 }, pair: [i, i + 1] };
+        const empty = {};
+        empty.value = i;
+        return { local: i, nested: { value: i + 1 }, pair: [i, i + 1], empty };
       }
       let hold;
       for (let i = 0; i < 600; i++) hold = realmMake(i);
@@ -59,6 +65,8 @@ const OBJECT_SOURCE: &str = r#"
                 realm.hold.local,
                 Object.getPrototypeOf(realm.hold) === realm.Object.prototype,
                 Object.getPrototypeOf(realm.hold.pair) === realm.Array.prototype,
+                Object.getPrototypeOf(realm.hold.empty) === realm.Object.prototype,
+                realm.hold.empty.value,
                 realm.hold instanceof realm.Object,
                 realm.hold instanceof Object);
 "#;
@@ -169,7 +177,7 @@ fn object_execution_child() {
             // zipp's Object @@hasInstance accepts ordinary cross-realm
             // objects, but the explicit prototype identity still proves that
             // the helper selected the child realm's intrinsic.
-            "realm 599 true true true true",
+            "realm 599 true true true 599 true true",
         ]
     );
 }

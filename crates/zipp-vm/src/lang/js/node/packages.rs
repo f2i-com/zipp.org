@@ -11,7 +11,7 @@
 //! exactly as before.
 
 use crate::lang::ts::config::{parse_json, Value as Json};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -124,6 +124,23 @@ fn split_package(spec: &str) -> Option<(&str, String)> {
 /// The file the package specifier `spec` resolves to from folder `from`,
 /// for a `require` or an `import`.
 pub(crate) fn resolve_package(spec: &str, from: &Path, require: bool) -> Option<PathBuf> {
+    static RESOLVE_CACHE: Mutex<Option<FxHashMap<(String, PathBuf, bool), Option<PathBuf>>>> =
+        Mutex::new(None);
+    let cache_key = (spec.to_string(), from.to_path_buf(), require);
+    if let Ok(mut c) = RESOLVE_CACHE.lock() {
+        if let Some(hit) = c.get_or_insert_with(FxHashMap::default).get(&cache_key) {
+            return hit.clone();
+        }
+    }
+    let resolved = resolve_package_uncached(spec, from, require);
+    if let Ok(mut c) = RESOLVE_CACHE.lock() {
+        c.get_or_insert_with(FxHashMap::default)
+            .insert(cache_key, resolved.clone());
+    }
+    resolved
+}
+
+fn resolve_package_uncached(spec: &str, from: &Path, require: bool) -> Option<PathBuf> {
     let (name, sub) = split_package(spec)?;
     let conditions: &[&str] = if require {
         &["node", "require", "module-sync", "default"]
@@ -288,9 +305,9 @@ pub(crate) struct Package {
 
 /// The `package.json` in folder `dir`, read once per process.
 pub(crate) fn package_json(dir: &Path) -> Option<Arc<Package>> {
-    static CACHE: Mutex<Option<HashMap<PathBuf, Option<Arc<Package>>>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<FxHashMap<PathBuf, Option<Arc<Package>>>>> = Mutex::new(None);
     if let Ok(mut c) = CACHE.lock() {
-        if let Some(hit) = c.get_or_insert_with(HashMap::new).get(dir) {
+        if let Some(hit) = c.get_or_insert_with(FxHashMap::default).get(dir) {
             return hit.clone();
         }
     }
@@ -317,7 +334,7 @@ pub(crate) fn package_json(dir: &Path) -> Option<Arc<Package>> {
             })
         });
     if let Ok(mut c) = CACHE.lock() {
-        c.get_or_insert_with(HashMap::new)
+        c.get_or_insert_with(FxHashMap::default)
             .insert(dir.to_path_buf(), read.clone());
     }
     read
@@ -325,15 +342,29 @@ pub(crate) fn package_json(dir: &Path) -> Option<Arc<Package>> {
 
 /// The nearest `package.json` at or above folder `dir`, and its folder.
 pub(crate) fn nearest_package(dir: &Path) -> Option<(PathBuf, Arc<Package>)> {
+    static NEAREST: Mutex<Option<FxHashMap<PathBuf, Option<(PathBuf, Arc<Package>)>>>> =
+        Mutex::new(None);
+    if let Ok(mut c) = NEAREST.lock() {
+        if let Some(hit) = c.get_or_insert_with(FxHashMap::default).get(dir) {
+            return hit.clone();
+        }
+    }
+    let mut found = None;
     let mut d = dir.to_path_buf();
     loop {
         if let Some(p) = package_json(&d) {
-            return Some((d, p));
+            found = Some((d, p));
+            break;
         }
         if !d.pop() {
-            return None;
+            break;
         }
     }
+    if let Ok(mut c) = NEAREST.lock() {
+        c.get_or_insert_with(FxHashMap::default)
+            .insert(dir.to_path_buf(), found.clone());
+    }
+    found
 }
 
 #[cfg(test)]

@@ -620,17 +620,21 @@ impl CollIndex {
         }
         #[cfg(not(feature = "safe-sandbox"))]
         {
+            let mask = self.mask;
+            let Some(table) = self.table.get(..=mask) else {
+                return None;
+            };
             let tag = self.key_tag(heap, key);
-            let mut i = tag as usize & self.mask;
+            let mut i = tag as usize & mask;
             loop {
-                let (st, sm) = self.table[i];
+                let (st, sm) = table[i];
                 if sm == META_EMPTY {
                     return None;
                 }
                 if st == tag && sm != META_TOMB && svz_eq(heap, keys[sm as usize], key) {
                     return Some(sm as usize);
                 }
-                i = (i + 1) & self.mask;
+                i = (i + 1) & mask;
             }
         }
     }
@@ -641,17 +645,21 @@ impl CollIndex {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     fn find_identity(&self, _keys: &[Value], key: Value) -> Option<usize> {
+        let mask = self.mask;
+        let Some(table) = self.table.get(..=mask) else {
+            return None;
+        };
         let kidx = key.heap_index();
-        let mut i = CollIndex::tag(key.bits()) as usize & self.mask;
+        let mut i = CollIndex::tag(key.bits()) as usize & mask;
         loop {
-            let (st, sm) = self.table[i];
+            let (st, sm) = table[i];
             if sm == META_EMPTY {
                 return None;
             }
             if sm != META_TOMB && st == kidx {
                 return Some(sm as usize);
             }
-            i = (i + 1) & self.mask;
+            i = (i + 1) & mask;
         }
     }
 
@@ -786,9 +794,13 @@ impl CollIndex {
         #[cfg(not(feature = "safe-sandbox"))]
         {
             let tag = self.key_tag(heap, key);
-            let mut i = tag as usize & self.mask;
+            let mask = self.mask;
+            let Some(table) = self.table.get_mut(..=mask) else {
+                return;
+            };
+            let mut i = tag as usize & mask;
             loop {
-                let slot = &mut self.table[i];
+                let slot = &mut table[i];
                 if slot.1 == META_EMPTY {
                     return; // absent — remove is only called for indexed entries
                 }
@@ -797,7 +809,7 @@ impl CollIndex {
                     self.live -= 1;
                     return;
                 }
-                i = (i + 1) & self.mask;
+                i = (i + 1) & mask;
             }
         }
     }
@@ -1494,7 +1506,17 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) fn map_set_fast(&mut self, idx: u32, key: Value, val: Value) {
         if key.is_heap() {
-            self.heap.flatten(key.heap_index());
+            let kidx = key.heap_index();
+            #[cfg(feature = "jit")]
+            let may_be_cons = {
+                let mir = self.heap.hot_mirror_of(kidx);
+                mir.shape == crate::shape::DICT && mir.fid == crate::heap::FID_MIRROR_NONE
+            };
+            #[cfg(not(feature = "jit"))]
+            let may_be_cons = true;
+            if may_be_cons {
+                self.heap.flatten(kidx);
+            }
         }
         // Nursery barrier for the VALUE (both update and insert paths).
         self.heap.write_barrier_val(idx, val);
@@ -1510,10 +1532,14 @@ impl<'p> Vm<'p> {
                     let HeapObj::Map { keys, .. } = heap.get(idx) else {
                         return;
                     };
-                    let mut i = tag as usize & ix.mask;
+                    let mask = ix.mask;
+                    let Some(table) = ix.table.get(..=mask) else {
+                        return;
+                    };
+                    let mut i = tag as usize & mask;
                     let mut first_tomb: Option<usize> = None;
                     loop {
-                        let (st, sm) = ix.table[i];
+                        let (st, sm) = table[i];
                         if sm == META_EMPTY {
                             break Err(first_tomb.unwrap_or(i));
                         }
@@ -1524,7 +1550,7 @@ impl<'p> Vm<'p> {
                         } else if st == tag && svz_eq(heap, keys[sm as usize], key) {
                             break Ok(sm as usize);
                         }
-                        i = (i + 1) & ix.mask;
+                        i = (i + 1) & mask;
                     }
                 };
                 match found_or_slot {
@@ -1594,7 +1620,17 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) fn set_add_fast(&mut self, idx: u32, val: Value) {
         if val.is_heap() {
-            self.heap.flatten(val.heap_index());
+            let vidx = val.heap_index();
+            #[cfg(feature = "jit")]
+            let may_be_cons = {
+                let mir = self.heap.hot_mirror_of(vidx);
+                mir.shape == crate::shape::DICT && mir.fid == crate::heap::FID_MIRROR_NONE
+            };
+            #[cfg(not(feature = "jit"))]
+            let may_be_cons = true;
+            if may_be_cons {
+                self.heap.flatten(vidx);
+            }
         }
         let indexed_outcome: Option<bool> = {
             let Vm {
@@ -1608,10 +1644,14 @@ impl<'p> Vm<'p> {
                     let HeapObj::Set(items) = heap.get(idx) else {
                         return;
                     };
-                    let mut i = tag as usize & ix.mask;
+                    let mask = ix.mask;
+                    let Some(table) = ix.table.get(..=mask) else {
+                        return;
+                    };
+                    let mut i = tag as usize & mask;
                     let mut first_tomb: Option<usize> = None;
                     loop {
-                        let (st, sm) = ix.table[i];
+                        let (st, sm) = table[i];
                         if sm == META_EMPTY {
                             break Err(first_tomb.unwrap_or(i));
                         }
@@ -1622,7 +1662,7 @@ impl<'p> Vm<'p> {
                         } else if st == tag && svz_eq(heap, items[sm as usize], val) {
                             break Ok(sm as usize);
                         }
-                        i = (i + 1) & ix.mask;
+                        i = (i + 1) & mask;
                     }
                 };
                 match found_or_slot {
@@ -1718,7 +1758,17 @@ impl<'p> Vm<'p> {
     /// Tombstoning shifts no positions, so the rest of the index stays valid.
     pub(crate) fn coll_index_remove(&mut self, idx: u32, key: Value, pos: usize) {
         if key.is_heap() {
-            self.heap.flatten(key.heap_index()); // usually a no-op: coll_find ran first
+            let kidx = key.heap_index();
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            let may_be_cons = {
+                let mir = self.heap.hot_mirror_of(kidx);
+                mir.shape == crate::shape::DICT && mir.fid == crate::heap::FID_MIRROR_NONE
+            };
+            #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+            let may_be_cons = true;
+            if may_be_cons {
+                self.heap.flatten(kidx); // usually a no-op: coll_find ran first
+            }
         }
         let Vm {
             heap,

@@ -1,0 +1,15 @@
+[package]
+name = "zipp-plugin-node"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Modular Node.js compatibility runtime plugin for ZIPP (process, Buffer, fs, path, stream, URL, CJS) — ZLZ1-compressed, zero VM duplication."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
+
+[build-dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }

@@ -57,6 +57,7 @@ echo $router->dispatch('/nope'), ":", http_response_code(), "\n";
             file: "index.php".to_owned(),
             base_dir: ".".to_owned(),
             vfs: Some(vfs),
+            vfs_overlay: Some(std::sync::Arc::new(std::sync::Mutex::new(Default::default()))),
             allow_native_fs: false,
             stream_stdout: false,
             ..Default::default()
@@ -188,4 +189,172 @@ zipp_handle_requests(function (array $req) use (&$bootedCount): void {
             format!(r#"{{"hits":{i},"path":"/hi","who":"{who}"}}"#)
         );
     }
+}
+
+#[test]
+fn vfs_glob_stat_error_log_and_gd_photo_pipeline() {
+    let mut vfs: HashMap<String, Vec<u8>> = HashMap::new();
+    vfs.insert("photos/a.jpg".to_owned(), b"fake-a".to_vec());
+    vfs.insert("photos/b.jpg".to_owned(), b"fake-b".to_vec());
+    vfs.insert("photos/c.png".to_owned(), b"fake-c".to_vec());
+    vfs.insert("photos/sub/d.jpg".to_owned(), b"fake-d".to_vec());
+
+    // Build a full end-to-end SoftN-style photo processing script in PHP:
+    // 1. VFS `glob()`, `stat()`, `error_log(msg, 3, file)`
+    // 2. GD `gd_info()`, `extension_loaded('gd')`, `GdImage`, `imagecreatetruecolor`, drawing
+    // 3. Encode clean JPEG & PNG, inject synthetic EXIF APP1 (Orientation = 6 -> 90 deg CW)
+    // 4. Parse EXIF orientation via `unpack()`, rotate via `imagerotate($src, -90, 0)`,
+    //    flip via `imageflip`, generate resized thumbnail via `imagecopyresampled`,
+    //    capture EXIF-stripped JPEG via `ob_start()` + `imagejpeg($dst, null, 85)` + `ob_get_clean()`
+    // 5. Verify output JPEG has zero APP1/EXIF bytes, decodes cleanly back with `getimagesizefromstring` & `imagecreatefromstring`,
+    //    and preserves expected rotated corner colors!
+    let app = r#"<?php
+// 1. VFS glob + stat + error_log
+$jpgs = glob('/photos/*.jpg');
+$braced = glob('/photos/*.{jpg,png}', GLOB_BRACE);
+$dirs = glob('/photos/*', GLOB_ONLYDIR | GLOB_MARK);
+$st = stat('/photos/a.jpg');
+$stMissing = stat('/photos/nope.jpg');
+error_log("log-line-1\n", 3, '/tmp/app.log');
+error_log("log-line-2\n", 3, '/tmp/app.log');
+error_log("stderr-msg"); // must NOT pollute stdout!
+$logContent = file_get_contents('/tmp/app.log');
+
+// 2. GD availability + GdImage class
+$gdOk = extension_loaded('gd') && is_array(gd_info()) && gd_info()['JPEG Support'] === true && gd_info()['PNG Support'] === true;
+
+// 3. Create 64x32 landscape image: top-left quadrant RED, bottom-right quadrant BLUE
+$src = imagecreatetruecolor(64, 32);
+$isGd = $src instanceof GdImage;
+$red = imagecolorallocate($src, 240, 20, 20);
+$blue = imagecolorallocate($src, 20, 40, 240);
+$green = imagecolorallocate($src, 20, 220, 40);
+imagefilledrectangle($src, 0, 0, 31, 15, $red);
+imagefilledrectangle($src, 32, 16, 63, 31, $blue);
+imagefilledrectangle($src, 32, 0, 63, 15, $green);
+
+// Encode to JPEG via output buffer
+ob_start();
+$okJpg = imagejpeg($src, null, 90);
+$rawJpg = ob_get_clean();
+
+// Also encode to PNG via stream resource & decode back
+$mem = fopen('php://memory', 'r+');
+imagepng($src, $mem);
+rewind($mem);
+$rawPng = fread($mem, 100000);
+fclose($mem);
+$pngInfo = getimagesizefromstring($rawPng);
+$pngImg = imagecreatefromstring($rawPng);
+$pngSize = imagesx($pngImg) . 'x' . imagesy($pngImg);
+
+// Inject a synthetic EXIF APP1 segment (Little-Endian TIFF, Tag 0x0112 Orientation = 6) right after SOI (FFD8)
+$tiff = "II" . pack('vVv', 42, 8, 1) . pack('vvVV', 0x0112, 3, 1, 6) . pack('V', 0);
+$app1Body = "Exif\0\0" . $tiff;
+$app1 = "\xFF\xE1" . pack('n', strlen($app1Body) + 2) . $app1Body;
+$exifJpg = substr($rawJpg, 0, 2) . $app1 . substr($rawJpg, 2);
+
+// Parse EXIF orientation using pure-PHP `unpack()` (just like SoftN!)
+$pos = 2;
+$orientation = 1;
+while ($pos + 4 <= strlen($exifJpg)) {
+    $hdr = unpack('Cff/Cmarker/nlen', $exifJpg, $pos);
+    if ($hdr['ff'] !== 0xFF) break;
+    if ($hdr['marker'] === 0xE1 && substr($exifJpg, $pos + 4, 6) === "Exif\0\0") {
+        $tOff = $pos + 10;
+        $endian = substr($exifJpg, $tOff, 2);
+        $u16 = $endian === 'II' ? 'v' : 'n';
+        $u32 = $endian === 'II' ? 'V' : 'N';
+        $ifdOff = unpack($u32 . 'o', $exifJpg, $tOff + 4)['o'];
+        $cnt = unpack($u16 . 'c', $exifJpg, $tOff + $ifdOff)['c'];
+        for ($i = 0; $i < $cnt; $i++) {
+            $e = unpack($u16 . 'tag/' . $u16 . 'type/' . $u32 . 'cnt/' . $u16 . 'val', $exifJpg, $tOff + $ifdOff + 2 + $i * 12);
+            if ($e['tag'] === 0x0112) { $orientation = $e['val']; break; }
+        }
+        break;
+    }
+    $pos += 2 + $hdr['len'];
+}
+
+// Decode EXIF JPEG, check getimagesizefromstring, rotate 90 deg CW (-90), resize thumbnail, re-encode stripped JPEG
+$meta = getimagesizefromstring($exifJpg);
+$decoded = imagecreatefromstring($exifJpg);
+$rot = ($orientation === 6) ? imagerotate($decoded, -90, 0) : $decoded;
+$rotW = imagesx($rot);
+$rotH = imagesy($rot);
+
+// After 90 deg CW rotation of 64x32 -> 32x64:
+// Old top-left RED (0..31, 0..15) is now TOP-RIGHT (16..31, 0..31)!
+// Old top-right GREEN (32..63, 0..15) is now BOTTOM-RIGHT (16..31, 32..63)!
+$trPx = imagecolorat($rot, 24, 10);
+$trR = ($trPx >> 16) & 0xFF;
+$trG = ($trPx >> 8) & 0xFF;
+$brPx = imagecolorat($rot, 24, 48);
+$brG = ($brPx >> 8) & 0xFF;
+
+// Flip horizontal check: TOP-RIGHT RED moves to TOP-LEFT (0..15, 0..31)
+$flipped = imagerotate($rot, 0, 0);
+imageflip($flipped, IMG_FLIP_HORIZONTAL);
+$flPx = imagecolorat($flipped, 6, 10);
+$flR = ($flPx >> 16) & 0xFF;
+
+// Generate 16x32 thumbnail via imagecopyresampled
+$thumb = imagecreatetruecolor(16, 32);
+imagecopyresampled($thumb, $rot, 0, 0, 0, 0, 16, 32, $rotW, $rotH);
+ob_start();
+imagejpeg($thumb, null, 85);
+$outJpg = ob_get_clean();
+
+// Verify EXIF was stripped (no "Exif\0\0" marker!) and output JPEG decodes cleanly
+$hasExifOut = strpos($outJpg, "Exif\0\0") !== false;
+$outInfo = getimagesizefromstring($outJpg);
+$outRe = imagecreatefromstring($outJpg);
+imagedestroy($src);
+imagedestroy($pngImg);
+imagedestroy($decoded);
+imagedestroy($rot);
+imagedestroy($flipped);
+imagedestroy($thumb);
+imagedestroy($outRe);
+
+echo json_encode([
+    'jpgs' => $jpgs,
+    'bracedCount' => count($braced),
+    'dirs' => $dirs,
+    'statSize' => $st['size'],
+    'statMode' => ($st['mode'] & 0170000) === 0100000,
+    'statMissing' => $stMissing,
+    'log' => $logContent,
+    'gdOk' => $gdOk,
+    'isGd' => $isGd,
+    'okJpg' => $okJpg,
+    'pngMime' => $pngInfo['mime'],
+    'pngSize' => $pngSize,
+    'orientation' => $orientation,
+    'srcMeta' => [$meta[0], $meta[1], $meta[2], $meta['mime']],
+    'rotSize' => [$rotW, $rotH],
+    'rotColorsOk' => ($trR > 180 && $trG < 80 && $brG > 160),
+    'flipColorOk' => ($flR > 180),
+    'exifStripped' => !$hasExifOut,
+    'outMeta' => [$outInfo[0], $outInfo[1], $outInfo[2], $outInfo['mime']],
+], JSON_UNESCAPED_SLASHES);
+"#;
+
+    let mut compiled = compile_php_program(
+        app,
+        PhpProgramConfig {
+            file: "photo_test.php".to_owned(),
+            base_dir: "/".to_owned(),
+            vfs: Some(vfs),
+            vfs_overlay: Some(std::sync::Arc::new(std::sync::Mutex::new(Default::default()))),
+            allow_native_fs: false,
+            stream_stdout: false,
+            ..Default::default()
+        },
+    )
+    .expect("compile photo pipeline");
+    compiled.state_mut().run_init().expect("run photo pipeline");
+    let out = String::from_utf8(compiled.state_mut().take_php_output()).expect("utf8 output");
+    let expected = r#"{"jpgs":["/photos/a.jpg","/photos/b.jpg"],"bracedCount":3,"dirs":["/photos/sub/"],"statSize":6,"statMode":true,"statMissing":false,"log":"log-line-1\nlog-line-2\n","gdOk":true,"isGd":true,"okJpg":true,"pngMime":"image/png","pngSize":"64x32","orientation":6,"srcMeta":[64,32,2,"image/jpeg"],"rotSize":[32,64],"rotColorsOk":true,"flipColorOk":true,"exifStripped":true,"outMeta":[16,32,2,"image/jpeg"]}"#;
+    assert_eq!(out, expected);
 }

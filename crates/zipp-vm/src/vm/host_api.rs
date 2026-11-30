@@ -178,17 +178,23 @@ pub(crate) const JIT_READY_CELLS_OFFSET: usize =
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_READY_CLOSURES_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, ready_closures);
+/// The heap's ready arrays (`Heap::ready_arrays`): `next` at +0, `end` at +8.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_READY_ARRAYS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, ready_arrays);
 /// Raw pointer to `Heap::objs` (`*const HeapObj`), refreshed on every reallocation.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_OBJS_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, objs_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const _: () = {
-    use crate::heap::{ReadyCells, ReadyClosures};
+    use crate::heap::{ReadyArrays, ReadyCells, ReadyClosures};
     assert!(core::mem::offset_of!(ReadyCells, next) == 0);
     assert!(core::mem::offset_of!(ReadyCells, end) == 8);
     assert!(core::mem::offset_of!(ReadyClosures, next) == 0);
     assert!(core::mem::offset_of!(ReadyClosures, end) == 8);
+    assert!(core::mem::offset_of!(ReadyArrays, next) == 0);
+    assert!(core::mem::offset_of!(ReadyArrays, end) == 8);
 };
 
 /// `proto_of`'s values (`ProtoTable::raw`), for an instance's entry.
@@ -221,9 +227,17 @@ pub(crate) const JIT_PENDING_CTOR_PROTO_NE_OFFSET: usize =
 pub(crate) const JIT_DERIVED_STACK_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, derived_ctor_stack_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_FRAMES_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, frames)
+    + core::mem::offset_of!(crate::vm::FrameStack, len);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_DERIVED_CTOR_CHAIN_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, derived_ctor_chain_cache);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const _: () = {
+    use crate::vm::engine::DerivedCtorChainEntry as E;
     use crate::vm::{DerivedCtorStack as St, DerivedCtorState as S};
     assert!(JIT_THIS_TDZ_LEN_OFFSET % core::mem::align_of::<usize>() == 0);
+    assert!(JIT_FRAMES_LEN_OFFSET % core::mem::align_of::<usize>() == 0);
     assert!(core::mem::offset_of!(S, frame_depth) == 0);
     assert!(core::mem::offset_of!(S, tierc_stack_len) == 8);
     assert!(core::mem::offset_of!(S, new_target) == 16);
@@ -238,6 +252,22 @@ const _: () = {
     assert!(core::mem::size_of::<S>() == 64);
     assert!(core::mem::offset_of!(St, depth) == 0);
     assert!(core::mem::offset_of!(St, slots) == 8);
+    assert!(core::mem::offset_of!(E, start_ci) == 0);
+    assert!(core::mem::offset_of!(E, start_ver) == 4);
+    assert!(core::mem::offset_of!(E, chain_epoch) == 8);
+    assert!(core::mem::offset_of!(E, ctor_fid) == 12);
+    assert!(core::mem::offset_of!(E, closure) == 16);
+    assert!(core::mem::offset_of!(E, cached_jit_epoch) == 20);
+    assert!(core::mem::offset_of!(E, cached_global_epoch) == 24);
+    assert!(core::mem::offset_of!(E, kind) == 28);
+    assert!(core::mem::offset_of!(E, derived_ff_mode) == 29);
+    assert!(core::mem::offset_of!(E, slab_class) == 30);
+    assert!(core::mem::offset_of!(E, flags) == 31);
+    assert!(core::mem::offset_of!(E, target_val) == 32);
+    assert!(core::mem::offset_of!(E, ctor_fn) == 40);
+    assert!(core::mem::offset_of!(E, class_word) == 48);
+    assert!(core::mem::offset_of!(E, cached_entry) == 56);
+    assert!(core::mem::size_of::<E>() == 64);
 };
 
 /// VM-relative byte offsets of the heap's shape/vals mirror bases (B178).
@@ -332,6 +362,12 @@ pub(crate) const JIT_ARR_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'st
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ARR_MIRROR_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, arr_mirror_len);
+/// Sticky protector byte (`Vm::array_proto_has_index`): 0 while neither
+/// `%Array.prototype%` nor `%Object.prototype%` carries an indexed property,
+/// licensing inline `undefined` on out-of-bounds plain dense Array reads.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARRAY_PROTO_HAS_INDEX_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, array_proto_has_index);
 
 /// B244: VM-relative offset of the saturating dense-Array snapshot epoch.
 /// Emitted code reads this scalar after a native cross call; equality with its
@@ -441,6 +477,10 @@ pub(crate) const JIT_D3_TABLE_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'stat
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_D3_TAINTED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, d3_tainted);
+/// Direct-mapped 256-slot partial-D3 consecutive miss streak bytes (`Jit::d3_partial_streak`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_D3_PARTIAL_STREAK_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, d3_partial_streak);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_GLOBAL_THIS_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_this_bits);
@@ -489,6 +529,15 @@ pub(crate) const JIT_ARR_PROTO_ITER_SLOT_PTR_OFFSET: usize =
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ARR_PROTO_ITER_VER_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, arr_proto_iter_ver);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARR_SUB_PROTO_BITS_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, arr_sub_proto_bits);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARR_SUB_PROTO_VER_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, arr_sub_proto_ver);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ARR_SUB_PROTO_EPOCH_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, arr_sub_proto_epoch);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_STR_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, str_proto);

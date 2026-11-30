@@ -82,6 +82,11 @@ fn main() {
         // Scope the setting to the shipped CLI binary: build-script helpers,
         // unit tests and unrelated workspace binaries keep their normal stack.
         println!("cargo:rustc-link-arg-bin=zipp={link_arg}");
+        if target.ends_with("-windows-msvc") {
+            // Dead-code and identical COMDAT folding for minimal PE binary size.
+            println!("cargo:rustc-link-arg-bin=zipp=/OPT:REF");
+            println!("cargo:rustc-link-arg-bin=zipp=/OPT:ICF");
+        }
         let gpu = std::env::var_os("CARGO_FEATURE_GPU").is_some();
         for link_arg in windows_delay_load_link_args(&target, gpu) {
             println!("cargo:rustc-link-arg-bin=zipp={link_arg}");

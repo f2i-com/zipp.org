@@ -44,6 +44,15 @@ pub(crate) const KSM_ABSENT_DEFAULT_PROTO: u8 = 8;
 /// Proved-absent string key on a plain object with explicit `null` prototype.
 pub(crate) const KSM_ABSENT_NULL_PROTO: u8 = 16;
 pub(crate) const KSM_ABSENT_MASK: u8 = KSM_ABSENT_DEFAULT_PROTO | KSM_ABSENT_NULL_PROTO;
+/// Proved-present inherited key (`PlainHas::Proto`) on a shaped class instance
+/// (`KSM_PURE_SHAPE` left 0 so `GetIndex`/`SetIndex` fast paths skip it for free;
+/// guarded by `fid`, `slot = version_of(cidx)`, `over = class_proto_epoch`,
+/// `epoch = heap.chain_epoch`, and `!proto_of.has(oidx)`).
+pub(crate) const KSM_CLASS_PRESENT: u8 = 32;
+/// Proved-absent key (`PlainHas::ClassAbsent`) on a shaped class instance
+/// (same guard as `KSM_CLASS_PRESENT`).
+pub(crate) const KSM_CLASS_ABSENT: u8 = 64;
+pub(crate) const KSM_CLASS_MASK: u8 = KSM_CLASS_PRESENT | KSM_CLASS_ABSENT;
 
 /// One prediction of `Vm::keyed_slot_memo`: an object of shape `owner`
 /// (or, with `by_object`, the dictionary-mode object `owner`) had the flat
@@ -61,7 +70,9 @@ pub(crate) struct KeyedSlotMemo {
     pub(crate) over: u32,
     pub(crate) by_object: bool,
     pub(crate) flags: u8,
-    pub(crate) _pad: [u8; 10],
+    pub(crate) _pad: u16,
+    pub(crate) fid: u32,
+    pub(crate) epoch: u32,
 }
 
 impl KeyedSlotMemo {
@@ -73,7 +84,9 @@ impl KeyedSlotMemo {
         over: 0,
         by_object: true,
         flags: 0,
-        _pad: [0; 10],
+        _pad: 0,
+        fid: 0,
+        epoch: 0,
     };
 }
 
@@ -421,6 +434,19 @@ impl<'p> Vm<'p> {
                         return Some(true);
                     }
                     return None;
+                } else if (e.flags & KSM_CLASS_MASK != 0)
+                    && mir.fid == e.fid
+                    && mir.fid >= crate::heap::FID_MIRROR_CLASS
+                    && mir.fid != crate::heap::FID_MIRROR_NONE
+                    && self.deferred_ns_state.is_empty()
+                    && self.realm_global_objs.is_empty()
+                    && self.heap.version_of(kidx) == e.kver
+                    && self.heap.version_of(mir.fid & 0x7FFF_FFFF) == e.slot
+                    && self.class_proto_epoch == e.over
+                    && self.heap.chain_epoch == e.epoch
+                    && !self.proto_of.has(oidx)
+                {
+                    return Some(e.flags & KSM_CLASS_PRESENT != 0);
                 }
             } else if mir.shape == crate::shape::DICT {
                 if !crate::heap::fid_mirror_plain(mir.fid) {
@@ -713,7 +739,9 @@ impl<'p> Vm<'p> {
             over,
             by_object,
             flags,
-            _pad: [0; 10],
+            _pad: 0,
+            fid: 0,
+            epoch: 0,
         };
     }
 
@@ -1033,8 +1061,97 @@ impl<'p> Vm<'p> {
             over: self.heap.version_of(oidx),
             by_object,
             flags,
-            _pad: [0; 10],
+            _pad: 0,
+            fid: 0,
+            epoch: 0,
         };
+    }
+
+    /// Record a class-instance `key in obj` outcome (`present = true` for
+    /// inherited class/prototype presence, `false` for proved absence) in
+    /// `keyed_slot_memo`, guarded by `(shape, fid, cidx_ver, class_proto_epoch,
+    /// chain_epoch, !proto_of.has(oidx))`. Leaves `KSM_PURE_SHAPE` clear so
+    /// `GetIndex`/`SetIndex` fast paths skip these entries with zero overhead.
+    #[inline]
+    pub(crate) fn keyed_memo_put_class_has(
+        &mut self,
+        oidx: u32,
+        kidx: u32,
+        hops: &[u32],
+        present: bool,
+    ) {
+        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+        {
+            let _ = (oidx, kidx, hops, present);
+        }
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            if !self.deferred_ns_state.is_empty()
+                || !self.realm_global_objs.is_empty()
+                || !self.ic_obj_ok(oidx)
+                || self.proto_of.has(oidx)
+            {
+                return;
+            }
+            let (shape, cidx) = match self.heap.get(oidx) {
+                HeapObj::Object(m) if !m.is_ctor && m.shape() != crate::shape::DICT => {
+                    let Some(c) = m.class else {
+                        return;
+                    };
+                    (m.shape(), c)
+                }
+                _ => return,
+            };
+            let need_freeze = match self.heap.get(kidx) {
+                HeapObj::Str(js) => {
+                    let kb = js.as_bytes();
+                    if !js.is_wellformed()
+                        || kb.starts_with(b"@@")
+                        || matches!(kb.first(), Some(b'#'))
+                    {
+                        return;
+                    }
+                    !(self.heap.is_atom(kidx) || js.frozen())
+                }
+                _ => return,
+            };
+            if need_freeze {
+                self.heap.freeze_shared_str(kidx);
+            }
+            let fid = crate::heap::FID_MIRROR_CLASS | cidx;
+            let mir = self.heap.hot_mirror_of(oidx);
+            if mir.shape != shape || mir.fid != fid {
+                return;
+            }
+            for &h in hops {
+                self.heap.guard_version(h);
+            }
+            let flags = KSM_IMMUTABLE_KEY
+                | if present {
+                    KSM_CLASS_PRESENT
+                } else {
+                    KSM_CLASS_ABSENT
+                };
+            if self.keyed_slot_memo.is_empty() {
+                self.keyed_slot_memo = vec![KeyedSlotMemo::EMPTY; KEYED_SLOT_MEMO_SLOTS];
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.keyed_slot_memo_raw = self.keyed_slot_memo.as_ptr() as u64;
+                }
+            }
+            self.keyed_slot_memo[keyed_memo_index(shape, kidx)] = KeyedSlotMemo {
+                owner: shape,
+                key: kidx,
+                slot: self.heap.version_of(cidx),
+                kver: self.heap.version_of(kidx),
+                over: self.class_proto_epoch,
+                by_object: false,
+                flags,
+                _pad: 0,
+                fid,
+                epoch: self.heap.chain_epoch,
+            };
+        }
     }
 
     /// `o[k]` where the flat string `key` is not among the plain object
@@ -1707,6 +1824,37 @@ impl<'p> Vm<'p> {
                 return true; // chain bottom: nothing intercepts the add
             }
             let pidx = proto.heap_index();
+            // Fast memo for pristine `%Object.prototype%` whose `[[Prototype]]`
+            // is `null`: when every property on it other than `"__proto__"` is
+            // a writable data property, no non-`__proto__` add on a plain object
+            // can ever be blocked by `Object.prototype`.
+            if pidx == self.obj_proto
+                && self.obj_proto != 0
+                && key != "__proto__"
+                && self.proto_of.get_copied(pidx).is_none()
+            {
+                let ver = self.heap.version_of(pidx);
+                if ver != u32::MAX && self.obj_proto_add_clear_ver.get() == ver {
+                    return true;
+                }
+                if let HeapObj::Object(pm) = self.heap.get(pidx) {
+                    if pm.class.is_none()
+                        && !pm.is_ctor
+                        && !pm.frozen
+                        && pm.slots().all(|s| {
+                            pm.key_at(s) == "__proto__" || {
+                                let a = pm.attr_at(s);
+                                !a.accessor && a.writable
+                            }
+                        })
+                    {
+                        if ver != u32::MAX {
+                            self.obj_proto_add_clear_ver.set(ver);
+                        }
+                        return true;
+                    }
+                }
+            }
             if (pidx == self.global_this && self.global_this != 0)
                 || (!self.module_namespaces.is_empty()
                     && self.module_namespaces.contains_key(&pidx))
@@ -2086,6 +2234,55 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Allocation-free, side-effect-free fast path of [`Self::get_index_concat`].
+    #[inline]
+    pub(crate) fn try_get_index_concat_fast(
+        &mut self,
+        obj: Value,
+        name: u32,
+        key: Value,
+        func_id: u32,
+    ) -> Option<Value> {
+        if key.is_int() && obj.is_heap() {
+            let oidx = obj.heap_index();
+            if !(oidx == self.global_this && self.global_this != 0)
+                && !(!self.module_namespaces.is_empty()
+                    && self.module_namespaces.contains_key(&oidx))
+                && !(!self.deferred_ns_state.is_empty()
+                    && self.deferred_ns_state.contains_key(&oidx))
+                && matches!(self.heap.get(oidx), HeapObj::Object(_))
+            {
+                let prefix = self.func(func_id as usize).string_constants[name as usize].as_str();
+                let mut stack_buf = [0u8; 64];
+                if let Some(full) = crate::vm::coerce::format_concat_key_stack(&mut stack_buf, prefix, key.as_int()) {
+                    return match self.heap.get(oidx) {
+                        HeapObj::Object(m) => match m.pos(full) {
+                            Some(i) if !m.attr_at(i).accessor && !m.val_at(i).is_uninitialized() => {
+                                Some(m.val_at(i))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                }
+                let mut scratch = std::mem::take(&mut self.idx_key_scratch);
+                self.build_concat_key(&mut scratch, name, key.as_int(), func_id);
+                let hit = match self.heap.get(oidx) {
+                    HeapObj::Object(m) => match m.pos(&scratch) {
+                        Some(i) if !m.attr_at(i).accessor && !m.val_at(i).is_uninitialized() => {
+                            Some(m.val_at(i))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.idx_key_scratch = scratch;
+                return hit;
+            }
+        }
+        None
+    }
+
     /// `dst = obj[<string-const `name`> + key]` — the `GetIndexConcat` op. When
     /// `key` is an int and `obj` is a plain object with an own non-accessor data
     /// slot for `"<prefix><int>"`, the key is assembled into the reusable scratch
@@ -2100,31 +2297,8 @@ impl<'p> Vm<'p> {
         key: Value,
         func_id: u32,
     ) -> Result<Value, Thrown> {
-        if key.is_int() && obj.is_heap() {
-            let oidx = obj.heap_index();
-            if !(oidx == self.global_this && self.global_this != 0)
-                && !(!self.module_namespaces.is_empty()
-                    && self.module_namespaces.contains_key(&oidx))
-                && !(!self.deferred_ns_state.is_empty()
-                    && self.deferred_ns_state.contains_key(&oidx))
-                && matches!(self.heap.get(oidx), HeapObj::Object(_))
-            {
-                let mut scratch = std::mem::take(&mut self.idx_key_scratch);
-                self.build_concat_key(&mut scratch, name, key.as_int(), func_id);
-                let hit = match self.heap.get(oidx) {
-                    HeapObj::Object(m) => match m.pos(&scratch) {
-                        Some(i) if !m.attr_at(i).accessor && !m.val_at(i).is_uninitialized() => {
-                            Some(m.val_at(i))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                self.idx_key_scratch = scratch;
-                if let Some(v) = hit {
-                    return Ok(v);
-                }
-            }
+        if let Some(v) = self.try_get_index_concat_fast(obj, name, key, func_id) {
+            return Ok(v);
         }
         // SLOW PATH: materialise the key exactly as `+` would and run the ordinary
         // computed read (proto chain, accessors, arrays, typed arrays, …).
@@ -2218,6 +2392,39 @@ impl<'p> Vm<'p> {
         ConcatSetFast::Slow
     }
 
+    /// Side-effect-free fast path of [`Self::set_index_concat`]: runs no user
+    /// code and allocates no `HeapObj`.
+    #[inline]
+    pub(crate) fn try_set_index_concat_fast(
+        &mut self,
+        obj: Value,
+        name: u32,
+        key: Value,
+        val: Value,
+        func_id: u32,
+    ) -> bool {
+        let _data = crate::shape::data_keys();
+        if key.is_int() && obj.is_heap() {
+            let prefix = self.func(func_id as usize).string_constants[name as usize].as_str();
+            let mut stack_buf = [0u8; 64];
+            if let Some(full) = crate::vm::coerce::format_concat_key_stack(&mut stack_buf, prefix, key.as_int()) {
+                return !matches!(
+                    self.try_set_index_concat_prebuilt(obj, full, val, true),
+                    ConcatSetFast::Slow
+                );
+            }
+            let mut scratch = std::mem::take(&mut self.idx_key_scratch);
+            self.build_concat_key(&mut scratch, name, key.as_int(), func_id);
+            let fast = !matches!(
+                self.try_set_index_concat_prebuilt(obj, &scratch, val, true),
+                ConcatSetFast::Slow
+            );
+            self.idx_key_scratch = scratch;
+            return fast;
+        }
+        false
+    }
+
     /// `obj[<string-const `name`> + key] = val` — the `SetIndexConcat` op; the
     /// `set_index` twin of `get_index_concat`. The fast path handles an own
     /// writable-data overwrite and a proven-clean new-key append without ever
@@ -2233,19 +2440,8 @@ impl<'p> Vm<'p> {
         strict: bool,
         func_id: u32,
     ) -> Result<(), Thrown> {
-        // A computed key that appends is data (`shape::data_keys`).
-        let _data = crate::shape::data_keys();
-        if key.is_int() && obj.is_heap() {
-            let mut scratch = std::mem::take(&mut self.idx_key_scratch);
-            self.build_concat_key(&mut scratch, name, key.as_int(), func_id);
-            if !matches!(
-                self.try_set_index_concat_prebuilt(obj, &scratch, val, true),
-                ConcatSetFast::Slow
-            ) {
-                self.idx_key_scratch = scratch;
-                return Ok(());
-            }
-            self.idx_key_scratch = scratch;
+        if self.try_set_index_concat_fast(obj, name, key, val, func_id) {
+            return Ok(());
         }
         // SLOW PATH: materialise + ordinary computed write.
         let full = self.concat_key_value(name, key, func_id)?;
@@ -2274,6 +2470,17 @@ impl<'p> Vm<'p> {
                     && self.deferred_ns_state.contains_key(&oidx))
                 && matches!(self.heap.get(oidx), HeapObj::Object(_))
             {
+                let prefix = self.func(func_id as usize).string_constants[name as usize].as_str();
+                let mut stack_buf = [0u8; 64];
+                if let Some(full) = crate::vm::coerce::format_concat_key_stack(&mut stack_buf, prefix, key.as_int()) {
+                    let r = self.delete_property(obj, full);
+                    return match r {
+                        Ok(v) if strict && v == Value::bool(false) => Err(Thrown(format!(
+                            "TypeError: Cannot delete property '{full}'"
+                        ))),
+                        other => other,
+                    };
+                }
                 let mut scratch = std::mem::take(&mut self.idx_key_scratch);
                 self.build_concat_key(&mut scratch, name, key.as_int(), func_id);
                 let r = self.delete_property(obj, &scratch);

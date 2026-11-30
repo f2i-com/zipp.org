@@ -11,8 +11,11 @@
 //! - `__zipp_py_zlib(2, items, start)` -> IEEE CRC-32 (unsigned u32 as f64)
 //! - `__zipp_py_zlib(3, items, start)` -> Adler-32 (unsigned u32 as f64)
 
+#[cfg(feature = "python")]
 use crate::heap::HeapObj;
+#[cfg(feature = "python")]
 use crate::value::Value;
+#[cfg(feature = "python")]
 use crate::vm::{Thrown, Vm};
 
 /// Hard ceiling for decompressed output when no smaller `max_length` is given,
@@ -1244,6 +1247,7 @@ pub(crate) fn decompress_framed(
 
 // ── VM entry point ───────────────────────────────────────────────────────────
 
+#[cfg(feature = "python")]
 impl<'p> Vm<'p> {
     fn py_zlib_read_bytes(&self, v: Value) -> Result<Vec<u8>, Thrown> {
         if !v.is_heap() {

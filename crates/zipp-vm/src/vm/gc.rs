@@ -397,7 +397,7 @@ impl Vm<'_> {
     /// Whether a collection may run once the next safe point is reached: setup
     /// has pinned the built-ins (`gc_floor`) and no native scope holds the
     /// collector off (`gc_lock`). The same test `maybe_gc` applies.
-    #[cfg(feature = "instrument")]
+    #[cfg(any(feature = "instrument", test))]
     pub(crate) fn gc_can_run_now(&self) -> bool {
         #[cfg(feature = "safe-sandbox")]
         let unlocked = self.gc_lock.get() == 0;
@@ -409,10 +409,17 @@ impl Vm<'_> {
     /// Run a MAJOR collection now. Only for callers at a safe point with no
     /// frame running, such as an embedder re-arming the heap ceiling between
     /// entries (`ScriptState::set_heap_limit`).
-    #[cfg(feature = "instrument")]
+    #[cfg(any(feature = "instrument", test))]
     pub(crate) fn collect_major_now(&mut self) {
         if self.frames.is_empty() && self.gc_can_run_now() {
             self.heap.request_major();
+            self.gc();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_minor_now(&mut self) {
+        if self.frames.is_empty() && self.gc_can_run_now() {
             self.gc();
         }
     }
@@ -656,6 +663,11 @@ impl Vm<'_> {
                     }
                 }
             }
+            #[inline(always)]
+            fn is_marked(&self, k: u32) -> bool {
+                let i = k as usize;
+                i < self.n && self.marks[i]
+            }
         }
         let heap = &self.heap;
         macro_rules! root_val_hot {
@@ -707,6 +719,24 @@ impl Vm<'_> {
         for &v in &self.host_result_roots {
             root_val!(v);
         }
+        // Rooted per-VM native plugin state (registered via `vm_plugin_state_set_rooted`).
+        #[cfg(feature = "plugin-host")]
+        if !self.plugin_states.is_empty() {
+            extern "C" fn mark_plugin_val(
+                ctx: *mut core::ffi::c_void,
+                val: zipp_plugin_api::ZippVal,
+            ) {
+                // SAFETY: `ctx` points to `rm: RootMark` on the current stack frame.
+                let rm = unsafe { &mut *(ctx as *mut RootMark<'_>) };
+                rm.val(Value::from_bits(val));
+            }
+            let ctx_ptr = (&mut rm as *mut RootMark<'_>).cast::<core::ffi::c_void>();
+            for entry in self.plugin_states.values() {
+                if let Some(trace_fn) = entry.trace_fn {
+                    trace_fn(entry.ptr, mark_plugin_val, ctx_ptr);
+                }
+            }
+        }
         // The hidden RegExp a literal's fused `test` runs on.
         if self.regexp_vehicle != 0 {
             root_idx!(self.regexp_vehicle);
@@ -717,6 +747,13 @@ impl Vm<'_> {
             root_val!(self.node_tick_hook);
             root_val!(self.node_host);
             root_val!(self.node_cjs);
+        }
+        #[cfg(feature = "php")]
+        {
+            root_val!(self.php_empty_cow_arr);
+            if let Some(pf) = &self.php_fast {
+                pf.roots(&mut |v| root_val!(v));
+            }
         }
         // WebAssembly: the namespace, its members, the JavaScript functions
         // instances import, and the buffers handed out over memories.
@@ -951,14 +988,20 @@ impl Vm<'_> {
                 root_idx!(f.eval_scope);
             }
         }
-        // Eval scopes stamped on closures (created in frames that had one).
-        for &s in self.closure_eval_scope.values() {
-            root_idx!(s);
-        }
-        // An EvalScope's enclosing EvalScope: still reachable through the chain
-        // walk (`frame_eval_scope_chain`), so it has to be rooted from the child.
-        for &s in self.eval_scope_parent.values() {
-            root_idx!(s);
+        // Eval scopes stamped on closures and enclosing EvalScopes are directed
+        // edges traced from their reachable holder in `trace_edges`. On a minor
+        // GC, only old/already-marked holders need to root their young target.
+        if minor {
+            for (&k, &s) in self.closure_eval_scope.iter() {
+                if rm.is_marked(k) {
+                    root_idx!(s);
+                }
+            }
+            for (&k, &s) in self.eval_scope_parent.iter() {
+                if rm.is_marked(k) {
+                    root_idx!(s);
+                }
+            }
         }
         // Realm registry ($262.createRealm): keep every realm constructor /
         // prototype / object reachable so the `obj_realm` and `realms` heap-index
@@ -1020,24 +1063,28 @@ impl Vm<'_> {
         for &i in &self.regexp_protocol_intrinsics {
             root_idx!(i);
         }
-        // Side tables: their VALUES are roots (an entry keyed by a live object
-        // must keep its payload alive). Over-approximate by rooting all values;
-        // entries whose KEY is dead are pruned after the sweep.
+        // Side tables represent directed edges from the keyed holder and are
+        // traced conditionally in `trace_edges` when their holder is reachable,
+        // so dead cycles (e.g. DOM Element <-> NodeList/DOMTokenList via
+        // `arr_props` or `#private` via `private_fields`) are collected instead
+        // of leaking forever.
         //
-        // A minor roots only the prototypes stored since the last root walk:
-        // every earlier one was rooted by that walk and is old now, and old
-        // slots arrive pre-marked. The table holds an entry for every
-        // `new F()` and `Object.create` object, so walking it was O(heap) per
-        // minor: Babel's reached 170k entries, walked at each of 370 minors.
-        match self.proto_of.fresh() {
-            Some(fresh) if minor => {
-                for &i in fresh {
-                    root_idx!(i);
+        // On a minor GC, old holders are already pre-marked in `marks` and will
+        // not be popped from the trace stack, so we root only old/already-marked
+        // holders' newly written edges as a remembered set.
+        if minor {
+            match self.proto_of.fresh() {
+                Some(fresh) => {
+                    for &i in fresh {
+                        root_idx!(i);
+                    }
                 }
-            }
-            _ => {
-                for v in self.proto_of.values() {
-                    root_val!(*v);
+                None => {
+                    for (k, v) in self.proto_of.iter_live() {
+                        if rm.is_marked(k) {
+                            root_val!(v);
+                        }
+                    }
                 }
             }
         }
@@ -1051,26 +1098,11 @@ impl Vm<'_> {
         for v in self.pending_ctor_proto.values() {
             root_val!(*v);
         }
-        // Private field values: an entry keyed by a live instance must keep its
-        // payload alive (over-approximate; dead-instance entries pruned below).
-        // A minor needs only the young ones, and every private write of a young
-        // value recorded it in the value-grain remembered set the minor marks
-        // (`Heap::record_young_value`); the rest are old and pre-marked. The
-        // walk of every live instance's fields at every minor was 9% of a
-        // class-heavy program.
-        if !minor {
-            for m in self.private_fields.values() {
-                for &(_, _, v) in m {
-                    root_val!(v);
-                }
-            }
-        }
+        // Private field values: on a minor GC every old->young private write is
+        // in `Heap::value_remset`; on a major GC `trace_edges` traces them from
+        // reachable instances.
         if minor {
             for &p in &self.prototypes_fresh {
-                root_idx!(p);
-            }
-        } else {
-            for &p in self.prototypes.values() {
                 root_idx!(p);
             }
         }
@@ -1092,61 +1124,70 @@ impl Vm<'_> {
                 root_val!(e);
             }
         }
-        // A minor roots only the maps written since the last root walk
-        // (`PropsTable`): every value stored before it was rooted by that
-        // walk and is old now. The tables keep an entry for every old holder
-        // until a major prunes them, and walking them all was O(arrays with
-        // a property of their own) at every minor: 6% of a run that builds
-        // DOM documents, whose node lists are such arrays.
-        macro_rules! root_props {
-            ($m:expr) => {{
-                let m = $m;
-                for &v in m.vals_slice() {
-                    root_val!(v);
-                }
-                if m.may_deviate_attrs() {
-                    for a in m.attrs_iter() {
-                        root_val!(a.setter);
+        // On a minor GC, root only `touched` entries whose holder is already
+        // marked (old or rooted); unreachable young holders (e.g. dead DOM
+        // NodeLists/DOMTokenLists) must not root and prematurely promote their
+        // referents, while live young holders are traced by `trace_edges`.
+        // On a major GC, `trace_edges` visits `fn_props` / `arr_props` solely
+        // from reachable holders.
+        if minor {
+            macro_rules! root_props {
+                ($m:expr) => {{
+                    let m = $m;
+                    for &v in m.vals_slice() {
+                        root_val!(v);
                     }
-                }
-            }};
-        }
-        for table in [&self.fn_props, &self.arr_props] {
-            match table.touched() {
-                Some(holders) if minor && props_touched_enabled() => {
-                    for k in holders {
-                        if let Some(m) = table.get(k) {
-                            root_props!(m);
+                    if m.may_deviate_attrs() {
+                        for a in m.attrs_iter() {
+                            root_val!(a.setter);
                         }
                     }
-                }
-                _ => {
-                    for m in table.values() {
-                        root_props!(m);
+                }};
+            }
+            for table in [&self.fn_props, &self.arr_props] {
+                match table.touched() {
+                    Some(holders) if props_touched_enabled() => {
+                        for &k in holders {
+                            if rm.is_marked(k) {
+                                if let Some(m) = table.get(&k) {
+                                    root_props!(m);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for (k, m) in table.iter() {
+                            if rm.is_marked(k) {
+                                root_props!(m);
+                            }
+                        }
                     }
                 }
             }
         }
         self.fn_props.clear_touched();
         self.arr_props.clear_touched();
-        // A pristine RegExp match result keeps the values of its standard
-        // named properties here rather than in an ObjMap. Entries are immutable
-        // once inserted (mutation moves them into `arr_props`), so on a minor GC
-        // only entries inserted since the last collection can hold young values.
-        match self.regexp_result_props.fresh_keys() {
-            Some(keys) if minor => {
-                for &k in keys {
-                    if let Some(props) = self.regexp_result_props.get(&k) {
-                        for &v in &props.values {
-                            root_val!(v);
+        // Pristine RegExp match results: same holder-directed rule.
+        if minor {
+            match self.regexp_result_props.fresh_keys() {
+                Some(keys) => {
+                    for &k in keys {
+                        if rm.is_marked(k) {
+                            if let Some(props) = self.regexp_result_props.get(&k) {
+                                for &v in &props.values {
+                                    root_val!(v);
+                                }
+                            }
                         }
                     }
                 }
-            }
-            _ => {
-                for props in self.regexp_result_props.values() {
-                    for &v in &props.values {
-                        root_val!(v);
+                None => {
+                    for (k, props) in self.regexp_result_props.iter() {
+                        if rm.is_marked(k) {
+                            for &v in &props.values {
+                                root_val!(v);
+                            }
+                        }
                     }
                 }
             }
@@ -1537,6 +1578,12 @@ impl Vm<'_> {
         let (rem_len, scan_len) = self.heap.prepare_dirty_for_trace();
         let dirty_count = rem_len + scan_len;
         for i in 0..rem_len {
+            if i + 8 < rem_len {
+                self.heap.prefetch_slot(self.heap.remset()[i + 8]);
+            }
+            if i + 4 < rem_len {
+                self.heap.prefetch_payload(self.heap.remset()[i + 4]);
+            }
             let h = self.heap.remset()[i];
             self.trace_edges(h, &mut marks, &mut stack, n);
         }
@@ -1745,6 +1792,11 @@ impl Vm<'_> {
         }
         prune_both!(self.private_fields);
         prune_both!(self.dispose_stacks);
+        // A derived Error or AsyncDisposableStack is an ordinary class
+        // instance whose empty slab can be recycled by ready_reset.
+        prune_both!(self.error_data);
+        prune_both!(self.error_stacks);
+        prune_both!(self.async_stacks);
         // Cell and closure side tables (needed for recycled ready cells/closures).
         prune_both!(self.fn_name_cells);
         prune_both!(self.const_cells);
@@ -1786,16 +1838,17 @@ impl Vm<'_> {
         prune_both!(self.gen_callee);
         prune_both!(self.closure_home);
         prune_both!(self.closure_new_target);
+        // Array side tables (needed for recycled `ready_arrays` slots).
+        prune_both!(self.arr_props);
+        prune_both!(self.regexp_result_props);
+        prune_both!(self.array_length_nonwritable);
+        prune_both!(self.array_js_len);
+        prune_both!(self.arguments_objs);
 
         if freed.is_empty() {
-            self.regexp_result_props.clear_fresh_keys();
             return;
         }
-        // Remaining tables cannot hold recycled `ready` objects, cells, or closures.
-        prune_freed_only!(self.arr_props);
-        prune_freed_only!(self.regexp_result_props);
-        prune_freed_only!(self.array_length_nonwritable);
-        prune_freed_only!(self.array_js_len);
+        // Remaining tables cannot hold recycled `ready` objects, cells, closures, or arrays.
         prune_freed_only!(self.ab_max);
         prune_freed_only!(self.ta_tracking);
         prune_freed_only!(self.dv_tracking);
@@ -1805,12 +1858,9 @@ impl Vm<'_> {
         prune_freed_only!(self.shared_buffers);
         prune_freed_only!(self.immutable_buffers);
         prune_freed_only!(self.pinned_buffers);
-        prune_freed_only!(self.error_data);
-        prune_freed_only!(self.error_stacks);
         if !self.notified_rejections.is_empty() {
             self.notified_rejections.retain(|&k| live_bits[k as usize]);
         }
-        prune_freed_only!(self.arguments_objs);
         if !self.gen_args_obj.is_empty() {
             self.gen_args_obj
                 .retain(|&k, &mut v| live_bits[k as usize] && live_bits[v as usize]);
@@ -1819,7 +1869,6 @@ impl Vm<'_> {
         prune_freed_only!(self.module_namespaces);
         prune_freed_only!(self.regexp_exact_source);
         prune_freed_only!(self.collection_index);
-        prune_freed_only!(self.async_stacks);
         prune_freed_only!(self.shadow_realms);
         prune_freed_only!(self.realm_globals);
         prune_freed_only!(self.weak_containers);
@@ -2345,11 +2394,15 @@ impl Vm<'_> {
     /// them in cache: on a large heap each object's slot, map and values were
     /// a dependent miss apiece, and the mark ran at 34 ns an object.
     fn drain_mark_stack(&self, marks: &mut [bool], stack: &mut Vec<u32>, n: usize) {
-        const DEPTH: usize = 8;
-        const HALF: usize = DEPTH / 2;
+        const DEPTH: usize = 12;
+        const STAGE2: usize = 4;
+        const STAGE3: usize = 8;
         let mut ring = [0u32; DEPTH];
         // `ring[(next - len + k) % DEPTH]` for k < len holds the queued
-        // indices, oldest first.
+        // indices, oldest first. Three-stage prefetch pipeline:
+        //   entry:   `Heap::objs[idx]`
+        //   +4:      `Box<ObjMap>` (both cache lines) or `Array` backing
+        //   +8:      `ObjMap::vals_slice()` (ValSlab cell / Vec)
         let mut next = 0usize;
         let mut len = 0usize;
         loop {
@@ -2359,8 +2412,11 @@ impl Vm<'_> {
                 ring[next % DEPTH] = i;
                 next += 1;
                 len += 1;
-                if len > HALF {
-                    self.heap.prefetch_payload(ring[(next - HALF - 1) % DEPTH]);
+                if len > STAGE2 {
+                    self.heap.prefetch_payload(ring[(next - STAGE2 - 1) % DEPTH]);
+                }
+                if len > STAGE3 {
+                    self.heap.prefetch_objmap_vals(ring[(next - STAGE3 - 1) % DEPTH]);
                 }
             }
             if len == 0 {
@@ -2648,10 +2704,102 @@ impl Vm<'_> {
             }
         }
 
-        // These side tables represent internal fields of the keyed function.
-        // Trace them only when that function is itself reachable. Rooting every
-        // value from `mark_roots` makes a dead object-literal method cycle
-        // immortal: home -> method (own property), method -> home (this table).
+        // Directed side-table edges traced conditionally from reachable holders.
+        let obj = self.heap.get(idx);
+        match obj {
+            HeapObj::Object(_) => {}
+            HeapObj::Array(_) => {
+                if !self.arr_props.is_empty() {
+                    if let Some(m) = self.arr_props.get(&idx) {
+                        m_objmap!(m);
+                    }
+                }
+                if !self.regexp_result_props.is_empty() {
+                    if let Some(props) = self.regexp_result_props.get(&idx) {
+                        for &v in &props.values {
+                            m_val!(v);
+                        }
+                    }
+                }
+            }
+            HeapObj::Func(_)
+            | HeapObj::Closure { .. }
+            | HeapObj::Native(_)
+            | HeapObj::NativeClosure { .. }
+            | HeapObj::Bound { .. }
+            | HeapObj::Wrapped { .. } => {
+                if !self.fn_props.is_empty() {
+                    if let Some(m) = self.fn_props.get(&idx) {
+                        m_objmap!(m);
+                    }
+                }
+                if !self.prototypes.is_empty() {
+                    if let Some(&p) = self.prototypes.get(&idx) {
+                        m_idx!(p);
+                    }
+                }
+                if !self.closure_eval_scope.is_empty() {
+                    if let Some(&s) = self.closure_eval_scope.get(&idx) {
+                        m_idx!(s);
+                    }
+                }
+            }
+            HeapObj::Class(_) => {
+                if !self.fn_props.is_empty() {
+                    if let Some(m) = self.fn_props.get(&idx) {
+                        m_objmap!(m);
+                    }
+                }
+                if !self.prototypes.is_empty() {
+                    if let Some(&p) = self.prototypes.get(&idx) {
+                        m_idx!(p);
+                    }
+                }
+            }
+            HeapObj::EvalScope(_) => {
+                if !self.eval_scope_parent.is_empty() {
+                    if let Some(&s) = self.eval_scope_parent.get(&idx) {
+                        m_idx!(s);
+                    }
+                }
+            }
+            HeapObj::Generator(_) | HeapObj::AsyncGenerator(_) | HeapObj::AsyncState(_) => {
+                if !self.arr_props.is_empty() {
+                    if let Some(m) = self.arr_props.get(&idx) {
+                        m_objmap!(m);
+                    }
+                }
+                if !self.closure_eval_scope.is_empty() {
+                    if let Some(&s) = self.closure_eval_scope.get(&idx) {
+                        m_idx!(s);
+                    }
+                }
+            }
+            HeapObj::Str(_)
+            | HeapObj::Cons { .. }
+            | HeapObj::Cell
+            | HeapObj::BigInt(_)
+            | HeapObj::BigIntBig(_) => {}
+            _ => {
+                if !self.arr_props.is_empty() {
+                    if let Some(m) = self.arr_props.get(&idx) {
+                        m_objmap!(m);
+                    }
+                }
+            }
+        }
+        if !self.proto_of.is_empty() {
+            if let Some(&proto) = self.proto_of.get(&idx) {
+                m_val!(proto);
+            }
+        }
+        if !self.private_fields.is_empty() {
+            if let Some(fields) = self.private_fields.get(&idx) {
+                for &(_, _, v) in fields {
+                    m_val!(v);
+                }
+            }
+        }
         if !self.closure_home.is_empty() {
             if let Some(&home) = self.closure_home.get(&idx) {
                 m_val!(home);

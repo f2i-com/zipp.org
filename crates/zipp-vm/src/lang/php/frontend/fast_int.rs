@@ -37,7 +37,7 @@
 use super::emitter::{FuncSink, MAX_INSTRUCTIONS, R};
 use super::resolve::NsResolver;
 use super::symtable::{is_superglobal, FnScopeInfo};
-use crate::bytecode::{Instr, Reg};
+use crate::bytecode::{BitwiseOp, Instr, Reg};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use zipp_phpparse::ast::*;
@@ -73,11 +73,18 @@ enum MapKeyKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum MapValKind {
+    Int,
+    AnyScalar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ValKind {
     Int,
     Bool,
+    Null,
     AsciiStr { non_int_key: bool, non_empty: bool },
-    LocalMap(MapKeyKind),
+    LocalMap(MapKeyKind, MapValKind),
     LocalObj,
 }
 
@@ -86,6 +93,7 @@ impl ValKind {
         match (self, other) {
             (ValKind::Int, ValKind::Int) => Some(ValKind::Int),
             (ValKind::Bool, ValKind::Bool) => Some(ValKind::Bool),
+            (ValKind::Null, ValKind::Null) => Some(ValKind::Null),
             (
                 ValKind::AsciiStr {
                     non_int_key: n1,
@@ -99,11 +107,19 @@ impl ValKind {
                 non_int_key: n1 && n2,
                 non_empty: e1 && e2,
             }),
-            (ValKind::LocalMap(a), ValKind::LocalMap(b)) => match (a, b) {
-                (MapKeyKind::Unknown, x) | (x, MapKeyKind::Unknown) => Some(ValKind::LocalMap(x)),
-                (x, y) if x == y => Some(ValKind::LocalMap(x)),
-                _ => None,
-            },
+            (ValKind::LocalMap(a, va), ValKind::LocalMap(b, vb)) => {
+                let k = match (a, b) {
+                    (MapKeyKind::Unknown, x) | (x, MapKeyKind::Unknown) => x,
+                    (x, y) if x == y => x,
+                    _ => return None,
+                };
+                let v = if va == MapValKind::Int && vb == MapValKind::Int {
+                    MapValKind::Int
+                } else {
+                    MapValKind::AnyScalar
+                };
+                Some(ValKind::LocalMap(k, v))
+            }
             (ValKind::LocalObj, ValKind::LocalObj) => Some(ValKind::LocalObj),
             _ => None,
         }
@@ -345,6 +361,70 @@ impl FastIntBuilder {
         self.bails.push(j2);
         self.next_reg = saved;
         Ok(())
+    }
+
+    /// Emit `if (!(-2147483648 <= reg && reg <= 2147483647)) return undefined;`
+    /// Guarantees JS 32-bit bitwise ops match PHP 64-bit integer semantics bit-for-bit.
+    fn emit_i32_guard(&mut self, reg: Reg) -> R<()> {
+        if self.use_i32_bound {
+            return Ok(());
+        }
+        let saved = self.next_reg;
+        let lo = self.load_f64(-2147483648.0)?;
+        let j1 = self.emit(Instr::JumpIfNotLe {
+            a: lo,
+            b: reg,
+            target: 0,
+        })?;
+        self.bails.push(j1);
+        let hi = self.load_f64(2147483647.0)?;
+        let j2 = self.emit(Instr::JumpIfNotLe {
+            a: reg,
+            b: hi,
+            target: 0,
+        })?;
+        self.bails.push(j2);
+        self.next_reg = saved;
+        Ok(())
+    }
+
+    /// Emit `if (!(lo_val <= reg && reg <= hi_val)) return undefined;`
+    fn emit_const_range_guard(&mut self, reg: Reg, lo_val: i32, hi_val: i32) -> R<()> {
+        let saved = self.next_reg;
+        let lo = self.alloc()?;
+        self.emit(Instr::LoadInt { dst: lo, val: lo_val })?;
+        let j1 = self.emit(Instr::JumpIfNotLe {
+            a: lo,
+            b: reg,
+            target: 0,
+        })?;
+        self.bails.push(j1);
+        let hi = self.alloc()?;
+        self.emit(Instr::LoadInt { dst: hi, val: hi_val })?;
+        let j2 = self.emit(Instr::JumpIfNotLe {
+            a: reg,
+            b: hi,
+            target: 0,
+        })?;
+        self.bails.push(j2);
+        self.next_reg = saved;
+        Ok(())
+    }
+
+    /// Prove `reg` is a finite JS Number in `[-bound, +bound]` (rejects strings, bools,
+    /// null, undefined, and NaN using only Tier-C admitted opcodes!).
+    fn emit_number_int_guard(&mut self, reg: Reg) -> R<()> {
+        let saved = self.next_reg;
+        let z = self.alloc()?;
+        self.emit(Instr::LoadInt { dst: z, val: 0 })?;
+        let sum = self.alloc()?;
+        self.emit(Instr::Add { dst: sum, a: reg, b: z })?;
+        let ok = self.alloc()?;
+        self.emit(Instr::Eq { dst: ok, a: sum, b: reg })?;
+        let j = self.emit(Instr::JumpIfFalse { cond: ok, target: 0 })?;
+        self.bails.push(j);
+        self.next_reg = saved;
+        self.emit_range_guard(reg)
     }
 
     fn record_var_kind(&mut self, name: &str, kind: ValKind) -> bool {
@@ -624,7 +704,7 @@ impl FastIntBuilder {
                 if !self.assigned.contains(mname) || self.iterated_maps.contains(mname) {
                     return Ok(false);
                 }
-                let Some(ValKind::LocalMap(mkk)) = self.var_kinds.get(mname).copied() else {
+                let Some(ValKind::LocalMap(mkk, MapValKind::Int)) = self.var_kinds.get(mname).copied() else {
                     return Ok(false);
                 };
                 if mkk == MapKeyKind::Unknown {
@@ -850,9 +930,12 @@ impl FastIntBuilder {
                 return Ok(Some(j));
             }
         }
-        let Some((c, _)) = self.emit_expr(cond)? else {
+        let Some((c, ck)) = self.emit_expr(cond)? else {
             return Ok(None);
         };
+        if !matches!(ck, ValKind::Int | ValKind::Bool | ValKind::Null) {
+            return Ok(None);
+        }
         let j = self.emit(Instr::JumpIfFalse { cond: c, target: 0 })?;
         Ok(Some(j))
     }
@@ -889,6 +972,22 @@ impl FastIntBuilder {
 
     fn emit_expr(&mut self, expr: &Expr) -> R<Option<(Reg, ValKind)>> {
         match &expr.kind {
+            ExprKind::Null => {
+                if self.use_i32_bound {
+                    return Ok(None);
+                }
+                let dst = self.alloc()?;
+                self.emit(Instr::LoadNull { dst })?;
+                Ok(Some((dst, ValKind::Null)))
+            }
+            ExprKind::Bool(b) => {
+                if self.use_i32_bound {
+                    return Ok(None);
+                }
+                let dst = self.alloc()?;
+                self.emit(Instr::LoadBool { dst, val: *b })?;
+                Ok(Some((dst, ValKind::Bool)))
+            }
             ExprKind::Int(v) => {
                 let bound = if self.use_i32_bound {
                     TIER_A_BOUND
@@ -1068,7 +1167,7 @@ impl FastIntBuilder {
                 };
                 // Never allow `LocalMap` or `LocalObj` to be loaded as a generic value
                 // (prevents aliasing/escaping).
-                if matches!(kind, ValKind::LocalMap(_) | ValKind::LocalObj) {
+                if matches!(kind, ValKind::LocalMap(_, _) | ValKind::LocalObj) {
                     return Ok(None);
                 }
                 Ok(Some((reg, kind)))
@@ -1105,7 +1204,7 @@ impl FastIntBuilder {
                 if !self.assigned.contains(mname) {
                     return Ok(None);
                 }
-                let Some(ValKind::LocalMap(mkk)) = self.var_kinds.get(mname).copied() else {
+                let Some(ValKind::LocalMap(mkk, mvk)) = self.var_kinds.get(mname).copied() else {
                     return Ok(None);
                 };
                 if mkk == MapKeyKind::Unknown {
@@ -1146,8 +1245,12 @@ impl FastIntBuilder {
                     argc: 1,
                     name: get_atom,
                 })?;
-                // Catches `undefined` on missing key -> transparent fallback to exact PHP Warning + null!
-                self.emit_range_guard(dst)?;
+                // Catches `undefined` / non-int / out-of-range -> transparent exact PHP fallback!
+                if mvk == MapValKind::AnyScalar {
+                    self.emit_number_int_guard(dst)?;
+                } else {
+                    self.emit_range_guard(dst)?;
+                }
                 Ok(Some((dst, ValKind::Int)))
             }
             ExprKind::Unary { op, expr: inner } => match op {
@@ -1166,6 +1269,18 @@ impl FastIntBuilder {
                     let dst = self.alloc()?;
                     self.emit(Instr::Sub { dst, a: z, b: r })?;
                     self.emit_range_guard(dst)?;
+                    Ok(Some((dst, ValKind::Int)))
+                }
+                UnaryOp::BitNot => {
+                    let Some((r, ValKind::Int)) = self.emit_expr(inner)? else {
+                        return Ok(None);
+                    };
+                    self.emit_i32_guard(r)?;
+                    let dst = self.alloc()?;
+                    self.emit(Instr::BitNot { dst, a: r })?;
+                    if self.use_i32_bound {
+                        self.emit_range_guard(dst)?;
+                    }
                     Ok(Some((dst, ValKind::Int)))
                 }
                 UnaryOp::Not => {
@@ -1265,7 +1380,7 @@ impl FastIntBuilder {
                     if !self.assigned.contains(mname) || self.iterated_maps.contains(mname) {
                         return Ok(None);
                     }
-                    let Some(ValKind::LocalMap(mkk)) = self.var_kinds.get(mname).copied() else {
+                    let Some(ValKind::LocalMap(mkk, mvk)) = self.var_kinds.get(mname).copied() else {
                         return Ok(None);
                     };
                     let Some(&mreg) = self.locals.get(mname) else {
@@ -1284,11 +1399,18 @@ impl FastIntBuilder {
                         (MapKeyKind::Unknown | MapKeyKind::Int, ValKind::Int) => MapKeyKind::Int,
                         _ => return Ok(None),
                     };
-                    self.var_kinds
-                        .insert(mname.clone(), ValKind::LocalMap(new_mkk));
-                    let Some((vr, ValKind::Int)) = self.emit_expr(value)? else {
+                    let Some((vr, vk)) = self.emit_expr(value)? else {
                         return Ok(None);
                     };
+                    let new_mvk = match (mvk, vk) {
+                        (MapValKind::Int, ValKind::Int) => MapValKind::Int,
+                        (MapValKind::AnyScalar, ValKind::Int | ValKind::Bool | ValKind::Null | ValKind::AsciiStr { .. }) => {
+                            MapValKind::AnyScalar
+                        }
+                        _ => return Ok(None),
+                    };
+                    self.var_kinds
+                        .insert(mname.clone(), ValKind::LocalMap(new_mkk, new_mvk));
                     let set_atom = self.string_index("set");
                     let callee = if let Some((set_reg, _)) = self.map_method_regs {
                         set_reg
@@ -1319,7 +1441,7 @@ impl FastIntBuilder {
                         argc: 2,
                         name: set_atom,
                     })?;
-                    return Ok(Some((vr, ValKind::Int)));
+                    return Ok(Some((vr, vk)));
                 }
 
                 // Case 2: `$this->prop = / += / -= / *= expr` or `$localObj->prop = / += ...`
@@ -1388,15 +1510,17 @@ impl FastIntBuilder {
                 };
                 match op {
                     AssignOp::Assign => {
-                        // `$map = []`
+                        // `$map = []` or populated non-escaping local array literal `[k => v, ...]` / `[v0, v1, ...]`
                         if let ExprKind::Array(items) = &value.kind {
-                            if !items.is_empty()
-                                || self.use_i32_bound
+                            if self.use_i32_bound
                                 || self.iterated_maps.contains(name)
+                                || items.iter().any(|it| it.unpack || it.by_ref)
                             {
                                 return Ok(None);
                             }
-                            if !self.record_var_kind(name, ValKind::LocalMap(MapKeyKind::Unknown)) {
+                            let all_positional = items.iter().all(|it| it.key.is_none());
+                            let all_keyed = items.iter().all(|it| it.key.is_some());
+                            if !items.is_empty() && !all_positional && !all_keyed {
                                 return Ok(None);
                             }
                             let saved = self.next_reg;
@@ -1413,8 +1537,8 @@ impl FastIntBuilder {
                                 arg_base: vreg,
                                 argc: 0,
                             })?;
-                            if let Some((set_reg, get_reg)) = self.map_method_regs {
-                                let set_atom = self.string_index("set");
+                            let set_atom = self.string_index("set");
+                            let set_callee = if let Some((set_reg, get_reg)) = self.map_method_regs {
                                 self.emit(Instr::GetProp {
                                     dst: set_reg,
                                     obj: vreg,
@@ -1426,10 +1550,79 @@ impl FastIntBuilder {
                                     obj: vreg,
                                     name: get_atom,
                                 })?;
+                                set_reg
+                            } else {
+                                let c = self.alloc()?;
+                                self.emit(Instr::GetProp {
+                                    dst: c,
+                                    obj: vreg,
+                                    name: set_atom,
+                                })?;
+                                c
+                            };
+                            let mut mkk = if items.is_empty() {
+                                MapKeyKind::Unknown
+                            } else if all_positional {
+                                MapKeyKind::Int
+                            } else {
+                                MapKeyKind::Unknown
+                            };
+                            let mut mvk = MapValKind::Int;
+                            for (pos_idx, it) in items.iter().enumerate() {
+                                let item_saved = self.next_reg;
+                                let kr = if let Some(ke) = &it.key {
+                                    let Some((r, kk)) = self.emit_expr(ke)? else {
+                                        return Ok(None);
+                                    };
+                                    mkk = match (mkk, kk) {
+                                        (
+                                            MapKeyKind::Unknown | MapKeyKind::NonIntAsciiStr,
+                                            ValKind::AsciiStr { non_int_key: true, .. },
+                                        ) => MapKeyKind::NonIntAsciiStr,
+                                        (MapKeyKind::Unknown | MapKeyKind::Int, ValKind::Int) => {
+                                            MapKeyKind::Int
+                                        }
+                                        _ => return Ok(None),
+                                    };
+                                    r
+                                } else {
+                                    let r = self.alloc()?;
+                                    self.emit(Instr::LoadInt {
+                                        dst: r,
+                                        val: pos_idx as i32,
+                                    })?;
+                                    r
+                                };
+                                let Some((vr, vk)) = self.emit_expr(&it.value)? else {
+                                    return Ok(None);
+                                };
+                                match vk {
+                                    ValKind::Int => {}
+                                    ValKind::Bool | ValKind::Null | ValKind::AsciiStr { .. } => {
+                                        mvk = MapValKind::AnyScalar;
+                                    }
+                                    _ => return Ok(None),
+                                }
+                                let arg_base = self.alloc_block(2)?;
+                                self.emit(Instr::Move { dst: arg_base, src: kr })?;
+                                self.emit(Instr::Move { dst: arg_base + 1, src: vr })?;
+                                let tmp = self.alloc()?;
+                                self.emit(Instr::CallWithThis {
+                                    dst: tmp,
+                                    callee: set_callee,
+                                    this_v: vreg,
+                                    arg_base,
+                                    argc: 2,
+                                    name: set_atom,
+                                })?;
+                                self.next_reg = item_saved;
+                            }
+                            if !self.record_var_kind(name, ValKind::LocalMap(mkk, mvk)) {
+                                return Ok(None);
                             }
                             self.next_reg = saved;
                             self.assigned.insert(name.clone());
-                            return Ok(Some((vreg, ValKind::LocalMap(MapKeyKind::Unknown))));
+                            return Ok(Some((vreg, ValKind::LocalMap(mkk, mvk))));
                         }
 
                         // `$c = new ClassName(int_args...)` (non-escaping LocalObj!)
@@ -1671,7 +1864,7 @@ impl FastIntBuilder {
                         let Some((vr, vk)) = self.emit_expr(value)? else {
                             return Ok(None);
                         };
-                        if !matches!(vk, ValKind::Int | ValKind::AsciiStr { .. }) {
+                        if !matches!(vk, ValKind::Int | ValKind::Bool | ValKind::Null | ValKind::AsciiStr { .. }) {
                             return Ok(None);
                         }
                         if !self.record_var_kind(name, vk) {
@@ -1725,6 +1918,80 @@ impl FastIntBuilder {
                             _ => unreachable!(),
                         };
                         self.emit_range_guard(vreg)?;
+                        Ok(Some((vreg, ValKind::Int)))
+                    }
+                    AssignOp::BitAnd | AssignOp::BitOr | AssignOp::BitXor => {
+                        if !self.assigned.contains(name)
+                            || self.var_kinds.get(name) != Some(&ValKind::Int)
+                        {
+                            return Ok(None);
+                        }
+                        let Some((vr, ValKind::Int)) = self.emit_expr(value)? else {
+                            return Ok(None);
+                        };
+                        self.emit_i32_guard(vreg)?;
+                        if !matches!(value.kind, ExprKind::Int(k) if (i32::MIN as i64..=i32::MAX as i64).contains(&k)) {
+                            self.emit_i32_guard(vr)?;
+                        }
+                        let bop = match op {
+                            AssignOp::BitAnd => BitwiseOp::And,
+                            AssignOp::BitOr => BitwiseOp::Or,
+                            _ => BitwiseOp::Xor,
+                        };
+                        self.emit(Instr::Bitwise {
+                            dst: vreg,
+                            a: vreg,
+                            b: vr,
+                            op: bop,
+                        })?;
+                        if self.use_i32_bound {
+                            self.emit_range_guard(vreg)?;
+                        }
+                        Ok(Some((vreg, ValKind::Int)))
+                    }
+                    AssignOp::Shr => {
+                        if !self.assigned.contains(name)
+                            || self.var_kinds.get(name) != Some(&ValKind::Int)
+                        {
+                            return Ok(None);
+                        }
+                        let Some((vr, ValKind::Int)) = self.emit_expr(value)? else {
+                            return Ok(None);
+                        };
+                        self.emit_i32_guard(vreg)?;
+                        if !matches!(value.kind, ExprKind::Int(k) if (0..=31).contains(&k)) {
+                            self.emit_const_range_guard(vr, 0, 31)?;
+                        }
+                        self.emit(Instr::Bitwise {
+                            dst: vreg,
+                            a: vreg,
+                            b: vr,
+                            op: BitwiseOp::Shr,
+                        })?;
+                        Ok(Some((vreg, ValKind::Int)))
+                    }
+                    AssignOp::Mod => {
+                        if !self.assigned.contains(name)
+                            || self.var_kinds.get(name) != Some(&ValKind::Int)
+                        {
+                            return Ok(None);
+                        }
+                        let Some((vr, ValKind::Int)) = self.emit_expr(value)? else {
+                            return Ok(None);
+                        };
+                        if !matches!(value.kind, ExprKind::Int(k) if k != 0) {
+                            let z = self.alloc()?;
+                            self.emit(Instr::LoadInt { dst: z, val: 0 })?;
+                            let eq = self.alloc()?;
+                            self.emit(Instr::Eq { dst: eq, a: vr, b: z })?;
+                            let jz = self.emit(Instr::JumpIfTrue { cond: eq, target: 0 })?;
+                            self.bails.push(jz);
+                        }
+                        self.emit(Instr::Mod {
+                            dst: vreg,
+                            a: vreg,
+                            b: vr,
+                        })?;
                         Ok(Some((vreg, ValKind::Int)))
                     }
                     _ => Ok(None),
@@ -1846,6 +2113,109 @@ impl FastIntBuilder {
                     self.emit_range_guard(dst)?;
                     Ok(Some((dst, ValKind::Int)))
                 }
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                    let Some((a, ValKind::Int)) = self.emit_expr(left)? else {
+                        return Ok(None);
+                    };
+                    let Some((b, ValKind::Int)) = self.emit_expr(right)? else {
+                        return Ok(None);
+                    };
+                    if !matches!(left.kind, ExprKind::Int(k) if (i32::MIN as i64..=i32::MAX as i64).contains(&k)) {
+                        self.emit_i32_guard(a)?;
+                    }
+                    if !matches!(right.kind, ExprKind::Int(k) if (i32::MIN as i64..=i32::MAX as i64).contains(&k)) {
+                        self.emit_i32_guard(b)?;
+                    }
+                    let dst = self.alloc()?;
+                    let bop = match op {
+                        BinOp::BitAnd => BitwiseOp::And,
+                        BinOp::BitOr => BitwiseOp::Or,
+                        _ => BitwiseOp::Xor,
+                    };
+                    self.emit(Instr::Bitwise { dst, a, b, op: bop })?;
+                    if self.use_i32_bound {
+                        self.emit_range_guard(dst)?;
+                    }
+                    Ok(Some((dst, ValKind::Int)))
+                }
+                BinOp::Shr => {
+                    let Some((a, ValKind::Int)) = self.emit_expr(left)? else {
+                        return Ok(None);
+                    };
+                    let Some((b, ValKind::Int)) = self.emit_expr(right)? else {
+                        return Ok(None);
+                    };
+                    if !matches!(left.kind, ExprKind::Int(k) if (i32::MIN as i64..=i32::MAX as i64).contains(&k)) {
+                        self.emit_i32_guard(a)?;
+                    }
+                    if !matches!(right.kind, ExprKind::Int(k) if (0..=31).contains(&k)) {
+                        self.emit_const_range_guard(b, 0, 31)?;
+                    }
+                    let dst = self.alloc()?;
+                    self.emit(Instr::Bitwise {
+                        dst,
+                        a,
+                        b,
+                        op: BitwiseOp::Shr,
+                    })?;
+                    Ok(Some((dst, ValKind::Int)))
+                }
+                BinOp::Shl => {
+                    let Some((a, ValKind::Int)) = self.emit_expr(left)? else {
+                        return Ok(None);
+                    };
+                    let Some((b, ValKind::Int)) = self.emit_expr(right)? else {
+                        return Ok(None);
+                    };
+                    if !matches!(left.kind, ExprKind::Int(k) if (i32::MIN as i64..=i32::MAX as i64).contains(&k)) {
+                        self.emit_i32_guard(a)?;
+                    }
+                    if !matches!(right.kind, ExprKind::Int(k) if (0..=30).contains(&k)) {
+                        self.emit_const_range_guard(b, 0, 30)?;
+                    }
+                    let dst = self.alloc()?;
+                    self.emit(Instr::Bitwise {
+                        dst,
+                        a,
+                        b,
+                        op: BitwiseOp::Shl,
+                    })?;
+                    // Verify zero 32-bit truncation: `(a << b) >> b === a`.
+                    let back = self.alloc()?;
+                    self.emit(Instr::Bitwise {
+                        dst: back,
+                        a: dst,
+                        b,
+                        op: BitwiseOp::Shr,
+                    })?;
+                    let eq = self.alloc()?;
+                    self.emit(Instr::Eq { dst: eq, a: back, b: a })?;
+                    let jb = self.emit(Instr::JumpIfFalse { cond: eq, target: 0 })?;
+                    self.bails.push(jb);
+                    if self.use_i32_bound {
+                        self.emit_range_guard(dst)?;
+                    }
+                    Ok(Some((dst, ValKind::Int)))
+                }
+                BinOp::Mod => {
+                    let Some((a, ValKind::Int)) = self.emit_expr(left)? else {
+                        return Ok(None);
+                    };
+                    let Some((b, ValKind::Int)) = self.emit_expr(right)? else {
+                        return Ok(None);
+                    };
+                    if !matches!(right.kind, ExprKind::Int(k) if k != 0) {
+                        let z = self.alloc()?;
+                        self.emit(Instr::LoadInt { dst: z, val: 0 })?;
+                        let eq = self.alloc()?;
+                        self.emit(Instr::Eq { dst: eq, a: b, b: z })?;
+                        let jz = self.emit(Instr::JumpIfTrue { cond: eq, target: 0 })?;
+                        self.bails.push(jz);
+                    }
+                    let dst = self.alloc()?;
+                    self.emit(Instr::Mod { dst, a, b })?;
+                    Ok(Some((dst, ValKind::Int)))
+                }
                 BinOp::Lt
                 | BinOp::LtEq
                 | BinOp::Gt
@@ -1872,8 +2242,235 @@ impl FastIntBuilder {
                     };
                     Ok(Some((dst, ValKind::Bool)))
                 }
+                BinOp::Coalesce => {
+                    if self.use_i32_bound {
+                        return Ok(None);
+                    }
+                    // Fast local-map coalesce: `$map[$k] ?? $fallback`
+                    if let ExprKind::Index {
+                        target,
+                        index: Some(kexpr),
+                    } = &left.kind
+                    {
+                        let ExprKind::Var(mname) = &target.kind else {
+                            return Ok(None);
+                        };
+                        if !self.assigned.contains(mname) {
+                            return Ok(None);
+                        }
+                        let Some(ValKind::LocalMap(mkk, mvk)) = self.var_kinds.get(mname).copied() else {
+                            return Ok(None);
+                        };
+                        if mkk == MapKeyKind::Unknown {
+                            return Ok(None);
+                        }
+                        let Some(&mreg) = self.locals.get(mname) else {
+                            return Ok(None);
+                        };
+                        let Some((kr, kk)) = self.emit_expr(kexpr)? else {
+                            return Ok(None);
+                        };
+                        let ok_key = match (mkk, kk) {
+                            (MapKeyKind::NonIntAsciiStr, ValKind::AsciiStr { non_int_key: true, .. }) => true,
+                            (MapKeyKind::Int, ValKind::Int) => true,
+                            _ => false,
+                        };
+                        if !ok_key {
+                            return Ok(None);
+                        }
+                        let dst = self.alloc()?;
+                        let raw = self.alloc()?;
+                        let get_atom = self.string_index("get");
+                        let callee = if let Some((_, get_reg)) = self.map_method_regs {
+                            get_reg
+                        } else {
+                            let c = self.alloc()?;
+                            self.emit(Instr::GetProp {
+                                dst: c,
+                                obj: mreg,
+                                name: get_atom,
+                            })?;
+                            c
+                        };
+                        self.emit(Instr::CallWithThis {
+                            dst: raw,
+                            callee,
+                            this_v: mreg,
+                            arg_base: kr,
+                            argc: 1,
+                            name: get_atom,
+                        })?;
+                        let u = self.alloc()?;
+                        self.emit(Instr::LoadUndefined { dst: u })?;
+                        let is_u = self.alloc()?;
+                        self.emit(Instr::Eq { dst: is_u, a: raw, b: u })?;
+                        let j_rhs1 = self.emit(Instr::JumpIfTrue { cond: is_u, target: 0 })?;
+                        let n = self.alloc()?;
+                        self.emit(Instr::LoadNull { dst: n })?;
+                        let is_n = self.alloc()?;
+                        self.emit(Instr::Eq { dst: is_n, a: raw, b: n })?;
+                        let j_rhs2 = self.emit(Instr::JumpIfTrue { cond: is_n, target: 0 })?;
+                        let j_hit = self.emit(Instr::Jump { target: 0 })?;
+
+                        let rhs_ip = self.here();
+                        self.patch(j_rhs1, rhs_ip);
+                        self.patch(j_rhs2, rhs_ip);
+                        let saved_rhs = self.next_reg;
+                        let Some((rv, rkind)) = self.emit_expr(right)? else {
+                            return Ok(None);
+                        };
+                        if rkind != ValKind::Int {
+                            return Ok(None);
+                        }
+                        self.emit(Instr::Move { dst, src: rv })?;
+                        self.next_reg = saved_rhs;
+                        let j_done = self.emit(Instr::Jump { target: 0 })?;
+
+                        let hit_ip = self.here();
+                        self.patch(j_hit, hit_ip);
+                        if mvk == MapValKind::AnyScalar {
+                            self.emit_number_int_guard(raw)?;
+                        } else {
+                            self.emit_range_guard(raw)?;
+                        }
+                        self.emit(Instr::Move { dst, src: raw })?;
+                        let end_ip = self.here();
+                        self.patch(j_done, end_ip);
+                        return Ok(Some((dst, ValKind::Int)));
+                    }
+                    Ok(None)
+                }
                 _ => Ok(None),
             },
+            ExprKind::Isset(list) => {
+                if self.use_i32_bound || list.is_empty() {
+                    return Ok(None);
+                }
+                let dst = self.alloc()?;
+                self.emit(Instr::LoadBool { dst, val: false })?;
+                let mut false_jumps = Vec::new();
+                for item in list {
+                    match &item.kind {
+                        ExprKind::Index {
+                            target,
+                            index: Some(kexpr),
+                        } => {
+                            let ExprKind::Var(mname) = &target.kind else {
+                                return Ok(None);
+                            };
+                            if !self.assigned.contains(mname) {
+                                return Ok(None);
+                            }
+                            let Some(ValKind::LocalMap(mkk, _)) = self.var_kinds.get(mname).copied() else {
+                                return Ok(None);
+                            };
+                            if mkk == MapKeyKind::Unknown {
+                                return Ok(None);
+                            }
+                            let Some(&mreg) = self.locals.get(mname) else {
+                                return Ok(None);
+                            };
+                            let Some((kr, kk)) = self.emit_expr(kexpr)? else {
+                                return Ok(None);
+                            };
+                            let ok_key = match (mkk, kk) {
+                                (MapKeyKind::NonIntAsciiStr, ValKind::AsciiStr { non_int_key: true, .. }) => true,
+                                (MapKeyKind::Int, ValKind::Int) => true,
+                                _ => false,
+                            };
+                            if !ok_key {
+                                return Ok(None);
+                            }
+                            let raw = self.alloc()?;
+                            let get_atom = self.string_index("get");
+                            let callee = if let Some((_, get_reg)) = self.map_method_regs {
+                                get_reg
+                            } else {
+                                let c = self.alloc()?;
+                                self.emit(Instr::GetProp {
+                                    dst: c,
+                                    obj: mreg,
+                                    name: get_atom,
+                                })?;
+                                c
+                            };
+                            self.emit(Instr::CallWithThis {
+                                dst: raw,
+                                callee,
+                                this_v: mreg,
+                                arg_base: kr,
+                                argc: 1,
+                                name: get_atom,
+                            })?;
+                            let u = self.alloc()?;
+                            self.emit(Instr::LoadUndefined { dst: u })?;
+                            let is_u = self.alloc()?;
+                            self.emit(Instr::Eq { dst: is_u, a: raw, b: u })?;
+                            false_jumps.push(self.emit(Instr::JumpIfTrue { cond: is_u, target: 0 })?);
+                            let n = self.alloc()?;
+                            self.emit(Instr::LoadNull { dst: n })?;
+                            let is_n = self.alloc()?;
+                            self.emit(Instr::Eq { dst: is_n, a: raw, b: n })?;
+                            false_jumps.push(self.emit(Instr::JumpIfTrue { cond: is_n, target: 0 })?);
+                        }
+                        ExprKind::Var(vname) => {
+                            if !self.assigned.contains(vname) {
+                                return Ok(None);
+                            }
+                            match self.var_kinds.get(vname) {
+                                Some(ValKind::Null) => {
+                                    false_jumps.push(self.emit(Instr::Jump { target: 0 })?);
+                                }
+                                Some(ValKind::Int | ValKind::Bool | ValKind::AsciiStr { .. }) => {}
+                                _ => return Ok(None),
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                self.emit(Instr::LoadBool { dst, val: true })?;
+                let end = self.here();
+                for j in false_jumps {
+                    self.patch(j, end);
+                }
+                Ok(Some((dst, ValKind::Bool)))
+            }
+            ExprKind::Ternary {
+                cond,
+                then_expr: Some(te),
+                else_expr,
+            } => {
+                if self.use_i32_bound {
+                    return Ok(None);
+                }
+                let dst = self.alloc()?;
+                let Some(j_else) = self.emit_jump_if_false(cond)? else {
+                    return Ok(None);
+                };
+                let saved = self.next_reg;
+                let Some((tr, tk)) = self.emit_expr(te)? else {
+                    return Ok(None);
+                };
+                if matches!(tk, ValKind::LocalMap(_, _) | ValKind::LocalObj) {
+                    return Ok(None);
+                }
+                self.emit(Instr::Move { dst, src: tr })?;
+                self.next_reg = saved;
+                let j_done = self.emit(Instr::Jump { target: 0 })?;
+                let else_ip = self.here();
+                self.patch(j_else, else_ip);
+                let Some((er, ek)) = self.emit_expr(else_expr)? else {
+                    return Ok(None);
+                };
+                let Some(merged) = tk.compatible_with(ek) else {
+                    return Ok(None);
+                };
+                self.emit(Instr::Move { dst, src: er })?;
+                self.next_reg = saved;
+                let end = self.here();
+                self.patch(j_done, end);
+                Ok(Some((dst, merged)))
+            }
             ExprKind::MethodCall {
                 target,
                 method,
@@ -1968,7 +2565,7 @@ impl FastIntBuilder {
                 {
                     if let ExprKind::Var(mname) = &list[0].value.kind {
                         if self.assigned.contains(mname)
-                            && matches!(self.var_kinds.get(mname), Some(ValKind::LocalMap(_)))
+                            && matches!(self.var_kinds.get(mname), Some(ValKind::LocalMap(_, _)))
                         {
                             let &mreg = self.locals.get(mname).unwrap();
                             let dst = self.alloc()?;
@@ -2150,6 +2747,20 @@ fn expr_mutates_var(expr: &Expr, name: &str) -> bool {
         ExprKind::InterpString(parts) => parts.iter().any(|p| match p {
             StringPart::Expr(e) => expr_mutates_var(e, name),
             _ => false,
+        }),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_mutates_var(cond, name)
+                || then_expr.as_deref().is_some_and(|e| expr_mutates_var(e, name))
+                || expr_mutates_var(else_expr, name)
+        }
+        ExprKind::Isset(list) => list.iter().any(|e| expr_mutates_var(e, name)),
+        ExprKind::Array(items) => items.iter().any(|it| {
+            it.key.as_ref().is_some_and(|k| expr_mutates_var(k, name))
+                || expr_mutates_var(&it.value, name)
         }),
         _ => false,
     }
@@ -2354,6 +2965,30 @@ fn collect_local_obj_uses(
             } => {
                 for a in list {
                     scan_expr(&a.value, true, new_counts, disqualified, uses);
+                }
+            }
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                scan_expr(cond, true, new_counts, disqualified, uses);
+                if let Some(te) = then_expr {
+                    scan_expr(te, true, new_counts, disqualified, uses);
+                }
+                scan_expr(else_expr, true, new_counts, disqualified, uses);
+            }
+            ExprKind::Isset(list) => {
+                for e in list {
+                    scan_expr(e, true, new_counts, disqualified, uses);
+                }
+            }
+            ExprKind::Array(items) => {
+                for it in items {
+                    if let Some(k) = &it.key {
+                        scan_expr(k, true, new_counts, disqualified, uses);
+                    }
+                    scan_expr(&it.value, true, new_counts, disqualified, uses);
                 }
             }
             _ => {}

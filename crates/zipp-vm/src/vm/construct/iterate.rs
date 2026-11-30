@@ -47,14 +47,14 @@ pub(crate) struct IterProtoProof {
 #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ArrayIterWitness {
-    holder_ver: u32,
-    proto_ver: u32,
-    chain: [(u32, u32); 3],
-    chain_len: u8,
-    iter_slot: usize,
-    iter_bits: u64,
-    next_slot: usize,
-    next_bits: u64,
+    pub(crate) holder_ver: u32,
+    pub(crate) proto_ver: u32,
+    pub(crate) chain: [(u32, u32); 3],
+    pub(crate) chain_len: u8,
+    pub(crate) iter_slot: usize,
+    pub(crate) iter_bits: u64,
+    pub(crate) next_slot: usize,
+    pub(crate) next_bits: u64,
 }
 
 env_off_switch! {
@@ -86,29 +86,76 @@ impl<'p> Vm<'p> {
         }
         let ti = target.heap_index();
         if src.is_heap() && src.heap_index() != ti {
-            let copy = match (self.heap.get(src.heap_index()), self.heap.get(ti)) {
-                (HeapObj::Object(sm), HeapObj::Object(tm))
-                    if !sm.is_ctor
-                        && tm.is_empty()
-                        && tm.extensible
-                        && tm.class.is_none()
-                        && !tm.class_proto =>
-                {
-                    sm.spread_copy()
-                }
-                _ => None,
-            };
-            if let Some(copy) = copy {
-                for &v in copy.vals_slice() {
-                    if v.is_heap() {
-                        self.heap.write_barrier_val(ti, v);
+            let si = src.heap_index();
+            let plain_src = !(si == self.global_this && self.global_this != 0)
+                && (self.module_namespaces.is_empty() || !self.module_namespaces.contains_key(&si))
+                && (self.deferred_ns_state.is_empty() || !self.deferred_ns_state.contains_key(&si));
+            if plain_src {
+                #[cfg(not(feature = "safe-sandbox"))]
+                if self.heap.spread_copy_into_empty(ti, si) {
+                    if self.ic_obj_ok(ti) {
+                        self.heap.refresh_mirror(ti);
                     }
+                    return Ok(());
                 }
-                if let HeapObj::Object(tm) = self.heap.get_mut(ti) {
-                    tm.assign_spread_copy(copy);
+                let copy = match (self.heap.get(si), self.heap.get(ti)) {
+                    (HeapObj::Object(sm), HeapObj::Object(tm))
+                        if !sm.is_ctor
+                            && tm.is_empty()
+                            && tm.extensible
+                            && tm.class.is_none()
+                            && !tm.class_proto =>
+                    {
+                        sm.spread_copy()
+                    }
+                    _ => None,
+                };
+                if let Some(copy) = copy {
+                    for &v in copy.vals_slice() {
+                        if v.is_heap() {
+                            self.heap.write_barrier_val(ti, v);
+                        }
+                    }
+                    if let HeapObj::Object(tm) = self.heap.get_mut(ti) {
+                        tm.assign_spread_copy(copy);
+                    }
+                    self.heap.bump_version(ti);
+                    if self.ic_obj_ok(ti) {
+                        self.heap.refresh_mirror(ti);
+                    }
+                    return Ok(());
                 }
-                self.heap.bump_version(ti);
-                return Ok(());
+                // Fast direct copy for a NON-empty plain target (`{ a: 1, ...src }`,
+                // `{ ...a, ...b }`): avoids `object_own_keys` (HeapObj::Array +
+                // HeapObj::Str per key), `get_prop`, and temporary `ObjMap`.
+                let direct = match (self.heap.get(si), self.heap.get(ti)) {
+                    (HeapObj::Object(sm), HeapObj::Object(tm))
+                        if tm.extensible
+                            && tm.class.is_none()
+                            && !tm.class_proto
+                            && !tm.is_ctor =>
+                    {
+                        sm.direct_spread_snapshot()
+                    }
+                    _ => crate::heap::DirectSpread::Slow,
+                };
+                match direct {
+                    crate::heap::DirectSpread::Empty => return Ok(()),
+                    crate::heap::DirectSpread::Planned { all, vals, len } => {
+                        let keys = all.keys();
+                        for i in 0..len {
+                            self.init_data_prop_static_object(ti, keys[i].as_str(), vals[i]);
+                        }
+                        return Ok(());
+                    }
+                    crate::heap::DirectSpread::Owned { keys, vals, len } => {
+                        for i in 0..len {
+                            self.init_data_prop_static_object(ti, keys[i].as_str(), vals[i]);
+                        }
+                        return Ok(());
+                    }
+                    crate::heap::DirectSpread::Slow => {}
+                }
             }
         }
         // Everything else: the general CopyDataProperties (getters, proxies,
@@ -1382,6 +1429,41 @@ impl<'p> Vm<'p> {
         });
     }
 
+    /// Snapshot the current [`ArrayIterWitness`] for inline JIT `GetIterator`
+    /// fast paths when the boot `%Array.prototype%` / `%ArrayIteratorPrototype%`
+    /// iterator protocol is pristine.
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    pub(crate) fn array_iter_witness_snap(&self) -> Option<crate::codegen::ArrayIterWitnessSnap> {
+        if !self.realm_global_objs.is_empty() || self.arr_proto == 0 || self.array_iter_proto == 0 {
+            return None;
+        }
+        if !self.array_iter_witness_holds() {
+            if !self.iter_holder_pristine(0, self.arr_proto, self.default_array_iter, true) {
+                return None;
+            }
+            self.record_array_iter_witness();
+            if !self.array_iter_witness_holds() {
+                return None;
+            }
+        }
+        let w = self.array_iter_witness.get();
+        if w.iter_slot == 0 || w.next_slot == 0 || w.chain_len as usize > w.chain.len() {
+            return None;
+        }
+        Some(crate::codegen::ArrayIterWitnessSnap {
+            arr_proto: self.arr_proto,
+            array_iter_proto: self.array_iter_proto,
+            holder_ver: w.holder_ver,
+            proto_ver: w.proto_ver,
+            chain: w.chain,
+            chain_len: w.chain_len,
+            iter_slot: w.iter_slot as u64,
+            iter_bits: w.iter_bits,
+            next_slot: w.next_slot as u64,
+            next_bits: w.next_bits,
+        })
+    }
+
     pub(crate) fn builtin_iter_fast(&self, v: Value, closes: bool) -> bool {
         if !v.is_heap() || !self.realm_global_objs.is_empty() {
             return false;
@@ -1400,36 +1482,66 @@ impl<'p> Vm<'p> {
         // subclassing `Array`) still qualifies when the prototype chain reaches
         // `holder` through plain objects with no `@@iterator` override.
         if slot != 3 {
-            if !self.arr_props.is_empty() && self.arr_props.contains_key(&idx) {
-                return false;
+            if !self.arr_props.is_empty() && self.arr_props.has(idx) {
+                if let Some(m) = self.arr_props.get(&idx) {
+                    if m.pos("@@iterator").is_some() || (slot == 0 && m.overlays_elements()) {
+                        return false;
+                    }
+                }
             }
             if let Some(&first_proto) = self.proto_of.get(&idx) {
                 if !first_proto.is_heap() {
                     return false;
                 }
-                let mut cur = first_proto.heap_index();
+                let first_idx = first_proto.heap_index();
                 let mut reached = false;
-                for _ in 0..8 {
-                    if cur == holder {
-                        reached = true;
-                        break;
+                if first_idx == holder {
+                    reached = true;
+                } else {
+                    let first_ver = self.heap.version_of(first_idx);
+                    for cell in &self.array_subproto_iter_memo {
+                        let (p_idx, p_ver, p_holder) = cell.get();
+                        if p_idx == first_idx
+                            && p_ver == first_ver
+                            && p_holder == holder
+                            && self.proto_of.get(&first_idx) == Some(&Value::heap(holder))
+                        {
+                            reached = true;
+                            break;
+                        }
                     }
-                    let HeapObj::Object(map) = self.heap.get(cur) else {
-                        return false;
-                    };
-                    if map.pos("@@iterator").is_some() {
-                        return false;
-                    }
-                    let Some(&next) = self.proto_of.get(&cur) else {
-                        return false;
-                    };
-                    if !next.is_heap() {
-                        return false;
-                    }
-                    cur = next.heap_index();
                 }
                 if !reached {
-                    return false;
+                    let mut cur = first_idx;
+                    let mut hops = 0u32;
+                    for _ in 0..8 {
+                        if cur == holder {
+                            reached = true;
+                            break;
+                        }
+                        let HeapObj::Object(map) = self.heap.get(cur) else {
+                            return false;
+                        };
+                        if map.pos("@@iterator").is_some() {
+                            return false;
+                        }
+                        let Some(&next) = self.proto_of.get(&cur) else {
+                            return false;
+                        };
+                        if !next.is_heap() {
+                            return false;
+                        }
+                        cur = next.heap_index();
+                        hops += 1;
+                    }
+                    if !reached {
+                        return false;
+                    }
+                    if hops == 1 {
+                        let first_ver = self.heap.version_of(first_idx);
+                        let slot_i = (first_idx as usize) & 3;
+                        self.array_subproto_iter_memo[slot_i].set((first_idx, first_ver, holder));
+                    }
                 }
             }
         }
@@ -1993,6 +2105,189 @@ impl<'p> Vm<'p> {
         iterable: Value,
         pair: bool,
     ) -> Result<(), Thrown> {
+        // Bulk fast path for `new Set(denseArray|set)` and `new Map(densePairs|map)`
+        // when the receiver's `add`/`set` method and the source's iterator protocol
+        // are pristine: skips `get_member`, iterator allocation, `iterator_step`,
+        // `get_index`, and per-element `call_value`/`call_native`.
+        #[cfg(not(feature = "safe-sandbox"))]
+        if coll.is_heap() && iterable.is_heap() {
+            let cidx = coll.heap_index();
+            let sidx = iterable.heap_index();
+            if cidx != sidx {
+                if !pair
+                    && matches!(self.heap.get(cidx), HeapObj::Set(_))
+                    && self.collection_method_is_intrinsic_id(cidx, 3, "add", 3)
+                    && self.builtin_iter_fast(iterable, true)
+                {
+                    enum SetSrc {
+                        Arr(usize),
+                        Set(usize),
+                        Slow,
+                    }
+                    let src_kind = match self.heap.get(sidx) {
+                        HeapObj::Array(items)
+                            if (self.arguments_objs.is_empty()
+                                || !self.arguments_objs.has(sidx))
+                                && !items.iter().any(|v| v.is_hole()) =>
+                        {
+                            SetSrc::Arr(items.len())
+                        }
+                        HeapObj::Set(items) => SetSrc::Set(items.len()),
+                        _ => SetSrc::Slow,
+                    };
+                    match src_kind {
+                        SetSrc::Arr(len) => {
+                            if len > 0 {
+                                self.preflight_native_iteration_work(len as u64)?;
+                                if let HeapObj::Set(dst) = self.heap.get_mut(cidx) {
+                                    if dst.is_empty() && len > 4 {
+                                        dst.reserve(len);
+                                    }
+                                }
+                                for i in 0..len {
+                                    let v = match self.heap.get(sidx) {
+                                        HeapObj::Array(a) => a[i],
+                                        _ => break,
+                                    };
+                                    self.set_add_fast(
+                                        cidx,
+                                        crate::vm::helpers_num2::normalize_zero(v),
+                                    );
+                                }
+                            }
+                            return Ok(());
+                        }
+                        SetSrc::Set(len) => {
+                            if len > 0 {
+                                self.preflight_native_iteration_work(len as u64)?;
+                                if let HeapObj::Set(dst) = self.heap.get_mut(cidx) {
+                                    if dst.is_empty() && len > 4 {
+                                        dst.reserve(len);
+                                    }
+                                }
+                                for i in 0..len {
+                                    let v = match self.heap.get(sidx) {
+                                        HeapObj::Set(a) => a[i],
+                                        _ => break,
+                                    };
+                                    if !v.is_hole() {
+                                        self.set_add_fast(
+                                            cidx,
+                                            crate::vm::helpers_num2::normalize_zero(v),
+                                        );
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        SetSrc::Slow => {}
+                    }
+                } else if pair
+                    && matches!(self.heap.get(cidx), HeapObj::Map { .. })
+                    && self.collection_method_is_intrinsic_id(cidx, 1, "set", 4)
+                    && self.builtin_iter_fast(iterable, true)
+                {
+                    enum MapSrc {
+                        Arr(usize),
+                        Map(usize),
+                        Slow,
+                    }
+                    let arr_proto_bits = Value::heap(self.arr_proto).bits();
+                    let src_kind = match self.heap.get(sidx) {
+                        HeapObj::Array(items)
+                            if self.arguments_objs.is_empty()
+                                || !self.arguments_objs.has(sidx) =>
+                        {
+                            let all_pairs = items.iter().all(|&entry| {
+                                if !entry.is_heap() {
+                                    return false;
+                                }
+                                let eidx = entry.heap_index();
+                                if (!self.arr_props.is_empty() && self.arr_props.has(eidx))
+                                    || (!self.arguments_objs.is_empty()
+                                        && self.arguments_objs.has(eidx))
+                                {
+                                    return false;
+                                }
+                                if !self.proto_of.is_empty() {
+                                    let pb = self.proto_of.raw_bits(eidx);
+                                    if pb != 0 && pb != arr_proto_bits {
+                                        return false;
+                                    }
+                                }
+                                matches!(
+                                    self.heap.get(eidx),
+                                    HeapObj::Array(p)
+                                        if p.len() >= 2 && !p[0].is_hole() && !p[1].is_hole()
+                                )
+                            });
+                            if all_pairs {
+                                MapSrc::Arr(items.len())
+                            } else {
+                                MapSrc::Slow
+                            }
+                        }
+                        HeapObj::Map { keys, .. } => MapSrc::Map(keys.len()),
+                        _ => MapSrc::Slow,
+                    };
+                    match src_kind {
+                        MapSrc::Arr(len) => {
+                            if len > 0 {
+                                self.preflight_native_iteration_work(len as u64)?;
+                                if let HeapObj::Map { keys, vals } = self.heap.get_mut(cidx) {
+                                    if keys.is_empty() && len > 4 {
+                                        keys.reserve(len);
+                                        vals.reserve(len);
+                                    }
+                                }
+                                for i in 0..len {
+                                    let (k, v) = match self.heap.get(sidx) {
+                                        HeapObj::Array(a) => match self.heap.get(a[i].heap_index())
+                                        {
+                                            HeapObj::Array(p) => (p[0], p[1]),
+                                            _ => break,
+                                        },
+                                        _ => break,
+                                    };
+                                    self.map_set_fast(
+                                        cidx,
+                                        crate::vm::helpers_num2::normalize_zero(k),
+                                        v,
+                                    );
+                                }
+                            }
+                            return Ok(());
+                        }
+                        MapSrc::Map(len) => {
+                            if len > 0 {
+                                self.preflight_native_iteration_work(len as u64)?;
+                                if let HeapObj::Map { keys, vals } = self.heap.get_mut(cidx) {
+                                    if keys.is_empty() && len > 4 {
+                                        keys.reserve(len);
+                                        vals.reserve(len);
+                                    }
+                                }
+                                for i in 0..len {
+                                    let (k, v) = match self.heap.get(sidx) {
+                                        HeapObj::Map { keys, vals } => (keys[i], vals[i]),
+                                        _ => break,
+                                    };
+                                    if !k.is_hole() {
+                                        self.map_set_fast(
+                                            cidx,
+                                            crate::vm::helpers_num2::normalize_zero(k),
+                                            v,
+                                        );
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                        MapSrc::Slow => {}
+                    }
+                }
+            }
+        }
         let adder_name = if pair { "set" } else { "add" };
         let adder = self.get_member(coll, adder_name, coll)?;
         if !self.is_callable(adder) {
@@ -2462,24 +2757,79 @@ impl<'p> Vm<'p> {
                 "TypeError: Array.from requires an array-like or iterable object",
             ));
         }
+        let mapping = mapfn != Value::UNDEFINED;
+        let arr_proto_here = self.native_home(self.arr_proto);
+        let is_array_global = this_ctor.is_heap()
+            && matches!(self.heap.get(this_ctor.heap_index()), HeapObj::Object(m)
+                if m.get("prototype").is_some_and(|p| p.is_heap() && p.heap_index() == arr_proto_here));
+        let custom_ctor = !is_array_global && self.is_constructor(this_ctor);
+        // Fast unmapped shallow-clone for plain dense Arrays (including DOM
+        // Array subclasses like `NodeList`/`NamedNodeMap` whose `@@iterator`
+        // inherits pristine `%Array.prototype%[@@iterator]`) and `Set`s:
+        // skips `get_prop("@@iterator")`, `host_result_roots`, and per-element
+        // loop overhead in favour of one pooled bulk copy.
+        if !mapping
+            && !custom_ctor
+            && self.obj_realm.is_empty()
+            && self.native_callee_realm.is_none()
+            && src.is_heap()
+            && self.builtin_iter_fast(src, false)
+        {
+            let sidx = src.heap_index();
+            match self.heap.get(sidx) {
+                HeapObj::Array(_)
+                    if (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
+                        && (self.arguments_objs.is_empty() || !self.arguments_objs.has(sidx)) =>
+                {
+                    if let Some(dst) = self.heap.clone_dense_array_pooled(sidx) {
+                        return Ok(Value::heap(dst));
+                    }
+                }
+                HeapObj::Set(_) => {
+                    if let Some(dst) = self.heap.clone_set_to_array_pooled(sidx) {
+                        return Ok(Value::heap(dst));
+                    }
+                }
+                #[cfg(not(feature = "safe-sandbox"))]
+                HeapObj::Str(_) | HeapObj::Cons { .. } => {
+                    self.heap.flatten(sidx);
+                    let ascii_len = match self.heap.get(sidx) {
+                        HeapObj::Str(js) if js.is_ascii() => Some(js.as_bytes().len()),
+                        _ => None,
+                    };
+                    if let Some(len) = ascii_len {
+                        let mut elems = if len <= crate::heap::ARR_POOL_MAX_CAP {
+                            self.heap.take_arr_buf(len)
+                        } else {
+                            Vec::with_capacity(len)
+                        };
+                        if let HeapObj::Str(js) = self.heap.get(sidx) {
+                            elems.extend(js.as_bytes().iter().map(|&b| Value::heap(b as u32)));
+                        }
+                        return Ok(Value::heap(self.heap.alloc_array_settled(elems)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Direct zero-wrapper drain for `Array.from(str.matchAll(re))`.
+        if !mapping
+            && !custom_ctor
+            && self.obj_realm.is_empty()
+            && self.native_callee_realm.is_none()
+            && !self.regexp_string_iters.is_empty()
+        {
+            if let Some(res) = self.regexp_string_iter_drain_to_vec(src) {
+                let elems = res?;
+                return Ok(Value::heap(self.heap.alloc_array_settled(elems)));
+            }
+        }
         // usingIterator = GetMethod(items, @@iterator): one observable Get; a
         // non-callable non-nullish @@iterator is a TypeError.
         let using_iter = self.get_prop(src, "@@iterator")?;
         if !using_iter.is_nullish() && !self.is_callable(using_iter) {
             return Err(Thrown::from_static("TypeError: @@iterator is not a function"));
         }
-        let mapping = mapfn != Value::UNDEFINED;
-        // The %Array% intrinsic (or a non-constructor receiver) builds a plain
-        // dense Array; any OTHER constructor receiver is constructed and
-        // receives its elements via CreateDataPropertyOrThrow.
-        // "%Array%" means THIS built-in's realm's — `other.Array.from.call(Array,…)`
-        // must really `Construct` the main-realm Array, because the dense shortcut
-        // creates the array in the RUNNING built-in's realm (`from_realms.js`).
-        let arr_proto_here = self.native_home(self.arr_proto);
-        let is_array_global = this_ctor.is_heap()
-            && matches!(self.heap.get(this_ctor.heap_index()), HeapObj::Object(m)
-                if m.get("prototype").is_some_and(|p| p.is_heap() && p.heap_index() == arr_proto_here));
-        let custom_ctor = !is_array_global && self.is_constructor(this_ctor);
         if self.is_callable(using_iter) {
             // Iterator path, in spec order: A = Construct(C) — NO arguments —
             // BEFORE the iterator is obtained; then drive next() manually with

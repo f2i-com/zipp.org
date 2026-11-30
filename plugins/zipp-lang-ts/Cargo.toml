@@ -1,0 +1,20 @@
+[package]
+name = "zipp-lang-ts"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "TypeScript, TSX, and JSX modular language plugin for ZIPP — zero VM duplication, runs directly on core VM + JIT."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["typescript"]
+typescript = []
+
+[dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
+zipp-numparse = { path = "../../crates/zipp-numparse" }
+rustc-hash = { workspace = true }
+memchr = "2.8"
+unicode-ident = "1.0"

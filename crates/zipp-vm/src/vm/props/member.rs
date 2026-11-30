@@ -35,6 +35,16 @@ fn native_has_name_length_uncached(id: u16) -> bool {
         || native::proto_method(id).is_some()
         || native::math_method(id).is_some()
         || native::static_name_length(id).is_some()
+        || {
+            #[cfg(feature = "plugin-host")]
+            {
+                id >= super::plugin_host::PLUGIN_NATIVE_BASE
+            }
+            #[cfg(not(feature = "plugin-host"))]
+            {
+                false
+            }
+        }
 }
 
 pub(crate) const CLASS_MEMBER_CACHE_SLOTS: usize = 1024;
@@ -504,6 +514,17 @@ impl<'p> Vm<'p> {
                     .or_else(|| native::math_method(id).map(|(n, _, l)| (n.to_string(), l as f64)))
                     .or_else(|| {
                         native::static_name_length(id).map(|(n, l)| (n.to_string(), l as f64))
+                    })
+                    .or_else(|| {
+                        #[cfg(feature = "plugin-host")]
+                        {
+                            self.plugin_native_meta(id)
+                                .map(|(n, l)| (n.to_string(), l as f64))
+                        }
+                        #[cfg(not(feature = "plugin-host"))]
+                        {
+                            None
+                        }
                     })
             }
             HeapObj::Bound { target, args, .. } if target.is_heap() => {

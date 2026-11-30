@@ -651,6 +651,20 @@ pub(crate) struct ClassReadLane {
 /// `CallMethod`'s class-method arms take it without the lookup's call.
 pub(crate) type ClassReadPlan = FxHashMap<usize, ClassReadLane>;
 
+/// Polymorphic same-callee class getter or method lane for Tier O: up to
+/// `IC_WAYS` (8) distinct `(recv_shape, class, ver)` receiver guards all
+/// resolving to the exact same `(fid, value)` under `epoch` (e.g. DOM element
+/// subclasses inheriting `Element.prototype.tagName` or `getAttribute`).
+#[derive(Clone, Debug)]
+pub(crate) struct ClassPolyLane {
+    pub ways: Vec<(u32, u32, u32)>,
+    pub epoch: u32,
+    pub value: u64,
+    pub fid: u32,
+}
+
+pub(crate) type ClassPolyPlan = FxHashMap<usize, ClassPolyLane>;
+
 env_off_switch!(
     /// `ZIPP_NO_CLASS_READ_LANE=1` compiles Tier C property reads without the
     /// class-method lane (`ClassReadPlan`).
@@ -2068,6 +2082,22 @@ pub(crate) struct EnumSwitchPlan {
     pub(crate) targets: Vec<Option<u32>>,
 }
 
+/// Compile-time snapshot of `Vm::array_iter_witness` for zero-FFI inline
+/// `GetIterator` on plain dense Arrays in Tier O.
+#[derive(Clone, Copy)]
+pub struct ArrayIterWitnessSnap {
+    pub arr_proto: u32,
+    pub array_iter_proto: u32,
+    pub holder_ver: u32,
+    pub proto_ver: u32,
+    pub chain: [(u32, u32); 3],
+    pub chain_len: u8,
+    pub iter_slot: u64,
+    pub iter_bits: u64,
+    pub next_slot: u64,
+    pub next_bits: u64,
+}
+
 #[derive(Clone, Copy)]
 pub struct HeapHelperAddrs {
     pub get_prop_miss: usize,
@@ -2130,6 +2160,11 @@ pub struct HeapHelperAddrs {
     /// intrinsic lane (`emit_captured_builtin_lane`): a `CallWithThis` whose
     /// captured callee IS that native runs the dedicated helper.
     pub push_intrinsic_bits: u64,
+    pub pop_intrinsic_bits: u64,
+    pub at_intrinsic_bits: u64,
+    pub arr_includes_intrinsic_bits: u64,
+    pub arr_index_of_intrinsic_bits: u64,
+    pub arr_iter_witness: Option<ArrayIterWitnessSnap>,
     pub char_code_at_intrinsic_bits: u64,
     pub str_to_lower_intrinsic_bits: u64,
     pub str_to_upper_intrinsic_bits: u64,
@@ -2353,6 +2388,11 @@ impl HeapHelperAddrs {
             cross3_unroot: self.cross3_unroot,
             cross3_finish: self.cross3_finish,
             push_intrinsic_bits: self.push_intrinsic_bits,
+            pop_intrinsic_bits: self.pop_intrinsic_bits,
+            at_intrinsic_bits: self.at_intrinsic_bits,
+            arr_includes_intrinsic_bits: self.arr_includes_intrinsic_bits,
+            arr_index_of_intrinsic_bits: self.arr_index_of_intrinsic_bits,
+            arr_iter_witness: self.arr_iter_witness,
             char_code_at_intrinsic_bits: self.char_code_at_intrinsic_bits,
             str_to_lower_intrinsic_bits: self.str_to_lower_intrinsic_bits,
             str_to_upper_intrinsic_bits: self.str_to_upper_intrinsic_bits,
@@ -4106,6 +4146,18 @@ impl Default for D3Tainted {
     }
 }
 
+/// Direct-mapped 256-slot consecutive cold-branch miss counters for partial D3
+/// bodies (`D3Kind::PartialPure`): reset to 0 on fast-path return, disarms
+/// `d3_table[func_id] = 0` after 12 consecutive misses in a row.
+#[repr(transparent)]
+pub(crate) struct D3PartialStreak(pub(crate) [u8; 256]);
+
+impl Default for D3PartialStreak {
+    fn default() -> Self {
+        Self([0; 256])
+    }
+}
+
 /// Per-function JIT state: call counts, compiled code, and a blacklist of
 /// functions that aren't eligible (so we don't re-attempt them every tick).
 /// The `region_*` maps mirror this for OSR loop regions, keyed by
@@ -4190,6 +4242,8 @@ pub struct Jit {
     pub(crate) d3_table_len: u32,
     /// Direct-mapped 256-slot tainted non-leaf D3 closure index table.
     pub(crate) d3_tainted: D3Tainted,
+    /// Direct-mapped 256-slot consecutive cold-branch miss counters for partial D3.
+    pub(crate) d3_partial_streak: D3PartialStreak,
     /// Functions already compiled to Tier O whose body is proven non-D3 (`d3_entry == 0`),
     /// so callers skip futile D3 probes at monomorphic/known non-D3 sites.
     pub(crate) opt_non_d3: FxHashSet<u32>,
@@ -4738,6 +4792,7 @@ impl Jit {
     /// for at most another [`JIT_THRESHOLD`] calls of the wait.
     pub fn runtime_fn_wait(&mut self, func_id: u32) -> bool {
         let key = (func_id, RUNTIME_WAIT_IP);
+        let thresh = self.fn_threshold_for(func_id);
         let Some(left) = self.region_counts.get_mut(&key) else {
             return false;
         };
@@ -4745,13 +4800,13 @@ impl Jit {
             self.region_counts.remove(&key);
             return false;
         }
-        let step = (*left).min(JIT_THRESHOLD);
+        let step = (*left).min(thresh);
         *left -= step;
         if *left == 0 {
             self.region_counts.remove(&key);
         }
         if let Some(c) = self.counts.get_mut(func_id as usize) {
-            *c = JIT_THRESHOLD - step;
+            *c = thresh - step;
         }
         true
     }
@@ -4883,6 +4938,7 @@ impl Jit {
             *e = 0;
         }
         self.d3_tainted.0.fill(0);
+        self.d3_partial_streak.0.fill(0);
         self.opt_non_d3.clear();
         self.opt_osr_runs.clear();
         self.cross_code_epoch = self.cross_code_epoch.wrapping_add(1);
@@ -5555,6 +5611,14 @@ impl Jit {
         // Clear any closures tainted before this callee gained a D3 entry so
         // callers compiled earlier (e.g. `or(a, b)` trees) re-engage D3.
         self.d3_tainted.0.fill(0);
+        self.d3_partial_streak.0.fill(0);
+    }
+
+    #[inline]
+    pub(crate) fn d3_call_bridge(&self) -> Option<usize> {
+        self.shared_stubs
+            .as_ref()
+            .map(|(_, s)| s.addrs.d3_call_bridge)
     }
 
     fn clear_cross_entry(&mut self, func_id: u32) {
@@ -5876,11 +5940,14 @@ impl Jit {
                         });
                         self.int_bodies.insert(func_id, a);
                     }
-                    // A body with handler ops mutates its frame's handler stack:
-                    // as Tier C's, its entry is flagged frame-backed and takes the
-                    // full zero-fill (a `catch` may read what the `try` never set).
-                    let needs_frame = proto_has_handler_ops(proto);
-                    if needs_frame && !cross_framed_entry_enabled() {
+                    // A body with handler ops mutates its frame's handler stack
+                    // unless every bracket is lazy (`lazy_frame_free_opt`): in
+                    // that case it runs frame-free (`cross_lazy_ff`) and its
+                    // exit stubs defer handler pushes via `jit_lazy_push`.
+                    let has_handlers = proto_has_handler_ops(proto);
+                    let lazy_ff = has_handlers && proto_mem::lazy_frame_free_opt(proto);
+                    let needs_frame = has_handlers && !lazy_ff;
+                    if has_handlers && !cross_framed_entry_enabled() {
                         self.clear_cross_entry(func_id);
                         return;
                     }
@@ -5914,7 +5981,7 @@ impl Jit {
                         None,
                         None,
                         needs_frame,
-                        false,
+                        lazy_ff,
                         route_epoch,
                         has_globals,
                     );
@@ -5993,7 +6060,10 @@ impl Jit {
                 && opt::admits(proto, const_strs, heap_helpers.math_imul_guard.as_ref())
             {
                 let c = self.opt_counters.entry(func_id).or_insert_with(|| {
-                    Box::new(opt::tier_up_entries().saturating_mul(opt::TIER_UP_SCALE))
+                    Box::new(
+                        opt::tier_up_entries_for(proto.code.len())
+                            .saturating_mul(opt::TIER_UP_SCALE),
+                    )
                 });
                 helpers.opt_tier_up = &mut **c as *mut u32 as u64;
             }

@@ -56,8 +56,16 @@ impl<'p> Vm<'p> {
             } else {
                 stack[..len].make_ascii_lowercase();
             }
-            self.heap
-                .alloc_str_settled(crate::heap::JsStr::from_ascii_slice(&stack[..len]))
+            let js = crate::heap::JsStr::from_ascii_slice(&stack[..len]);
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            let idx_out = if len <= 8 {
+                self.heap.alloc_str_settled_packed_ascii(js)
+            } else {
+                self.heap.alloc_str_settled(js)
+            };
+            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            let idx_out = self.heap.alloc_str_settled(js);
+            idx_out
         } else {
             let mut buf = self.heap.take_byte_buf(len);
             if let HeapObj::Str(js) = self.heap.get(idx) {
@@ -155,8 +163,14 @@ impl<'p> Vm<'p> {
         super::builtins::builtin_stats_count(self, recv, "charCodeAt");
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::StringOps);
         let i = arg.as_int();
-        let unit = if i >= 0 {
-            self.heap_unit_at(recv.heap_index(), i as usize)
+        let unit = if i < 0 {
+            None
+        } else if let HeapObj::Str(s) = self.heap.get(recv.heap_index()) {
+            if s.is_ascii() {
+                s.as_bytes().get(i as usize).map(|&b| b as u16)
+            } else {
+                self.heap_unit_at(recv.heap_index(), i as usize)
+            }
         } else {
             None
         };
@@ -179,8 +193,14 @@ impl<'p> Vm<'p> {
         super::builtins::builtin_stats_count(self, recv, "charCodeAt");
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::StringOps);
         let i = arg.as_int();
-        let unit = if i >= 0 {
-            self.heap_unit_at(recv.heap_index(), i as usize)
+        let unit = if i < 0 {
+            None
+        } else if let HeapObj::Str(s) = self.heap.get(recv.heap_index()) {
+            if s.is_ascii() {
+                s.as_bytes().get(i as usize).map(|&b| b as u16)
+            } else {
+                self.heap_unit_at(recv.heap_index(), i as usize)
+            }
         } else {
             None
         };
@@ -671,6 +691,23 @@ impl<'p> Vm<'p> {
 
     /// Allocate a WTF-8 buffer built by the appenders above as a guest string.
     pub(crate) fn alloc_wtf8(&mut self, out: Vec<u8>) -> Value {
+        match out.len() {
+            0 => {
+                self.heap.return_byte_buf(out);
+                return Value::heap(crate::heap::INTERN_EMPTY);
+            }
+            1 if out[0] < 128 => {
+                let b = out[0] as u32;
+                self.heap.return_byte_buf(out);
+                return Value::heap(b);
+            }
+            len if len <= crate::heap::STR_INLINE_CAP && out.is_ascii() => {
+                let js = crate::heap::JsStr::from_ascii_slice(&out);
+                self.heap.return_byte_buf(out);
+                return Value::heap(self.heap.alloc_str_settled(js));
+            }
+            _ => {}
+        }
         Value::heap(self.heap.alloc_js(crate::heap::JsStr::from_wtf8(out)))
     }
 
@@ -881,7 +918,9 @@ impl<'p> Vm<'p> {
                                 }
                                 _ => return Ok(None),
                             };
-                            return Ok(Some(Value::heap(self.heap.alloc_str_settled(js))));
+                            return Ok(Some(Value::heap(
+                                self.heap.alloc_str_settled_packed_ascii(js),
+                            )));
                         }
                         let mut buf = self.heap.take_byte_buf(b - a);
                         if let HeapObj::Str(js) = self.heap.get(idx) {
@@ -1385,7 +1424,9 @@ impl<'p> Vm<'p> {
                                         parts.push(Value::heap(idx));
                                     } else if ascii && len <= crate::heap::STR_INLINE_CAP {
                                         let js = crate::heap::JsStr::from_ascii_slice(&raw[a..b]);
-                                        parts.push(Value::heap(self.heap.alloc_str_settled(js)));
+                                        parts.push(Value::heap(
+                                            self.heap.alloc_str_settled_packed_ascii(js),
+                                        ));
                                     } else {
                                         let mut buf = self.heap.take_byte_buf(len);
                                         buf.extend_from_slice(&raw[a..b]);
@@ -1869,7 +1910,7 @@ impl<'p> Vm<'p> {
                     }
                     _ => return None,
                 };
-                return Some(Value::heap(self.heap.alloc_str_settled(js)));
+                return Some(Value::heap(self.heap.alloc_str_settled_packed_ascii(js)));
             }
             let mut buf = self.heap.take_byte_buf(b - a);
             if let HeapObj::Str(js) = self.heap.get(idx) {
@@ -2007,7 +2048,7 @@ impl<'p> Vm<'p> {
                     }
                     _ => unreachable!(),
                 };
-                parts.push(Value::heap(self.heap.alloc_str_settled(js)));
+                parts.push(Value::heap(self.heap.alloc_str_settled_packed_ascii(js)));
             } else {
                 let mut buf = self.heap.take_byte_buf(len);
                 if let HeapObj::Str(js) = self.heap.get(idx) {

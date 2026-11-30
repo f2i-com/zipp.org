@@ -251,8 +251,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zipp-bytecode"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "rustc-hash",
+]
+
+[[package]]
 name = "zipp-numparse"
-version = "0.0.43"
+version = "0.1.0"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -260,14 +268,18 @@ dependencies = [
 
 [[package]]
 name = "zipp-phpparse"
-version = "0.0.43"
+version = "0.1.0"
 dependencies = [
  "zipp-numparse",
 ]
 
 [[package]]
+name = "zipp-plugin-api"
+version = "0.1.0"
+
+[[package]]
 name = "zipp-pyparse"
-version = "0.0.43"
+version = "0.1.0"
 dependencies = [
  "bumpalo",
  "rustc-hash",
@@ -286,22 +298,24 @@ dependencies = [
 
 [[package]]
 name = "zipp-rsparse"
-version = "0.0.43"
+version = "0.1.0"
 dependencies = [
  "zipp-numparse",
 ]
 
 [[package]]
 name = "zipp-vm"
-version = "0.0.43"
+version = "0.1.0"
 dependencies = [
  "memchr",
  "num-bigint",
  "num-traits",
  "rustc-hash",
  "self_cell",
+ "zipp-bytecode",
  "zipp-numparse",
  "zipp-phpparse",
+ "zipp-plugin-api",
  "zipp-pyparse",
  "zipp-regress",
  "zipp-rsparse",

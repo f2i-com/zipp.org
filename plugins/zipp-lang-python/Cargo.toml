@@ -1,0 +1,18 @@
+[package]
+name = "zipp-lang-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-VM-duplication Python 3.13 language plugin for ZIPP (async/await, 78 stdlib + torch modules, executing directly on core zipp.exe VM + JIT)."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
+zipp-bytecode = { path = "../../crates/zipp-bytecode", features = ["python"] }
+zipp-pyparse = { path = "../../crates/zipp-vm/src/lang/python/parser" }
+num-bigint = "0.5"
+
+[build-dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }

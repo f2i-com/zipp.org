@@ -1,0 +1,17 @@
+[package]
+name = "zipp-lang-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-VM-duplication Rust language plugin for ZIPP (scripts, Cargo projects, #[test], macro_rules!, executing directly on core zipp.exe VM + JIT)."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
+zipp-bytecode = { path = "../../crates/zipp-bytecode", features = ["rust"] }
+zipp-rsparse = { path = "../../crates/zipp-vm/src/lang/rust/parser" }
+
+[build-dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }

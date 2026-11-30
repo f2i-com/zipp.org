@@ -1387,6 +1387,31 @@ impl<'p> Vm<'p> {
     /// (`Reflect.defineProperty(o, k, {value, writable, enumerable,
     /// configurable})`, softn.com's apps a few hundred thousand times a
     /// second) spent more time naming the fields than defining the property.
+    #[inline]
+    fn obj_proto_desc_clean(&self) -> bool {
+        let op = self.obj_proto;
+        if op == 0 || self.proto_of.raw_bits(op) != 0 || !self.ic_obj_ok(op) {
+            return false;
+        }
+        let ver = self.heap.version_of(op);
+        if ver != 0 && self.obj_proto_desc_clean_ver.get() == ver {
+            return true;
+        }
+        let HeapObj::Object(pm) = self.heap.get(op) else {
+            return false;
+        };
+        if pm.is_ctor || pm.class.is_some() {
+            return false;
+        }
+        for k in ["enumerable", "configurable", "value", "writable", "get", "set"] {
+            if pm.pos(k).is_some() {
+                return false;
+            }
+        }
+        self.obj_proto_desc_clean_ver.set(ver);
+        true
+    }
+
     #[allow(clippy::type_complexity)]
     fn plain_descriptor_fields(
         &self,
@@ -1404,17 +1429,68 @@ impl<'p> Vm<'p> {
             Thrown,
         >,
     > {
-        let read = |key: &str| match self.plain_chain_get_str(desc, key)? {
-            crate::vm::values::PlainGet::Data(v) => Some(Some(v)),
-            crate::vm::values::PlainGet::Absent => Some(None),
-            crate::vm::values::PlainGet::Getter(_) => None,
+        let (enumerable, configurable, value, writable, get, set) = 'fields: {
+            // Single-pass own-slot scan for fresh plain descriptor literals
+            // (`{ value, writable, enumerable, configurable }`, `{ get, set }`,
+            // etc.) when `Object.prototype` carries none of the 6 descriptor
+            // keys: avoids 6 separate `plain_chain_get_str` + `own_pos_in`
+            // lookups + prototype walks per `Object.defineProperty`.
+            if desc.is_heap() && self.deferred_ns_state.is_empty() {
+                let di = desc.heap_index();
+                if self.proto_of.raw_bits(di) == 0
+                    && di != self.obj_proto
+                    && self.ic_obj_ok(di)
+                    && self.obj_proto_desc_clean()
+                {
+                    if let HeapObj::Object(m) = self.heap.get(di) {
+                        let n = m.slot_len();
+                        if !m.is_ctor && m.class.is_none() && !m.has_holes() && n <= 8 {
+                            let (
+                                mut enumerable,
+                                mut configurable,
+                                mut value,
+                                mut writable,
+                                mut get,
+                                mut set,
+                            ) = (None, None, None, None, None, None);
+                            for i in 0..n {
+                                let slot = match m.key_at(i).as_bytes() {
+                                    b"value" => &mut value,
+                                    b"writable" => &mut writable,
+                                    b"enumerable" => &mut enumerable,
+                                    b"configurable" => &mut configurable,
+                                    b"get" => &mut get,
+                                    b"set" => &mut set,
+                                    _ => continue,
+                                };
+                                if m.is_accessor_at(i) {
+                                    return None;
+                                }
+                                let v = m.val_at(i);
+                                if v.is_uninitialized() {
+                                    return None;
+                                }
+                                *slot = Some(v);
+                            }
+                            break 'fields (enumerable, configurable, value, writable, get, set);
+                        }
+                    }
+                }
+            }
+            let read = |key: &str| match self.plain_chain_get_str(desc, key)? {
+                crate::vm::values::PlainGet::Data(v) => Some(Some(v)),
+                crate::vm::values::PlainGet::Absent => Some(None),
+                crate::vm::values::PlainGet::Getter(_) => None,
+            };
+            (
+                read("enumerable")?,
+                read("configurable")?,
+                read("value")?,
+                read("writable")?,
+                read("get")?,
+                read("set")?,
+            )
         };
-        let enumerable = read("enumerable")?;
-        let configurable = read("configurable")?;
-        let value = read("value")?;
-        let writable = read("writable")?;
-        let get = read("get")?;
-        let set = read("set")?;
         // Steps 12.b / 14.b and 15, in the general path's order.
         if get.is_some_and(|g| g != Value::UNDEFINED && !self.is_callable(g)) {
             return Some(Err(Thrown::from_static("TypeError: Getter must be a function")));

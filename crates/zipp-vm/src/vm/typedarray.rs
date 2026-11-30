@@ -525,6 +525,13 @@ impl<'p> Vm<'p> {
                 self.ta_len_kinds |= 1 << kind;
             }
         }
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        {
+            let slot = self.ta_read_cache[super::ta_read_cache_slot(ta_idx)];
+            if slot.ta_idx == ta_idx && slot.epoch == self.ab_detach_epoch {
+                return Some(slot.len);
+            }
+        }
         Some(self.ta_effective_len(ta_idx).unwrap_or(0))
     }
 
@@ -1219,8 +1226,33 @@ impl<'p> Vm<'p> {
 
     /// [`Self::dataview_proto_read`] for the accessor at `DV_PROTO_METHODS`
     /// entry `method`, named by its entry rather than its name.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn dataview_proto_read_slot(&self, view_idx: u32, method: usize) -> Option<u64> {
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        {
+            let dv = self.dv_cache;
+            if dv.view_idx == view_idx
+                && dv.pristine_ver != u32::MAX
+                && self.heap.version_of(view_idx) == dv.pristine_ver
+                && self.dataview_proto != 0
+                && self.heap.version_of(self.dataview_proto) == self.dataview_proto_clean_ver
+                && method < 20
+            {
+                // SAFETY: `dataview_proto_clean_ver` was recorded at boot after
+                // verifying `dataview_proto` has >= 20 own non-accessor data slots
+                // matching `DV_PROTO_METHODS[0..20]`. Any key add/delete, descriptor
+                // redefinition, or `vals` reallocation bumps `dataview_proto`'s
+                // version, so matching `dataview_proto_clean_ver` proves
+                // `dataview_proto_vals_ptr[0..20]` still names those live slots
+                // (including in-place data value overwrites).
+                return Some(unsafe { (*self.dataview_proto_vals_ptr.add(method)).bits() });
+            }
+        }
+        self.dataview_proto_read_slot_slow(view_idx, method)
+    }
+
+    #[inline(never)]
+    fn dataview_proto_read_slot_slow(&self, view_idx: u32, method: usize) -> Option<u64> {
         let HeapObj::DataView {
             pristine_version, ..
         } = self.heap.get(view_idx)
@@ -1294,7 +1326,93 @@ impl<'p> Vm<'p> {
         if self.heap.version_of(view_idx) != pristine_version || !self.dataview_entry_is_boot(slot) {
             return DV_SITE_DECLINE;
         }
-        self.dataview_site_run(buffer, byte_offset, byte_length, slot, base, arg_base, argc)
+        self.dataview_site_run(
+            view_idx,
+            pristine_version,
+            buffer,
+            byte_offset,
+            byte_length,
+            slot,
+            base,
+            arg_base,
+            argc,
+        )
+    }
+
+    /// Ultra-lean inline fast path for `CallWithThisDv` hitting `dv_cache`
+    /// (zero `HeapObj::DataView` / `HeapObj::ArrayBuffer` lookups). Returns
+    /// `DV_SITE_DECLINE` on any cache miss, OOB, or edge case.
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn dataview_site_captured_cached(
+        &self,
+        recv: Value,
+        callee: Value,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> u64 {
+        if !recv.is_heap() || !callee.is_heap() || !self.realm_global_objs.is_empty() {
+            return DV_SITE_DECLINE;
+        }
+        let view_idx = recv.heap_index();
+        let dv = self.dv_cache;
+        if dv.view_idx != view_idx
+            || dv.epoch != self.ab_detach_epoch
+            || !self.dv_tracking.is_empty()
+            || site_stats_on(self)
+        {
+            return DV_SITE_DECLINE;
+        }
+        let slot = if self.dataview_native_base != 0 {
+            let s = callee.heap_index().wrapping_sub(self.dataview_native_base) as usize;
+            if s < 20 {
+                s
+            } else {
+                let HeapObj::Native(id) = *self.heap.get(callee.heap_index()) else {
+                    return DV_SITE_DECLINE;
+                };
+                id.wrapping_sub(native::DV_METHOD_BASE) as usize
+            }
+        } else {
+            let HeapObj::Native(id) = *self.heap.get(callee.heap_index()) else {
+                return DV_SITE_DECLINE;
+            };
+            id.wrapping_sub(native::DV_METHOD_BASE) as usize
+        };
+        let at = base + arg_base as usize;
+        let argc = argc as usize;
+        let position = if argc > 0 { self.regs[at] } else { Value::UNDEFINED };
+        if !position.is_int() || position.as_int() < 0 {
+            return DV_SITE_DECLINE;
+        }
+        let pos = position.as_int() as usize;
+        if slot < 8 {
+            let flag = if argc > 1 { self.regs[at + 1] } else { Value::UNDEFINED };
+            let Some(little) = flag.truthy_primitive() else {
+                return DV_SITE_DECLINE;
+            };
+            // SAFETY: `dv.epoch == self.ab_detach_epoch` and `dv_tracking.is_empty()`.
+            match unsafe { dv.read_fast(slot, pos, little) } {
+                Some(v) => v.bits(),
+                None => DV_SITE_DECLINE,
+            }
+        } else if (10..=17).contains(&slot) {
+            let value = if argc > 1 { self.regs[at + 1] } else { Value::UNDEFINED };
+            let flag = if argc > 2 { self.regs[at + 2] } else { Value::UNDEFINED };
+            let Some(little) = flag.truthy_primitive() else {
+                return DV_SITE_DECLINE;
+            };
+            // SAFETY: `dv.epoch == self.ab_detach_epoch`, `dv_tracking.is_empty()`,
+            // and `write_fast` checks `dv.writable` and bounds.
+            if unsafe { dv.write_fast(slot, pos, little, value) } {
+                Value::UNDEFINED.bits()
+            } else {
+                DV_SITE_DECLINE
+            }
+        } else {
+            DV_SITE_DECLINE
+        }
     }
 
     /// [`Self::dataview_site_call`] for the split member call
@@ -1313,6 +1431,13 @@ impl<'p> Vm<'p> {
         arg_base: u16,
         argc: u16,
     ) -> u64 {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let fast = self.dataview_site_captured_cached(recv, callee, base, arg_base, argc);
+            if fast != DV_SITE_DECLINE {
+                return fast;
+            }
+        }
         if !recv.is_heap() || !callee.is_heap() || !self.realm_global_objs.is_empty() {
             return DV_SITE_DECLINE;
         }
@@ -1323,16 +1448,27 @@ impl<'p> Vm<'p> {
         if !matches!(slot, 0..=7 | 10..=17) {
             return DV_SITE_DECLINE;
         }
+        let view_idx = recv.heap_index();
         let HeapObj::DataView {
             buffer,
+            pristine_version,
             byte_offset,
             byte_length,
-            ..
-        } = *self.heap.get(recv.heap_index())
+        } = *self.heap.get(view_idx)
         else {
             return DV_SITE_DECLINE;
         };
-        self.dataview_site_run(buffer, byte_offset, byte_length, slot, base, arg_base, argc)
+        self.dataview_site_run(
+            view_idx,
+            pristine_version,
+            buffer,
+            byte_offset,
+            byte_length,
+            slot,
+            base,
+            arg_base,
+            argc,
+        )
     }
 
     /// Whether %DataView.prototype%'s entry `slot` (a numeric getter's or
@@ -1373,6 +1509,8 @@ impl<'p> Vm<'p> {
     #[allow(clippy::too_many_arguments)]
     fn dataview_site_run(
         &mut self,
+        view_idx: u32,
+        pristine_version: u32,
         buffer: u32,
         byte_offset: usize,
         byte_length: usize,
@@ -1381,6 +1519,8 @@ impl<'p> Vm<'p> {
         arg_base: u16,
         argc: u16,
     ) -> u64 {
+        #[cfg(feature = "safe-sandbox")]
+        let _ = (view_idx, pristine_version);
         const DECLINE: u64 = DV_SITE_DECLINE;
         let at = base + arg_base as usize;
         let argc = argc as usize;
@@ -1403,6 +1543,33 @@ impl<'p> Vm<'p> {
                 && size <= byte_length
                 && pos <= byte_length - size
         };
+        // Populate `dv_cache` once per epoch for fixed-length non-resizable
+        // non-shared buffers so subsequent accesses hit raw pointer fast paths.
+        #[cfg(not(feature = "safe-sandbox"))]
+        if (self.dv_cache.view_idx != view_idx || self.dv_cache.epoch != self.ab_detach_epoch)
+            && (self.ab_max.is_empty() || !self.ab_max.contains_key(&buffer))
+            && (self.shared_buffers.is_empty() || !self.shared_buffers.contains(&buffer))
+        {
+            let writable = self.immutable_buffers.is_empty() || !self.immutable_buffers.contains(&buffer);
+            if let HeapObj::ArrayBuffer {
+                data,
+                detached: false,
+            } = self.heap.get_mut(buffer)
+            {
+                if byte_offset.checked_add(byte_length).is_some_and(|end| end <= data.len()) {
+                    // SAFETY: `byte_offset + byte_length <= data.len()`.
+                    let ptr = unsafe { data.as_mut_ptr().add(byte_offset) };
+                    self.dv_cache = super::DvCacheSlot {
+                        ptr,
+                        byte_len: byte_length,
+                        view_idx,
+                        epoch: self.ab_detach_epoch,
+                        pristine_ver: pristine_version,
+                        writable,
+                    };
+                }
+            }
+        }
         let abs = byte_offset.wrapping_add(pos);
         if setter {
             let value = if argc > 1 { self.regs[at + 1] } else { Value::UNDEFINED };
@@ -2219,21 +2386,23 @@ impl<'p> Vm<'p> {
             && (self.ab_max.is_empty() || !self.ab_max.contains_key(&buf))
             && (self.shared_buffers.is_empty() || !self.shared_buffers.contains(&buf))
         {
+            let writable = self.immutable_buffers.is_empty() || !self.immutable_buffers.contains(&buf);
             if let HeapObj::ArrayBuffer {
                 data,
                 detached: false,
-            } = self.heap.get(buf)
+            } = self.heap.get_mut(buf)
             {
                 let shift = TA_SIZE_SHIFT[knd as usize];
                 if boff <= data.len() && len <= ((data.len() - boff) >> shift) {
                     // SAFETY: `boff <= data.len()` and `len << shift <= data.len() - boff`.
-                    let ptr = unsafe { data.as_ptr().add(boff) };
+                    let ptr = unsafe { data.as_mut_ptr().add(boff) };
                     let slot = super::TaReadSlot {
                         ptr,
                         len,
                         ta_idx,
                         epoch: self.ab_detach_epoch,
                         kind: knd,
+                        writable,
                     };
                     self.ta_read_cache[super::ta_read_cache_slot(ta_idx)] = slot;
                     if i >= len {
@@ -2270,6 +2439,37 @@ impl<'p> Vm<'p> {
         // frame; the general form, out of line, cost every store its
         // register saves.
         if (self.ta_tracking.is_empty() || !self.ta_tracking.contains(&view.ta_idx)) && ta_direct_store_enabled() {
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            if matches!(view.kind, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8)
+                && (self.ab_max.is_empty() || !self.ab_max.contains_key(&view.buffer))
+                && (self.shared_buffers.is_empty() || !self.shared_buffers.contains(&view.buffer))
+            {
+                let cache_slot = super::ta_read_cache_slot(view.ta_idx);
+                let cur = self.ta_read_cache[cache_slot];
+                if cur.ta_idx != view.ta_idx || cur.epoch != self.ab_detach_epoch {
+                    if let HeapObj::ArrayBuffer {
+                        data,
+                        detached: false,
+                    } = self.heap.get_mut(view.buffer)
+                    {
+                        let shift = TA_SIZE_SHIFT[view.kind as usize];
+                        if view.byte_offset <= data.len()
+                            && view.stored_len <= ((data.len() - view.byte_offset) >> shift)
+                        {
+                            // SAFETY: caller excluded immutable buffers, and bounds fit `data`.
+                            let ptr = unsafe { data.as_mut_ptr().add(view.byte_offset) };
+                            self.ta_read_cache[cache_slot] = super::TaReadSlot {
+                                ptr,
+                                len: view.stored_len,
+                                ta_idx: view.ta_idx,
+                                epoch: self.ab_detach_epoch,
+                                kind: view.kind,
+                                writable: true,
+                            };
+                        }
+                    }
+                }
+            }
             return self.ta_interp_numeric_set_fixed(
                 view.buffer,
                 view.kind,
@@ -2642,6 +2842,52 @@ impl<'p> Vm<'p> {
                 break;
             }
             data[off..off + size].copy_from_slice(&ta_encode(kind, f)[..size]);
+        }
+    }
+
+    /// Constant-value fill for `TypedArray.prototype.fill` (non-BigInt views):
+    /// encodes `f` once and uses `memset` (`slice.fill`) for zero / single-byte
+    /// patterns, avoiding per-element `ta_encode` + bounds checks.
+    pub(crate) fn ta_fill_number(&mut self, ta_idx: u32, start: usize, end: usize, f: f64) {
+        if start >= end {
+            return;
+        }
+        let (buffer, kind, byte_offset) = match self.heap.get(ta_idx) {
+            HeapObj::TypedArray {
+                buffer,
+                kind,
+                byte_offset,
+                ..
+            } => (*buffer, *kind, *byte_offset),
+            _ => return,
+        };
+        debug_assert!(!native::TA_KINDS[kind as usize].2, "a BigInt view stores BigInts");
+        let size = native::TA_KINDS[kind as usize].1;
+        let len = self.ta_effective_len(ta_idx).unwrap_or(0);
+        let hi = end.min(len);
+        if start >= hi {
+            return;
+        }
+        let HeapObj::ArrayBuffer { data, detached } = self.heap.get_mut(buffer) else {
+            return;
+        };
+        if *detached {
+            return;
+        }
+        let b_start = byte_offset + start * size;
+        let b_end = (byte_offset + hi * size).min(data.len());
+        if b_start >= b_end {
+            return;
+        }
+        let slice = &mut data[b_start..b_end];
+        let enc = ta_encode(kind, f);
+        let pat = &enc[..size];
+        if size == 1 || pat.iter().all(|&b| b == pat[0]) {
+            slice.fill(pat[0]);
+        } else {
+            for chunk in slice.chunks_exact_mut(size) {
+                chunk.copy_from_slice(pat);
+            }
         }
     }
 
@@ -3570,6 +3816,1273 @@ fn sab_atomic_op(
     // keeps internal exhaustive call paths type-correct without exposing raw
     // shared-memory operations to untrusted code.
     0
+}
+
+/// Pure-Rust interpreter superinstruction descriptor for counted `Float32Array`
+/// / `Float64Array` MAC (`sum += a[base1 + i] * b[base2 + i]`) and SAXPY
+/// (`out[base1 + i] += src[base2 + i] * scale`) loops.
+///
+/// 100% safe Rust — accelerates both native `ZIPP_NOJIT=1` (`loop_tier` +
+/// `dispatch_body`) and SoftN browser WASM (`safe-sandbox,wasm-lite`) with
+/// zero runtime codegen and bit-exact left-to-right IEEE-754 `f64` arithmetic.
+#[cfg(not(feature = "meter-only"))]
+#[derive(Clone, Copy)]
+pub(crate) struct InterpTaLoop {
+    pub(crate) head_ip: u32,
+    pub(crate) exit_ip: u32,
+    pub(crate) kind: InterpTaLoopKind,
+}
+
+#[cfg(not(feature = "meter-only"))]
+#[derive(Clone, Copy)]
+pub(crate) enum InterpTaLoopKind {
+    Mac {
+        col: u16,
+        cols: u16,
+        sum: u16,
+        arr1: u16,
+        base1: Option<u16>,
+        idx1: Option<u16>,
+        v1: u16,
+        arr2: u16,
+        base2: Option<u16>,
+        idx2: Option<u16>,
+        v2: u16,
+        prod: u16,
+    },
+    Saxpy {
+        k: u16,
+        width: u16,
+        out_obj: u16,
+        out_base: Option<u16>,
+        out_idx: Option<u16>,
+        out_tpk: Option<u16>,
+        cur_out: u16,
+        prop_obj: Option<(u16, u32, u16)>,
+        src_obj: u16,
+        src_base: Option<u16>,
+        src_idx: Option<u16>,
+        v_src: u16,
+        scale: u16,
+        prod: u16,
+        new_out: u16,
+    },
+    GbdtTree {
+        tree: u16,
+        trees: u16,
+        internal: u16,
+        leaf_count: u16,
+        row: u16,
+        sum: u16,
+        split_arr: u16,
+        feat_ta: u16,
+        thr_arr: u16,
+        leaves_arr: u16,
+    },
+}
+
+#[cfg(not(feature = "meter-only"))]
+fn collect_jump_targets(code: &[Instr]) -> Vec<bool> {
+    let mut is_target = vec![false; code.len()];
+    let mut mark = |t: u32| {
+        if let Some(slot) = is_target.get_mut(t as usize) {
+            *slot = true;
+        }
+    };
+    for i in code {
+        match *i {
+            Instr::Jump { target }
+            | Instr::JumpIfFalse { target, .. }
+            | Instr::JumpIfTrue { target, .. }
+            | Instr::JumpIfNotLt { target, .. }
+            | Instr::JumpIfNotLe { target, .. }
+            | Instr::JumpFinally { target, .. }
+            | Instr::PushFinally { target, .. }
+            | Instr::FuseAddIntJump { target, .. }
+            | Instr::FuseIntCmpJump { target, .. }
+            | Instr::FuseGlobalCmpJump { target, .. }
+            | Instr::FuseGlobalIntCmpJump { target, .. }
+            | Instr::FuseGlobalIncJump { target, .. }
+            | Instr::FuseEqJump { target, .. }
+            | Instr::FuseIntEqJump { target, .. }
+            | Instr::FuseIntNeJump { target, .. }
+            | Instr::FuseConstEqJump { target, .. }
+            | Instr::FuseTypeOfJump { target, .. }
+            | Instr::FuseNotJump { target, .. }
+            | Instr::FuseNullJump { target, .. } => mark(target),
+            Instr::PushHandler { catch_target, .. } => mark(catch_target),
+            Instr::FuseIntSwitch { .. } | Instr::FuseStrSwitch { .. } => {
+                // Conservatively mark everything if a switch exists; functions
+                // with switches won't have jump targets inside tight MAC/SAXPY
+                // bodies unless targeted, so fall back cleanly on switch tables.
+                is_target.fill(true);
+                return is_target;
+            }
+            _ => {}
+        }
+    }
+    is_target
+}
+
+#[cfg(not(feature = "meter-only"))]
+fn match_interp_ta_mac(code: &[Instr], ip: usize, is_target: &[bool]) -> Option<InterpTaLoop> {
+    let Instr::JumpIfNotLt { a: col, b: cols, target: exit_target } = *code.get(ip)? else {
+        return None;
+    };
+    let exit_ip = exit_target as usize;
+    if exit_ip < ip + 6 || exit_ip > ip + 10 || exit_ip > code.len() || col == cols {
+        return None;
+    }
+    let loop_end = exit_ip - 1;
+    if !matches!(code[loop_end], Instr::Jump { target } if target as usize == ip) {
+        return None;
+    }
+    if is_target[(ip + 1)..=loop_end].iter().any(|&b| b) {
+        return None;
+    }
+    let mut cur = ip + 1;
+    let mut base1 = None;
+    let mut idx1 = None;
+    let mut key1 = col;
+    if let Instr::Add { dst, a, b } = *code.get(cur)? {
+        if a == col && b != col {
+            base1 = Some(b);
+            idx1 = Some(dst);
+            key1 = dst;
+            cur += 1;
+        } else if b == col && a != col {
+            base1 = Some(a);
+            idx1 = Some(dst);
+            key1 = dst;
+            cur += 1;
+        }
+    }
+    let Instr::GetIndex { dst: v1, obj: arr1, key: gk1 } = *code.get(cur)? else {
+        return None;
+    };
+    if gk1 != key1 {
+        return None;
+    }
+    cur += 1;
+
+    let mut base2 = None;
+    let mut idx2 = None;
+    let mut key2 = col;
+    if let Instr::Add { dst, a, b } = *code.get(cur)? {
+        if a == col && b != col {
+            base2 = Some(b);
+            idx2 = Some(dst);
+            key2 = dst;
+            cur += 1;
+        } else if b == col && a != col {
+            base2 = Some(a);
+            idx2 = Some(dst);
+            key2 = dst;
+            cur += 1;
+        }
+    }
+    let Instr::GetIndex { dst: v2, obj: arr2, key: gk2 } = *code.get(cur)? else {
+        return None;
+    };
+    if gk2 != key2 {
+        return None;
+    }
+    cur += 1;
+
+    let Instr::Mul { dst: prod, a: ma, b: mb } = *code.get(cur)? else {
+        return None;
+    };
+    if !((ma == v1 && mb == v2) || (ma == v2 && mb == v1)) {
+        return None;
+    }
+    cur += 1;
+
+    let Instr::Add { dst: sum, a: aa, b: ab } = *code.get(cur)? else {
+        return None;
+    };
+    if !((aa == sum && ab == prod) || (ab == sum && aa == prod)) {
+        return None;
+    }
+    cur += 1;
+
+    let Instr::AddInt { dst: ci_dst, a: ci_a, imm: 1, .. } = *code.get(cur)? else {
+        return None;
+    };
+    if ci_dst != col || ci_a != col || cur + 1 != loop_end {
+        return None;
+    }
+    // Verify no scratch register clobbers a loop-invariant input or live operand.
+    let inv = |r: u16| {
+        r == col
+            || r == cols
+            || r == sum
+            || r == arr1
+            || r == arr2
+            || base1 == Some(r)
+            || base2 == Some(r)
+    };
+    if sum == col
+        || sum == cols
+        || sum == arr1
+        || sum == arr2
+        || base1 == Some(sum)
+        || base2 == Some(sum)
+        || base1 == Some(col)
+        || base2 == Some(col)
+        || arr1 == col
+        || arr2 == col
+    {
+        return None;
+    }
+    if idx1.is_some_and(inv)
+        || inv(v1)
+        || idx2.is_some_and(|r| inv(r) || r == v1)
+        || inv(v2)
+        || v2 == v1
+        || inv(prod)
+    {
+        return None;
+    }
+    Some(InterpTaLoop {
+        head_ip: ip as u32,
+        exit_ip: exit_target,
+        kind: InterpTaLoopKind::Mac {
+            col,
+            cols,
+            sum,
+            arr1,
+            base1,
+            idx1,
+            v1,
+            arr2,
+            base2,
+            idx2,
+            v2,
+            prod,
+        },
+    })
+}
+
+#[cfg(not(feature = "meter-only"))]
+fn match_interp_ta_saxpy(
+    code: &[Instr],
+    string_constants: &[String],
+    ip: usize,
+    is_target: &[bool],
+) -> Option<InterpTaLoop> {
+    let Instr::JumpIfNotLt { a: k, b: width, target: exit_target } = *code.get(ip)? else {
+        return None;
+    };
+    let exit_ip = exit_target as usize;
+    if exit_ip < ip + 8 || exit_ip > ip + 15 || exit_ip > code.len() || k == width {
+        return None;
+    }
+    let loop_end = exit_ip - 1;
+    if !matches!(code[loop_end], Instr::Jump { target } if target as usize == ip) {
+        return None;
+    }
+    if is_target[(ip + 1)..=loop_end].iter().any(|&b| b) {
+        return None;
+    }
+    let mut cur = ip + 1;
+    let mut out_base = None;
+    let mut out_idx = None;
+    let mut out_key = k;
+    if let Instr::Add { dst, a, b } = *code.get(cur)? {
+        if a == k && b != k {
+            out_base = Some(b);
+            out_idx = Some(dst);
+            out_key = dst;
+            cur += 1;
+        } else if b == k && a != k {
+            out_base = Some(a);
+            out_idx = Some(dst);
+            out_key = dst;
+            cur += 1;
+        }
+    }
+    let mut out_tpk = None;
+    let mut tpk_obj = None;
+    if let Instr::ToPropKey { dst, obj, src } = *code.get(cur)? {
+        if src == out_key {
+            out_tpk = Some(dst);
+            tpk_obj = Some(obj);
+            out_key = dst;
+            cur += 1;
+        }
+    }
+    let Instr::GetIndex { dst: cur_out, obj: out_obj, key: gk_out } = *code.get(cur)? else {
+        return None;
+    };
+    if gk_out != out_key || tpk_obj.is_some_and(|o| o != out_obj) {
+        return None;
+    }
+    cur += 1;
+
+    let mut prop_obj = None;
+    if let Instr::GetProp { dst, obj, name } = *code.get(cur)? {
+        let key_str = string_constants.get(name as usize)?;
+        if !is_private_key(key_str) {
+            prop_obj = Some((obj, name, dst));
+            cur += 1;
+        }
+    }
+
+    let mut src_base = None;
+    let mut src_idx = None;
+    let mut src_key = k;
+    if let Instr::Add { dst, a, b } = *code.get(cur)? {
+        if a == k && b != k {
+            src_base = Some(b);
+            src_idx = Some(dst);
+            src_key = dst;
+            cur += 1;
+        } else if b == k && a != k {
+            src_base = Some(a);
+            src_idx = Some(dst);
+            src_key = dst;
+            cur += 1;
+        }
+    }
+    let Instr::GetIndex { dst: v_src, obj: src_obj, key: gk_src } = *code.get(cur)? else {
+        return None;
+    };
+    if gk_src != src_key {
+        return None;
+    }
+    if let Some((_, _, pdst)) = prop_obj {
+        if src_obj != pdst {
+            return None;
+        }
+    }
+    cur += 1;
+
+    let Instr::Mul { dst: prod, a: ma, b: mb } = *code.get(cur)? else {
+        return None;
+    };
+    let scale = if ma == v_src && mb != v_src {
+        mb
+    } else if mb == v_src && ma != v_src {
+        ma
+    } else {
+        return None;
+    };
+    cur += 1;
+
+    let Instr::Add { dst: new_out, a: aa, b: ab } = *code.get(cur)? else {
+        return None;
+    };
+    if !((aa == cur_out && ab == prod) || (ab == cur_out && aa == prod)) {
+        return None;
+    }
+    cur += 1;
+
+    let Instr::SetIndex { obj: s_obj, key: s_key, val: s_val } = *code.get(cur)? else {
+        return None;
+    };
+    if s_obj != out_obj || s_key != out_key || s_val != new_out {
+        return None;
+    }
+    cur += 1;
+
+    let Instr::AddInt { dst: ci_dst, a: ci_a, imm: 1, .. } = *code.get(cur)? else {
+        return None;
+    };
+    if ci_dst != k || ci_a != k || cur + 1 != loop_end {
+        return None;
+    }
+
+    let inv = |r: u16| {
+        r == k
+            || r == width
+            || r == out_obj
+            || r == scale
+            || out_base == Some(r)
+            || src_base == Some(r)
+            || prop_obj.is_some_and(|(po, _, _)| r == po)
+            || (prop_obj.is_none() && r == src_obj)
+    };
+    if out_obj == k || scale == k || out_base == Some(k) || src_base == Some(k) {
+        return None;
+    }
+    if out_idx.is_some_and(inv)
+        || out_tpk.is_some_and(inv)
+        || inv(cur_out)
+        || prop_obj.is_some_and(|(_, _, pdst)| inv(pdst) || pdst == out_key || pdst == cur_out)
+        || src_idx.is_some_and(|r| inv(r) || r == out_key || r == cur_out || prop_obj.is_some_and(|(_, _, pd)| r == pd))
+        || inv(v_src)
+        || v_src == out_key
+        || v_src == cur_out
+        || inv(prod)
+        || prod == out_key
+        || prod == cur_out
+        || inv(new_out)
+        || new_out == out_key
+    {
+        return None;
+    }
+    Some(InterpTaLoop {
+        head_ip: ip as u32,
+        exit_ip: exit_target,
+        kind: InterpTaLoopKind::Saxpy {
+            k,
+            width,
+            out_obj,
+            out_base,
+            out_idx,
+            out_tpk,
+            cur_out,
+            prop_obj,
+            src_obj,
+            src_base,
+            src_idx,
+            v_src,
+            scale,
+            prod,
+            new_out,
+        },
+    })
+}
+
+/// Conservative forward CFG liveness check: returns `true` iff register `reg`
+/// is guaranteed to be overwritten before any read along every path starting at
+/// `start_ip` (up to `code.len()`).
+#[cfg(not(feature = "meter-only"))]
+fn reg_dead_at(code: &[Instr], start_ip: usize, reg: u16) -> bool {
+    let mut visited = vec![false; code.len()];
+    let mut work = vec![start_ip];
+    while let Some(mut cur) = work.pop() {
+        while cur < code.len() {
+            if visited[cur] {
+                break;
+            }
+            visited[cur] = true;
+            let ins = code[cur];
+            // Check reads before writes for common opcodes; conservatively
+            // return false on any instruction whose register use isn't listed.
+            match ins {
+                Instr::Return { src } => {
+                    if src == reg {
+                        return false;
+                    }
+                    break;
+                }
+                Instr::ReturnUndefined => break,
+                Instr::LoadInt { dst, .. }
+                | Instr::LoadConst { dst, .. }
+                | Instr::LoadBool { dst, .. }
+                | Instr::LoadNull { dst }
+                | Instr::LoadUndefined { dst }
+                | Instr::LoadGlobal { dst, .. }
+                | Instr::UpvalGet { dst, .. } => {
+                    if dst == reg {
+                        break;
+                    }
+                    cur += 1;
+                }
+                Instr::Move { dst, src }
+                | Instr::Neg { dst, a: src }
+                | Instr::Not { dst, a: src }
+                | Instr::BitNot { dst, a: src }
+                | Instr::AddInt { dst, a: src, .. }
+                | Instr::TypeOf { dst, a: src }
+                | Instr::TypeOfIs { dst, a: src, .. }
+                | Instr::GetProp { dst, obj: src, .. } => {
+                    if src == reg {
+                        return false;
+                    }
+                    if dst == reg {
+                        break;
+                    }
+                    cur += 1;
+                }
+                Instr::Add { dst, a, b }
+                | Instr::Sub { dst, a, b }
+                | Instr::Mul { dst, a, b }
+                | Instr::Div { dst, a, b }
+                | Instr::Mod { dst, a, b }
+                | Instr::Bitwise { dst, a, b, .. }
+                | Instr::Lt { dst, a, b }
+                | Instr::Le { dst, a, b }
+                | Instr::Gt { dst, a, b }
+                | Instr::Ge { dst, a, b }
+                | Instr::Eq { dst, a, b }
+                | Instr::Ne { dst, a, b }
+                | Instr::LooseEq { dst, a, b }
+                | Instr::LooseNe { dst, a, b }
+                | Instr::GetIndex { dst, obj: a, key: b } => {
+                    if a == reg || b == reg {
+                        return false;
+                    }
+                    if dst == reg {
+                        break;
+                    }
+                    cur += 1;
+                }
+                Instr::SetIndex { obj, key, val } => {
+                    if obj == reg || key == reg || val == reg {
+                        return false;
+                    }
+                    cur += 1;
+                }
+                Instr::SetProp { obj, val, .. } => {
+                    if obj == reg || val == reg {
+                        return false;
+                    }
+                    cur += 1;
+                }
+                Instr::Jump { target } => {
+                    cur = target as usize;
+                }
+                Instr::JumpIfFalse { cond, target } | Instr::JumpIfTrue { cond, target } => {
+                    if cond == reg {
+                        return false;
+                    }
+                    work.push(target as usize);
+                    cur += 1;
+                }
+                Instr::JumpIfNotLt { a, b, target } | Instr::JumpIfNotLe { a, b, target } => {
+                    if a == reg || b == reg {
+                        return false;
+                    }
+                    work.push(target as usize);
+                    cur += 1;
+                }
+                Instr::MathOp {
+                    dst,
+                    callee,
+                    this_v,
+                    arg_base,
+                    argc,
+                    ..
+                } => {
+                    if callee == reg
+                        || this_v == reg
+                        || (reg >= arg_base && reg < arg_base.saturating_add(argc))
+                    {
+                        return false;
+                    }
+                    if dst == reg {
+                        break;
+                    }
+                    cur += 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(feature = "meter-only"))]
+fn match_interp_gbdt_tree(code: &[Instr], ip: usize, is_target: &[bool]) -> Option<InterpTaLoop> {
+    let exit_ip = ip + 30;
+    if exit_ip > code.len() {
+        return None;
+    }
+    let Instr::JumpIfNotLt { a: tree, b: trees, target: exit_target } = code[ip] else {
+        return None;
+    };
+    if exit_target as usize != exit_ip {
+        return None;
+    }
+    let loop_end = ip + 29;
+    let Instr::Mul { dst: offset, a: ma, b: mb } = code[ip + 1] else { return None };
+    let internal = if ma == tree { mb } else if mb == tree { ma } else { return None };
+    let Instr::LoadInt { dst: node, val: 0 } = code[ip + 2] else { return None };
+    let Instr::JumpIfNotLt { a: na, b: nb, target: inner_exit } = code[ip + 3] else { return None };
+    if na != node || nb != internal || inner_exit as usize != ip + 23 { return None; }
+    let Instr::Add { dst: idx1, a: a1, b: b1 } = code[ip + 4] else { return None };
+    if !((a1 == offset && b1 == node) || (a1 == node && b1 == offset)) { return None; }
+    let Instr::GetIndex { dst: feat_idx, obj: split_arr, key: k1 } = code[ip + 5] else { return None };
+    if k1 != idx1 { return None; }
+    let Instr::LoadInt { dst: z0, val: 0 } = code[ip + 6] else { return None };
+    let Instr::Lt { dst: cond, a: lta, b: ltb } = code[ip + 7] else { return None };
+    if lta != feat_idx || ltb != z0 { return None; }
+    let Instr::JumpIfTrue { cond: jc1, target: t1 } = code[ip + 8] else { return None };
+    if jc1 != cond || t1 as usize != ip + 14 { return None; }
+    let Instr::Add { dst: idx2, a: a2, b: b2 } = code[ip + 9] else { return None };
+    let row = if a2 == feat_idx { b2 } else if b2 == feat_idx { a2 } else { return None };
+    let Instr::GetIndex { dst: feat_val, obj: feat_ta, key: k2 } = code[ip + 10] else { return None };
+    if k2 != idx2 { return None; }
+    let Instr::Add { dst: idx3, a: a3, b: b3 } = code[ip + 11] else { return None };
+    if !((a3 == offset && b3 == node) || (a3 == node && b3 == offset)) { return None; }
+    let Instr::GetIndex { dst: thr_val, obj: thr_arr, key: k3 } = code[ip + 12] else { return None };
+    if k3 != idx3 { return None; }
+    let Instr::Le { dst: cond2, a: lea, b: leb } = code[ip + 13] else { return None };
+    if cond2 != cond || lea != feat_val || leb != thr_val { return None; }
+    let Instr::JumpIfFalse { cond: jc2, target: t2 } = code[ip + 14] else { return None };
+    if jc2 != cond || t2 as usize != ip + 19 { return None; }
+    let Instr::LoadInt { dst: c2a, val: 2 } = code[ip + 15] else { return None };
+    let Instr::Mul { dst: m2a, a: m2aa, b: m2ab } = code[ip + 16] else { return None };
+    if !((m2aa == c2a && m2ab == node) || (m2ab == c2a && m2aa == node)) { return None; }
+    let Instr::AddInt { dst: ad1, a: aa1, imm: 1, .. } = code[ip + 17] else { return None };
+    if ad1 != node || aa1 != m2a { return None; }
+    let Instr::Jump { target: j_latch } = code[ip + 18] else { return None };
+    if j_latch as usize != ip + 22 { return None; }
+    let Instr::LoadInt { dst: c2b, val: 2 } = code[ip + 19] else { return None };
+    let Instr::Mul { dst: m2b, a: m2ba, b: m2bb } = code[ip + 20] else { return None };
+    if !((m2ba == c2b && m2bb == node) || (m2bb == c2b && m2ba == node)) { return None; }
+    let Instr::AddInt { dst: ad2, a: aa2, imm: 2, .. } = code[ip + 21] else { return None };
+    if ad2 != node || aa2 != m2b { return None; }
+    let Instr::Jump { target: j_inner } = code[ip + 22] else { return None };
+    if j_inner as usize != ip + 3 { return None; }
+    let Instr::Mul { dst: tlc, a: lma, b: lmb } = code[ip + 23] else { return None };
+    let leaf_count = if lma == tree { lmb } else if lmb == tree { lma } else { return None };
+    let Instr::Add { dst: lsum, a: lsa, b: lsb } = code[ip + 24] else { return None };
+    if !((lsa == tlc && lsb == node) || (lsb == tlc && lsa == node)) { return None; }
+    let Instr::Sub { dst: lidx, a: sba, b: sbb } = code[ip + 25] else { return None };
+    if sba != lsum || sbb != internal { return None; }
+    let Instr::GetIndex { dst: leaf_val, obj: leaves_arr, key: lk } = code[ip + 26] else { return None };
+    if lk != lidx { return None; }
+    let Instr::Add { dst: sum, a: suma, b: sumb } = code[ip + 27] else { return None };
+    if !((suma == sum && sumb == leaf_val) || (sumb == sum && suma == leaf_val)) { return None; }
+    let Instr::AddInt { dst: td, a: ta, imm: 1, .. } = code[ip + 28] else { return None };
+    if td != tree || ta != tree { return None; }
+    let Instr::Jump { target: j_outer } = code[ip + 29] else { return None };
+    if j_outer as usize != ip { return None; }
+    for j in (ip + 1)..=loop_end {
+        if is_target[j] && !matches!(j - ip, 3 | 14 | 19 | 22 | 23) {
+            return None;
+        }
+    }
+    let live = [tree, trees, internal, leaf_count, row, sum, split_arr, feat_ta, thr_arr, leaves_arr];
+    if tree == trees || tree == sum || trees == sum || sum == internal || sum == leaf_count || sum == row {
+        return None;
+    }
+    let temps = [offset, node, idx1, feat_idx, z0, cond, idx2, feat_val, idx3, thr_val, c2a, m2a, c2b, m2b, tlc, lsum, lidx, leaf_val];
+    for &t in &temps {
+        if live.contains(&t) || !reg_dead_at(code, exit_ip, t) {
+            return None;
+        }
+    }
+    Some(InterpTaLoop {
+        head_ip: ip as u32,
+        exit_ip: exit_target,
+        kind: InterpTaLoopKind::GbdtTree {
+            tree,
+            trees,
+            internal,
+            leaf_count,
+            row,
+            sum,
+            split_arr,
+            feat_ta,
+            thr_arr,
+            leaves_arr,
+        },
+    })
+}
+
+#[cfg(not(feature = "meter-only"))]
+pub(crate) fn scan_interp_ta_loops(proto: &crate::bytecode::FuncProto) -> Box<[InterpTaLoop]> {
+    let code = &proto.code;
+    if code.len() < 8 {
+        return Box::new([]);
+    }
+    let mut is_target: Option<Vec<bool>> = None;
+    let mut out = Vec::new();
+    for (ip, instr) in code.iter().enumerate() {
+        if matches!(instr, Instr::JumpIfNotLt { .. }) {
+            let targets = is_target.get_or_insert_with(|| collect_jump_targets(code));
+            if let Some(m) = match_interp_ta_mac(code, ip, targets)
+                .or_else(|| match_interp_ta_saxpy(code, &proto.string_constants, ip, targets))
+                .or_else(|| match_interp_gbdt_tree(code, ip, targets))
+            {
+                out.push(m);
+            }
+        }
+    }
+    out.into_boxed_slice()
+}
+
+#[cfg(not(feature = "meter-only"))]
+impl<'p> Vm<'p> {
+    /// Pure-Rust TA loop descriptors for `func_id`, lazily scanned once.
+    #[inline(always)]
+    pub(crate) fn interp_ta_loops_for(&mut self, func_id: u32) -> &[InterpTaLoop] {
+        let i = func_id as usize;
+        if self.interp_ta_loops.get(i).and_then(Option::as_ref).is_none() {
+            self.interp_ta_loops_fill(func_id);
+        }
+        self.interp_ta_loops[i].as_deref().unwrap_or(&[])
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn interp_ta_loops_fill(&mut self, func_id: u32) -> &[InterpTaLoop] {
+        let i = func_id as usize;
+        if self.interp_ta_loops.len() <= i {
+            self.interp_ta_loops.resize_with(self.funcs.len().max(i + 1), || None);
+        }
+        let scanned = scan_interp_ta_loops(self.func(i));
+        self.interp_ta_loops[i] = Some(scanned);
+        self.interp_ta_loops[i].as_deref().unwrap_or(&[])
+    }
+
+    /// Execute a verified pure-Rust TypedArray MAC/SAXPY loop at `(func_id, head_ip)`.
+    /// Returns `Some(exit_ip)` when the loop completed all remaining iterations
+    /// with 100% exact register and buffer state; returns `None` (mutating
+    /// nothing) if any runtime guard declines.
+    #[inline(always)]
+    pub(crate) fn interp_ta_loop_at(&mut self, func_id: u32, base: usize, head_ip: usize) -> Option<usize> {
+        let i = func_id as usize;
+        let desc = match self.interp_ta_loops.get(i) {
+            Some(Some(list)) => {
+                if list.is_empty() {
+                    return None;
+                }
+                *list.iter().find(|l| l.head_ip as usize == head_ip)?
+            }
+            _ => {
+                let list = self.interp_ta_loops_fill(func_id);
+                *list.iter().find(|l| l.head_ip as usize == head_ip)?
+            }
+        };
+        self.exec_interp_ta_loop(func_id, base, desc)
+    }
+
+    #[inline(never)]
+    fn exec_interp_ta_loop(&mut self, func_id: u32, base: usize, desc: InterpTaLoop) -> Option<usize> {
+        match desc.kind {
+            InterpTaLoopKind::Mac {
+                col,
+                cols,
+                sum,
+                arr1,
+                base1,
+                idx1,
+                v1,
+                arr2,
+                base2,
+                idx2,
+                v2,
+                prod,
+            } => {
+                let c_v = self.get(base, col);
+                let n_v = self.get(base, cols);
+                let sum_v = self.get(base, sum);
+                if !c_v.is_int() || !n_v.is_int() || !sum_v.is_number() {
+                    return None;
+                }
+                let c0 = c_v.as_int();
+                let c_end = n_v.as_int();
+                if c0 < 0 || c_end <= c0 {
+                    return None;
+                }
+                let b1 = match base1 {
+                    Some(r) => {
+                        let v = self.get(base, r);
+                        if !v.is_int() {
+                            return None;
+                        }
+                        let bi = v.as_int();
+                        if bi < 0 || bi.checked_add(c_end).is_none() {
+                            return None;
+                        }
+                        bi as usize
+                    }
+                    None => 0,
+                };
+                let b2 = match base2 {
+                    Some(r) => {
+                        let v = self.get(base, r);
+                        if !v.is_int() {
+                            return None;
+                        }
+                        let bi = v.as_int();
+                        if bi < 0 || bi.checked_add(c_end).is_none() {
+                            return None;
+                        }
+                        bi as usize
+                    }
+                    None => 0,
+                };
+                let a1 = self.get(base, arr1);
+                let a2 = self.get(base, arr2);
+                if !a1.is_heap() || !a2.is_heap() {
+                    return None;
+                }
+                let (i1, i2) = (a1.heap_index(), a2.heap_index());
+                let (buf1, kind1, off1, slen1) = match self.heap.get(i1) {
+                    HeapObj::TypedArray { buffer, kind, byte_offset, length } if *kind == 7 || *kind == 8 => {
+                        (*buffer, *kind, *byte_offset, *length)
+                    }
+                    _ => return None,
+                };
+                let (buf2, kind2, off2, slen2) = match self.heap.get(i2) {
+                    HeapObj::TypedArray { buffer, kind, byte_offset, length } if *kind == 7 || *kind == 8 => {
+                        (*buffer, *kind, *byte_offset, *length)
+                    }
+                    _ => return None,
+                };
+                let (d1, d2) = match (self.heap.get(buf1), self.heap.get(buf2)) {
+                    (
+                        HeapObj::ArrayBuffer { data: d1, detached: false },
+                        HeapObj::ArrayBuffer { data: d2, detached: false },
+                    ) => (&d1[..], &d2[..]),
+                    _ => return None,
+                };
+                let sh1 = TA_SIZE_SHIFT[kind1 as usize];
+                let sh2 = TA_SIZE_SHIFT[kind2 as usize];
+                let t1 = d1.get(off1..)?;
+                let t2 = d2.get(off2..)?;
+                let avail1 = t1.len() >> sh1;
+                let avail2 = t2.len() >> sh2;
+                let len1 = if self.ta_tracking.is_empty() || !self.ta_tracking.contains(&i1) {
+                    if slen1 > avail1 {
+                        return None;
+                    }
+                    slen1
+                } else {
+                    avail1
+                };
+                let len2 = if self.ta_tracking.is_empty() || !self.ta_tracking.contains(&i2) {
+                    if slen2 > avail2 {
+                        return None;
+                    }
+                    slen2
+                } else {
+                    avail2
+                };
+                let (start1, end1) = (b1 + c0 as usize, b1 + c_end as usize);
+                let (start2, end2) = (b2 + c0 as usize, b2 + c_end as usize);
+                if end1 > len1 || end2 > len2 {
+                    return None;
+                }
+                let s1 = &t1[(start1 << sh1)..(end1 << sh1)];
+                let s2 = &t2[(start2 << sh2)..(end2 << sh2)];
+                let mut acc = sum_v.as_f64();
+                let mut last_x = 0.0f64;
+                let mut last_y = 0.0f64;
+                let mut last_p = 0.0f64;
+                match (kind1, kind2) {
+                    (7, 7) => {
+                        for (ca, cb) in s1.chunks_exact(4).zip(s2.chunks_exact(4)) {
+                            let x = f32::from_le_bytes([ca[0], ca[1], ca[2], ca[3]]) as f64;
+                            let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]) as f64;
+                            let p = x * y;
+                            acc += p;
+                            last_x = x;
+                            last_y = y;
+                            last_p = p;
+                        }
+                    }
+                    (8, 8) => {
+                        for (ca, cb) in s1.chunks_exact(8).zip(s2.chunks_exact(8)) {
+                            let x = f64::from_le_bytes([ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], ca[6], ca[7]]);
+                            let y = f64::from_le_bytes([cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]]);
+                            let p = x * y;
+                            acc += p;
+                            last_x = x;
+                            last_y = y;
+                            last_p = p;
+                        }
+                    }
+                    (7, 8) => {
+                        for (ca, cb) in s1.chunks_exact(4).zip(s2.chunks_exact(8)) {
+                            let x = f32::from_le_bytes([ca[0], ca[1], ca[2], ca[3]]) as f64;
+                            let y = f64::from_le_bytes([cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]]);
+                            let p = x * y;
+                            acc += p;
+                            last_x = x;
+                            last_y = y;
+                            last_p = p;
+                        }
+                    }
+                    _ => {
+                        for (ca, cb) in s1.chunks_exact(8).zip(s2.chunks_exact(4)) {
+                            let x = f64::from_le_bytes([ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], ca[6], ca[7]]);
+                            let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]) as f64;
+                            let p = x * y;
+                            acc += p;
+                            last_x = x;
+                            last_y = y;
+                            last_p = p;
+                        }
+                    }
+                }
+                let last_c = c_end - 1;
+                if let Some(r) = idx1 {
+                    self.set(base, r, Value::int((b1 as i32) + last_c));
+                }
+                self.set(base, v1, Value::num(last_x));
+                if let Some(r) = idx2 {
+                    self.set(base, r, Value::int((b2 as i32) + last_c));
+                }
+                self.set(base, v2, Value::num(last_y));
+                self.set(base, prod, Value::num(last_p));
+                self.set(base, sum, Value::num(acc));
+                self.set(base, col, Value::int(c_end));
+                Some(desc.exit_ip as usize)
+            }
+            InterpTaLoopKind::Saxpy {
+                k,
+                width,
+                out_obj,
+                out_base,
+                out_idx,
+                out_tpk,
+                cur_out,
+                prop_obj,
+                src_obj,
+                src_base,
+                src_idx,
+                v_src,
+                scale,
+                prod,
+                new_out,
+            } => {
+                let k_v = self.get(base, k);
+                let w_v = self.get(base, width);
+                let sc_v = self.get(base, scale);
+                if !k_v.is_int() || !w_v.is_int() || !sc_v.is_number() {
+                    return None;
+                }
+                let k0 = k_v.as_int();
+                let w = w_v.as_int();
+                if k0 < 0 || w <= k0 {
+                    return None;
+                }
+                let ob = match out_base {
+                    Some(r) => {
+                        let v = self.get(base, r);
+                        if !v.is_int() {
+                            return None;
+                        }
+                        let bi = v.as_int();
+                        if bi < 0 || bi.checked_add(w).is_none() {
+                            return None;
+                        }
+                        bi as usize
+                    }
+                    None => 0,
+                };
+                let sb = match src_base {
+                    Some(r) => {
+                        let v = self.get(base, r);
+                        if !v.is_int() {
+                            return None;
+                        }
+                        let bi = v.as_int();
+                        if bi < 0 || bi.checked_add(w).is_none() {
+                            return None;
+                        }
+                        bi as usize
+                    }
+                    None => 0,
+                };
+                let out_v = self.get(base, out_obj);
+                if !out_v.is_heap() {
+                    return None;
+                }
+                let src_v = if let Some((po, name, _)) = prop_obj {
+                    let pv = self.get(base, po);
+                    if !pv.is_heap() || !self.deferred_ns_state.is_empty() {
+                        return None;
+                    }
+                    let pidx = pv.heap_index();
+                    if !self.ic_obj_ok(pidx) {
+                        return None;
+                    }
+                    let key_str: &'p str = self.func(func_id as usize).string_constants[name as usize].as_str();
+                    match self.heap.get(pidx) {
+                        HeapObj::Object(m) if !m.is_ctor && m.class.is_none() => {
+                            let pos = m.pos(key_str)?;
+                            if m.is_accessor_at(pos) {
+                                return None;
+                            }
+                            m.val_at(pos)
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    self.get(base, src_obj)
+                };
+                if !src_v.is_heap() {
+                    return None;
+                }
+                let (oi, si) = (out_v.heap_index(), src_v.heap_index());
+                let (obuf, okind, ooff, oslen) = match self.heap.get(oi) {
+                    HeapObj::TypedArray { buffer, kind, byte_offset, length } if *kind == 7 || *kind == 8 => {
+                        (*buffer, *kind, *byte_offset, *length)
+                    }
+                    _ => return None,
+                };
+                if !self.immutable_buffers.is_empty() && self.immutable_buffers.contains(&obuf) {
+                    return None;
+                }
+                let (sbuf, skind, soff, sslen) = match self.heap.get(si) {
+                    HeapObj::TypedArray { buffer, kind, byte_offset, length } if *kind == 7 || *kind == 8 => {
+                        (*buffer, *kind, *byte_offset, *length)
+                    }
+                    _ => return None,
+                };
+                if obuf == sbuf {
+                    return None;
+                }
+                let osh = TA_SIZE_SHIFT[okind as usize];
+                let ssh = TA_SIZE_SHIFT[skind as usize];
+                let o_track = !self.ta_tracking.is_empty() && self.ta_tracking.contains(&oi);
+                let s_track = !self.ta_tracking.is_empty() && self.ta_tracking.contains(&si);
+                let (od, sd) = self.heap.get_two_bufs_mut(obuf, sbuf)?;
+                let ot = od.get_mut(ooff..)?;
+                let st = sd.get(soff..)?;
+                let oavail = ot.len() >> osh;
+                let savail = st.len() >> ssh;
+                let olen = if !o_track {
+                    if oslen > oavail {
+                        return None;
+                    }
+                    oslen
+                } else {
+                    oavail
+                };
+                let slen = if !s_track {
+                    if sslen > savail {
+                        return None;
+                    }
+                    sslen
+                } else {
+                    savail
+                };
+                let (ostart, oend) = (ob + k0 as usize, ob + w as usize);
+                let (sstart, send) = (sb + k0 as usize, sb + w as usize);
+                if oend > olen || send > slen {
+                    return None;
+                }
+                let oslice = &mut ot[(ostart << osh)..(oend << osh)];
+                let sslice = &st[(sstart << ssh)..(send << ssh)];
+                let sc = sc_v.as_f64();
+                let mut last_cur = 0.0f64;
+                let mut last_src = 0.0f64;
+                let mut last_prod = 0.0f64;
+                let mut last_new = 0.0f64;
+                match (okind, skind) {
+                    (7, 7) => {
+                        for (co, cs) in oslice.chunks_exact_mut(4).zip(sslice.chunks_exact(4)) {
+                            let cur = f32::from_le_bytes([co[0], co[1], co[2], co[3]]) as f64;
+                            let sv = f32::from_le_bytes([cs[0], cs[1], cs[2], cs[3]]) as f64;
+                            let p = sv * sc;
+                            let nv = cur + p;
+                            co.copy_from_slice(&(nv as f32).to_le_bytes());
+                            last_cur = cur;
+                            last_src = sv;
+                            last_prod = p;
+                            last_new = nv;
+                        }
+                    }
+                    (8, 8) => {
+                        for (co, cs) in oslice.chunks_exact_mut(8).zip(sslice.chunks_exact(8)) {
+                            let cur = f64::from_le_bytes([co[0], co[1], co[2], co[3], co[4], co[5], co[6], co[7]]);
+                            let sv = f64::from_le_bytes([cs[0], cs[1], cs[2], cs[3], cs[4], cs[5], cs[6], cs[7]]);
+                            let p = sv * sc;
+                            let nv = cur + p;
+                            co.copy_from_slice(&nv.to_le_bytes());
+                            last_cur = cur;
+                            last_src = sv;
+                            last_prod = p;
+                            last_new = nv;
+                        }
+                    }
+                    (7, 8) => {
+                        for (co, cs) in oslice.chunks_exact_mut(4).zip(sslice.chunks_exact(8)) {
+                            let cur = f32::from_le_bytes([co[0], co[1], co[2], co[3]]) as f64;
+                            let sv = f64::from_le_bytes([cs[0], cs[1], cs[2], cs[3], cs[4], cs[5], cs[6], cs[7]]);
+                            let p = sv * sc;
+                            let nv = cur + p;
+                            co.copy_from_slice(&(nv as f32).to_le_bytes());
+                            last_cur = cur;
+                            last_src = sv;
+                            last_prod = p;
+                            last_new = nv;
+                        }
+                    }
+                    _ => {
+                        for (co, cs) in oslice.chunks_exact_mut(8).zip(sslice.chunks_exact(4)) {
+                            let cur = f64::from_le_bytes([co[0], co[1], co[2], co[3], co[4], co[5], co[6], co[7]]);
+                            let sv = f32::from_le_bytes([cs[0], cs[1], cs[2], cs[3]]) as f64;
+                            let p = sv * sc;
+                            let nv = cur + p;
+                            co.copy_from_slice(&nv.to_le_bytes());
+                            last_cur = cur;
+                            last_src = sv;
+                            last_prod = p;
+                            last_new = nv;
+                        }
+                    }
+                }
+                let last_k = w - 1;
+                if let Some(r) = out_idx {
+                    self.set(base, r, Value::int((ob as i32) + last_k));
+                }
+                if let Some(r) = out_tpk {
+                    self.set(base, r, Value::int((ob as i32) + last_k));
+                }
+                self.set(base, cur_out, Value::num(last_cur));
+                if let Some((_, _, pdst)) = prop_obj {
+                    self.set(base, pdst, src_v);
+                }
+                if let Some(r) = src_idx {
+                    self.set(base, r, Value::int((sb as i32) + last_k));
+                }
+                self.set(base, v_src, Value::num(last_src));
+                self.set(base, prod, Value::num(last_prod));
+                self.set(base, new_out, Value::num(last_new));
+                self.set(base, k, Value::int(w));
+                Some(desc.exit_ip as usize)
+            }
+            InterpTaLoopKind::GbdtTree {
+                tree,
+                trees,
+                internal,
+                leaf_count,
+                row,
+                sum,
+                split_arr,
+                feat_ta,
+                thr_arr,
+                leaves_arr,
+            } => {
+                let t_v = self.get(base, tree);
+                let ts_v = self.get(base, trees);
+                let int_v = self.get(base, internal);
+                let lc_v = self.get(base, leaf_count);
+                let row_v = self.get(base, row);
+                let sum_v = self.get(base, sum);
+                if !t_v.is_int()
+                    || !ts_v.is_int()
+                    || !int_v.is_int()
+                    || !lc_v.is_int()
+                    || !row_v.is_int()
+                    || !sum_v.is_number()
+                {
+                    return None;
+                }
+                let t0 = t_v.as_int();
+                let tn = ts_v.as_int();
+                let intern = int_v.as_int();
+                let lcnt = lc_v.as_int();
+                let r0 = row_v.as_int();
+                if t0 < 0
+                    || tn <= t0
+                    || intern <= 0
+                    || intern > (i32::MAX / 2 - 2)
+                    || lcnt <= 0
+                    || r0 < 0
+                {
+                    return None;
+                }
+                let total_internal = (tn as usize).checked_mul(intern as usize)?;
+                let total_leaves = (tn as usize).checked_mul(lcnt as usize)?;
+                if tn.checked_mul(intern).is_none() || tn.checked_mul(lcnt).is_none() {
+                    return None;
+                }
+                let s_v = self.get(base, split_arr);
+                let f_v = self.get(base, feat_ta);
+                let th_v = self.get(base, thr_arr);
+                let lv_v = self.get(base, leaves_arr);
+                if !s_v.is_heap() || !f_v.is_heap() || !th_v.is_heap() || !lv_v.is_heap() {
+                    return None;
+                }
+                let (si, fi, thi, lvi) = (
+                    s_v.heap_index(),
+                    f_v.heap_index(),
+                    th_v.heap_index(),
+                    lv_v.heap_index(),
+                );
+                let dense_ok = |idx: u32| -> bool {
+                    (self.arr_props.is_empty() || !self.arr_props.contains_key(&idx))
+                        && (self.arguments_objs.is_empty() || !self.arguments_objs.contains_key(&idx))
+                        && (self.array_js_len.is_empty() || !self.array_js_len.contains_key(&idx))
+                };
+                if !dense_ok(si) || !dense_ok(thi) || !dense_ok(lvi) {
+                    return None;
+                }
+                let (fbuf, fkind, foff, fslen) = match self.heap.get(fi) {
+                    HeapObj::TypedArray { buffer, kind, byte_offset, length } if *kind == 7 || *kind == 8 => {
+                        (*buffer, *kind, *byte_offset, *length)
+                    }
+                    _ => return None,
+                };
+                let (HeapObj::Array(splits), HeapObj::Array(thrs), HeapObj::Array(leaves)) = (
+                    self.heap.get(si),
+                    self.heap.get(thi),
+                    self.heap.get(lvi),
+                ) else {
+                    return None;
+                };
+                if splits.len() < total_internal || thrs.len() < total_internal || leaves.len() < total_leaves {
+                    return None;
+                }
+                let HeapObj::ArrayBuffer { data: fdata, detached: false } = self.heap.get(fbuf) else {
+                    return None;
+                };
+                let fsh = TA_SIZE_SHIFT[fkind as usize];
+                let ftail = fdata.get(foff..)?;
+                let favail = ftail.len() >> fsh;
+                let flen = if self.ta_tracking.is_empty() || !self.ta_tracking.contains(&fi) {
+                    if fslen > favail {
+                        return None;
+                    }
+                    fslen
+                } else {
+                    favail
+                };
+                let mut acc = sum_v.as_f64();
+                let intern_u = intern as usize;
+                let lcnt_u = lcnt as usize;
+                let row_u = r0 as usize;
+                for t in (t0 as usize)..(tn as usize) {
+                    let offset = t * intern_u;
+                    let mut node = 0usize;
+                    while node < intern_u {
+                        let feat_v = splits[offset + node];
+                        if !feat_v.is_int() {
+                            return None;
+                        }
+                        let feat_i = feat_v.as_int();
+                        if feat_i < 0 {
+                            node = node * 2 + 1;
+                        } else {
+                            let fidx = row_u.checked_add(feat_i as usize)?;
+                            if fidx >= flen {
+                                return None;
+                            }
+                            let fv = if fkind == 7 {
+                                let bo = fidx << 2;
+                                f32::from_le_bytes([ftail[bo], ftail[bo + 1], ftail[bo + 2], ftail[bo + 3]]) as f64
+                            } else {
+                                let bo = fidx << 3;
+                                f64::from_le_bytes([
+                                    ftail[bo], ftail[bo + 1], ftail[bo + 2], ftail[bo + 3],
+                                    ftail[bo + 4], ftail[bo + 5], ftail[bo + 6], ftail[bo + 7],
+                                ])
+                            };
+                            let tv_val = thrs[offset + node];
+                            if !tv_val.is_number() {
+                                return None;
+                            }
+                            node = if fv <= tv_val.as_f64() {
+                                node * 2 + 1
+                            } else {
+                                node * 2 + 2
+                            };
+                        }
+                    }
+                    let lidx = t * lcnt_u + node - intern_u;
+                    let lv = *leaves.get(lidx)?;
+                    if !lv.is_number() {
+                        return None;
+                    }
+                    acc += lv.as_f64();
+                }
+                self.set(base, sum, Value::num(acc));
+                self.set(base, tree, Value::int(tn));
+                Some(desc.exit_ip as usize)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

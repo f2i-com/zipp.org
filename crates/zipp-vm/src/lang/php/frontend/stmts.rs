@@ -1,7 +1,7 @@
 //! PHP statement & declaration lowering to ZIPP register bytecode.
 
 use super::emitter::{LoopCtx, PhpEmitter, R, MAX_DEPTH, REG_CALLED, REG_FN, REG_SCOPE, REG_THIS};
-use super::exprs::is_fresh_owned;
+use super::exprs::{is_fresh_owned, TY_OBJECT};
 use super::symtable::{analyse_body, is_superglobal};
 use crate::bytecode::{Instr, Reg};
 use zipp_phpparse::ast::*;
@@ -293,33 +293,60 @@ impl<'a> PhpEmitter<'a> {
                 } else {
                     self.emit_expr(expr, depth)?
                 };
-                let br = self.boolean(*by_ref)?;
-                let it = self.helper("iterStart", &[iter_target, br])?;
                 if !*by_ref {
-                    // Fast inline zero-call loop for `kind === 4` (flattened PhpArray/Object snapshot),
-                    // sharing a single emitted loop body with the generic `R.iterNext` path!
-                    let kind = self.prop(it, "kind")?;
-                    let k4 = self.small_int(4)?;
+                    // Ultra-fast warm `v._e` snapshot path (ZERO `R.iterStart` call & ZERO allocs
+                    // on repeated `foreach` over an unmodified `PhpArray`!), falling back seamlessly
+                    // to `R.iterStart` on first iteration or non-array / `hasRefs` targets.
                     let is_fast = self.alloc()?;
+                    let keys_r = self.alloc()?;
+                    let vals_r = self.alloc()?;
+                    let len_r = self.alloc()?;
+                    let idx_r = self.alloc()?;
+                    let it_r = self.alloc()?;
+
+                    let j_c0 = self.jump_if_false(iter_target)?;
+                    let is_obj = self.type_of_is(iter_target, TY_OBJECT, false)?;
+                    let j_c1 = self.jump_if_false(is_obj)?;
+                    let cached = self.prop(iter_target, "_kv")?;
+                    let j_c2 = self.jump_if_false(cached)?;
+                    // Warm hit: `cached` is `[keysArr, valsArr]` (only ever populated on `PhpArray`
+                    // after marking `shared = true` & `!hasRefs`, and cleared to `null` on any mutation!).
+                    let t_val = self.boolean(true)?;
+                    self.emit(Instr::Move { dst: is_fast, src: t_val })?;
+                    let z0 = self.small_int(0)?;
+                    let z1 = self.small_int(1)?;
+                    self.emit(Instr::GetIndex { dst: keys_r, obj: cached, key: z0 })?;
+                    self.emit(Instr::GetIndex { dst: vals_r, obj: cached, key: z1 })?;
+                    let lr = self.prop(keys_r, "length")?;
+                    self.emit(Instr::Move { dst: len_r, src: lr })?;
+                    self.emit(Instr::LoadInt { dst: idx_r, val: 0 })?;
+                    let j_warm_done = self.jump()?;
+
+                    let cold_at = self.here();
+                    self.patch(j_c0, cold_at)?;
+                    self.patch(j_c1, cold_at)?;
+                    self.patch(j_c2, cold_at)?;
+                    let br = self.boolean(false)?;
+                    let it = self.helper("iterStart", &[iter_target, br])?;
+                    self.emit(Instr::Move { dst: it_r, src: it })?;
+                    let kind = self.prop(it_r, "kind")?;
+                    let k4 = self.small_int(4)?;
                     self.emit(Instr::Eq {
                         dst: is_fast,
                         a: kind,
                         b: k4,
                     })?;
-                    let keys_r = self.alloc()?;
-                    let vals_r = self.alloc()?;
-                    let len_r = self.alloc()?;
-                    let idx_r = self.alloc()?;
                     let skip_init = self.jump_if_false(is_fast)?;
-                    let kr = self.prop(it, "keys")?;
+                    let kr = self.prop(it_r, "keys")?;
                     self.emit(Instr::Move { dst: keys_r, src: kr })?;
-                    let vr = self.prop(it, "vals")?;
+                    let vr = self.prop(it_r, "vals")?;
                     self.emit(Instr::Move { dst: vals_r, src: vr })?;
-                    let lr = self.prop(it, "len")?;
+                    let lr = self.prop(it_r, "len")?;
                     self.emit(Instr::Move { dst: len_r, src: lr })?;
                     self.emit(Instr::LoadInt { dst: idx_r, val: 0 })?;
                     let head = self.here();
                     self.patch(skip_init, head)?;
+                    self.patch(j_warm_done, head)?;
 
                     let kv_r = self.alloc()?;
                     let vv_r = self.alloc()?;
@@ -351,13 +378,13 @@ impl<'a> PhpEmitter<'a> {
 
                     let slow_at = self.here();
                     self.patch(to_slow, slow_at)?;
-                    let has_next = self.helper("iterNext", &[it])?;
+                    let has_next = self.helper("iterNext", &[it_r])?;
                     let exit_slow = self.jump_if_false(has_next)?;
                     if key.is_some() {
-                        let kv = self.prop(it, "key")?;
+                        let kv = self.prop(it_r, "key")?;
                         self.emit(Instr::Move { dst: kv_r, src: kv })?;
                     }
-                    let vv = self.prop(it, "val")?;
+                    let vv = self.prop(it_r, "val")?;
                     self.emit(Instr::Move { dst: vv_r, src: vv })?;
 
                     let body_at = self.here();
@@ -384,6 +411,8 @@ impl<'a> PhpEmitter<'a> {
                     }
                     return Ok(());
                 }
+                let br = self.boolean(true)?;
+                let it = self.helper("iterStart", &[iter_target, br])?;
                 let head = self.here();
                 let has_next = self.helper("iterNext", &[it])?;
                 let exit = self.jump_if_false(has_next)?;
@@ -1644,6 +1673,37 @@ impl<'a> PhpEmitter<'a> {
             }
             ExprKind::Index { .. } => {
                 let (root, keys) = peel_index_chain(expr);
+                if matches!(&root.kind, ExprKind::Var(v) if v == "GLOBALS") {
+                    let Some(k0_expr) = keys[0] else {
+                        return Err("PHP: cannot unset with empty index []".into());
+                    };
+                    let k0 = self.emit_expr(k0_expr, depth)?;
+                    if keys.len() == 1 {
+                        self.helper("gunset", &[k0])?;
+                        return Ok(());
+                    }
+                    let q = self.boolean(true)?;
+                    let cur_val = self.helper("gget", &[k0, q])?;
+                    let updated = if keys.len() == 2 {
+                        let Some(ke) = keys[1] else {
+                            return Err("PHP: cannot unset with empty index []".into());
+                        };
+                        let k = self.emit_expr(ke, depth)?;
+                        self.helper("idxUnset", &[cur_val, k])?
+                    } else {
+                        let mut kregs = Vec::with_capacity(keys.len() - 1);
+                        for k in &keys[1..] {
+                            match k {
+                                Some(ke) => kregs.push(self.emit_expr(ke, depth)?),
+                                None => return Err("PHP: cannot unset with empty index []".into()),
+                            }
+                        }
+                        let karr = self.js_array(&kregs)?;
+                        self.helper("idxUnsetPath", &[cur_val, karr])?
+                    };
+                    self.helper("gsetOwned", &[k0, updated])?;
+                    return Ok(());
+                }
                 let root_val = self.emit_expr(root, depth)?;
                 let updated = if keys.len() == 1 {
                     let Some(ke) = keys[0] else {

@@ -549,6 +549,7 @@ fn hoistable_pins(
     out
 }
 
+#[cold]
 pub(crate) fn plan_region(
     proto: &FuncProto,
     start: u32,

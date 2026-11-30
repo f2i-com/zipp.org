@@ -573,6 +573,7 @@ impl<'p> Vm<'p> {
                         .entry(ti)
                         .or_insert_with(ObjMap::new_side_table)
                         .extensible = false;
+                    self.heap.bump_version(ti);
                 }
                 Ok(Some(true))
             }

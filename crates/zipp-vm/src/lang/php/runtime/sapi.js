@@ -21,6 +21,8 @@
         sessionActive = false;
         sessionId = "";
         rt.rawInput = "";
+        if (typeof rt._resetStrtok === "function") rt._resetStrtok();
+        rt._lastDateErrors = null;
         rt.resetOutput();
     }
     rt.resetSapiState = resetSapiState;
@@ -335,6 +337,20 @@
     reg("connection_status", function () { return 0n; });
     reg("connection_aborted", function () { return 0n; });
     reg("error_reporting", function (lvl) { return rt.errorReporting(lvl); });
+    reg("error_log", function (message, messageType, destination, extraHeaders) {
+        const msg = rt.toStr(message);
+        const mt = (messageType === undefined || rt.deref(messageType) === null) ? 0 : Number(rt.toInt(messageType));
+        if (mt === 3) {
+            const dest = destination !== undefined && rt.deref(destination) !== null ? rt.toStr(destination) : "";
+            if (!dest) return false;
+            return !!rt.fsCall("append", dest, msg, "");
+        }
+        if (mt === 1) return false; // email delivery disabled in sandbox
+        if (typeof console === "object" && console !== null && typeof console.error === "function") {
+            try { console.error(msg); } catch (_) {}
+        }
+        return true;
+    });
     reg("set_error_handler", function (cb) { return rt.setErrorHandler(cb); });
     reg("restore_error_handler", function () { return rt.restoreErrorHandler(); });
     reg("set_exception_handler", function (cb) { return rt.setExceptionHandler(cb); });

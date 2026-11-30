@@ -7,8 +7,7 @@ use std::process::ExitCode;
 // The native JIT CLI and this no-JIT executable deliberately share one audited
 // supervisor/worker implementation. The separate Cargo workspaces, rather
 // than separate source copies, provide the dependency-feature boundary.
-#[allow(dead_code)] // the shared module also exposes the integrated-CLI entry
-#[path = "../../zipp-cli/src/sandbox.rs"]
+#[allow(dead_code)]
 mod sandbox;
 
 #[global_allocator]

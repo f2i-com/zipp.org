@@ -199,12 +199,18 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     /// Point `k` at dense position `p`, allocating the page if needed. `k` must
     /// not already have an entry — callers either just pushed it or are fixing up
     /// the entry that `swap_remove` moved (whose page slot is already counted).
+    #[cold]
+    #[inline(never)]
+    fn flat_grow(&mut self, at: usize) {
+        self.flat.resize(at + 1, EMPTY);
+    }
+
     #[inline]
     fn set_pos(&mut self, k: u32, p: u32) {
         if FLAT {
             let at = k as usize;
             if at >= self.flat.len() {
-                self.flat.resize(at + 1, EMPTY);
+                self.flat_grow(at);
             }
             self.flat[at] = p;
             return;
@@ -890,10 +896,13 @@ impl ProtoTable {
         self.fresh_overflow = false;
     }
 
-    /// Walk of the live values. Order is unspecified.
+    /// Walk of live `(slot, proto)` pairs.
     #[inline]
-    pub(crate) fn values(&self) -> impl Iterator<Item = &crate::value::Value> {
-        self.vals.iter().filter(|v| v.bits() != Self::NO_ENTRY_BITS)
+    pub(crate) fn iter_live(&self) -> impl Iterator<Item = (u32, crate::value::Value)> + '_ {
+        self.vals
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &v)| (v.bits() != Self::NO_ENTRY_BITS).then_some((k as u32, v)))
     }
 
     /// Keep the entries of the slots `keep` answers true for.

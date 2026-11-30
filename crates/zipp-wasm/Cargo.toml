@@ -45,6 +45,21 @@ codegen-units = 1
 [profile.release.package.num-bigint]
 opt-level = "z"
 
+[profile.release.package.zipp-numparse]
+opt-level = "z"
+
+[profile.release.package.zipp-bytecode]
+opt-level = "z"
+
+[profile.release.package.console_error_panic_hook]
+opt-level = "z"
+
+[profile.release.package.wasm-bindgen]
+opt-level = "z"
+
+[profile.release.package.js-sys]
+opt-level = "z"
+
 # Lite explicitly prioritizes download size. Full variants retain the measured
 # throughput-oriented release profile; the feature flag alone does not change it.
 [profile.lite]

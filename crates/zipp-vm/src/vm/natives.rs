@@ -781,6 +781,16 @@ impl<'p> Vm<'p> {
                 // `function () { [native code] }`
                 // (staging/sm/Function/function-toString-builtin-name.js).
                 .or_else(|| native::math_method(*nid).map(|(n, _, _)| n.to_string()))
+                .or_else(|| {
+                    #[cfg(feature = "plugin-host")]
+                    {
+                        self.plugin_native_meta(*nid).map(|(n, _)| n.to_string())
+                    }
+                    #[cfg(not(feature = "plugin-host"))]
+                    {
+                        None
+                    }
+                })
                 .unwrap_or_default(),
             // A state-carrying builtin has no entry in the static id tables — it
             // stores its CreateBuiltinFunction name inline.
@@ -2017,7 +2027,10 @@ impl<'p> Vm<'p> {
                     1 => self.get_index(Value::heap(coll), Value::num(index as f64))?,
                     _ => {
                         let e = self.get_index(Value::heap(coll), Value::num(index as f64))?;
-                        self.alloc_array_current_realm(vec![Value::num(index as f64), e])
+                        let mut pair = self.heap.take_arr_buf(2);
+                        pair.push(Value::num(index as f64));
+                        pair.push(e);
+                        self.alloc_array_current_realm(pair)
                     }
                 };
                 index += 1;
@@ -2089,7 +2102,12 @@ impl<'p> Vm<'p> {
                         let yielded = match kind {
                             0 => k,
                             1 => v,
-                            _ => self.alloc_array_current_realm(vec![k, v]),
+                            _ => {
+                                let mut pair = self.heap.take_arr_buf(2);
+                                pair.push(k);
+                                pair.push(v);
+                                self.alloc_array_current_realm(pair)
+                            }
                         };
                         result = (yielded, false);
                         break;
@@ -3764,6 +3782,7 @@ impl<'p> Vm<'p> {
                         .entry(idx)
                         .or_insert_with(ObjMap::new_side_table)
                         .extensible = false;
+                    self.heap.bump_version(idx);
                 }
                 Value::bool(true)
             }
@@ -3999,7 +4018,7 @@ impl<'p> Vm<'p> {
             #[cfg(feature = "node")]
             NODE_HOST_WRITE..=NODE_HOST_TIMER => self.node_host_native(id, args)?,
             #[cfg(feature = "php")]
-            PHP_OUTPUT..=PHP_SQL => self.php_native_call(id, args)?,
+            PHP_OUTPUT..=PHP_ARR_GET => self.php_native_call(id, args)?,
             #[cfg(feature = "rust")]
             RS_IO..=RS_SQLITE => self.rust_native_call(id, args)?,
             #[cfg(feature = "webassembly")]
@@ -6197,6 +6216,8 @@ impl<'p> Vm<'p> {
                 let (m, kind, _len) = native::proto_method(id).unwrap();
                 self.native_proto_method_call(m, kind, this, args)?
             }
+            #[cfg(feature = "plugin-host")]
+            id if id >= plugin_host::PLUGIN_NATIVE_BASE => self.call_plugin_native(id, args)?,
             _ => Value::UNDEFINED,
         })
     }

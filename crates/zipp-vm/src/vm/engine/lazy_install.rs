@@ -155,9 +155,13 @@ impl<'p> Vm<'p> {
                 if let Some(entered) = self.entered_code.get_mut(i) {
                     *entered = None;
                 }
-                #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                #[cfg(not(feature = "meter-only"))]
                 if let Some(desc) = self.frame_descs.get_mut(i) {
                     *desc = 0;
+                }
+                #[cfg(not(feature = "meter-only"))]
+                if let Some(loops) = self.interp_ta_loops.get_mut(i) {
+                    *loops = None;
                 }
                 if i >= self.main_func_count {
                     self.eval_funcs[i - self.main_func_count] = r;

@@ -12,7 +12,7 @@ const TY_NUMBER: u8 = 0;
 const TY_STRING: u8 = 1;
 const TY_BOOL: u8 = 2;
 const TY_UNDEFINED: u8 = 3;
-const TY_OBJECT: u8 = 4;
+pub(super) const TY_OBJECT: u8 = 4;
 const TY_BIGINT: u8 = 7;
 
 /// Safe unboxed `small_bigint` magnitude bound (`2^45` = 35 trillion, well inside `SMALL_BIGINT` `±2^46` and PHP `i64`).
@@ -147,6 +147,160 @@ pub(super) fn is_fresh_owned(expr: &Expr) -> bool {
 
 static ANON_CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
 
+enum BuiltinConst {
+    Int(i64),
+    Float(f64),
+    Str(&'static str),
+}
+
+/// Immutable global PHP built-in constants safe to fold at compile time (values match `stdlib.js` / `spl_reflection.js` / `db.js`).
+fn known_builtin_const(fqn: &str) -> Option<BuiltinConst> {
+    use BuiltinConst::*;
+    Some(match fqn {
+        "PHP_EOL" => Str("\n"),
+        "PHP_INT_MAX" => Int(i64::MAX),
+        "PHP_INT_MIN" => Int(i64::MIN),
+        "PHP_INT_SIZE" => Int(8),
+        "PHP_FLOAT_MAX" => Float(f64::MAX),
+        "PHP_FLOAT_MIN" => Float(2.2250738585072014e-308),
+        "PHP_FLOAT_EPSILON" => Float(f64::EPSILON),
+        "PHP_MAJOR_VERSION" => Int(8),
+        "PHP_MINOR_VERSION" => Int(4),
+        "PHP_RELEASE_VERSION" => Int(15),
+        "PHP_VERSION_ID" => Int(80415),
+        "DIRECTORY_SEPARATOR" => Str("/"),
+        "PATH_SEPARATOR" => Str(":"),
+        "INF" => Float(f64::INFINITY),
+        "NAN" => Float(f64::NAN),
+        "M_PI" => Float(std::f64::consts::PI),
+        "M_E" => Float(std::f64::consts::E),
+        "M_LN2" => Float(std::f64::consts::LN_2),
+        "M_LN10" => Float(std::f64::consts::LN_10),
+        "M_SQRT2" => Float(std::f64::consts::SQRT_2),
+        "OPENSSL_RAW_DATA" => Int(1),
+        "OPENSSL_ZERO_PADDING" => Int(2),
+        "JSON_HEX_TAG" => Int(1),
+        "JSON_HEX_AMP" => Int(2),
+        "JSON_HEX_APOS" => Int(4),
+        "JSON_HEX_QUOT" => Int(8),
+        "JSON_FORCE_OBJECT" => Int(16),
+        "JSON_NUMERIC_CHECK" => Int(32),
+        "JSON_UNESCAPED_SLASHES" => Int(64),
+        "JSON_PRETTY_PRINT" => Int(128),
+        "JSON_UNESCAPED_UNICODE" => Int(256),
+        "JSON_THROW_ON_ERROR" => Int(4194304),
+        "JSON_ERROR_NONE" => Int(0),
+        "JSON_ERROR_SYNTAX" => Int(4),
+        "PREG_PATTERN_ORDER" => Int(1),
+        "PREG_SET_ORDER" => Int(2),
+        "PREG_OFFSET_CAPTURE" => Int(256),
+        "PREG_UNMATCHED_AS_NULL" => Int(512),
+        "PREG_SPLIT_NO_EMPTY" => Int(1),
+        "PREG_SPLIT_DELIM_CAPTURE" => Int(2),
+        "PREG_SPLIT_OFFSET_CAPTURE" => Int(4),
+        "STR_PAD_LEFT" => Int(0),
+        "STR_PAD_RIGHT" => Int(1),
+        "STR_PAD_BOTH" => Int(2),
+        "ENT_NOQUOTES" => Int(0),
+        "ENT_COMPAT" => Int(2),
+        "ENT_QUOTES" => Int(3),
+        "ENT_SUBSTITUTE" => Int(8),
+        "ENT_HTML401" => Int(0),
+        "ENT_HTML5" => Int(48),
+        "ARRAY_FILTER_USE_BOTH" => Int(1),
+        "ARRAY_FILTER_USE_KEY" => Int(2),
+        "CASE_LOWER" => Int(0),
+        "CASE_UPPER" => Int(1),
+        "SORT_REGULAR" => Int(0),
+        "SORT_NUMERIC" => Int(1),
+        "SORT_STRING" => Int(2),
+        "SORT_DESC" => Int(3),
+        "SORT_ASC" => Int(4),
+        "PHP_ROUND_HALF_UP" => Int(1),
+        "PHP_ROUND_HALF_DOWN" => Int(2),
+        "PHP_ROUND_HALF_EVEN" => Int(3),
+        "PHP_ROUND_HALF_ODD" => Int(4),
+        "E_ERROR" => Int(1),
+        "E_WARNING" => Int(2),
+        "E_PARSE" => Int(4),
+        "E_NOTICE" => Int(8),
+        "E_USER_ERROR" => Int(256),
+        "E_USER_WARNING" => Int(512),
+        "E_USER_NOTICE" => Int(1024),
+        "E_DEPRECATED" => Int(8192),
+        "E_ALL" => Int(32767),
+        "FILE_USE_INCLUDE_PATH" => Int(1),
+        "FILE_IGNORE_NEW_LINES" => Int(2),
+        "FILE_SKIP_EMPTY_LINES" => Int(4),
+        "FILE_APPEND" => Int(8),
+        "LOCK_SH" => Int(1),
+        "LOCK_EX" => Int(2),
+        "LOCK_UN" => Int(3),
+        "LOCK_NB" => Int(4),
+        "SEEK_SET" => Int(0),
+        "SEEK_CUR" => Int(1),
+        "SEEK_END" => Int(2),
+        "PATHINFO_DIRNAME" => Int(1),
+        "PATHINFO_BASENAME" => Int(2),
+        "PATHINFO_EXTENSION" => Int(4),
+        "PATHINFO_FILENAME" => Int(8),
+        "PHP_URL_SCHEME" => Int(0),
+        "PHP_URL_HOST" => Int(1),
+        "PHP_URL_PORT" => Int(2),
+        "PHP_URL_USER" => Int(3),
+        "PHP_URL_PASS" => Int(4),
+        "PHP_URL_PATH" => Int(5),
+        "PHP_URL_QUERY" => Int(6),
+        "PHP_URL_FRAGMENT" => Int(7),
+        "FILTER_VALIDATE_INT" => Int(257),
+        "FILTER_VALIDATE_BOOLEAN" | "FILTER_VALIDATE_BOOL" => Int(258),
+        "FILTER_VALIDATE_FLOAT" => Int(259),
+        "FILTER_VALIDATE_URL" => Int(273),
+        "FILTER_VALIDATE_EMAIL" => Int(274),
+        "FILTER_VALIDATE_IP" => Int(275),
+        "GLOB_ERR" => Int(1),
+        "GLOB_MARK" => Int(2),
+        "GLOB_NOSORT" => Int(4),
+        "GLOB_NOCHECK" => Int(16),
+        "GLOB_NOESCAPE" => Int(64),
+        "GLOB_BRACE" => Int(1024),
+        "GLOB_ONLYDIR" => Int(8192),
+        "GLOB_AVAILABLE_FLAGS" => Int(9303),
+        "IMG_FLIP_HORIZONTAL" => Int(1),
+        "IMG_FLIP_VERTICAL" => Int(2),
+        "IMG_FLIP_BOTH" => Int(3),
+        "IMAGETYPE_GIF" => Int(1),
+        "IMAGETYPE_JPEG" => Int(2),
+        "IMAGETYPE_PNG" => Int(3),
+        "IMAGETYPE_SWF" => Int(4),
+        "IMAGETYPE_PSD" => Int(5),
+        "IMAGETYPE_BMP" => Int(6),
+        "IMAGETYPE_TIFF_II" => Int(7),
+        "IMAGETYPE_TIFF_MM" => Int(8),
+        "IMAGETYPE_WEBP" => Int(18),
+        "IMAGETYPE_AVIF" => Int(19),
+        "IMG_GIF" => Int(1),
+        "IMG_JPG" | "IMG_JPEG" => Int(2),
+        "IMG_PNG" => Int(4),
+        "IMG_WBMP" => Int(8),
+        "IMG_XPM" => Int(16),
+        "IMG_WEBP" => Int(32),
+        "IMG_BMP" => Int(64),
+        "SQLITE3_ASSOC" => Int(1),
+        "SQLITE3_NUM" => Int(2),
+        "SQLITE3_BOTH" => Int(3),
+        "SQLITE3_INTEGER" => Int(1),
+        "SQLITE3_FLOAT" => Int(2),
+        "SQLITE3_TEXT" => Int(3),
+        "SQLITE3_BLOB" => Int(4),
+        "SQLITE3_NULL" => Int(5),
+        "SQLITE3_OPEN_READONLY" => Int(1),
+        "SQLITE3_OPEN_READWRITE" => Int(2),
+        "SQLITE3_OPEN_CREATE" => Int(4),
+        _ => return None,
+    })
+}
+
 impl<'a> PhpEmitter<'a> {
     pub fn emit_expr(&mut self, expr: &Expr, depth: usize) -> R<Reg> {
         if depth > MAX_DEPTH {
@@ -229,6 +383,18 @@ impl<'a> PhpEmitter<'a> {
             }
             ExprKind::ConstFetch(name) => {
                 let (fqn, fb) = self.ns.resolve_const(name);
+                // Compile-time constant folding for immutable global built-in PHP constants
+                // (mirrors PHP 8.4 OPcache's `zend_try_ct_eval_const`; skipped when a namespace
+                // fallback `fb` exists so namespaced user constants can shadow globals cleanly).
+                if fb.is_none() {
+                    if let Some(c) = known_builtin_const(&fqn) {
+                        return match c {
+                            BuiltinConst::Int(v) => self.int64(v),
+                            BuiltinConst::Float(v) => self.float(v),
+                            BuiltinConst::Str(s) => self.string(s),
+                        };
+                    }
+                }
                 let fr = self.string(&fqn)?;
                 let fbr = match fb {
                     Some(g) => self.string(&g)?,
@@ -237,30 +403,28 @@ impl<'a> PhpEmitter<'a> {
                 self.helper("getConst", &[fr, fbr])
             }
             ExprKind::Array(items) => {
-                let arr = self.helper("arr", &[])?;
-                for it in items {
-                    let mark = self.mark();
-                    if it.unpack {
-                        let v = self.emit_expr(&it.value, depth + 1)?;
-                        self.helper("arrSpread", &[arr, v])?;
-                    } else if it.by_ref {
-                        let k = match &it.key {
-                            Some(ke) => self.emit_expr(ke, depth + 1)?,
-                            None => self.undefined()?,
-                        };
-                        let r = self.emit_lvalue_ref(&it.value, depth + 1)?;
-                        self.helper("arrRefLit", &[arr, k, r])?;
-                    } else if let Some(ke) = &it.key {
-                        let k = self.emit_expr(ke, depth + 1)?;
-                        let v = self.emit_expr(&it.value, depth + 1)?;
-                        self.helper("arrSetLit", &[arr, k, v])?;
-                    } else {
-                        let v = self.emit_expr(&it.value, depth + 1)?;
-                        self.helper("arrPush", &[arr, v])?;
+                // Constant PHP array literal hoisting (PHP 8.4 `ZEND_IMMUTABLE` CoW semantics):
+                // Pure constant arrays like `['a', 'b', 'c']` or `$routes` are built once and
+                // reused with `shared = true` (zero allocations on loop iterations 2..N!).
+                if !items.is_empty() && is_pure_const_array(items) {
+                    if let Some(slot) = self
+                        .sink
+                        .alloc_global(format!("__php_ca_{}_{}", self.proto.name, self.here()))
+                    {
+                        let dst = self.alloc()?;
+                        self.emit(Instr::LoadGlobal { dst, idx: slot })?;
+                        let j_hit = self.jump_if_true(dst)?;
+                        let built = self.emit_array_literal_fresh(items, depth)?;
+                        let t = self.boolean(true)?;
+                        self.set_prop(built, "shared", t)?;
+                        self.emit(Instr::StoreGlobal { idx: slot, src: built })?;
+                        self.emit(Instr::Move { dst, src: built })?;
+                        let end = self.here();
+                        self.patch(j_hit, end)?;
+                        return Ok(dst);
                     }
-                    self.release(mark);
                 }
-                Ok(arr)
+                self.emit_array_literal_fresh(items, depth)
             }
             ExprKind::List(_) => Err("PHP: list() is only valid as an assignment target".into()),
 
@@ -303,6 +467,30 @@ impl<'a> PhpEmitter<'a> {
             },
             ExprKind::Cast { kind, expr: inner } => {
                 let v = self.emit_expr(inner, depth + 1)?;
+                if *kind == CastKind::String {
+                    // Fast inline `(string)$x` for `string` (no-op) and `bigint` (`"" + $x`!)
+                    let dst = self.alloc()?;
+                    let is_s = self.type_of_is(v, TY_STRING, false)?;
+                    let j_not_s = self.jump_if_false(is_s)?;
+                    self.emit(Instr::Move { dst, src: v })?;
+                    let j_done1 = self.jump()?;
+                    let chk_bi = self.here();
+                    self.patch(j_not_s, chk_bi)?;
+                    let is_bi = self.type_of_is(v, TY_BIGINT, false)?;
+                    let j_slow = self.jump_if_false(is_bi)?;
+                    let emp = self.string("")?;
+                    self.emit(Instr::Add { dst, a: emp, b: v })?;
+                    let j_done2 = self.jump()?;
+                    let slow = self.here();
+                    self.patch(j_slow, slow)?;
+                    let k = self.small_int(2)?;
+                    let sr = self.helper("cast", &[k, v])?;
+                    self.emit(Instr::Move { dst, src: sr })?;
+                    let end = self.here();
+                    self.patch(j_done1, end)?;
+                    self.patch(j_done2, end)?;
+                    return Ok(dst);
+                }
                 let code = match kind {
                     CastKind::Int => 0,
                     CastKind::Float => 1,
@@ -347,13 +535,71 @@ impl<'a> PhpEmitter<'a> {
                 }
                 BinOp::Coalesce => {
                     let dst = self.alloc()?;
-                    let is_set = self.emit_isset_one(left, depth + 1)?;
-                    let use_rhs = self.jump_if_false(is_set)?;
-                    let lv = self.emit_expr_quiet(left, depth + 1)?;
-                    self.emit(Instr::Move { dst, src: lv })?;
+                    let (use_rhs, use_rhs2) = match &left.kind {
+                        ExprKind::Index {
+                            target,
+                            index: Some(idx),
+                        } => {
+                            if matches!(&target.kind, ExprKind::Var(v) if v == "GLOBALS") {
+                                let k = self.emit_expr(idx, depth + 1)?;
+                                let q = self.boolean(true)?;
+                                let lv = self.helper("gget", &[k, q])?;
+                                let n = self.null()?;
+                                let ok = self.alloc()?;
+                                self.emit(Instr::Ne { dst: ok, a: lv, b: n })?;
+                                let j = self.jump_if_false(ok)?;
+                                self.emit(Instr::Move { dst, src: lv })?;
+                                (j, None)
+                            } else {
+                                let t = self.emit_expr_quiet(target, depth + 1)?;
+                                let k = self.emit_expr(idx, depth + 1)?;
+                                let lv = if is_static_canonical_key(idx) {
+                                    self.emit_fast_arr_coalesce(t, k)?
+                                } else {
+                                    self.helper("idxCoalesce", &[t, k])?
+                                };
+                                let is_u = self.type_of_is(lv, TY_UNDEFINED, false)?;
+                                let j = self.jump_if_true(is_u)?;
+                                self.emit(Instr::Move { dst, src: lv })?;
+                                (j, None)
+                            }
+                        }
+                        ExprKind::Prop {
+                            target,
+                            prop,
+                            nullsafe,
+                        } => {
+                            let obj = self.emit_expr_quiet(target, depth + 1)?;
+                            let pn = self.emit_prop_name(prop, depth + 1)?;
+                            let sc = self.scope_cls_reg()?;
+                            let is_set = self.helper("propIsset", &[obj, pn, sc])?;
+                            let j1 = self.jump_if_false(is_set)?;
+                            let ns = self.boolean(*nullsafe)?;
+                            let q = self.boolean(true)?;
+                            let lv = self.helper("propGet", &[obj, pn, ns, sc, q])?;
+                            let n = self.null()?;
+                            let ok = self.alloc()?;
+                            self.emit(Instr::Ne { dst: ok, a: lv, b: n })?;
+                            let j2 = self.jump_if_false(ok)?;
+                            self.emit(Instr::Move { dst, src: lv })?;
+                            (j1, Some(j2))
+                        }
+                        _ => {
+                            let lv = self.emit_expr_quiet(left, depth + 1)?;
+                            let n = self.null()?;
+                            let ok = self.alloc()?;
+                            self.emit(Instr::Ne { dst: ok, a: lv, b: n })?;
+                            let j = self.jump_if_false(ok)?;
+                            self.emit(Instr::Move { dst, src: lv })?;
+                            (j, None)
+                        }
+                    };
                     let done = self.jump()?;
                     let rhs_at = self.here();
                     self.patch(use_rhs, rhs_at)?;
+                    if let Some(j2) = use_rhs2 {
+                        self.patch(j2, rhs_at)?;
+                    }
                     let rv = self.emit_expr(right, depth + 1)?;
                     self.emit(Instr::Move { dst, src: rv })?;
                     let end = self.here();
@@ -499,23 +745,136 @@ impl<'a> PhpEmitter<'a> {
                 }
                 AssignOp::Coalesce => {
                     let dst = self.alloc()?;
-                    let is_set = self.emit_isset_one(target, depth + 1)?;
-                    let do_assign = self.jump_if_false(is_set)?;
-                    let cur = self.emit_expr_quiet(target, depth + 1)?;
-                    self.emit(Instr::Move { dst, src: cur })?;
-                    let done = self.jump()?;
-                    let a_at = self.here();
-                    self.patch(do_assign, a_at)?;
-                    let v = self.emit_expr(value, depth + 1)?;
-                    let stored = if is_fresh_owned(value) {
-                        self.emit_assign_target_owned(target, v, depth + 1)?
-                    } else {
-                        self.emit_assign_target(target, v, depth + 1)?
-                    };
-                    self.emit(Instr::Move { dst, src: stored })?;
-                    let end = self.here();
-                    self.patch(done, end)?;
-                    Ok(dst)
+                    match &target.kind {
+                        ExprKind::Var(name) => {
+                            let cur = self.load_var(name, true)?;
+                            let n = self.null()?;
+                            let ok = self.alloc()?;
+                            self.emit(Instr::Ne { dst: ok, a: cur, b: n })?;
+                            let do_assign = self.jump_if_false(ok)?;
+                            self.emit(Instr::Move { dst, src: cur })?;
+                            let done = self.jump()?;
+                            let a_at = self.here();
+                            self.patch(do_assign, a_at)?;
+                            let v = self.emit_expr(value, depth + 1)?;
+                            let stored = if is_fresh_owned(value) {
+                                self.store_var_owned(name, v)?
+                            } else {
+                                self.store_var(name, v)?
+                            };
+                            self.emit(Instr::Move { dst, src: stored })?;
+                            let end = self.here();
+                            self.patch(done, end)?;
+                            Ok(dst)
+                        }
+                        ExprKind::Index {
+                            target: base,
+                            index: Some(idx),
+                        } if matches!(&base.kind, ExprKind::Var(v) if v == "GLOBALS") => {
+                            let k = self.emit_expr(idx, depth + 1)?;
+                            let q = self.boolean(true)?;
+                            let cur = self.helper("gget", &[k, q])?;
+                            let n = self.null()?;
+                            let ok = self.alloc()?;
+                            self.emit(Instr::Ne { dst: ok, a: cur, b: n })?;
+                            let do_assign = self.jump_if_false(ok)?;
+                            self.emit(Instr::Move { dst, src: cur })?;
+                            let done = self.jump()?;
+                            let a_at = self.here();
+                            self.patch(do_assign, a_at)?;
+                            let v = self.emit_expr(value, depth + 1)?;
+                            let stored = self.helper(
+                                if is_fresh_owned(value) { "gsetOwned" } else { "gset" },
+                                &[k, v],
+                            )?;
+                            self.emit(Instr::Move { dst, src: stored })?;
+                            let end = self.here();
+                            self.patch(done, end)?;
+                            Ok(dst)
+                        }
+                        ExprKind::Index {
+                            target: base,
+                            index: Some(idx),
+                        } if matches!(&base.kind, ExprKind::Var(v) if v != "GLOBALS") => {
+                            let vname = match &base.kind {
+                                ExprKind::Var(v) => v.as_str(),
+                                _ => unreachable!(),
+                            };
+                            let t = self.load_var(vname, true)?;
+                            let k = self.emit_expr(idx, depth + 1)?;
+                            let is_set = self.helper("idxIsset", &[t, k])?;
+                            let do_assign1 = self.jump_if_false(is_set)?;
+                            let q = self.boolean(true)?;
+                            let cur = self.helper("idxGet", &[t, k, q])?;
+                            let n = self.null()?;
+                            let ok = self.alloc()?;
+                            self.emit(Instr::Ne { dst: ok, a: cur, b: n })?;
+                            let do_assign2 = self.jump_if_false(ok)?;
+                            self.emit(Instr::Move { dst, src: cur })?;
+                            let done = self.jump()?;
+                            let a_at = self.here();
+                            self.patch(do_assign1, a_at)?;
+                            self.patch(do_assign2, a_at)?;
+                            let v = self.emit_expr(value, depth + 1)?;
+                            let t2 = self.load_var(vname, true)?;
+                            let updated = self.helper("idxSet", &[t2, k, v])?;
+                            self.store_var_owned(vname, updated)?;
+                            self.emit(Instr::Move { dst, src: v })?;
+                            let end = self.here();
+                            self.patch(done, end)?;
+                            Ok(dst)
+                        }
+                        ExprKind::Prop {
+                            target: obj_e,
+                            prop,
+                            nullsafe,
+                        } => {
+                            let obj = self.emit_expr_quiet(obj_e, depth + 1)?;
+                            let pn = self.emit_prop_name(prop, depth + 1)?;
+                            let sc = self.scope_cls_reg()?;
+                            let is_set = self.helper("propIsset", &[obj, pn, sc])?;
+                            let do_assign1 = self.jump_if_false(is_set)?;
+                            let ns = self.boolean(*nullsafe)?;
+                            let q = self.boolean(true)?;
+                            let cur = self.helper("propGet", &[obj, pn, ns, sc, q])?;
+                            let n = self.null()?;
+                            let ok = self.alloc()?;
+                            self.emit(Instr::Ne { dst: ok, a: cur, b: n })?;
+                            let do_assign2 = self.jump_if_false(ok)?;
+                            self.emit(Instr::Move { dst, src: cur })?;
+                            let done = self.jump()?;
+                            let a_at = self.here();
+                            self.patch(do_assign1, a_at)?;
+                            self.patch(do_assign2, a_at)?;
+                            let v = self.emit_expr(value, depth + 1)?;
+                            let stored = self.helper("propSet", &[obj, pn, v, sc])?;
+                            self.emit(Instr::Move { dst, src: stored })?;
+                            let end = self.here();
+                            self.patch(done, end)?;
+                            Ok(dst)
+                        }
+                        _ => {
+                            let cur = self.emit_expr_quiet(target, depth + 1)?;
+                            let n = self.null()?;
+                            let ok = self.alloc()?;
+                            self.emit(Instr::Ne { dst: ok, a: cur, b: n })?;
+                            let do_assign = self.jump_if_false(ok)?;
+                            self.emit(Instr::Move { dst, src: cur })?;
+                            let done = self.jump()?;
+                            let a_at = self.here();
+                            self.patch(do_assign, a_at)?;
+                            let v = self.emit_expr(value, depth + 1)?;
+                            let stored = if is_fresh_owned(value) {
+                                self.emit_assign_target_owned(target, v, depth + 1)?
+                            } else {
+                                self.emit_assign_target(target, v, depth + 1)?
+                            };
+                            self.emit(Instr::Move { dst, src: stored })?;
+                            let end = self.here();
+                            self.patch(done, end)?;
+                            Ok(dst)
+                        }
+                    }
                 }
                 AssignOp::Add | AssignOp::Sub | AssignOp::Mul => {
                     let cur = self.emit_expr(target, depth + 1)?;
@@ -575,8 +934,16 @@ impl<'a> PhpEmitter<'a> {
                 let Some(idx_expr) = index else {
                     return Err("PHP: cannot use [] for reading".into());
                 };
+                if matches!(&target.kind, ExprKind::Var(v) if v == "GLOBALS") {
+                    let k = self.emit_expr(idx_expr, depth + 1)?;
+                    let q = self.boolean(false)?;
+                    return self.helper("gget", &[k, q]);
+                }
                 let t = self.emit_expr(target, depth + 1)?;
                 let k = self.emit_expr(idx_expr, depth + 1)?;
+                if is_static_canonical_key(idx_expr) {
+                    return self.emit_fast_arr_get(t, k, false);
+                }
                 let q = self.boolean(false)?;
                 self.helper("idxGet", &[t, k, q])
             }
@@ -707,13 +1074,84 @@ impl<'a> PhpEmitter<'a> {
                                     }
                                     "strlen" => {
                                         let v = self.emit_expr(&list[0].value, depth + 1)?;
-                                        return self.helper("strlen", &[v]);
+                                        let dst = self.helper("__nStrlen", &[v])?;
+                                        let is_u = self.type_of_is(dst, TY_UNDEFINED, false)?;
+                                        let j_ok = self.jump_if_false(is_u)?;
+                                        let fb_v = self.helper("strlen", &[v])?;
+                                        self.emit(Instr::Move { dst, src: fb_v })?;
+                                        let end = self.here();
+                                        self.patch(j_ok, end)?;
+                                        return Ok(dst);
                                     }
                                     "count" | "sizeof" => {
                                         let v = self.emit_expr(&list[0].value, depth + 1)?;
-                                        return self.helper("count", &[v]);
+                                        let dst = self.helper("__nCount", &[v])?;
+                                        let is_u = self.type_of_is(dst, TY_UNDEFINED, false)?;
+                                        let j_ok = self.jump_if_false(is_u)?;
+                                        let fb_v = self.helper("count", &[v])?;
+                                        self.emit(Instr::Move { dst, src: fb_v })?;
+                                        let end = self.here();
+                                        self.patch(j_ok, end)?;
+                                        return Ok(dst);
                                     }
                                     _ => {}
+                                }
+                            }
+                        }
+                        // Direct Rust VM native intrinsics for hot multi-arg global builtins
+                        // (zero JS wrapper frame on hit; falls back to `R.callName*` on `undefined`!).
+                        if !list.is_empty()
+                            && list.len() <= 8
+                            && list.iter().all(|a| !a.unpack && a.name.is_none())
+                        {
+                            let (fqn, fb) = self.ns.resolve_function(n);
+                            if fb.is_none() && !fqn.contains('\\') {
+                                let lo = fqn.to_ascii_lowercase();
+                                let native_spec: Option<(&str, u32, usize, usize)> = match lo.as_str() {
+                                    "unpack" => Some(("__nUnpack", 0, 2, 3)),
+                                    "json_encode" => Some(("__nJsonEnc", 0, 1, 2)),
+                                    "json_decode" => Some(("__nJsonDec", 0, 1, 4)),
+                                    "str_replace" => Some(("__nStrRep", 8, 3, 4)),
+                                    "preg_match" => Some(("__nPregMatch", 4, 2, 5)),
+                                    "openssl_encrypt" => Some(("__nOsslEnc", 32, 3, 8)),
+                                    "openssl_decrypt" => Some(("__nOsslDec", 0, 3, 7)),
+                                    _ => None,
+                                };
+                                if let Some((hname, ref_mask, min_a, max_a)) = native_spec {
+                                    if list.len() >= min_a && list.len() <= max_a {
+                                        let mut aregs = Vec::with_capacity(list.len());
+                                        for (i, a) in list.iter().enumerate() {
+                                            aregs.push(self.emit_one_call_arg_ex(
+                                                a,
+                                                i,
+                                                true,
+                                                ref_mask,
+                                                depth + 1,
+                                            )?);
+                                        }
+                                        let dst = self.helper(hname, &aregs)?;
+                                        let is_u = self.type_of_is(dst, TY_UNDEFINED, false)?;
+                                        let j_ok = self.jump_if_false(is_u)?;
+                                        // Slow path: reuse already-evaluated `aregs` (no double eval!).
+                                        let sc = self.scope_cls_reg()?;
+                                        let st = self.boolean(self.file.strict_types)?;
+                                        let fr = self.string(&lo)?;
+                                        let fbr = self.null()?;
+                                        let slow = match aregs.len() {
+                                            1 => self.helper("callName1", &[fr, fbr, aregs[0], sc, st])?,
+                                            2 => self.helper("callName2", &[fr, fbr, aregs[0], aregs[1], sc, st])?,
+                                            3 => self.helper("callName3", &[fr, fbr, aregs[0], aregs[1], aregs[2], sc, st])?,
+                                            _ => {
+                                                let pos = self.js_array(&aregs)?;
+                                                let named = self.null()?;
+                                                self.helper("callName", &[fr, fbr, pos, named, sc, st])?
+                                            }
+                                        };
+                                        self.emit(Instr::Move { dst, src: slow })?;
+                                        let end = self.here();
+                                        self.patch(j_ok, end)?;
+                                        return Ok(dst);
+                                    }
                                 }
                             }
                         }
@@ -744,7 +1182,7 @@ impl<'a> PhpEmitter<'a> {
                                 callee,
                                 Callee::Name(n) if n.parts.len() == 1 && is_known_by_val_builtin(&n.parts[0])
                             );
-                        let simple_pos = list.len() <= 2
+                        let simple_pos = list.len() <= 3
                             && list.iter().all(|a| !a.unpack && a.name.is_none());
                         match callee {
                             Callee::Name(n) if simple_pos => {
@@ -768,6 +1206,12 @@ impl<'a> PhpEmitter<'a> {
                                         let a0 = self.emit_one_call_arg_ex(&list[0], 0, by_val_only, ref_mask, depth + 1)?;
                                         let a1 = self.emit_one_call_arg_ex(&list[1], 1, by_val_only, ref_mask, depth + 1)?;
                                         self.helper("callName2", &[fr, fbr, a0, a1, sc, st])
+                                    }
+                                    3 => {
+                                        let a0 = self.emit_one_call_arg_ex(&list[0], 0, by_val_only, ref_mask, depth + 1)?;
+                                        let a1 = self.emit_one_call_arg_ex(&list[1], 1, by_val_only, ref_mask, depth + 1)?;
+                                        let a2 = self.emit_one_call_arg_ex(&list[2], 2, by_val_only, ref_mask, depth + 1)?;
+                                        self.helper("callName3", &[fr, fbr, a0, a1, a2, sc, st])
                                     }
                                     _ => unreachable!(),
                                 }
@@ -1314,6 +1758,11 @@ impl<'a> PhpEmitter<'a> {
                 target,
                 index: Some(idx),
             } => {
+                if matches!(&target.kind, ExprKind::Var(v) if v == "GLOBALS") {
+                    let k = self.emit_expr(idx, depth + 1)?;
+                    let q = self.boolean(true)?;
+                    return self.helper("gget", &[k, q]);
+                }
                 let t = self.emit_expr_quiet(target, depth + 1)?;
                 let k = self.emit_expr(idx, depth + 1)?;
                 let q = self.boolean(true)?;
@@ -1341,8 +1790,15 @@ impl<'a> PhpEmitter<'a> {
                 target,
                 index: Some(idx),
             } => {
+                if matches!(&target.kind, ExprKind::Var(v) if v == "GLOBALS") {
+                    let k = self.emit_expr(idx, depth + 1)?;
+                    return self.helper("gisset", &[k]);
+                }
                 let t = self.emit_expr_quiet(target, depth + 1)?;
                 let k = self.emit_expr(idx, depth + 1)?;
+                if is_static_canonical_key(idx) {
+                    return self.emit_fast_arr_isset(t, k);
+                }
                 self.helper("idxIsset", &[t, k])
             }
             ExprKind::Prop { target, prop, .. } => {
@@ -1513,6 +1969,25 @@ impl<'a> PhpEmitter<'a> {
             }
             ExprKind::Index { .. } => {
                 let (root, keys) = peel_index_chain(expr);
+                if matches!(&root.kind, ExprKind::Var(v) if v == "GLOBALS") {
+                    let Some(k0_expr) = keys[0] else {
+                        return Err("PHP: cannot append to $GLOBALS".into());
+                    };
+                    let k0 = self.emit_expr(k0_expr, depth + 1)?;
+                    let root_ref = self.helper("gref", &[k0])?;
+                    if keys.len() == 1 {
+                        return Ok(root_ref);
+                    }
+                    let mut kregs = Vec::with_capacity(keys.len() - 1);
+                    for k in &keys[1..] {
+                        match k {
+                            Some(ke) => kregs.push(self.emit_expr(ke, depth + 1)?),
+                            None => kregs.push(self.undefined()?),
+                        }
+                    }
+                    let karr = self.js_array(&kregs)?;
+                    return self.helper("idxRefPath", &[root_ref, karr]);
+                }
                 let root_ref = self.emit_lvalue_ref(root, depth + 1)?;
                 let mut kregs = Vec::with_capacity(keys.len());
                 for k in keys {
@@ -1576,6 +2051,38 @@ impl<'a> PhpEmitter<'a> {
             }
             ExprKind::Index { .. } => {
                 let (root, keys) = peel_index_chain(target);
+                if matches!(&root.kind, ExprKind::Var(v) if v == "GLOBALS") {
+                    let Some(k0_expr) = keys[0] else {
+                        return Err("PHP: cannot append to $GLOBALS".into());
+                    };
+                    let k0 = self.emit_expr(k0_expr, depth + 1)?;
+                    if keys.len() == 1 {
+                        return self.helper(if owned { "gsetOwned" } else { "gset" }, &[k0, val]);
+                    }
+                    let q = self.boolean(true)?;
+                    let cur_val = self.helper("gget", &[k0, q])?;
+                    let updated = if keys.len() == 2 {
+                        match keys[1] {
+                            Some(ke) => {
+                                let k = self.emit_expr(ke, depth + 1)?;
+                                self.helper("idxSet", &[cur_val, k, val])?
+                            }
+                            None => self.helper("idxPush", &[cur_val, val])?,
+                        }
+                    } else {
+                        let mut kregs = Vec::with_capacity(keys.len() - 1);
+                        for k in &keys[1..] {
+                            match k {
+                                Some(ke) => kregs.push(self.emit_expr(ke, depth + 1)?),
+                                None => kregs.push(self.undefined()?),
+                            }
+                        }
+                        let karr = self.js_array(&kregs)?;
+                        self.helper("idxSetPath", &[cur_val, karr, val])?
+                    };
+                    self.helper("gsetOwned", &[k0, updated])?;
+                    return Ok(val);
+                }
                 let root_val = self.emit_expr_quiet(root, depth + 1)?;
                 // Fast 1-level `$a[$k] = $v` / `$a[] = $v`: avoids allocating `karr` and `idxSetPath`'s recursive closure!
                 let updated = if keys.len() == 1 {
@@ -1676,14 +2183,95 @@ impl<'a> PhpEmitter<'a> {
 
     // ---- Inline fast bytecode helpers (pure base Instr, exact PHP 8.4 semantics) ----
 
-    /// Evaluate `expr` as a JS boolean, skipping `R.truthy` whenever `expr` is statically boolean.
+    /// Evaluate `expr` as a JS boolean, skipping `R.truthy` whenever JS truthiness
+    /// is statically guaranteed to match PHP truthiness (`bool` or `int | bool` builtins!).
     pub fn emit_cond_bool(&mut self, expr: &Expr, depth: usize) -> R<Reg> {
         let v = self.emit_expr(expr, depth)?;
-        if is_known_bool(expr) {
+        if is_known_bool(expr) || self.is_js_truthy_exact(expr) {
             Ok(v)
         } else {
             self.truthy(v)
         }
+    }
+
+    fn is_js_truthy_exact(&self, expr: &Expr) -> bool {
+        if let ExprKind::Call {
+            callee: Callee::Name(n),
+            ..
+        } = &expr.kind
+        {
+            let (fqn, fb) = self.ns.resolve_function(n);
+            if fb.is_none() && !fqn.contains('\\') {
+                return matches!(
+                    fqn.to_ascii_lowercase().as_str(),
+                    "preg_match" | "preg_match_all" | "count" | "sizeof" | "strlen"
+                );
+            }
+        }
+        false
+    }
+
+    fn emit_array_literal_fresh(&mut self, items: &[ArrayItem], depth: usize) -> R<Reg> {
+        if items.len() >= 2 && items.iter().all(|it| !it.unpack && !it.by_ref) {
+            if items.iter().all(|it| it.key.is_none()) {
+                let mut vregs = Vec::with_capacity(items.len());
+                for it in items {
+                    vregs.push(self.emit_expr(&it.value, depth + 1)?);
+                }
+                if vregs.len() <= 16 {
+                    // Variadic flat native call (ZERO intermediate JS Array allocation!).
+                    return self.helper("__nArrLit", &vregs);
+                }
+                let varr = self.js_array(&vregs)?;
+                return self.helper("arrLit", &[varr]);
+            }
+            if items.iter().all(|it| matches!(&it.key, Some(Expr { kind: ExprKind::String(s), .. }) if !is_php_canonical_int_key(s))) {
+                if items.len() <= 8 {
+                    let mut flat = Vec::with_capacity(items.len() * 2);
+                    for it in items {
+                        let Some(Expr { kind: ExprKind::String(s), .. }) = &it.key else { unreachable!() };
+                        flat.push(self.string(s)?);
+                        flat.push(self.emit_expr(&it.value, depth + 1)?);
+                    }
+                    // Variadic flat native call (ZERO intermediate JS Array allocations!).
+                    return self.helper("__nArrMapLit", &flat);
+                }
+                let mut kregs = Vec::with_capacity(items.len());
+                let mut vregs = Vec::with_capacity(items.len());
+                for it in items {
+                    let Some(Expr { kind: ExprKind::String(s), .. }) = &it.key else { unreachable!() };
+                    kregs.push(self.string(s)?);
+                    vregs.push(self.emit_expr(&it.value, depth + 1)?);
+                }
+                let karr = self.js_array(&kregs)?;
+                let varr = self.js_array(&vregs)?;
+                return self.helper("arrMapLit", &[karr, varr]);
+            }
+        }
+        let arr = self.helper("arr", &[])?;
+        for it in items {
+            let mark = self.mark();
+            if it.unpack {
+                let v = self.emit_expr(&it.value, depth + 1)?;
+                self.helper("arrSpread", &[arr, v])?;
+            } else if it.by_ref {
+                let k = match &it.key {
+                    Some(ke) => self.emit_expr(ke, depth + 1)?,
+                    None => self.undefined()?,
+                };
+                let r = self.emit_lvalue_ref(&it.value, depth + 1)?;
+                self.helper("arrRefLit", &[arr, k, r])?;
+            } else if let Some(ke) = &it.key {
+                let k = self.emit_expr(ke, depth + 1)?;
+                let v = self.emit_expr(&it.value, depth + 1)?;
+                self.helper("arrSetLit", &[arr, k, v])?;
+            } else {
+                let v = self.emit_expr(&it.value, depth + 1)?;
+                self.helper("arrPush", &[arr, v])?;
+            }
+            self.release(mark);
+        }
+        Ok(arr)
     }
 
     /// Fast inline `++$x` / `--$x` for unboxed `small_bigint`, falling back to `R.inc`/`R.dec` on overflow or non-int.
@@ -1925,6 +2513,101 @@ impl<'a> PhpEmitter<'a> {
         Ok(dst)
     }
 
+    /// Fast inline `PhpArray` lookup via direct `t.m.get(k)` (zero JS helper frame!).
+    /// Requires `k` to already be a canonical PHP array key (non-numeric string literal or `Int`).
+    fn emit_fast_arr_raw(&mut self, t: Reg, k: Reg) -> R<(Reg, Vec<usize>)> {
+        let j0 = self.jump_if_false(t)?;
+        let is_obj = self.type_of_is(t, TY_OBJECT, false)?;
+        let j1 = self.jump_if_false(is_obj)?;
+        let tag = self.prop(t, "__php")?;
+        let one = self.small_int(1)?;
+        let is_arr = self.alloc()?;
+        self.emit(Instr::Eq { dst: is_arr, a: tag, b: one })?;
+        let j2 = self.jump_if_false(is_arr)?;
+        let hr = self.prop(t, "hasRefs")?;
+        let j3 = self.jump_if_true(hr)?;
+        let m = self.prop(t, "m")?;
+        let get_fn = self.prop(m, "get")?;
+        let base = self.block(1)?;
+        self.emit(Instr::Move { dst: base, src: k })?;
+        let raw = self.alloc()?;
+        self.emit(Instr::CallWithThis {
+            dst: raw,
+            callee: get_fn,
+            this_v: m,
+            arg_base: base,
+            argc: 1,
+            name: crate::bytecode::NO_NAME,
+        })?;
+        Ok((raw, vec![j0, j1, j2, j3]))
+    }
+
+    fn emit_fast_arr_get(&mut self, t: Reg, k: Reg, quiet: bool) -> R<Reg> {
+        // Single direct Rust native lookup (`R.__nArrGet(t, k)`) replaces 15 interpreted
+        // bytecode instructions + `Map.prototype.get` lookup; falls back on `undefined`!
+        let dst = self.helper("__nArrGet", &[t, k])?;
+        let is_u = self.type_of_is(dst, TY_UNDEFINED, false)?;
+        let j_ok = self.jump_if_false(is_u)?;
+        let q = self.boolean(quiet)?;
+        let sv = self.helper("idxGet", &[t, k, q])?;
+        self.emit(Instr::Move { dst, src: sv })?;
+        let end = self.here();
+        self.patch(j_ok, end)?;
+        Ok(dst)
+    }
+
+    fn emit_fast_arr_isset(&mut self, t: Reg, k: Reg) -> R<Reg> {
+        let dst = self.alloc()?;
+        let (raw, slow_jumps) = self.emit_fast_arr_raw(t, k)?;
+        let is_u = self.type_of_is(raw, TY_UNDEFINED, false)?;
+        let j_false = self.jump_if_true(is_u)?;
+        let n = self.null()?;
+        self.emit(Instr::Ne { dst, a: raw, b: n })?;
+        let j_done1 = self.jump()?;
+        let false_at = self.here();
+        self.patch(j_false, false_at)?;
+        let f = self.boolean(false)?;
+        self.emit(Instr::Move { dst, src: f })?;
+        let j_done2 = self.jump()?;
+        let slow_at = self.here();
+        for j in slow_jumps {
+            self.patch(j, slow_at)?;
+        }
+        let sv = self.helper("idxIsset", &[t, k])?;
+        self.emit(Instr::Move { dst, src: sv })?;
+        let end = self.here();
+        self.patch(j_done1, end)?;
+        self.patch(j_done2, end)?;
+        Ok(dst)
+    }
+
+    /// Returns value if set and non-null, else JS `undefined` sentinel.
+    fn emit_fast_arr_coalesce(&mut self, t: Reg, k: Reg) -> R<Reg> {
+        let dst = self.alloc()?;
+        let (raw, slow_jumps) = self.emit_fast_arr_raw(t, k)?;
+        let n = self.null()?;
+        let is_null = self.alloc()?;
+        self.emit(Instr::Eq { dst: is_null, a: raw, b: n })?;
+        let j_null = self.jump_if_true(is_null)?;
+        self.emit(Instr::Move { dst, src: raw })?;
+        let j_done1 = self.jump()?;
+        let null_at = self.here();
+        self.patch(j_null, null_at)?;
+        let u = self.undefined()?;
+        self.emit(Instr::Move { dst, src: u })?;
+        let j_done2 = self.jump()?;
+        let slow_at = self.here();
+        for j in slow_jumps {
+            self.patch(j, slow_at)?;
+        }
+        let sv = self.helper("idxCoalesce", &[t, k])?;
+        self.emit(Instr::Move { dst, src: sv })?;
+        let end = self.here();
+        self.patch(j_done1, end)?;
+        self.patch(j_done2, end)?;
+        Ok(dst)
+    }
+
     pub fn emit_assign_ref_target(&mut self, target: &Expr, ref_reg: Reg, depth: usize) -> R<()> {
         match &target.kind {
             ExprKind::Var(name) => self.bind_var_ref(name, ref_reg),
@@ -1932,6 +2615,14 @@ impl<'a> PhpEmitter<'a> {
                 let n = self.emit_expr(inner, depth + 1)?;
                 let scope = self.scope_map_reg()?;
                 self.helper("sbind", &[scope, n, ref_reg])?;
+                Ok(())
+            }
+            ExprKind::Index {
+                target: base,
+                index: Some(ke),
+            } if matches!(&base.kind, ExprKind::Var(v) if v == "GLOBALS") => {
+                let k = self.emit_expr(ke, depth + 1)?;
+                self.helper("gbind", &[k, ref_reg])?;
                 Ok(())
             }
             _ => {
@@ -1946,4 +2637,44 @@ impl<'a> PhpEmitter<'a> {
 #[allow(dead_code)]
 fn _keep_scope() {
     let _ = REG_SCOPE;
+}
+
+fn is_php_canonical_int_key(s: &str) -> bool {
+    if s.is_empty() || s.len() > 20 {
+        return false;
+    }
+    if s == "0" {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let start = if bytes[0] == b'-' { 1 } else { 0 };
+    if start >= bytes.len() || !(b'1'..=b'9').contains(&bytes[start]) {
+        return false;
+    }
+    bytes[start + 1..].iter().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
+}
+
+fn is_static_canonical_key(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) => true,
+        ExprKind::String(s) => !is_php_canonical_int_key(s),
+        _ => false,
+    }
+}
+
+fn is_pure_const_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Null | ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::String(_) => true,
+        ExprKind::Array(items) => is_pure_const_array(items),
+        _ => false,
+    }
+}
+
+fn is_pure_const_array(items: &[ArrayItem]) -> bool {
+    items.iter().all(|it| {
+        !it.unpack
+            && !it.by_ref
+            && it.key.as_ref().is_none_or(is_pure_const_expr)
+            && is_pure_const_expr(&it.value)
+    })
 }

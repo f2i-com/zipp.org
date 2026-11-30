@@ -200,7 +200,9 @@ pub(crate) fn emit_ready_make_cell(
 ///
 /// Encoding (statically selected by `n_upvals = proto.upvalues.len()`):
 /// - `1..=2`: bit-63 packed `c0 | (c1 << 32)` → zero memory load!
-/// - `>= 3`: heap `Vec<u32>` pointer → 1-load `mov Rd(dst), [upvals_reg + idx*4]`
+/// - `3`: bits 63|62 packed `c0 | (c1 << 20) | (c2 << 40)` when all cells `< 2^20`
+///   → zero memory load, with branch fallback to heap `Vec<u32>` pointer (bit 63 == 0).
+/// - `>= 4`: heap `Vec<u32>` pointer → 1-load `mov Rd(dst), [upvals_reg + idx*4]`
 pub(crate) fn emit_load_upval_cell(
     ops: &mut crate::codegen::X64Asm,
     upvals_reg: u8,
@@ -208,7 +210,7 @@ pub(crate) fn emit_load_upval_cell(
     idx: u16,
     dst_reg: u8,
 ) {
-    if n_upvals <= crate::heap::INLINE_UPVALS_CAP {
+    if n_upvals <= 2 {
         if idx == 0 {
             dynasm!(ops ; mov Rd(dst_reg), Rd(upvals_reg));
             return;
@@ -217,11 +219,52 @@ pub(crate) fn emit_load_upval_cell(
                 dynasm!(ops ; mov Rq(dst_reg), Rq(upvals_reg));
             }
             dynasm!(ops
-                ; shl Rq(dst_reg), 1
-                ; shr Rq(dst_reg), 33
+                ; shl Rq(dst_reg), 2
+                ; shr Rq(dst_reg), 34
             );
             return;
         }
+    } else if n_upvals == 3 {
+        let heap_fb = ops.new_dynamic_label();
+        let done = ops.new_dynamic_label();
+        dynasm!(ops
+            ; test Rq(upvals_reg), Rq(upvals_reg)
+            ; jns =>heap_fb
+        );
+        match idx {
+            0 => {
+                if dst_reg != upvals_reg {
+                    dynasm!(ops ; mov Rd(dst_reg), Rd(upvals_reg));
+                }
+                dynasm!(ops ; and Rd(dst_reg), 0x000F_FFFF);
+            }
+            1 => {
+                if dst_reg != upvals_reg {
+                    dynasm!(ops ; mov Rq(dst_reg), Rq(upvals_reg));
+                }
+                dynasm!(ops
+                    ; shr Rq(dst_reg), 20
+                    ; and Rd(dst_reg), 0x000F_FFFF
+                );
+            }
+            2 => {
+                if dst_reg != upvals_reg {
+                    dynasm!(ops ; mov Rq(dst_reg), Rq(upvals_reg));
+                }
+                dynasm!(ops
+                    ; shl Rq(dst_reg), 4
+                    ; shr Rq(dst_reg), 44
+                );
+            }
+            _ => unreachable!("idx < n_upvals (3)"),
+        }
+        dynasm!(ops
+            ; jmp =>done
+            ; =>heap_fb
+            ; mov Rd(dst_reg), DWORD [Rq(upvals_reg) + (idx as i32) * 4]
+            ; =>done
+        );
+        return;
     }
     dynasm!(ops
         ; mov Rd(dst_reg), DWORD [Rq(upvals_reg) + (idx as i32) * 4]
@@ -308,6 +351,77 @@ pub(crate) fn emit_ready_make_closure(
             }
         }
     }
+    // Special pure-prefix path for 3 inline cell captures (`PACKED3`): resolve
+    // all 3 cells into registers (`rcx`, `rdx`, `r10`) and verify `< 2^20`
+    // BEFORE advancing `ready_closures.next`, then commit in one pass with
+    // zero memory reloads for `upvals_mirror`.
+    let n = plan.upvalues.len();
+    if !plan.is_vals && n == 3 {
+        let cell_regs: [u8; 3] = [1, 2, 10]; // rcx, rdx, r10
+        for (k, src) in plan.upvalues.iter().enumerate() {
+            let dst_r = cell_regs[k];
+            match *src {
+                UpvalSource::ParentLocal(reg) => {
+                    dynasm!(ops ; mov Rd(dst_r), DWORD [rbx + dreg(reg)]);
+                }
+                UpvalSource::ParentUpval(u) => {
+                    emit_load_upval_cell(ops, 11, plan.parent_upval_count as usize, u, dst_r);
+                }
+                UpvalSource::ParentLocalVal(_) | UpvalSource::ParentUpvalVal(_) => {
+                    unreachable!("cell PlainClosurePlan only allows cell sources")
+                }
+            }
+        }
+        dynasm!(ops
+            ; mov r8d, ecx
+            ; or r8d, edx
+            ; or r8d, r10d
+            ; test r8d, 0xFFF0_0000u32 as i32
+            ; jnz =>miss
+            ; mov rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32]
+            ; cmp rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32 + 8]
+            ; je =>miss
+            ; lea r9, [rax + 4]
+            ; mov [rdi + JIT_READY_CLOSURES_OFFSET as i32], r9
+            ; mov eax, DWORD [rax]
+            ; mov r9, rax
+            ; shl r9, 6
+            ; add r9, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+            ; mov DWORD [r9 + cl.func_off], plan.child as i32
+            ; mov BYTE [r9 + cl.inline_len_off], 3
+            ; mov DWORD [r9 + cl.inline_slots_off], ecx
+            ; mov DWORD [r9 + cl.inline_slots_off + 4], edx
+            ; mov DWORD [r9 + cl.inline_slots_off + 8], r10d
+            ; shl rdx, 20
+            ; shl r10, 40
+            ; or rcx, rdx
+            ; or rcx, r10
+            ; mov r8, QWORD crate::heap::UPVAL_MIRROR_PACKED3_BIT as i64
+            ; or rcx, r8
+            ; mov r8, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+            ; mov [r8 + rax * 8], rcx
+        );
+        if let Some(tr) = plan.this_reg {
+            dynasm!(ops
+                ; mov rdx, [rbx + dreg(tr)]
+                ; mov [r9 + cl.this_off], rdx
+                ; mov r8, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                ; mov [r8 + rax * 8], rdx
+            );
+        }
+        dynasm!(ops
+            ; mov r8, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; mov r10, rax
+            ; shl r10, 4
+            ; mov DWORD [r8 + r10 + JIT_HOT_FID_OFF as i32], plan.child as i32
+            ; mov r8, QWORD crate::value::Value::heap(0).bits() as i64
+            ; or rax, r8
+            ; mov [rbx + dreg(dst)], rax
+            ; jmp =>done
+            ; =>miss
+        );
+        return Some(done);
+    }
     dynasm!(ops
         ; mov rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32]
         ; cmp rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32 + 8]
@@ -321,7 +435,6 @@ pub(crate) fn emit_ready_make_closure(
         ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
     );
     // Step 2: write `func` and inline upvalues (`Upvals::Vals` or `Upvals::Inline`).
-    let n = plan.upvalues.len();
     if plan.is_vals {
         dynasm!(ops
             ; mov DWORD [rdx + cl.func_off], plan.child as i32
@@ -502,12 +615,17 @@ pub(crate) fn emit_new_guards(
         );
     }
     // A prototype no collection has seen must be logged for the next one
-    // (`ProtoTable::fresh`): the helper's store does that, once.
+    // (`ProtoTable::fresh`): the helper's store does that, once. When the
+    // nursery is disabled (`gen_raw == 0`), there is no young/old split.
     if let Some(proto) = lane.proto {
+        let proto_ok = ops.new_dynamic_label();
         dynasm!(ops
             ; mov r8, [rdi + JIT_GEN_RAW_OFFSET as i32]
+            ; test r8, r8
+            ; jz => proto_ok
             ; test BYTE [r8 + proto as i32], crate::heap::GEN_STATE as i8
-            ; jz =>miss
+            ; jz => miss
+            ; => proto_ok
         );
     }
 }
@@ -2624,6 +2742,7 @@ pub(crate) fn emit_arr_mirror_get(
         ; jmp => done
         // Frozen flat ASCII string `s[i]`: single-ASCII chars are interned at
         // heap slot == byte value (`Heap::new`), so no allocation or FFI needed.
+        // Handles both heap pointers (`> 1`) and packed 1..=8B inline words (`< 0`).
         ; => try_str
         ; mov ecx, eax
         ; cmp ecx, [rdi + hot_len]
@@ -2632,14 +2751,24 @@ pub(crate) fn emit_arr_mirror_get(
         ; lea r9, [r9 + rcx*8]
         ; cmp DWORD [r9 + rcx*8 + hot_fid], crate::heap::FID_MIRROR_STR as i32
         ; jne => slow
-        ; mov r9, [rdi + upvals_raw]
-        ; mov r9, [r9 + rcx*8]
-        ; cmp r9, 1
-        ; jle => slow
         ; mov r10, [rdi + this_raw]
         ; cmp rdx, [r10 + rcx*8]
         ; jae => slow
+        ; mov r9, [rdi + upvals_raw]
+        ; mov r9, [r9 + rcx*8]
+        ; cmp r9, 1
+        ; jg >str_ptr
+        ; test r9, r9
+        ; jns => slow
+        ; mov ecx, edx
+        ; shl ecx, 3
+        ; shr r9, cl
+        ; movzx eax, r9b
+        ; and eax, 0x7F
+        ; jmp >str_box
+        ; str_ptr:
         ; movzx eax, BYTE [r9 + rdx]
+        ; str_box:
         ; mov r10, QWORD Value::heap(0).bits() as i64
         ; or rax, r10
         ; mov [rbx + dreg(dst)], rax
@@ -2699,9 +2828,9 @@ pub(crate) fn emit_arr_mirror_has(
 
 /// Inline frozen flat-ASCII `str.charCodeAt(i)` fast path (zero FFI).
 /// Checks main realm + pristine `%String.prototype%.charCodeAt`, receiver
-/// `HotMirror::STR` + non-zero `upvals_mirror[idx]` byte pointer, and in-bounds
-/// non-negative Int index `i < this_mirror[idx]`. Jumps to `done_lbl` on hit
-/// with `dst` written; falls through on any miss (unpinned/non-ASCII/OOB/etc.).
+/// `HotMirror::STR` + pinned `upvals_mirror[idx]` (heap pointer or packed
+/// 1..=8B inline word), and in-bounds non-negative Int index `i < this_mirror[idx]`.
+/// Jumps to `done_lbl` on hit with `dst` written; falls through on any miss.
 pub(crate) fn emit_inline_ascii_char_code_at(
     ops: &mut crate::codegen::X64Asm,
     dst: u16,
@@ -2746,15 +2875,25 @@ pub(crate) fn emit_inline_ascii_char_code_at(
         ; cmp DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32],
             crate::heap::FID_MIRROR_STR as i32
         ; jne => cca_slow
-        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-        ; mov r11, [r11 + rcx * 8]
-        ; cmp r11, 1
-        ; jle => cca_slow
         ; mov eax, r8d
         ; mov r10, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
         ; cmp rax, [r10 + rcx * 8]
         ; jae => cca_slow
+        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, [r11 + rcx * 8]
+        ; cmp r11, 1
+        ; jg >cca_ptr
+        ; test r11, r11
+        ; jns => cca_slow
+        ; mov ecx, eax
+        ; shl ecx, 3
+        ; shr r11, cl
+        ; movzx eax, r11b
+        ; and eax, 0x7F
+        ; jmp >cca_box
+        ; cca_ptr:
         ; movzx eax, BYTE [r11 + rax]
+        ; cca_box:
         ; mov r10, QWORD Value::int(0).bits() as i64
         ; or rax, r10
         ; mov [rbx + dreg(dst)], rax
@@ -2796,15 +2935,25 @@ pub(crate) fn emit_inline_ascii_char_code_at_captured(
         ; cmp DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32],
             crate::heap::FID_MIRROR_STR as i32
         ; jne => cca_slow
-        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-        ; mov r11, [r11 + rcx * 8]
-        ; cmp r11, 1
-        ; jle => cca_slow
         ; mov eax, r8d
         ; mov r10, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
         ; cmp rax, [r10 + rcx * 8]
         ; jae => cca_slow
+        ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, [r11 + rcx * 8]
+        ; cmp r11, 1
+        ; jg >cca_ptr
+        ; test r11, r11
+        ; jns => cca_slow
+        ; mov ecx, eax
+        ; shl ecx, 3
+        ; shr r11, cl
+        ; movzx eax, r11b
+        ; and eax, 0x7F
+        ; jmp >cca_box
+        ; cca_ptr:
         ; movzx eax, BYTE [r11 + rax]
+        ; cca_box:
         ; mov r10, QWORD Value::int(0).bits() as i64
         ; or rax, r10
         ; mov [rbx + dreg(dst)], rax
@@ -3375,7 +3524,8 @@ pub(crate) fn emit_arr_mirror_set(
 /// element is the step's value, `done` false and the cursor one further; at
 /// the length the step writes `done` true alone, as the helper's exhaustion
 /// does. A hole, a dead entry and everything else fall through to the
-/// helper with rax, rcx, rdx, r8, r9 and r10 clobbered.
+/// helper with rax, rcx, rdx, r10 and r11 clobbered (preserving r8, r9, xmm4..5
+/// so Tier O can defer `write_state_full(s)` onto the slow path).
 pub(crate) fn emit_arr_mirror_iter_step(
     ops: &mut crate::codegen::X64Asm,
     value_dst: u16,
@@ -3410,15 +3560,15 @@ pub(crate) fn emit_arr_mirror_iter_step(
         ; mov ecx, eax                        // heap idx (low 32)
         ; cmp ecx, [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
         ; jae => miss
-        ; mov r9, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
         ; shl rcx, 4
-        ; add r9, rcx                         // the slot's [base, len]
-        ; mov r8, [r9]
-        ; test r8, r8
+        ; add r11, rcx                        // the slot's [base, len]
+        ; mov r10, [r11]
+        ; test r10, r10
         ; jz => miss                          // a dead entry ([0, 0])
-        ; cmp rdx, [r9 + 8]
+        ; cmp rdx, [r11 + 8]
         ; jae => exhausted
-        ; mov rax, [r8 + rdx * 8]
+        ; mov rax, [r10 + rdx * 8]
         ; mov r10, QWORD ARR_HOLE_BITS as i64
         ; cmp rax, r10
         ; je => miss                          // a hole reads the chain

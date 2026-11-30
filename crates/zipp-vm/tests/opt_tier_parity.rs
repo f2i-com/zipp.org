@@ -2896,6 +2896,28 @@ fn run_ok(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn strict_equality_to_integer_constants() {
+    let output = run_ok(r#"
+        function classify(value) {
+            const isZero = value === 0;
+            const isSixty = 60 === value;
+            let flags = isZero ? 1 : 0;
+            if (isSixty) flags |= 2;
+            if (value === -7) flags |= 4;
+            if (0 !== value) flags |= 8;
+            if (value !== 60) flags |= 16;
+            return flags;
+        }
+        const values = [0, -0, 60, -7, 2.5, NaN, Infinity, -Infinity, 60n, "60", false, null, {}];
+        let total = 0;
+        for (let i = 0; i < 300; i++) total += values.map(classify)[i % values.length];
+        console.log(values.map(classify).join(","));
+        console.log(total);
+    "#);
+    assert_eq!(output, ["17,17,10,28,24,24,24,24,24,24,24,24,24", "6641"]);
+}
+
+#[test]
 fn opt_tier_parity_matches_node() {
     assert_eq!(run_ok(PROGRAM), EXPECTED);
 }

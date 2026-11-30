@@ -215,6 +215,30 @@ impl<'p> Vm<'p> {
             let val_reg = (packed2 & 0xFFFF) as u16;
             let recv = self.get(base, obj_reg);
             let val = self.get(base, val_reg);
+            #[cfg(not(feature = "safe-sandbox"))]
+            if self.deferred_ns_nonempty == 0 && recv.is_heap() {
+                let oi = recv.heap_index();
+                if matches!(self.heap.get(oi), HeapObj::Func(_) | HeapObj::Closure { .. }) {
+                    if val.is_heap() {
+                        self.store_barrier(crate::heap::gcoracle::JIT_SET_PROP, oi, val);
+                    }
+                    if let Some((vals_ptr, slot, version)) =
+                        self.set_fn_prop_plain_fast(oi, key, val)
+                    {
+                        let key_id = self.prop_key_id(func_id, name);
+                        crate::vm::helpers_misc::dict_prop_memo_put(
+                            self,
+                            oi,
+                            key_id,
+                            version,
+                            vals_ptr,
+                            slot,
+                            crate::vm::helpers_misc::is_plain_set_key(key),
+                        );
+                        return 0;
+                    }
+                }
+            }
             match self.ic_set_prop(func_id, ip, recv, key, val) {
                 SetAct::Done => 0,
                 SetAct::Setter {
@@ -267,14 +291,38 @@ impl<'p> Vm<'p> {
         } else {
             let obj_reg = (packed2 & 0xFFFF) as u16;
             let recv = self.get(base, obj_reg);
-            // Megamorphic class-getter fast path: when `(recv_shape, key_id)`
-            // proves `recv` owns no key and `class_prop_memo[(class_id, key_id)]`
-            // holds a cached `Walked::ClassGetter`, dispatch directly without
-            // thrashing the 4-way IC or walking the class chain.
+            // Megamorphic class-getter & function side-table fast paths:
             #[cfg(not(feature = "safe-sandbox"))]
             if self.deferred_ns_nonempty == 0 && recv.is_heap() {
-                let mir = self.heap.hot_mirror_of(recv.heap_index());
-                if mir.shape != crate::shape::DICT
+                let oi = recv.heap_index();
+                let mir = self.heap.hot_mirror_of(oi);
+                if mir.fid < crate::heap::FID_MIRROR_FUNC_MAX {
+                    match self.fn_prop_read_or_absent_fast(oi, key) {
+                        crate::vm::access::FnPropFastRead::Own {
+                            bits,
+                            vals_ptr,
+                            slot,
+                            writable,
+                        } => {
+                            let key_id = self.prop_key_id(func_id, name);
+                            let ver = self.heap.version_of(oi);
+                            crate::vm::helpers_misc::dict_prop_memo_put(
+                                self,
+                                oi,
+                                key_id,
+                                ver,
+                                vals_ptr,
+                                slot,
+                                writable && crate::vm::helpers_misc::is_plain_set_key(key),
+                            );
+                            return bits;
+                        }
+                        crate::vm::access::FnPropFastRead::Absent => {
+                            return Value::UNDEFINED.bits();
+                        }
+                        crate::vm::access::FnPropFastRead::Slow => {}
+                    }
+                } else if mir.shape != crate::shape::DICT
                     && (mir.fid & 0x8000_0000) != 0
                     && mir.fid != crate::heap::FID_MIRROR_NONE
                 {

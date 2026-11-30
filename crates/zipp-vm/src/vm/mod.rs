@@ -23,7 +23,7 @@
 // Lite shares internal types and Date's ISO helpers with the full engine.
 // Unreachable Intl/Temporal helpers are intentionally discarded by LTO.
 #![cfg_attr(feature = "wasm-lite", allow(dead_code))]
-use crate::bytecode::{Instr, Program, UpvalSource};
+use crate::bytecode::{FusedCodeExt, Instr, Program, UpvalSource};
 use crate::heap::{
     AsyncGenState, AsyncStateData, ClassData, GenState, Handler, Heap, HeapObj, ObjMap,
     PromiseState, PropAttr, ReactionPair, Reactions,
@@ -178,9 +178,14 @@ pub(crate) const SHAPE_PROP_ES5_PROTO: u32 = 0x8000_0001;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const SHAPE_PROP_CLASS_MISS: u32 = 0x8000_0002;
 
-/// Slots of `Vm::class_prop_memo`, direct-mapped by `(class_id, key_id)`.
+/// Buckets of `Vm::class_prop_memo` (2-way set-associative, 2 × 32B = 64B cache line
+/// per bucket) keyed by `(class_id, key_id)`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) const CLASS_PROP_MEMO_SLOTS: usize = 4096;
+pub(crate) const CLASS_PROP_MEMO_BUCKETS: usize = 4096;
+
+/// Total slots of `Vm::class_prop_memo` (`CLASS_PROP_MEMO_BUCKETS * 2`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const CLASS_PROP_MEMO_SLOTS: usize = CLASS_PROP_MEMO_BUCKETS * 2;
 
 /// Cached class-chain method or proved-absent lookup result (`value_bits`)
 /// keyed by `(class_id, key_id)`, guarded by `version_of(class_id)`,
@@ -353,6 +358,82 @@ impl DerivedCtorStack {
     }
 }
 
+/// Call-frame stack with an explicit `#[repr(C)]` mirrored length so native
+/// stubs (`<stub:new_class>`) can read `frames.len()` without relying on
+/// `Vec`'s private field layout.
+#[repr(C)]
+pub(crate) struct FrameStack {
+    pub(crate) len: usize,
+    inner: Vec<Frame>,
+}
+
+impl FrameStack {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            len: 0,
+            inner: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, frame: Frame) {
+        self.inner.push(frame);
+        self.len = self.inner.len();
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<Frame> {
+        let out = self.inner.pop();
+        self.len = self.inner.len();
+        out
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, n: usize) {
+        self.inner.truncate(n);
+        self.len = self.inner.len();
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+}
+
+impl std::ops::Deref for FrameStack {
+    type Target = [Frame];
+    #[inline]
+    fn deref(&self) -> &[Frame] {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for FrameStack {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Frame] {
+        &mut self.inner
+    }
+}
+
+impl<'a> IntoIterator for &'a FrameStack {
+    type Item = &'a Frame;
+    type IntoIter = std::slice::Iter<'a, Frame>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut FrameStack {
+    type Item = &'a mut Frame;
+    type IntoIter = std::slice::IterMut<'a, Frame>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter_mut()
+    }
+}
+
 /// Cached `%Function.prototype%` slot indices and pristine native `Value` bits
 /// for `.call`, `.apply`, and `.bind`, guarded by `version_of(fn_proto)`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -381,15 +462,16 @@ impl CiPristine {
 }
 
 /// Direct-mapped slot count of [`Vm::ta_read_cache`] (power of two).
-/// 16 slots avoids mod-4 collisions when neural-net / DSP loops alternate
-/// across 4+ TypedArrays (`Float32Array`, `Uint16Array`, `Int32Array`, etc.).
+/// 64 slots avoids collisions when neural-net / DSP loops alternate across
+/// 20+ TypedArrays (`Float32Array`, `Uint16Array`, `Int32Array`, etc.), stored
+/// out-of-line behind a `Box` so `Vm` stays compact.
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
-pub(crate) const TA_READ_CACHE_LEN: usize = 16;
+pub(crate) const TA_READ_CACHE_LEN: usize = 64;
 
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
 #[inline(always)]
 pub(crate) fn ta_read_cache_slot(ta_idx: u32) -> usize {
-    ((ta_idx ^ (ta_idx >> 4)) as usize) & (TA_READ_CACHE_LEN - 1)
+    ((ta_idx ^ (ta_idx >> 6)) as usize) & (TA_READ_CACHE_LEN - 1)
 }
 
 /// One slot of [`Vm::ta_read_cache`]: a fixed-length, non-resizable, non-shared
@@ -398,21 +480,23 @@ pub(crate) fn ta_read_cache_slot(ta_idx: u32) -> usize {
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
 #[derive(Clone, Copy)]
 pub(crate) struct TaReadSlot {
-    pub(crate) ptr: *const u8,
+    pub(crate) ptr: *mut u8,
     pub(crate) len: usize,
     pub(crate) ta_idx: u32,
     pub(crate) epoch: u32,
     pub(crate) kind: u8,
+    pub(crate) writable: bool,
 }
 
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
 impl TaReadSlot {
     pub(crate) const EMPTY: TaReadSlot = TaReadSlot {
-        ptr: std::ptr::null(),
+        ptr: std::ptr::null_mut(),
         len: 0,
         ta_idx: u32::MAX,
         epoch: 0,
         kind: 0,
+        writable: false,
     };
 
     /// Read element `i` (`i < self.len`) from a validated non-resizable,
@@ -422,11 +506,16 @@ impl TaReadSlot {
     /// `self.epoch == vm.ab_detach_epoch` and `i < self.len`.
     #[inline(always)]
     pub(crate) unsafe fn read_in_bounds(self, i: usize) -> Value {
-        let p = self.ptr;
+        let p = self.ptr as *const u8;
         match self.kind {
-            7 => Value::num(unsafe {
-                f32::from_bits((p as *const u32).add(i).read_unaligned().to_le())
-            } as f64),
+            7 => {
+                let raw = unsafe { (p as *const u32).add(i).read_unaligned().to_le() };
+                if raw == 0 {
+                    Value::int(0)
+                } else {
+                    Value::num(f32::from_bits(raw) as f64)
+                }
+            }
             4 => Value::int(unsafe {
                 (p as *const u16).add(i).read_unaligned().to_le()
             } as i32),
@@ -449,6 +538,208 @@ impl TaReadSlot {
             _ => Value::int(unsafe {
                 (p as *const i16).add(i).read_unaligned().to_le()
             } as i32),
+        }
+    }
+
+    /// Write element `i` (`i < self.len`) into a validated writable,
+    /// fixed-length, non-resizable, non-shared, non-detached TypedArray slot.
+    /// Returns `false` (no-op) for doubles written to integer kinds so the
+    /// general path handles `ToInt32`/`ToUint8Clamp` edge cases.
+    ///
+    /// # Safety
+    /// `self.epoch == vm.ab_detach_epoch`, `self.writable`, and `i < self.len`.
+    #[inline(always)]
+    pub(crate) unsafe fn write_in_bounds_fast(self, i: usize, v: Value) -> bool {
+        let p = self.ptr;
+        match self.kind {
+            5 | 6 if v.is_int() => {
+                unsafe { (p as *mut u32).add(i).write_unaligned((v.as_int() as u32).to_le()) };
+                true
+            }
+            8 if v.is_number() => {
+                let f = if v.is_int() { v.as_int() as f64 } else { v.as_f64() };
+                unsafe { (p as *mut u64).add(i).write_unaligned(f.to_bits().to_le()) };
+                true
+            }
+            7 if v.is_number() => {
+                let f = if v.is_int() { v.as_int() as f32 } else { v.as_f64() as f32 };
+                unsafe { (p as *mut u32).add(i).write_unaligned(f.to_bits().to_le()) };
+                true
+            }
+            0 | 1 if v.is_int() => {
+                unsafe { *p.add(i) = v.as_int() as u8 };
+                true
+            }
+            2 if v.is_int() => {
+                unsafe { *p.add(i) = v.as_int().clamp(0, 255) as u8 };
+                true
+            }
+            3 | 4 if v.is_int() => {
+                unsafe { (p as *mut u16).add(i).write_unaligned((v.as_int() as u16).to_le()) };
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// One cached fixed-length non-resizable non-shared DataView window, valid
+/// while `epoch == vm.ab_detach_epoch` and `vm.dv_tracking.is_empty()`.
+#[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+#[derive(Clone, Copy)]
+pub(crate) struct DvCacheSlot {
+    pub(crate) ptr: *mut u8,
+    pub(crate) byte_len: usize,
+    pub(crate) view_idx: u32,
+    pub(crate) epoch: u32,
+    pub(crate) pristine_ver: u32,
+    pub(crate) writable: bool,
+}
+
+#[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+impl DvCacheSlot {
+    pub(crate) const EMPTY: DvCacheSlot = DvCacheSlot {
+        ptr: std::ptr::null_mut(),
+        byte_len: 0,
+        view_idx: u32::MAX,
+        epoch: 0,
+        pristine_ver: u32::MAX,
+        writable: false,
+    };
+
+    /// Read a numeric DataView getter (`slot` in `0..=7`: i8, u8, i16, u16,
+    /// i32, u32, f32, f64) at `pos`, returning `None` if out of bounds.
+    ///
+    /// # Safety
+    /// `self.epoch == vm.ab_detach_epoch` and `vm.dv_tracking.is_empty()`.
+    #[inline(always)]
+    pub(crate) unsafe fn read_fast(self, slot: usize, pos: usize, little: bool) -> Option<Value> {
+        let p = self.ptr as *const u8;
+        match slot {
+            7 => {
+                if self.byte_len < 8 || pos > self.byte_len - 8 {
+                    return None;
+                }
+                let raw = unsafe { (p.add(pos) as *const u64).read_unaligned() };
+                let bits = if little { u64::from_le(raw) } else { u64::from_be(raw) };
+                Some(Value::num(f64::from_bits(bits)))
+            }
+            6 => {
+                if self.byte_len < 4 || pos > self.byte_len - 4 {
+                    return None;
+                }
+                let raw = unsafe { (p.add(pos) as *const u32).read_unaligned() };
+                let bits = if little { u32::from_le(raw) } else { u32::from_be(raw) };
+                Some(Value::num(f32::from_bits(bits) as f64))
+            }
+            4 => {
+                if self.byte_len < 4 || pos > self.byte_len - 4 {
+                    return None;
+                }
+                let raw = unsafe { (p.add(pos) as *const u32).read_unaligned() };
+                let u = if little { u32::from_le(raw) } else { u32::from_be(raw) };
+                Some(Value::int(u as i32))
+            }
+            5 => {
+                if self.byte_len < 4 || pos > self.byte_len - 4 {
+                    return None;
+                }
+                let raw = unsafe { (p.add(pos) as *const u32).read_unaligned() };
+                let u = if little { u32::from_le(raw) } else { u32::from_be(raw) };
+                Some(if u <= i32::MAX as u32 {
+                    Value::int(u as i32)
+                } else {
+                    Value::num(u as f64)
+                })
+            }
+            2 => {
+                if self.byte_len < 2 || pos > self.byte_len - 2 {
+                    return None;
+                }
+                let raw = unsafe { (p.add(pos) as *const u16).read_unaligned() };
+                let u = if little { u16::from_le(raw) } else { u16::from_be(raw) };
+                Some(Value::int(u as i16 as i32))
+            }
+            3 => {
+                if self.byte_len < 2 || pos > self.byte_len - 2 {
+                    return None;
+                }
+                let raw = unsafe { (p.add(pos) as *const u16).read_unaligned() };
+                let u = if little { u16::from_le(raw) } else { u16::from_be(raw) };
+                Some(Value::int(u as i32))
+            }
+            0 => {
+                if pos >= self.byte_len {
+                    return None;
+                }
+                Some(Value::int(unsafe { *p.add(pos) } as i8 as i32))
+            }
+            1 => {
+                if pos >= self.byte_len {
+                    return None;
+                }
+                Some(Value::int(unsafe { *p.add(pos) } as i32))
+            }
+            _ => None,
+        }
+    }
+
+    /// Write a numeric DataView setter (`slot` in `10..=17`) at `pos`.
+    /// Returns `false` (no-op) when OOB, non-writable, or value needs coercion.
+    ///
+    /// # Safety
+    /// `self.epoch == vm.ab_detach_epoch`, `self.writable`, and `vm.dv_tracking.is_empty()`.
+    #[inline(always)]
+    pub(crate) unsafe fn write_fast(self, slot: usize, pos: usize, little: bool, v: Value) -> bool {
+        if !self.writable {
+            return false;
+        }
+        let p = self.ptr;
+        match slot {
+            17 if v.is_number() => {
+                if self.byte_len < 8 || pos > self.byte_len - 8 {
+                    return false;
+                }
+                let f = if v.is_int() { v.as_int() as f64 } else { v.as_f64() };
+                let raw = if little { f.to_bits().to_le() } else { f.to_bits().to_be() };
+                unsafe { (p.add(pos) as *mut u64).write_unaligned(raw) };
+                true
+            }
+            16 if v.is_number() => {
+                if self.byte_len < 4 || pos > self.byte_len - 4 {
+                    return false;
+                }
+                let f = (if v.is_int() { v.as_int() as f64 } else { v.as_f64() }) as f32;
+                let raw = if little { f.to_bits().to_le() } else { f.to_bits().to_be() };
+                unsafe { (p.add(pos) as *mut u32).write_unaligned(raw) };
+                true
+            }
+            14 | 15 if v.is_int() => {
+                if self.byte_len < 4 || pos > self.byte_len - 4 {
+                    return false;
+                }
+                let u = v.as_int() as u32;
+                let raw = if little { u.to_le() } else { u.to_be() };
+                unsafe { (p.add(pos) as *mut u32).write_unaligned(raw) };
+                true
+            }
+            12 | 13 if v.is_int() => {
+                if self.byte_len < 2 || pos > self.byte_len - 2 {
+                    return false;
+                }
+                let u = v.as_int() as u16;
+                let raw = if little { u.to_le() } else { u.to_be() };
+                unsafe { (p.add(pos) as *mut u16).write_unaligned(raw) };
+                true
+            }
+            10 | 11 if v.is_int() => {
+                if pos >= self.byte_len {
+                    return false;
+                }
+                unsafe { *p.add(pos) = v.as_int() as u8 };
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -853,7 +1144,7 @@ pub(crate) type RegexAuditEntry = (usize, usize);
 
 /// An active `try` handler within a frame.
 /// One activation record.
-struct Frame {
+pub(crate) struct Frame {
     func: u32,
     /// Base index into `regs` of this frame's register window.
     base: usize,
@@ -2252,10 +2543,16 @@ pub struct Vm<'p> {
     /// What each function's frames dispatch on (`Vm::entered_code`), `None`
     /// until its first entry. Cleared when a body replaces its stub.
     entered_code: Vec<Option<&'p [crate::bytecode::Instr]>>,
-    /// Each function's frame facts for a tail call (`Vm::tail_call_lean`), 0
-    /// until first asked. Cleared when a body replaces its stub.
-    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    /// Each function's frame facts for tail calls and megamorphic call ICs
+    /// (`Vm::frame_desc_cached`), 0 until first asked. Cleared when a body
+    /// replaces its stub.
+    #[cfg(not(feature = "meter-only"))]
     frame_descs: Vec<u32>,
+    /// Pure-Rust interpreter loop kernels (counted Float32/Float64 TypedArray
+    /// MAC & SAXPY loops), lazily scanned per `func_id`. Cleared when a body
+    /// replaces its stub.
+    #[cfg(not(feature = "meter-only"))]
+    interp_ta_loops: Vec<Option<Box<[crate::vm::typedarray::InterpTaLoop]>>>,
     /// The compiler of the program's deferred function bodies, each compiled
     /// at its function's first call (`compile::LazySession`); `None` when
     /// every body compiled with the program.
@@ -2327,6 +2624,11 @@ pub struct Vm<'p> {
     /// `Math` object when the slot was resolved, own slot index of `Math.<op>`);
     /// `u32::MAX` slot = not resolved. See `Vm::math_bare_is_intrinsic`.
     math_bare_memo: [(u32, u32); crate::bytecode::MATH_FN_COUNT],
+    /// Boot `Value` bits for each `Math.<op>` native (`MATH_METHODS` order),
+    /// letting `math_method_is_intrinsic` and `loop_tier` verify intrinsic Math
+    /// methods with a single `u64` compare (zero `Heap::objs` load).
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    pub(crate) math_method_bits: [u64; crate::bytecode::MATH_FN_COUNT],
     /// Most-recent class value per class_id (filled by `MakeClass`), so a
     /// `super` call can reach its lexical superclass value at runtime, and
     /// whether the class was evaluated before (`Vm::class_value_for`).
@@ -2493,7 +2795,7 @@ pub struct Vm<'p> {
     /// One contiguous register file shared by all live frames; each frame owns
     /// the window `[base, base + reg_count)`.
     regs: RegisterFile,
-    frames: Vec<Frame>,
+    frames: FrameStack,
     /// Step budget / abort flag / execution trace, when an embedder has asked
     /// for them. `None` — the only state a default build can be in — means the
     /// dispatch hook returns immediately. Boxed so the `Option` costs one
@@ -3079,8 +3381,9 @@ pub struct Vm<'p> {
     brand_owner: rustc_hash::FxHashMap<u64, u32>,
     /// Remembered answers of `resolve_private_in`, keyed by the innermost
     /// brand of the accessing chain and the private name's id (see
-    /// `Vm::resolve_private_memo`).
-    private_memo: Box<[values::PrivateMemo]>,
+    /// `Vm::resolve_private_memo`). Lazily allocated on first private-member
+    /// resolution so programs without `#private` fields skip the 32 KiB init.
+    private_memo: Vec<values::PrivateMemo>,
     /// Bumped whenever the collector drops a `brand_owner` entry (a class
     /// with private names died), as it clears `private_memo`: the private
     /// method ways (`IcEntry::PrivateMethod`) filled before hold methods such
@@ -3159,7 +3462,7 @@ pub struct Vm<'p> {
     /// from `arr_props`: the first operation that can change descriptors, key
     /// order, or extensibility moves the record there. Its Values are GC roots
     /// while the owning Array is live, just like an `arr_props` entry's values.
-    regexp_result_props: crate::slot_table::SlotTable<RegexpResultProps>,
+    regexp_result_props: crate::slot_table::SlotTable<RegexpResultProps, true>,
     /// Resizable ArrayBuffers: heap idx → maxByteLength. Presence marks a buffer
     /// as resizable (a side table avoids changing the ArrayBuffer heap variant).
     ab_max: rustc_hash::FxHashMap<u32, usize>,
@@ -3224,12 +3527,16 @@ pub struct Vm<'p> {
     /// this value matches). Never 0 (0 = empty cache slot).
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     pub(crate) ab_detach_epoch: u32,
-    /// 16-slot direct-mapped cache of fixed-length, non-resizable, non-shared
+    /// 64-slot direct-mapped cache of fixed-length, non-resizable, non-shared
     /// `TypedArray` backing pointers indexed by [`ta_read_cache_slot`], guarded by
-    /// `ab_detach_epoch`. Lives on `Vm` (not in `run_lite_in` locals) so it
-    /// causes zero register spilling and persists across function calls.
+    /// `ab_detach_epoch`. Heap-boxed so `struct Vm` stays compact while neural-net
+    /// loops accessing 20+ weight arrays avoid slot collisions.
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
-    pub(crate) ta_read_cache: [TaReadSlot; TA_READ_CACHE_LEN],
+    pub(crate) ta_read_cache: Box<[TaReadSlot; TA_READ_CACHE_LEN]>,
+    /// Single-entry cache for the most recent fixed-length DataView window,
+    /// guarded by `ab_detach_epoch` and `dv_tracking.is_empty()`.
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    pub(crate) dv_cache: DvCacheSlot,
     /// Set when `global_route_epoch` moves: a route changed while the native
     /// code now running was already past its entry check. A callback under a
     /// compiled loop that deletes a global, or puts a getter, a setter or
@@ -3534,6 +3841,21 @@ pub struct Vm<'p> {
     /// `Value` bits prove each numeric getter still names its pinned intrinsic
     /// function object (a native id alone would not prove realm identity).
     dataview_proto_shape: u32,
+    /// Boot heap version (guard-marked) of `dataview_proto` once its intrinsic
+    /// methods are installed. Matching `heap.version_of(dataview_proto)` proves
+    /// `dataview_proto`'s layout and descriptors are unchanged, so
+    /// `dataview_proto_vals_ptr[0..20]` still addresses its live own data slots.
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    dataview_proto_clean_ver: u32,
+    /// Raw `vals` base of `dataview_proto` valid while
+    /// `heap.version_of(dataview_proto) == dataview_proto_clean_ver`.
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    dataview_proto_vals_ptr: *const Value,
+    /// First heap slot of the contiguous boot `DV_PROTO_METHODS` natives (`0` if
+    /// not contiguous or not yet populated), letting `dataview_site_captured_cached`
+    /// decode `callee` to its accessor slot without loading `Heap::objs[callee]`.
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    dataview_native_base: u32,
     dataview_numeric_getter_bits: [u64; 8],
     /// The same for the numeric setters (`setInt8`..`setFloat64`, the
     /// prototype's entries 10..18), proving `dataview_interp_set_fast`'s
@@ -3650,6 +3972,11 @@ pub struct Vm<'p> {
     /// instead of EvalDeclarationInstantiation. Consumed (mem::take) by
     /// prepare_eval_program.
     eval_script_gdi: bool,
+    /// One-shot flag consumed by `prepare_eval_program`: this script is a
+    /// Node CommonJS module or builtin layer loaded from disk/bundle, so its
+    /// functions belong in `module_func_ranges` (immutable module code) and do
+    /// not pay throwaway `eval()` whole-function compile delays.
+    eval_cjs_module: bool,
     /// Realm slots bound as LEXICALS (let/const/class) by `$262.evalScript`
     /// scripts: collision SyntaxErrors + invisible to global-object property
     /// reflection (the main program's own lexicals live in
@@ -3940,6 +4267,11 @@ pub struct Vm<'p> {
     /// it, and each step canonicalized its specifier with a filesystem call.
     #[cfg(not(feature = "wasm-no-fs-loader"))]
     pub(crate) module_canon_memo: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+    /// Verified non-symlink directories (`symlink_metadata` checked once per dir),
+    /// letting relative `../` imports across sibling folders collapse lexically
+    /// and hit `module_canon_memo` without redundant `canonicalize` syscalls.
+    #[cfg(not(feature = "wasm-no-fs-loader"))]
+    pub(crate) module_real_dirs: rustc_hash::FxHashMap<std::path::PathBuf, bool>,
     /// `(base_dir, specifier) -> resolved path` memoized per VM so repeated
     /// package/relative imports skip redundant `node_modules` directory probes.
     #[cfg(not(feature = "wasm-no-fs-loader"))]
@@ -3996,6 +4328,12 @@ pub struct Vm<'p> {
     /// neither held `@@isConcatSpreadable` (`array_spreadable_by_default`);
     /// `u32::MAX` is not proved.
     spreadable_memo: core::cell::Cell<(u32, u32)>,
+    /// Version of `%Object.prototype%` at which every property other than
+    /// `"__proto__"` was proved to be a writable data property (and its
+    /// `[[Prototype]]` is `null`), so adding any non-`__proto__` own property
+    /// to a default-prototype plain object skips hashing into `Object.prototype`.
+    /// `u32::MAX` means not proved.
+    obj_proto_add_clear_ver: core::cell::Cell<u32>,
     /// The shape two data appends of `value` and `done` reach, the layout of
     /// an iterator result object, made at the first result (`Vm::iter_result`).
     iter_result_shape: Option<u32>,
@@ -4182,6 +4520,29 @@ pub struct Vm<'p> {
     pub(crate) shape_prop_memo: Vec<ShapePropMemo>,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) shape_prop_memo_raw: u64,
+    /// 1-slot cache for `jit_array_push` 1-hop Array subclass prototypes (e.g.
+    /// DOM `NodeList extends Array`): `(first_proto_idx, proto_ver, chain_epoch)`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) arr_push_sub_cache: (u32, u32, u32),
+    /// 1-slot cache for zero-FFI `<stub:arr_search>` / `<stub:arr_push>` /
+    /// `<stub:arr_pop>` / `<stub:arr_at>` on plain 1-hop Array subclasses (e.g.
+    /// `NodeList extends Array`) proven to reach `arr_proto` with no indexed keys
+    /// and no override of `push`/`pop`/`indexOf`/`includes`/`at`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) arr_sub_proto_bits: u64,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) arr_sub_proto_ver: u32,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) arr_sub_proto_epoch: u32,
+    /// Direct-mapped 1024-entry `(before_shape, after_shape)` transition cache for
+    /// `init_data_prop_dyn_object`, `init_data_prop_static_object`, `define_field_append`,
+    /// and `object_define_property_inner` (verified against `shape_key_plans[after]`).
+    pub(crate) init_prop_cache: [(u32, u32); 1024],
+    /// Version of `self.obj_proto` last proved to contain none of the 6
+    /// property-descriptor keys (`enumerable`, `configurable`, `value`,
+    /// `writable`, `get`, `set`), enabling single-pass own-slot scanning in
+    /// `plain_descriptor_fields` without 6 `plain_chain_get_str` lookups.
+    pub(crate) obj_proto_desc_clean_ver: std::cell::Cell<u32>,
     /// Direct-mapped `(class_id, key_id) -> value_bits` memo for class methods
     /// and proved-absent properties across all receiver shapes of a class,
     /// probed inline from `mega_get_prop_stub`.
@@ -4385,6 +4746,10 @@ pub struct Vm<'p> {
     /// to versions and two slot addresses (`construct::ArrayIterWitness`).
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
     array_iter_witness: std::cell::Cell<construct::ArrayIterWitness>,
+    /// 4-entry memo of 1-hop Array-subclass prototypes (e.g. `NodeList.prototype`,
+    /// `HTMLCollection.prototype`) proven to inherit `arr_proto` with no own
+    /// `@@iterator`: `(first_proto_idx, first_proto_ver, holder_idx)`.
+    array_subproto_iter_memo: [std::cell::Cell<(u32, u32, u32)>; 4],
     /// The slots of `exec` and `test` in %RegExp.prototype%'s map where
     /// `Vm::regexp_proto_pos` last found them, rechecked by key on every use.
     regexp_proto_slots: [std::cell::Cell<u32>; 2],
@@ -4617,14 +4982,26 @@ pub struct Vm<'p> {
     pub(crate) node_host: Value,
     #[cfg(feature = "node")]
     pub(crate) node_cjs: Value,
+    /// Last `.js` source text read by `node_format_with_source` while sniffing
+    /// ESM vs CJS, reused by the immediately-following CJS compile/readFile.
+    #[cfg(feature = "node")]
+    pub(crate) node_last_format_source: Option<(std::path::PathBuf, String)>,
     /// Raw byte output buffer for PHP (`lang/php/vm/php_natives.rs`) when not
     /// streaming directly to OS stdout (tests, HTTP SAPI responses, embedders).
     #[cfg(feature = "php")]
     pub(crate) php_output: Vec<u8>,
     /// Canonical paths already included in this PHP VM (`include_once`/`require_once`).
     #[cfg(feature = "php")]
-    #[cfg(feature = "php")]
     pub(crate) php_included: rustc_hash::FxHashSet<String>,
+    /// Live GD image buffers indexed by 1-based handle ID (`lang/php/vm/php_gd.rs`).
+    #[cfg(feature = "php")]
+    pub(crate) php_gd_images: Vec<Option<php_gd::GdImage>>,
+    /// Lazy caches & templates for PHP fast natives (`lang/php/vm/php_fast.rs`).
+    #[cfg(feature = "php")]
+    pub(crate) php_fast: Option<Box<php_fast::PhpFastState>>,
+    /// GC-rooted shared copy-on-write empty `PhpArray` singleton (used on `preg_match` misses).
+    #[cfg(feature = "php")]
+    pub(crate) php_empty_cow_arr: Value,
     /// Buffered stdout/stderr and native handle tables for Rust programs (`lang/rust/vm/rust_natives.rs`).
     #[cfg(feature = "rust")]
     pub(crate) rust_output: Vec<u8>,
@@ -4653,6 +5030,18 @@ pub struct Vm<'p> {
     /// event loop and becomes the program's error when the main job itself
     /// completed normally (Node's uncaught-exception exit). Rooted.
     uncaught_timer_throw: Option<Value>,
+    /// Dynamically registered plugin native functions (`id >= PLUGIN_NATIVE_BASE`).
+    #[cfg(feature = "plugin-host")]
+    pub(crate) plugin_natives: Vec<plugin_host::PluginNativeEntry>,
+    /// Opaque per-VM state entries owned by loaded plugins.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) plugin_states: rustc_hash::FxHashMap<u64, plugin_host::PluginStateEntry>,
+    /// Last error string recorded by a plugin callback via `vm_throw_error`.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) plugin_last_error: Option<String>,
+    /// Raw stdout buffer populated by `vm_write_output` when `console_sink` is None.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) plugin_raw_output: String,
 }
 
 /// B191 memo widths (hot names; anything else takes the full per-call proof).
@@ -4777,13 +5166,18 @@ mod engine;
 #[cfg(not(feature = "wasm-no-fs-loader"))]
 pub(crate) use engine::file_url;
 pub(crate) use engine::large_programs_run_jit;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) use engine::CTOR_CHAIN_NEW_CLASS_OK;
 pub(crate) mod host_api;
+#[cfg(feature = "plugin-host")]
+pub mod plugin_host;
 mod indexing_date;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use construct::instanceof_memo_on as instanceof_memo_enabled;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use indexing_date::{
-    KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_IMMUTABLE_KEY, KSM_PURE_SHAPE, KSM_WRITABLE_DATA,
+    KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_CLASS_MASK, KSM_CLASS_PRESENT, KSM_IMMUTABLE_KEY,
+    KSM_PURE_SHAPE, KSM_WRITABLE_DATA,
 };
 /// Step budget, cooperative abort, and the optional execution trace. Off by
 /// default: the hook it adds to the inner dispatch loop is not something a
@@ -4918,6 +5312,15 @@ pub(crate) mod node;
 
 // ── PHP's half of the VM ── private natives (`__zipp_php_*`).
 #[cfg(feature = "php")]
+#[path = "../lang/php/vm/php_aes.rs"]
+mod php_aes;
+#[cfg(feature = "php")]
+#[path = "../lang/php/vm/php_fast.rs"]
+mod php_fast;
+#[cfg(feature = "php")]
+#[path = "../lang/php/vm/php_gd.rs"]
+mod php_gd;
+#[cfg(feature = "php")]
 #[path = "../lang/php/vm/php_natives.rs"]
 mod php_natives;
 // ── Rust's half of the VM ── private natives (`__zipp_rs_*`).
@@ -4964,7 +5367,7 @@ pub(crate) mod py_table;
 #[cfg(feature = "python")]
 #[path = "../lang/python/vm/py_tensor.rs"]
 mod py_tensor;
-#[cfg(feature = "python")]
+#[cfg(any(feature = "python", feature = "php"))]
 #[path = "../lang/python/vm/py_zlib.rs"]
 mod py_zlib;
 pub(crate) use prof::dump as prof_stats;

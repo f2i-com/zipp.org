@@ -189,15 +189,94 @@
 
     rt.registerLazyClass([
         "datetime", "datetimeimmutable", "datetimeinterface", "datetimezone",
-        "dateinterval", "dateexception", "datemalformedstringexception"
+        "dateinterval", "dateexception", "datemalformedstringexception", "dateinvalidtimezoneexception"
     ], function () {
         defExc("DateException", "Exception");
         defExc("DateMalformedStringException", "DateException");
+        defExc("DateInvalidTimeZoneException", "DateException");
         R.defInterface({ name: "DateTimeInterface", kind: "interface" });
         if (typeof rt._makeDateTimeClass === "function") {
             rt._makeDateTimeClass("DateTime", false);
             rt._makeDateTimeClass("DateTimeImmutable", true);
         }
+        function getAllTimezones() {
+            if (rt._tzListCache) return rt._tzListCache;
+            let list = [];
+            try {
+                if (typeof Intl === "object" && Intl && typeof Intl.supportedValuesOf === "function") {
+                    list = Array.from(Intl.supportedValuesOf("timeZone"));
+                }
+            } catch (_) {}
+            if (list.length === 0) {
+                list = [
+                    "Africa/Cairo", "Africa/Johannesburg", "Africa/Lagos", "Africa/Nairobi",
+                    "America/Anchorage", "America/Argentina/Buenos_Aires", "America/Bogota",
+                    "America/Chicago", "America/Denver", "America/Halifax", "America/Los_Angeles",
+                    "America/Mexico_City", "America/New_York", "America/Phoenix", "America/Santiago",
+                    "America/Sao_Paulo", "America/Toronto", "America/Vancouver",
+                    "Antarctica/McMurdo", "Arctic/Longyearbyen",
+                    "Asia/Bangkok", "Asia/Dhaka", "Asia/Dubai", "Asia/Hong_Kong", "Asia/Jakarta",
+                    "Asia/Jerusalem", "Asia/Karachi", "Asia/Kolkata", "Asia/Kuala_Lumpur",
+                    "Asia/Manila", "Asia/Riyadh", "Asia/Seoul", "Asia/Shanghai", "Asia/Singapore",
+                    "Asia/Taipei", "Asia/Tehran", "Asia/Tokyo",
+                    "Atlantic/Azores", "Atlantic/Reykjavik",
+                    "Australia/Adelaide", "Australia/Brisbane", "Australia/Darwin",
+                    "Australia/Hobart", "Australia/Melbourne", "Australia/Perth", "Australia/Sydney",
+                    "Europe/Amsterdam", "Europe/Athens", "Europe/Berlin", "Europe/Brussels",
+                    "Europe/Bucharest", "Europe/Dublin", "Europe/Helsinki", "Europe/Istanbul",
+                    "Europe/Kyiv", "Europe/Lisbon", "Europe/London", "Europe/Madrid",
+                    "Europe/Moscow", "Europe/Oslo", "Europe/Paris", "Europe/Prague",
+                    "Europe/Rome", "Europe/Stockholm", "Europe/Vienna", "Europe/Warsaw", "Europe/Zurich",
+                    "Indian/Maldives", "Indian/Mauritius",
+                    "Pacific/Auckland", "Pacific/Fiji", "Pacific/Guam", "Pacific/Honolulu", "Pacific/Tahiti",
+                    "UTC"
+                ];
+            }
+            if (!list.includes("UTC")) list.push("UTC");
+            list.sort();
+            rt._tzListCache = list;
+            return list;
+        }
+        function filterTimezones(group, countryCode) {
+            const all = getAllTimezones();
+            const g = (group === undefined || rt.deref(group) === null) ? 2047 : Number(rt.toInt(group));
+            if (g === 4096) {
+                const cc = (countryCode !== undefined && rt.deref(countryCode) !== null) ? rt.toStr(countryCode).toUpperCase() : "";
+                if (cc.length !== 2) return [];
+                const byCountry = {
+                    US: ["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "America/Phoenix", "America/Anchorage", "Pacific/Honolulu"],
+                    AU: ["Australia/Adelaide", "Australia/Brisbane", "Australia/Darwin", "Australia/Hobart", "Australia/Melbourne", "Australia/Perth", "Australia/Sydney"],
+                    GB: ["Europe/London"], UK: ["Europe/London"],
+                    CA: ["America/Halifax", "America/Toronto", "America/Winnipeg", "America/Edmonton", "America/Vancouver"],
+                    DE: ["Europe/Berlin"], FR: ["Europe/Paris"], JP: ["Asia/Tokyo"],
+                    NZ: ["Pacific/Auckland"], CN: ["Asia/Shanghai"], IN: ["Asia/Kolkata"],
+                    SG: ["Asia/Singapore"], KR: ["Asia/Seoul"], BR: ["America/Sao_Paulo"]
+                };
+                return (byCountry[cc] || []).filter(z => all.includes(z));
+            }
+            const prefixes = [
+                [1, "Africa/"], [2, "America/"], [4, "Antarctica/"], [8, "Arctic/"],
+                [16, "Asia/"], [32, "Atlantic/"], [64, "Australia/"], [128, "Europe/"],
+                [256, "Indian/"], [512, "Pacific/"]
+            ];
+            const out = [];
+            for (let i = 0; i < all.length; i++) {
+                const z = all[i];
+                if (z === "UTC") {
+                    if ((g & 1024) !== 0) out.push(z);
+                    continue;
+                }
+                for (let k = 0; k < prefixes.length; k++) {
+                    if ((g & prefixes[k][0]) !== 0 && z.startsWith(prefixes[k][1])) {
+                        out.push(z);
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+        rt._listTimezones = filterTimezones;
+
         // Attach DateTimeInterface to DateTime & DateTimeImmutable + extra methods
         for (const dtn of ["datetime", "datetimeimmutable"]) {
         const c = rt.classes.get(dtn);
@@ -205,70 +284,169 @@
             c.allIfaces.add("datetimeinterface");
             c.consts.set("ATOM", { vis: 0, owner: c, val: "Y-m-d\\TH:i:sP" });
             c.consts.set("RFC3339", { vis: 0, owner: c, val: "Y-m-d\\TH:i:sP" });
+            c.consts.set("RFC3339_EXTENDED", { vis: 0, owner: c, val: "Y-m-d\\TH:i:s.vP" });
             c.consts.set("RFC7231", { vis: 0, owner: c, val: "D, d M Y H:i:s \\G\\M\\T" });
             c.consts.set("ISO8601", { vis: 0, owner: c, val: "Y-m-d\\TH:i:sO" });
+            c.consts.set("ISO8601_EXPANDED", { vis: 0, owner: c, val: "X-m-d\\TH:i:sP" });
             c.consts.set("W3C", { vis: 0, owner: c, val: "Y-m-d\\TH:i:sP" });
-            if (!c.methods.has("settimestamp")) {
-                c.methods.set("settimestamp", {
-                    name: "setTimestamp", vis: 0, owner: c,
-                    builtin: function (ts) {
-                        const t = Number(rt.toInt(ts));
-                        if (dtn === "datetimeimmutable") {
-                            const copy = rt.allocInstance(this.cls);
-                            copy.__ts = t;
-                            return copy;
-                        }
-                        this.__ts = t;
-                        return this;
-                    }
+            c.consts.set("COOKIE", { vis: 0, owner: c, val: "l, d-M-Y H:i:s T" });
+            c.consts.set("RSS", { vis: 0, owner: c, val: "D, d M Y H:i:s O" });
+            const isImm = dtn === "datetimeimmutable";
+            function cloneDt(self, ts, us, tz, tzName) {
+                const copy = rt.allocInstance(self.cls);
+                copy.__ts = ts;
+                copy.__us = us;
+                copy.__tz = tz;
+                copy.__tzName = tzName;
+                return copy;
+            }
+            c.methods.set("settimestamp", {
+                name: "setTimestamp", vis: 0, owner: c,
+                builtin: function (ts) {
+                    const t = Number(rt.toInt(ts));
+                    if (isImm) return cloneDt(this, t, 0, this.__tz || null, this.__tzName || "UTC");
+                    this.__ts = t; this.__us = 0;
+                    return this;
+                }
+            });
+            c.methods.set("settimezone", {
+                name: "setTimezone", vis: 0, owner: c,
+                builtin: function (tz) {
+                    tz = rt.deref(tz);
+                    const tzName = (tz && tz.__name) ? tz.__name : rt.toStr(tz || "UTC");
+                    if (isImm) return cloneDt(this, this.__ts, this.__us || 0, tz, tzName);
+                    this.__tz = tz;
+                    this.__tzName = tzName;
+                    return this;
+                }
+            });
+            c.methods.set("gettimezone", {
+                name: "getTimezone", vis: 0, owner: c,
+                builtin: function () {
+                    return this.__tz || R.newObj("DateTimeZone", [this.__tzName || "UTC"], null, null, null, false);
+                }
+            });
+            c.methods.set("getoffset", {
+                name: "getOffset", vis: 0, owner: c,
+                builtin: function () {
+                    const tzName = (this.__tz && this.__tz.__name) ? this.__tz.__name : (this.__tzName || "UTC");
+                    return BigInt(rt._resolveTzOffsetSec(tzName, this.__ts));
+                }
+            });
+            c.methods.set("setdate", {
+                name: "setDate", vis: 0, owner: c,
+                builtin: function (y, m, d) {
+                    const tzName = (this.__tz && this.__tz.__name) ? this.__tz.__name : (this.__tzName || "UTC");
+                    const off = rt._resolveTzOffsetSec(tzName, this.__ts);
+                    const cur = new Date((this.__ts + off) * 1000);
+                    const wall = Math.floor(Date.UTC(Number(rt.toInt(y)), Number(rt.toInt(m)) - 1, Number(rt.toInt(d)), cur.getUTCHours(), cur.getUTCMinutes(), cur.getUTCSeconds()) / 1000);
+                    const newOff = rt._resolveTzOffsetSec(tzName, wall - off);
+                    const ts = wall - newOff;
+                    if (isImm) return cloneDt(this, ts, this.__us || 0, this.__tz || null, tzName);
+                    this.__ts = ts;
+                    return this;
+                }
+            });
+            c.methods.set("settime", {
+                name: "setTime", vis: 0, owner: c,
+                builtin: function (h, i, s, u) {
+                    const tzName = (this.__tz && this.__tz.__name) ? this.__tz.__name : (this.__tzName || "UTC");
+                    const off = rt._resolveTzOffsetSec(tzName, this.__ts);
+                    const cur = new Date((this.__ts + off) * 1000);
+                    const secVal = s !== undefined ? Number(rt.toInt(s)) : 0;
+                    const usVal = u !== undefined ? Number(rt.toInt(u)) : 0;
+                    const wall = Math.floor(Date.UTC(cur.getUTCFullYear(), cur.getUTCMonth(), cur.getUTCDate(), Number(rt.toInt(h)), Number(rt.toInt(i)), secVal) / 1000);
+                    const newOff = rt._resolveTzOffsetSec(tzName, wall - off);
+                    const ts = wall - newOff;
+                    if (isImm) return cloneDt(this, ts, usVal, this.__tz || null, tzName);
+                    this.__ts = ts; this.__us = usVal;
+                    return this;
+                }
+            });
+            function applyInterval(self, interval, sign) {
+                interval = rt.deref(interval);
+                const tzName = (self.__tz && self.__tz.__name) ? self.__tz.__name : (self.__tzName || "UTC");
+                const inv = (interval && interval.props && Number(interval.props["invert"] || 0)) ? -1 : 1;
+                const mul = sign * inv;
+                const y = Number((interval && interval.props && interval.props["y"]) || 0) * mul;
+                const mo = Number((interval && interval.props && interval.props["m"]) || 0) * mul;
+                const da = Number((interval && interval.props && interval.props["d"]) || 0) * mul;
+                const hr = Number((interval && interval.props && interval.props["h"]) || 0) * mul;
+                const mi = Number((interval && interval.props && interval.props["i"]) || 0) * mul;
+                const se = Number((interval && interval.props && interval.props["s"]) || 0) * mul;
+                let ts = self.__ts;
+                if (y !== 0 || mo !== 0) {
+                    const off = rt._resolveTzOffsetSec(tzName, ts);
+                    const cur = new Date((ts + off) * 1000);
+                    const wall = Math.floor(Date.UTC(cur.getUTCFullYear() + y, cur.getUTCMonth() + mo, cur.getUTCDate() + da, cur.getUTCHours() + hr, cur.getUTCMinutes() + mi, cur.getUTCSeconds() + se) / 1000);
+                    const newOff = rt._resolveTzOffsetSec(tzName, wall - off);
+                    ts = wall - newOff;
+                } else {
+                    ts += da * 86400 + hr * 3600 + mi * 60 + se;
+                }
+                if (isImm) return cloneDt(self, ts, self.__us || 0, self.__tz || null, tzName);
+                self.__ts = ts;
+                return self;
+            }
+            c.methods.set("add", { name: "add", vis: 0, owner: c, builtin: function (iv) { return applyInterval(this, iv, 1); } });
+            c.methods.set("sub", { name: "sub", vis: 0, owner: c, builtin: function (iv) { return applyInterval(this, iv, -1); } });
+            c.methods.set("diff", {
+                name: "diff", vis: 0, owner: c,
+                builtin: function (target, absolute) {
+                    target = rt.deref(target);
+                    const t2 = (target && target.__ts !== undefined) ? target.__ts : 0;
+                    const rawDiff = t2 - this.__ts;
+                    const inv = rawDiff < 0 && !(absolute && rt.truthy(absolute)) ? 1 : 0;
+                    let rem = Math.abs(rawDiff);
+                    const days = Math.floor(rem / 86400);
+                    const h = Math.floor((rem % 86400) / 3600);
+                    const i = Math.floor((rem % 3600) / 60);
+                    const s = rem % 60;
+                    const iv = rt.allocInstance(rt.classes.get("dateinterval"));
+                    iv.props["y"] = 0n; iv.props["m"] = 0n; iv.props["d"] = BigInt(days);
+                    iv.props["h"] = BigInt(h); iv.props["i"] = BigInt(i); iv.props["s"] = BigInt(s);
+                    iv.props["invert"] = BigInt(inv); iv.props["days"] = BigInt(days);
+                    return iv;
+                }
+            });
+            c.methods.set("createfromformat", {
+                name: "createFromFormat", vis: 0, isStatic: true, owner: c,
+                builtin: function (fmt, timeStr, tz) {
+                    const parsed = rt._parseDateByFormat(rt.toStr(fmt), rt.toStr(timeStr), tz);
+                    if (!parsed) return false;
+                    const obj = rt.allocInstance(c);
+                    obj.__ts = parsed.ts;
+                    obj.__us = parsed.us;
+                    obj.__tzName = parsed.tz;
+                    obj.__tz = (tz && rt.deref(tz) && rt.deref(tz).__php === 2 && rt.deref(tz).__name === parsed.tz) ? rt.deref(tz) : null;
+                    return obj;
+                }
+            });
+            c.methods.set("getlasterrors", {
+                name: "getLastErrors", vis: 0, isStatic: true, owner: c,
+                builtin: function () { return rt._getDateLastErrors(); }
+            });
+            c.methods.set("createfrominterface", {
+                name: "createFromInterface", vis: 0, isStatic: true, owner: c,
+                builtin: function (other) {
+                    other = rt.deref(other);
+                    const obj = rt.allocInstance(c);
+                    obj.__ts = (other && other.__ts !== undefined) ? other.__ts : Math.floor(Date.now() / 1000);
+                    obj.__us = (other && other.__us !== undefined) ? other.__us : 0;
+                    obj.__tz = (other && other.__tz) ? other.__tz : null;
+                    obj.__tzName = (other && other.__tzName) ? other.__tzName : "UTC";
+                    return obj;
+                }
+            });
+            if (isImm) {
+                c.methods.set("createfrommutable", {
+                    name: "createFromMutable", vis: 0, isStatic: true, owner: c,
+                    builtin: function (other) { return c.methods.get("createfrominterface").builtin(other); }
                 });
-            }
-            if (!c.methods.has("settimezone")) {
-                c.methods.set("settimezone", {
-                    name: "setTimezone", vis: 0, owner: c,
-                    builtin: function (tz) {
-                        if (dtn === "datetimeimmutable") {
-                            const copy = rt.allocInstance(this.cls);
-                            copy.__ts = this.__ts;
-                            copy.__tz = tz;
-                            return copy;
-                        }
-                        this.__tz = tz;
-                        return this;
-                    }
-                });
-            }
-            if (!c.methods.has("gettimezone")) {
-                c.methods.set("gettimezone", {
-                    name: "getTimezone", vis: 0, owner: c,
-                    builtin: function () {
-                        return this.__tz || R.newObj("DateTimeZone", ["UTC"], null, null, null, false);
-                    }
-                });
-            }
-            if (!c.methods.has("getoffset")) {
-                c.methods.set("getoffset", { name: "getOffset", vis: 0, owner: c, builtin: function () { return 0n; } });
-            }
-            if (!c.methods.has("createfromformat")) {
-                c.methods.set("createfromformat", {
-                    name: "createFromFormat", vis: 0, isStatic: true, owner: c,
-                    builtin: function (fmt, timeStr) {
-                        const obj = rt.allocInstance(c);
-                        const s = rt.toStr(timeStr);
-                        const parsed = Date.parse(s);
-                        obj.__ts = Number.isNaN(parsed) ? Math.floor(Date.now() / 1000) : Math.floor(parsed / 1000);
-                        return obj;
-                    }
-                });
-            }
-            if (!c.methods.has("createfrominterface")) {
-                c.methods.set("createfrominterface", {
-                    name: "createFromInterface", vis: 0, isStatic: true, owner: c,
-                    builtin: function (other) {
-                        const obj = rt.allocInstance(c);
-                        obj.__ts = (other && other.__ts !== undefined) ? other.__ts : Math.floor(Date.now() / 1000);
-                        return obj;
-                    }
+            } else {
+                c.methods.set("createfromimmutable", {
+                    name: "createFromImmutable", vis: 0, isStatic: true, owner: c,
+                    builtin: function (other) { return c.methods.get("createfrominterface").builtin(other); }
                 });
             }
         }
@@ -276,10 +454,56 @@
 
     R.defClass({
         name: "DateTimeZone", kind: "class",
+        consts: [
+            { name: "AFRICA", vis: 0, val: 1n },
+            { name: "AMERICA", vis: 0, val: 2n },
+            { name: "ANTARCTICA", vis: 0, val: 4n },
+            { name: "ARCTIC", vis: 0, val: 8n },
+            { name: "ASIA", vis: 0, val: 16n },
+            { name: "ATLANTIC", vis: 0, val: 32n },
+            { name: "AUSTRALIA", vis: 0, val: 64n },
+            { name: "EUROPE", vis: 0, val: 128n },
+            { name: "INDIAN", vis: 0, val: 256n },
+            { name: "PACIFIC", vis: 0, val: 512n },
+            { name: "UTC", vis: 0, val: 1024n },
+            { name: "ALL", vis: 0, val: 2047n },
+            { name: "ALL_WITH_BC", vis: 0, val: 4095n },
+            { name: "PER_COUNTRY", vis: 0, val: 4096n },
+        ],
         methods: [
-            { name: "__construct", vis: 0, builtin: function (tz) { this.__name = rt.toStr(tz || "UTC"); } },
+            {
+                name: "__construct", vis: 0,
+                builtin: function (tz) {
+                    const name = rt.toStr(tz || "UTC");
+                    if (name !== "UTC" && name !== "GMT" && name !== "Z" && !/^[+-]\d{2}:?\d{2}$/.test(name)) {
+                        const all = getAllTimezones();
+                        if (!all.includes(name)) {
+                            let valid = false;
+                            try { new Intl.DateTimeFormat("en-US", { timeZone: name }); valid = true; } catch (_) {}
+                            if (!valid) rt.throwError("DateInvalidTimeZoneException", "DateTimeZone::__construct(): Unknown or bad timezone (" + name + ")");
+                        }
+                    }
+                    this.__name = name;
+                }
+            },
             { name: "getName", vis: 0, builtin: function () { return this.__name || "UTC"; } },
-            { name: "getOffset", vis: 0, builtin: function () { return 0n; } },
+            {
+                name: "getOffset", vis: 0,
+                builtin: function (dt) {
+                    dt = rt.deref(dt);
+                    const ts = (dt && dt.__ts !== undefined) ? dt.__ts : Math.floor(Date.now() / 1000);
+                    return BigInt(rt._resolveTzOffsetSec(this.__name || "UTC", ts));
+                }
+            },
+            {
+                name: "listIdentifiers", vis: 0, isStatic: true,
+                builtin: function (group, countryCode) {
+                    const list = filterTimezones(group, countryCode);
+                    const out = rt.makeArr();
+                    for (let i = 0; i < list.length; i++) rt.arrPushInPlace(out, list[i]);
+                    return out;
+                }
+            },
         ]
     });
     R.defClass({
@@ -1497,7 +1721,7 @@
     const loadedExts = new Set([
         "core", "standard", "date", "json", "pcre", "hash", "spl",
         "reflection", "session", "filter", "ctype", "mbstring", "random", "tokenizer",
-        "pdo", "pdo_sqlite", "pdo_mysql", "sqlite3", "mysqli", "openssl", "fileinfo"
+        "pdo", "pdo_sqlite", "pdo_mysql", "sqlite3", "mysqli", "openssl", "fileinfo", "gd"
     ]);
 
     reg("ini_get", function (k) {
@@ -1511,6 +1735,37 @@
         return prev;
     });
     reg("ini_restore", function () { return null; });
+    reg("ini_parse_quantity", function (shorthand) {
+        let s = rt.toStr(shorthand).replace(/^[\t\n\r\f\v ]+|[\t\n\r\f\v ]+$/g, "");
+        if (s.length === 0) return 0n;
+        let shift = 0n;
+        const last = s[s.length - 1];
+        if (last === "k" || last === "K") { shift = 10n; s = s.slice(0, -1).replace(/[\t\n\r\f\v ]+$/g, ""); }
+        else if (last === "m" || last === "M") { shift = 20n; s = s.slice(0, -1).replace(/[\t\n\r\f\v ]+$/g, ""); }
+        else if (last === "g" || last === "G") { shift = 30n; s = s.slice(0, -1).replace(/[\t\n\r\f\v ]+$/g, ""); }
+        let neg = false;
+        if (s[0] === "-") { neg = true; s = s.slice(1); }
+        else if (s[0] === "+") { s = s.slice(1); }
+        let val = 0n;
+        if (/^0[xX]([0-9a-fA-F]+)/.test(s)) {
+            val = BigInt("0x" + /^0[xX]([0-9a-fA-F]+)/.exec(s)[1]);
+        } else if (/^0[bB]([01]+)/.test(s)) {
+            val = BigInt("0b" + /^0[bB]([01]+)/.exec(s)[1]);
+        } else if (/^0[oO]([0-7]+)/.test(s)) {
+            val = BigInt("0o" + /^0[oO]([0-7]+)/.exec(s)[1]);
+        } else if (/^0([0-7]+)/.test(s)) {
+            val = BigInt("0o" + /^0([0-7]+)/.exec(s)[1]);
+        } else {
+            const m = /^(\d+)/.exec(s);
+            if (m) val = BigInt(m[1]);
+        }
+        if (neg) val = -val;
+        return BigInt.asIntN(64, val << shift);
+    });
+    reg("timezone_identifiers_list", function (group, countryCode) {
+        const cls = rt.resolveClass("DateTimeZone", null, null, false);
+        return cls.methods.get("listidentifiers").builtin(group, countryCode);
+    });
     reg("set_include_path", function (p) {
         const prev = iniStore.get("include_path") || ".";
         iniStore.set("include_path", rt.toStr(p));
@@ -2481,7 +2736,14 @@
     });
     reg("apache_request_headers", function () { return rt.funcs.get("getallheaders").builtin(); });
 
-    // Basic `pack` / `unpack` for common formats (H*, h*, C*, n, N, v, V, a*, A*)
+    // Full PHP 8 `pack` & `unpack` (binary formats including EXIF/TIFF/IEEE-754)
+    const _packBuf = new ArrayBuffer(8);
+    const _packView = new DataView(_packBuf);
+    function pushViewBytes(len) {
+        let s = "";
+        for (let i = 0; i < len; i++) s += String.fromCharCode(_packView.getUint8(i));
+        return s;
+    }
     reg("pack", function (fmt) {
         fmt = rt.toStr(fmt);
         let out = "", ai = 1;
@@ -2503,29 +2765,249 @@
                     const lo = parseInt(s[j + 1] || "0", 16) & 0xF;
                     out += String.fromCharCode(code === "H" ? ((hi << 4) | lo) : ((lo << 4) | hi));
                 }
-            } else if (code === "a" || code === "A") {
+            } else if (code === "a" || code === "A" || code === "Z") {
                 const s = rt.toStr(arguments[ai++]);
-                const pad = code === "a" ? "\0" : " ";
-                if (star) out += s;
-                else out += s.length >= rep ? s.slice(0, rep) : s + pad.repeat(rep - s.length);
+                const pad = code === "A" ? " " : "\0";
+                if (star) {
+                    out += code === "Z" ? (s + "\0") : s;
+                } else if (code === "Z") {
+                    if (rep === 0) continue;
+                    const body = s.length >= rep ? s.slice(0, rep - 1) : s;
+                    out += body + "\0".repeat(rep - body.length);
+                } else {
+                    out += s.length >= rep ? s.slice(0, rep) : s + pad.repeat(rep - s.length);
+                }
+            } else if (code === "x") {
+                if (!star) out += "\0".repeat(rep);
+            } else if (code === "X") {
+                if (!star) out = out.slice(0, Math.max(0, out.length - rep));
+            } else if (code === "@") {
+                if (!star) {
+                    if (rep > out.length) out += "\0".repeat(rep - out.length);
+                    else out = out.slice(0, rep);
+                }
             } else if (code === "C" || code === "c") {
                 const n = star ? (arguments.length - ai) : rep;
                 for (let j = 0; j < n; j++) out += String.fromCharCode(Number(rt.toInt(arguments[ai++])) & 0xFF);
-            } else if (code === "n" || code === "v") {
+            } else if (code === "n" || code === "v" || code === "s" || code === "S") {
                 const n = star ? (arguments.length - ai) : rep;
+                const be = code === "n";
                 for (let j = 0; j < n; j++) {
                     const v = Number(rt.toInt(arguments[ai++])) & 0xFFFF;
-                    out += code === "n"
+                    out += be
                         ? String.fromCharCode((v >> 8) & 0xFF, v & 0xFF)
                         : String.fromCharCode(v & 0xFF, (v >> 8) & 0xFF);
                 }
-            } else if (code === "N" || code === "V") {
+            } else if (code === "N" || code === "V" || code === "i" || code === "I" || code === "l" || code === "L") {
                 const n = star ? (arguments.length - ai) : rep;
+                const be = code === "N";
                 for (let j = 0; j < n; j++) {
                     const v = Number(BigInt.asUintN(32, rt.toInt(arguments[ai++])));
-                    out += code === "N"
+                    out += be
                         ? String.fromCharCode((v >>> 24) & 0xFF, (v >>> 16) & 0xFF, (v >>> 8) & 0xFF, v & 0xFF)
                         : String.fromCharCode(v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF);
+                }
+            } else if (code === "q" || code === "Q" || code === "J" || code === "P") {
+                const n = star ? (arguments.length - ai) : rep;
+                const be = code === "J";
+                for (let j = 0; j < n; j++) {
+                    const u = BigInt.asUintN(64, rt.toInt(arguments[ai++]));
+                    _packView.setBigUint64(0, u, !be);
+                    out += pushViewBytes(8);
+                }
+            } else if (code === "f" || code === "g" || code === "G") {
+                const n = star ? (arguments.length - ai) : rep;
+                const le = code !== "G";
+                for (let j = 0; j < n; j++) {
+                    _packView.setFloat32(0, rt.toFloat(arguments[ai++]), le);
+                    out += pushViewBytes(4);
+                }
+            } else if (code === "d" || code === "e" || code === "E") {
+                const n = star ? (arguments.length - ai) : rep;
+                const le = code !== "E";
+                for (let j = 0; j < n; j++) {
+                    _packView.setFloat64(0, rt.toFloat(arguments[ai++]), le);
+                    out += pushViewBytes(8);
+                }
+            }
+        }
+        return out;
+    });
+
+    const unpackPlanCache = new Map();
+    const UNPACK_OP_MAP = {
+        "C": 1, "c": 2, "n": 3, "v": 4, "S": 4, "s": 5,
+        "N": 6, "V": 7, "I": 7, "L": 7, "i": 8, "l": 8,
+        "q": 9, "Q": 9, "P": 9, "J": 10,
+        "f": 11, "g": 11, "G": 12, "d": 13, "e": 13, "E": 14,
+        "a": 15, "A": 16, "Z": 17, "h": 18, "H": 19,
+        "x": 20, "X": 21, "@": 22
+    };
+    const UNPACK_SZ_MAP = {
+        "C": 1, "c": 1, "n": 2, "v": 2, "S": 2, "s": 2,
+        "N": 4, "V": 4, "I": 4, "L": 4, "i": 4, "l": 4, "f": 4, "g": 4, "G": 4,
+        "q": 8, "Q": 8, "J": 8, "P": 8, "d": 8, "e": 8, "E": 8
+    };
+    function getUnpackPlan(f) {
+        let plan = unpackPlanCache.get(f);
+        if (plan !== undefined) return plan;
+        const segments = f.split("/");
+        plan = [];
+        for (let si = 0; si < segments.length; si++) {
+            const seg = segments[si];
+            if (seg.length === 0) continue;
+            let idx = 0;
+            const code = seg[idx++];
+            const op = UNPACK_OP_MAP[code] || 0;
+            let star = false, hasRep = false, rep = 1;
+            if (idx < seg.length && seg[idx] === "*") {
+                star = true; hasRep = true; idx++;
+            } else {
+                let num = 0, digits = false;
+                while (idx < seg.length) {
+                    const cc = seg.charCodeAt(idx);
+                    if (cc >= 48 && cc <= 57) { num = num * 10 + (cc - 48); digits = true; idx++; }
+                    else break;
+                }
+                if (digits) { rep = num; hasRep = true; }
+            }
+            const name = seg.slice(idx);
+            const elemSize = UNPACK_SZ_MAP[code] || 0;
+            const isSingle = !star && (!hasRep || rep === 1);
+            const singleKey = name.length > 0 ? rt.arrKey(name) : 1n;
+            plan.push({ op: op, rep: rep, star: star, isSingle: isSingle, name: name, singleKey: singleKey, elemSize: elemSize });
+        }
+        if (unpackPlanCache.size >= 2048) unpackPlanCache.clear();
+        unpackPlanCache.set(f, plan);
+        return plan;
+    }
+
+    reg("unpack", function (fmt, data, offset) {
+        const fast = R.__nUnpack(fmt, data, offset);
+        if (fast !== undefined) return fast;
+        const f = typeof fmt === "string" ? fmt : rt.toStr(fmt);
+        const s = typeof data === "string" ? data : rt.toStr(data);
+        const baseOff = (offset === undefined || offset === null) ? 0 : Number(rt.toInt(offset));
+        const slen = s.length;
+        if (baseOff < 0 || baseOff > slen) {
+            rt.throwError("ValueError", "unpack(): Argument #3 ($offset) must be between 0 and the length of argument #2 ($string)");
+        }
+        const plan = getUnpackPlan(f);
+        const m = new Map();
+        const out = { __php: 1, m: m, next: 0n, shared: false, hasRefs: false, pos: 0, _list: false, _e: null };
+        const hexChars = "0123456789abcdef";
+        let pos = baseOff;
+        for (let si = 0, pn = plan.length; si < pn; si++) {
+            const seg = plan[si];
+            const op = seg.op;
+            if (op === 0) return false;
+            const rep = seg.rep;
+            const star = seg.star;
+
+            if (op >= 15) {
+                if (op === 20) {
+                    const skip = star ? (slen - pos) : rep;
+                    if (pos + skip > slen) return false;
+                    pos += skip;
+                    continue;
+                }
+                if (op === 21) {
+                    const back = star ? 0 : rep;
+                    if (pos - back < baseOff) return false;
+                    pos -= back;
+                    continue;
+                }
+                if (op === 22) {
+                    const target = baseOff + (star ? 0 : rep);
+                    if (target < baseOff || target > slen) return false;
+                    pos = target;
+                    continue;
+                }
+                if (op <= 17) {
+                    const avail = slen - pos;
+                    const take = star ? avail : rep;
+                    if (!star && take > avail) return false;
+                    let chunk = s.slice(pos, pos + take);
+                    pos += take;
+                    if (op === 17) {
+                        const nul = chunk.indexOf("\0");
+                        if (nul >= 0) chunk = chunk.slice(0, nul);
+                    } else if (op === 16) {
+                        let end = chunk.length;
+                        while (end > 0) {
+                            const cc = chunk.charCodeAt(end - 1);
+                            if (cc === 0 || cc === 32 || cc === 9 || cc === 10 || cc === 13) end--;
+                            else break;
+                        }
+                        chunk = chunk.slice(0, end);
+                    }
+                    m.set(seg.singleKey, chunk);
+                    continue;
+                }
+                // op === 18 (h) or 19 (H)
+                const availNibbles = (slen - pos) * 2;
+                const nibbles = star ? availNibbles : rep;
+                const needBytes = (nibbles + 1) >> 1;
+                if (!star && pos + needBytes > slen) return false;
+                let hex = "";
+                const hiFirst = op === 19;
+                for (let j = 0; j < nibbles; j++) {
+                    const b = s.charCodeAt(pos + (j >> 1)) & 0xFF;
+                    const nib = hiFirst
+                        ? ((j & 1) === 0 ? (b >> 4) : (b & 0xF))
+                        : ((j & 1) === 0 ? (b & 0xF) : (b >> 4));
+                    hex += hexChars[nib];
+                }
+                pos += needBytes;
+                m.set(seg.singleKey, hex);
+                continue;
+            }
+
+            const elemSize = seg.elemSize;
+            const count = star ? Math.floor((slen - pos) / elemSize) : rep;
+            if (!star && pos + count * elemSize > slen) return false;
+            const isSingle = seg.isSingle;
+            const name = seg.name;
+            const singleKey = seg.singleKey;
+
+            for (let k = 1; k <= count; k++) {
+                let val;
+                switch (op) {
+                    case 1: val = BigInt(s.charCodeAt(pos) & 0xFF); break;
+                    case 2: { const b = s.charCodeAt(pos) & 0xFF; val = BigInt(b >= 128 ? b - 256 : b); break; }
+                    case 3: val = BigInt(((s.charCodeAt(pos) & 0xFF) << 8) | (s.charCodeAt(pos + 1) & 0xFF)); break;
+                    case 4: val = BigInt((s.charCodeAt(pos) & 0xFF) | ((s.charCodeAt(pos + 1) & 0xFF) << 8)); break;
+                    case 5: { const u = (s.charCodeAt(pos) & 0xFF) | ((s.charCodeAt(pos + 1) & 0xFF) << 8); val = BigInt(u >= 32768 ? u - 65536 : u); break; }
+                    case 6: val = BigInt((((s.charCodeAt(pos) & 0xFF) << 24) | ((s.charCodeAt(pos + 1) & 0xFF) << 16) | ((s.charCodeAt(pos + 2) & 0xFF) << 8) | (s.charCodeAt(pos + 3) & 0xFF)) >>> 0); break;
+                    case 7: val = BigInt(((s.charCodeAt(pos) & 0xFF) | ((s.charCodeAt(pos + 1) & 0xFF) << 8) | ((s.charCodeAt(pos + 2) & 0xFF) << 16) | ((s.charCodeAt(pos + 3) & 0xFF) << 24)) >>> 0); break;
+                    case 8: val = BigInt(((s.charCodeAt(pos) & 0xFF) | ((s.charCodeAt(pos + 1) & 0xFF) << 8) | ((s.charCodeAt(pos + 2) & 0xFF) << 16) | ((s.charCodeAt(pos + 3) & 0xFF) << 24)) | 0); break;
+                    case 9:
+                    case 10: {
+                        for (let j = 0; j < 8; j++) _packView.setUint8(j, s.charCodeAt(pos + j) & 0xFF);
+                        val = BigInt.asIntN(64, _packView.getBigUint64(0, op === 9));
+                        break;
+                    }
+                    case 11:
+                    case 12: {
+                        for (let j = 0; j < 4; j++) _packView.setUint8(j, s.charCodeAt(pos + j) & 0xFF);
+                        val = _packView.getFloat32(0, op === 11);
+                        break;
+                    }
+                    default: {
+                        for (let j = 0; j < 8; j++) _packView.setUint8(j, s.charCodeAt(pos + j) & 0xFF);
+                        val = _packView.getFloat64(0, op === 13);
+                        break;
+                    }
+                }
+                pos += elemSize;
+                if (isSingle) {
+                    m.set(singleKey, val);
+                } else if (name.length > 0) {
+                    m.set(name + String(k), val);
+                } else {
+                    const bk = BigInt(k);
+                    m.set(bk, val);
+                    if (bk >= out.next) out.next = bk + 1n;
                 }
             }
         }
@@ -2635,4 +3117,272 @@
         return s.slice(0, st) + applyTranslit(id, s.slice(st, en)) + s.slice(en);
     });
     reg("msgfmt_format_message", function (loc, pat, args) { return fmtIcuMessage(pat, args); });
+
+    // ---- GD image processing extension (`GdImage`, `gd_info`, `getimagesize*`, `image*`) ----
+    rt.consts.set("IMG_FLIP_HORIZONTAL", 1n);
+    rt.consts.set("IMG_FLIP_VERTICAL", 2n);
+    rt.consts.set("IMG_FLIP_BOTH", 3n);
+    rt.consts.set("IMAGETYPE_GIF", 1n);
+    rt.consts.set("IMAGETYPE_JPEG", 2n);
+    rt.consts.set("IMAGETYPE_PNG", 3n);
+    rt.consts.set("IMAGETYPE_SWF", 4n);
+    rt.consts.set("IMAGETYPE_PSD", 5n);
+    rt.consts.set("IMAGETYPE_BMP", 6n);
+    rt.consts.set("IMAGETYPE_TIFF_II", 7n);
+    rt.consts.set("IMAGETYPE_TIFF_MM", 8n);
+    rt.consts.set("IMAGETYPE_WEBP", 18n);
+    rt.consts.set("IMAGETYPE_AVIF", 19n);
+    rt.consts.set("IMG_GIF", 1n);
+    rt.consts.set("IMG_JPG", 2n);
+    rt.consts.set("IMG_JPEG", 2n);
+    rt.consts.set("IMG_PNG", 4n);
+    rt.consts.set("IMG_WBMP", 8n);
+    rt.consts.set("IMG_XPM", 16n);
+    rt.consts.set("IMG_WEBP", 32n);
+    rt.consts.set("IMG_BMP", 64n);
+
+    const GdImageClass = R.defClass({
+        name: "GdImage", kind: "class", isFinal: true, methods: []
+    });
+
+    function gdCall(op, a, b, c) {
+        if (typeof __zipp_php_gd === "function") return __zipp_php_gd(op, a, b, c);
+        return null;
+    }
+    function wrapGdImage(id, w, h) {
+        const obj = rt.allocInstance(GdImageClass);
+        obj.__gdId = id;
+        obj.__gdW = w;
+        obj.__gdH = h;
+        obj.__gdClosed = false;
+        return obj;
+    }
+    function unwrapGdId(img, fnName) {
+        img = rt.deref(img);
+        if (!img || img.__php !== 2 || !img.__gdId || img.__gdClosed) {
+            rt.throwError("TypeError", fnName + "(): Argument #1 ($image) must be of type GdImage");
+        }
+        return img;
+    }
+
+    reg("gd_info", function () {
+        const a = rt.makeArr();
+        rt.arrSetInPlace(a, "GD Version", "bundled (2.1.0 compatible - zipp)");
+        rt.arrSetInPlace(a, "FreeType Support", false);
+        rt.arrSetInPlace(a, "GIF Read Support", true);
+        rt.arrSetInPlace(a, "GIF Create Support", false);
+        rt.arrSetInPlace(a, "JPEG Support", true);
+        rt.arrSetInPlace(a, "PNG Support", true);
+        rt.arrSetInPlace(a, "WBMP Support", false);
+        rt.arrSetInPlace(a, "XPM Support", false);
+        rt.arrSetInPlace(a, "XBM Support", false);
+        rt.arrSetInPlace(a, "WebP Support", false);
+        rt.arrSetInPlace(a, "BMP Support", true);
+        rt.arrSetInPlace(a, "AVIF Support", false);
+        rt.arrSetInPlace(a, "TGA Read Support", false);
+        rt.arrSetInPlace(a, "JIS-mapped Japanese Font Support", false);
+        return a;
+    });
+    reg("imagetypes", function () { return 71n; }); // GIF | JPG | PNG | BMP
+
+    reg("image_type_to_mime_type", function (t) {
+        const n = Number(rt.toInt(t));
+        const map = { 1: "image/gif", 2: "image/jpeg", 3: "image/png", 6: "image/bmp", 7: "image/tiff", 8: "image/tiff", 18: "image/webp", 19: "image/avif" };
+        return map[n] || "application/octet-stream";
+    });
+    reg("image_type_to_extension", function (t, includeDot) {
+        const n = Number(rt.toInt(t));
+        const dot = (includeDot === undefined || rt.truthy(includeDot)) ? "." : "";
+        const map = { 1: "gif", 2: "jpeg", 3: "png", 6: "bmp", 7: "tiff", 8: "tiff", 18: "webp", 19: "avif" };
+        return map[n] ? (dot + map[n]) : false;
+    });
+
+    function buildGetImageSize(bytes, infoRef) {
+        const res = gdCall("probe", bytes, "", "");
+        if (!Array.isArray(res) || res.length < 6) return false;
+        const w = Math.trunc(res[0]), h = Math.trunc(res[1]), ty = Math.trunc(res[2]);
+        const bits = Math.trunc(res[3]), ch = res[4], mime = res[5];
+        if (infoRef && infoRef.__php === 5) infoRef.v = rt.makeArr();
+        const a = rt.makeArr();
+        rt.arrSetInPlace(a, 0n, BigInt(w));
+        rt.arrSetInPlace(a, 1n, BigInt(h));
+        rt.arrSetInPlace(a, 2n, BigInt(ty));
+        rt.arrSetInPlace(a, 3n, 'width="' + w + '" height="' + h + '"');
+        rt.arrSetInPlace(a, "bits", BigInt(bits));
+        if (ch !== null && ch !== undefined) rt.arrSetInPlace(a, "channels", BigInt(Math.trunc(ch)));
+        rt.arrSetInPlace(a, "mime", String(mime));
+        return a;
+    }
+    reg("getimagesizefromstring", function (data, infoRef) {
+        return buildGetImageSize(rt.toStr(data), infoRef);
+    }, 2);
+    reg("getimagesize", function (filename, infoRef) {
+        const raw = rt.fsCall("read", rt.toStr(filename), "", "");
+        if (raw === null || raw === undefined) return false;
+        return buildGetImageSize(raw, infoRef);
+    }, 2);
+
+    function gdDecodeHelper(bytes, kind) {
+        const res = gdCall("decode", bytes, kind, "");
+        if (!Array.isArray(res) || res.length < 3) return false;
+        return wrapGdImage(Math.trunc(res[0]), Math.trunc(res[1]), Math.trunc(res[2]));
+    }
+    reg("imagecreatefromstring", function (data) { return gdDecodeHelper(rt.toStr(data), "any"); });
+    reg("imagecreatefromjpeg", function (path) {
+        const raw = rt.fsCall("read", rt.toStr(path), "", "");
+        return (raw === null || raw === undefined) ? false : gdDecodeHelper(raw, "jpeg");
+    });
+    reg("imagecreatefrompng", function (path) {
+        const raw = rt.fsCall("read", rt.toStr(path), "", "");
+        return (raw === null || raw === undefined) ? false : gdDecodeHelper(raw, "png");
+    });
+    reg("imagecreatefromgif", function (path) {
+        const raw = rt.fsCall("read", rt.toStr(path), "", "");
+        return (raw === null || raw === undefined) ? false : gdDecodeHelper(raw, "gif");
+    });
+    reg("imagecreatefrombmp", function (path) {
+        const raw = rt.fsCall("read", rt.toStr(path), "", "");
+        return (raw === null || raw === undefined) ? false : gdDecodeHelper(raw, "bmp");
+    });
+    reg("imagecreatefromwebp", function (path) { return false; });
+
+    reg("imagecreatetruecolor", function (w, h) {
+        const wi = Number(rt.toInt(w)), hi = Number(rt.toInt(h));
+        if (wi <= 0 || hi <= 0) rt.throwError("ValueError", "imagecreatetruecolor(): Width and height must be greater than 0");
+        const id = gdCall("create", wi, hi, "");
+        if (typeof id !== "number" || id <= 0) return false;
+        return wrapGdImage(Math.trunc(id), wi, hi);
+    });
+    reg("imagesx", function (img) {
+        const o = unwrapGdId(img, "imagesx");
+        return BigInt(o.__gdW);
+    });
+    reg("imagesy", function (img) {
+        const o = unwrapGdId(img, "imagesy");
+        return BigInt(o.__gdH);
+    });
+    reg("imagedestroy", function (img) {
+        img = rt.deref(img);
+        if (!img || img.__php !== 2 || !img.__gdId) return false;
+        const ok = !!gdCall("destroy", img.__gdId, "", "");
+        img.__gdClosed = true;
+        return ok;
+    });
+    reg("imagecopyresampled", function (dst, src, dx, dy, sx, sy, dw, dh, sw, sh) {
+        const d = unwrapGdId(dst, "imagecopyresampled");
+        const s = unwrapGdId(src, "imagecopyresampled");
+        return !!gdCall("copy_resampled", [
+            d.__gdId, s.__gdId,
+            Number(rt.toInt(dx)), Number(rt.toInt(dy)),
+            Number(rt.toInt(sx)), Number(rt.toInt(sy)),
+            Number(rt.toInt(dw)), Number(rt.toInt(dh)),
+            Number(rt.toInt(sw)), Number(rt.toInt(sh))
+        ], "", "");
+    });
+    reg("imagecopyresized", function (dst, src, dx, dy, sx, sy, dw, dh, sw, sh) {
+        const d = unwrapGdId(dst, "imagecopyresized");
+        const s = unwrapGdId(src, "imagecopyresized");
+        return !!gdCall("copy_resized", [
+            d.__gdId, s.__gdId,
+            Number(rt.toInt(dx)), Number(rt.toInt(dy)),
+            Number(rt.toInt(sx)), Number(rt.toInt(sy)),
+            Number(rt.toInt(dw)), Number(rt.toInt(dh)),
+            Number(rt.toInt(sw)), Number(rt.toInt(sh))
+        ], "", "");
+    });
+    reg("imagecopy", function (dst, src, dx, dy, sx, sy, sw, sh) {
+        const d = unwrapGdId(dst, "imagecopy");
+        const s = unwrapGdId(src, "imagecopy");
+        const w = Number(rt.toInt(sw)), h = Number(rt.toInt(sh));
+        return !!gdCall("copy_resized", [
+            d.__gdId, s.__gdId,
+            Number(rt.toInt(dx)), Number(rt.toInt(dy)),
+            Number(rt.toInt(sx)), Number(rt.toInt(sy)),
+            w, h, w, h
+        ], "", "");
+    });
+    reg("imagerotate", function (img, angle, bgColor) {
+        const o = unwrapGdId(img, "imagerotate");
+        const deg = rt.toFloat(angle);
+        const bg = (bgColor !== undefined && rt.deref(bgColor) !== null) ? Number(rt.toInt(bgColor)) : 0;
+        const res = gdCall("rotate", o.__gdId, deg, bg);
+        if (!Array.isArray(res) || res.length < 3) return false;
+        return wrapGdImage(Math.trunc(res[0]), Math.trunc(res[1]), Math.trunc(res[2]));
+    });
+    reg("imageflip", function (img, mode) {
+        const o = unwrapGdId(img, "imageflip");
+        return !!gdCall("flip", o.__gdId, Number(rt.toInt(mode)), "");
+    });
+
+    function writeGdOutput(bytes, file) {
+        if (typeof bytes !== "string") return false;
+        const f = file === undefined ? null : rt.deref(file);
+        if (f === null || f === undefined) {
+            rt.echoStr(bytes);
+            return true;
+        }
+        if (f && f.__php === 4) {
+            return rt.funcs.get("fwrite").builtin(f, bytes) !== false;
+        }
+        const path = rt.toStr(f);
+        if (path.length === 0) {
+            rt.echoStr(bytes);
+            return true;
+        }
+        return !!rt.fsCall("write", path, bytes, "");
+    }
+    reg("imagejpeg", function (img, file, quality) {
+        const o = unwrapGdId(img, "imagejpeg");
+        const q = (quality !== undefined && rt.deref(quality) !== null) ? Number(rt.toInt(quality)) : -1;
+        const bytes = gdCall("encode_jpeg", o.__gdId, q, "");
+        return writeGdOutput(bytes, file);
+    });
+    reg("imagepng", function (img, file, quality) {
+        const o = unwrapGdId(img, "imagepng");
+        const q = (quality !== undefined && rt.deref(quality) !== null) ? Number(rt.toInt(quality)) : -1;
+        const bytes = gdCall("encode_png", o.__gdId, q, "");
+        return writeGdOutput(bytes, file);
+    });
+    reg("imagecolorallocate", function (img, r, g, b) {
+        unwrapGdId(img, "imagecolorallocate");
+        const rv = Number(rt.toInt(r)) & 0xFF;
+        const gv = Number(rt.toInt(g)) & 0xFF;
+        const bv = Number(rt.toInt(b)) & 0xFF;
+        return BigInt(((rv << 16) | (gv << 8) | bv) >>> 0);
+    });
+    reg("imagecolorallocatealpha", function (img, r, g, b, a) {
+        unwrapGdId(img, "imagecolorallocatealpha");
+        const rv = Number(rt.toInt(r)) & 0xFF;
+        const gv = Number(rt.toInt(g)) & 0xFF;
+        const bv = Number(rt.toInt(b)) & 0xFF;
+        const av = Number(rt.toInt(a)) & 0x7F;
+        return BigInt((((av << 24) | (rv << 16) | (gv << 8) | bv)) >>> 0);
+    });
+    reg("imagefill", function (img, x, y, color) {
+        const o = unwrapGdId(img, "imagefill");
+        return !!gdCall("fill", [o.__gdId, Number(rt.toInt(x)), Number(rt.toInt(y)), Number(rt.toInt(color))], "", "");
+    });
+    reg("imagefilledrectangle", function (img, x1, y1, x2, y2, color) {
+        const o = unwrapGdId(img, "imagefilledrectangle");
+        return !!gdCall("filled_rect", [
+            o.__gdId, Number(rt.toInt(x1)), Number(rt.toInt(y1)),
+            Number(rt.toInt(x2)), Number(rt.toInt(y2)), Number(rt.toInt(color))
+        ], "", "");
+    });
+    reg("imagecolorat", function (img, x, y) {
+        const o = unwrapGdId(img, "imagecolorat");
+        return gdCall("color_at", o.__gdId, Number(rt.toInt(x)), Number(rt.toInt(y)));
+    });
+    reg("imagesetpixel", function (img, x, y, color) {
+        const o = unwrapGdId(img, "imagesetpixel");
+        return !!gdCall("set_pixel", [o.__gdId, Number(rt.toInt(x)), Number(rt.toInt(y)), Number(rt.toInt(color))], "", "");
+    });
+    reg("imagealphablending", function (img, enable) {
+        const o = unwrapGdId(img, "imagealphablending");
+        return !!gdCall("set_alpha_blending", o.__gdId, !!rt.truthy(enable), "");
+    });
+    reg("imagesavealpha", function (img, enable) {
+        const o = unwrapGdId(img, "imagesavealpha");
+        return !!gdCall("set_save_alpha", o.__gdId, !!rt.truthy(enable), "");
+    });
 })(__zipp_php);

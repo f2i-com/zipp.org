@@ -87,6 +87,7 @@ impl<'p> Vm<'p> {
                     crate::vm::helpers_misc::shape_key_plan(self, after);
                 }
                 let borrow = crate::bytecode::plan_borrow_enabled();
+                self.heap.ensure_slab_room_for_push(oi);
                 let plan = self.shape_key_plans.get(after as usize).and_then(Option::as_ref);
                 if let HeapObj::Object(m) = self.heap.get_mut(oi) {
                     match plan {
@@ -628,6 +629,8 @@ impl<'p> Vm<'p> {
                         // before throwing.
                         if d_wr == Some(false) {
                             self.array_length_nonwritable.insert(idx);
+                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            self.heap.clear_arr_mirror(idx);
                         }
                         return Err(Thrown::from_static("TypeError: Cannot redefine property: length"));
                     }
@@ -636,6 +639,8 @@ impl<'p> Vm<'p> {
                 // future writes / mutators / the descriptor honour it.
                 if d_wr == Some(false) {
                     self.array_length_nonwritable.insert(idx);
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    self.heap.clear_arr_mirror(idx);
                 }
                 return Ok(());
             }
@@ -806,9 +811,27 @@ impl<'p> Vm<'p> {
         }
         let (value, get, set, d_wr, d_en, d_cf) = self.read_descriptor(desc)?;
         // The existing descriptor lives wherever `target` writes (below).
+        let mut existing_slot: Option<usize> = None;
         let mut existing = match target {
             0 => match self.heap.get(idx) {
-                HeapObj::Object(m) => m.pos(key).map(|i| (m.attr_at(i), m.val_at(i))),
+                HeapObj::Object(m) => {
+                    let pos = if m.slot_len() == 0 {
+                        None
+                    } else if m.shape() != crate::shape::DICT {
+                        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                        {
+                            crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key)
+                        }
+                        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+                        {
+                            m.pos(key)
+                        }
+                    } else {
+                        m.pos(key)
+                    };
+                    existing_slot = pos;
+                    pos.map(|i| (m.attr_at(i), m.val_at(i)))
+                }
                 _ => None,
             },
             1 => match self.heap.get(idx) {
@@ -856,13 +879,29 @@ impl<'p> Vm<'p> {
             && matches!(key, "name" | "length")
             && self.callable_has_intrinsic(obj, key)
         {
-            if let Some(v) = self.callable_intrinsic_value(obj, key) {
-                // Configurable unless the callable was sealed/frozen — the same
-                // arr_props flags object_get_own_property_descriptor reports.
-                let locked = self
+            // Configurable unless the callable was sealed/frozen — the same
+            // arr_props flags object_get_own_property_descriptor reports.
+            let locked = !self.arr_props.is_empty()
+                && self
                     .arr_props
                     .get(&idx)
                     .map_or(false, |m| m.frozen || m.sealed);
+            // When redefining a configurable JS Func/Closure's `name`/`length`
+            // with an explicit data `value`, `merge_property_descriptor` never
+            // reads the old synthesized value — skip allocating a throwaway
+            // JS string for the previous function name.
+            let old_val = if !locked
+                && target == 1
+                && value.is_some()
+                && get.is_none()
+                && set.is_none()
+                && matches!(self.heap.get(idx), HeapObj::Func(_) | HeapObj::Closure { .. })
+            {
+                Some(Value::UNDEFINED)
+            } else {
+                self.callable_intrinsic_value(obj, key)
+            };
+            if let Some(v) = old_val {
                 existing = Some((
                     PropAttr {
                         writable: false,
@@ -908,11 +947,42 @@ impl<'p> Vm<'p> {
                 // On a class's prototype, redefining a declared member — or
                 // installing ANY accessor or non-writable property, which would
                 // govern an instance's [[Set]] — retires its member tables.
-                if matches!(self.heap.get(idx), HeapObj::Object(m) if m.class_proto) {
+                let (is_class_proto, is_ctor, before_shape, old_len, may_dev) =
+                    match self.heap.get(idx) {
+                        HeapObj::Object(m) => (
+                            m.class_proto,
+                            m.is_ctor,
+                            m.shape(),
+                            m.slot_len(),
+                            m.may_deviate_attrs(),
+                        ),
+                        _ => (false, false, crate::shape::DICT, 0, true),
+                    };
+                if is_class_proto {
                     let blocking = attr.accessor || !attr.writable;
                     self.note_class_proto_mutation(idx, (!blocking).then_some(key));
                 }
                 self.note_ctor_name_mutation(idx, key);
+                let is_default_data =
+                    attr.writable && attr.enumerable && attr.configurable && !attr.accessor;
+                if is_default_data && !is_class_proto && !is_ctor {
+                    if let Some(i) = existing_slot {
+                        if !may_dev {
+                            if let HeapObj::Object(m) = self.heap.get_mut(idx) {
+                                m.set_val_at(i, stored);
+                            }
+                            self.heap.bump_version(idx);
+                            if self.ic_obj_ok(idx) {
+                                self.heap.refresh_mirror(idx);
+                            }
+                            return Ok(());
+                        }
+                    } else if before_shape != crate::shape::DICT && Self::field_key_appends(key) {
+                        if self.try_append_data_cached(idx, before_shape, old_len, key, stored) {
+                            return Ok(());
+                        }
+                    }
+                }
                 if let HeapObj::Object(m) = self.heap.get_mut(idx) {
                     m.define(key, stored, attr);
                 }
@@ -936,10 +1006,28 @@ impl<'p> Vm<'p> {
                     "bind" => self.fn_props_has_bind = 1,
                     _ => {}
                 }
-                self.fn_props
-                    .entry(idx)
-                    .or_insert_with(ObjMap::new_side_table)
-                    .define(key, stored, attr);
+                if let Some(m) = self.fn_props.get_mut(&idx) {
+                    m.define(key, stored, attr);
+                } else if matches!(key, "name" | "length") {
+                    use std::sync::OnceLock;
+                    static NAME_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
+                    static LEN_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
+                    let plan = if key == "name" {
+                        NAME_PLAN.get_or_init(|| {
+                            crate::bytecode::StaticKeyPlan::new(vec!["name".into()])
+                        })
+                    } else {
+                        LEN_PLAN.get_or_init(|| {
+                            crate::bytecode::StaticKeyPlan::new(vec!["length".into()])
+                        })
+                    };
+                    let m = ObjMap::side_table_single_planned_with_attr(stored, attr, plan);
+                    self.fn_props.insert(idx, m);
+                } else {
+                    let mut m = ObjMap::new_side_table();
+                    m.define(key, stored, attr);
+                    self.fn_props.insert(idx, m);
+                }
             }
         }
         // Write a defined `lastIndex` VALUE through to the RegExp slot (the

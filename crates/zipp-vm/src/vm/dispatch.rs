@@ -10,27 +10,23 @@ use crate::value::Value;
 pub(crate) const UPVAL_CACHE_PACKED_BIT: u64 = 1u64 << 63;
 pub(crate) const UPVAL_CACHE_VALS_BIT: u64 = 1u64 << 62;
 
-/// Relocation-safe per-frame upvalue cache:
+/// Relocation-safe per-frame upvalue cache (16 bytes on both native and WASM):
 /// - `tag == 0`: uncached
-/// - `tag & UPVAL_CACHE_PACKED_BIT != 0`: `1..=2` inline cell captures packed
-///   into `tag` (`c0 | (c1 << 32)`) — zero memory load on both native and WASM
+/// - `tag & UPVAL_CACHE_PACKED_BIT != 0`: `1..=3` inline cell captures packed
+///   into `tag` (`c0` in low 32 bits, `n` in bits 32..34) and `extra`
+///   (`c1 | (c2 << 32)`) — zero memory load on both native and WASM.
 /// - `tag & UPVAL_CACHE_VALS_BIT != 0`: `1..=3` direct immutable `Value`
 ///   captures stored inline in `HeapObj::Closure::upvalues` (`Upvals::Vals`)
-/// - otherwise: on native `ptr` holds `Upvals::Heap::as_ptr()` and `tag` its
-///   length; on `safe-sandbox` `tag == 1` falls back to `closure_upvalue`.
+/// - otherwise: on native `extra` holds `Upvals::Heap::as_ptr() as u64` and
+///   `tag` its length; on `safe-sandbox` `tag == 1` falls back to `closure_upvalue`.
 #[derive(Clone, Copy)]
 pub(crate) struct UpvalCache {
-    #[cfg(not(feature = "safe-sandbox"))]
-    pub(crate) ptr: *const u32,
     pub(crate) tag: u64,
+    pub(crate) extra: u64,
 }
 
 impl UpvalCache {
-    pub(crate) const EMPTY: Self = Self {
-        #[cfg(not(feature = "safe-sandbox"))]
-        ptr: std::ptr::null(),
-        tag: 0,
-    };
+    pub(crate) const EMPTY: Self = Self { tag: 0, extra: 0 };
 }
 
 /// `ZIPP_INTERPSTATS=1`: which functions the INTERPRETER executes, counted as
@@ -255,6 +251,12 @@ impl<'p> Vm<'p> {
         }
     }
 
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[inline(never)]
+    fn dispatch_body_lite(&mut self, stop_depth: usize) -> Result<Value, Thrown> {
+        self.dispatch_body::<true, false>(stop_depth)
+    }
+
     fn run_loop_body(&mut self, stop_depth: usize) -> Result<Value, Thrown> {
         loop {
             // The main loop is specialized for:
@@ -263,7 +265,7 @@ impl<'p> Vm<'p> {
             // - metered/instrumented (`<false, true>`): per-op `step_hot` check
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             let body = if self.lite_entry_ok() {
-                self.dispatch_body::<true, false>(stop_depth)
+                self.dispatch_body_lite(stop_depth)
             } else if self.dispatch_needs_step_hook() {
                 self.dispatch_body::<false, true>(stop_depth)
             } else {
@@ -1411,6 +1413,16 @@ impl<'p> Vm<'p> {
                             continue;
                         }
                         self.maybe_gc();
+                        // Pure-Rust TypedArray MAC/SAXPY loop superinstruction
+                        // (const-gated on LITE / safe-sandbox so JIT dispatch_body
+                        // pays zero instructions).
+                        #[cfg(not(feature = "meter-only"))]
+                        if (LITE || cfg!(feature = "safe-sandbox")) && self.interp_fuse_ok() {
+                            if let Some(exit_ip) = self.interp_ta_loop_at(func_id, base, target as usize) {
+                                ip = exit_ip;
+                                continue;
+                            }
+                        }
                         // The loop runner's back-edge (`vm/loop_tier.rs`).
                         #[cfg(not(feature = "safe-sandbox"))]
                         if LITE {
@@ -2051,6 +2063,16 @@ impl<'p> Vm<'p> {
                                     }
                                 }
                             }
+                            // Pure-Rust TypedArray MAC/SAXPY loop superinstruction
+                            // (const-gated on LITE / safe-sandbox so JIT dispatch_body
+                            // pays zero instructions).
+                            #[cfg(not(feature = "meter-only"))]
+                            if (LITE || cfg!(feature = "safe-sandbox")) && self.interp_fuse_ok() {
+                                if let Some(exit_ip) = self.interp_ta_loop_at(func_id, base, t) {
+                                    ip = exit_ip;
+                                    continue;
+                                }
+                            }
                             // The loop runner's back-edge (`vm/loop_tier.rs`).
                             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
                             if LITE {
@@ -2070,14 +2092,25 @@ impl<'p> Vm<'p> {
                         let v = self.get(base, cond);
                         let t = self.jump_condition(v);
                         if !t {
+                            let tgt = target as usize;
                             // A taken BACKWARD conditional closes a loop
                             // (`do … while`): the same GC safe point as the
-                            // `Jump` back-edge, or an allocating loop with no
-                            // frame transition never collects.
-                            if (target as usize) < ip {
+                            // `Jump` back-edge, and the loop runner's entry.
+                            if tgt < ip {
                                 self.maybe_gc();
+                                #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                                if LITE {
+                                    ip = self.loop_back_edge(func_id, base, tgt, icode);
+                                    if ip >= super::loop_tier::LOOP_THROWN {
+                                        if ip == super::loop_tier::LOOP_FRAMES {
+                                            break;
+                                        }
+                                        return Err(self.loop_thrown());
+                                    }
+                                    continue;
+                                }
                             }
-                            ip = target as usize;
+                            ip = tgt;
                         } else {
                             ip += 1;
                         }
@@ -2086,12 +2119,24 @@ impl<'p> Vm<'p> {
                         let v = self.get(base, cond);
                         let t = self.jump_condition(v);
                         if t {
+                            let tgt = target as usize;
                             // See `JumpIfFalse`: a backward taken branch is a
                             // loop back-edge.
-                            if (target as usize) < ip {
+                            if tgt < ip {
                                 self.maybe_gc();
+                                #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                                if LITE {
+                                    ip = self.loop_back_edge(func_id, base, tgt, icode);
+                                    if ip >= super::loop_tier::LOOP_THROWN {
+                                        if ip == super::loop_tier::LOOP_FRAMES {
+                                            break;
+                                        }
+                                        return Err(self.loop_thrown());
+                                    }
+                                    continue;
+                                }
                             }
-                            ip = target as usize;
+                            ip = tgt;
                         } else {
                             ip += 1;
                         }
@@ -2355,12 +2400,16 @@ impl<'p> Vm<'p> {
                         ip += 1;
                     }
                     Instr::NewObject { dst, hint } => {
-                        let v = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(
-                            ObjMap::with_capacity(hint as usize),
-                        ))));
+                        let idx = match hint {
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            0 => self.heap.alloc_ctor_object(0, None),
+                            n => self.heap.alloc(HeapObj::Object(Box::new(
+                                ObjMap::with_capacity(n as usize),
+                            ))),
+                        };
                         // OrdinaryObjectCreate uses the CURRENT realm's %Object.prototype%.
-                        self.realm_born(v.heap_index(), self.obj_proto);
-                        self.set(base, dst, v);
+                        self.realm_born(idx, self.obj_proto);
+                        self.set(base, dst, Value::heap(idx));
                         ip += 1;
                     }
                     Instr::NewPlannedObject { dst, plan } => {
@@ -2530,18 +2579,18 @@ impl<'p> Vm<'p> {
                         let o = self.get(base, obj);
                         let k = self.get(base, key);
                         let v = self.get(base, val);
-                        if o.is_heap() && v.is_number() {
-                            let ta_idx = o.heap_index();
-                            if let HeapObj::TypedArray {
-                                buffer,
-                                kind,
-                                byte_offset,
-                                length,
-                            } = self.heap.get(ta_idx)
-                            {
-                                if !native::TA_KINDS[*kind as usize].2
+                        if o.is_heap() {
+                            let idx = o.heap_index();
+                            match self.heap.get(idx) {
+                                HeapObj::TypedArray {
+                                    buffer,
+                                    kind,
+                                    byte_offset,
+                                    length,
+                                } if v.is_number()
+                                    && !native::TA_KINDS[*kind as usize].2
                                     && (self.immutable_buffers.is_empty()
-                                        || !self.immutable_buffers.contains(buffer))
+                                        || !self.immutable_buffers.contains(buffer)) =>
                                 {
                                     if let Some(i) = array_index(k) {
                                         // No store barrier: `v` is a number,
@@ -2550,7 +2599,7 @@ impl<'p> Vm<'p> {
                                         // heap value), and the call was 3% of
                                         // a typed-array store loop.
                                         let view = crate::vm::typedarray::TaInterpNumericView::from_matched_non_bigint(
-                                            ta_idx,
+                                            idx,
                                             *buffer,
                                             *kind,
                                             *byte_offset,
@@ -2562,6 +2611,30 @@ impl<'p> Vm<'p> {
                                         }
                                     }
                                 }
+                                HeapObj::Array(_) => {
+                                    if k.is_int() {
+                                        let ki = k.as_int();
+                                        if ki >= 0
+                                            && (self.arr_props.is_empty()
+                                                || !self.arr_props.contains_key(&idx))
+                                            && (self.arguments_objs.is_empty()
+                                                || !self.arguments_objs.contains_key(&idx))
+                                        {
+                                            if v.is_heap() {
+                                                self.store_barrier_v(
+                                                    crate::heap::gcoracle::SET_INDEX,
+                                                    o,
+                                                    v,
+                                                );
+                                            }
+                                            if self.heap.array_overwrite_present(idx, ki as usize, v) {
+                                                ip += 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         let strict = self.func(func_id as usize).is_strict;
@@ -3615,10 +3688,80 @@ impl<'p> Vm<'p> {
         TailLean::Next
     }
 
+    /// Reuse the top runner-pushed frame in place for a plain-function
+    /// `TailCall` in `loop_tier` (`h_tail_call`). Returns `false` without
+    /// modifying VM state when the tail call cannot take the lean reuse path.
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    pub(super) fn tail_reuse_for_loop(
+        &mut self,
+        base: usize,
+        fid: u32,
+        closure: u32,
+        desc: u32,
+        callee_v: Value,
+        arg_base: u16,
+        argc: u16,
+    ) -> bool {
+        if desc & (LEAN_DESC_OK | LEAN_DESC_ARROW) == 0 {
+            return false;
+        }
+        let top = self.frames.len() - 1;
+        if self.frames[top].construct_this || self.frames[top].handlers.capacity() != 0 {
+            return false;
+        }
+        let this_val = if desc & LEAN_DESC_OK != 0 {
+            if desc & LEAN_DESC_SLOPPY != 0 && self.global_this != 0 {
+                Value::heap(self.callee_this_global(callee_v))
+            } else {
+                Value::UNDEFINED
+            }
+        } else if desc & LEAN_DESC_ARROW != 0 && closure != NO_CLOSURE {
+            self.arrow_closure_this(closure, Value::UNDEFINED)
+        } else {
+            return false;
+        };
+        let callee_regs = (desc & 0xFFFF) as usize;
+        let n = (argc as usize).min(((desc >> 16) & 0xFF) as usize);
+        if self.tail_reuse_streak >= MAX_TAIL_REUSE_STREAK
+            || !self.regs_fit_now(base + callee_regs)
+            || !lean_calls_enabled()
+            || !self.regs.reopen_window(base, callee_regs, this_val, base + arg_base as usize, n)
+        {
+            return false;
+        }
+        self.tail_reuse_streak += 1;
+        let fr = &mut self.frames[top];
+        fr.func = fid;
+        fr.closure = closure;
+        fr.ip = 0;
+        fr.callee = callee_v;
+        fr.new_target = Value::UNDEFINED;
+        fr.eval_scope = u32::MAX;
+        fr.super_done = false;
+        fr.args_obj = u32::MAX;
+        fr.arg_win = u32::MAX;
+        fr.argc = 0;
+        fr.is_eval = false;
+        true
+    }
+
+    /// Cached [`Self::lean_call_desc`] via `frame_descs`, stripping lean flags
+    /// for generators and async functions. Available on both native and
+    /// `safe-sandbox` (WASM) so megamorphic call ICs avoid re-reading
+    /// `FuncProto` on every call.
+    #[cfg(not(feature = "meter-only"))]
+    #[inline(always)]
+    pub(crate) fn frame_desc_cached(&mut self, fid: u32) -> u32 {
+        match self.frame_descs.get(fid as usize) {
+            Some(&d) if d != 0 => d,
+            _ => self.frame_desc_fill(fid),
+        }
+    }
+
     /// Function `fid`'s entry in `frame_descs`, first asked: its
     /// [`Self::lean_call_desc`], with neither lean flag for a generator or an
     /// async function, whose call does not run its body in a frame.
-    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[cfg(not(feature = "meter-only"))]
     #[cold]
     #[inline(never)]
     fn frame_desc_fill(&mut self, fid: u32) -> u32 {
@@ -3961,6 +4104,20 @@ impl<'p> Vm<'p> {
             // B191's baseline tables hold only heap Values, so a real entry is
             // never 0; an absent one (pre-boot, a stripped prototype) is.
             push_intrinsic_bits: self.arr_proto_baseline.get("push").copied().unwrap_or(0),
+            pop_intrinsic_bits: self.arr_proto_baseline.get("pop").copied().unwrap_or(0),
+            at_intrinsic_bits: self.arr_proto_baseline.get("at").copied().unwrap_or(0),
+            arr_includes_intrinsic_bits: self.arr_proto_baseline.get("includes").copied().unwrap_or(0),
+            arr_index_of_intrinsic_bits: self.arr_proto_baseline.get("indexOf").copied().unwrap_or(0),
+            arr_iter_witness: {
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    self.array_iter_witness_snap()
+                }
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    None
+                }
+            },
             coll_boot_bits: self.coll_boot_bits(),
             coll_lookup_direct: crate::vm::helpers_misc::jit_coll_lookup_direct as *const () as usize,
             coll_mutate_direct: crate::vm::helpers_misc::jit_coll_mutate_direct as *const () as usize,
@@ -4790,12 +4947,12 @@ impl<'p> Vm<'p> {
     pub(crate) fn static_fn_exec(
         &mut self,
         op: crate::bytecode::StaticFn,
-        args: Vec<Value>,
+        args: &[Value],
     ) -> Result<Value, Thrown> {
         use crate::bytecode::StaticFn as S;
         let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         Ok(match op {
-            S::ArrayOf => Value::heap(self.heap.alloc(HeapObj::Array(args))),
+            S::ArrayOf => Value::heap(self.heap.alloc(HeapObj::Array(args.to_vec()))),
             S::NumberIsInteger => Value::bool(num_is_integer(a0)),
             S::NumberIsNaN => Value::bool(a0.is_double() && a0.as_f64().is_nan()),
             S::NumberIsFinite => Value::bool(num_is_finite(a0)),
@@ -4804,10 +4961,10 @@ impl<'p> Vm<'p> {
                 // ToUint16(ToNumber(v)) per arg, in argument order;
                 // adjacent (high, low) surrogate halves combine into
                 // the astral scalar — see `string_from_char_codes`.
-                self.string_from_char_codes_val(&args)?
+                self.string_from_char_codes_val(args)?
             }
-            S::StringFromCodePoint => self.string_from_code_points_val(&args)?,
-            S::ObjectAssign => self.object_assign(&args)?,
+            S::StringFromCodePoint => self.string_from_code_points_val(args)?,
+            S::ObjectAssign => self.object_assign(args)?,
             S::ObjectFromEntries => self.object_from_entries(a0)?,
             S::PromiseResolve => {
                 // Promise.resolve(p) of an existing Promise is identity
@@ -4867,11 +5024,32 @@ impl<'p> Vm<'p> {
                             .into(),
                     ));
                 }
-                let key = self.to_property_key(
-                    args.get(1).copied().unwrap_or(Value::UNDEFINED),
-                )?;
+                let k_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let desc = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-                self.object_define_property(a0, &key, desc)?;
+                // Avoid String heap allocation when the property key is already
+                // a short flat UTF-8 string (e.g. esbuild `__defNormalProp`).
+                let mut stack_key = [0u8; 64];
+                let stack_len = if k_val.is_heap() {
+                    match self.heap.get(k_val.heap_index()) {
+                        HeapObj::Str(js)
+                            if js.as_bytes().len() <= stack_key.len()
+                                && !js.as_bytes().starts_with(b"@@") =>
+                        {
+                            let b = js.as_bytes();
+                            stack_key[..b.len()].copy_from_slice(b);
+                            Some(b.len())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(key) = stack_len.and_then(|n| std::str::from_utf8(&stack_key[..n]).ok()) {
+                    self.object_define_property(a0, key, desc)?;
+                } else {
+                    let key = self.to_property_key(k_val)?;
+                    self.object_define_property(a0, &key, desc)?;
+                }
                 a0
             }
             S::ObjectDefineProperties => {
@@ -5451,6 +5629,20 @@ impl<'p> Vm<'p> {
             // replaced @@iterator (own, subclass, patched
             // prototype) or a patched `next` spreads through the
             // protocol with the method already read.
+            // Direct zero-wrapper drain for `[...str.matchAll(re)]`.
+            if !self.regexp_string_iters.is_empty() {
+                if let Some(res) = self.regexp_string_iter_drain_to_vec(vv) {
+                    let elems = res?;
+                    if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {
+                        if dst_items.is_empty() {
+                            *dst_items = elems;
+                        } else {
+                            dst_items.extend(elems);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             if vv.is_heap() && !self.builtin_iter_fast(vv, false) {
                 let m = self.get_prop(vv, "@@iterator")?;
                 if !self.builtin_iter_pristine(vv, m, false) {
@@ -5505,24 +5697,36 @@ impl<'p> Vm<'p> {
             let mut map_pairs: Option<Vec<(Value, Value)>> = None;
             let mut array_src: Option<u32> = None;
             if vv.is_heap() {
-                match self.heap.get(vv.heap_index()) {
-                    // Deferred like the cases below: a hole in the
-                    // source resolves through the prototype chain,
-                    // which can run a getter, so it must not happen
-                    // under this borrow.
-                    HeapObj::Array(_) => array_src = Some(vv.heap_index()),
-                    HeapObj::Set(items) => {
-                        // Skip tombstoned (deleted) slots.
-                        let elems: Vec<Value> = items
-                            .iter()
-                            .copied()
-                            .filter(|v| !v.is_hole())
-                            .collect();
-                        if let HeapObj::Array(d) = self.heap.get_mut(aidx) {
-                            if d.is_empty() {
-                                *d = elems;
-                            } else {
-                                d.extend(elems);
+                let sidx = vv.heap_index();
+                match self.heap.get(sidx) {
+                    // Direct zero-temp-Vec bulk copy for dense hole-free arrays.
+                    HeapObj::Array(_) => {
+                        if sidx != aidx
+                            && !self.array_elements_overlaid(sidx)
+                            && (self.array_js_len.is_empty() || !self.array_js_len.has(sidx))
+                            && (self.arguments_objs.is_empty() || !self.arguments_objs.has(sidx))
+                            && self.heap.array_extend_from_array(aidx, sidx)
+                        {
+                            return Ok(());
+                        }
+                        array_src = Some(sidx);
+                    }
+                    HeapObj::Set(_) => {
+                        if self.heap.array_extend_from_set(aidx, sidx) {
+                            return Ok(());
+                        }
+                        if let HeapObj::Set(items) = self.heap.get(sidx) {
+                            let elems: Vec<Value> = items
+                                .iter()
+                                .copied()
+                                .filter(|v| !v.is_hole())
+                                .collect();
+                            if let HeapObj::Array(d) = self.heap.get_mut(aidx) {
+                                if d.is_empty() {
+                                    *d = elems;
+                                } else {
+                                    d.extend(elems);
+                                }
                             }
                         }
                     }
@@ -5617,11 +5821,13 @@ impl<'p> Vm<'p> {
     ) -> Option<Value> {
         let tag = cache.tag;
         if tag & UPVAL_CACHE_PACKED_BIT != 0 {
-            let cell = if idx == 0 {
-                tag as u32
-            } else {
-                debug_assert_eq!(idx, 1);
-                ((tag >> 32) & 0x7FFF_FFFF) as u32
+            let cell = match idx {
+                0 => tag as u32,
+                1 => cache.extra as u32,
+                _ => {
+                    debug_assert_eq!(idx, 2);
+                    (cache.extra >> 32) as u32
+                }
             };
             let v = self.heap.cell_get(cell);
             return (!v.is_uninitialized()).then_some(v);
@@ -5630,10 +5836,10 @@ impl<'p> Vm<'p> {
             return Some(self.closure_upvalue_val(closure, idx));
         }
         #[cfg(not(feature = "safe-sandbox"))]
-        if !cache.ptr.is_null() {
+        if cache.extra != 0 {
             let i = idx as usize;
             assert!(i < tag as usize, "upvalue index out of range");
-            let cell = unsafe { *cache.ptr.add(i) };
+            let cell = unsafe { *(cache.extra as usize as *const u32).add(i) };
             let v = self.heap.cell_get(cell);
             return (!v.is_uninitialized()).then_some(v);
         }
@@ -5645,7 +5851,6 @@ impl<'p> Vm<'p> {
         self.closure_upval_get_fill(cache, closure, idx)
     }
 
-    #[cold]
     #[inline(never)]
     fn closure_upval_get_fill(
         &self,
@@ -5668,9 +5873,9 @@ impl<'p> Vm<'p> {
     }
 
     /// Relocation-safe per-frame upvalue cache:
-    /// - `1..=2` inline captures pack directly into `tag` with bit 63 set
-    ///   (`c0 | (c1 << 32)`), giving zero-load reads on both native AND WASM.
-    /// - `>= 3` heap captures cache `(Vec::as_ptr(), len)` on native (never
+    /// - `1..=3` inline captures pack directly into `tag` (`c0`) and `extra`
+    ///   (`c1 | (c2 << 32)`), giving zero-load reads on both native AND WASM.
+    /// - `>= 4` heap captures cache `(Vec::as_ptr(), len)` on native (never
     ///   invalidated by `Heap::objs` growth) or fall back to `closure_upvalue`
     ///   on `safe-sandbox` (100% safe Rust).
     #[inline(always)]
@@ -5682,21 +5887,23 @@ impl<'p> Vm<'p> {
     ) -> u32 {
         let tag = cache.tag;
         if tag & UPVAL_CACHE_PACKED_BIT != 0 {
-            return if idx == 0 {
-                tag as u32
-            } else {
-                debug_assert_eq!(idx, 1);
-                ((tag >> 32) & 0x7FFF_FFFF) as u32
+            return match idx {
+                0 => tag as u32,
+                1 => cache.extra as u32,
+                _ => {
+                    debug_assert_eq!(idx, 2);
+                    (cache.extra >> 32) as u32
+                }
             };
         }
         #[cfg(not(feature = "safe-sandbox"))]
-        if !cache.ptr.is_null() {
+        if cache.extra != 0 {
             let i = idx as usize;
             assert!(i < tag as usize, "upvalue index out of range");
-            // SAFETY: `cache.ptr` comes from `Upvals::Heap(Vec<u32>)` on the
+            // SAFETY: `cache.extra` comes from `Upvals::Heap(Vec<u32>)` on the
             // rooted frame closure, whose heap buffer never moves when
             // `Heap::objs` grows, and `i < len`.
-            return unsafe { *cache.ptr.add(i) };
+            return unsafe { *(cache.extra as usize as *const u32).add(i) };
         }
         #[cfg(feature = "safe-sandbox")]
         if tag != 0 {
@@ -5705,7 +5912,6 @@ impl<'p> Vm<'p> {
         self.closure_upvalue_fill(cache, closure, idx)
     }
 
-    #[cold]
     #[inline(never)]
     fn closure_upvalue_fill(&self, cache: &mut UpvalCache, closure: u32, idx: u16) -> u32 {
         match self.heap.get(closure) {
@@ -5715,9 +5921,11 @@ impl<'p> Vm<'p> {
             } => {
                 let n = *len as usize;
                 assert!((idx as usize) < n, "upvalue index out of range");
-                if n == 1 || (n == 2 && slots[1] < 0x8000_0000) {
-                    let c1 = if n == 2 { slots[1] as u64 } else { 0 };
-                    cache.tag = UPVAL_CACHE_PACKED_BIT | (slots[0] as u64) | (c1 << 32);
+                if n >= 1 && n <= crate::heap::INLINE_UPVALS_CAP {
+                    let c1 = if n >= 2 { slots[1] as u64 } else { 0 };
+                    let c2 = if n >= 3 { slots[2] as u64 } else { 0 };
+                    cache.extra = c1 | (c2 << 32);
+                    cache.tag = UPVAL_CACHE_PACKED_BIT | ((n as u64) << 32) | (slots[0] as u64);
                 } else {
                     #[cfg(feature = "safe-sandbox")]
                     {
@@ -5732,7 +5940,7 @@ impl<'p> Vm<'p> {
             } => {
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
-                    cache.ptr = v.as_ptr();
+                    cache.extra = v.as_ptr() as usize as u64;
                     cache.tag = v.len() as u64;
                 }
                 #[cfg(feature = "safe-sandbox")]
@@ -6624,7 +6832,9 @@ impl<'p> Vm<'p> {
         callee_val: Value,
     ) -> Result<(), Thrown> {
         let new_base = self.regs.len();
-        let lean = desc & LEAN_DESC_OK != 0
+        let is_plain = desc & LEAN_DESC_OK != 0;
+        let is_arrow = !is_plain && desc & LEAN_DESC_ARROW != 0 && closure != NO_CLOSURE;
+        let lean = (is_plain || is_arrow)
             && self.frames.len() < MAX_FRAMES
             && self.regs_fit_now(new_base + (desc & 0xFFFF) as usize)
             && lean_calls_enabled();
@@ -6644,7 +6854,12 @@ impl<'p> Vm<'p> {
                 callee_val,
             );
         }
-        self.lean_desc_push(func_id, closure, desc, recv, new_base, caller_base, arg_base, argc, dst, caller_ip_next, callee_val);
+        let this_val = if is_arrow {
+            self.arrow_closure_this(closure, Value::UNDEFINED)
+        } else {
+            recv
+        };
+        self.lean_desc_push(func_id, closure, desc, this_val, new_base, caller_base, arg_base, argc, dst, caller_ip_next, callee_val);
         Ok(())
     }
 
@@ -6777,6 +6992,9 @@ impl<'p> Vm<'p> {
         }
         let this_val = match recv {
             Some(recv) if desc & LEAN_DESC_OK != 0 => recv,
+            Some(_) if desc & LEAN_DESC_ARROW != 0 && closure != NO_CLOSURE => {
+                self.arrow_closure_this(closure, Value::UNDEFINED)
+            }
             Some(_) => return false,
             None if desc & LEAN_DESC_OK != 0 => {
                 if desc & LEAN_DESC_SLOPPY != 0 && self.global_this != 0 {

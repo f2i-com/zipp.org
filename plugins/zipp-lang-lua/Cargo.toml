@@ -1,0 +1,12 @@
+[package]
+name = "zipp-lang-lua"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lua language plugin for ZIPP — compiles Lua directly to ZIPP bytecode and runs on the core VM + native JIT with zero VM duplication."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }

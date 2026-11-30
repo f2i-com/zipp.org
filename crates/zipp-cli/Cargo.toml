@@ -3,64 +3,33 @@ name = "zipp-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "zipp command-line interface: `zipp js <file.js>`"
+description = "Ultra-lean ZIPP command-line runtime with dynamic language plugin loading."
 
 [[bin]]
 name = "zipp"
 path = "src/main.rs"
 
 [dependencies]
-# The ordinary JIT CLI is the maximum-throughput profile for trusted scripts.
-# Untrusted code belongs in the separately resolved zipp-sandbox workspace,
-# which enables mimalloc/secure and excludes unsafe/JIT engine features. Keep an
-# opt-in hardened allocator here for deployments that accept its measured cost.
 mimalloc = { version = "0.1.52", default-features = false }
-# mimalloc's own plain entries (`mi_malloc` and kin), for requests aligned to
-# 8 or less: see `ReportingAlloc` in main.rs. The crate `mimalloc` already
-# depends on this one; naming it adds no code and no second copy.
 libmimalloc-sys = { version = "0.1.49", default-features = false }
-serde_json = "1.0"
-# The CLI's explicit `sandbox` command uses the VM's instruction/heap meter.
-# Ordinary `zipp js` does not attach a recorder, preserving its semantics, and
-# runs a copy of the interpreter loop with no step hook in it: the feature
-# costs it that third copy in the binary, and a test per run of the loop.
-zipp-vm = { path = "../zipp-vm", features = ["instrument"] }
-# Native GPU execution of a Python program's torch.compile / zipp_gpu graphs
-# (feature `gpu`): gpu-lab's runtime over wgpu. Only this trusted CLI links
-# it; zipp-sandbox and zipp-wasm are separate workspaces and never do.
-zipp-gpu = { path = "../zipp-gpu", optional = true }
+# Core lean ECMAScript VM + JIT + C-ABI plugin host.
+# Deliberately excludes `instrument` (avoids compiling a 3rd monomorphized copy
+# of the 7,376-line dispatch loop into the core binary), Python, PHP, Rust,
+# TypeScript, Node polyfills, WebAssembly (`wasmi`), and GPU (`wgpu`).
+zipp-vm = { path = "../zipp-vm" }
+zipp-plugin-api = { path = "../zipp-plugin-api" }
 
 [features]
-# The experimental Python-subset frontend (`zipp py file.py`, `zipp run`,
-# `--lang=python`). Default-on for the CLI only; `--no-default-features`
-# yields the JavaScript-only binary.
-default = ["python", "php", "rust", "gpu"]
-python = ["zipp-vm/python"]
-php = ["zipp-vm/php"]
-rust = ["zipp-vm/rust", "zipp-vm/rust-argon2"]
-# Optional built-in C SQLite fallback for `zipp rs` apps when no external
-# sandboxed SQL host plugin (`app.sql.*`) is attached. Off by default.
-rust-sqlite = ["rust", "zipp-vm/rust-sqlite"]
-# Run `zipp py` graphs on a hardware GPU (Vulkan, Direct3D 12 or Metal,
-# loaded at run time) when one is present, synchronously, exactly where the
-# CPU evaluator would have run them; the CPU evaluator otherwise.
-gpu = ["python", "dep:zipp-gpu", "zipp-vm/python-native-gpu"]
-python-js-interop = ["python", "zipp-vm/python-js-interop"]
-# WebAssembly compiled to machine code by Wasmtime when the JIT is on; wasmi
-# still runs it with the JIT off (`ZIPP_NOJIT=1`, the sandbox's child) or
-# `ZIPP_WASM_INTERP=1`. The 64-bit release CLIs build with it
-# (release-build.yml); Wasmtime does not compile for 32-bit hosts.
-wasm-jit = ["zipp-vm/wasm-jit"]
+default = []
+# Optional static bundling features (for all-in-one single-file builds when desired).
+static-typescript = ["zipp-vm/typescript"]
+static-python = ["zipp-vm/python"]
+static-php = ["zipp-vm/php"]
+static-rust = ["zipp-vm/rust"]
+static-node = ["zipp-vm/node"]
+static-webassembly = ["zipp-vm/webassembly"]
+dev-switches = ["zipp-vm/dev-switches"]
 secure-allocator = ["mimalloc/secure"]
-regex-linear = ["zipp-vm/regex-linear"]
-# `ZIPP_CENSUS=1` (stderr) or `ZIPP_CENSUS=<file>`: the storage census of a
-# run as JSON. Diagnostics only.
-census = ["zipp-vm/census"]
 
 [build-dependencies]
-sha2 = "0.11.0"
-
-[dev-dependencies]
-# `tests/build_source_identity.rs` includes the build-script helper directly so
-# the provenance framing and fail-closed behavior are exercised by `cargo test`.
 sha2 = "0.11.0"

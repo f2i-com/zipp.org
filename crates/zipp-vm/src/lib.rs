@@ -39,25 +39,70 @@ compile_error!("ZIPP Lite omits PHP; build the php variant separately");
 #[cfg(all(feature = "wasm-lite", feature = "rust"))]
 compile_error!("ZIPP Lite omits Rust; build the rust variant separately");
 
-/// Rust's bare WASM target has no process environment. Lite resolves native
-/// benchmark switches to their existing absent-variable defaults, removing
-/// cached checks and unreachable alternatives. (An earlier full-build attempt
-/// did not consistently preserve throughput; since `env_var_os` and
-/// `EnvSwitchCell` fold every switch in both modules anyway, which measured
-/// neutral on the steady WASM harness, 2026-11-07 geomean 1.001 / 0.987,
-/// this is now a shortcut, not a difference.) Native and WASI targets retain
-/// the original environment-controlled paths.
-pub(crate) const WASM_STATIC_SWITCHES: bool = cfg!(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    feature = "wasm-lite"
+/// Whether internal historical A/B switches (`ZIPP_NO_*`) fold to their
+/// production defaults at compile time. Always true on `wasm32`, and true on
+/// native unless the opt-in `dev-switches` Cargo feature is enabled — letting
+/// LLVM eliminate hundreds of dead legacy fallback paths and atomic loads.
+pub(crate) const WASM_STATIC_SWITCHES: bool = cfg!(any(
+    not(feature = "dev-switches"),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "wasm-lite")
 ));
 
-/// `std::env::var_os(name)`, the one way this crate reads its environment. A
-/// browser module (`wasm32-unknown-unknown`) has none, so there the answer is
-/// the constant `None`: through `std` it was a call the optimizer could not
-/// see through, and every diagnostic, statistic and switch behind a read
-/// stayed in the module (a shape verifier, a census, per-op counters).
+/// Compile-time allowlist of user-facing, Test262, and profiling environment
+/// variables that remain readable at runtime even in lean production builds
+/// (`not(feature = "dev-switches")`).
+#[inline(always)]
+const fn is_prod_runtime_env(name: &str) -> bool {
+    const fn eq(a: &str, b: &str) -> bool {
+        let a = a.as_bytes();
+        let b = b.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    eq(name, "ZIPP_NOJIT")
+        || eq(name, "ZIPP_NO_RX_JIT")
+        || eq(name, "ZIPP_NO_NURSERY")
+        || eq(name, "ZIPP_NO_NODE")
+        || eq(name, "ZIPP_GC_STRESS")
+        || eq(name, "ZIPP_CAN_BLOCK")
+        || eq(name, "ZIPP_REPORT_UNHANDLED")
+        || eq(name, "ZIPP_PROF")
+        || eq(name, "ZIPP_PROF_PC")
+        || eq(name, "ZIPP_PROF_PC_CODE")
+        || eq(name, "ZIPP_PROF_PC_LINES")
+        || eq(name, "ZIPP_GCSTATS")
+        || eq(name, "ZIPP_INTERPSTATS")
+        || eq(name, "ZIPP_SHAPESTATS")
+        || eq(name, "ZIPP_BUILTINSTATS")
+        || eq(name, "ZIPP_JITLOG")
+        || eq(name, "ZIPP_JIT_THRESHOLD")
+        || eq(name, "ZIPP_JIT_LARGE")
+        || eq(name, "ZIPP_PY_JIT")
+        || eq(name, "ZIPP_PY_PROF")
+        || eq(name, "ZIPP_PHP_JIT_RUNTIME")
+        || eq(name, "ZIPP_RS_JIT_RUNTIME")
+        || eq(name, "ZIPP_WASM_INTERP")
+        || eq(name, "ZIPP_CACHE_DIR")
+        || eq(name, "ZIPP_NURSERY_YOUNG_BUDGET")
+        || eq(name, "ZIPP_NURSERY_MAX_MINORS")
+        || eq(name, "ZIPP_NURSERY_VERIFY")
+        || eq(name, "ZIPP_PERF_MAP")
+        || eq(name, "ZIPP_CENSUS")
+}
+
+/// `std::env::var_os(name)`, the one way this crate reads its environment.
+/// On `wasm32` this always folds to `None`; in lean native builds
+/// (`not(feature = "dev-switches")`), any internal A/B latch outside
+/// [`is_prod_runtime_env`] also folds to `None` at compile time.
 #[inline(always)]
 pub(crate) fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -67,6 +112,9 @@ pub(crate) fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
+        if !cfg!(feature = "dev-switches") && !is_prod_runtime_env(name) {
+            return None;
+        }
         std::env::var_os(name)
     }
 }
@@ -130,6 +178,9 @@ macro_rules! env_off_switch {
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
+                if !cfg!(feature = "dev-switches") && !crate::is_prod_runtime_env($var) {
+                    return true;
+                }
                 use std::sync::atomic::Ordering;
                 static STATE: crate::EnvSwitchCell = crate::EnvSwitchCell::new(0);
                 match STATE.load(Ordering::Relaxed) {
@@ -158,6 +209,9 @@ macro_rules! env_on_switch {
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
+                if !cfg!(feature = "dev-switches") && !crate::is_prod_runtime_env($var) {
+                    return false;
+                }
                 use std::sync::atomic::Ordering;
                 static STATE: crate::EnvSwitchCell = crate::EnvSwitchCell::new(0);
                 match STATE.load(Ordering::Relaxed) {
@@ -223,6 +277,26 @@ mod compile;
 pub mod embed;
 /// The languages, and which one's frontend compiles a source.
 pub mod lang;
+#[cfg(feature = "plugin-host")]
+pub use crate::vm::plugin_host;
+
+/// Public ZIPP Bytecode (ZBC) binary codec and execution helpers for modular plugins.
+#[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+pub mod zbc {
+    pub fn encode_js_source(src: &str, is_module: bool) -> Result<Vec<u8>, String> {
+        let prog = crate::compile_only(src, is_module)?;
+        crate::bytecode_codec::encode(&prog, None)
+            .ok_or_else(|| "ZBC encode failed".to_owned())
+    }
+
+    pub fn run_zbc_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
+        let prog = crate::bytecode_codec::decode(bytes, None)?;
+        let mut state = crate::embed::ScriptState::from_program(prog);
+        state.run_init()?;
+        Ok(state.take_output())
+    }
+}
+
 /// The earlier name of [`lang`], kept for embedders.
 pub use lang as frontend;
 /// Python packages a host adds at run time (the torch package of the

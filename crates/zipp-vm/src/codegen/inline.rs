@@ -496,6 +496,7 @@ fn emit_leaf_fallback_native(
 /// writes every reg it reads — see `callee_leaf_ok`: a leaf reads only its params
 /// (copied above), globals, and its own freshly-computed regs).
 #[allow(clippy::too_many_arguments)]
+#[cold]
 pub(crate) fn emit_inline_leaf_call(
     ops: &mut crate::codegen::X64Asm,
     call_ip: usize,

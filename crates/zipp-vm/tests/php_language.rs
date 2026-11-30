@@ -972,6 +972,442 @@ echo $rc->getShortName(), '|', implode(',', $pairs), '|', $dt->format('Y-m-d'), 
 }
 
 #[test]
+fn semantics_coalesce_globals_and_datetime_v_parity() {
+    check_case_min_php(
+        "coalesce_globals_datetime_v",
+        r#"<?php
+// 1. Null-coalescing (`fn() ?? fallback` and `??=`) evaluates left-hand side ONCE
+$calls = 0;
+function getVal(?string $ret): ?string {
+    global $calls;
+    $calls++;
+    return $ret;
+}
+$r1 = getVal('ok') ?? 'fallback';
+$c1 = $calls;
+$r2 = getVal(null) ?? 'fallback';
+$c2 = $calls;
+$r3 = getVal('') ?? 'fallback';
+$c3 = $calls;
+$r4 = getVal('0') ?? 'fallback';
+$c4 = $calls;
+
+$kCalls = 0;
+function nextKey(): string {
+    global $kCalls;
+    $kCalls++;
+    return 'hit';
+}
+$arr = ['hit' => 'found'];
+$r5 = $arr[nextKey()] ?? 'miss';
+$kc1 = $kCalls;
+$arr2 = [];
+$r6 = $arr2[nextKey()] ??= 'assigned';
+$kc2 = $kCalls;
+$r7 = $arr2[nextKey()] ??= 'ignored';
+$kc3 = $kCalls;
+echo "$r1:$c1|$r2:$c2|$r3:$c3|$r4:$c4|$r5:$kc1|$r6:$kc2|$r7:$kc3\n";
+
+// 2. `$GLOBALS['key'] = $val` persists across functions, nested writes, isset, unset, global alias
+$topVar = 'init';
+function mutateGlobals(): void {
+    $GLOBALS['topVar'] = 'updated';
+    $GLOBALS['createdInFn'] = 42;
+    $GLOBALS['nested']['a'] = 'one';
+    $GLOBALS['nested'][] = 'two';
+    $GLOBALS['counter'] = 10;
+    $GLOBALS['counter']++;
+    $GLOBALS['counter'] += 5;
+    $GLOBALS['toDelete'] = 'bye';
+    unset($GLOBALS['toDelete']);
+}
+mutateGlobals();
+function readViaGlobal(): string {
+    global $topVar, $createdInFn;
+    $topVar = 'via_global';
+    return $createdInFn . ':' . ($GLOBALS['topVar'] ?? 'none');
+}
+$gRes = readViaGlobal();
+echo $topVar, '|', $createdInFn, '|', $GLOBALS['nested']['a'], ',', $GLOBALS['nested'][0], '|',
+    $GLOBALS['counter'], '|', (isset($GLOBALS['toDelete']) ? '1' : '0'), '|', $gRes, "\n";
+
+// 3. `DateTimeImmutable::format('v')` & `'u'`, `createFromFormat`, `getLastErrors`, `DateTimeZone::listIdentifiers`
+$d1 = new DateTimeImmutable('2025-06-15 14:30:45.789', new DateTimeZone('UTC'));
+$d2 = new DateTimeImmutable('2025-06-15 14:30:45', new DateTimeZone('UTC'));
+$d3 = DateTimeImmutable::createFromFormat('Y-m-d H:i:s.v', '2025-06-15 14:30:45.042', new DateTimeZone('UTC'));
+$eClean = DateTimeImmutable::getLastErrors();
+$bad = DateTimeImmutable::createFromFormat('Y-m-d', 'not-a-date');
+$eBad = DateTimeImmutable::getLastErrors();
+$roll = DateTimeImmutable::createFromFormat('!Y-m-d', '2025-02-30', new DateTimeZone('UTC'));
+$eRoll = DateTimeImmutable::getLastErrors();
+$tzUtc = DateTimeZone::listIdentifiers(DateTimeZone::UTC);
+$tzAu = DateTimeZone::listIdentifiers(DateTimeZone::AUSTRALIA);
+$tzAll = DateTimeZone::listIdentifiers();
+echo $d1->format('Y-m-d H:i:s.v u'), '|', $d2->format('v'), '|', $d3->format('Y-m-d H:i:s.v'), "\n";
+echo ($eClean === false ? 'clean' : 'dirty'), '|', ($bad === false ? 'false' : 'obj'), '|',
+    (is_array($eBad) && $eBad['error_count'] > 0 ? 'err' : 'noerr'), '|',
+    $roll->format('Y-m-d'), '|',
+    (is_array($eRoll) && $eRoll['warning_count'] > 0 ? 'warn' : 'nowarn'), "\n";
+echo implode(',', $tzUtc), '|', (in_array('Australia/Sydney', $tzAu, true) ? '1' : '0'), '|',
+    (count($tzAll) > 50 ? '1' : '0'), "\n";
+"#,
+        "ok:1|fallback:2|:3|0:4|found:1|assigned:2|assigned:3\nvia_global|42|one,two|16|0|42:via_global\n2025-06-15 14:30:45.789 789000|000|2025-06-15 14:30:45.042\nclean|false|err|2025-03-02|warn\nUTC|1|1\n",
+        80200,
+    );
+}
+
+#[test]
+fn stdlib_new_builtins_unpack_and_math_parity() {
+    check_case_min_php(
+        "new_builtins_and_unpack",
+        r#"<?php
+// Math & float checks
+echo (is_finite(1.5) ? '1' : '0'), (is_finite(INF) ? '1' : '0'), (is_finite(NAN) ? '1' : '0'), '|',
+    (is_infinite(INF) ? '1' : '0'), (is_nan(NAN) ? '1' : '0'), '|',
+    round(deg2rad(180), 6), '|', round(rad2deg(M_PI), 6), "\n";
+
+// checkdate
+echo (checkdate(2, 29, 2024) ? '1' : '0'),
+    (checkdate(2, 29, 2023) ? '1' : '0'),
+    (checkdate(2, 29, 2000) ? '1' : '0'),
+    (checkdate(2, 29, 1900) ? '1' : '0'),
+    (checkdate(12, 31, 2025) ? '1' : '0'),
+    (checkdate(13, 1, 2025) ? '1' : '0'),
+    (checkdate(0, 1, 2025) ? '1' : '0'), "\n";
+
+// strtok (2-arg init + 1-arg continuation + delimiter switch)
+$tok = strtok("  alpha/beta:gamma//delta ", " /");
+$toks = [];
+while ($tok !== false) {
+    $toks[] = $tok;
+    $tok = strtok("/:");
+}
+echo implode(',', $toks), "\n";
+
+// fpassthru
+$fp = fopen('php://memory', 'r+');
+fwrite($fp, 'hello-stream-world');
+fseek($fp, 6);
+ob_start();
+$written = fpassthru($fp);
+$captured = ob_get_clean();
+fclose($fp);
+echo $captured, '|', $written, "\n";
+
+// ini_parse_quantity (PHP 8.2+)
+echo ini_parse_quantity('128M'), ',',
+    ini_parse_quantity('2G'), ',',
+    ini_parse_quantity('512K'), ',',
+    ini_parse_quantity('1024'), ',',
+    ini_parse_quantity('-1'), ',',
+    ini_parse_quantity('0x10K'), ',',
+    ini_parse_quantity('010'), ',',
+    ini_parse_quantity('0b1010'), ',',
+    ini_parse_quantity(' 64m '), "\n";
+
+// unpack & pack (EXIF TIFF binary parsing + named fields + offset + IEEE floats)
+$bin = pack('a4nVvCc', "Exif", 0x0112, 0x00000001, 6, 200, -5);
+$u = unpack('a4hdr/ntag/Vcnt/vorient/Cu8/ci8', $bin);
+echo $u['hdr'], '|', $u['tag'], '|', $u['cnt'], '|', $u['orient'], '|', $u['u8'], '|', $u['i8'], "\n";
+
+$uOff = unpack('vorient', $bin, 10);
+echo $uOff['orient'], "\n";
+
+$uList = unpack('C*', "\x01\x02\x03");
+echo implode(',', array_keys($uList)), '=', implode(',', array_values($uList)), "\n";
+
+$uNamedStar = unpack('C*b', "\x0a\x0b");
+echo implode(',', array_keys($uNamedStar)), '=', implode(',', array_values($uNamedStar)), "\n";
+
+$uStr = unpack('Z6z/A6a/H4hex', "hi\0xxxabc   \xde\xad");
+echo $uStr['z'], '|', $uStr['a'], '|', $uStr['hex'], "\n";
+
+$fltBin = pack('gG', 1.5, -2.25);
+$flt = unpack('gf1/Gf2', $fltBin);
+echo $flt['f1'], '|', $flt['f2'], "\n";
+"#,
+        "100|11|3.141593|180\n1010100\nalpha,beta,gamma,delta \nstream-world|12\n134217728,2147483648,524288,1024,-1,16384,8,10,67108864\nExif|274|1|6|200|-5\n6\n1,2,3=1,2,3\nb1,b2=10,11\nhi|abc|dead\n1.5|-2.25\n",
+        80200,
+    );
+}
+
+#[test]
+fn openssl_encrypt_decrypt_all_modes_parity() {
+    // Byte-for-byte parity with OpenSSL / PHP 8.4 (NIST vectors + CBC/GCM/CTR/ECB + tamper rejection)
+    let src = r#"<?php
+$key32 = str_repeat("\x11", 32);
+$key16 = str_repeat("\x22", 16);
+$iv16  = str_repeat("\x33", 16);
+$iv12  = str_repeat("\x44", 12);
+$msg   = "Hello ZIPP OpenSSL AES-256-GCM & CBC secret payload!";
+
+// 1. AES-256-CBC (base64 default + OPENSSL_RAW_DATA + OPENSSL_ZERO_PADDING)
+$ctCbc = openssl_encrypt($msg, 'aes-256-cbc', $key32, 0, $iv16);
+$ptCbc = openssl_decrypt($ctCbc, 'aes-256-cbc', $key32, 0, $iv16);
+$ctRaw = openssl_encrypt($msg, 'aes-256-cbc', $key32, OPENSSL_RAW_DATA, $iv16);
+$ptRaw = openssl_decrypt($ctRaw, 'aes-256-cbc', $key32, OPENSSL_RAW_DATA, $iv16);
+$ctZp  = openssl_encrypt("0123456789abcdef", 'aes-128-cbc', $key16, OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING, $iv16);
+$ptZp  = openssl_decrypt($ctZp, 'aes-128-cbc', $key16, OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING, $iv16);
+
+// 2. AES-256-GCM with AAD + by-ref &$tag + tamper rejection
+$tag = '';
+$ctGcm = openssl_encrypt($msg, 'aes-256-gcm', $key32, OPENSSL_RAW_DATA, $iv12, $tag, 'header-aad');
+$ptGcm = openssl_decrypt($ctGcm, 'aes-256-gcm', $key32, OPENSSL_RAW_DATA, $iv12, $tag, 'header-aad');
+$badTag = $tag;
+$badTag[0] = chr(ord($badTag[0]) ^ 0xFF);
+$rejTag = openssl_decrypt($ctGcm, 'aes-256-gcm', $key32, OPENSSL_RAW_DATA, $iv12, $badTag, 'header-aad');
+$rejAad = openssl_decrypt($ctGcm, 'aes-256-gcm', $key32, OPENSSL_RAW_DATA, $iv12, $tag, 'wrong-aad');
+
+// 3. AES-128-CTR & AES-128-ECB (NIST FIPS-197 Appendix B test vector: key=0001..0f, pt=0011..ff -> ct=69c4e0d86a7b0430d8cdb78070b4c55a)
+$ctCtr = openssl_encrypt($msg, 'aes-128-ctr', $key16, OPENSSL_RAW_DATA, $iv16);
+$ptCtr = openssl_decrypt($ctCtr, 'aes-128-ctr', $key16, OPENSSL_RAW_DATA, $iv16);
+$nistKey = hex2bin('000102030405060708090a0b0c0d0e0f');
+$nistPt  = hex2bin('00112233445566778899aabbccddeeff');
+$nistCt  = bin2hex(openssl_encrypt($nistPt, 'aes-128-ecb', $nistKey, OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING));
+
+echo ($ptCbc === $msg ? '1' : '0'), ($ptRaw === $msg ? '1' : '0'), ($ptZp === '0123456789abcdef' ? '1' : '0'), '|',
+    strlen($tag), '|', ($ptGcm === $msg ? '1' : '0'), ($rejTag === false ? '1' : '0'), ($rejAad === false ? '1' : '0'), '|',
+    ($ptCtr === $msg ? '1' : '0'), '|', $nistCt, '|',
+    openssl_cipher_iv_length('aes-256-cbc'), ',', openssl_cipher_iv_length('aes-256-gcm'), ',', openssl_cipher_iv_length('aes-128-ecb'), "\n";
+"#;
+    let expected = "111|16|111|1|69c4e0d86a7b0430d8cdb78070b4c55a|16,12,0\n";
+    let got = run_zipp_php(src);
+    assert_eq!(got, expected);
+    // Also verify against real PHP CLI when openssl extension is loaded
+    if let Some(has_ssl) = run_system_php("<?php echo extension_loaded('openssl') ? '1' : '0';") {
+        if has_ssl == "1" {
+            let sys = run_system_php(src).unwrap();
+            assert_eq!(got, sys, "ZIPP OpenSSL diverged from PHP 8.4 OpenSSL");
+        }
+    }
+}
+
+#[test]
+fn fast_int_bitwise_mod_and_inline_array_parity() {
+    check_case(
+        "fast_int_bitwise_mod_inline_arr",
+        r#"<?php
+function bitLoop(int $n): int {
+    $s = 0;
+    for ($i = 0; $i < $n; $i++) {
+        $s += (($i & 15) | (($i >> 1) ^ 3)) + ($i % 7);
+    }
+    return $s;
+}
+function shiftCheck(int $x, int $s): int {
+    return ($x << $s) + (~$x);
+}
+function modCheck(int $a, int $b): int {
+    return $a % $b;
+}
+// Fast path (in i32) AND exact 64-bit bailout (> i32 overflow on << 40 and 64-bit operands)
+echo bitLoop(100), '|', shiftCheck(5, 3), '|', shiftCheck(1, 40), '|', shiftCheck(-10, 2), '|', modCheck(-17, 5), "\n";
+
+// Batched array literals + inlined static-key PhpArray get/isset/coalesce + refs fallback + direct json_encode
+$refVal = 'live';
+$withRef = ['a' => &$refVal, 'n' => null];
+$plain = ['id' => 7, 'nullk' => null, 'str' => 'a/b "c"'];
+$list = ['x', 'y', 'z'];
+$strTarget = "hi";
+echo ($plain['id'] ?? 0), '|', ($plain['nullk'] ?? 9), '|', ($plain['miss'] ?? 8), '|',
+    (isset($plain['id']) ? '1' : '0'), (isset($plain['nullk']) ? '1' : '0'), (isset($plain['miss']) ? '1' : '0'), '|',
+    ($withRef['a'] ?? 'x'), '|', ($withRef['n'] ?? 'y'), '|', $list[1], '|', ($strTarget[1] ?? 'z'), '|',
+    json_encode($plain), '|', json_encode($list), "\n";
+"#,
+        "3114|34|1099511627774|-31|-2\n7|9|8|100|live|y|y|i|{\"id\":7,\"nullk\":null,\"str\":\"a\\/b \\\"c\\\"\"}|[\"x\",\"y\",\"z\"]\n",
+    );
+}
+
+#[test]
+fn fast_int_local_map_coalesce_cow_hoist_and_const_fold_parity() {
+    check_case(
+        "fast_int_local_map_coalesce_cow_hoist",
+        r#"<?php
+function mixedLocalMap(int $n): int {
+    $row = ['id' => 42, 'name' => 'alice', 'bio' => null, 'flag' => true, 'zero' => 0];
+    $acc = 0;
+    for ($i = 0; $i < $n; $i++) {
+        $a = $row['id'] ?? 0;
+        $b = $row['missing'] ?? 7;
+        $c = $row['bio'] ?? 3;
+        $d = isset($row['name']) ? 1 : 0;
+        $e = isset($row['bio']) ? 10 : 2;
+        $f = $row['zero'] ?? 99;
+        $acc += $a + $b + $c + $d + $e + $f;
+    }
+    return $acc;
+}
+
+function cowHoistLoop(): string {
+    $out = [];
+    for ($i = 0; $i < 3; $i++) {
+        $a = ['x', 'y'];
+        $a[] = (string)$i;
+        $nested = ['tags' => ['p', 'q']];
+        $nested['tags'][] = 'r' . $i;
+        $out[] = implode(',', $a) . ':' . implode(',', $nested['tags']);
+    }
+    return implode('|', $out);
+}
+
+echo mixedLocalMap(10), "\n";
+echo cowHoistLoop(), "\n";
+echo OPENSSL_RAW_DATA, ',', JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE, ',', PHP_INT_SIZE, ',', IMG_FLIP_BOTH, "\n";
+"#,
+        "550\nx,y,0:p,q,r0|x,y,1:p,q,r1|x,y,2:p,q,r2\n1,320,8,3\n",
+    );
+
+    // Namespace shadowing MUST NOT be broken by global builtin constant folding!
+    check_case(
+        "const_fold_namespace_shadow",
+        r#"<?php
+namespace CustomNs;
+const OPENSSL_RAW_DATA = 99;
+const JSON_UNESCAPED_SLASHES = 777;
+echo OPENSSL_RAW_DATA, '|', \OPENSSL_RAW_DATA, '|', JSON_UNESCAPED_SLASHES, '|', \JSON_UNESCAPED_SLASHES, "\n";
+"#,
+        "99|1|777|64\n",
+    );
+}
+
+#[test]
+fn foreach_kv_cache_and_cursor_isolation_parity() {
+    check_case(
+        "foreach_kv_cursor_isolation",
+        r#"<?php
+$a = ['first' => 10, 'second' => 20, 'third' => 30];
+reset($a);
+$c0 = key($a) . '=' . current($a);
+next($a);
+$c1 = key($a) . '=' . current($a);
+
+// Warm foreach multiple times (hits `_kv` snapshot cache) without disturbing `_e` cursor!
+$s1 = 0;
+foreach ($a as $k => $v) { $s1 += $v; }
+$s2 = 0;
+foreach ($a as $k => $v) { $s2 += $v; }
+$c2 = key($a) . '=' . current($a);
+next($a);
+$c3 = key($a) . '=' . current($a);
+
+// Mutate array: MUST invalidate `_kv` snapshot cache!
+$a['fourth'] = 40;
+unset($a['second']);
+$keys = [];
+$vals = [];
+foreach ($a as $k => $v) { $keys[] = $k; $vals[] = $v; }
+
+// By-ref foreach mutation: MUST invalidate `_kv` snapshot cache!
+foreach ($a as &$rv) { $rv += 1; }
+unset($rv);
+$afterRef = [];
+foreach ($a as $k => $v) { $afterRef[] = "$k:$v"; }
+
+echo "$c0|$c1|$s1|$s2|$c2|$c3\n";
+echo implode(',', $keys), '|', implode(',', $vals), "\n";
+echo implode(',', $afterRef), "\n";
+"#,
+        "first=10|second=20|60|60|second=20|third=30\nfirst,third,fourth|10,30,40\nfirst:11,third:31,fourth:41\n",
+    );
+}
+
+#[test]
+fn native_fast_paths_edge_cases_parity() {
+    check_case(
+        "native_fast_paths_edge_cases",
+        r#"<?php
+// 1. str_replace: short stack, >256B spill, >8 pairs, count ref, shorter replace array, unmodified
+$cnt = 0;
+$r1 = str_replace(['a', 'b', 'c'], ['X', 'Y'], 'abcabc', $cnt);
+$longSubj = str_repeat('hello {k} ', 35); // > 256B heap path (350B -> 875B)
+$r2 = str_replace('{k}', 'WORLD_LONGER_TOKEN', $longSubj, $cnt2);
+$spillSubj = str_repeat('x{k}', 25); // 100B <= 256B stack path that spills > 256B on replace!
+$r2b = str_replace('{k}', '0123456789ABCDEF', $spillSubj, $cnt2b); // 25 * 17 = 425B
+$keys10 = ['k0','k1','k2','k3','k4','k5','k6','k7','k8','k9'];
+$vals10 = ['0','1','2','3','4','5','6','7','8','9'];
+$r3 = str_replace($keys10, $vals10, 'k0-k5-k9');
+$r4 = str_replace('zzz', 'yyy', 'untouched', $cnt4);
+echo "$r1:$cnt|", strlen($r2), ":$cnt2|", strlen($r2b), ":$cnt2b|$r3|$r4:$cnt4\n";
+
+// 2. json_encode / json_decode: empty/1-byte strings, numeric & duplicate keys, escapes, Unicode, flags
+$obj = json_decode('{"":"empty","a":"b","0":"zero","42":100,"-7":200,"01":"lead","dup":1,"dup":2,"u":"caf\u00e9 \ud83d\ude00"}', true);
+echo $obj[''], '|', $obj['a'], '|', $obj[0], '|', $obj[42], '|', $obj[-7], '|', $obj['01'], '|', $obj['dup'], '|', strlen($obj['u']), '|', json_last_error(), "\n";
+echo json_encode(['a' => 'x/y', 'u' => "caf\xc3\xa9", 'e' => []]), "\n";
+echo json_encode(['a' => 'x/y', 'u' => "caf\xc3\xa9", 'e' => []], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_FORCE_OBJECT), "\n";
+
+// 3. preg_match: anchored prefix hit/miss, optional & named captures, offset, UTF-8 /u
+$m1 = []; $h1 = preg_match('#^/api/v1/items/(\d+)(?:/([a-z]+))?$#', '/api/v1/items/42', $m1);
+$m2 = []; $h2 = preg_match('#^/api/v1/items/(?P<id>\d+)/meta$#', '/api/v1/items/77/meta', $m2);
+$m3 = []; $h3 = preg_match('#^/api/v1/other$#', '/api/v1/items/77/meta', $m3);
+$m4 = []; $h4 = preg_match('/\d+/', 'abc123def456', $m4, 0, 6);
+echo "$h1:", count($m1), ":{$m1[1]}|$h2:{$m2['id']}|$h3:", count($m3), "|$h4:{$m4[0]}\n";
+
+// 4. unpack: repeated, duplicate keys, int keys, A/a/Z/h/H, x/X/@, offset, truncated -> false
+$pkt = pack('a4A4Z4H4vvVV', "Exif", "ab  ", "hi\0x", "dead", 0x0112, 3, 1, 6);
+$u1 = unpack('a4hdr/A4sp/Z4zt/H4hx/vtag/vtype/Vcnt/Vval', $pkt);
+$u2 = unpack('C3b', "\x01\x02\x03\x04", 1);
+$u3 = unpack('Cdup/Cdup', "\x0a\x14");
+$u4 = @unpack('V10too_big', "\x01\x02");
+echo "{$u1['hdr']}|{$u1['sp']}|{$u1['zt']}|{$u1['hx']}|{$u1['tag']}|{$u1['val']}|{$u2['b1']},{$u2['b2']},{$u2['b3']}|{$u3['dup']}|", ($u4 === false ? 'F' : 'T'), "\n";
+"#,
+        "XYXY:6|875:35|425:25|0-5-9|untouched:0\nempty|b|zero|100|200|lead|2|10|0\n{\"a\":\"x\\/y\",\"u\":\"caf\\u00e9\",\"e\":[]}\n{\"a\":\"x/y\",\"u\":\"caf\u{00e9}\",\"e\":{}}\n1:2:42|1:77|0:0|1:456\nExif|ab|hi|dead|274|6|2,3,4|20|F\n",
+    );
+}
+
+#[test]
+fn openssl_hardware_simd_lengths_and_auth_parity() {
+    let src = r#"<?php
+$key16 = str_repeat('A', 16);
+$key24 = str_repeat('B', 24);
+$key32 = str_repeat('K', 32);
+$iv12 = str_repeat('I', 12);
+$iv16 = str_repeat('J', 16);
+
+$ok = 0;
+$lens = [0, 1, 15, 16, 17, 127, 128, 129, 255, 256, 4096];
+foreach ($lens as $len) {
+    // Mix ASCII and full 0..255 binary plaintexts to cover both is_ascii=true and is_ascii=false paths!
+    $pt = '';
+    for ($i = 0; $i < $len; $i++) {
+        $pt .= chr(($len === 129 || $len === 256) ? (($i * 37 + 13) & 255) : (65 + ($i % 26)));
+    }
+    foreach ([['aes-128-gcm', $key16], ['aes-192-gcm', $key24], ['aes-256-gcm', $key32]] as [$c, $k]) {
+        $tag = '';
+        $ct = openssl_encrypt($pt, $c, $k, OPENSSL_RAW_DATA, $iv12, $tag, 'aad-hdr');
+        $dec = openssl_decrypt($ct, $c, $k, OPENSSL_RAW_DATA, $iv12, $tag, 'aad-hdr');
+        if ($dec === $pt && strlen($tag) === 16) $ok++;
+    }
+    foreach ([['aes-128-cbc', $key16], ['aes-256-cbc', $key32], ['aes-256-ctr', $key32], ['aes-256-ecb', $key32]] as [$c, $k]) {
+        $iv = ($c === 'aes-256-ecb') ? '' : $iv16;
+        $ct = openssl_encrypt($pt, $c, $k, OPENSSL_RAW_DATA, $iv);
+        $dec = openssl_decrypt($ct, $c, $k, OPENSSL_RAW_DATA, $iv);
+        if ($dec === $pt) $ok++;
+    }
+}
+// Base64 mode + GCM tamper / wrong AAD rejection + CBC bad padding rejection
+$tag = '';
+$b64 = openssl_encrypt('hello world 4096', 'aes-256-gcm', $key32, 0, $iv12, $tag, 'aad');
+$b64ok = openssl_decrypt($b64, 'aes-256-gcm', $key32, 0, $iv12, $tag, 'aad') === 'hello world 4096';
+$badTag = $tag; $badTag[0] = chr(ord($badTag[0]) ^ 1);
+$rejTag = openssl_decrypt($b64, 'aes-256-gcm', $key32, 0, $iv12, $badTag, 'aad') === false;
+$rejAad = openssl_decrypt($b64, 'aes-256-gcm', $key32, 0, $iv12, $tag, 'wrong') === false;
+$cbcCt = openssl_encrypt('padded', 'aes-256-cbc', $key32, OPENSSL_RAW_DATA, $iv16);
+$cbcBad = $cbcCt; $cbcBad[15] = chr(ord($cbcBad[15]) ^ 0xFF);
+$rejPad = openssl_decrypt($cbcBad, 'aes-256-cbc', $key32, OPENSSL_RAW_DATA, $iv16) === false;
+echo $ok, '|', ($b64ok ? 1 : 0), ($rejTag ? 1 : 0), ($rejAad ? 1 : 0), ($rejPad ? 1 : 0), "\n";
+"#;
+    let expected = "77|1111\n";
+    let got = run_zipp_php(src);
+    assert_eq!(got, expected);
+    if let Some(has_ssl) = run_system_php("<?php echo extension_loaded('openssl') ? '1' : '0';") {
+        if has_ssl == "1" {
+            let sys = run_system_php(src).unwrap();
+            assert_eq!(got, sys, "ZIPP OpenSSL hardware/SIMD diverged from PHP 8.4 OpenSSL");
+        }
+    }
+}
+
+#[test]
 #[ignore]
 fn compile_external_corpus_dir() {
     let dir = std::env::var("ZIPP_PHP_CORPUS_DIR").expect("set ZIPP_PHP_CORPUS_DIR");

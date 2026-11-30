@@ -1796,6 +1796,27 @@ impl<'p> Vm<'p> {
                     self.dataview_numeric_getter_bits = bits;
                     self.dataview_numeric_setter_bits = set_bits;
                     self.dataview_bigint_bits = big_bits;
+                    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                    {
+                        self.dataview_proto_vals_ptr = m.vals_ptr_raw();
+                        self.dataview_proto_clean_ver = self.heap.guard_version(dataview_proto);
+                        let base = Value::from_bits(bits[0]).heap_index();
+                        // All objects allocated during `setup()` are pinned below
+                        // `heap.pin_floor()` for the lifetime of the VM, so contiguous
+                        // boot native indices map permanently to their `DV_PROTO_METHODS` slot.
+                        let contiguous = base > 0
+                            && (0..8).all(|k| Value::from_bits(bits[k]).heap_index() == base + k as u32)
+                            && (0..8).all(|k| {
+                                Value::from_bits(set_bits[k]).heap_index() == base + (10 + k) as u32
+                            })
+                            && Value::from_bits(big_bits[0]).heap_index() == base + 8
+                            && Value::from_bits(big_bits[1]).heap_index() == base + 9
+                            && Value::from_bits(big_bits[2]).heap_index() == base + 18
+                            && Value::from_bits(big_bits[3]).heap_index() == base + 19;
+                        if contiguous {
+                            self.dataview_native_base = base;
+                        }
+                    }
                 }
             }
         }
@@ -1838,8 +1859,15 @@ impl<'p> Vm<'p> {
         self.setup_define_tag(json_ctor, "JSON");
         let math_ctor = {
             let mut m = ObjMap::new();
-            for (i, &(name, _, _)) in native::MATH_METHODS.iter().enumerate() {
+            for (i, &(name, mf, _)) in native::MATH_METHODS.iter().enumerate() {
                 let nv = self.setup_native(native::MATH_METHOD_BASE + i as u16);
+                #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                {
+                    debug_assert_eq!(i, mf as usize);
+                    self.math_method_bits[mf as usize] = nv.bits();
+                }
+                #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+                let _ = mf;
                 m.define(name, nv, method_attr);
             }
             for &(name, id) in &[
@@ -2310,6 +2338,20 @@ impl<'p> Vm<'p> {
                 (native::PHP_SAPI_NAME, native::PHP_SAPI),
                 (native::PHP_MAP_KV_NAME, native::PHP_MAP_KV),
                 (native::PHP_SQL_NAME, native::PHP_SQL),
+                (native::PHP_GD_NAME, native::PHP_GD),
+                (native::PHP_FAST_INIT_NAME, native::PHP_FAST_INIT),
+                (native::PHP_ARR_LIT_NAME, native::PHP_ARR_LIT),
+                (native::PHP_ARR_MAP_LIT_NAME, native::PHP_ARR_MAP_LIT),
+                (native::PHP_UNPACK_NAME, native::PHP_UNPACK),
+                (native::PHP_JSON_ENCODE_NAME, native::PHP_JSON_ENCODE),
+                (native::PHP_JSON_DECODE_NAME, native::PHP_JSON_DECODE),
+                (native::PHP_STR_REPLACE_NAME, native::PHP_STR_REPLACE),
+                (native::PHP_PREG_MATCH_NAME, native::PHP_PREG_MATCH),
+                (native::PHP_OPENSSL_ENC_NAME, native::PHP_OPENSSL_ENC),
+                (native::PHP_OPENSSL_DEC_NAME, native::PHP_OPENSSL_DEC),
+                (native::PHP_STRLEN_NAME, native::PHP_STRLEN),
+                (native::PHP_COUNT_NAME, native::PHP_COUNT),
+                (native::PHP_ARR_GET_NAME, native::PHP_ARR_GET),
             ]);
         }
         #[cfg(feature = "rust")]
