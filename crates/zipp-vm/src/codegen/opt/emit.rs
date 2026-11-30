@@ -11213,6 +11213,47 @@ fn d3_makes_any_call(f: &Func, can_ret: &[bool]) -> bool {
         .any(|(_, b)| b.insts.iter().any(|&v| d3_op_makes_call(&f.insts[v as usize].op)))
 }
 
+/// Allocate `bytes` on `rsp` in a Tier O prologue, probing each 4 KiB page
+/// downward when `bytes >= 4096` so Windows' lazy-commit stack guard page
+/// (4 KiB initial commit) commits every page instead of raising
+/// `STATUS_ACCESS_VIOLATION` (`0xC0000005`). `rax` is caller-saved and dead at
+/// both Tier O entry prologues.
+fn emit_sub_rsp(ops: &mut crate::codegen::X64Asm, bytes: i32) {
+    if bytes <= 0 {
+        return;
+    }
+    if bytes >= 4096 {
+        let pages = bytes / 4096;
+        let rem = bytes % 4096;
+        if pages <= 4 {
+            for _ in 0..pages {
+                dynasm!(ops
+                    ; sub rsp, 4096
+                    ; test DWORD [rsp], eax
+                );
+            }
+        } else {
+            let probe_loop = ops.new_dynamic_label();
+            dynasm!(ops
+                ; mov eax, pages
+                ; => probe_loop
+                ; sub rsp, 4096
+                ; test DWORD [rsp], eax
+                ; dec eax
+                ; jnz => probe_loop
+            );
+        }
+        if rem > 0 {
+            dynasm!(ops
+                ; sub rsp, rem
+                ; test DWORD [rsp], eax
+            );
+        }
+        return;
+    }
+    dynasm!(ops ; sub rsp, bytes);
+}
+
 #[cold]
 pub(crate) fn emit(
     f: &Func,
@@ -11307,7 +11348,7 @@ pub(crate) fn emit(
     for &r in &gpr_saves {
         dynasm!(ops ; push Rq(r));
     }
-    dynasm!(ops ; sub rsp, frame);
+    emit_sub_rsp(&mut ops, frame);
     for (k, &x) in xmm_saves.iter().enumerate() {
         let off = OUT_AREA + 16 * k as i32;
         dynasm!(ops ; movdqu [rsp + off], Rx(x));
@@ -11679,9 +11720,7 @@ pub(crate) fn emit(
         for &r in &d3_gpr_saves {
             dynasm!(ops ; push Rq(r));
         }
-        if d3_frame > 0 {
-            dynasm!(ops ; sub rsp, d3_frame);
-        }
+        emit_sub_rsp(&mut ops, d3_frame);
         if d3_use_taint {
             dynasm!(ops ; mov DWORD [rsp + d3_callee_off], ecx);
         }

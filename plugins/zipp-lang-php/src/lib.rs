@@ -190,7 +190,7 @@ static PHP_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     display_name: ZippSlice::from_static_str("PHP 8.x (Shared ZIPP VM)"),
     version: ZippSlice::from_static_str("0.1.0"),
     description: ZippSlice::from_static_str(
-        "Zero-VM-duplication PHP 8.x frontend (HTML, OOP, SPL, AES, OPcache) on core VM + JIT",
+        "Zero-VM-duplication PHP 8.x frontend (HTML, OOP, SPL, GD, AES, OPcache) on core VM + JIT",
     ),
     names_csv: ZippSlice::from_static_str("php,php8"),
     extensions_csv: ZippSlice::from_static_str("php,phtml"),

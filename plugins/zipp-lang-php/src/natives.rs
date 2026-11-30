@@ -14,8 +14,12 @@ use zipp_plugin_api::abi::{
 };
 use zipp_plugin_api::sha256::Sha256;
 
+#[path = "../../../crates/zipp-vm/src/lang/python/vm/py_zlib.rs"]
+pub(crate) mod py_zlib;
 #[path = "../../../crates/zipp-vm/src/lang/php/vm/php_aes.rs"]
 mod php_aes;
+#[path = "../../../crates/zipp-vm/src/lang/php/vm/php_gd.rs"]
+mod php_gd;
 
 const STATE_KEY: u64 = 0x5A49_5050_5048_5001; // "ZIPPPHP\1"
 
@@ -23,6 +27,7 @@ struct PhpPluginState {
     ctx: PhpCtx,
     included: HashSet<String>,
     rng_state: u64,
+    gd_images: Vec<Option<php_gd::GdImage>>,
 }
 
 impl PhpPluginState {
@@ -35,7 +40,44 @@ impl PhpPluginState {
             ctx,
             included: HashSet::new(),
             rng_state: seed ^ 0xA076_1D64_78BD_642F,
+            gd_images: Vec::new(),
         }
+    }
+
+    fn gd_store(&mut self, img: php_gd::GdImage) -> Option<usize> {
+        let total: usize = self
+            .gd_images
+            .iter()
+            .filter_map(|s| s.as_ref().map(|im| im.byte_len()))
+            .sum();
+        if total.saturating_add(img.byte_len()) > php_gd::MAX_TOTAL_BYTES {
+            return None;
+        }
+        for (i, slot) in self.gd_images.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(img);
+                return Some(i + 1);
+            }
+        }
+        if self.gd_images.len() >= php_gd::MAX_IMAGES {
+            return None;
+        }
+        self.gd_images.push(Some(img));
+        Some(self.gd_images.len())
+    }
+
+    fn gd_get(&self, id: usize) -> Option<&php_gd::GdImage> {
+        if id == 0 {
+            return None;
+        }
+        self.gd_images.get(id - 1)?.as_ref()
+    }
+
+    fn gd_get_mut(&mut self, id: usize) -> Option<&mut php_gd::GdImage> {
+        if id == 0 {
+            return None;
+        }
+        self.gd_images.get_mut(id - 1)?.as_mut()
     }
 
     fn next_rand_u64(&mut self) -> u64 {
@@ -120,7 +162,7 @@ fn bytes_to_js_bstr(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn native_decls(ctx_ptr: *mut c_void) -> [ZippNativeDecl; 6] {
+pub(crate) fn native_decls(ctx_ptr: *mut c_void) -> [ZippNativeDecl; 7] {
     [
         ZippNativeDecl {
             name: ZippSlice::from_static_str("__zipp_php_output"),
@@ -156,6 +198,12 @@ pub(crate) fn native_decls(ctx_ptr: *mut c_void) -> [ZippNativeDecl; 6] {
             name: ZippSlice::from_static_str("__zipp_php_sapi"),
             arity: 1,
             func: php_sapi,
+            user_data: ctx_ptr,
+        },
+        ZippNativeDecl {
+            name: ZippSlice::from_static_str("__zipp_php_gd"),
+            arity: 4,
+            func: php_gd_fn,
             user_data: ctx_ptr,
         },
     ]
@@ -407,6 +455,18 @@ extern "C" fn php_fs(
                 let s = std::env::temp_dir().to_string_lossy().replace('\\', "/");
                 alloc_str(host, vm, &s)
             }
+            "glob" => {
+                let flags: u32 = b.parse().unwrap_or(0);
+                let matched = php_glob_native(&a, &base, flags);
+                let arr = (host.vm_alloc_array)(vm, std::ptr::null(), 0);
+                let depth = (host.vm_root_push)(vm, arr);
+                for s in &matched {
+                    let sv = alloc_str(host, vm, s);
+                    (host.vm_array_push)(vm, arr, sv);
+                }
+                (host.vm_root_pop)(vm, depth);
+                arr
+            }
             "scandir" => match std::fs::read_dir(resolve(&a)) {
                 Ok(rd) => {
                     let mut names: Vec<String> = vec![".".to_owned(), "..".to_owned()];
@@ -645,6 +705,552 @@ extern "C" fn php_sapi(
         *out_ret = ret;
         ZippStatus::Ok as i32
     }
+}
+
+unsafe fn read_js_array(host: &ZippHostVtable, vm: *mut c_void, v: ZippVal) -> Vec<ZippVal> {
+    let len = (host.vm_array_len)(vm, v);
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut items = Vec::with_capacity(len as usize);
+    for i in 0..len as usize {
+        let mut elem = ZIPP_VAL_UNDEFINED;
+        let _ = (host.vm_array_get)(vm, v, i, &mut elem);
+        items.push(elem);
+    }
+    items
+}
+
+extern "C" fn php_gd_fn(
+    host: *const ZippHostVtable,
+    vm: *mut c_void,
+    user_data: *mut c_void,
+    argc: u32,
+    argv: *const ZippVal,
+    out_ret: *mut ZippVal,
+) -> i32 {
+    unsafe {
+        let host = &*host;
+        let Ok(op) = to_str(host, vm, arg_at(argc, argv, 0)) else {
+            return ZippStatus::RuntimeError as i32;
+        };
+        let Some(st) = get_state(host, vm, user_data) else {
+            *out_ret = ZIPP_VAL_NULL;
+            return ZippStatus::Ok as i32;
+        };
+        let ret = match op.as_str() {
+            "probe" => {
+                let bytes = js_bstr_to_bytes(&to_str(host, vm, arg_at(argc, argv, 1)).unwrap_or_default());
+                match php_gd::probe_image_info(&bytes) {
+                    Some(info) => {
+                        let arr = (host.vm_alloc_array)(vm, std::ptr::null(), 0);
+                        let d = (host.vm_root_push)(vm, arr);
+                        (host.vm_array_push)(vm, arr, zipp_val_f64(info.width as f64));
+                        (host.vm_array_push)(vm, arr, zipp_val_f64(info.height as f64));
+                        (host.vm_array_push)(vm, arr, zipp_val_f64(info.imagetype as f64));
+                        (host.vm_array_push)(vm, arr, zipp_val_f64(info.bits as f64));
+                        let ch_v = info.channels.map(|c| zipp_val_f64(c as f64)).unwrap_or(ZIPP_VAL_NULL);
+                        (host.vm_array_push)(vm, arr, ch_v);
+                        let mime_v = alloc_str(host, vm, info.mime);
+                        (host.vm_array_push)(vm, arr, mime_v);
+                        (host.vm_root_pop)(vm, d);
+                        arr
+                    }
+                    None => ZIPP_VAL_NULL,
+                }
+            }
+            "decode" => {
+                let bytes = js_bstr_to_bytes(&to_str(host, vm, arg_at(argc, argv, 1)).unwrap_or_default());
+                let kind = to_str(host, vm, arg_at(argc, argv, 2)).unwrap_or_default();
+                let res = match kind.as_str() {
+                    "jpeg" => php_gd::decode_jpeg(&bytes),
+                    "png" => php_gd::decode_png(&bytes),
+                    "gif" => php_gd::decode_gif(&bytes),
+                    "bmp" => php_gd::decode_bmp(&bytes),
+                    _ => php_gd::decode_any(&bytes),
+                };
+                match res {
+                    Ok(img) => {
+                        let (w, h) = (img.width, img.height);
+                        match st.gd_store(img) {
+                            Some(id) => {
+                                let vals = [zipp_val_f64(id as f64), zipp_val_f64(w as f64), zipp_val_f64(h as f64)];
+                                (host.vm_alloc_array)(vm, vals.as_ptr(), vals.len())
+                            }
+                            None => ZIPP_VAL_NULL,
+                        }
+                    }
+                    Err(_) => ZIPP_VAL_NULL,
+                }
+            }
+            "create" => {
+                let w = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as i64;
+                let h = to_num(host, vm, arg_at(argc, argv, 2)).unwrap_or(0.0) as i64;
+                if w <= 0 || h <= 0 {
+                    ZIPP_VAL_NULL
+                } else if let Some(img) = php_gd::GdImage::new_truecolor(w as u32, h as u32) {
+                    st.gd_store(img)
+                        .map(|id| zipp_val_f64(id as f64))
+                        .unwrap_or(ZIPP_VAL_NULL)
+                } else {
+                    ZIPP_VAL_NULL
+                }
+            }
+            "size" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                match st.gd_get(id) {
+                    Some(img) => {
+                        let vals = [zipp_val_f64(img.width as f64), zipp_val_f64(img.height as f64)];
+                        (host.vm_alloc_array)(vm, vals.as_ptr(), vals.len())
+                    }
+                    None => ZIPP_VAL_NULL,
+                }
+            }
+            "copy_resampled" | "copy_resized" => {
+                let p = read_js_array(host, vm, arg_at(argc, argv, 1));
+                if p.len() < 10 {
+                    ZIPP_VAL_FALSE
+                } else {
+                    let dst_id = to_num(host, vm, p[0]).unwrap_or(0.0) as usize;
+                    let src_id = to_num(host, vm, p[1]).unwrap_or(0.0) as usize;
+                    let dx = to_num(host, vm, p[2]).unwrap_or(0.0) as i32;
+                    let dy = to_num(host, vm, p[3]).unwrap_or(0.0) as i32;
+                    let sx = to_num(host, vm, p[4]).unwrap_or(0.0) as i32;
+                    let sy = to_num(host, vm, p[5]).unwrap_or(0.0) as i32;
+                    let dw = to_num(host, vm, p[6]).unwrap_or(0.0) as i32;
+                    let dh = to_num(host, vm, p[7]).unwrap_or(0.0) as i32;
+                    let sw = to_num(host, vm, p[8]).unwrap_or(0.0) as i32;
+                    let sh = to_num(host, vm, p[9]).unwrap_or(0.0) as i32;
+                    if let Some((sw_full, sh_full, s_rgba)) = st
+                        .gd_get(src_id)
+                        .map(|s| (s.width, s.height, s.rgba.clone()))
+                    {
+                        if let Some(dst) = st.gd_get_mut(dst_id) {
+                            if op == "copy_resampled" {
+                                php_gd::copy_resampled(dst, sw_full, sh_full, &s_rgba, dx, dy, sx, sy, dw, dh, sw, sh);
+                            } else {
+                                php_gd::copy_resized(dst, sw_full, sh_full, &s_rgba, dx, dy, sx, sy, dw, dh, sw, sh);
+                            }
+                            ZIPP_VAL_TRUE
+                        } else {
+                            ZIPP_VAL_FALSE
+                        }
+                    } else {
+                        ZIPP_VAL_FALSE
+                    }
+                }
+            }
+            "rotate" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                let angle = to_num(host, vm, arg_at(argc, argv, 2)).unwrap_or(0.0);
+                let bg = to_num(host, vm, arg_at(argc, argv, 3)).unwrap_or(0.0) as i64;
+                if let Some(rot) = st.gd_get(id).and_then(|s| php_gd::rotate(s, angle, bg)) {
+                    let (w, h) = (rot.width, rot.height);
+                    st.gd_store(rot)
+                        .map(|new_id| {
+                            let vals = [zipp_val_f64(new_id as f64), zipp_val_f64(w as f64), zipp_val_f64(h as f64)];
+                            (host.vm_alloc_array)(vm, vals.as_ptr(), vals.len())
+                        })
+                        .unwrap_or(ZIPP_VAL_NULL)
+                } else {
+                    ZIPP_VAL_NULL
+                }
+            }
+            "flip" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                let mode = to_num(host, vm, arg_at(argc, argv, 2)).unwrap_or(0.0) as i32;
+                st.gd_get_mut(id)
+                    .map(|img| zipp_val_bool(php_gd::flip(img, mode)))
+                    .unwrap_or(ZIPP_VAL_FALSE)
+            }
+            "encode_jpeg" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                let quality = to_num(host, vm, arg_at(argc, argv, 2)).unwrap_or(-1.0) as i32;
+                match st.gd_get(id) {
+                    Some(img) => {
+                        let bytes = php_gd::encode_jpeg(img, quality);
+                        alloc_str(host, vm, &bytes_to_js_bstr(&bytes))
+                    }
+                    None => ZIPP_VAL_NULL,
+                }
+            }
+            "encode_png" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                let quality = to_num(host, vm, arg_at(argc, argv, 2)).unwrap_or(-1.0) as i32;
+                match st.gd_get(id).and_then(|img| php_gd::encode_png(img, quality).ok()) {
+                    Some(bytes) => alloc_str(host, vm, &bytes_to_js_bstr(&bytes)),
+                    None => ZIPP_VAL_NULL,
+                }
+            }
+            "destroy" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                if id == 0 || id > st.gd_images.len() {
+                    ZIPP_VAL_FALSE
+                } else {
+                    zipp_val_bool(st.gd_images[id - 1].take().is_some())
+                }
+            }
+            "fill" => {
+                let p = read_js_array(host, vm, arg_at(argc, argv, 1));
+                if p.len() < 4 {
+                    ZIPP_VAL_FALSE
+                } else {
+                    let id = to_num(host, vm, p[0]).unwrap_or(0.0) as usize;
+                    let x = to_num(host, vm, p[1]).unwrap_or(0.0) as i32;
+                    let y = to_num(host, vm, p[2]).unwrap_or(0.0) as i32;
+                    let color = to_num(host, vm, p[3]).unwrap_or(0.0) as i64;
+                    if let Some(img) = st.gd_get_mut(id) {
+                        php_gd::flood_fill(img, x, y, color);
+                        ZIPP_VAL_TRUE
+                    } else {
+                        ZIPP_VAL_FALSE
+                    }
+                }
+            }
+            "filled_rect" => {
+                let p = read_js_array(host, vm, arg_at(argc, argv, 1));
+                if p.len() < 6 {
+                    ZIPP_VAL_FALSE
+                } else {
+                    let id = to_num(host, vm, p[0]).unwrap_or(0.0) as usize;
+                    let x1 = to_num(host, vm, p[1]).unwrap_or(0.0) as i32;
+                    let y1 = to_num(host, vm, p[2]).unwrap_or(0.0) as i32;
+                    let x2 = to_num(host, vm, p[3]).unwrap_or(0.0) as i32;
+                    let y2 = to_num(host, vm, p[4]).unwrap_or(0.0) as i32;
+                    let color = to_num(host, vm, p[5]).unwrap_or(0.0) as i64;
+                    if let Some(img) = st.gd_get_mut(id) {
+                        php_gd::fill_rect(img, x1, y1, x2, y2, color);
+                        ZIPP_VAL_TRUE
+                    } else {
+                        ZIPP_VAL_FALSE
+                    }
+                }
+            }
+            "color_at" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                let x = to_num(host, vm, arg_at(argc, argv, 2)).unwrap_or(-1.0) as i32;
+                let y = to_num(host, vm, arg_at(argc, argv, 3)).unwrap_or(-1.0) as i32;
+                match st.gd_get(id) {
+                    Some(img) if x >= 0 && y >= 0 && (x as u32) < img.width && (y as u32) < img.height => {
+                        let o = ((y as usize) * (img.width as usize) + (x as usize)) * 4;
+                        let px = [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2], img.rgba[o + 3]];
+                        (host.vm_alloc_bigint_u64)(vm, php_gd::rgba_to_gd_color(px) as u64)
+                    }
+                    _ => ZIPP_VAL_FALSE,
+                }
+            }
+            "set_pixel" => {
+                let p = read_js_array(host, vm, arg_at(argc, argv, 1));
+                if p.len() < 4 {
+                    ZIPP_VAL_FALSE
+                } else {
+                    let id = to_num(host, vm, p[0]).unwrap_or(0.0) as usize;
+                    let x = to_num(host, vm, p[1]).unwrap_or(-1.0) as i32;
+                    let y = to_num(host, vm, p[2]).unwrap_or(-1.0) as i32;
+                    let color = to_num(host, vm, p[3]).unwrap_or(0.0) as i64;
+                    match st.gd_get_mut(id) {
+                        Some(img) if x >= 0 && y >= 0 && (x as u32) < img.width && (y as u32) < img.height => {
+                            let o = ((y as usize) * (img.width as usize) + (x as usize)) * 4;
+                            let px = php_gd::gd_color_to_rgba(color);
+                            img.rgba[o..o + 4].copy_from_slice(&px);
+                            ZIPP_VAL_TRUE
+                        }
+                        _ => ZIPP_VAL_FALSE,
+                    }
+                }
+            }
+            "set_alpha_blending" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                let enable = (host.vm_truthy)(vm, arg_at(argc, argv, 2)) != 0;
+                if let Some(img) = st.gd_get_mut(id) {
+                    img.alpha_blending = enable;
+                    ZIPP_VAL_TRUE
+                } else {
+                    ZIPP_VAL_FALSE
+                }
+            }
+            "set_save_alpha" => {
+                let id = to_num(host, vm, arg_at(argc, argv, 1)).unwrap_or(0.0) as usize;
+                let enable = (host.vm_truthy)(vm, arg_at(argc, argv, 2)) != 0;
+                if let Some(img) = st.gd_get_mut(id) {
+                    img.save_alpha = enable;
+                    ZIPP_VAL_TRUE
+                } else {
+                    ZIPP_VAL_FALSE
+                }
+            }
+            _ => ZIPP_VAL_NULL,
+        };
+        *out_ret = ret;
+        ZippStatus::Ok as i32
+    }
+}
+
+const PHP_GLOB_MARK: u32 = 2;
+const PHP_GLOB_NOSORT: u32 = 4;
+const PHP_GLOB_NOCHECK: u32 = 16;
+const PHP_GLOB_NOESCAPE: u32 = 64;
+const PHP_GLOB_BRACE: u32 = 1024;
+const PHP_GLOB_ONLYDIR: u32 = 8192;
+
+fn expand_glob_braces(pattern: &str, no_escape: bool) -> Vec<String> {
+    let bytes = pattern.as_bytes();
+    let mut open = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !no_escape && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            open = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(start) = open else {
+        return vec![pattern.to_owned()];
+    };
+    let mut depth = 0usize;
+    let mut splits = Vec::new();
+    let mut end = None;
+    let mut j = start + 1;
+    let mut seg_start = j;
+    while j < bytes.len() {
+        if !no_escape && bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'{' {
+            depth += 1;
+        } else if bytes[j] == b'}' {
+            if depth == 0 {
+                splits.push(&pattern[seg_start..j]);
+                end = Some(j);
+                break;
+            }
+            depth -= 1;
+        } else if bytes[j] == b',' && depth == 0 {
+            splits.push(&pattern[seg_start..j]);
+            seg_start = j + 1;
+        }
+        j += 1;
+    }
+    let Some(close) = end else {
+        return vec![pattern.to_owned()];
+    };
+    let prefix = &pattern[..start];
+    let suffix = &pattern[close + 1..];
+    let mut out = Vec::new();
+    for alt in splits {
+        let joined = format!("{prefix}{alt}{suffix}");
+        for expanded in expand_glob_braces(&joined, no_escape) {
+            if out.len() >= 1024 {
+                return out;
+            }
+            out.push(expanded);
+        }
+    }
+    out
+}
+
+fn glob_match_segment(pat: &str, text: &str, no_escape: bool) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    if t.first() == Some(&'.') && p.first() != Some(&'.') {
+        return false;
+    }
+    fn rec(p: &[char], t: &[char], no_escape: bool) -> bool {
+        let mut pi = 0;
+        let mut ti = 0;
+        while pi < p.len() {
+            let pc = p[pi];
+            if !no_escape && pc == '\\' && pi + 1 < p.len() {
+                pi += 1;
+                if ti >= t.len() || t[ti] != p[pi] {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if pc == '*' {
+                while pi + 1 < p.len() && p[pi + 1] == '*' {
+                    pi += 1;
+                }
+                pi += 1;
+                if pi == p.len() {
+                    return true;
+                }
+                for k in ti..=t.len() {
+                    if rec(&p[pi..], &t[k..], no_escape) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if ti >= t.len() {
+                return false;
+            }
+            if pc == '?' {
+                pi += 1;
+                ti += 1;
+            } else if pc == '[' {
+                let mut j = pi + 1;
+                let neg = j < p.len() && (p[j] == '!' || p[j] == '^');
+                if neg {
+                    j += 1;
+                }
+                let mut matched = false;
+                let mut closed = false;
+                while j < p.len() {
+                    if p[j] == ']' && j > pi + 1 + usize::from(neg) {
+                        closed = true;
+                        break;
+                    }
+                    let c1 = p[j];
+                    if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                        let c2 = p[j + 2];
+                        if t[ti] >= c1 && t[ti] <= c2 {
+                            matched = true;
+                        }
+                        j += 3;
+                    } else {
+                        if t[ti] == c1 {
+                            matched = true;
+                        }
+                        j += 1;
+                    }
+                }
+                if !closed {
+                    if t[ti] != '[' {
+                        return false;
+                    }
+                    pi += 1;
+                    ti += 1;
+                } else {
+                    if matched == neg {
+                        return false;
+                    }
+                    pi = j + 1;
+                    ti += 1;
+                }
+            } else {
+                if t[ti] != pc {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+        }
+        ti == t.len()
+    }
+    rec(&p, &t, no_escape)
+}
+
+fn php_glob_native(pattern: &str, base_dir: &str, flags: u32) -> Vec<String> {
+    let no_escape = (flags & PHP_GLOB_NOESCAPE) != 0;
+    let only_dir = (flags & PHP_GLOB_ONLYDIR) != 0;
+    let mark = (flags & PHP_GLOB_MARK) != 0;
+    let patterns = if (flags & PHP_GLOB_BRACE) != 0 {
+        expand_glob_braces(pattern, no_escape)
+    } else {
+        vec![pattern.to_owned()]
+    };
+    let mut results: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for pat in &patterns {
+        let p_slash = pat.replace('\\', "/");
+        let (root_disk, root_disp, rest): (PathBuf, String, &str) =
+            if p_slash.len() >= 2 && p_slash.as_bytes()[1] == b':' {
+                let drv = &p_slash[..2];
+                let after = p_slash[2..].trim_start_matches('/');
+                (PathBuf::from(format!("{drv}/")), format!("{drv}/"), after)
+            } else if let Some(after) = p_slash.strip_prefix('/') {
+                (PathBuf::from("/"), "/".to_owned(), after)
+            } else {
+                let b = if base_dir.is_empty() || base_dir == "." {
+                    PathBuf::from(".")
+                } else {
+                    PathBuf::from(base_dir)
+                };
+                (b, String::new(), p_slash.as_str())
+            };
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        let mut stack: Vec<(PathBuf, String, usize)> = vec![(root_disk, root_disp, 0)];
+        while let Some((cur_disk, cur_disp, depth)) = stack.pop() {
+            let seg = segs[depth];
+            let is_last = depth + 1 == segs.len();
+            let has_magic = seg.contains('*') || seg.contains('?') || seg.contains('[');
+            if !has_magic {
+                let next_disk = cur_disk.join(seg);
+                let Ok(meta) = std::fs::metadata(&next_disk) else {
+                    continue;
+                };
+                let next_disp = if cur_disp.is_empty() || cur_disp.ends_with('/') {
+                    format!("{cur_disp}{seg}")
+                } else {
+                    format!("{cur_disp}/{seg}")
+                };
+                if is_last {
+                    let is_dir = meta.is_dir();
+                    if only_dir && !is_dir {
+                        continue;
+                    }
+                    let mut final_disp = next_disp;
+                    if mark && is_dir && !final_disp.ends_with('/') {
+                        final_disp.push('/');
+                    }
+                    if seen.insert(final_disp.clone()) {
+                        results.push(final_disp);
+                    }
+                } else if meta.is_dir() {
+                    stack.push((next_disk, next_disp, depth + 1));
+                }
+            } else if let Ok(rd) = std::fs::read_dir(&cur_disk) {
+                for ent in rd.flatten() {
+                    let Some(name) = ent.file_name().to_str().map(|s| s.to_owned()) else {
+                        continue;
+                    };
+                    if !glob_match_segment(seg, &name, no_escape) {
+                        continue;
+                    }
+                    let next_disk = ent.path();
+                    let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                        || next_disk.is_dir();
+                    let next_disp = if cur_disp.is_empty() || cur_disp.ends_with('/') {
+                        format!("{cur_disp}{name}")
+                    } else {
+                        format!("{cur_disp}/{name}")
+                    };
+                    if is_last {
+                        if only_dir && !is_dir {
+                            continue;
+                        }
+                        let mut final_disp = next_disp;
+                        if mark && is_dir && !final_disp.ends_with('/') {
+                            final_disp.push('/');
+                        }
+                        if seen.insert(final_disp.clone()) {
+                            results.push(final_disp);
+                        }
+                    } else if is_dir {
+                        stack.push((next_disk, next_disp, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    if results.is_empty() && (flags & PHP_GLOB_NOCHECK) != 0 {
+        return patterns;
+    }
+    if (flags & PHP_GLOB_NOSORT) == 0 {
+        results.sort();
+    }
+    results
 }
 
 // ---- Path resolution & crypto helpers ----
