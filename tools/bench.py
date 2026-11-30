@@ -256,7 +256,7 @@ PGO_BUILD_DEFINITION_FILES = (
     "crates/zipp-cli/Cargo.toml",
     "crates/zipp-cli/build.rs",
     "crates/zipp-vm/Cargo.toml",
-    "crates/regress-fork/Cargo.toml",
+    "crates/zipp-regress/Cargo.toml",
 )
 BENCHMARK_ENVIRONMENT_POLICY_VERSION = 2
 DESCRIPTIVE_BOOTSTRAP_METHOD = (

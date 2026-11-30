@@ -105,9 +105,30 @@ SMOKE
     exit 1
   fi
 fi
-python="$("$@" py smoke.py | tr -d '\r')"
+python="$("$@" --strict-plugins py smoke.py | tr -d '\r')"
 if [[ "$python" != "zipp-release-smoke 14 ['b', 'a']" ]]; then
   echo "python smoke output: $python" >&2
   exit 1
 fi
+plugins_list="$("$@" --strict-plugins plugin list | tr -d '\r')"
+if ! grep -q 'python' <<<"$plugins_list"; then
+  echo "strict plugin list missing python: $plugins_list" >&2
+  exit 1
+fi
+cat > "$work/smoke.lua" <<'SMOKE'
+print("lua-ok", 6 * 7)
+SMOKE
+cat > "$work/smoke.ts" <<'SMOKE'
+const x: number = 42; console.log(`ts-ok ${x}`);
+SMOKE
+cat > "$work/smoke.php" <<'SMOKE'
+<?php echo "php-ok " . (6 * 7) . "\n";
+SMOKE
+cat > "$work/smoke.rs" <<'SMOKE'
+fn main() { println!("rs-ok {}", 6 * 7); }
+SMOKE
+[[ "$("$@" --strict-plugins lua smoke.lua | tr -d '\r')" == $'lua-ok\t42' ]] || { echo "lua smoke failed" >&2; exit 1; }
+[[ "$("$@" --strict-plugins ts smoke.ts | tr -d '\r')" == "ts-ok 42" ]] || { echo "ts smoke failed" >&2; exit 1; }
+[[ "$("$@" --strict-plugins php smoke.php | tr -d '\r')" == "php-ok 42" ]] || { echo "php smoke failed" >&2; exit 1; }
+[[ "$("$@" --strict-plugins rs smoke.rs | tr -d '\r')" == "rs-ok 42" ]] || { echo "rs smoke failed" >&2; exit 1; }
 echo "smoke ok ($arch): $actual"

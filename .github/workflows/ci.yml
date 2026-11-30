@@ -108,11 +108,14 @@ jobs:
         run: |
           cargo +1.92.0 test --locked -p zipp-vm --features python-js-interop --test python_javascript
           cargo +1.92.0 test --locked -p zipp-vm --no-default-features --features python-no-torch --lib --test python_packages --test python_frontend --test python_project
-      - name: Test the CLI and the native GPU host
+      - name: Test the CLI, plugin API, dynamic plugins, and native GPU host
         if: ${{ matrix.group == 'cli-gpu-parser' }}
         run: |
+          cargo +1.92.0 test --locked -p zipp-plugin-api
+          cargo +1.92.0 test --locked -p zipp-bytecode
           cargo +1.92.0 test --locked -p zipp-cli
           cargo +1.92.0 test --locked -p zipp-gpu
+          cargo +1.92.0 check --locked -p zipp-lang-lua -p zipp-lang-ts -p zipp-plugin-node -p zipp-lang-php -p zipp-lang-rust -p zipp-lang-python -p zipp-plugin-gpu
       # ZIPP's Python front end (crates/zipp-vm/src/lang/python/parser): whatever the runner's
       # CPython (3.12+) accepts, from every Python source in the repository,
       # mutated token streams of them and every file of the runner's own
@@ -306,7 +309,7 @@ jobs:
       # Both runtimes, under the step budget and heap ceiling and without.
       - name: WebAssembly on wasmi and on Wasmtime, metered and not
         run: |
-          cargo +1.92.0 test --locked -p zipp-vm --features instrument --test webassembly --test webassembly_metering
+          cargo +1.92.0 test --locked -p zipp-vm --features instrument,webassembly --test webassembly --test webassembly_metering
           cargo +1.92.0 test --locked -p zipp-vm --features instrument,wasm-jit --test webassembly --test webassembly_metering
 
   wasm:

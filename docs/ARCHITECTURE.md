@@ -46,12 +46,14 @@ Workspace map:
 
 | Path | Purpose |
 |---|---|
-| [`crates/zipp-vm`](../crates/zipp-vm) | Core VM, compiler, runtime, GC, JITs, and all five language frontends under `src/lang/` (`js`, `ts`, `python`, `php`, `rust`). |
-| [`crates/zipp-cli`](../crates/zipp-cli) | `zipp js` / `zipp mjs` / `zipp py` / `zipp php` / `zipp rs` command line and HTTP worker servers. |
-| [`crates/regress-fork`](../crates/regress-fork) | ECMAScript regex engine fork, UTF-16 prefiltering, and conformance fixes. |
+| [`crates/zipp-vm`](../crates/zipp-vm) | Core ES2025 VM, compiler, bytecode, interpreter, GC, JITs, C-ABI plugin host, and language parsers under `src/lang/`. |
+| [`crates/zipp-bytecode`](../crates/zipp-bytecode) | Shared register bytecode format (`.zbc`) and serializer used by the VM and all plugins. |
+| [`crates/zipp-plugin-api`](../crates/zipp-plugin-api) | Zero-dependency C-ABI v2 dynamic plugin contract, loader, and SHA-256 manifest verifier. |
+| [`crates/zipp-cli`](../crates/zipp-cli) | Lean `zipp` CLI binary, dynamic plugin dispatcher (`js`/`mjs`/`ts`/`py`/`php`/`rs`/`lua`/`gpu`), and standalone `zipp sandbox`. |
+| [`plugins/`](../plugins) | Dynamic C-ABI v2 plugins (`zipp-lang-ts`, `zipp-lang-python`, `zipp-lang-php`, `zipp-lang-rust`, `zipp-lang-lua`, `zipp-plugin-node`, `zipp-plugin-gpu` + `zipp-plugin-gpu-core`). |
+| [`crates/zipp-regress`](../crates/zipp-regress) | Project-maintained ECMAScript regex engine, UTF-16 prefiltering, and conformance fixes. |
 | [`crates/zipp-wasm`](../crates/zipp-wasm/README.md) | Browser/Worker WebAssembly engines (`javascript`, `lite`, `typescript`, `python`, `php`, `rust`), `addAppBridge` plugins, and embed kit. |
 | [`zipp-pyparse`](../crates/zipp-vm/src/lang/python/parser) | Zipp's zero-unsafe Python 3.13 lexer, arena syntax tree, and parser. |
 | [`zipp-phpparse`](../crates/zipp-vm/src/lang/php/parser) | Zipp's zero-unsafe dual-mode HTML + PHP 8.x lexer and parser. |
 | [`zipp-rsparse`](../crates/zipp-vm/src/lang/rust/parser) | Zipp's zero-unsafe Rust 2021/2024 lexer, AST, and parser. |
-| [`crates/zipp-gpu`](../crates/zipp-gpu) | Native GPU for `zipp py`: gpu-lab's runtime over wgpu (Vulkan, Direct3D 12, Metal). |
-| [`crates/zipp-sandbox`](../crates/zipp-sandbox/README.md) | Separately resolved hardened native runner (`#![forbid(unsafe_code)]`, no JIT). |
+| [`crates/zipp-sandbox`](../crates/zipp-sandbox/README.md) | Separately resolved hardened native runner (`#![forbid(unsafe_code)]`, no JIT, no plugins). |

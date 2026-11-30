@@ -37,11 +37,14 @@ resulting executable has no runtime data-file dependency.
 
 | Path | Role |
 |---|---|
-| `crates/zipp-vm` | Lexer, parser, compiler, bytecode, interpreter, runtime, GC, and native JITs. |
-| `crates/zipp-cli` | Thin `zipp` command-line front end. |
-| `crates/regress-fork` | Project-maintained ECMAScript regex engine fork. |
+| `crates/zipp-vm` | Core ES2025 lexer, parser, compiler, bytecode, interpreter, runtime, GC, native JITs, and C-ABI plugin host. |
+| `crates/zipp-bytecode` | Shared register bytecode format (`.zbc`) and serializer. |
+| `crates/zipp-plugin-api` | Zero-dependency C-ABI v2 dynamic plugin contract, loader, and SHA-256 manifest verifier. |
+| `crates/zipp-cli` | Lean `zipp` command-line front end and dynamic plugin dispatcher. |
+| `plugins/` | Dynamic C-ABI v2 plugins (`ts`, `python`, `php`, `rust`, `lua`, `node`, `gpu` + `zipp-plugin-gpu-core`). |
+| `crates/zipp-regress` | Project-maintained ECMAScript regex engine fork. |
 | `crates/zipp-wasm` | Separately resolved wasm32/browser embedding. |
-| `crates/zipp-sandbox` | Separately resolved hardened native runner. |
+| `crates/zipp-sandbox` | Separately resolved hardened native runner (no JIT, no plugins). |
 
 The WASM and hardened runner workspaces are excluded from the root workspace on
 purpose. Cargo unifies features within a workspace; including them would combine

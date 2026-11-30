@@ -5,7 +5,9 @@ name: Release build
 #
 #   zipp-<v>-windows-x86_64-portable.exe   the Windows CLI
 #   zipp-<v>-windows-x86_64-installer.msi  the same binary, a per-user install on PATH
+#   zipp-<v>-windows-x86_64-plugins.zip    modular C-ABI v2 dynamic plugins + plugins.sha256
 #   zipp-<v>-linux-x86_64 / -linux-arm64 / -linux-armv7   the Linux CLIs
+#   zipp-<v>-linux-<arch>-plugins.tar.gz   modular C-ABI v2 dynamic plugins + plugins.sha256
 #   zipp-<v>-javascript.wasm, -javascript-lite.wasm, -javascript-typescript.wasm,
 #     -javascript-python.wasm, -javascript-python-base.wasm, -torch-package.wasm
 #     the WebAssembly modules,
@@ -87,6 +89,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             arch: x86_64
             pgo: true
+            gpu_plugin: true
             features: wasm-jit
           # The Linux CLIs build on 22.04 for glibc 2.35 compatibility.
           - name: linux-x86_64
@@ -94,6 +97,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             arch: x86_64
             pgo: true
+            gpu_plugin: true
             features: wasm-jit
           # Natively on an Arm runner, with the whole pinned Test262 corpus:
           # the aarch64 JIT ships for the first time here.
@@ -103,6 +107,7 @@ jobs:
             arch: arm64
             test262: full
             pgo: true
+            gpu_plugin: true
             features: wasm-jit
           # 32-bit Arm, no JIT: cross-built, run under QEMU user emulation.
           # It stays a plain release build: training under emulation would
@@ -113,6 +118,8 @@ jobs:
             arch: armv7
             run_prefix: qemu-arm -L /usr/arm-linux-gnueabihf
             test262: slice
+            gpu_plugin: false
+            features: webassembly
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -166,8 +173,49 @@ jobs:
         shell: bash
         run: bash tools/release/pgo-build.sh ${{ matrix.target }}
 
+      - name: Build modular dynamic plugins and plugins.sha256 manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkgs=(
+            -p zipp-lang-lua
+            -p zipp-lang-ts
+            -p zipp-plugin-node
+            -p zipp-lang-php
+            -p zipp-lang-rust
+            -p zipp-lang-python
+          )
+          stems=(
+            zipp_lang_lua
+            zipp_lang_ts
+            zipp_plugin_node
+            zipp_lang_php
+            zipp_lang_rust
+            zipp_lang_python
+          )
+          if [[ "${{ matrix.gpu_plugin }}" == "true" ]]; then
+            pkgs+=(-p zipp-plugin-gpu)
+            stems+=(zipp_plugin_gpu)
+          fi
+          cargo build --locked --release --target ${{ matrix.target }} "${pkgs[@]}"
+          out_dir="target/${{ matrix.target }}/release"
+          plugins_dir="$out_dir/plugins"
+          mkdir -p "$plugins_dir"
+          for stem in "${stems[@]}"; do
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              cp "$out_dir/${stem}.dll" "$plugins_dir/${stem}.dll"
+            else
+              cp "$out_dir/lib${stem}.so" "$plugins_dir/lib${stem}.so"
+            fi
+          done
+          binary="$PWD/$out_dir/zipp"
+          [[ "$RUNNER_OS" != "Windows" ]] || binary="$binary.exe"
+          read -r -a prefix <<<"${RUN_PREFIX:-}"
+          ${prefix[@]+"${prefix[@]}"} "$binary" plugin manifest "$plugins_dir" > "$plugins_dir/plugins.sha256"
+
       # JavaScript through a JIT tier and the recursion limit, then Python
-      # (tools/release/smoke-native.sh says what each architecture proves).
+      # and modular plugins (tools/release/smoke-native.sh says what each
+      # architecture proves).
       - name: Smoke-test the release CLI
         shell: bash
         run: |
@@ -205,12 +253,44 @@ jobs:
           -Version $env:RELEASE_VERSION -Commit $env:EXPECTED_COMMIT
           -WixBin (Join-Path $env:RUNNER_TEMP 'wix314') -TestInstall
 
+      - name: Package the Windows plugins bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:RELEASE_VERSION
+          $name = "zipp-$v-windows-x86_64-plugins"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'plugins') | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/plugins/*" (Join-Path $stage 'plugins') -Force
+          [System.IO.File]::WriteAllText(
+            (Join-Path $stage 'BUILD-INFO.txt'),
+            "version=$v`ncommit=$env:EXPECTED_COMMIT`ntarget=${{ matrix.target }}`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
+
       - name: Package the Linux CLI
         if: runner.os == 'Linux'
         run: >-
           bash tools/release/package-native.sh ${{ matrix.arch }}
           target/${{ matrix.target }}/release/zipp dist
           "$RELEASE_VERSION" "$EXPECTED_COMMIT"
+
+      - name: Package the Linux plugins bundle
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="zipp-$RELEASE_VERSION-linux-${{ matrix.arch }}-plugins"
+          stage="$RUNNER_TEMP/$name"
+          rm -rf "$stage"
+          mkdir -p "$stage/plugins"
+          cp "target/${{ matrix.target }}/release/plugins/"* "$stage/plugins/"
+          printf 'version=%s\ncommit=%s\ntarget=%s\n' \
+            "$RELEASE_VERSION" "$EXPECTED_COMMIT" "${{ matrix.target }}" > "$stage/BUILD-INFO.txt"
+          tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
 
       - name: Check out the pinned Test262 corpus
         if: matrix.test262

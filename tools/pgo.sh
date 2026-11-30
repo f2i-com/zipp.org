@@ -665,7 +665,7 @@ BUILD_DEFINITION_FILES=(
   crates/zipp-cli/Cargo.toml
   crates/zipp-cli/build.rs
   crates/zipp-vm/Cargo.toml
-  crates/regress-fork/Cargo.toml
+  crates/zipp-regress/Cargo.toml
 )
 for definition in "${BUILD_DEFINITION_FILES[@]}"; do
   if [[ ! -f "$definition" ]]; then

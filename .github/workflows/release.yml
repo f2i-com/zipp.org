@@ -296,9 +296,13 @@ jobs:
           printf '%s\n' \
             "zipp-$v-windows-x86_64-portable.exe" \
             "zipp-$v-windows-x86_64-installer.msi" \
+            "zipp-$v-windows-x86_64-plugins.zip" \
             "zipp-$v-linux-x86_64" \
+            "zipp-$v-linux-x86_64-plugins.tar.gz" \
             "zipp-$v-linux-arm64" \
+            "zipp-$v-linux-arm64-plugins.tar.gz" \
             "zipp-$v-linux-armv7" \
+            "zipp-$v-linux-armv7-plugins.tar.gz" \
             "zipp-$v-javascript.wasm" \
             "zipp-$v-javascript-lite.wasm" \
             "zipp-$v-javascript-typescript.wasm" \
@@ -331,6 +335,7 @@ jobs:
                 node -e 'const z=require("zlib"),f=require("fs");if(!z.brotliDecompressSync(f.readFileSync(process.argv[1])).equals(f.readFileSync(process.argv[2])))process.exit(1)' \
                   "dist/$asset" "dist/${asset%.br}" ;;
               *.zip) unzip -p "dist/$asset" "${asset%.zip}/BUILD-INFO.txt" | grep -Fxq "commit=$EXPECTED_COMMIT" ;;
+              *.tar.gz) tar -xOf "dist/$asset" "${asset%.tar.gz}/BUILD-INFO.txt" | grep -Fxq "commit=$EXPECTED_COMMIT" ;;
               *) LC_ALL=C grep -aqF "$EXPECTED_COMMIT" "dist/$asset" ;;
             esac
           done

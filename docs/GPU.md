@@ -6,7 +6,7 @@
 |---|---|---|
 | Run JavaScript scripts or embed Zipp | Native Rust VM/JIT, or Zipp's WebAssembly build | CPU; host APIs are supplied by the embedding application |
 | Run Python projects in Zipp | Experimental Python frontend on the same VM | CPU, including the bundled `torch` subset |
-| Compile a supported Torch model or submit a `zipp_gpu` graph with `zipp py` | Python in the native engine; gpu-lab's runtime in a second engine state | A hardware GPU through wgpu (Vulkan, Direct3D 12, Metal), synchronously; the CPU evaluator when there is none |
+| Compile a supported Torch model or submit a `zipp_gpu` graph with `zipp py` | Python in the native engine; `zipp_plugin_gpu` (dynamic C-ABI v2 plugin wrapping `plugins/zipp-plugin-gpu-core`) loads gpu-lab's runtime on demand | A hardware GPU through wgpu (Vulkan, Direct3D 12, Metal), synchronously; the CPU evaluator when the GPU plugin or hardware adapter is absent (`zipp gpu probe` inspects adapter availability) |
 | Compile a supported Torch model or submit a Python `zipp_gpu` graph from the playground | Python in the WASM Worker; JavaScript handles the graph | WebGPU compute shaders or WebGL2 fragment shaders; visible CPU fallback in `auto` mode |
 | Use GPU graphs from browser JavaScript | An ordinary browser ES module or Worker | The same GPU runtime, without requiring Python or the Zipp VM |
 | Run a local language model from a GGUF file (experimental, source only) | A model plugin's Python in the WASM engine; JavaScript reads and binds the checkpoint | The same GPU runtime, with the weights kept as the file's quantized blocks |

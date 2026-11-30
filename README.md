@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Zippy Interpreter for Polyglot Programming</strong><br>
-  A portable polyglot runtime: one fast virtual machine for JavaScript, TypeScript, Python, PHP 8.x and Rust.
+  A portable, modular polyglot runtime: one fast virtual machine for JavaScript, TypeScript, Python, PHP 8.x, Rust and Lua.
 </p>
 
 <p align="center">
@@ -20,18 +20,18 @@
 
 ---
 
-**ZIPP compiles every language it supports into one shared bytecode and runs it
-on one virtual machine, written in Rust.** JavaScript, TypeScript, Python, PHP 8.x
-and Rust programs run on the same engine, with the same sandbox, the same limits and the
-same embedding API, wherever that engine goes: a native command line on
-Windows and Linux, a Rust library, or WebAssembly in browsers, Node.js, Deno
-and Bun.
+**ZIPP compiles every language it supports into one shared register bytecode and runs it
+on one virtual machine, written in Rust.** JavaScript, TypeScript, Python, PHP 8.x,
+Rust and Lua programs run on the same engine, with the same sandbox, the same limits and the
+same embedding API, wherever that engine goes: a lean native CLI with dynamic C-ABI v2
+language & GPU plugins on Windows and Linux, a Rust library, or WebAssembly in browsers,
+Node.js, Deno and Bun.
 
-**Languages today: JavaScript (with TypeScript and JSX), Python 3.13, PHP 8.x and Rust.**
+**Languages today: JavaScript (with TypeScript and JSX), Python 3.13, PHP 8.x, Rust and Lua 5.4.**
 
 - **JavaScript** is complete and modern: ES2025, passing **99.999% of test262**: 96,563 / 96,564 executions of the official conformance suite,
   unmodified (pinned to `2e58f87d83`).
-- **TypeScript and TSX** run as they are: the JavaScript parser reads the
+- **TypeScript and TSX** run as they are: the parser reads the
   types and drops them, and lowers `enum`, `namespace`, parameter
   properties and JSX as tsc emits them, with no transpile step.
 - **Python 3.13** compiles straight to ZIPP bytecode (no CPython inside), with
@@ -44,18 +44,22 @@ and Bun.
   `torch` subset for tensors, autograd and training.
 - **PHP 8.x** compiles directly into ZIPP bytecode with dual-mode HTML
   templates, CoW arrays, OOP/traits/enums/attributes/Reflection, Composer PSR-4
-  autoloading (verified across Laravel 11, Slim 4 and CakePHP 5), selective
-  x86-64 JIT + disk OPcache, built-in HTTP/1.1 SAPI & Worker Mode, and a
-  browser WebAssembly module (`PhpApp` + `PDO`/`mysqli` over host SQL bridges)
-  ([PHP on ZIPP](docs/PHP.md)).
+  autoloading (verified across Laravel 11, Slim 4 and CakePHP 5), pure-Rust GD
+  image processing (PNG/JPEG/WebP/GIF) and OpenSSL AES (`AES-128/256-CBC/CTR/GCM`),
+  `glob`, selective x86-64 JIT + disk OPcache, built-in HTTP/1.1 SAPI & Worker
+  Mode, and a browser WebAssembly module (`PhpApp` + `PDO`/`mysqli` over host
+  SQL bridges) ([PHP on ZIPP](docs/PHP.md)).
 - **Rust** runs scripts, multi-file Cargo projects, `#[test]` suites, and
   HTTP/1.1 Axum/SQLx backend servers directly on the ZIPP VM and native JIT
   with zero external `rustc`/`cargo` invocation, plus a browser WebAssembly
   module ([Rust on ZIPP](docs/RUST.md)).
+- **Lua 5.4** runs via a standalone 150 KB dynamic plugin (`zipp_lang_lua`)
+  compiling directly onto ZIPP's shared bytecode, VM and JIT.
 
-The virtual machine is built to take more languages: each one is a frontend
-that compiles to the shared bytecode and inherits everything below it
-([how a language plugs in](docs/LANGUAGES.md)).
+The virtual machine is built to take more languages: each native frontend ships
+as a zero-VM-duplication C-ABI v2 dynamic plugin (`plugins/`) that compiles to
+ZIPP bytecode and executes on the single host VM and JIT
+([how a language plugs in](docs/LANGUAGES.md), [plugin ABI stability](docs/PLUGIN_ABI_STABILITY.md)).
 
 ## Why ZIPP
 
@@ -74,9 +78,11 @@ files, checksummed in its `SHA256SUMS`:
 
 | File | What it is |
 | --- | --- |
-| `zipp-0.0.43-windows-x86_64-portable.exe` | Windows command line. Run it from anywhere. |
+| `zipp-0.0.43-windows-x86_64-portable.exe` | Windows command line (lean ES2025 core + JIT + C-ABI v2 plugin loader). Run it from anywhere. |
 | `zipp-0.0.43-windows-x86_64-installer.msi` | The same, installed for your user and added to `PATH` (no administrator rights needed). |
+| `zipp-0.0.43-windows-x86_64-plugins.zip` | Dynamic C-ABI v2 plugins (`ts`, `py`, `php`, `rs`, `lua`, `node`, `gpu`) + `plugins.sha256` manifest. Extract `plugins/` beside `zipp.exe`. |
 | `zipp-0.0.43-linux-x86_64`, `-linux-arm64`, `-linux-armv7` | Linux command line for x86-64, 64-bit Arm and 32-bit Arm (hard float), built against glibc 2.35. |
+| `zipp-0.0.43-linux-<arch>-plugins.tar.gz` | Dynamic C-ABI v2 language/runtime/GPU plugins + `plugins.sha256` for each Linux architecture. |
 | `zipp-0.0.43-javascript.wasm` | The JavaScript engine for browsers and server runtimes. |
 | `zipp-0.0.43-javascript-typescript.wasm` | The same with TypeScript and TSX. |
 | `zipp-0.0.43-javascript-lite.wasm` | The same without `Intl` and `Temporal`, built for size. |
@@ -119,8 +125,26 @@ zipp php app.php                                   # a PHP 8.x script or templat
 zipp php --worker -S 127.0.0.1:8000 -t . index.php # built-in PHP HTTP/1.1 Worker Mode server
 zipp rs examples/rust/issue_tracker                # a Rust script or Cargo project directory
 zipp rs --serve 127.0.0.1:8080 ./app               # built-in Rust Axum/HTTP worker server (add --watch for live reload)
+zipp lua examples/lua/demo.lua                     # Lua 5.4 via zipp_lang_lua plugin
+zipp gpu probe                                     # probe native WebGPU hardware via zipp_plugin_gpu
+zipp --strict-plugins plugin list                  # verify plugins.sha256 and list installed plugins
 zipp --help
 ```
+
+### Modular dynamic plugins (C-ABI v2)
+
+The native `zipp` CLI keeps only the ES2025 VM, JIT, and zero-dependency C-ABI v2
+loader in the core binary — running `zipp js` touches zero plugins and imports
+zero GPU system DLLs. Language frontends (`ts`, `py`, `php`, `rs`, `lua`),
+Node runtime helpers (`node`), and the `wgpu` WebGPU accelerator (`gpu`) load on
+demand from `<exe_dir>/plugins/`:
+
+- `--strict-plugins` / `ZIPP_PLUGIN_STRICT=1` enforces SHA-256 verification
+  against `plugins/plugins.sha256` before `LoadLibraryW`/`dlopen` and restricts
+  discovery to trusted directories.
+- `--no-plugins` / `ZIPP_NO_PLUGINS=1` (also hard-set in `zipp sandbox`)
+  disables all native plugin loading unconditionally.
+- `zipp plugin manifest <dir>` generates a `plugins.sha256` integrity manifest.
 
 `zipp app.js` (and `.mjs`, `.ts`, `.tsx`) runs a program the way `node`
 does: with Node's globals, npm packages from `node_modules`, CommonJS and
@@ -266,6 +290,26 @@ Measured the same day on `0cd3eab8`:
 | ZIPP Python / CPython 3.13.14, 36 programs, in-process work time (26/36 wins) | **0.626×** (0.601× micro, 0.456× wall) |
 | Published `zipp-0.0.40-windows-x86_64-portable.exe` / Node, 13 everyday rows (canonical PGO A/B: 0.997×) | **0.533×** |
 
+### Modular VM, real-world apps & 4-way Interpreter vs. V8 `--jitless` (`f883f8a`)
+
+Measured on Windows x86-64 (Ryzen 9 9950X3D, Node v24.19.0, 100% Node-identical
+output; full JSON in [`bench/results/latest.json`](bench/results/latest.json)):
+
+- **Cold startup (`examples/hello.js`)**: **9.19 ms** vs. Node 36.14 ms (**3.93×** faster).
+- **`bench/real` (13 everyday rows)**: **0.557×** Node geomean (**13/13** wins, **1.795×** faster).
+- **4-way real-world JS app suite (`linkedom`, `defuddle`, `webforai`)** comparing
+  pure interpreter (`ZIPP_NOJIT=1` vs. `node --jitless`) alongside full JIT:
+
+| Real-world app | Interpreter $R_I$ (`ZIPP_NOJIT=1` / `node --jitless`, warm) | Interpreter $R_I$ (wall) | JIT speedup $S_J$ (warm) | Full JIT $R_F$ (`ZIPP` / `Node`, wall) | Full JIT $R_F$ (warm) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `linkedom` | 1.320× | **0.984×** | 3.25× | 1.065× | 1.843× |
+| `defuddle` | 1.391× | 1.337× | 3.16× | 1.672× | 1.965× |
+| `webforai` | **0.504×** | **0.504×** | 2.38× | 1.856× | 2.344× |
+| **Geomean** | **0.974×** | **0.872×** | **2.90×** | **1.490×** | **2.040×** |
+
+ZIPP's interpreter already edges past V8 `--jitless` on geomean (**0.974×** warm,
+**0.872×** wall) while full-JIT `linkedom` reaches **1.065×** Node wall time.
+
 ### Real-world apps & extra suites in v0.0.40
 
 | Workload | Speedup vs. v0.0.39 | Honest vs. Reference |
@@ -295,12 +339,14 @@ flowchart LR
 
 | Path | What it holds |
 | --- | --- |
-| [`crates/zipp-vm`](crates/zipp-vm) | The VM: parser, compiler, bytecode, interpreter, GC, JITs, and the languages under `src/lang/`. |
-| [`crates/zipp-cli`](crates/zipp-cli) | The `zipp` command line. |
+| [`crates/zipp-vm`](crates/zipp-vm) | Core ES2025 VM: parser, compiler, bytecode, interpreter, GC, JITs, C-ABI plugin host, and language parsers under `src/lang/`. |
+| [`crates/zipp-bytecode`](crates/zipp-bytecode) | Shared register bytecode format (`.zbc`) and serializer used by the VM and all plugins. |
+| [`crates/zipp-plugin-api`](crates/zipp-plugin-api) | Zero-dependency C-ABI v2 plugin contract, loader, and SHA-256 manifest verifier. |
+| [`crates/zipp-cli`](crates/zipp-cli) | Lean `zipp` CLI binary + dynamic plugin dispatcher + standalone `zipp sandbox`. |
+| [`plugins/`](plugins) | Dynamic C-ABI v2 plugins (`zipp-lang-ts`, `zipp-lang-python`, `zipp-lang-php`, `zipp-lang-rust`, `zipp-lang-lua`, `zipp-plugin-node`, `zipp-plugin-gpu` + `zipp-plugin-gpu-core`). |
 | [`crates/zipp-wasm`](crates/zipp-wasm/README.md) | The WebAssembly engines and the [embed kit](crates/zipp-wasm/embed-kit/README.md). |
-| [`crates/zipp-sandbox`](crates/zipp-sandbox/README.md) | The hardened native runner for untrusted code. |
-| [`crates/zipp-gpu`](crates/zipp-gpu) | Native GPU execution for Python graphs. |
-| [`crates/regress-fork`](crates/regress-fork) | The regular-expression engine. |
+| [`crates/zipp-sandbox`](crates/zipp-sandbox/README.md) | Separately resolved hardened native runner (`#![forbid(unsafe_code)]`, no JIT, no plugins). |
+| [`crates/zipp-regress`](crates/zipp-regress) | Project-maintained ECMAScript regular-expression engine. |
 
 [How ZIPP works](docs/ARCHITECTURE.md) follows a program from source to
 machine code.
@@ -310,8 +356,15 @@ machine code.
 ```sh
 git clone https://github.com/f2i-com/zipp.org.git zipp
 cd zipp
-cargo build --locked --release
+cargo build --locked --release -p zipp-cli
 ./target/release/zipp js app.js
+```
+
+To build the core CLI together with all 7 dynamic plugins and `plugins/plugins.sha256` on Windows:
+
+```powershell
+.\tools\build_all.ps1
+.\target\release\zipp.exe --strict-plugins plugin list
 ```
 
 You need stable Rust (releases build with 1.92) and a C toolchain (the MSVC Build

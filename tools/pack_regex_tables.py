@@ -91,7 +91,7 @@ def pack_string_sets(source):
     test = "\n#[cfg(test)]\n#[test]\nfn all_packed_string_sets_match_generated_source() {\n" + "\n".join(checks) + "\n}\n"
     return source, test
 
-ROOT = Path(__file__).resolve().parents[1] / "crates/regress-fork/src"
+ROOT = Path(__file__).resolve().parents[1] / "crates/zipp-regress/src"
 PATTERN = re.compile(r"((?:pub\(crate\) )?(?:const|static) (\w+)): (?:\[Interval; \d+\]\s*=\s*\[|PackedIntervals\s*=\s*(?:packed|direct)_intervals!\[)(.*?)\];", re.S)
 
 for name in ("unicodetables.rs", "unicodetables_unknown.rs"):
