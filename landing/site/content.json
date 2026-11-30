@@ -198,9 +198,9 @@
                   "note": "Node 36.3 ms, Bun 55.6 ms, Deno 92.3 ms on the same machine."
                 },
                 {
-                  "value": "1.28 MB",
+                  "value": "1.27 MB",
                   "label": "WebAssembly engine on the wire (Brotli)",
-                  "note": "JavaScript-only engine file of v0.0.40, bindings included, 4.95 MB raw. ZIPP Lite: 0.80 MB."
+                  "note": "JavaScript-only engine file of v0.0.44, bindings included, 4.91 MB raw. ZIPP Lite: 0.80 MB."
                 }
               ]
             },
@@ -349,7 +349,7 @@
             },
             {
               "type": "p",
-              "text": "Since v0.0.26 each engine is one `.wasm` file that carries its own bindings. In v0.0.40 the JavaScript-only engine is 4,947,842 bytes raw and 1,276,646 bytes after Brotli, and ZIPP Lite, the JavaScript core without `Intl` and `Temporal` built for size, 2,906,344 and 797,433; `javascript-typescript` is 5,285,552 raw and 1,347,702 after Brotli; `javascript-php` is 6,076,074 raw and 1,490,335 after Brotli; `javascript-rust` is 5,994,592 raw and 1,476,751 after Brotli; `javascript-python` with torch built in is 9,640,441 bytes raw and 2,214,700 on the wire, and `javascript-python-base` without torch is 7,599,903 raw and 1,836,474 after Brotli (with the torch package 403,356 bytes after Brotli). The JavaScript-only engine is about three times the size of QuickJS-NG's WebAssembly reactor, a trade-off documented plainly on the [WebAssembly page](/wasm/), which also explains the loader, composable `addAppBridge` plugins, the Worker-termination deadline model and the resource limits."
+              "text": "Since v0.0.26 each engine is one `.wasm` file that carries its own bindings. In v0.0.44 the JavaScript-only engine is 4,911,265 bytes raw and 1,272,071 bytes after Brotli, and ZIPP Lite, the JavaScript core without `Intl` and `Temporal` built for size, 2,867,631 and 795,405; `javascript-typescript` is 5,290,576 raw and 1,355,493 after Brotli; `javascript-php` is 6,488,658 raw and 1,590,825 after Brotli; `javascript-rust` is 5,958,802 raw and 1,471,757 after Brotli; `javascript-python` with torch built in is 9,768,130 bytes raw and 2,235,989 on the wire, and `javascript-python-base` without torch is 7,725,665 raw and 1,858,949 after Brotli (with the torch package 403,533 bytes after Brotli). The JavaScript-only engine is about three times the size of QuickJS-NG's WebAssembly reactor, a trade-off documented plainly on the [WebAssembly page](/wasm/), which also explains the loader, composable `addAppBridge` plugins, the Worker-termination deadline model and the resource limits."
             }
           ]
         },
@@ -771,13 +771,13 @@
           "blocks": [
             {
               "type": "p",
-              "text": "Two WebAssembly engines include the Python frontend. `zipp-<v>-javascript-python-base.wasm` leaves torch out (1,836,474 bytes after Brotli in v0.0.40, bindings included) and adds it at run time from the 403,356-byte torch package, `zipp-<v>-torch-package.wasm`, through `addPythonPackage`, which checks the package's format, engine ABI hash and the SHA-256 of every file first; the embed kit's `zipp.mjs` loads the pair in one step with `loadZipp({ engine, packages })`. `zipp-<v>-javascript-python.wasm` has torch built in (2,078,280 bytes after Brotli). A browser host calls `engine.initSource(source, \"python\")` for one file or `engine.initPythonProject(files, entry, argv)` for a folder, then drains output and host requests. `prewarmPython()` compiles the Python runtime ahead of use; the playground calls it when idle, so the first Python run takes about 20 ms instead of 220."
+              "text": "Two WebAssembly engines include the Python frontend. `zipp-<v>-javascript-python-base.wasm` leaves torch out (1,858,949 bytes after Brotli in v0.0.44, bindings included) and adds it at run time from the 403,533-byte torch package, `zipp-<v>-torch-package.wasm`, through `addPythonPackage`, which checks the package's format, engine ABI hash and the SHA-256 of every file first; the embed kit's `zipp.mjs` loads the pair in one step with `loadZipp({ engine, packages })`. `zipp-<v>-javascript-python.wasm` has torch built in (2,235,989 bytes after Brotli). A browser host calls `engine.initSource(source, \"python\")` for one file or `engine.initPythonProject(files, entry, argv)` for a folder, then drains output and host requests. `prewarmPython()` compiles the Python runtime ahead of use; the playground calls it when idle, so the first Python run takes about 20 ms instead of 220."
             },
             {
               "type": "code",
               "caption": "In a Web Worker",
               "lang": "javascript",
-              "code": "import { loadZipp } from './zipp.mjs'\nconst zipp = await loadZipp('./zipp-0.0.40-javascript-python.wasm')\nconst engine = new zipp.Engine()\nengine.initSource('print(sum(range(10)))', 'python')\nconsole.log(engine.takeOutput())   // 45\nengine.dispose()"
+              "code": "import { loadZipp } from './zipp.mjs'\nconst zipp = await loadZipp('./zipp-0.0.44-javascript-python.wasm')\nconst engine = new zipp.Engine()\nengine.initSource('print(sum(range(10)))', 'python')\nconsole.log(engine.takeOutput())   // 45\nengine.dispose()"
             },
             {
               "type": "p",
@@ -998,7 +998,7 @@
           "blocks": [
             {
               "type": "p",
-              "text": "Published from v0.0.40 as `zipp-0.0.40-javascript-php.wasm` (6,076,074 bytes raw, 1,490,335 bytes after Brotli-11), the browser build compiles out native filesystem and process-environment access under `safe-sandbox` and replaces them with a caller-supplied virtual filesystem."
+              "text": "Published in v0.0.44 as `zipp-0.0.44-javascript-php.wasm` (6,488,658 bytes raw, 1,590,825 bytes after Brotli-11), the browser build compiles out native filesystem and process-environment access under `safe-sandbox` and replaces them with a caller-supplied virtual filesystem."
             },
             {
               "type": "p",
@@ -1089,7 +1089,7 @@
             },
             {
               "type": "p",
-              "text": "In the browser, `zipp-0.0.40-javascript-rust.wasm` (5,994,592 bytes raw, 1,476,751 bytes after Brotli-11) compiles out host filesystem, process and TCP networking under `safe-sandbox`, substituting an in-memory binary-safe VFS overlay (`RustProgramConfig::vfs`) and Axum/SQLx worker-boot dispatch over host-owned `addAppBridge` capabilities."
+              "text": "In the browser, `zipp-0.0.44-javascript-rust.wasm` (5,958,802 bytes raw, 1,471,757 bytes after Brotli-11) compiles out host filesystem, process and TCP networking under `safe-sandbox`, substituting an in-memory binary-safe VFS overlay (`RustProgramConfig::vfs`) and Axum/SQLx worker-boot dispatch over host-owned `addAppBridge` capabilities."
             },
             {
               "type": "p",
@@ -1152,7 +1152,7 @@
             },
             {
               "type": "table",
-              "caption": "Engine sizes in the v0.0.40 release assets, bindings included (Brotli-11 computed from each file)",
+              "caption": "Engine sizes in the v0.0.44 release assets, bindings included (Brotli-11 computed from each file)",
               "head": [
                 "Variant",
                 "Languages",
@@ -1163,50 +1163,50 @@
                 [
                   "`javascript` (default)",
                   "JavaScript",
-                  "4,947,842",
-                  "1,276,646"
+                  "4,911,265",
+                  "1,272,071"
                 ],
                 [
                   "`javascript-lite`",
                   "JavaScript core without `Intl` and `Temporal`, built for size",
-                  "2,906,344",
-                  "797,433"
+                  "2,867,631",
+                  "795,405"
                 ],
                 [
                   "`javascript-typescript`",
                   "JavaScript + TypeScript and TSX",
-                  "5,285,552",
-                  "1,347,702"
+                  "5,290,576",
+                  "1,355,493"
                 ],
                 [
                   "`javascript-php`",
                   "JavaScript + PHP 8.x (`PhpApp` SAPI & SQL bridge)",
-                  "6,076,074",
-                  "1,490,335"
+                  "6,488,658",
+                  "1,590,825"
                 ],
                 [
                   "`javascript-rust`",
                   "JavaScript + Rust (Axum/SQLx worker-boot)",
-                  "5,994,592",
-                  "1,476,751"
+                  "5,958,802",
+                  "1,471,757"
                 ],
                 [
                   "`javascript-python-base`",
                   "JavaScript + Python 3.13, torch as a package",
-                  "7,599,903",
-                  "1,836,474"
+                  "7,725,665",
+                  "1,858,949"
                 ],
                 [
                   "`torch-package`",
                   "The torch package for `javascript-python-base`",
                   "2,163,109",
-                  "403,356"
+                  "403,533"
                 ],
                 [
                   "`javascript-python`",
                   "JavaScript + Python 3.13 with torch built in",
-                  "9,640,441",
-                  "2,214,700"
+                  "9,768,130",
+                  "2,235,989"
                 ],
                 [
                   "QuickJS-NG v0.16.2 reactor, for scale",
@@ -1218,7 +1218,7 @@
             },
             {
               "type": "p",
-              "text": "Each file is `zipp-<v>-<variant>.wasm` and carries the JavaScript bindings generated for its build, the glue that releases up to v0.0.25 shipped as a separate file: in v0.0.40 they add 56,996 bytes raw and 12,775 after Brotli to the JavaScript engine (4,890,846 raw and 1,263,871 after Brotli without bindings). Zipp's JavaScript engine is about 3.24× QuickJS-NG's raw and 3.06× on the wire as published, and ZIPP Lite 1.90× and 1.91×. Dedicated `javascript-php` (1.49 MB on the wire) and `javascript-rust` (1.48 MB) modules ship alongside the JavaScript, Lite, TypeScript and Python variants. A page that never imports torch can serve `javascript-python-base` and skip the package; one that does fetches it on demand, and the pair costs slightly more than `javascript-python` because the package carries its own copy of the kernels' support code. A Python-only variant was tried and came out 85 bytes larger than the combined module, so it does not exist. Every module retains the audited 51-function host import surface (plus `zippTorchKernel` on Python builds) and is compiled with `safe-sandbox`, `meter-only`, `wasm-no-fs-loader` and `wasm-single-agent`, with `overflow-checks` left on in release."
+              "text": "Each file is `zipp-<v>-<variant>.wasm` and carries the JavaScript bindings generated for its build, the glue that releases up to v0.0.25 shipped as a separate file: in v0.0.44 they add 56,996 bytes raw and 12,721 after Brotli to the JavaScript engine (4,854,269 raw and 1,259,350 after Brotli without bindings). Zipp's JavaScript engine is about 3.21× QuickJS-NG's raw and 3.05× on the wire as published, and ZIPP Lite 1.88× and 1.91×. Dedicated `javascript-php` (1.59 MB on the wire) and `javascript-rust` (1.47 MB) modules ship alongside the JavaScript, Lite, TypeScript and Python variants. A page that never imports torch can serve `javascript-python-base` and skip the package; one that does fetches it on demand, and the pair costs slightly more than `javascript-python` because the package carries its own copy of the kernels' support code. A Python-only variant was tried and came out 85 bytes larger than the combined module, so it does not exist. Every module retains the audited 51-function host import surface (plus `zippTorchKernel` on Python builds) and is compiled with `safe-sandbox`, `meter-only`, `wasm-no-fs-loader` and `wasm-single-agent`, with `overflow-checks` left on in release."
             }
           ]
         },
@@ -1229,7 +1229,7 @@
               "type": "code",
               "caption": "engine.worker.js",
               "lang": "javascript",
-              "code": "import { loadZipp } from './zipp.mjs'\nconst zipp = await loadZipp('./zipp-0.0.40-javascript.wasm')\nconsole.log(zipp.languages)  // [\"javascript\"], [\"javascript\",\"php\"], [\"javascript\",\"rust\"], ...\n\nconst engine = new zipp.Engine()\nengine.setInstructionBudget(200_000_000)\nengine.initScript('const xs = [3,1,2]; console.log(xs.sort())')\nconsole.log(engine.takeConsole())\nconsole.log(engine.evalInContext('xs.length'))  // \"3\"\nengine.dispose()"
+              "code": "import { loadZipp } from './zipp.mjs'\nconst zipp = await loadZipp('./zipp-0.0.44-javascript.wasm')\nconsole.log(zipp.languages)  // [\"javascript\"], [\"javascript\",\"php\"], [\"javascript\",\"rust\"], ...\n\nconst engine = new zipp.Engine()\nengine.setInstructionBudget(200_000_000)\nengine.initScript('const xs = [3,1,2]; console.log(xs.sort())')\nconsole.log(engine.takeConsole())\nconsole.log(engine.evalInContext('xs.length'))  // \"3\"\nengine.dispose()"
             },
             {
               "type": "p",
@@ -1349,7 +1349,7 @@
             },
             {
               "type": "table",
-              "caption": "WebAssembly assets of a release (`<v>` is the version, 0.0.40 for the current one)",
+              "caption": "WebAssembly assets of a release (`<v>` is the version, 0.0.44 for the current one)",
               "head": [
                 "Asset",
                 "Contents"
@@ -1399,7 +1399,7 @@
             },
             {
               "type": "p",
-              "text": "Serve each engine Brotli-compressed, since the sizes above are what it costs on the wire, and check it against the release's `SHA256SUMS`. The release has each one ready as a `.wasm.br` (1,268,242 bytes for the JavaScript engine): send it with `Content-Encoding: br` and `Content-Type: application/wasm` and the browser decodes it. `zipp.mjs` 1.2.0+, in the embed kit from v0.0.27 (and 1.5.0 in v0.0.40), also loads a `.wasm.br` URL itself, decompressing it where the runtime can (Node, Firefox) or falling back to the plain `.wasm` beside it; the plain `.wasm` stays the default. Pin the torch package by hash exactly as you pin the engine: a package built from another engine source is refused by its ABI check, so take it from the same release as the engine. Up to v0.0.25, releases shipped zip archives instead, `zipp-wasm-<version>-web.zip` and its `-web-lite`, `-web-python-base`, `-web-python` and `-web-torch` siblings, each holding the wasm-bindgen glue and the module as two files to be served with matching cache keys, TypeScript declarations, `BUILD-INFO.txt`, `PROFILE.json` and its own `SHA256SUMS`."
+              "text": "Serve each engine Brotli-compressed, since the sizes above are what it costs on the wire, and check it against the release's `SHA256SUMS`. The release has each one ready as a `.wasm.br` (1,272,071 bytes for the JavaScript engine): send it with `Content-Encoding: br` and `Content-Type: application/wasm` and the browser decodes it. `zipp.mjs` 1.2.0+, in the embed kit from v0.0.27 (and 1.5.0 in v0.0.44), also loads a `.wasm.br` URL itself, decompressing it where the runtime can (Node, Firefox) or falling back to the plain `.wasm` beside it; the plain `.wasm` stays the default. Pin the torch package by hash exactly as you pin the engine: a package built from another engine source is refused by its ABI check, so take it from the same release as the engine. Up to v0.0.25, releases shipped zip archives instead, `zipp-wasm-<version>-web.zip` and its `-web-lite`, `-web-python-base`, `-web-python` and `-web-torch` siblings, each holding the wasm-bindgen glue and the module as two files to be served with matching cache keys, TypeScript declarations, `BUILD-INFO.txt`, `PROFILE.json` and its own `SHA256SUMS`."
             }
           ]
         },
@@ -1411,11 +1411,11 @@
               "type": "code",
               "caption": "Running a program in a sandbox with `zipp.mjs`",
               "lang": "javascript",
-              "code": "import { loadZipp } from \"./zipp.mjs\"\n\nconst zipp = await loadZipp(\"./zipp-0.0.40-javascript.wasm\")\nconst sandbox = await zipp.createSandbox({\n  limits: { instructions: 50_000_000, timeoutMs: 5000 },\n  permissions: {\n    storage: { initial: { theme: \"dark\" } },        // a private, in-memory localStorage\n    files: { \"notes.txt\": \"hello\" },                 // read with host.callSync(\"fs.read\", ...)\n    network: [\"https://api.example.com/\"],          // the only URLs its fetch() may reach\n  },\n  host: { \"clock.now\": () => Date.now() },          // answers host.call(\"clock.now\", ...)\n})\nconst { output } = await sandbox.run(source)       // throws a ZippSandboxError on failure\nawait sandbox.close()"
+              "code": "import { loadZipp } from \"./zipp.mjs\"\n\nconst zipp = await loadZipp(\"./zipp-0.0.44-javascript.wasm\")\nconst sandbox = await zipp.createSandbox({\n  limits: { instructions: 50_000_000, timeoutMs: 5000 },\n  permissions: {\n    storage: { initial: { theme: \"dark\" } },        // a private, in-memory localStorage\n    files: { \"notes.txt\": \"hello\" },                 // read with host.callSync(\"fs.read\", ...)\n    network: [\"https://api.example.com/\"],          // the only URLs its fetch() may reach\n  },\n  host: { \"clock.now\": () => Date.now() },          // answers host.call(\"clock.now\", ...)\n})\nconst { output } = await sandbox.run(source)       // throws a ZippSandboxError on failure\nawait sandbox.close()"
             },
             {
               "type": "p",
-              "text": "A sandbox is default-deny. It starts with no storage, no files, no network and no host functions: without a grant, `localStorage` and the file calls throw an `Error` whose message begins `SecurityError:`, `fetch` does not exist, and `host.call` answers `denied`. Each permission opens one door: `storage` a private in-memory `localStorage`; `files` a map of paths to text, read-only unless `writable`; `network` a `fetch` that reaches only the listed origins or URL prefixes, with no cookies or credentials and redirects refused unless allowed; `host` the named functions. `limits.instructions` is a step budget the engine enforces, and `limits.timeoutMs` bounds each `run` or `call`: by default every sandbox runs in its own Worker, which is terminated when that time runs out. A failure is a `ZippSandboxError` whose `category` is `guest`, `source`, `resource`, `timeout`, `host` or `usage`, with whatever the program printed before it. The [sandbox playground](/sandbox/playground/) runs the 0.0.40 JavaScript engine this way and lets you switch each permission and limit and see the result."
+              "text": "A sandbox is default-deny. It starts with no storage, no files, no network and no host functions: without a grant, `localStorage` and the file calls throw an `Error` whose message begins `SecurityError:`, `fetch` does not exist, and `host.call` answers `denied`. Each permission opens one door: `storage` a private in-memory `localStorage`; `files` a map of paths to text, read-only unless `writable`; `network` a `fetch` that reaches only the listed origins or URL prefixes, with no cookies or credentials and redirects refused unless allowed; `host` the named functions. `limits.instructions` is a step budget the engine enforces, and `limits.timeoutMs` bounds each `run` or `call`: by default every sandbox runs in its own Worker, which is terminated when that time runs out. A failure is a `ZippSandboxError` whose `category` is `guest`, `source`, `resource`, `timeout`, `host` or `usage`, with whatever the program printed before it. The [sandbox playground](/sandbox/playground/) runs the 0.0.44 JavaScript engine this way and lets you switch each permission and limit and see the result."
             },
             {
               "type": "p",
@@ -3691,7 +3691,7 @@
               "type": "code",
               "caption": "Cargo.toml",
               "lang": "toml",
-              "code": "[dependencies]\nzipp-vm = { git = \"https://github.com/f2i-com/zipp.org\", tag = \"v0.0.40\" }"
+              "code": "[dependencies]\nzipp-vm = { git = \"https://github.com/f2i-com/zipp.org\", tag = \"v0.0.44\" }"
             },
             {
               "type": "code",
@@ -3731,7 +3731,7 @@
               "type": "code",
               "caption": "host.js, inside a dedicated Worker",
               "lang": "javascript",
-              "code": "import { loadZipp } from './zipp.mjs'\nconst { Engine } = await loadZipp('./zipp-0.0.40-javascript.wasm')\n\nconst engine = new Engine()\nengine.setSyncHostCapabilities(['db.query', 'ls.getItem'])\nengine.setDbBridge(tenantScopedDb)\nengine.setLocalStorageBridge(tenantScopedStorage)\nengine.setInstructionBudget(500_000_000)\nengine.initScript(source)\n\n// Later entries, same globals:\nconst rendered = engine.callFunction('render', [{ user: 'ada' }])\nfor (const call of engine.drainPendingHostCalls()) {\n  engine.resolveHostCallback(call.id, await handle(call))\n}\nengine.pump()"
+              "code": "import { loadZipp } from './zipp.mjs'\nconst { Engine } = await loadZipp('./zipp-0.0.44-javascript.wasm')\n\nconst engine = new Engine()\nengine.setSyncHostCapabilities(['db.query', 'ls.getItem'])\nengine.setDbBridge(tenantScopedDb)\nengine.setLocalStorageBridge(tenantScopedStorage)\nengine.setInstructionBudget(500_000_000)\nengine.initScript(source)\n\n// Later entries, same globals:\nconst rendered = engine.callFunction('render', [{ user: 'ada' }])\nfor (const call of engine.drainPendingHostCalls()) {\n  engine.resolveHostCallback(call.id, await handle(call))\n}\nengine.pump()"
             },
             {
               "type": "p",
@@ -3874,7 +3874,7 @@
           "blocks": [
             {
               "type": "p",
-              "text": "The [sandbox playground](/sandbox/playground/) runs JavaScript in a sandbox of the 0.0.40 WebAssembly loader, `zipp.mjs`, with a switch for each permission (storage, files, network, host functions) and each limit (steps and time). Run a program with a permission off to see the refusal, switch it on to see what the program gets, or run a loop that never ends and watch the limit stop it. To run the same sandbox in a page of your own, start from the [embed section of the home page](/#embed): an engine `.wasm`, `zipp.mjs` and a starter project."
+              "text": "The [sandbox playground](/sandbox/playground/) runs JavaScript in a sandbox of the 0.0.44 WebAssembly loader, `zipp.mjs`, with a switch for each permission (storage, files, network, host functions) and each limit (steps and time). Run a program with a permission off to see the refusal, switch it on to see what the program gets, or run a loop that never ends and watch the limit stop it. To run the same sandbox in a page of your own, start from the [embed section of the home page](/#embed): an engine `.wasm`, `zipp.mjs` and a starter project."
             }
           ]
         },
@@ -3909,7 +3909,7 @@
             },
             {
               "type": "p",
-              "text": "Try two real FormLogic apps — **Kiln & Wheel Pottery Studio** (HTML/JS + PHP 8 PDO + SQLite 3) and **BrewDesk Café Ops** (Slim 4 + PHP 8 + SQLite 3) — live inside SoftN containers on ZIPP v0.0.40 WASM in the [FormLogic × SoftN container demo](/container-demo/), complete with an inspector showing the bundle manifest, PHP source, SQLite schema, and bridge events."
+              "text": "Try two real FormLogic apps — **Kiln & Wheel Pottery Studio** (HTML/JS + PHP 8 PDO + SQLite 3) and **BrewDesk Café Ops** (Slim 4 + PHP 8 + SQLite 3) — live inside SoftN containers on ZIPP v0.0.44 WASM in the [FormLogic × SoftN container demo](/container-demo/), complete with an inspector showing the bundle manifest, PHP source, SQLite schema, and bridge events."
             }
           ]
         },
@@ -4224,33 +4224,27 @@
       "dateModified": "2026-11-30",
       "sections": [
         {
-          "heading": "Latest release: v0.0.44 (30 November 2026) · Bundled site engine: v0.0.40",
+          "heading": "Latest release: v0.0.44 (30 November 2026)",
           "blocks": [
             {
               "type": "callout",
               "tone": "note",
               "title": "v0.0.44 — modular C-ABI v2 plugins, Lua 5.4, dynamic WebGPU & Waves 1–14 speedups",
-              "text": "**[v0.0.44](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.44)** ([release notes](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.44.md)) transitions the native CLI to a modular C-ABI v2 dynamic plugin architecture (`plugins/zipp_lang_{lua,ts,php,rust,python}`, `zipp_plugin_{node,gpu}`, SHA-256 manifest enforcement via `--strict-plugins`), adds **Lua 5.4** and pure-Rust **PHP GD/AES**, cuts matched non-PGO app warm times by **9.6%–21.0%** (`defuddle` **1.99×** Node) and pure-interpreter `webforai` time by **59.6%** (**0.58×** V8 `--jitless`), and reaches **0.494× Node** on `bench/real` (**13/13** wins) and **0.549×** across all 30 rows (**29/30** wins) under O3 PGO+PGSO. The interactive playgrounds and embed starter on this site currently pin the published `v0.0.40` WebAssembly asset set tabulated below."
-            },
-            {
-              "type": "p",
-              "text": "The table below lists the published **v0.0.40** asset byte sizes pinned by this site's embedded playgrounds and starter kit (see [docs/releases/0.0.40.md](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.40.md); for `v0.0.41`–`v0.0.44` see the All releases table below)."
+              "text": "**[v0.0.44](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.44)** ([release notes](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.44.md)) transitions the native CLI to a modular C-ABI v2 dynamic plugin architecture (`plugins/zipp_lang_{lua,ts,php,rust,python}`, `zipp_plugin_{node,gpu}`, SHA-256 manifest enforcement via `--strict-plugins`), adds **Lua 5.4** and pure-Rust **PHP GD/AES**, cuts matched non-PGO app warm times by **9.6%–21.0%** (`defuddle` **1.99×** Node) and pure-interpreter `webforai` time by **59.6%** (**0.58×** V8 `--jitless`), and reaches **0.494× Node** on `bench/real` (**13/13** wins) and **0.549×** across all 30 rows (**29/30** wins) under O3 PGO+PGSO. Every interactive playground, container demo, and starter download on this site runs the published `v0.0.44` WebAssembly engines below."
             },
             {
               "type": "ul",
               "items": [
-                "Linux JIT perf-map function labels (PR [#110](https://github.com/f2i-com/zipp.org/pull/110), by [@codeandsolder](https://github.com/codeandsolder)): appends sanitized JS function names (`fn{id}_{name}_{tier}`, capped to 64 ASCII-safe characters) to `ZIPP_PERF_MAP=1` symbols with zero overhead when perf-map profiling is off.",
-                "JavaScript VM, x86-64 JIT & allocator throughput: prevents enclosing `MEM` OSR regions from shadowing inner `INT`/`DOUBLE` loops, adds an exact IEEE-754 4×-unrolled `Float32Array`/`Float64Array` MAC inner-loop prefix, widens `class_member_cache`, adds inline megamorphic class getter/setter dispatch, eliminates unconditional `array_snapshot` clones in `find`/`some`/`every`/`reduce`/`forEach`, adds `replaceAll`/`match`/`split` and `Set`/`Map`/`String` JIT iterator fast paths, plus a 2048-slot `static_append_shape_cache` and `Closure`/`PyAttrs` slot recycling.",
-                "Python VM, JIT & runtime throughput (`0.62×` CPython geomean, 26/36 wins): raises `PyAttrs` `DEPTH_MAX` from 64 to 128 so large stateful objects like `html2text.HTML2Text` stay in layout mode, routes hot object allocations through `OnceLock<StaticKeyPlan>` ready-object pools, caches `STR_HAS_SURROGATE` in `JsStr::memo_state` for O(1) BMP Unicode, adds native `PyTable` hashing and subscripting/len/truth for unmodified `str`/`tuple` subclasses (`NavigableString`, `NamedTuple`), fused `PyTruth` with inline x86-64 fast path, and `memchr`-backed `py_in`.",
-                "Regex (`regress-fork`), WebAssembly / `safe-sandbox`, and PHP/Rust O(1) fixes: `regress-fork` start-predicate extraction, UTF-16 `unit_may_start` prefiltering, and `MatchAttempter` scratch reuse (`1.90×` Node geomean, `literal-utf16` `4.0× -> 0.82×`); pure-safe interpreter IC hits, metered superinstructions, and faster `to_js_bounded` JSON marshalling in WASM (zero `unsafe`, same 51-function import surface); PHP `array_pop` (~65×), PHP cursor loop (~180×), and Rust `VecDeque`/`BTreeMap`/`String::pop` (8.6×) O(N²) fixes.",
-                "v0.0.39 (23 November): exact byte-for-byte Python CLI raw stdout/stderr streaming past 64 KiB with `sys.stdout.buffer` (#108), O(N²) Python string slicing/searching fixes (cutting a 75 KiB `html.parser` parse from `10.1 s` to `66.9 ms`, ~151×), full `textwrap` keyword options, `%RegExp.prototype%` `@@split` fast-slot fix, and pooled `NewPlannedObject` allocation.",
-                "v0.0.38 (22 November): Node ESM `import.meta.resolve` and `process.exitCode` (#99), 23 new Apache-2.0 Python stdlib modules (`html.parser`, `urllib`, `datetime`, `tomllib`, `unittest`, `logging`, `tempfile`, `base64`, `binascii`, `shlex`, etc.) running unmodified `html2text`, `markdownify`/`bs4`, and `PyYAML` byte-for-byte against CPython, zero-dependency RFC 1950/1951 `zlib`/`ZIP_DEFLATED`, universal newline translation (#105), linear Python `re` astral offsets (#107), and DOM/HTML JIT throughput (#101).",
-                "WebAssembly modules: eight modules in v0.0.40. On the wire (Brotli-11), `javascript` is 1.28 MB, ZIPP Lite 0.80 MB, `javascript-typescript` 1.35 MB, `javascript-php` 1.49 MB, `javascript-rust` 1.48 MB, `javascript-python-base` 1.84 MB, `javascript-python` 2.21 MB, and `torch-package` 0.40 MB. Loader `zipp.mjs` 1.5.0 and host SDK 1.4.0."
+                "Modular C-ABI v2 dynamic plugin architecture (`plugins/`): separates `zipp_lang_lua`, `zipp_lang_ts`, `zipp_lang_php`, `zipp_lang_rust`, `zipp_lang_python`, `zipp_plugin_node`, and `zipp_plugin_gpu` into platform plugin bundles with optional SHA-256 manifest verification (`--strict-plugins` / `plugins.sha256`), slimming the core CLI binaries by 25%–60% (`22.8 MB` portable Windows `.exe`, `28.2 MB` Linux x86-64, `16.8 MB` Linux arm64, `10.0 MB` Linux armv7).",
+                "Lua 5.4 & pure-Rust PHP GD/AES: ships a new `zipp_lang_lua` plugin (Lua 5.4 syntax, tables, metatables, closures, coroutines, `string`/`table`/`math` libraries) alongside zero-C-dependency pure-Rust PHP `gd` (PNG/JPEG/WebP/GIF) and `openssl_encrypt`/`openssl_decrypt` AES.",
+                "Waves 1–14 interpreter & JIT gains (`bench/apps` matched non-PGO): cuts warm times by **9.6%–21.0%** (`defuddle` **1.99×** Node, `webforai` **2.59×** Node, `html2text` **0.95×** CPython) and slashes pure-interpreter (`ZIPP_NOJIT=1`) times by **20.8%–59.6%** (**0.935×** V8 `--jitless` wall geomean across the three apps; `webforai` **0.58×** V8 `--jitless`).",
+                "Canonical O3 PGO+PGSO suite & Tier O Windows hardening: **0.494×** Node on `bench/real` (**13/13** wins) and **0.549×** across all 30 rows (**29/30** wins); emits Windows x64 4 KiB `__chkstk`-equivalent guard-page probes in Tier O prologues and fixes Tier O `RegExp.exec` / own-`return` iterator parity.",
+                "WebAssembly modules: eight modules in v0.0.44. On the wire (Brotli-11), `javascript` is 1.27 MB, ZIPP Lite 0.80 MB, `javascript-typescript` 1.36 MB, `javascript-php` 1.59 MB, `javascript-rust` 1.47 MB, `javascript-python-base` 1.86 MB, `javascript-python` 2.24 MB, and `torch-package` 0.40 MB. Loader `zipp.mjs` 1.5.0 and host SDK 1.4.0."
               ]
             },
             {
               "type": "table",
-              "caption": "v0.0.40 assets",
+              "caption": "v0.0.44 assets",
               "head": [
                 "Asset",
                 "Bytes",
@@ -4258,125 +4252,145 @@
               ],
               "rows": [
                 [
-                  "`zipp-0.0.40-windows-x86_64-portable.exe`",
-                  "31,770,624",
-                  "Native CLI for Windows x86-64, complete: JavaScript/TypeScript with x86-64 JIT, Node programs, WebAssembly on Wasmtime, Python 3.13 with JIT and torch, PHP 8.x with HTTP Worker Mode, Rust with `--test`/`--serve`/`--watch`, and native GPU; runs from anywhere"
+                  "`zipp-0.0.44-windows-x86_64-portable.exe`",
+                  "22,829,056",
+                  "Core native CLI for Windows x86-64: JavaScript with Tier-A/C/O x86-64 JIT, WebAssembly on Wasmtime, and C-ABI v2 dynamic plugin loader; pair with `-plugins.zip` for Lua/TS/Node/PHP/Rust/Python/WebGPU"
                 ],
                 [
-                  "`zipp-0.0.40-windows-x86_64-installer.msi`",
-                  "9,961,472",
+                  "`zipp-0.0.44-windows-x86_64-installer.msi`",
+                  "7,458,816",
                   "The same CLI as a per-user install into `%LOCALAPPDATA%\\Programs\\ZIPP` that adds `zipp` to the user's PATH; no administrator rights"
                 ],
                 [
-                  "`zipp-0.0.40-linux-x86_64`",
-                  "37,617,352",
-                  "Native CLI for Linux x86-64, same contents; glibc 2.35 or later, `chmod +x` after downloading"
+                  "`zipp-0.0.44-windows-x86_64-plugins.zip`",
+                  "10,354,179",
+                  "Modular C-ABI v2 plugins for Windows x86-64 (`zipp_lang_{lua,ts,php,rust,python}.dll`, `zipp_plugin_{node,gpu}.dll`) + `plugins.sha256` manifest"
                 ],
                 [
-                  "`zipp-0.0.40-linux-arm64`",
-                  "28,346,152",
-                  "Native CLI for 64-bit Arm Linux"
+                  "`zipp-0.0.44-linux-x86_64`",
+                  "28,153,960",
+                  "Core native CLI for Linux x86-64; glibc 2.35 or later, `chmod +x` after downloading"
                 ],
                 [
-                  "`zipp-0.0.40-linux-armv7`",
-                  "24,760,364",
-                  "Native CLI for 32-bit Arm Linux with hard float, interpreter only, WebAssembly on wasmi"
+                  "`zipp-0.0.44-linux-x86_64-plugins.tar.gz`",
+                  "11,100,006",
+                  "Modular C-ABI v2 plugins for Linux x86-64 (`libzipp_*.so`) + `plugins.sha256` manifest"
                 ],
                 [
-                  "`zipp-0.0.40-javascript.wasm`",
-                  "4,947,842",
+                  "`zipp-0.0.44-linux-arm64`",
+                  "16,754,200",
+                  "Core native CLI for 64-bit Arm Linux"
+                ],
+                [
+                  "`zipp-0.0.44-linux-arm64-plugins.tar.gz`",
+                  "8,941,511",
+                  "Modular C-ABI v2 plugins for 64-bit Arm Linux (`libzipp_*.so`) + `plugins.sha256` manifest"
+                ],
+                [
+                  "`zipp-0.0.44-linux-armv7`",
+                  "9,959,188",
+                  "Core native CLI for 32-bit Arm Linux with hard float, interpreter only, WebAssembly on wasmi"
+                ],
+                [
+                  "`zipp-0.0.44-linux-armv7-plugins.tar.gz`",
+                  "4,009,689",
+                  "Modular C-ABI v2 plugins for 32-bit Arm Linux (`libzipp_*.so`) + `plugins.sha256` manifest"
+                ],
+                [
+                  "`zipp-0.0.44-javascript.wasm`",
+                  "4,911,265",
                   "JavaScript engine, with `Intl` and `Temporal`, bindings embedded"
                 ],
                 [
-                  "`zipp-0.0.40-javascript.wasm.br`",
-                  "1,276,646",
+                  "`zipp-0.0.44-javascript.wasm.br`",
+                  "1,272,071",
                   "The same compressed with Brotli (quality 11)"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-lite.wasm`",
-                  "2,906,344",
+                  "`zipp-0.0.44-javascript-lite.wasm`",
+                  "2,867,631",
                   "ZIPP Lite: JavaScript core without `Intl` and `Temporal`, built for size"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-lite.wasm.br`",
-                  "797,433",
+                  "`zipp-0.0.44-javascript-lite.wasm.br`",
+                  "795,405",
                   "The same compressed with Brotli (quality 11)"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-typescript.wasm`",
-                  "5,285,552",
+                  "`zipp-0.0.44-javascript-typescript.wasm`",
+                  "5,290,576",
                   "JavaScript and TypeScript (with TSX)"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-typescript.wasm.br`",
-                  "1,347,702",
+                  "`zipp-0.0.44-javascript-typescript.wasm.br`",
+                  "1,355,493",
                   "The same compressed with Brotli (quality 11)"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-php.wasm`",
-                  "6,076,074",
-                  "JavaScript and PHP 8.x, with `PhpApp` SAPI and SQL bridge"
+                  "`zipp-0.0.44-javascript-php.wasm`",
+                  "6,488,658",
+                  "JavaScript and PHP 8.x, with `PhpApp` SAPI, pure-Rust GD/AES, and SQL bridge"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-php.wasm.br`",
-                  "1,490,335",
+                  "`zipp-0.0.44-javascript-php.wasm.br`",
+                  "1,590,825",
                   "The same compressed with Brotli (quality 11)"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-rust.wasm`",
-                  "5,994,592",
+                  "`zipp-0.0.44-javascript-rust.wasm`",
+                  "5,958,802",
                   "JavaScript and Rust, with binary VFS overlay and Axum/SQLx worker-boot"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-rust.wasm.br`",
-                  "1,476,751",
+                  "`zipp-0.0.44-javascript-rust.wasm.br`",
+                  "1,471,757",
                   "The same compressed with Brotli (quality 11)"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-python-base.wasm`",
-                  "7,599,903",
+                  "`zipp-0.0.44-javascript-python-base.wasm`",
+                  "7,725,665",
                   "JavaScript and Python 3.13, torch omitted; loads the torch package at run time"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-python-base.wasm.br`",
-                  "1,836,474",
+                  "`zipp-0.0.44-javascript-python-base.wasm.br`",
+                  "1,858,949",
                   "The same compressed with Brotli (quality 11)"
                 ],
                 [
-                  "`zipp-0.0.40-torch-package.wasm`",
+                  "`zipp-0.0.44-torch-package.wasm`",
                   "2,163,109",
                   "The torch package for the `-python-base` engine"
                 ],
                 [
-                  "`zipp-0.0.40-torch-package.wasm.br`",
-                  "403,356",
+                  "`zipp-0.0.44-torch-package.wasm.br`",
+                  "403,533",
                   "The same compressed with Brotli (quality 11)"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-python.wasm`",
-                  "9,640,441",
+                  "`zipp-0.0.44-javascript-python.wasm`",
+                  "9,768,130",
                   "JavaScript and Python 3.13 with torch built in"
                 ],
                 [
-                  "`zipp-0.0.40-javascript-python.wasm.br`",
-                  "2,214,700",
+                  "`zipp-0.0.44-javascript-python.wasm.br`",
+                  "2,235,989",
                   "The same compressed with Brotli (quality 11)"
                 ],
                 [
-                  "`zipp-0.0.40-wasm-embed-kit.zip`",
-                  "220,131",
+                  "`zipp-0.0.44-wasm-embed-kit.zip`",
+                  "220,133",
                   "`zipp.mjs` (1.5.0) and types, host SDK (1.4.0), engine types, GPU adapter, docs and examples"
                 ],
                 [
                   "`SHA256SUMS`",
-                  "2,203",
+                  "2,624",
                   "SHA-256 checksums for every file in the release"
                 ]
               ]
             },
             {
               "type": "p",
-              "text": "Release page and checksums: [github.com/f2i-com/zipp.org/releases/tag/v0.0.40](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.40)."
+              "text": "Release page and checksums: [github.com/f2i-com/zipp.org/releases/tag/v0.0.44](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.44)."
             }
           ]
         },
@@ -4387,7 +4401,7 @@
               "type": "code",
               "caption": "From a release download",
               "lang": "shell",
-              "code": "# Windows: the portable .exe runs from wherever you saved it\n.\\zipp-0.0.40-windows-x86_64-portable.exe js app.js\n# or install zipp-0.0.40-windows-x86_64-installer.msi, which adds zipp to\n# your PATH without administrator rights\nzipp js app.js\n\n# Linux x86-64 (zipp-0.0.40-linux-arm64 or -linux-armv7 on Arm), glibc 2.35+\ncurl -fL -o zipp https://github.com/f2i-com/zipp.org/releases/download/v0.0.40/zipp-0.0.40-linux-x86_64\nchmod +x zipp\n./zipp js app.js\n\n# WebAssembly, for a web page: the loader zipp.mjs from the embed kit, and one\n# engine (or its .wasm.br: the same engine, about a quarter of the size)\ncurl -fLO https://github.com/f2i-com/zipp.org/releases/download/v0.0.40/zipp-0.0.40-wasm-embed-kit.zip\nunzip -j zipp-0.0.40-wasm-embed-kit.zip zipp-0.0.40-wasm-embed-kit/zipp.mjs\ncurl -fLO https://github.com/f2i-com/zipp.org/releases/download/v0.0.40/zipp-0.0.40-javascript.wasm\n\n# From source, any platform with Rust 1.92\ngit clone https://github.com/f2i-com/zipp.org && cd zipp.org\ncargo build --locked --release\n./target/release/zipp --version --json"
+              "code": "# Windows: the portable .exe runs from wherever you saved it\n.\\zipp-0.0.44-windows-x86_64-portable.exe js app.js\n# optional plugins (Lua, TS, Node, PHP, Rust, Python, WebGPU): unpack beside zipp\nExpand-Archive zipp-0.0.44-windows-x86_64-plugins.zip -DestinationPath .\n# or install zipp-0.0.44-windows-x86_64-installer.msi, which adds zipp to\n# your PATH without administrator rights\nzipp js app.js\n\n# Linux x86-64 (zipp-0.0.44-linux-arm64 or -linux-armv7 on Arm), glibc 2.35+\ncurl -fL -o zipp https://github.com/f2i-com/zipp.org/releases/download/v0.0.44/zipp-0.0.44-linux-x86_64\nchmod +x zipp\n# optional plugins: unpack plugins/ beside the binary\ncurl -fLO https://github.com/f2i-com/zipp.org/releases/download/v0.0.44/zipp-0.0.44-linux-x86_64-plugins.tar.gz\ntar xzf zipp-0.0.44-linux-x86_64-plugins.tar.gz\n./zipp js app.js\n\n# WebAssembly, for a web page: the loader zipp.mjs from the embed kit, and one\n# engine (or its .wasm.br: the same engine, about a quarter of the size)\ncurl -fLO https://github.com/f2i-com/zipp.org/releases/download/v0.0.44/zipp-0.0.44-wasm-embed-kit.zip\nunzip -j zipp-0.0.44-wasm-embed-kit.zip zipp-0.0.44-wasm-embed-kit/zipp.mjs\ncurl -fLO https://github.com/f2i-com/zipp.org/releases/download/v0.0.44/zipp-0.0.44-javascript.wasm\n\n# From source, any platform with Rust 1.92\ngit clone https://github.com/f2i-com/zipp.org && cd zipp.org\ncargo build --locked --release\n./target/release/zipp --version --json"
             },
             {
               "type": "p",

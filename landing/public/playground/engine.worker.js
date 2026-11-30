@@ -13,7 +13,7 @@
 // `setPythonInput`); JavaScript programs get an identical `ui` object from
 // the one-line shim below and the ordinary JavaScript ABI (`callFunction`,
 // global slots). Either way the page sees the same command arrays.
-import init, * as zipp from "../playground-runtime/zipp_wasm.js?v=8db8c10a7fce271c";
+import init, * as zipp from "../playground-runtime/zipp_wasm.js?v=2a52b65162d8bba2";
 import { createRuntime } from "../gpu-lab/src/runtime.mjs";
 import { createPythonGPUAdapter } from "../gpu-lab/src/zipp-python-adapter.mjs";
 
@@ -43,18 +43,18 @@ const UI_SHIM =
   '}); })();';
 
 const { Engine, zippProfile } = zipp;
-const ready = init({ module_or_path: new URL("../playground-runtime/zipp_wasm_bg.wasm?v=8db8c10a7fce271c", import.meta.url) }).then(() => JSON.parse(zippProfile()));
+const ready = init({ module_or_path: new URL("../playground-runtime/zipp_wasm_bg.wasm?v=2a52b65162d8bba2", import.meta.url) }).then(() => JSON.parse(zippProfile()));
 
 // Optional language engines (PHP 8.x and Rust) are loaded lazily on first run
 // so visitors who only run Python or JavaScript download nothing extra.
 const OPTIONAL_ENGINES = {
   php: {
-    glue: "../container-demo/runtime/engines/zipp-php.glue.js?v=3de174354870cc06",
-    wasm: "../container-demo/runtime/engines/zipp-php.wasm?v=3de174354870cc06",
+    glue: "../container-demo/runtime/engines/zipp-php.glue.js?v=dfa4287e8beb3c04",
+    wasm: "../container-demo/runtime/engines/zipp-php.wasm?v=dfa4287e8beb3c04",
   },
   rust: {
-    glue: "../playground-runtime/rust/zipp_wasm.js?v=ecc8e11438f50531",
-    wasm: "../playground-runtime/rust/zipp_wasm_bg.wasm?v=ecc8e11438f50531",
+    glue: "../playground-runtime/rust/zipp_wasm.js?v=35a8b1367848868a",
+    wasm: "../playground-runtime/rust/zipp_wasm_bg.wasm?v=35a8b1367848868a",
   },
 };
 const optionalModules = new Map();

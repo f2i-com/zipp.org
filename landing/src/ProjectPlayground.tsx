@@ -56,7 +56,7 @@ export function ProjectPlayground() {
       }}>
       <div className="project-playground-heading">
         <div><p className="section-kicker">YOUR FILES. FIVE LANGUAGES.</p><h2 id="project-playground-title">Python, PHP, Rust or JS.<br />Bring the whole folder.</h2></div>
-        <p>Load a local project or pick a built-in Python 3.13, PHP 8.x, Rust, or JavaScript sample and run it on ZIPP v0.0.40 WASM.
+        <p>Load a local project or pick a built-in Python 3.13, PHP 8.x, Rust, or JavaScript sample and run it on ZIPP v0.0.44 WASM.
           Edit code, browse data, watch the canvas, and select WebGL2 or WebGPU
           for supported Torch inference, SGD training and Python compute graphs. Files stay in your browser.</p>
       </div>
@@ -69,12 +69,12 @@ export function ProjectPlayground() {
         <iframe ref={frameRef} className="project-playground-frame" src={PLAYGROUND_URL} title="Zipp folder playground: Python, PHP 8, Rust, JavaScript and browser GPU" />
       ) : (
         <div ref={holderRef} className="project-playground-frame project-playground-standby">
-          <p><strong>The playground loads when you get here.</strong> It boots the JavaScript + Python v0.0.40 engine
+          <p><strong>The playground loads when you get here.</strong> It boots the JavaScript + Python v0.0.44 engine
             (9.6 MB raw, 2.2 MB Brotli; PHP 8 and Rust engines load lazily only when you run a <code>.php</code> or <code>.rs</code> sample), so it waits until you scroll to it, point at it or ask.</p>
           <button type="button" className="button button-secondary" onClick={() => { setFocusFrame(true); want() }}>Load the playground here</button>
         </div>
       )}
-      <p className="project-playground-note">Every language runs inside isolated ZIPP v0.0.40 WebAssembly Workers with execution deadlines.
+      <p className="project-playground-note">Every language runs inside isolated ZIPP v0.0.44 WebAssembly Workers with execution deadlines.
         Browser GPU support depends on your hardware and browser; the console reports the actual backend.
         Eager Torch supports CPU training. Experimental <code>torch.compile</code> supports GPU inference and dense training steps with SGD, momentum, Adam or AdamW; results arrive through a callback. Try Samples → Python: Torch ML training (GPU), PHP 8: enums &amp; multi-file, or Rust: multi-file mod + serde_json.</p>
     </section>

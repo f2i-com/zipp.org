@@ -64,7 +64,7 @@ const containerStack = [
   {
     name: 'ZIPP WASM VMs',
     role: 'Frontend + Backend Workers',
-    detail: 'Two isolated ZIPP v0.0.40 Workers separate UI from backend: frontend JS/TS runs in zipp-javascript-lite (or full JS/TS), while PHP 8, Rust, JS/TS, or Python API routes run in a dedicated Backend Worker under strict instruction, heap, and timeout ceilings.',
+    detail: 'Two isolated ZIPP v0.0.44 Workers separate UI from backend: frontend JS/TS runs in zipp-javascript-lite (or full JS/TS), while PHP 8, Rust, JS/TS, or Python API routes run in a dedicated Backend Worker under strict instruction, heap, and timeout ceilings.',
   },
   {
     name: 'XDB SQLite 3',
@@ -160,7 +160,7 @@ export function ProjectShowcase() {
             <p>
               Launch <strong>Kiln &amp; Wheel Pottery Studio</strong> (9.9 KB: HTML/JS frontend + PHP 8 PDO backend + SQLite 3) or{' '}
               <strong>BrewDesk Café Ops</strong> (242 KB: Slim 4 + PHP 8 + SQLite 3 FormLogic Marketplace pack).
-              Every booking, ticket, and SQL query runs completely in your browser inside isolated ZIPP v0.0.40 WebAssembly Workers — no external server.
+              Every booking, ticket, and SQL query runs completely in your browser inside isolated ZIPP v0.0.44 WebAssembly Workers — no external server.
             </p>
           </div>
           <div className="container-demo-actions">
@@ -177,7 +177,7 @@ export function ProjectShowcase() {
           <iframe
             className="container-demo-frame"
             src={`/container-demo/?app=${demoApp}`}
-            title="Live FormLogic SoftN container running on ZIPP v0.0.40 WebAssembly"
+            title="Live FormLogic SoftN container running on ZIPP v0.0.44 WebAssembly"
           />
         ) : (
           <div className="container-demo-standby">
@@ -185,13 +185,13 @@ export function ProjectShowcase() {
               <div>
                 <small>FRONTEND WORKER</small>
                 <strong>HTML / JS UI → Closed Shadow DOM</strong>
-                <span>ZIPP v0.0.40 JS-Lite · no host window</span>
+                <span>ZIPP v0.0.44 JS-Lite · no host window</span>
               </div>
               <span aria-hidden="true">→</span>
               <div>
                 <small>BACKEND WORKER</small>
                 <strong>fetch("/api/*") → PHP 8 SAPI</strong>
-                <span>ZIPP v0.0.40 PHP · virtual VFS &amp; cookies</span>
+                <span>ZIPP v0.0.44 PHP · virtual VFS &amp; cookies</span>
               </div>
               <span aria-hidden="true">→</span>
               <div>

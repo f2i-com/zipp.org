@@ -38,7 +38,7 @@ import re, textwrap
 
 HTML = """
 <article>
-  <h1>ZIPP v0.0.40 Release Notes</h1>
+  <h1>ZIPP v0.0.44 Release Notes</h1>
   <p>One <strong>Rust register VM</strong> running <em>JavaScript, TypeScript, Python 3.13, PHP 8.x,</em> and <em>Rust</em>.</p>
   <ul>
     <li>23 new Python stdlib modules including <code>html.parser</code> and <code>textwrap</code></li>
@@ -459,7 +459,7 @@ fn main() {
         Task::new(1, "Compile Rust to ZIPP bytecode", "vm", true),
         Task::new(2, "Add PHP & Rust playground samples", "web", true),
         Task::new(3, "Embed FormLogic SoftN container", "web", true),
-        Task::new(4, "Ship v0.0.40 release binaries", "ci", true),
+        Task::new(4, "Ship v0.0.44 release binaries", "ci", true),
         Task::new(5, "Explore next JIT optimizations", "vm", false),
     ];
 
@@ -1040,7 +1040,7 @@ function startWorker() {
   if (worker.instance) worker.instance.terminate();
   for (const p of worker.pending.values()) { clearTimeout(p.timer); p.reject(new Error("engine restarted")); }
   worker.pending.clear();
-  worker.instance = new Worker(new URL("./engine.worker.js?v=ed5780bcea9878ac", import.meta.url), { type: "module" });
+  worker.instance = new Worker(new URL("./engine.worker.js?v=d1f4286b0a6b2d87", import.meta.url), { type: "module" });
   worker.instance.onmessage = (event) => {
     const m = event.data;
     if (m.type === "event") { hostEvent(m); return; }

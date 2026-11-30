@@ -156,6 +156,7 @@ test('release install snippets run the Linux CLI the way releases package it', (
   assert.ok(snippets.length > 0)
   for (const code of snippets) {
     const archives = [...code.matchAll(/tar x\w*f (zipp-[\w.-]+?)\.tar\.gz/g)]
+      .filter(([, bundle]) => !bundle.endsWith('-plugins'))
     for (const [, bundle] of archives) {
       assert.ok(code.includes(`./${bundle}/zipp `), `${bundle}: run the extracted ./${bundle}/zipp`)
       assert.ok(!/(^|\n)\.\/zipp /.test(code), `${bundle}: no ./zipp exists after extraction`)

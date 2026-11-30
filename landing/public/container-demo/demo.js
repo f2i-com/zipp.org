@@ -112,11 +112,11 @@ async function renderInspector() {
   const spec = APPS[currentAppId];
   if (!spec) return;
   if (currentTab === 'boundary') {
-    inspectorNote.textContent = 'Live isolation trace from the SoftN v2 container host and ZIPP v0.0.40 WebAssembly Workers.';
+    inspectorNote.textContent = 'Live isolation trace from the SoftN v2 container host and ZIPP v0.0.44 WebAssembly Workers.';
     inspectorCode.textContent = [
       `Container: ${spec.name} (${spec.bundleUrl})`,
-      `Frontend Worker: ZIPP v0.0.40 (${telFe.textContent}) -> Closed ShadowRoot`,
-      `Backend Worker:  ZIPP v0.0.40 (zipp-php PhpApp SAPI) -> XDB SQLite 3 WASM`,
+      `Frontend Worker: ZIPP v0.0.44 (${telFe.textContent}) -> Closed ShadowRoot`,
+      `Backend Worker:  ZIPP v0.0.44 (zipp-php PhpApp SAPI) -> XDB SQLite 3 WASM`,
       `Permissions:     default-deny (0 host permissions granted; no external egress)`,
       `Host Isolation:  guest scripts cannot reach window, document.cookie, or host DOM`,
       '',
@@ -137,7 +137,7 @@ async function renderInspector() {
     const text = (await currentArchive.readText('manifest.json')) || '(no manifest.json)';
     if (currentTab === tab && currentAppId === appAtStart) inspectorCode.textContent = text;
   } else if (tab === 'backend') {
-    inspectorNote.textContent = `${spec.backendFile} runs inside an isolated ZIPP v0.0.40 PHP 8 Worker; PDO('sqlite:app.db') routes through addAppBridge('sql', ...) to XDB SQLite WASM.`;
+    inspectorNote.textContent = `${spec.backendFile} runs inside an isolated ZIPP v0.0.44 PHP 8 Worker; PDO('sqlite:app.db') routes through addAppBridge('sql', ...) to XDB SQLite WASM.`;
     const src = (await currentArchive.readText(spec.backendFile)) || '(backend entry not found)';
     if (currentTab === tab && currentAppId === appAtStart) {
       inspectorCode.textContent = src.length > 16000 ? `${src.slice(0, 16000)}\n\n// … (${src.length.toLocaleString('en-US')} bytes total)` : src;
@@ -169,7 +169,7 @@ async function mountDemo(appId) {
   resetBtn.disabled = true;
   bootOverlay.hidden = false;
   bootTitle.textContent = `Booting ${spec.name}…`;
-  bootDetail.textContent = 'Fetching .softn container archive and initializing ZIPP v0.0.40 Workers.';
+  bootDetail.textContent = 'Fetching .softn container archive and initializing ZIPP v0.0.44 Workers.';
   bootProgress.style.width = '12%';
 
   if (currentHandle) {
@@ -197,9 +197,9 @@ async function mountDemo(appId) {
     const handle = await mountSoftNContainer(freshStage, {
       source: bytes,
       runtimeUrl: '/container-demo/runtime/',
-      // Reuse the site's v0.0.40 full JavaScript WASM from /sandbox/ without duplicating 5 MB.
+      // Reuse the site's v0.0.44 full JavaScript WASM from /sandbox/ without duplicating 5 MB.
       engineWasm: {
-        javascript: '/sandbox/zipp-0.0.40-javascript.wasm',
+        javascript: '/sandbox/zipp-0.0.44-javascript.wasm',
       },
       appId: `zipp-demo-${spec.id}-${Date.now()}-${seq}`,
       persistStorage: false,

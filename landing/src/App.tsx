@@ -31,7 +31,7 @@ const DOC_LINKS = [
   { href: '/embedding/', title: 'Embedding guide', text: 'The Rust embed API, the browser Engine class, and the CLI as a host.' },
   { href: '/sandbox/', title: 'Sandboxing untrusted code', text: 'Three execution profiles, their guarantees, and their non-guarantees.' },
   { href: SANDBOX_PLAYGROUND_URL, title: 'Sandbox playground', text: 'Run JavaScript in a default-deny sandbox, with a switch for every permission and limit.' },
-  { href: '/container-demo/', title: 'Live FormLogic container', text: 'Run real FormLogic SoftN PHP 8 + SQLite apps inside isolated ZIPP v0.0.40 WASM Workers.' },
+  { href: '/container-demo/', title: 'Live FormLogic container', text: 'Run real FormLogic SoftN PHP 8 + SQLite apps inside isolated ZIPP v0.0.44 WASM Workers.' },
   { href: '/comparisons/', title: 'Compared with QuickJS, Boa and V8', text: 'Where each engine is the better choice, stated fairly.' },
   // A dated snapshot: the figures the /journey/ page itself states (tests/site.test.mjs checks they agree).
   { href: '/journey/', title: 'The Zipp story', text: '3,346 commits in 180 days, to 24 November 2026, told in ten acts with the mistakes left in.' },
@@ -557,7 +557,7 @@ function Playground() {
 
   // This scratchpad loads the engine's internal packaging: the wasm-bindgen glue
   // and the module as two files in public/wasm, extracted from the release's
-  // zipp-0.0.40-javascript.wasm (`package.mjs extract`) and driven by
+  // zipp-0.0.44-javascript.wasm (`package.mjs extract`) and driven by
   // playground.worker.ts. Pages that embed ZIPP use the public path instead,
   // zipp.mjs plus that one .wasm, which the Embed section (EmbedSection.tsx)
   // shows and /sandbox/playground/ runs. tests/adventure.test.mjs exercises this
@@ -785,7 +785,7 @@ function Playground() {
           </div>
         </div>
       </div>
-      <p className="playground-build-note">Bundled engine: <a href={`${GITHUB_URL}/releases/tag/v0.0.40`} target="_blank" rel="noreferrer">ZIPP WASM v0.0.40</a>. Each run uses a disposable Worker with a host-enforced deadline. Repository updates do not swap the engine underneath your code.</p>
+      <p className="playground-build-note">Bundled engine: <a href={`${GITHUB_URL}/releases/tag/v0.0.44`} target="_blank" rel="noreferrer">ZIPP WASM v0.0.44</a>. Each run uses a disposable Worker with a host-enforced deadline. Repository updates do not swap the engine underneath your code.</p>
       <p className="playground-build-note">This scratchpad loads the engine’s internal two-file packaging. To put ZIPP in your own page, use <code>zipp.mjs</code> and one <code>.wasm</code>: see <a href="#embed">Embed ZIPP on your site</a>.</p>
     </section>
   )
@@ -909,7 +909,7 @@ function App() {
             </div>
             <p className="hero-embed">
               <a href="#embed">Embed it in your page</a>: one <code>.wasm</code> engine and <code>zipp.mjs</code> from
-              the <a href={`${GITHUB_URL}/releases/tag/v0.0.40`} target="_blank" rel="noreferrer">v0.0.40 release</a>, nothing to build.
+              the <a href={`${GITHUB_URL}/releases/tag/v0.0.44`} target="_blank" rel="noreferrer">v0.0.44 release</a>, nothing to build.
             </p>
 
             <div className="hero-trust" aria-label="Zipp highlights">

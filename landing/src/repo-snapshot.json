@@ -1,62 +1,50 @@
 {
-  "generated_at": "2026-11-30T05:00:00.000Z",
+  "generated_at": "2026-11-30T07:43:09.657Z",
   "stale": false,
   "source": {
     "repo": "f2i-com/zipp.org",
     "branch": "main",
-    "commit": "f73d510c2a5899e1a6766019c7ffc8811d7fc120"
+    "commit": "4ad340bcdbb8d75a61954d3c96d3684ddef30318"
   },
   "repo": {
-    "stars": 11,
+    "stars": 12,
     "forks": 1,
     "open_issues": 0,
-    "pushed_at": "2026-11-30T05:00:00Z",
+    "pushed_at": "2026-11-30T05:50:03Z",
     "license": "Apache-2.0"
   },
   "release": {
     "tag": "v0.0.44",
     "name": "ZIPP v0.0.44",
     "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.44",
-    "published_at": "2026-11-30T05:00:00Z"
+    "published_at": "2026-11-30T06:30:38Z"
   },
   "releases": [
     {
       "tag": "v0.0.44",
       "name": "ZIPP v0.0.44",
       "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.44",
-      "published_at": "2026-11-30T05:00:00Z"
+      "published_at": "2026-11-30T06:30:38Z"
     },
     {
       "tag": "v0.0.43",
       "name": "ZIPP v0.0.43",
       "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.43",
-      "published_at": "2026-11-28T00:00:00Z"
+      "published_at": "2026-11-28T05:52:20Z"
     },
     {
       "tag": "v0.0.42",
       "name": "ZIPP v0.0.42",
       "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.42",
-      "published_at": "2026-11-26T00:00:00Z"
-    },
-    {
-      "tag": "v0.0.41",
-      "name": "ZIPP v0.0.41",
-      "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.41",
-      "published_at": "2026-11-25T00:00:00Z"
-    },
-    {
-      "tag": "v0.0.40",
-      "name": "ZIPP v0.0.40",
-      "url": "https://github.com/f2i-com/zipp.org/releases/tag/v0.0.40",
-      "published_at": "2026-11-24T05:29:50Z"
+      "published_at": "2026-11-26T11:17:23Z"
     }
   ],
   "commits": {
     "latest": {
-      "sha": "f73d510c2a5899e1a6766019c7ffc8811d7fc120",
-      "message": "Release v0.0.44: modular C-ABI v2 plugin VM, Lua 5.4, dynamic GPU plugin, and Waves 1-14 interpreter/JIT gains",
-      "date": "2026-11-30T05:00:00Z",
-      "url": "https://github.com/f2i-com/zipp.org/commit/f73d510c2a5899e1a6766019c7ffc8811d7fc120"
+      "sha": "4ad340bcdbb8d75a61954d3c96d3684ddef30318",
+      "message": "fix(vm): fix ready-array footprint polling, own-return iterator fast path, and workspace tests",
+      "date": "2026-11-30T05:49:50Z",
+      "url": "https://github.com/f2i-com/zipp.org/commit/4ad340bcdbb8d75a61954d3c96d3684ddef30318"
     }
   },
   "version": "0.0.44",

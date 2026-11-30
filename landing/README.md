@@ -206,8 +206,8 @@ canonical pairs (`84012a2d`, 21 October 2026, recorded as v0.0.28, `f1739644`, 1
 2026, v0.0.26, and `fa8e3b86`, 15 October 2026, v0.0.24) stay in
 `../bench/` as prior series points.
 
-The optional JavaScript story scratchpad's browser engine is v0.0.40, 4,890,846 raw bytes, SHA-256
-`896b9c0cee22df68c169defe632d6927056d32288bf8c2359b6717d838b85b1c`.
+The optional JavaScript story scratchpad's browser engine is v0.0.44, 4,854,269 raw bytes, SHA-256
+`c37fe12531c101063cda412364a0ea99f4979d644aed9eef708f98cfe7b7a03d`.
 Its file pair is fingerprinted together in Vite configuration to avoid loading
 mismatched glue and WASM files. Each run uses a disposable Worker, a 6-second
 host deadline, and the module's instruction and heap limits.
