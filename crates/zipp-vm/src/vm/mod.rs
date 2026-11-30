@@ -401,6 +401,7 @@ impl FrameStack {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.inner.reserve(additional);

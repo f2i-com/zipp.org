@@ -123,7 +123,7 @@ fn decode_pack(bytes: &[u8]) -> Option<Vec<PackEntry>> {
     Some(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "php"))]
 mod tests {
     use super::*;
     use crate::bytecode_codec::{decode, decode_functions, encode, encode_functions};

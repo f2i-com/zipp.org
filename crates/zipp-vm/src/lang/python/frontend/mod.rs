@@ -21,7 +21,7 @@ mod stmts;
 mod symtable;
 #[cfg(test)]
 mod library_check;
-#[cfg(test)]
+#[cfg(all(test, feature = "python"))]
 mod minify_check;
 #[cfg(not(target_arch = "wasm32"))]
 mod code_cache;

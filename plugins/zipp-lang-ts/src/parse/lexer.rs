@@ -388,6 +388,7 @@ impl<'s> Lexer<'s> {
             return c.is_ascii_alphabetic() || c == '$' || c == '_';
         }
         unicode_ident::is_xid_start(c)
+            || matches!(c, '\u{037A}' | '\u{0E33}' | '\u{0EB3}' | '\u{309B}' | '\u{309C}')
     }
 
     /// IdentifierPart — `ID_Continue`, plus ZWNJ/ZWJ which the spec adds
@@ -403,7 +404,10 @@ impl<'s> Lexer<'s> {
         if c.is_ascii() {
             return c.is_ascii_alphanumeric() || c == '$' || c == '_';
         }
-        c == '\u{200C}' || c == '\u{200D}' || unicode_ident::is_xid_continue(c)
+        c == '\u{200C}'
+            || c == '\u{200D}'
+            || unicode_ident::is_xid_continue(c)
+            || matches!(c, '\u{037A}' | '\u{309B}' | '\u{309C}')
     }
 
     /// Whether `s` is exactly one IdentifierName as this lexer classifies

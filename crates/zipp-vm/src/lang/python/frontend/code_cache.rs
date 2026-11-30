@@ -43,7 +43,7 @@ pub(super) fn store_module(context: &str, source: &str, functions: &[FuncProto])
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "python"))]
 mod cache_check {
     use crate::bytecode_codec::{decode, decode_functions, encode, encode_functions};
 

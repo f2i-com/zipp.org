@@ -152,6 +152,11 @@ pub(crate) mod front {
             pos: Some(err.pos),
         }
     }
+
+    #[cfg(test)]
+    pub fn parse_script(src: &str) -> Result<crate::parse::ast::Program, ParseFailure> {
+        crate::lang::ts::parse_script(src, false, crate::lang::ts::TsConfig::default())
+    }
 }
 
 // ---- C-ABI Plugin Descriptor ----

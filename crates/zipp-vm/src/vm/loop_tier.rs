@@ -4242,8 +4242,8 @@ unsafe fn upval_list(vm: *mut c_void) -> bool {
             if n == 0 || n > crate::heap::INLINE_UPVALS_CAP {
                 return false;
             }
-            let c1 = if n >= 2 { slots[1] as usize } else { 0 };
-            let c2 = if n >= 3 { slots[2] as usize } else { 0 };
+            let c1 = if n >= 2 { slots[1] as u64 } else { 0 };
+            let c2 = if n >= 3 { slots[2] as u64 } else { 0 };
             vm.lite.loops.upv = c1 | (c2 << 32);
             vm.lite.loops.upv_tag = (1u64 << 63) | ((n as u64) << 32) | (slots[0] as u64);
             true
@@ -4263,7 +4263,7 @@ unsafe fn upval_list(vm: *mut c_void) -> bool {
             upvalues: crate::heap::Upvals::Heap(v),
             ..
         } => {
-            vm.lite.loops.upv = v.as_ptr() as usize;
+            vm.lite.loops.upv = v.as_ptr() as usize as u64;
             vm.lite.loops.upv_tag = v.len() as u64;
             true
         }
@@ -4303,7 +4303,7 @@ unsafe fn upval(cx: Cx, idx: u32) -> Option<(u32, Value)> {
         }
         // SAFETY: `upv` is a live `Upvals::Heap` buffer pointer (`upval_list`),
         // dropped at every frame change, and `idx < len`.
-        *(t.upv as *const u32).add(idx as usize)
+        *(t.upv as usize as *const u32).add(idx as usize)
     };
     let v = vm.heap.cell_get(cell);
     (!v.is_uninitialized()).then_some((cell, v))
@@ -5677,9 +5677,9 @@ pub(crate) struct LoopTier {
     closure: u32,
     func: u32,
     /// Relocation-safe upvalue cache for `closure`: `upv_tag == 0` uncached;
-    /// bit 63 set = `1..=2` inline cells packed in `upv_tag`; else `upv` holds
-    /// `Upvals::Heap::as_ptr()` and `upv_tag` its length.
-    upv: usize,
+    /// bit 63 set = `1..=3` inline cells packed in `upv_tag` + `upv`; else `upv`
+    /// holds `Upvals::Heap::as_ptr()` and `upv_tag` its length.
+    upv: u64,
     upv_tag: u64,
     /// Callees the call handlers resolved (`Vm::loop_resolve`), each in the
     /// slot its heap index names. Empty until the first call.
