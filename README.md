@@ -10,16 +10,17 @@ A **lightweight, modular, plugin-extensible polyglot VM** redesigned from `zipp.
 
 ## Highlights & Measured Results
 
-All numbers below are sourced directly from [bench/results/latest.json](./bench/results/latest.json) (built from clean commit `266b191`, Windows x86-64, AMD Ryzen 9 9950X3D, `rustc 1.92.0`, Node.js `v24.19.0`).
+All numbers below are sourced directly from [bench/results/latest.json](./bench/results/latest.json) (built from clean commit `f883f8a`, Windows x86-64, AMD Ryzen 9 9950X3D, `rustc 1.92.0`, Node.js `v24.19.0`).
 
 | Metric | Original `zipp.org` (JS+PHP) | **`zipp_redeveloped` Default (`release-s` PGO)** | **`zipp_redeveloped` Fast (`release` `-O3` PGSO)** | vs Original / Node.js |
 |---|---:|---:|---:|---|
-| **Core `zipp.exe` size** | 14.96 MB | **8.73 MB** (`9,155,584 B`) | **11.72 MB** (`12,290,048 B`) | **-41.6% smaller** default (**-21.7%** `-O3` PGSO) |
-| **Cold startup** (`examples/hello.js`, 11 paired reps) | 10.0 ms | **9.50 ms** (Node: 35.99 ms) | **9.80 ms** (paired `bench/real`) | **3.79x faster than Node.js** |
-| **`bench/real`** (13 workloads, 5-rep paired) | 0.571x Node | **0.556x Node (13 / 13 wins)** | **0.505x Node (13 / 13 wins)** | **1.80x / 1.98x faster than Node.js** |
-| **`bench/hostile`** (17 workloads, 5-rep paired) | 0.655x Node | **0.619x Node (16 / 17 wins)** | **0.584x Node (16 / 17 wins)** | **1.61x / 1.71x faster than Node.js** |
-| **Combined 30-benchmark suite** (`13 real + 17 hostile`) | 0.617x Node | **0.591x Node (29 / 30 wins)** | **0.548x Node (29 / 30 wins)** | **1.69x / 1.83x faster than Node.js** |
-| **`bench/apps`** (3 unmodified npm apps, 7-rep) | 1.19–2.10x wall | **1.15–2.08x wall** | **1.08–1.88x wall** | 100% Node-identical output; `-O3` PGSO beats `zipp.org` across all 3 apps |
+| **Core `zipp.exe` size** | 14.96 MB | **9.01 MB** (`9,451,008 B`) | **12.30 MB** (`12,899,840 B`) | **-39.8% smaller** default (**-17.8%** `-O3` PGSO) |
+| **Cold startup** (`examples/hello.js`, 11 paired reps) | 10.0 ms | **9.19 ms** (Node: 36.14 ms) | **10.06 ms** (paired `bench/real`) | **3.93x faster than Node.js** |
+| **`bench/real`** (13 workloads, 5-rep paired) | 0.571x Node | **0.557x Node (13 / 13 wins)** | **0.497x Node (13 / 13 wins)** | **1.80x / 2.01x faster than Node.js** |
+| **`bench/hostile`** (17 workloads, 5-rep paired) | 0.655x Node | **0.604x Node (16 / 17 wins)** | **0.588x Node (16 / 17 wins)** | **1.66x / 1.70x faster than Node.js** |
+| **Combined 30-benchmark suite** (`13 real + 17 hostile`) | 0.617x Node | **0.583x Node (29 / 30 wins)** | **0.547x Node (29 / 30 wins)** | **1.72x / 1.83x faster than Node.js** |
+| **`bench/apps` JIT** (3 unmodified npm apps, 7-rep, 15 iters) | 1.19–2.10x wall | **1.12–1.79x wall** (`2.02–2.60x` warm) | **1.09–1.64x wall** (`1.93–2.43x` warm) | 100% Node-identical output; `-19%` to `-25%` faster warm vs initial port |
+| **`bench/apps` Interpreter vs V8 `--jitless`** (30 iters) | — | **1.09x warm / 0.97x wall geomean $R_I$** | **0.97x warm / 0.87x wall geomean $R_I$** | **Beats V8 `--jitless`** on geomean (`webforai` **2.0x faster**: `0.50x`) |
 | **Test262 conformance** (`2e58f87d`, full `test/`) | 96,563 / 96,564 | **96,563 / 96,564 (99.999%)** | **96,563 / 96,564 (99.999%)** | **0 unexpected failures, 0 skips** |
 | **Dynamic language/runtime plugins** (all 6) | 26.46 MB (3 embedded VMs) | **5.28 MB total (6 C-ABI v2 DLLs)** | **5.28 MB total (6 C-ABI v2 DLLs)** | **-80.0% plugin footprint**; zero VM duplication on all 6 |
 
@@ -33,15 +34,34 @@ Unmodified npm packages (`linkedom 0.18.15`, `defuddle 0.19.6`, `webforai 5.1.0`
 
 | App | Engine | First | Warm | Wall | First/Node | Warm/Node | Wall/Node |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `linkedom` | Node.js `v24.19.0` | 5.64 ms | 1.02 ms | 300.96 ms | 1.00x | 1.00x | 1.00x |
-| `linkedom` | **`zipp_redeveloped` (`8.73 MB` `-Os` PGO)** | 13.88 ms | 2.82 ms | 346.87 ms | 2.46x | 2.78x | **1.15x** |
-| `linkedom` | **`zipp_redeveloped` (`11.72 MB` `-O3` PGSO)** | 12.46 ms | 2.60 ms | 325.47 ms | **2.21x** | **2.56x** | **1.08x** |
-| `defuddle` | Node.js `v24.19.0` | 67.28 ms | 21.99 ms | 679.92 ms | 1.00x | 1.00x | 1.00x |
-| `defuddle` | **`zipp_redeveloped` (`8.73 MB` `-Os` PGO)** | 134.97 ms | 55.36 ms | 1299.13 ms | 2.01x | 2.52x | **1.91x** |
-| `defuddle` | **`zipp_redeveloped` (`11.72 MB` `-O3` PGSO)** | 119.44 ms | 51.92 ms | 1198.88 ms | **1.78x** | **2.36x** | **1.76x** |
-| `webforai` | Node.js `v24.19.0` | 57.68 ms | 15.88 ms | 586.79 ms | 1.00x | 1.00x | 1.00x |
-| `webforai` | **`zipp_redeveloped` (`8.73 MB` `-Os` PGO)** | 136.26 ms | 53.56 ms | 1221.36 ms | 2.36x | 3.37x | **2.08x** |
-| `webforai` | **`zipp_redeveloped` (`11.72 MB` `-O3` PGSO)** | 118.76 ms | 48.09 ms | 1101.45 ms | **2.06x** | **3.03x** | **1.88x** |
+| `linkedom` | Node.js `v24.19.0` | 5.51 ms | 1.01 ms | 292.86 ms | 1.00x | 1.00x | 1.00x |
+| `linkedom` | **`zipp_redeveloped` (`9.01 MB` `-Os` PGO)** | 11.71 ms | 2.63 ms | 328.76 ms | 2.12x | 2.60x | **1.12x** |
+| `linkedom` | **`zipp_redeveloped` (`12.30 MB` `-O3` PGSO)** | 10.72 ms | 2.46 ms | 320.26 ms | **1.94x** | **2.43x** | **1.09x** |
+| `defuddle` | Node.js `v24.19.0` | 66.45 ms | 21.70 ms | 673.22 ms | 1.00x | 1.00x | 1.00x |
+| `defuddle` | **`zipp_redeveloped` (`9.01 MB` `-Os` PGO)** | 113.88 ms | 43.87 ms | 1083.42 ms | 1.71x | 2.02x | **1.61x** |
+| `defuddle` | **`zipp_redeveloped` (`12.30 MB` `-O3` PGSO)** | 102.68 ms | 41.86 ms | 1019.41 ms | **1.55x** | **1.93x** | **1.51x** |
+| `webforai` | Node.js `v24.19.0` | 56.22 ms | 15.51 ms | 575.71 ms | 1.00x | 1.00x | 1.00x |
+| `webforai` | **`zipp_redeveloped` (`9.01 MB` `-Os` PGO)** | 122.46 ms | 39.96 ms | 1030.58 ms | 2.18x | 2.58x | **1.79x** |
+| `webforai` | **`zipp_redeveloped` (`12.30 MB` `-O3` PGSO)** | 106.56 ms | 36.52 ms | 943.99 ms | **1.90x** | **2.36x** | **1.64x** |
+
+### Four-Way Interpreter vs. JIT Decomposition (`bench/apps --four-way --iters 30 --reps 3 --verify-output`)
+
+Separating pure interpreter efficiency from compiler acceleration (`ZIPP_NOJIT=1` disables every native compilation tier, including the regex JIT):
+
+- **Interpreter efficiency** $R_I = T_{\text{ZIPP nojit}} / T_{\text{V8 jitless}}$ (`< 1.00x` means ZIPP's interpreter beats V8 `--jitless`)
+- **JIT speedup** $S_J = T_{\text{ZIPP nojit}} / T_{\text{ZIPP JIT}}$ (higher means greater compiler acceleration; compare against V8's $S_{\text{V8}} = T_{\text{V8 jitless}} / T_{\text{Node}}$)
+- **Overall competitiveness** $R_F = T_{\text{ZIPP JIT}} / T_{\text{Node}}$ (lower is faster)
+
+`release` `-O3` PGSO (`12.30 MB`, commit `f883f8a`, warm medians in ms):
+
+| App | `node` | `node --jitless` | `zipp` (JIT) | `ZIPP_NOJIT=1` | $R_I$ (warm / wall) | $S_J$ (warm) | $S_{\text{V8}}$ (warm) | $R_F$ (warm / wall) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `linkedom` | 1.05 ms | 4.78 ms | 1.94 ms | 6.31 ms | `1.32x` / **`0.98x`** | `3.25x` | `4.53x` | `1.84x` / **`1.07x`** |
+| `defuddle` | 21.24 ms | 94.96 ms | 41.74 ms | 132.07 ms | `1.39x` / `1.34x` | `3.16x` | `4.47x` | `1.97x` / `1.67x` |
+| `webforai` | 14.99 ms | 166.14 ms | 35.14 ms | 83.67 ms | **`0.50x`** / **`0.50x`** | `2.38x` | `11.08x` | `2.34x` / `1.86x` |
+| **3-app geomean** | — | — | — | — | **`0.97x`** / **`0.87x`** | `2.90x` | `6.08x` | `2.04x` / `1.49x` |
+
+Default `release-s` PGO (`9.01 MB`, commit `f883f8a`, warm medians): `linkedom` `2.13 ms` JIT / `6.85 ms` nojit ($R_I = 1.44\text{x}$, $R_F = 1.83\text{x}$), `defuddle` `43.16 ms` / `149.90 ms` ($R_I = 1.61\text{x}$, $R_F = 2.03\text{x}$), `webforai` `39.08 ms` / `95.91 ms` ($R_I = 0.56\text{x}$, $R_F = 2.71\text{x}$); 3-app geomean $R_I = 1.09\text{x}$ warm / **`0.97x` wall** (full JSON in [bench/results/latest.json](./bench/results/latest.json)).
 
 ---
 
@@ -119,15 +139,15 @@ Compared to `zipp.org`'s `javascript` WASM build (`5.00 MB` raw, `1.23 MB` Brotl
 # Build core zipp.exe + all 6 zero-VM-duplication plugins (fast non-PGO)
 .\tools\build_all.ps1
 
-# Build the default PGO core (8.73 MB) + all 6 plugins + plugins.sha256 manifest
+# Build the default PGO core (9.01 MB) + all 6 plugins + plugins.sha256 manifest
 .\tools\build_all.ps1 -Pgo
 
 # Regenerate plugins.sha256 manually if adding a third-party plugin
 .\target\release\zipp.exe plugin manifest target\release\plugins | Set-Content -Encoding Ascii target\release\plugins\plugins.sha256
 
 # Build specific PGO profiles (requires rustup component llvm-tools)
-.\tools\pgo_build.ps1 -Profile release-s -PgsoMode cold                # 8.73 MB (-Os + PGO, default)
-.\tools\pgo_build.ps1 -Profile release -PgsoMode force-pgso            # 11.72 MB (-O3 + force-pgso + PGO)
+.\tools\pgo_build.ps1 -Profile release-s -PgsoMode cold                # 9.01 MB (-Os + PGO, default)
+.\tools\pgo_build.ps1 -Profile release -PgsoMode force-pgso            # 12.30 MB (-O3 + force-pgso + PGO)
 .\tools\pgo_build.ps1 -Profile release-small                           # Minimal-size (-Oz + PGO)
 .\tools\pgo_build.ps1 -Profile release -PgsoMode off                   # Max-speed (-O3 + PGO)
 ```

@@ -51,6 +51,23 @@ the same import mode and iteration count. For a longer warm run, use
 python bench/apps/bench.py --zipp target/release/zipp.exe --imports app --verify-output --iters 100
 ```
 
+### Four-way interpreter vs. JIT mode (`--four-way` / `--node-jitless`)
+
+To separate interpreter efficiency from JIT acceleration, pass `--four-way` (or `--node-jitless` to add `node --jitless` alongside any custom `--zipp` set). `--four-way` interleaves four configurations — `node`, `node --jitless`, `zipp`, and `zipp` with `ZIPP_NOJIT=1` (which disables every native compilation tier, including the regex JIT) — and prints the decomposition ratios $R_I = T_{\text{zipp-nojit}} / T_{\text{node-jitless}}$, $S_J = T_{\text{zipp-nojit}} / T_{\text{zipp}}$, $R_F = T_{\text{zipp}} / T_{\text{node}}$, and $S_{\text{V8}} = T_{\text{node-jitless}} / T_{\text{node}}$ (also saved under `"four_way_ratios"` when `--json` is passed):
+
+```sh
+python bench/apps/bench.py --zipp target/release/zipp.exe --four-way --iters 30 --reps 3 --verify-output --json four-way.json
+```
+
+On commit `f883f8a` (`release` `-O3` PGSO, `12.30 MB`, Node.js `v24.19.0`, Ryzen 9 9950X3D, Windows, `--iters 30 --reps 3 --verify-output`, 100% Node-identical output), warm median times and ratios are:
+
+| App | `node` | `node --jitless` | `zipp` (JIT) | `ZIPP_NOJIT=1` | $R_I$ (warm / wall) | $S_J$ (warm) | $R_F$ (warm / wall) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `linkedom` | 1.05 ms | 4.78 ms | 1.94 ms | 6.31 ms | `1.32x` / **`0.98x`** | `3.25x` | `1.84x` / **`1.07x`** |
+| `defuddle` | 21.24 ms | 94.96 ms | 41.74 ms | 132.07 ms | `1.39x` / `1.34x` | `3.16x` | `1.97x` / `1.67x` |
+| `webforai` | 14.99 ms | 166.14 ms | 35.14 ms | 83.67 ms | **`0.50x`** / **`0.50x`** | `2.38x` | `2.34x` / `1.86x` |
+| **3-app geomean** | — | — | — | — | **`0.97x`** / **`0.87x`** | `2.90x` | `2.04x` / `1.49x` |
+
 Each row reports three measurements.
 
 - **first** measures the first workload invocation after module loading.
