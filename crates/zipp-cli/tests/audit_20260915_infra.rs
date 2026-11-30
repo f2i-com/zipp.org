@@ -55,7 +55,7 @@ impl Drop for Fixture {
     }
 }
 
-#[cfg(feature = "python")]
+#[cfg(feature = "plugin-tests")]
 #[test]
 fn python_system_exit_sets_the_process_status() {
     for (program, status, stdout, stderr) in [
@@ -95,7 +95,7 @@ fn python_system_exit_sets_the_process_status() {
     }
 }
 
-#[cfg(feature = "python")]
+#[cfg(feature = "plugin-tests")]
 #[test]
 fn argparse_usage_errors_exit_2() {
     let f = Fixture::new();
@@ -114,7 +114,7 @@ fn argparse_usage_errors_exit_2() {
     assert!(!err.contains("SystemExit"), "{err}");
 }
 
-#[cfg(feature = "python")]
+#[cfg(feature = "plugin-tests")]
 #[test]
 fn python_status_covers_stdin_and_writes_files_first() {
     let f = Fixture::new();
@@ -144,9 +144,11 @@ fn python_status_covers_stdin_and_writes_files_first() {
     );
 }
 
+#[cfg(feature = "plugin-tests")]
 trait OutputWithStdin {
     fn output_with_stdin(&mut self, input: &str) -> std::process::Output;
 }
+#[cfg(feature = "plugin-tests")]
 impl OutputWithStdin for Command {
     fn output_with_stdin(&mut self, input: &str) -> std::process::Output {
         use std::io::Write;

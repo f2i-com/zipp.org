@@ -13,14 +13,19 @@ path = "src/main.rs"
 mimalloc = { version = "0.1.52", default-features = false }
 libmimalloc-sys = { version = "0.1.49", default-features = false }
 # Core lean ECMAScript VM + JIT + C-ABI plugin host.
-# Deliberately excludes `instrument` (avoids compiling a 3rd monomorphized copy
-# of the 7,376-line dispatch loop into the core binary), Python, PHP, Rust,
-# TypeScript, Node polyfills, WebAssembly (`wasmi`), and GPU (`wgpu`).
-zipp-vm = { path = "../zipp-vm" }
+# Includes `instrument` so `zipp sandbox` works standalone from the single
+# shipped CLI binary (ordinary `zipp js` runs the uninstrumented dispatch loop
+# with zero step-hook overhead). Language frontends, Node polyfills, WebAssembly,
+# and native WebGPU (`wgpu`) stay out of the core binary and load dynamically
+# on demand from `plugins/`.
+zipp-vm = { path = "../zipp-vm", features = ["instrument"] }
 zipp-plugin-api = { path = "../zipp-plugin-api" }
 
 [features]
 default = []
+# WebAssembly runtime features (used by release CLIs; off by default for minimal core size).
+webassembly = ["zipp-vm/webassembly"]
+wasm-jit = ["zipp-vm/wasm-jit"]
 # Optional static bundling features (for all-in-one single-file builds when desired).
 static-typescript = ["zipp-vm/typescript"]
 static-python = ["zipp-vm/python"]
@@ -30,6 +35,17 @@ static-node = ["zipp-vm/node"]
 static-webassembly = ["zipp-vm/webassembly"]
 dev-switches = ["zipp-vm/dev-switches"]
 secure-allocator = ["mimalloc/secure"]
+regex-linear = ["zipp-vm/regex-linear"]
+census = ["zipp-vm/census"]
+# Opt-in integration test suite for the dynamic language and GPU plugins
+# (requires the plugin shared libraries to be built beside `zipp` or pointed to
+# via `ZIPP_PLUGIN_DIR`).
+plugin-tests = []
 
 [build-dependencies]
+sha2 = "0.11.0"
+
+[dev-dependencies]
+# `tests/build_source_identity.rs` includes `build.rs` directly to test
+# provenance framing and fail-closed dirty-source hashing.
 sha2 = "0.11.0"

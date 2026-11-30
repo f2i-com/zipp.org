@@ -164,6 +164,7 @@ fn run_supervisor(args: &[String], frontend: Frontend) -> Result<(), String> {
         // latch its process-global policy.
         .env("ZIPP_NOJIT", "1")
         .env("ZIPP_NO_RX_JIT", "1")
+        .env("ZIPP_NO_PLUGINS", "1")
         // Atomics.wait is a blocking host call performed inside one bytecode
         // instruction. It must never be available to a metered worker.
         .env("ZIPP_CAN_BLOCK", "0")

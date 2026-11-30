@@ -23,7 +23,7 @@ static LUA_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     kind: ZippPluginKind::Language,
     id: ZippSlice::from_static_str("lua"),
     display_name: ZippSlice::from_static_str("Lua 5.4 (ZIPP Plugin)"),
-    version: ZippSlice::from_static_str("0.1.0"),
+    version: ZippSlice::from_static_str(env!("CARGO_PKG_VERSION")),
     description: ZippSlice::from_static_str(
         "Standalone Lua frontend plugin compiling directly onto ZIPP's VM + JIT",
     ),

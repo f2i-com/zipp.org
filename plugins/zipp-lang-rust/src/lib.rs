@@ -189,7 +189,7 @@ static RUST_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     kind: ZippPluginKind::Language,
     id: ZippSlice::from_static_str("rust"),
     display_name: ZippSlice::from_static_str("Rust (Shared ZIPP VM)"),
-    version: ZippSlice::from_static_str("0.1.0"),
+    version: ZippSlice::from_static_str(env!("CARGO_PKG_VERSION")),
     description: ZippSlice::from_static_str(
         "Zero-VM-duplication Rust script, Cargo project & #[test] frontend running on core VM + JIT",
     ),

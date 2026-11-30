@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod plugins;
+#[path = "../../zipp-sandbox/src/sandbox.rs"]
+mod sandbox;
 
 /// mimalloc global allocator with plain-entry fast path for <=8-byte alignment
 /// and large-block reporting to the GC.
@@ -286,39 +288,6 @@ fn run_js_file(path: &str, harness: Option<&str>, pgo_training: bool) -> Result<
     }
 }
 
-fn run_sandbox_delegate(args: &[String]) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate zipp binary: {e}"))?;
-    let name = if cfg!(windows) {
-        "zipp-sandbox.exe"
-    } else {
-        "zipp-sandbox"
-    };
-    let candidate = exe
-        .parent()
-        .map(|d| d.join(name))
-        .unwrap_or_else(|| PathBuf::from(name));
-    let bin = if candidate.is_file() {
-        candidate
-    } else {
-        PathBuf::from(name)
-    };
-    let status = std::process::Command::new(&bin)
-        .env("ZIPP_NO_PLUGINS", "1")
-        .env("ZIPP_PLUGIN_STRICT", "1")
-        .args(args)
-        .status()
-        .map_err(|e| {
-            format!(
-                "cannot launch hardened sandbox runner `{}`: {e} (build crates/zipp-sandbox)",
-                bin.display()
-            )
-        })?;
-    if !status.success() {
-        request_exit(status.code().unwrap_or(1) as u8);
-    }
-    Ok(())
-}
-
 fn parse_global_plugin_flags(args: &[String]) -> Result<(zipp_plugin_api::PluginPolicy, usize), String> {
     let mut policy = zipp_plugin_api::PluginPolicy::from_env();
     let mut i = 0;
@@ -367,6 +336,22 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     let rest = &args[1..];
 
+    if let Some(lang) = first.strip_prefix("--lang=") {
+        let file = rest
+            .first()
+            .ok_or("usage: zipp --lang=<name> <file|-> [args...]")?;
+        return dispatch_file(Some(lang), file, &rest[1..], &policy);
+    }
+    if first == "--lang" {
+        let lang = rest
+            .first()
+            .ok_or("usage: zipp --lang <name> <file|-> [args...]")?;
+        let file = rest
+            .get(1)
+            .ok_or("usage: zipp --lang <name> <file|-> [args...]")?;
+        return dispatch_file(Some(lang.as_str()), file, &rest[2..], &policy);
+    }
+
     match first {
         "-h" | "--help" | "help" => {
             print_help();
@@ -377,10 +362,11 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "plugin" | "plugins" => plugins::handle_plugin_cmd(rest, &policy),
-        "sandbox" => run_sandbox_delegate(rest),
+        "sandbox" => sandbox::run(rest),
+        "__sandbox-child" => sandbox::run_child(rest),
         "js" | "js-vm" => {
             if rest.first().map(String::as_str) == Some("--sandbox") {
-                return run_sandbox_delegate(&rest[1..]);
+                return sandbox::run(&rest[1..]);
             }
             let mut path = None;
             let mut pgo_training = false;
@@ -402,6 +388,12 @@ fn run(args: &[String]) -> Result<(), String> {
             run_js_file(path, harness, pgo_training)
         }
         "mjs" => {
+            if rest.first().map(String::as_str) == Some("--sandbox") {
+                return Err(
+                    "sandboxed ES-module entry is not supported; sandbox currently accepts classic scripts only"
+                        .into(),
+                );
+            }
             let path = rest.first().ok_or("usage: zipp mjs <file.mjs> [harness.js]")?;
             let harness = rest.get(1).map(String::as_str);
             if harness.is_none() {
@@ -463,10 +455,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let extra = &rest[idx + 1..];
             dispatch_file(lang.as_deref(), file, extra, &policy)
         }
-        // Known language/runtime plugin commands — lazily load ONLY the requested plugin DLL!
-        "ts" | "typescript" | "py" | "python" | "php" | "rs" | "rust" | "lua" | "node" | "nodejs" => {
-            plugins::run_plugin_by_name(first, rest, &policy)
-        }
+        // Known language/runtime/accelerator plugin commands — lazily load ONLY the requested plugin!
+        "ts" | "typescript" | "py" | "python" | "php" | "rs" | "rust" | "lua" | "node" | "nodejs"
+        | "gpu" | "webgpu" => plugins::run_plugin_by_name(first, rest, &policy),
         other => {
             // If `other` is an existing file path, auto-dispatch by extension/shebang.
             let p = Path::new(other);
@@ -527,11 +518,14 @@ fn dispatch_file(
 fn print_version(json: bool) {
     let ver = env!("CARGO_PKG_VERSION");
     let commit = option_env!("ZIPP_BUILD_COMMIT").unwrap_or("unknown");
+    let dirty = option_env!("ZIPP_BUILD_DIRTY") == Some("true");
+    let diff_digest = option_env!("ZIPP_BUILD_DIFF_DIGEST").unwrap_or("");
     let target = option_env!("ZIPP_BUILD_TARGET").unwrap_or("unknown");
     let profile = option_env!("ZIPP_BUILD_PROFILE").unwrap_or("release");
     let opt = option_env!("ZIPP_BUILD_OPT_LEVEL").unwrap_or("3");
     let rustc = option_env!("ZIPP_BUILD_RUSTC").unwrap_or("unknown");
-    let jit = if cfg!(all(target_arch = "x86_64", feature = "default")) || cfg!(target_arch = "x86_64") {
+    let pgo_sha = option_env!("ZIPP_BUILD_PGO_PROFILE_SHA256").unwrap_or("");
+    let jit = if cfg!(target_arch = "x86_64") {
         "x86-64 native"
     } else if cfg!(target_arch = "aarch64") {
         "aarch64 native"
@@ -539,17 +533,28 @@ fn print_version(json: bool) {
         "interpreter"
     };
     if json {
-        println!(
-            "{{\"version\":\"{ver}\",\"commit\":\"{commit}\",\"target\":\"{target}\",\"profile\":\"{profile}\",\"opt_level\":\"{opt}\",\"jit\":\"{jit}\",\"architecture\":\"modular-plugin-vm\"}}"
+        let mut s = format!(
+            "{{\"name\":\"zipp\",\"version\":\"{ver}\",\"commit\":\"{commit}\",\"source\":\"{commit}\",\"dirty\":{dirty},\"target\":\"{target}\",\"profile\":\"{profile}\",\"opt_level\":\"{opt}\",\"jit\":\"{jit}\",\"architecture\":\"modular-plugin-vm\""
         );
+        if !diff_digest.is_empty() {
+            s.push_str(&format!(",\"diff_digest\":\"{diff_digest}\""));
+        }
+        if !pgo_sha.is_empty() {
+            s.push_str(&format!(",\"pgo_profile_sha256\":\"{pgo_sha}\""));
+        }
+        s.push('}');
+        println!("{s}");
     } else {
         println!("zipp {ver} (modular plugin VM)");
-        println!("commit:    {commit}");
+        println!("commit:    {commit}{}", if dirty { " (dirty)" } else { "" });
         println!("rustc:     {rustc}");
         println!("target:    {target}");
         println!("profile:   {profile} (opt-level {opt})");
         println!("jit:       {jit}");
         println!("plugins:   dynamic C-ABI v{}", zipp_plugin_api::ZIPP_PLUGIN_ABI_VERSION);
+        if !pgo_sha.is_empty() {
+            println!("pgo profile sha256: {pgo_sha}");
+        }
     }
 }
 
@@ -561,13 +566,14 @@ usage:\n\
   zipp [flags] js  <file.js> [harness]    run a JavaScript script (zero plugin overhead)\n\
   zipp [flags] mjs <file.mjs> [harness]   run an ES module\n\
   zipp [flags] <lang> <file> [args...]    run via language plugin (ts, py, php, rs, lua, ...)\n\
+  zipp [flags] gpu [info|probe]           probe native WebGPU accelerator plugin (wgpu)\n\
   zipp [flags] run [--lang=L] <file>      auto-detect language by extension, shebang, or directive\n\
   zipp plugin list                        list discovered language & runtime plugins\n\
   zipp plugin info <name>                 inspect plugin ABI, SHA-256, capabilities, and size\n\
   zipp plugin dirs                        show active plugin search paths\n\
   zipp plugin policy                      inspect active plugin security & discovery policy\n\
   zipp plugin manifest [dir]              generate plugins.sha256 integrity manifest\n\
-  zipp sandbox [limits] <file>            run untrusted code via hardened zipp-sandbox (plugins disabled)\n\
+  zipp sandbox [limits] <file.js>         run untrusted classic JS with resource limits (no JIT, no plugins)\n\
   zipp bc  <file.js> [--module]           compile to register bytecode and print\n\
   zipp ast <file.js> [--module]           parse and print AST\n\
   zipp --version [--json]                 build identity\n\
@@ -584,6 +590,7 @@ environment:\n\
   ZIPP_PLUGIN_STRICT=1                    require plugins.sha256 manifest verification\n\
   ZIPP_ALLOW_PLUGINS=<id1,id2>            comma-separated plugin ID allowlist\n\
   ZIPP_PLUGIN_DIR=<dirs>                  extra plugin search directories\n\
+  ZIPP_GPU=0                              disable native WebGPU acceleration (force CPU fallback)\n\
   ZIPP_NOJIT=1                            disable native JIT (interpreter only)\n\
   ZIPP_GC_STRESS=1                        collect on every allocation\n\
   ZIPP_CACHE_DIR=<dir>                    bytecode cache directory (empty: disabled)",

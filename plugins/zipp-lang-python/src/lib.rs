@@ -367,7 +367,7 @@ static PYTHON_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     kind: ZippPluginKind::Language,
     id: ZippSlice::from_static_str("python"),
     display_name: ZippSlice::from_static_str("Python 3.13 (Shared ZIPP VM)"),
-    version: ZippSlice::from_static_str("0.1.0"),
+    version: ZippSlice::from_static_str(env!("CARGO_PKG_VERSION")),
     description: ZippSlice::from_static_str(
         "Zero-VM-duplication Python 3.13 frontend (78 stdlib + torch modules) on core VM + JIT",
     ),
@@ -619,6 +619,9 @@ extern "C" fn python_run_cli(
         match args[idx].as_str() {
             "--bc" => {
                 print_bc = true;
+                idx += 1;
+            }
+            "--no-gpu" => {
                 idx += 1;
             }
             "-c" => {

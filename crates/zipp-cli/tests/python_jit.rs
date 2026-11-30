@@ -4,7 +4,7 @@
 //! thresholds and with every body compiling at its first chance
 //! (`ZIPP_JIT_THRESHOLD=1`), which drives the fused Python instructions'
 //! inline paths, their out-of-line steps, the slow paths and the bails.
-#![cfg(feature = "python")]
+#![cfg(feature = "plugin-tests")]
 use std::{fs, path::PathBuf, process::Command};
 
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

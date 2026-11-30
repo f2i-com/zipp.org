@@ -1,4 +1,4 @@
-#![cfg(feature = "python")]
+#![cfg(feature = "plugin-tests")]
 use std::{fs, path::PathBuf, process::Command};
 
 struct Fixture(PathBuf);

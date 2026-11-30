@@ -48,10 +48,13 @@ pub(crate) const KSM_ABSENT_MASK: u8 = KSM_ABSENT_DEFAULT_PROTO | KSM_ABSENT_NUL
 /// (`KSM_PURE_SHAPE` left 0 so `GetIndex`/`SetIndex` fast paths skip it for free;
 /// guarded by `fid`, `slot = version_of(cidx)`, `over = class_proto_epoch`,
 /// `epoch = heap.chain_epoch`, and `!proto_of.has(oidx)`).
+#[allow(dead_code)]
 pub(crate) const KSM_CLASS_PRESENT: u8 = 32;
 /// Proved-absent key (`PlainHas::ClassAbsent`) on a shaped class instance
 /// (same guard as `KSM_CLASS_PRESENT`).
+#[allow(dead_code)]
 pub(crate) const KSM_CLASS_ABSENT: u8 = 64;
+#[allow(dead_code)]
 pub(crate) const KSM_CLASS_MASK: u8 = KSM_CLASS_PRESENT | KSM_CLASS_ABSENT;
 
 /// One prediction of `Vm::keyed_slot_memo`: an object of shape `owner`

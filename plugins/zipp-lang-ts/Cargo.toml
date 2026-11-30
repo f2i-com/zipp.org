@@ -1,6 +1,6 @@
 [package]
 name = "zipp-lang-ts"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
 description = "TypeScript, TSX, and JSX modular language plugin for ZIPP — zero VM duplication, runs directly on core VM + JIT."

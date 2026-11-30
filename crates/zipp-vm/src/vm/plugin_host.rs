@@ -56,6 +56,22 @@ pub fn host_vtable() -> &'static ZippHostVtable {
     &HOST_VTABLE
 }
 
+type AutoAttachFn = extern "C" fn(*const ZippHostVtable, *mut c_void) -> i32;
+
+static AUTO_GPU_ATTACH: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Register (or clear) an accelerator plugin's `attach_vm` hook to be invoked
+/// automatically on `run_zbc_program` VMs whose program includes the native GPU
+/// bridge (`__zipp_ngpu_up`). Zero cost for JS and non-GPU runs.
+pub fn set_auto_gpu_attach(f: Option<AutoAttachFn>) {
+    let ptr = match f {
+        Some(cb) => cb as *mut c_void,
+        None => std::ptr::null_mut(),
+    };
+    AUTO_GPU_ATTACH.store(ptr, std::sync::atomic::Ordering::Release);
+}
+
 impl<'p> Vm<'p> {
     /// Register a dynamic plugin native function on this VM.
     /// If the VM has already booted globals, immediately binds it into the
@@ -755,6 +771,11 @@ extern "C" fn host_run_zbc_program(
                 }
             }
         }
+        let gpu_attach = AUTO_GPU_ATTACH.load(std::sync::atomic::Ordering::Acquire);
+        if !gpu_attach.is_null() && program.global_names.iter().any(|g| g == "__zipp_ngpu_up") {
+            let attach_fn: AutoAttachFn = unsafe { std::mem::transmute(gpu_attach) };
+            let _ = attach_fn(&HOST_VTABLE, (&mut vm as *mut Vm) as *mut c_void);
+        }
         match vm.run() {
             Ok(_) => {
                 if !out_stdout.is_null() {
@@ -1082,6 +1103,51 @@ extern "C" fn host_vm_write_output(vm: *mut c_void, ptr: *const u8, len: usize) 
     }
 }
 
+extern "C" fn host_vm_typed_array_region(
+    vm: *mut c_void,
+    name_ptr: *const u8,
+    name_len: usize,
+    out_ptr: *mut usize,
+    out_count: *mut usize,
+    out_kind: *mut u8,
+    out_err: *mut ZippOwnedBuf,
+) -> i32 {
+    let vm = unsafe { vm_mut(vm) };
+    let name = if name_ptr.is_null() || name_len == 0 {
+        ""
+    } else {
+        match std::str::from_utf8(unsafe { std::slice::from_raw_parts(name_ptr, name_len) }) {
+            Ok(s) => s,
+            Err(e) => {
+                if !out_err.is_null() {
+                    unsafe { *out_err = ZippOwnedBuf::from_string(format!("TypeError: {e}")) };
+                }
+                return ZippStatus::InvalidArg as i32;
+            }
+        }
+    };
+    match crate::embed::HostCtx::typed_array_region(vm, name) {
+        Ok((ptr, count, kind)) => {
+            if !out_ptr.is_null() {
+                unsafe { *out_ptr = ptr };
+            }
+            if !out_count.is_null() {
+                unsafe { *out_count = count };
+            }
+            if !out_kind.is_null() {
+                unsafe { *out_kind = kind };
+            }
+            ZippStatus::Ok as i32
+        }
+        Err(e) => {
+            if !out_err.is_null() {
+                unsafe { *out_err = ZippOwnedBuf::from_string(e) };
+            }
+            ZippStatus::RuntimeError as i32
+        }
+    }
+}
+
 static HOST_VTABLE: ZippHostVtable = ZippHostVtable {
     abi_version: ZIPP_PLUGIN_ABI_VERSION,
     struct_size: ZippHostVtable::STRUCT_SIZE,
@@ -1128,6 +1194,7 @@ static HOST_VTABLE: ZippHostVtable = ZippHostVtable {
     vm_func_count: host_vm_func_count,
     vm_global_slot: host_vm_global_slot,
     vm_write_output: host_vm_write_output,
+    vm_typed_array_region: host_vm_typed_array_region,
 };
 
 #[cfg(test)]
@@ -1317,5 +1384,74 @@ mod tests {
         );
         assert_eq!(rc, ZippStatus::Ok as i32, "err={}", err.to_string_and_free());
         assert_eq!(out.to_string_and_free(), "hello world");
+    }
+
+    extern "C" fn double_f32_ta_native(
+        host: *const ZippHostVtable,
+        vm: *mut c_void,
+        _user_data: *mut c_void,
+        _argc: u32,
+        _argv: *const ZippVal,
+        out_ret: *mut ZippVal,
+    ) -> i32 {
+        let host = unsafe { &*host };
+        let name = b"__test_ta";
+        let mut ptr: usize = 0;
+        let mut count: usize = 0;
+        let mut kind: u8 = 0;
+        let mut err = ZippOwnedBuf::empty();
+        let rc = (host.vm_typed_array_region)(
+            vm,
+            name.as_ptr(),
+            name.len(),
+            &mut ptr,
+            &mut count,
+            &mut kind,
+            &mut err,
+        );
+        if rc != ZippStatus::Ok as i32 {
+            let msg = err.to_string_and_free();
+            (host.vm_throw_error)(vm, msg.as_ptr(), msg.len());
+            return ZippStatus::RuntimeError as i32;
+        }
+        assert_eq!(count, 4);
+        assert_eq!(kind, 7); // Float32
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, count) };
+        for x in slice.iter_mut() {
+            *x *= 2.0;
+        }
+        unsafe { *out_ret = ZIPP_VAL_UNDEFINED };
+        ZippStatus::Ok as i32
+    }
+
+    #[test]
+    fn typed_array_region_roundtrips_f32_bytes() {
+        let vt = host_vtable();
+        let src = "globalThis.__test_ta = new Float32Array([1.5, 2.5, -3.0, 4.0]); __double_ta(); console.log(Array.from(__test_ta).join(','));";
+        let mut zbc = ZippOwnedBuf::empty();
+        let mut err = ZippOwnedBuf::empty();
+        assert_eq!(
+            (vt.compile_js_to_zbc)(src.as_ptr(), src.len(), 0, &mut zbc, &mut err),
+            ZippStatus::Ok as i32
+        );
+        let zbc_bytes = zbc.to_vec_and_free();
+        let decl = ZippNativeDecl {
+            name: ZippSlice::from_static_str("__double_ta"),
+            arity: 0,
+            func: double_f32_ta_native,
+            user_data: std::ptr::null_mut(),
+        };
+        let mut out = ZippOwnedBuf::empty();
+        let rc = (vt.run_zbc_program)(
+            zbc_bytes.as_ptr(),
+            zbc_bytes.len(),
+            &decl,
+            1,
+            0,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, ZippStatus::Ok as i32, "err={}", err.to_string_and_free());
+        assert_eq!(out.to_string_and_free().trim(), "3,5,-6,8");
     }
 }

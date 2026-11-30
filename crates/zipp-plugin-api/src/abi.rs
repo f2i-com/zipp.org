@@ -478,6 +478,18 @@ pub struct ZippHostVtable {
         extern "C" fn(vm: *mut c_void, name_ptr: *const u8, name_len: usize) -> i32,
     /// Write guest output bytes respecting the VM's stdout streaming vs buffered mode.
     pub vm_write_output: extern "C" fn(vm: *mut c_void, ptr: *const u8, len: usize),
+    /// Resolve and pin a global TypedArray's live backing buffer `(ptr, count, kind)`
+    /// for zero-copy accelerator I/O (e.g. `zipp_plugin_gpu`). Returns `ZippStatus::Ok`
+    /// on success or `ZippStatus::RuntimeError` with error text in `out_err`.
+    pub vm_typed_array_region: extern "C" fn(
+        vm: *mut c_void,
+        name_ptr: *const u8,
+        name_len: usize,
+        out_ptr: *mut usize,
+        out_count: *mut usize,
+        out_kind: *mut u8,
+        out_err: *mut ZippOwnedBuf,
+    ) -> i32,
 }
 
 /// Static plugin descriptor returned by `zipp_plugin_entry(abi_version)`.

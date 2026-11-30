@@ -2244,6 +2244,7 @@ h!(
     }
 );
 
+#[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
 h!(
     /// Miss path of `h_get_prop_mono`: resolves polymorphic own-data shapes
     /// across `SiteCell`, `site.entries[0..n]`, and `own_slot_cache` (all key
@@ -2252,15 +2253,12 @@ h!(
     #[inline(never)]
     h_get_prop_mono_miss,
     |cx| {
-        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
-        {
-            let o = Value::from_bits(cx.get(cx.a()));
-            let vm = cx.vm();
-            if let Some((shape, slot, v)) = vm.ic_get_prop_mono_resolve(cx.d(), cx.ip(), o, cx.b()) {
-                (*(cx.op as *mut Op)).k = (shape as u64) | ((slot as u64) << 32);
-                cx.put(cx.c(), v.bits());
-                return go(cx, cx.after(1));
-            }
+        let o = Value::from_bits(cx.get(cx.a()));
+        let vm = cx.vm();
+        if let Some((shape, slot, v)) = vm.ic_get_prop_mono_resolve(cx.d(), cx.ip(), o, cx.b()) {
+            (*(cx.op as *mut Op)).k = (shape as u64) | ((slot as u64) << 32);
+            cx.put(cx.c(), v.bits());
+            return go(cx, cx.after(1));
         }
         again!(cx, h_get_prop_heavy)
     }

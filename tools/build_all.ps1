@@ -1,15 +1,17 @@
 <#
 .SYNOPSIS
-  Builds the core `zipp.exe` runtime and all 6 zero-VM-duplication modular
-  dynamic plugins (`lua`, `typescript`, `node`, `php`, `rust`, `python`) into
+  Builds the core `zipp.exe` runtime and all 7 modular dynamic plugins
+  (`lua`, `typescript`, `node`, `php`, `rust`, `python`, `gpu`) into
   `target\release\` and generates the verified `plugins\plugins.sha256` manifest.
 
 .EXAMPLE
-  .\tools\build_all.ps1            # Fast build (core + all 6 plugins + manifest)
-  .\tools\build_all.ps1 -Pgo       # PGO+PGSO core build + all 6 plugins + manifest
+  .\tools\build_all.ps1            # Fast build (core + all 7 plugins + manifest)
+  .\tools\build_all.ps1 -NoGpu     # Skip optional wgpu WebGPU accelerator plugin
+  .\tools\build_all.ps1 -Pgo       # PGO+PGSO core build + all 7 plugins + manifest
 #>
 param(
     [switch]$Pgo,
+    [switch]$NoGpu,
     [string]$TargetDir = ""
 )
 
@@ -42,27 +44,35 @@ try {
         }
     }
 
-    Write-Output "=== Building all 6 zero-VM-duplication plugins (lua, ts, node, rust, php, python) ==="
-    Push-Location $RepoRoot
-    try {
-        cargo build --release `
-            -p zipp-lang-lua `
-            -p zipp-lang-ts `
-            -p zipp-plugin-node `
-            -p zipp-lang-rust `
-            -p zipp-lang-php `
-            -p zipp-lang-python
-        if ($LASTEXITCODE -ne 0) { throw "Plugins build failed" }
-    } finally { Pop-Location }
-
-    foreach ($dll in @(
+    $pluginPkgs = @(
+        "-p", "zipp-lang-lua",
+        "-p", "zipp-lang-ts",
+        "-p", "zipp-plugin-node",
+        "-p", "zipp-lang-rust",
+        "-p", "zipp-lang-php",
+        "-p", "zipp-lang-python"
+    )
+    $pluginDlls = @(
         "zipp_lang_lua.dll",
         "zipp_lang_ts.dll",
         "zipp_plugin_node.dll",
         "zipp_lang_rust.dll",
         "zipp_lang_php.dll",
         "zipp_lang_python.dll"
-    )) {
+    )
+    if (-not $NoGpu) {
+        $pluginPkgs += @("-p", "zipp-plugin-gpu")
+        $pluginDlls += "zipp_plugin_gpu.dll"
+    }
+
+    Write-Output "=== Building modular dynamic plugins ($($pluginDlls.Count) plugins) ==="
+    Push-Location $RepoRoot
+    try {
+        cargo build --release @pluginPkgs
+        if ($LASTEXITCODE -ne 0) { throw "Plugins build failed" }
+    } finally { Pop-Location }
+
+    foreach ($dll in $pluginDlls) {
         Copy-Item (Join-Path $effectiveTarget "release\$dll") (Join-Path $OutPlugins $dll) -Force
     }
 

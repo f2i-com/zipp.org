@@ -6,7 +6,7 @@
 //! frames carry no column positions, so no caret line is drawn under the
 //! failing expression. Each expected text below is CPython's for the same
 //! program with those two differences applied.
-#![cfg(feature = "python")]
+#![cfg(feature = "plugin-tests")]
 use std::{fs, path::PathBuf, process::Command};
 
 struct Fixture(PathBuf);

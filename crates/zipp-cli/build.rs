@@ -122,6 +122,7 @@ fn main() {
         "../../.git/HEAD",
         "../../.git/index",
         "../../crates",
+        "../../plugins",
         "../../tools",
         "../../Cargo.toml",
         "../../Cargo.lock",

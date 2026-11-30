@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 
 import sys
-PATH = Path(sys.argv[1] if len(sys.argv) > 1 else "crates/regress-fork/src/unicodetables.rs")
+PATH = Path(sys.argv[1] if len(sys.argv) > 1 else "crates/zipp-regress/src/unicodetables.rs")
 
 
 def arms(body, value_pattern):

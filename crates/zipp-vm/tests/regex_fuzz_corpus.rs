@@ -1,5 +1,5 @@
 //! The regex differential fuzzer's regression corpus
-//! (`crates/regress-fork/fuzz/`): every case on which ZIPP and Node 24 were
+//! (`crates/zipp-regress/fuzz/`): every case on which ZIPP and Node 24 were
 //! found to disagree, minimized, run through the fuzzer's own harness. The
 //! test pins ZIPP's output as recorded, so a change to the regex engine that
 //! alters any of these answers (fixing one included) fails here until the
@@ -7,8 +7,8 @@
 
 use zipp_vm::embed;
 
-const CORPUS: &str = include_str!("../../regress-fork/fuzz/corpus.js");
-const HARNESS: &str = include_str!("../../regress-fork/fuzz/harness.js");
+const CORPUS: &str = include_str!("../../zipp-regress/fuzz/corpus.js");
+const HARNESS: &str = include_str!("../../zipp-regress/fuzz/harness.js");
 
 const CHECK: &str = r#"
 var bad = 0, agree = 0;

@@ -163,8 +163,42 @@ pub fn handle_plugin_cmd(args: &[String], policy: &PluginPolicy) -> Result<(), S
     }
 }
 
+fn gpu_disabled_by_env() -> bool {
+    std::env::var("ZIPP_GPU")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no" | "cpu"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// If running Python with GPU enabled, lazily load the optional `zipp_plugin_gpu`
+/// accelerator under `policy` and arm its `attach_vm` hook for `run_zbc_program`.
+/// Never errors when the GPU plugin is absent (Python falls back to CPU kernels).
+fn maybe_arm_gpu_accelerator(plugin_id: &str, args: &[String], policy: &PluginPolicy) {
+    if plugin_id != "python"
+        || policy.disabled
+        || gpu_disabled_by_env()
+        || args.iter().any(|a| a == "--no-gpu")
+    {
+        zipp_vm::plugin_host::set_auto_gpu_attach(None);
+        return;
+    }
+    let mut gm = PluginManager::with_policy(policy.clone());
+    if let Ok(gpu) = gm.load_by_stem("zipp_plugin_gpu") {
+        if let Some(attach) = gpu.descriptor().attach_vm {
+            gpu.pin_for_process();
+            zipp_vm::plugin_host::set_auto_gpu_attach(Some(attach));
+            return;
+        }
+    }
+    zipp_vm::plugin_host::set_auto_gpu_attach(None);
+}
+
 /// Dispatch an explicit language command (`zipp ts ...`, `zipp php ...`,
-/// `zipp rs ...`, `zipp py ...`, `zipp lua ...`, or any installed plugin name).
+/// `zipp rs ...`, `zipp py ...`, `zipp lua ...`, `zipp gpu ...`, or any installed plugin name).
 pub fn run_plugin_by_name(
     lang_name: &str,
     args: &[String],
@@ -172,7 +206,32 @@ pub fn run_plugin_by_name(
 ) -> Result<(), String> {
     let mut mgr = PluginManager::with_policy(policy.clone());
     let plugin = mgr.find_by_name(lang_name)?;
-    invoke_plugin_cli_or_file(plugin, args)
+    maybe_arm_gpu_accelerator(plugin.id(), args, policy);
+    let res = invoke_plugin_cli_or_file(plugin, args);
+    zipp_vm::plugin_host::set_auto_gpu_attach(None);
+    res
+}
+
+fn dispatch_plugin_file(
+    plugin: &LoadedPlugin,
+    file: &Path,
+    extra_args: &[String],
+    policy: &PluginPolicy,
+) -> Result<(), String> {
+    maybe_arm_gpu_accelerator(plugin.id(), extra_args, policy);
+    let file_str = file.to_string_lossy();
+    let res = if plugin.descriptor().run_cli.is_some()
+        && (file_str == "-" || !file_str.starts_with('-'))
+    {
+        let mut cli_args = Vec::with_capacity(1 + extra_args.len());
+        cli_args.push(file_str.into_owned());
+        cli_args.extend(extra_args.iter().cloned());
+        invoke_plugin_cli_or_file(plugin, &cli_args)
+    } else {
+        run_plugin_file(plugin, file, extra_args)
+    };
+    zipp_vm::plugin_host::set_auto_gpu_attach(None);
+    res
 }
 
 /// Try to resolve a file via its extension, shebang, or `zipp:language=` directive
@@ -186,11 +245,11 @@ pub fn run_file_with_plugin(
     let mut mgr = PluginManager::with_policy(policy.clone());
     if let Some(lang) = explicit_lang {
         let plugin = mgr.find_by_name(lang)?;
-        return run_plugin_file(plugin, file, extra_args);
+        return dispatch_plugin_file(plugin, file, extra_args, policy);
     }
     if let Some(ext) = file.extension().and_then(|e| e.to_str()) {
         if let Some(plugin) = mgr.find_by_extension(ext)? {
-            return run_plugin_file(plugin, file, extra_args);
+            return dispatch_plugin_file(plugin, file, extra_args, policy);
         }
     }
     // Check shebang / leading `zipp:language=<name>` directive.
@@ -209,7 +268,7 @@ pub fn run_file_with_plugin(
             };
             if let Some(cmd) = cmd {
                 if let Some(plugin) = mgr.find_by_shebang(&cmd)? {
-                    return run_plugin_file(plugin, file, extra_args);
+                    return dispatch_plugin_file(plugin, file, extra_args, policy);
                 }
             }
         }
@@ -225,7 +284,7 @@ pub fn run_file_with_plugin(
             let Some(comment) = comment else { break };
             if let Some(lang) = comment.trim().strip_prefix("zipp:language=") {
                 let plugin = mgr.find_by_name(lang.trim())?;
-                return run_plugin_file(plugin, file, extra_args);
+                return dispatch_plugin_file(plugin, file, extra_args, policy);
             }
         }
     }

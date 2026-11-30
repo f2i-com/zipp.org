@@ -18,7 +18,7 @@ macro_rules! lab {
     ($path:literal) => {
         (
             $path,
-            include_str!(concat!("../../zipp-wasm/gpu-lab/", $path)),
+            include_str!(concat!("../../../crates/zipp-wasm/gpu-lab/", $path)),
         )
     };
 }

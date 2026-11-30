@@ -774,7 +774,7 @@ static PLUGIN: ZippPluginV1 = ZippPluginV1 {
     kind: ZippPluginKind::Runtime,
     id: ZippSlice::from_static_str("node"),
     display_name: ZippSlice::from_static_str("Node.js Compatibility Runtime"),
-    version: ZippSlice::from_static_str("0.1.0"),
+    version: ZippSlice::from_static_str(env!("CARGO_PKG_VERSION")),
     description: ZippSlice::from_static_str(
         "Node.js globals (process, Buffer, URL, fs, path, stream, CJS) on the core ZIPP VM + JIT",
     ),

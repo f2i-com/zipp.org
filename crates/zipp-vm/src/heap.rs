@@ -16195,7 +16195,7 @@ impl Heap {
     /// calling [`Self::write_barrier_val`]: false whenever the nursery is off
     /// or `holder` is not in the old generation (matching `write_barrier_val`'s
     /// exact entry guard).
-    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[cfg(all(feature = "jit", not(any(feature = "meter-only", feature = "safe-sandbox"))))]
     #[inline(always)]
     pub(crate) fn holder_needs_barrier(&self, holder: u32) -> bool {
         self.nursery && (self.gen[holder as usize] & GEN_STATE == GEN_OLD)

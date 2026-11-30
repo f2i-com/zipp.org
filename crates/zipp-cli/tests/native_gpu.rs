@@ -11,7 +11,7 @@
 //! CPU evaluator too, so the fallback is exercised everywhere and the GPU
 //! wherever one exists. `ZIPP_GPU_LOG` makes the executable name the adapter
 //! when it starts one, which is how a run knows which to expect.
-#![cfg(feature = "gpu")]
+#![cfg(feature = "plugin-tests")]
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};

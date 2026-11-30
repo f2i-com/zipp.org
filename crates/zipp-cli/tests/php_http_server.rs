@@ -1,5 +1,5 @@
 //! End-to-end TCP HTTP test for `zipp php -S`.
-#![cfg(feature = "php")]
+#![cfg(feature = "plugin-tests")]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

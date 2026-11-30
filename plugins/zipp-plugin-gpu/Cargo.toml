@@ -1,0 +1,16 @@
+[package]
+name = "zipp-plugin-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dynamic C-ABI v2 native WebGPU accelerator plugin (wgpu: Vulkan / D3D12 / Metal) for ZIPP."
+publish = false
+
+[lib]
+name = "zipp_plugin_gpu"
+crate-type = ["cdylib"]
+
+[dependencies]
+zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
+zipp-gpu = { path = "../zipp-plugin-gpu-core" }
+zipp-vm = { path = "../../crates/zipp-vm" }

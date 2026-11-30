@@ -4499,6 +4499,7 @@ pub(crate) fn scan_interp_ta_loops(proto: &crate::bytecode::FuncProto) -> Box<[I
 #[cfg(not(feature = "meter-only"))]
 impl<'p> Vm<'p> {
     /// Pure-Rust TA loop descriptors for `func_id`, lazily scanned once.
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn interp_ta_loops_for(&mut self, func_id: u32) -> &[InterpTaLoop] {
         let i = func_id as usize;

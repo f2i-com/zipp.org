@@ -24,6 +24,7 @@ fn main() {
         "builtins.js",
         "stdlib.js",
         "storage.js",
+        "native_gpu.js",
     ];
     let mut base_js = String::from(PY_TABLE_POLYFILL_JS);
     for name in BASE_PARTS.iter() {

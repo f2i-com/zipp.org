@@ -19,7 +19,7 @@
 //!   case-only rename keeps the file (R243).
 //! - Console output streams while the program runs, with the two streams in
 //!   production order.
-#![cfg(feature = "python")]
+#![cfg(feature = "plugin-tests")]
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Output, Stdio};
 use std::{fs, path::PathBuf};

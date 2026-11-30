@@ -162,7 +162,7 @@ static TS_PLUGIN: ZippPluginV1 = ZippPluginV1 {
     kind: ZippPluginKind::Language,
     id: ZippSlice::from_static_str("typescript"),
     display_name: ZippSlice::from_static_str("TypeScript / TSX / JSX"),
-    version: ZippSlice::from_static_str("0.1.0"),
+    version: ZippSlice::from_static_str(env!("CARGO_PKG_VERSION")),
     description: ZippSlice::from_static_str(
         "Full TS/TSX/JSX frontend plugin (enums, namespaces, decorators, JSX) running on core VM + JIT",
     ),

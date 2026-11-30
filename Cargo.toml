@@ -24,6 +24,8 @@ members = [
     "plugins/zipp-lang-php",
     "plugins/zipp-lang-python",
     "plugins/zipp-plugin-node",
+    "plugins/zipp-plugin-gpu-core",
+    "plugins/zipp-plugin-gpu",
     "crates/zipp-vm/src/lang/python/parser",
     "crates/zipp-vm/src/lang/php/parser",
     "crates/zipp-vm/src/lang/rust/parser",
@@ -31,11 +33,10 @@ members = [
 exclude = [
     "crates/zipp-sandbox",
     "crates/zipp-wasm",
-    "plugins/zipp-plugin-gpu-core",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.43"
 edition = "2021"
 license = "Apache-2.0"
 

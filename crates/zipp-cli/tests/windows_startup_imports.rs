@@ -118,6 +118,7 @@ impl Pe {
     }
 
     /// DLLs bound by their first call.
+    #[allow(dead_code)]
     fn delayed_imports(&self) -> Vec<String> {
         self.dll_names(13, 32, 4)
     }
@@ -137,14 +138,9 @@ fn zipp_binary_does_not_load_gpu_dlls_at_startup() {
             "{dll} is loaded before main: {eager:?}"
         );
     }
-    // With the feature on, the runtime is linked and deferred, not absent.
-    if cfg!(feature = "gpu") {
-        let delayed = pe.delayed_imports();
-        assert!(
-            delayed.iter().any(|name| name == "dxgi.dll"),
-            "dxgi.dll is not delay-loaded: {delayed:?}"
-        );
-    }
+    // Native WebGPU (`wgpu`) lives in the dynamically loaded `zipp_plugin_gpu`
+    // plugin rather than core `zipp.exe`, so these four Windows system DLLs are
+    // never eagerly bound before `main`.
 }
 
 #[test]

@@ -1,5 +1,5 @@
 """ZIPP's GPU runtime (gpu-lab) in headless Chrome: the benchmark cases of
-bench_vs_torch.py as graph programs, timed by crates/zipp-gpu/tests/engine_bench.js,
+bench_vs_torch.py as graph programs, timed by plugins/zipp-plugin-gpu-core/tests/engine_bench.js,
 the same function the native engine benchmark runs over wgpu.
 
     py -3.11 bench_browser.py [OUT.json] [--headed]
@@ -21,7 +21,7 @@ from playwright.sync_api import sync_playwright
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]
 LAB = REPO / "crates/zipp-wasm/gpu-lab"
-BENCH = REPO / "crates/zipp-gpu/tests/engine_bench.js"
+BENCH = REPO / "plugins/zipp-plugin-gpu-core/tests/engine_bench.js"
 
 # What each backend runs: the WebGPU backend everything, the others what
 # finishes in reasonable time.

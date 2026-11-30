@@ -9,7 +9,7 @@ publish = false
 # The trusted native CLI's GPU host. It is linked only by zipp-cli (feature
 # `gpu`); zipp-sandbox and zipp-wasm are separate workspaces and never see it.
 [dependencies]
-zipp-vm = { path = "../zipp-vm" }
+zipp-vm = { path = "../../crates/zipp-vm" }
 # Only the native backends. No `webgpu`/`webgl` (browser targets), no `gles`
 # (EGL/WGL probing on Windows, and a second shader path), no naga front ends
 # beyond WGSL. Every backend library is loaded at run time (Vulkan through the

@@ -1,5 +1,5 @@
 //! End-to-end CLI and live HTTP/1.1 worker server tests for `zipp rs`.
-#![cfg(feature = "rust")]
+#![cfg(feature = "plugin-tests")]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
