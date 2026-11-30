@@ -290,25 +290,29 @@ Measured the same day on `0cd3eab8`:
 | ZIPP Python / CPython 3.13.14, 36 programs, in-process work time (26/36 wins) | **0.626×** (0.601× micro, 0.456× wall) |
 | Published `zipp-0.0.40-windows-x86_64-portable.exe` / Node, 13 everyday rows (canonical PGO A/B: 0.997×) | **0.533×** |
 
-### Modular VM, real-world apps & 4-way Interpreter vs. V8 `--jitless` (`f883f8a`)
+### Modular VM, real-world apps & 4-way Interpreter vs. V8 `--jitless` (`v0.0.44`, `90ea5961`)
 
 Measured on Windows x86-64 (Ryzen 9 9950X3D, Node v24.19.0, 100% Node-identical
-output; full JSON in [`bench/results/latest.json`](bench/results/latest.json)):
+output; full JSON in [`bench/results/latest.json`](bench/results/latest.json) and
+[`docs/releases/0.0.44.md`](docs/releases/0.0.44.md)):
 
-- **Cold startup (`examples/hello.js`)**: **9.19 ms** vs. Node 36.14 ms (**3.93×** faster).
-- **`bench/real` (13 everyday rows)**: **0.557×** Node geomean (**13/13** wins, **1.795×** faster).
+- **Cold startup (`examples/hello.js`)**: **9.90 ms** vs. Node 35.69 ms (**3.61×** faster).
+- **`bench/real` (13 everyday rows)**: **0.494×** Node (**2.02×** faster, **13/13** wins; `release-s` PGO **0.552×**).
+- **Combined 30 rows (`bench/real` + `bench/hostile`)**: **0.549×** Node (**1.82×** faster, **29/30** wins; `release-s` PGO **0.594×**).
 - **4-way real-world JS app suite (`linkedom`, `defuddle`, `webforai`)** comparing
-  pure interpreter (`ZIPP_NOJIT=1` vs. `node --jitless`) alongside full JIT:
+  matched non-PGO pure interpreter (`ZIPP_NOJIT=1` vs. `node --jitless`) alongside
+  non-PGO JIT and O3 PGO+PGSO:
 
-| Real-world app | Interpreter $R_I$ (`ZIPP_NOJIT=1` / `node --jitless`, warm) | Interpreter $R_I$ (wall) | JIT speedup $S_J$ (warm) | Full JIT $R_F$ (`ZIPP` / `Node`, wall) | Full JIT $R_F$ (warm) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `linkedom` | 1.320× | **0.984×** | 3.25× | 1.065× | 1.843× |
-| `defuddle` | 1.391× | 1.337× | 3.16× | 1.672× | 1.965× |
-| `webforai` | **0.504×** | **0.504×** | 2.38× | 1.856× | 2.344× |
-| **Geomean** | **0.974×** | **0.872×** | **2.90×** | **1.490×** | **2.040×** |
+| Real-world app | Interpreter $R_I$ (`ZIPP_NOJIT=1` / `node --jitless`, warm / wall) | Non-PGO JIT vs. `v0.0.43` (warm) | O3 PGO+PGSO $R_F$ (`ZIPP` / `Node`, wall) | O3 PGO+PGSO $R_F$ (warm) |
+| --- | :---: | ---: | ---: | ---: |
+| `linkedom` | 1.40× / **0.96×** | **−9.6%** (2.81 → 2.54 ms) | **1.045×** | 2.456× |
+| `defuddle` | 1.52× / 1.39× | **−19.2%** (53.37 → 43.11 ms) | **1.523×** | **1.967×** |
+| `webforai` | **0.58× / 0.61×** | **−21.0%** (49.45 → 39.07 ms) | **1.634×** | 2.416× |
 
-ZIPP's interpreter already edges past V8 `--jitless` on geomean (**0.974×** warm,
-**0.872×** wall) while full-JIT `linkedom` reaches **1.065×** Node wall time.
+ZIPP's pure interpreter cuts `webforai` warm time by **59.6%** vs. `v0.0.43`
+(`228.35 → 92.30 ms`, **0.58×** V8 `--jitless`), beats V8 `--jitless` on 3-app
+wall geomean (**0.935×**), and O3 PGO+PGSO `linkedom` reaches **1.045×** Node
+wall time while `defuddle` breaks under `2×` Node warm (**1.967×**).
 
 ### Real-world apps & extra suites in v0.0.40
 

@@ -53,6 +53,7 @@ pub(crate) const WASM_STATIC_SWITCHES: bool = cfg!(any(
 /// Compile-time allowlist of user-facing, Test262, and profiling environment
 /// variables that remain readable at runtime even in lean production builds
 /// (`not(feature = "dev-switches")`).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[inline(always)]
 const fn is_prod_runtime_env(name: &str) -> bool {
     const fn eq(a: &str, b: &str) -> bool {

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "generated_utc": "2026-11-30T01:21:11Z",
+  "generated_utc": "2026-11-30T04:07:57Z",
   "git": {
-    "commit": "f883f8a27d8c3e083b75236f98ed28e4c9738f60",
-    "commit_short": "f883f8a",
-    "branch": "main",
+    "commit": "90ea5961a44b686f9524e333b2f1aa209d2871eb",
+    "commit_short": "90ea5961",
+    "branch": "integration/zipp-org",
     "dirty": false
   },
   "hardware": {
@@ -25,36 +25,44 @@
   "binaries": [
     {
       "label": "release-s-pgo",
-      "path": "target\\release\\zipp.exe",
-      "size_bytes": 9451008,
-      "size_mb": 9.013,
-      "sha256": "76bfe1a32d8df3ca129b62d49e219434de8f778d163e28f12d1e69a951369e6b",
+      "path": "target\\v044_bench\\zipp_v044_os_pgo.exe",
+      "size_bytes": 9597952,
+      "size_mb": 9.153,
+      "sha256": "bf24a59e6dfa7e641893ef69767e9722de9a4fa32a419d1eb254041296e3c14f",
       "build_flags": "profile=release-s, opt-level=s, lto=fat, pgo=2-pass, pgso=cold",
       "version_info": {
-        "version": "0.1.0",
-        "commit": "f883f8a27d8c3e083b75236f98ed28e4c9738f60",
+        "name": "zipp",
+        "version": "0.0.44",
+        "commit": "90ea5961a44b686f9524e333b2f1aa209d2871eb",
+        "source": "90ea5961a44b686f9524e333b2f1aa209d2871eb",
+        "dirty": false,
         "target": "x86_64-pc-windows-msvc",
         "profile": "release",
         "opt_level": "z",
         "jit": "x86-64 native",
-        "architecture": "modular-plugin-vm"
+        "architecture": "modular-plugin-vm",
+        "pgo_profile_sha256": "invalid"
       }
     },
     {
       "label": "release-o3-pgso",
-      "path": "zipp_o3_pgso.exe",
-      "size_bytes": 12899840,
-      "size_mb": 12.302,
-      "sha256": "984f1b586f07cb6ff7baad1f385eb824d03b1236c98f2242f944f88881324676",
+      "path": "target\\v044_bench\\zipp_v044_o3_pgso.exe",
+      "size_bytes": 13109248,
+      "size_mb": 12.502,
+      "sha256": "0eba3b63856d607fc1ae5526d213c97e6646944f59c6a7be212d41d3731db9ab",
       "build_flags": "profile=release, opt-level=3, lto=fat, pgo=2-pass, pgso=force-pgso",
       "version_info": {
-        "version": "0.1.0",
-        "commit": "f883f8a27d8c3e083b75236f98ed28e4c9738f60",
+        "name": "zipp",
+        "version": "0.0.44",
+        "commit": "90ea5961a44b686f9524e333b2f1aa209d2871eb",
+        "source": "90ea5961a44b686f9524e333b2f1aa209d2871eb",
+        "dirty": false,
         "target": "x86_64-pc-windows-msvc",
         "profile": "release",
         "opt_level": "z",
         "jit": "x86-64 native",
-        "architecture": "modular-plugin-vm"
+        "architecture": "modular-plugin-vm",
+        "pgo_profile_sha256": "invalid"
       }
     }
   ],
@@ -63,31 +71,31 @@
       "file": "zipp_lang_lua.dll",
       "size_bytes": 153088,
       "size_kb": 149.5,
-      "sha256": "7fe484d056229d53ef3268fb393a1f436107dba972cce5be61448f757020f622",
+      "sha256": "c7c38b957dd69f8bcf799c04c0b1e59d759b8a73432498faf09064e41eacd6ec",
       "abi_version": 2,
       "zero_vm_duplication": true
     },
     {
       "file": "zipp_lang_php.dll",
-      "size_bytes": 1162240,
-      "size_kb": 1135.0,
-      "sha256": "4fb4318f508cee375bcc325e999a95953014fd1ccb9d57e3b17c9d82479d55d4",
+      "size_bytes": 1264640,
+      "size_kb": 1235.0,
+      "sha256": "180347c8b5900072a5ebf2f86e3d2ec363d0967be19b37280acaf8be49630677",
       "abi_version": 2,
       "zero_vm_duplication": true
     },
     {
       "file": "zipp_lang_python.dll",
-      "size_bytes": 2113024,
-      "size_kb": 2063.5,
-      "sha256": "28e6d4222629752e4f4a405a62b41f15884fbc2508c7a255ec9a092733c109da",
+      "size_bytes": 2122752,
+      "size_kb": 2073.0,
+      "sha256": "ae6508572d3981529a6b7bd712e88a5ccfc938effcaa0117aec77e534dc81f64",
       "abi_version": 2,
       "zero_vm_duplication": true
     },
     {
       "file": "zipp_lang_rust.dll",
-      "size_bytes": 1083904,
-      "size_kb": 1058.5,
-      "sha256": "7e716a0fc77016c697bf4814e782e8453a04d7e37d9a1f6e386bd1f44104a052",
+      "size_bytes": 1084416,
+      "size_kb": 1059.0,
+      "sha256": "adf093969c781ea18731e9503ff5da211091d36cd72a3cb20b8a43d0a6cbeabd",
       "abi_version": 2,
       "zero_vm_duplication": true
     },
@@ -95,7 +103,15 @@
       "file": "zipp_lang_ts.dll",
       "size_bytes": 643072,
       "size_kb": 628.0,
-      "sha256": "c231e9ed57869eeed5ddf316e67a7336a14a1319d57e44a10e1154fbb9d92742",
+      "sha256": "6076fc3297b2e94a8d00e94c50dede15680aa1089fc879caeccb26e4fe9298a2",
+      "abi_version": 2,
+      "zero_vm_duplication": true
+    },
+    {
+      "file": "zipp_plugin_gpu.dll",
+      "size_bytes": 16164864,
+      "size_kb": 15786.0,
+      "sha256": "12b36921d22cebd00b95a9eff66b3d3bbb51f6ae757e95a50feec78bd64c68bb",
       "abi_version": 2,
       "zero_vm_duplication": true
     },
@@ -103,7 +119,7 @@
       "file": "zipp_plugin_node.dll",
       "size_bytes": 377344,
       "size_kb": 368.5,
-      "sha256": "99a19151198208154a97de456fb9f4a0097f545cad66265b17529eec524e675b",
+      "sha256": "4cf70712a98335f9b8da09da0a5c6c2746569cdba638d2151585b3b83fabea5b",
       "abi_version": 2,
       "zero_vm_duplication": true
     }
@@ -111,169 +127,169 @@
   "cold_startup": {
     "script": "examples/hello.js",
     "reps": 11,
-    "zipp_median_ms": 9.19,
-    "node_median_ms": 36.14,
-    "speedup_vs_node": 3.93
+    "zipp_median_ms": 9.9,
+    "node_median_ms": 35.69,
+    "speedup_vs_node": 3.61
   },
   "bench_real": {
     "all_correct": true,
     "reps": 5,
     "benchmark_count": 13,
     "wins_vs_node": 13,
-    "geomean_ratio_vs_node": 0.5572,
+    "geomean_ratio_vs_node": 0.5519,
     "geomean_ci95": [
-      0.5505,
-      0.5938
+      0.5264,
+      0.5686
     ],
-    "speedup_vs_node": 1.795,
-    "adjusted_geomean_ratio_vs_node": 0.5595,
-    "headline_10_geomean_ratio_vs_node": 0.7585,
+    "speedup_vs_node": 1.812,
+    "adjusted_geomean_ratio_vs_node": null,
+    "headline_10_geomean_ratio_vs_node": 0.764,
     "startup_median_ms": {
-      "node": 34.86,
-      "zipp": 9.96
+      "node": 32.55,
+      "zipp": 9.43
     },
     "cases": {
       "async-promise-chain": {
-        "zipp_median_ms": 290.634,
-        "node_median_ms": 358.55,
-        "paired_ratio_vs_node": 0.8091,
+        "zipp_median_ms": 287.387,
+        "node_median_ms": 343.582,
+        "paired_ratio_vs_node": 0.8346,
         "paired_ratio_ci95": [
-          0.8024,
-          0.8611
+          0.7486,
+          0.9679
         ],
-        "adjusted_ratio_vs_node": 0.867,
+        "adjusted_ratio_vs_node": 0.8898,
         "zipp_wins": true
       },
       "class-prototype-hot": {
-        "zipp_median_ms": 215.415,
-        "node_median_ms": 307.061,
-        "paired_ratio_vs_node": 0.7015,
+        "zipp_median_ms": 208.954,
+        "node_median_ms": 305.847,
+        "paired_ratio_vs_node": 0.6943,
         "paired_ratio_ci95": [
-          0.6806,
-          0.7188
+          0.6416,
+          0.7093
         ],
-        "adjusted_ratio_vs_node": 0.7527,
+        "adjusted_ratio_vs_node": 0.7412,
         "zipp_wins": true
       },
       "json-large": {
-        "zipp_median_ms": 277.796,
-        "node_median_ms": 311.649,
-        "paired_ratio_vs_node": 0.8954,
+        "zipp_median_ms": 269.358,
+        "node_median_ms": 284.825,
+        "paired_ratio_vs_node": 0.9826,
         "paired_ratio_ci95": [
-          0.8813,
-          0.9017
+          0.9031,
+          0.9921
         ],
-        "adjusted_ratio_vs_node": 0.9733,
+        "adjusted_ratio_vs_node": 1.0719,
         "zipp_wins": true
       },
       "map-set-heavy": {
-        "zipp_median_ms": 633.2,
-        "node_median_ms": 981.446,
-        "paired_ratio_vs_node": 0.6585,
+        "zipp_median_ms": 449.907,
+        "node_median_ms": 690.444,
+        "paired_ratio_vs_node": 0.6242,
         "paired_ratio_ci95": [
-          0.638,
-          0.6814
+          0.6139,
+          0.7095
         ],
-        "adjusted_ratio_vs_node": 0.6822,
+        "adjusted_ratio_vs_node": 0.6377,
         "zipp_wins": true
       },
       "markdown-render": {
-        "zipp_median_ms": 220.769,
-        "node_median_ms": 298.184,
-        "paired_ratio_vs_node": 0.7382,
+        "zipp_median_ms": 203.856,
+        "node_median_ms": 281.562,
+        "paired_ratio_vs_node": 0.7201,
         "paired_ratio_ci95": [
-          0.7365,
-          0.765
+          0.6383,
+          0.739
         ],
-        "adjusted_ratio_vs_node": 0.7963,
+        "adjusted_ratio_vs_node": 0.778,
         "zipp_wins": true
       },
       "parse-large-js": {
-        "zipp_median_ms": 236.353,
-        "node_median_ms": 289.956,
-        "paired_ratio_vs_node": 0.8088,
+        "zipp_median_ms": 225.775,
+        "node_median_ms": 277.034,
+        "paired_ratio_vs_node": 0.8184,
         "paired_ratio_ci95": [
-          0.7224,
-          0.9414
+          0.7954,
+          0.8267
         ],
-        "adjusted_ratio_vs_node": 0.8837,
+        "adjusted_ratio_vs_node": 0.891,
         "zipp_wins": true
       },
       "polymorphic-objects": {
-        "zipp_median_ms": 280.513,
-        "node_median_ms": 342.008,
-        "paired_ratio_vs_node": 0.8128,
+        "zipp_median_ms": 270.143,
+        "node_median_ms": 332.441,
+        "paired_ratio_vs_node": 0.8073,
         "paired_ratio_ci95": [
-          0.7956,
-          0.8515
+          0.7978,
+          0.8447
         ],
-        "adjusted_ratio_vs_node": 0.8779,
+        "adjusted_ratio_vs_node": 0.8643,
         "zipp_wins": true
       },
       "polymorphic-objects-v2": {
-        "zipp_median_ms": 29.536,
-        "node_median_ms": 87.848,
-        "paired_ratio_vs_node": 0.3326,
+        "zipp_median_ms": 26.947,
+        "node_median_ms": 87.519,
+        "paired_ratio_vs_node": 0.3193,
         "paired_ratio_ci95": [
-          0.2441,
-          0.3396
+          0.2073,
+          0.3313
         ],
-        "adjusted_ratio_vs_node": 0.359,
+        "adjusted_ratio_vs_node": null,
         "zipp_wins": true
       },
       "property-ic-shapes": {
-        "zipp_median_ms": 13.853,
-        "node_median_ms": 265.12,
-        "paired_ratio_vs_node": 0.0523,
+        "zipp_median_ms": 11.664,
+        "node_median_ms": 261.147,
+        "paired_ratio_vs_node": 0.044,
         "paired_ratio_ci95": [
-          0.0491,
-          0.2013
+          0.0434,
+          0.0517
         ],
-        "adjusted_ratio_vs_node": 0.0181,
+        "adjusted_ratio_vs_node": null,
         "zipp_wins": true
       },
       "regex-log-scan": {
-        "zipp_median_ms": 447.56,
-        "node_median_ms": 505.842,
-        "paired_ratio_vs_node": 0.8636,
+        "zipp_median_ms": 428.881,
+        "node_median_ms": 503.555,
+        "paired_ratio_vs_node": 0.8662,
         "paired_ratio_ci95": [
-          0.8262,
-          0.9291
+          0.8481,
+          0.9138
         ],
-        "adjusted_ratio_vs_node": 0.9064,
+        "adjusted_ratio_vs_node": 0.9563,
         "zipp_wins": true
       },
       "sparse-array": {
-        "zipp_median_ms": 55.578,
-        "node_median_ms": 87.761,
-        "paired_ratio_vs_node": 0.6473,
+        "zipp_median_ms": 54.551,
+        "node_median_ms": 82.452,
+        "paired_ratio_vs_node": 0.6596,
         "paired_ratio_ci95": [
-          0.4469,
-          0.6584
+          0.6489,
+          0.6776
         ],
-        "adjusted_ratio_vs_node": 0.8683,
+        "adjusted_ratio_vs_node": 0.8937,
         "zipp_wins": true
       },
       "sparse-array-v2": {
-        "zipp_median_ms": 81.194,
-        "node_median_ms": 178.271,
-        "paired_ratio_vs_node": 0.4555,
+        "zipp_median_ms": 80.144,
+        "node_median_ms": 173.904,
+        "paired_ratio_vs_node": 0.4638,
         "paired_ratio_ci95": [
-          0.4517,
-          0.6931
+          0.4465,
+          0.4693
         ],
-        "adjusted_ratio_vs_node": 0.4975,
+        "adjusted_ratio_vs_node": 0.505,
         "zipp_wins": true
       },
       "typedarray-math": {
-        "zipp_median_ms": 146.435,
-        "node_median_ms": 214.457,
-        "paired_ratio_vs_node": 0.6938,
+        "zipp_median_ms": 145.99,
+        "node_median_ms": 206.199,
+        "paired_ratio_vs_node": 0.7015,
         "paired_ratio_ci95": [
-          0.5772,
-          0.7159
+          0.6854,
+          0.7208
         ],
-        "adjusted_ratio_vs_node": 0.7749,
+        "adjusted_ratio_vs_node": 0.7774,
         "zipp_wins": true
       }
     }
@@ -283,160 +299,160 @@
     "reps": 5,
     "benchmark_count": 13,
     "wins_vs_node": 13,
-    "geomean_ratio_vs_node": 0.497,
+    "geomean_ratio_vs_node": 0.4941,
     "geomean_ci95": [
-      0.4904,
-      0.5343
+      0.4885,
+      0.5983
     ],
-    "speedup_vs_node": 2.012,
-    "adjusted_geomean_ratio_vs_node": 0.4958,
-    "headline_10_geomean_ratio_vs_node": 0.676,
+    "speedup_vs_node": 2.024,
+    "adjusted_geomean_ratio_vs_node": null,
+    "headline_10_geomean_ratio_vs_node": 0.6789,
     "startup_median_ms": {
-      "node": 35.22,
-      "zipp": 10.06
+      "node": 32.23,
+      "zipp": 9.46
     },
     "cases": {
       "async-promise-chain": {
-        "zipp_median_ms": 247.436,
-        "node_median_ms": 372.415,
-        "paired_ratio_vs_node": 0.6573,
+        "zipp_median_ms": 236.423,
+        "node_median_ms": 343.988,
+        "paired_ratio_vs_node": 0.6923,
         "paired_ratio_ci95": [
-          0.6424,
-          0.7039
+          0.6821,
+          0.7199
         ],
-        "adjusted_ratio_vs_node": 0.6962,
+        "adjusted_ratio_vs_node": 0.7405,
         "zipp_wins": true
       },
       "class-prototype-hot": {
-        "zipp_median_ms": 215.102,
-        "node_median_ms": 306.983,
-        "paired_ratio_vs_node": 0.6955,
+        "zipp_median_ms": 213.015,
+        "node_median_ms": 306.094,
+        "paired_ratio_vs_node": 0.7045,
         "paired_ratio_ci95": [
-          0.671,
-          0.7109
+          0.6087,
+          0.8379
         ],
-        "adjusted_ratio_vs_node": 0.7568,
+        "adjusted_ratio_vs_node": 0.7556,
         "zipp_wins": true
       },
       "json-large": {
-        "zipp_median_ms": 249.273,
-        "node_median_ms": 324.172,
-        "paired_ratio_vs_node": 0.7773,
+        "zipp_median_ms": 230.541,
+        "node_median_ms": 291.733,
+        "paired_ratio_vs_node": 0.8128,
         "paired_ratio_ci95": [
-          0.7617,
-          0.8372
+          0.7321,
+          0.8325
         ],
-        "adjusted_ratio_vs_node": 0.8423,
+        "adjusted_ratio_vs_node": 0.8778,
         "zipp_wins": true
       },
       "map-set-heavy": {
-        "zipp_median_ms": 630.088,
-        "node_median_ms": 1071.268,
-        "paired_ratio_vs_node": 0.5882,
+        "zipp_median_ms": 433.0,
+        "node_median_ms": 757.145,
+        "paired_ratio_vs_node": 0.5587,
         "paired_ratio_ci95": [
-          0.4857,
-          0.6427
+          0.496,
+          0.5996
         ],
-        "adjusted_ratio_vs_node": 0.5988,
+        "adjusted_ratio_vs_node": 0.5718,
         "zipp_wins": true
       },
       "markdown-render": {
-        "zipp_median_ms": 198.251,
-        "node_median_ms": 297.892,
-        "paired_ratio_vs_node": 0.6255,
+        "zipp_median_ms": 182.067,
+        "node_median_ms": 282.657,
+        "paired_ratio_vs_node": 0.6424,
         "paired_ratio_ci95": [
-          0.5681,
-          0.8259
+          0.5767,
+          0.7896
         ],
-        "adjusted_ratio_vs_node": 0.6598,
+        "adjusted_ratio_vs_node": 0.6931,
         "zipp_wins": true
       },
       "parse-large-js": {
-        "zipp_median_ms": 226.55,
-        "node_median_ms": 291.823,
-        "paired_ratio_vs_node": 0.7823,
+        "zipp_median_ms": 217.691,
+        "node_median_ms": 277.884,
+        "paired_ratio_vs_node": 0.7837,
         "paired_ratio_ci95": [
-          0.7588,
-          0.8349
+          0.7575,
+          0.8051
         ],
-        "adjusted_ratio_vs_node": 0.8495,
+        "adjusted_ratio_vs_node": 0.8525,
         "zipp_wins": true
       },
       "polymorphic-objects": {
-        "zipp_median_ms": 185.107,
-        "node_median_ms": 344.944,
-        "paired_ratio_vs_node": 0.5443,
+        "zipp_median_ms": 175.975,
+        "node_median_ms": 334.75,
+        "paired_ratio_vs_node": 0.5254,
         "paired_ratio_ci95": [
-          0.5186,
-          0.5994
+          0.459,
+          0.5392
         ],
-        "adjusted_ratio_vs_node": 0.5685,
+        "adjusted_ratio_vs_node": 0.5494,
         "zipp_wins": true
       },
       "polymorphic-objects-v2": {
-        "zipp_median_ms": 23.261,
-        "node_median_ms": 89.888,
-        "paired_ratio_vs_node": 0.2477,
+        "zipp_median_ms": 22.524,
+        "node_median_ms": 86.801,
+        "paired_ratio_vs_node": 0.2415,
         "paired_ratio_ci95": [
-          0.2286,
-          0.7698
+          0.1709,
+          0.8159
         ],
-        "adjusted_ratio_vs_node": 0.2833,
+        "adjusted_ratio_vs_node": 0.2188,
         "zipp_wins": true
       },
       "property-ic-shapes": {
-        "zipp_median_ms": 14.076,
-        "node_median_ms": 268.659,
-        "paired_ratio_vs_node": 0.0501,
+        "zipp_median_ms": 11.948,
+        "node_median_ms": 259.657,
+        "paired_ratio_vs_node": 0.0455,
         "paired_ratio_ci95": [
-          0.0472,
-          0.0544
+          0.0428,
+          0.2228
         ],
-        "adjusted_ratio_vs_node": 0.0161,
+        "adjusted_ratio_vs_node": null,
         "zipp_wins": true
       },
       "regex-log-scan": {
-        "zipp_median_ms": 416.462,
-        "node_median_ms": 507.404,
-        "paired_ratio_vs_node": 0.8162,
+        "zipp_median_ms": 387.804,
+        "node_median_ms": 477.356,
+        "paired_ratio_vs_node": 0.8066,
         "paired_ratio_ci95": [
-          0.7673,
-          0.8373
+          0.7605,
+          0.8473
         ],
-        "adjusted_ratio_vs_node": 0.8514,
+        "adjusted_ratio_vs_node": 0.8474,
         "zipp_wins": true
       },
       "sparse-array": {
-        "zipp_median_ms": 57.001,
-        "node_median_ms": 88.478,
-        "paired_ratio_vs_node": 0.6375,
+        "zipp_median_ms": 54.318,
+        "node_median_ms": 82.171,
+        "paired_ratio_vs_node": 0.6544,
         "paired_ratio_ci95": [
-          0.6013,
-          0.6845
+          0.6133,
+          1.2382
         ],
-        "adjusted_ratio_vs_node": 0.8752,
+        "adjusted_ratio_vs_node": null,
         "zipp_wins": true
       },
       "sparse-array-v2": {
-        "zipp_median_ms": 82.955,
-        "node_median_ms": 181.113,
-        "paired_ratio_vs_node": 0.4567,
+        "zipp_median_ms": 81.485,
+        "node_median_ms": 177.545,
+        "paired_ratio_vs_node": 0.4583,
         "paired_ratio_ci95": [
-          0.4556,
-          0.4708
+          0.4528,
+          0.7207
         ],
-        "adjusted_ratio_vs_node": 0.4926,
+        "adjusted_ratio_vs_node": 0.4988,
         "zipp_wins": true
       },
       "typedarray-math": {
-        "zipp_median_ms": 151.053,
-        "node_median_ms": 220.108,
-        "paired_ratio_vs_node": 0.6878,
+        "zipp_median_ms": 144.111,
+        "node_median_ms": 214.291,
+        "paired_ratio_vs_node": 0.6725,
         "paired_ratio_ci95": [
-          0.6384,
-          0.6938
+          0.5786,
+          0.6998
         ],
-        "adjusted_ratio_vs_node": 0.7714,
+        "adjusted_ratio_vs_node": 0.7464,
         "zipp_wins": true
       }
     }
@@ -446,198 +462,198 @@
     "reps": 5,
     "benchmark_count": 17,
     "wins_vs_node": 16,
-    "geomean_ratio_vs_node": 0.6036,
+    "geomean_ratio_vs_node": 0.6273,
     "geomean_ci95": [
-      0.5115,
-      0.6316
+      0.5483,
+      0.6631
     ],
-    "speedup_vs_node": 1.657,
-    "category_balanced_geomean_ratio_vs_node": 0.6301,
+    "speedup_vs_node": 1.594,
+    "category_balanced_geomean_ratio_vs_node": 0.6565,
     "cases": {
       "allocation-ephemeral": {
         "category": "allocation",
-        "zipp_median_ms": 16.005,
-        "node_median_ms": 43.529,
-        "paired_ratio_vs_node": 0.3533,
+        "zipp_median_ms": 14.979,
+        "node_median_ms": 41.205,
+        "paired_ratio_vs_node": 0.3706,
         "paired_ratio_ci95": [
-          0.245,
-          0.3808
+          0.1752,
+          0.391
         ],
         "zipp_wins": true
       },
       "allocation-survival": {
         "category": "allocation",
-        "zipp_median_ms": 73.183,
-        "node_median_ms": 72.001,
-        "paired_ratio_vs_node": 1.0694,
+        "zipp_median_ms": 71.262,
+        "node_median_ms": 60.3,
+        "paired_ratio_vs_node": 1.1615,
         "paired_ratio_ci95": [
-          1.0164,
-          1.234
+          1.083,
+          1.1867
         ],
         "zipp_wins": false
       },
       "async-burst": {
         "category": "async",
-        "zipp_median_ms": 39.338,
-        "node_median_ms": 62.764,
-        "paired_ratio_vs_node": 0.5977,
+        "zipp_median_ms": 31.68,
+        "node_median_ms": 58.742,
+        "paired_ratio_vs_node": 0.5538,
         "paired_ratio_ci95": [
-          0.5272,
-          1.0144
+          0.5334,
+          0.5872
         ],
         "zipp_wins": true
       },
       "async-lived": {
         "category": "async",
-        "zipp_median_ms": 41.474,
-        "node_median_ms": 48.011,
-        "paired_ratio_vs_node": 0.8705,
+        "zipp_median_ms": 37.303,
+        "node_median_ms": 42.095,
+        "paired_ratio_vs_node": 0.8862,
         "paired_ratio_ci95": [
-          0.3363,
-          0.8939
+          0.8388,
+          0.9336
         ],
         "zipp_wins": true
       },
       "branch-control": {
         "category": "errors",
-        "zipp_median_ms": 28.078,
-        "node_median_ms": 48.383,
-        "paired_ratio_vs_node": 0.5751,
+        "zipp_median_ms": 26.213,
+        "node_median_ms": 42.16,
+        "paired_ratio_vs_node": 0.6119,
         "paired_ratio_ci95": [
-          0.3115,
-          0.6208
+          0.6051,
+          0.6501
         ],
         "zipp_wins": true
       },
       "bytecode-vm": {
         "category": "endurance",
-        "zipp_median_ms": 45.168,
-        "node_median_ms": 52.033,
-        "paired_ratio_vs_node": 0.8883,
+        "zipp_median_ms": 44.153,
+        "node_median_ms": 46.929,
+        "paired_ratio_vs_node": 0.9426,
         "paired_ratio_ci95": [
-          0.8654,
-          0.9277
+          0.4322,
+          0.9472
         ],
         "zipp_wins": true
       },
       "calls-baseline": {
         "category": "scope",
-        "zipp_median_ms": 13.879,
-        "node_median_ms": 42.093,
-        "paired_ratio_vs_node": 0.3463,
+        "zipp_median_ms": 13.901,
+        "node_median_ms": 38.766,
+        "paired_ratio_vs_node": 0.3494,
         "paired_ratio_ci95": [
-          0.2909,
-          0.3794
+          0.3342,
+          0.3609
         ],
         "zipp_wins": true
       },
       "calls-closures": {
         "category": "scope",
-        "zipp_median_ms": 38.668,
-        "node_median_ms": 47.669,
-        "paired_ratio_vs_node": 0.8173,
+        "zipp_median_ms": 37.578,
+        "node_median_ms": 43.775,
+        "paired_ratio_vs_node": 0.8568,
         "paired_ratio_ci95": [
-          0.7845,
-          1.7879
+          0.7718,
+          0.8784
         ],
         "zipp_wins": true
       },
       "module-hot-graph": {
         "category": "modules",
-        "zipp_median_ms": 17.698,
-        "node_median_ms": 52.929,
-        "paired_ratio_vs_node": 0.351,
+        "zipp_median_ms": 18.52,
+        "node_median_ms": 44.124,
+        "paired_ratio_vs_node": 0.3987,
         "paired_ratio_ci95": [
-          0.2019,
-          0.3677
+          0.3913,
+          0.4971
         ],
         "zipp_wins": true
       },
       "npm-nanoid": {
         "category": "npm",
-        "zipp_median_ms": 83.358,
-        "node_median_ms": 92.93,
-        "paired_ratio_vs_node": 0.8897,
+        "zipp_median_ms": 80.601,
+        "node_median_ms": 87.969,
+        "paired_ratio_vs_node": 0.922,
         "paired_ratio_ci95": [
-          0.8667,
-          0.9538
+          0.3294,
+          0.9999
         ],
         "zipp_wins": true
       },
       "reactish-reconcile": {
         "category": "applications",
-        "zipp_median_ms": 38.079,
-        "node_median_ms": 50.705,
-        "paired_ratio_vs_node": 0.7638,
+        "zipp_median_ms": 36.908,
+        "node_median_ms": 48.675,
+        "paired_ratio_vs_node": 0.7711,
         "paired_ratio_ci95": [
-          0.6503,
-          0.7824
+          0.7465,
+          0.8106
         ],
         "zipp_wins": true
       },
       "shapes-megamorphic": {
         "category": "objects",
-        "zipp_median_ms": 41.726,
-        "node_median_ms": 52.563,
-        "paired_ratio_vs_node": 0.7904,
+        "zipp_median_ms": 40.001,
+        "node_median_ms": 52.021,
+        "paired_ratio_vs_node": 0.7715,
         "paired_ratio_ci95": [
-          0.5875,
-          0.8548
+          0.4124,
+          0.7881
         ],
         "zipp_wins": true
       },
       "shapes-stable": {
         "category": "objects",
-        "zipp_median_ms": 32.981,
-        "node_median_ms": 45.638,
-        "paired_ratio_vs_node": 0.7181,
+        "zipp_median_ms": 31.434,
+        "node_median_ms": 45.355,
+        "paired_ratio_vs_node": 0.7192,
         "paired_ratio_ci95": [
-          0.3389,
-          0.7756
+          0.3468,
+          0.7348
         ],
         "zipp_wins": true
       },
       "throw-catch": {
         "category": "errors",
-        "zipp_median_ms": 76.154,
-        "node_median_ms": 342.503,
-        "paired_ratio_vs_node": 0.2288,
+        "zipp_median_ms": 82.498,
+        "node_median_ms": 317.48,
+        "paired_ratio_vs_node": 0.2633,
         "paired_ratio_ci95": [
-          0.2113,
-          0.2786
+          0.2503,
+          0.359
         ],
         "zipp_wins": true
       },
       "types-churn": {
         "category": "types",
-        "zipp_median_ms": 32.173,
-        "node_median_ms": 53.567,
-        "paired_ratio_vs_node": 0.5612,
+        "zipp_median_ms": 30.823,
+        "node_median_ms": 56.597,
+        "paired_ratio_vs_node": 0.5472,
         "paired_ratio_ci95": [
-          0.5516,
-          0.6385
+          0.331,
+          0.6098
         ],
         "zipp_wins": true
       },
       "types-stable": {
         "category": "types",
-        "zipp_median_ms": 17.849,
-        "node_median_ms": 45.275,
-        "paired_ratio_vs_node": 0.3901,
+        "zipp_median_ms": 17.739,
+        "node_median_ms": 39.685,
+        "paired_ratio_vs_node": 0.4417,
         "paired_ratio_ci95": [
-          0.1961,
-          0.4512
+          0.4102,
+          0.4958
         ],
         "zipp_wins": true
       },
       "warm-router": {
         "category": "server",
-        "zipp_median_ms": 49.588,
-        "node_median_ms": 51.425,
-        "paired_ratio_vs_node": 0.972,
+        "zipp_median_ms": 48.825,
+        "node_median_ms": 49.255,
+        "paired_ratio_vs_node": 0.9878,
         "paired_ratio_ci95": [
-          0.936,
-          1.0707
+          0.9377,
+          1.9023
         ],
         "zipp_wins": true
       }
@@ -648,206 +664,206 @@
     "real_count": 13,
     "hostile_count": 17,
     "wins_vs_node": 29,
-    "geomean_ratio_vs_node": 0.583,
-    "speedup_vs_node": 1.715
+    "geomean_ratio_vs_node": 0.5935,
+    "speedup_vs_node": 1.685
   },
   "bench_hostile_o3_pgso": {
     "all_correct": true,
     "reps": 5,
     "benchmark_count": 17,
     "wins_vs_node": 16,
-    "geomean_ratio_vs_node": 0.5879,
+    "geomean_ratio_vs_node": 0.5943,
     "geomean_ci95": [
-      0.5581,
-      0.6076
+      0.5807,
+      0.6463
     ],
-    "speedup_vs_node": 1.701,
-    "category_balanced_geomean_ratio_vs_node": 0.6156,
+    "speedup_vs_node": 1.683,
+    "category_balanced_geomean_ratio_vs_node": 0.6196,
     "cases": {
       "allocation-ephemeral": {
         "category": "allocation",
-        "zipp_median_ms": 15.534,
-        "node_median_ms": 39.518,
-        "paired_ratio_vs_node": 0.3878,
+        "zipp_median_ms": 13.971,
+        "node_median_ms": 38.218,
+        "paired_ratio_vs_node": 0.3713,
         "paired_ratio_ci95": [
-          0.3453,
-          0.4232
+          0.3593,
+          0.3934
         ],
         "zipp_wins": true
       },
       "allocation-survival": {
         "category": "allocation",
-        "zipp_median_ms": 66.189,
-        "node_median_ms": 63.285,
-        "paired_ratio_vs_node": 1.0736,
+        "zipp_median_ms": 69.653,
+        "node_median_ms": 64.728,
+        "paired_ratio_vs_node": 1.0628,
         "paired_ratio_ci95": [
-          0.9923,
-          1.1876
+          1.027,
+          1.099
         ],
         "zipp_wins": false
       },
       "async-burst": {
         "category": "async",
-        "zipp_median_ms": 26.806,
-        "node_median_ms": 60.458,
-        "paired_ratio_vs_node": 0.4521,
+        "zipp_median_ms": 27.956,
+        "node_median_ms": 57.299,
+        "paired_ratio_vs_node": 0.4889,
         "paired_ratio_ci95": [
-          0.4285,
-          0.5418
+          0.4586,
+          1.2353
         ],
         "zipp_wins": true
       },
       "async-lived": {
         "category": "async",
-        "zipp_median_ms": 33.851,
-        "node_median_ms": 44.396,
-        "paired_ratio_vs_node": 0.763,
+        "zipp_median_ms": 30.296,
+        "node_median_ms": 42.175,
+        "paired_ratio_vs_node": 0.7338,
         "paired_ratio_ci95": [
-          0.7303,
-          0.7853
+          0.7047,
+          0.7454
         ],
         "zipp_wins": true
       },
       "branch-control": {
         "category": "errors",
-        "zipp_median_ms": 25.747,
-        "node_median_ms": 42.583,
-        "paired_ratio_vs_node": 0.6203,
+        "zipp_median_ms": 25.925,
+        "node_median_ms": 42.338,
+        "paired_ratio_vs_node": 0.6048,
         "paired_ratio_ci95": [
-          0.5845,
-          1.59
+          0.5839,
+          0.6239
         ],
         "zipp_wins": true
       },
       "bytecode-vm": {
         "category": "endurance",
-        "zipp_median_ms": 44.173,
-        "node_median_ms": 50.572,
-        "paired_ratio_vs_node": 0.8917,
+        "zipp_median_ms": 41.619,
+        "node_median_ms": 46.224,
+        "paired_ratio_vs_node": 0.9004,
         "paired_ratio_ci95": [
-          0.7346,
-          0.9366
+          0.8566,
+          0.9471
         ],
         "zipp_wins": true
       },
       "calls-baseline": {
         "category": "scope",
-        "zipp_median_ms": 12.221,
-        "node_median_ms": 41.034,
-        "paired_ratio_vs_node": 0.3343,
+        "zipp_median_ms": 12.926,
+        "node_median_ms": 37.676,
+        "paired_ratio_vs_node": 0.3416,
         "paired_ratio_ci95": [
-          0.1473,
-          0.365
+          0.3082,
+          1.6582
         ],
         "zipp_wins": true
       },
       "calls-closures": {
         "category": "scope",
-        "zipp_median_ms": 38.434,
-        "node_median_ms": 47.276,
-        "paired_ratio_vs_node": 0.8084,
+        "zipp_median_ms": 35.465,
+        "node_median_ms": 43.11,
+        "paired_ratio_vs_node": 0.8479,
         "paired_ratio_ci95": [
-          0.6805,
-          1.0416
+          0.7123,
+          0.9782
         ],
         "zipp_wins": true
       },
       "module-hot-graph": {
         "category": "modules",
-        "zipp_median_ms": 16.9,
-        "node_median_ms": 41.01,
-        "paired_ratio_vs_node": 0.399,
+        "zipp_median_ms": 16.271,
+        "node_median_ms": 43.287,
+        "paired_ratio_vs_node": 0.3791,
         "paired_ratio_ci95": [
-          0.3765,
-          0.4184
+          0.3692,
+          1.4296
         ],
         "zipp_wins": true
       },
       "npm-nanoid": {
         "category": "npm",
-        "zipp_median_ms": 78.0,
-        "node_median_ms": 89.324,
-        "paired_ratio_vs_node": 0.8732,
+        "zipp_median_ms": 78.028,
+        "node_median_ms": 88.32,
+        "paired_ratio_vs_node": 0.8874,
         "paired_ratio_ci95": [
-          0.4575,
-          0.897
+          0.8238,
+          0.9068
         ],
         "zipp_wins": true
       },
       "reactish-reconcile": {
         "category": "applications",
-        "zipp_median_ms": 37.209,
-        "node_median_ms": 48.495,
-        "paired_ratio_vs_node": 0.7562,
+        "zipp_median_ms": 35.585,
+        "node_median_ms": 46.338,
+        "paired_ratio_vs_node": 0.7425,
         "paired_ratio_ci95": [
-          0.7212,
-          0.8286
+          0.3909,
+          0.7748
         ],
         "zipp_wins": true
       },
       "shapes-megamorphic": {
         "category": "objects",
-        "zipp_median_ms": 38.362,
-        "node_median_ms": 51.096,
-        "paired_ratio_vs_node": 0.7712,
+        "zipp_median_ms": 38.17,
+        "node_median_ms": 50.905,
+        "paired_ratio_vs_node": 0.7679,
         "paired_ratio_ci95": [
-          0.7119,
-          0.8011
+          0.678,
+          0.8411
         ],
         "zipp_wins": true
       },
       "shapes-stable": {
         "category": "objects",
-        "zipp_median_ms": 32.178,
-        "node_median_ms": 45.609,
-        "paired_ratio_vs_node": 0.6829,
+        "zipp_median_ms": 30.533,
+        "node_median_ms": 43.272,
+        "paired_ratio_vs_node": 0.7358,
         "paired_ratio_ci95": [
-          0.3883,
-          0.7232
+          0.695,
+          0.7428
         ],
         "zipp_wins": true
       },
       "throw-catch": {
         "category": "errors",
-        "zipp_median_ms": 67.718,
-        "node_median_ms": 319.644,
-        "paired_ratio_vs_node": 0.2134,
+        "zipp_median_ms": 70.584,
+        "node_median_ms": 312.683,
+        "paired_ratio_vs_node": 0.2223,
         "paired_ratio_ci95": [
-          0.206,
-          0.2221
+          0.2097,
+          0.2285
         ],
         "zipp_wins": true
       },
       "types-churn": {
         "category": "types",
-        "zipp_median_ms": 26.933,
-        "node_median_ms": 51.245,
-        "paired_ratio_vs_node": 0.5209,
+        "zipp_median_ms": 27.109,
+        "node_median_ms": 47.596,
+        "paired_ratio_vs_node": 0.5851,
         "paired_ratio_ci95": [
-          0.5016,
-          0.5903
+          0.5464,
+          0.5872
         ],
         "zipp_wins": true
       },
       "types-stable": {
         "category": "types",
-        "zipp_median_ms": 17.536,
-        "node_median_ms": 37.52,
-        "paired_ratio_vs_node": 0.4398,
+        "zipp_median_ms": 16.019,
+        "node_median_ms": 37.671,
+        "paired_ratio_vs_node": 0.4276,
         "paired_ratio_ci95": [
-          0.4008,
-          0.5088
+          0.4096,
+          0.4338
         ],
         "zipp_wins": true
       },
       "warm-router": {
         "category": "server",
-        "zipp_median_ms": 40.912,
-        "node_median_ms": 51.85,
-        "paired_ratio_vs_node": 0.8229,
+        "zipp_median_ms": 39.731,
+        "node_median_ms": 48.752,
+        "paired_ratio_vs_node": 0.8224,
         "paired_ratio_ci95": [
-          0.7625,
-          1.6436
+          0.7058,
+          0.8613
         ],
         "zipp_wins": true
       }
@@ -858,788 +874,521 @@
     "real_count": 13,
     "hostile_count": 17,
     "wins_vs_node": 29,
-    "geomean_ratio_vs_node": 0.5467,
-    "speedup_vs_node": 1.829
+    "geomean_ratio_vs_node": 0.5487,
+    "speedup_vs_node": 1.823
   },
   "bench_apps": {
-    "reps": 7,
+    "reps": 5,
     "iters": 15,
     "mask": "0xffff",
     "all_outputs_identical_to_node": true,
     "apps": {
       "defuddle": {
         "node": {
-          "first_ms": 66.45,
+          "first_ms": 65.53,
           "first_vs_node": 1.0,
-          "warm_ms": 21.7,
+          "warm_ms": 21.3,
           "warm_vs_node": 1.0,
-          "wall_ms": 673.22,
+          "wall_ms": 669.07,
           "wall_vs_node": 1.0
         },
         "zipp_os_pgo": {
-          "first_ms": 113.88,
-          "first_vs_node": 1.714,
-          "warm_ms": 43.87,
-          "warm_vs_node": 2.022,
-          "wall_ms": 1083.42,
-          "wall_vs_node": 1.609
+          "first_ms": 113.65,
+          "first_vs_node": 1.734,
+          "warm_ms": 43.91,
+          "warm_vs_node": 2.062,
+          "wall_ms": 1079.92,
+          "wall_vs_node": 1.614
         },
         "zipp_o3_pgso": {
-          "first_ms": 102.68,
-          "first_vs_node": 1.545,
-          "warm_ms": 41.86,
-          "warm_vs_node": 1.929,
-          "wall_ms": 1019.41,
-          "wall_vs_node": 1.514
+          "first_ms": 100.26,
+          "first_vs_node": 1.53,
+          "warm_ms": 41.89,
+          "warm_vs_node": 1.967,
+          "wall_ms": 1019.11,
+          "wall_vs_node": 1.523
         }
       },
       "linkedom": {
         "node": {
-          "first_ms": 5.51,
+          "first_ms": 5.44,
           "first_vs_node": 1.0,
-          "warm_ms": 1.01,
+          "warm_ms": 0.99,
           "warm_vs_node": 1.0,
-          "wall_ms": 292.86,
+          "wall_ms": 293.49,
           "wall_vs_node": 1.0
         },
         "zipp_os_pgo": {
-          "first_ms": 11.71,
-          "first_vs_node": 2.124,
-          "warm_ms": 2.63,
-          "warm_vs_node": 2.601,
-          "wall_ms": 328.76,
-          "wall_vs_node": 1.123
+          "first_ms": 11.86,
+          "first_vs_node": 2.182,
+          "warm_ms": 2.66,
+          "warm_vs_node": 2.681,
+          "wall_ms": 331.35,
+          "wall_vs_node": 1.129
         },
         "zipp_o3_pgso": {
-          "first_ms": 10.72,
-          "first_vs_node": 1.943,
-          "warm_ms": 2.46,
-          "warm_vs_node": 2.428,
-          "wall_ms": 320.26,
-          "wall_vs_node": 1.094
+          "first_ms": 10.2,
+          "first_vs_node": 1.877,
+          "warm_ms": 2.43,
+          "warm_vs_node": 2.456,
+          "wall_ms": 306.78,
+          "wall_vs_node": 1.045
         }
       },
       "webforai": {
         "node": {
-          "first_ms": 56.22,
+          "first_ms": 55.47,
           "first_vs_node": 1.0,
-          "warm_ms": 15.51,
+          "warm_ms": 15.39,
           "warm_vs_node": 1.0,
-          "wall_ms": 575.71,
+          "wall_ms": 572.56,
           "wall_vs_node": 1.0
         },
         "zipp_os_pgo": {
-          "first_ms": 122.46,
-          "first_vs_node": 2.178,
-          "warm_ms": 39.96,
-          "warm_vs_node": 2.576,
-          "wall_ms": 1030.58,
-          "wall_vs_node": 1.79
+          "first_ms": 120.47,
+          "first_vs_node": 2.172,
+          "warm_ms": 40.45,
+          "warm_vs_node": 2.628,
+          "wall_ms": 1028.61,
+          "wall_vs_node": 1.797
         },
         "zipp_o3_pgso": {
-          "first_ms": 106.56,
-          "first_vs_node": 1.895,
-          "warm_ms": 36.52,
-          "warm_vs_node": 2.355,
-          "wall_ms": 943.99,
-          "wall_vs_node": 1.64
+          "first_ms": 104.87,
+          "first_vs_node": 1.891,
+          "warm_ms": 37.18,
+          "warm_vs_node": 2.416,
+          "wall_ms": 935.51,
+          "wall_vs_node": 1.634
+        }
+      }
+    },
+    "four_way_nonpgo": {
+      "reps": 7,
+      "iters": 15,
+      "verify_output": true,
+      "four_way_ratios": {
+        "linkedom": {
+          "warm": {
+            "R_I": 1.4025,
+            "S_J": 2.5314,
+            "R_F": 2.4625,
+            "S_V8": 4.4447
+          },
+          "first": {
+            "R_I": 1.0935,
+            "S_J": 0.7409,
+            "R_F": 1.9114,
+            "S_V8": 1.2952
+          },
+          "wall": {
+            "R_I": 0.9615,
+            "S_J": 1.1291,
+            "R_F": 1.1114,
+            "S_V8": 1.3051
+          }
+        },
+        "defuddle": {
+          "warm": {
+            "R_I": 1.5238,
+            "S_J": 3.224,
+            "R_F": 1.9924,
+            "S_V8": 4.2153
+          },
+          "first": {
+            "R_I": 1.2204,
+            "S_J": 1.3836,
+            "R_F": 1.5858,
+            "S_V8": 1.7979
+          },
+          "wall": {
+            "R_I": 1.3938,
+            "S_J": 2.3781,
+            "R_F": 1.5535,
+            "S_V8": 2.6504
+          }
+        },
+        "webforai": {
+          "warm": {
+            "R_I": 0.5793,
+            "S_J": 2.3625,
+            "R_F": 2.5196,
+            "S_V8": 10.2756
+          },
+          "first": {
+            "R_I": 0.5849,
+            "S_J": 0.9934,
+            "R_F": 1.9392,
+            "S_V8": 3.2933
+          },
+          "wall": {
+            "R_I": 0.6089,
+            "S_J": 1.7789,
+            "R_F": 1.6978,
+            "S_V8": 4.9599
+          }
+        }
+      },
+      "geomean_ratios": {
+        "warm": {
+          "R_I": 1.0738,
+          "S_J": 2.6815,
+          "R_F": 2.3122,
+          "S_V8": 5.7742
+        },
+        "first": {
+          "R_I": 0.9207,
+          "S_J": 1.0061,
+          "R_F": 1.8047,
+          "S_V8": 1.972
+        },
+        "wall": {
+          "R_I": 0.9345,
+          "S_J": 1.6841,
+          "R_F": 1.4312,
+          "S_V8": 2.5791
+        }
+      }
+    },
+    "four_way_os_pgo": {
+      "reps": 5,
+      "iters": 15,
+      "verify_output": false,
+      "four_way_ratios": {
+        "linkedom": {
+          "warm": {
+            "R_I": 1.4251,
+            "S_J": 2.5665,
+            "R_F": 2.6285,
+            "S_V8": 4.7337
+          },
+          "first": {
+            "R_I": 1.1088,
+            "S_J": 0.676,
+            "R_F": 2.1505,
+            "S_V8": 1.311
+          },
+          "wall": {
+            "R_I": 1.004,
+            "S_J": 1.1098,
+            "R_F": 1.1665,
+            "S_V8": 1.2895
+          }
+        },
+        "defuddle": {
+          "warm": {
+            "R_I": 1.5843,
+            "S_J": 3.2499,
+            "R_F": 2.0829,
+            "S_V8": 4.2726
+          },
+          "first": {
+            "R_I": 1.2529,
+            "S_J": 1.2989,
+            "R_F": 1.7341,
+            "S_V8": 1.7978
+          },
+          "wall": {
+            "R_I": 1.4391,
+            "S_J": 2.3512,
+            "R_F": 1.6451,
+            "S_V8": 2.6878
+          }
+        },
+        "webforai": {
+          "warm": {
+            "R_I": 0.6065,
+            "S_J": 2.4048,
+            "R_F": 2.6044,
+            "S_V8": 10.3268
+          },
+          "first": {
+            "R_I": 0.6243,
+            "S_J": 0.9409,
+            "R_F": 2.2017,
+            "S_V8": 3.3181
+          },
+          "wall": {
+            "R_I": 0.6407,
+            "S_J": 1.782,
+            "R_F": 1.8047,
+            "S_V8": 5.0195
+          }
+        }
+      },
+      "geomean_ratios": {
+        "warm": {
+          "R_I": 1.1105,
+          "S_J": 2.717,
+          "R_F": 2.4249,
+          "S_V8": 5.9332
+        },
+        "first": {
+          "R_I": 0.9536,
+          "S_J": 0.9383,
+          "R_F": 2.0174,
+          "S_V8": 1.9849
+        },
+        "wall": {
+          "R_I": 0.9746,
+          "S_J": 1.6691,
+          "R_F": 1.513,
+          "S_V8": 2.5912
         }
       }
     }
   },
   "plugins_summary": {
-    "count": 6,
+    "count": 7,
     "all_zero_vm_duplication": true,
     "abi_version": 2,
-    "total_bytes": 5532672,
-    "total_mb": 5.276
+    "total_bytes": 21810176,
+    "total_mb": 20.8
   },
   "wasm": {
-    "pipeline": "cargo --target wasm32-unknown-unknown + wasm-bindgen --remove-name-section --remove-producers-section + strip-target-features + Binaryen 125 (--precompute-propagate --rse --vacuum -O1 -O1 + order-functions + --reorder-functions-by-name --strip-debug)",
-    "host": {
-      "arith-int": {
-        "best": 0.095,
-        "median": 0.098,
-        "spread_pct": 2.3
-      },
-      "arith-mod": {
-        "best": 0.181,
-        "median": 0.182,
-        "spread_pct": 0.5
-      },
-      "arith-float": {
-        "best": 0.098,
-        "median": 0.101,
-        "spread_pct": 2.3
-      },
-      "prop-mono": {
-        "best": 0.045,
-        "median": 0.046,
-        "spread_pct": 0.4
-      },
-      "prop-poly": {
-        "best": 0.144,
-        "median": 0.147,
-        "spread_pct": 2.5
-      },
-      "alloc-object": {
-        "best": 0.038,
-        "median": 0.038,
-        "spread_pct": 0.3
-      },
-      "array-build": {
-        "best": 0.499,
-        "median": 0.566,
-        "spread_pct": 13.5
-      },
-      "array-hof": {
-        "best": 0.709,
-        "median": 0.787,
-        "spread_pct": 11.1
-      },
-      "call-deep": {
-        "best": 0.065,
-        "median": 0.065,
-        "spread_pct": 0.2
-      },
-      "string-build": {
-        "best": 0.174,
-        "median": 0.176,
-        "spread_pct": 1.1
-      },
-      "regex": {
-        "best": 0.083,
-        "median": 0.086,
-        "spread_pct": 3.8
-      },
-      "json": {
-        "best": 2.8,
-        "median": 2.818,
-        "spread_pct": 0.6
-      }
-    },
+    "version": "0.0.44",
+    "boundary_checks_passed": 40,
+    "boundary_checks_total": 40,
     "variants": {
       "lite": {
-        "raw_bytes": 2792481,
-        "gzip9_bytes": 982928,
-        "brotli11_bytes": 777600,
-        "code_bytes": 2459146,
-        "data_bytes": 318401,
-        "sha256": "76a2dbdc1c8652a89477dcbd8445bc6327ee6deef933ee05ea9f8da2bd8220d7",
-        "boot": {
-          "module_compile_instantiate": {
-            "once": 6.614,
-            "bytes": 2792481
-          },
-          "engine_new": {
-            "best": 0.001,
-            "median": 0.001,
-            "spread_pct": 83.3
-          },
-          "init_empty_script": {
-            "best": 1.875,
-            "median": 2.049,
-            "spread_pct": 9.2
-          }
-        },
-        "steady": {
-          "arith-int": {
-            "note": "integer add in a tight loop \u2014 raw dispatch cost",
-            "best": 2.768,
-            "median": 2.819,
-            "spread_pct": 1.8
-          },
-          "arith-mod": {
-            "note": "JS % \u2014 wasm has no float-remainder instruction, so this can hit a software fmod",
-            "best": 2.144,
-            "median": 2.156,
-            "spread_pct": 0.6
-          },
-          "arith-float": {
-            "note": "f64 math \u2014 native wasm instructions",
-            "best": 2.971,
-            "median": 2.997,
-            "spread_pct": 0.9
-          },
-          "prop-mono": {
-            "note": "monomorphic property access \u2014 inline-cache hit path",
-            "best": 2.401,
-            "median": 2.432,
-            "spread_pct": 1.3
-          },
-          "prop-poly": {
-            "note": "polymorphic shapes \u2014 inline-cache miss path",
-            "best": 5.069,
-            "median": 5.174,
-            "spread_pct": 2.1
-          },
-          "alloc-object": {
-            "note": "allocation and GC pressure",
-            "best": 10.069,
-            "median": 10.266,
-            "spread_pct": 2
-          },
-          "array-build": {
-            "note": "array growth and element stores",
-            "best": 4.573,
-            "median": 4.595,
-            "spread_pct": 0.5
-          },
-          "array-hof": {
-            "note": "map/filter/reduce \u2014 closure call overhead",
-            "best": 4.227,
-            "median": 4.333,
-            "spread_pct": 2.5
-          },
-          "call-deep": {
-            "note": "recursive calls \u2014 frame setup and teardown",
-            "best": 0.002,
-            "median": 0.003,
-            "spread_pct": 8.3
-          },
-          "string-build": {
-            "note": "string concatenation \u2014 watch for quadratic behaviour",
-            "best": 2.599,
-            "median": 2.645,
-            "spread_pct": 1.8
-          },
-          "regex": {
-            "note": "the regex engine under bounded-backtracking",
-            "best": 3.018,
-            "median": 3.686,
-            "spread_pct": 22.1
-          },
-          "json": {
-            "note": "JSON stringify/parse round trip",
-            "best": 16.62,
-            "median": 18.284,
-            "spread_pct": 10
-          }
-        }
+        "file": "zipp_wasm_bg.wasm",
+        "raw_bytes": 2808211,
+        "gzip9_bytes": 984093,
+        "brotli11_bytes": 782324,
+        "sha256": "2085b8e4e7febd6d4dd6d562801e02c627af9b198ace4b910c8d1376057192e5"
       },
       "javascript": {
-        "raw_bytes": 4823735,
-        "gzip9_bytes": 1702665,
-        "brotli11_bytes": 1252806,
-        "code_bytes": 4204454,
-        "data_bytes": 607073,
-        "sha256": "f7a4eb3402c46a379f46bb61ad0962c4763a7f51dbf37797e6faa646f5f25d82",
-        "boot": {
-          "module_compile_instantiate": {
-            "once": 10.817,
-            "bytes": 4823735
-          },
-          "engine_new": {
-            "best": 0,
-            "median": 0.001,
-            "spread_pct": 366.7
-          },
-          "init_empty_script": {
-            "best": 1.168,
-            "median": 1.29,
-            "spread_pct": 10.4
-          }
-        },
-        "steady": {
-          "arith-int": {
-            "note": "integer add in a tight loop \u2014 raw dispatch cost",
-            "best": 3.363,
-            "median": 3.424,
-            "spread_pct": 1.8
-          },
-          "arith-mod": {
-            "note": "JS % \u2014 wasm has no float-remainder instruction, so this can hit a software fmod",
-            "best": 2.319,
-            "median": 2.353,
-            "spread_pct": 1.4
-          },
-          "arith-float": {
-            "note": "f64 math \u2014 native wasm instructions",
-            "best": 2.772,
-            "median": 2.781,
-            "spread_pct": 0.3
-          },
-          "prop-mono": {
-            "note": "monomorphic property access \u2014 inline-cache hit path",
-            "best": 2.235,
-            "median": 2.243,
-            "spread_pct": 0.3
-          },
-          "prop-poly": {
-            "note": "polymorphic shapes \u2014 inline-cache miss path",
-            "best": 3.821,
-            "median": 3.834,
-            "spread_pct": 0.4
-          },
-          "alloc-object": {
-            "note": "allocation and GC pressure",
-            "best": 5.832,
-            "median": 5.961,
-            "spread_pct": 2.2
-          },
-          "array-build": {
-            "note": "array growth and element stores",
-            "best": 3.144,
-            "median": 3.156,
-            "spread_pct": 0.4
-          },
-          "array-hof": {
-            "note": "map/filter/reduce \u2014 closure call overhead",
-            "best": 2.475,
-            "median": 2.551,
-            "spread_pct": 3.1
-          },
-          "call-deep": {
-            "note": "recursive calls \u2014 frame setup and teardown",
-            "best": 0.002,
-            "median": 0.002,
-            "spread_pct": 10.5
-          },
-          "string-build": {
-            "note": "string concatenation \u2014 watch for quadratic behaviour",
-            "best": 1.414,
-            "median": 1.428,
-            "spread_pct": 1
-          },
-          "regex": {
-            "note": "the regex engine under bounded-backtracking",
-            "best": 1.603,
-            "median": 1.859,
-            "spread_pct": 16
-          },
-          "json": {
-            "note": "JSON stringify/parse round trip",
-            "best": 6.914,
-            "median": 7.141,
-            "spread_pct": 3.3
-          }
-        }
+        "file": "zipp_wasm_bg.wasm",
+        "raw_bytes": 4852677,
+        "gzip9_bytes": 1702747,
+        "brotli11_bytes": 1259094,
+        "sha256": "49b40d2cce04d6cbeb252876d041449054a55ba745ec3febf951be7654936a25"
       },
       "typescript": {
-        "raw_bytes": 5203442,
-        "gzip9_bytes": 1824370,
-        "brotli11_bytes": 1335521,
-        "code_bytes": 4575004,
-        "data_bytes": 616031,
-        "sha256": "92a3519b5cafa3413eeb9ad20edb48a469afedf29f05fee7a1350a448f726d35",
-        "boot": {
-          "module_compile_instantiate": {
-            "once": 8.905,
-            "bytes": 5203442
-          },
-          "engine_new": {
-            "best": 0,
-            "median": 0.002,
-            "spread_pct": 666.7
-          },
-          "init_empty_script": {
-            "best": 1.234,
-            "median": 1.305,
-            "spread_pct": 5.8
-          }
-        },
-        "steady": {
-          "arith-int": {
-            "note": "integer add in a tight loop \u2014 raw dispatch cost",
-            "best": 3.335,
-            "median": 3.454,
-            "spread_pct": 3.6
-          },
-          "arith-mod": {
-            "note": "JS % \u2014 wasm has no float-remainder instruction, so this can hit a software fmod",
-            "best": 2.291,
-            "median": 2.333,
-            "spread_pct": 1.8
-          },
-          "arith-float": {
-            "note": "f64 math \u2014 native wasm instructions",
-            "best": 2.765,
-            "median": 2.791,
-            "spread_pct": 1
-          },
-          "prop-mono": {
-            "note": "monomorphic property access \u2014 inline-cache hit path",
-            "best": 2.243,
-            "median": 2.273,
-            "spread_pct": 1.3
-          },
-          "prop-poly": {
-            "note": "polymorphic shapes \u2014 inline-cache miss path",
-            "best": 3.799,
-            "median": 3.83,
-            "spread_pct": 0.8
-          },
-          "alloc-object": {
-            "note": "allocation and GC pressure",
-            "best": 5.813,
-            "median": 5.867,
-            "spread_pct": 0.9
-          },
-          "array-build": {
-            "note": "array growth and element stores",
-            "best": 3.183,
-            "median": 3.198,
-            "spread_pct": 0.5
-          },
-          "array-hof": {
-            "note": "map/filter/reduce \u2014 closure call overhead",
-            "best": 2.476,
-            "median": 2.552,
-            "spread_pct": 3.1
-          },
-          "call-deep": {
-            "note": "recursive calls \u2014 frame setup and teardown",
-            "best": 0.002,
-            "median": 0.002,
-            "spread_pct": 15
-          },
-          "string-build": {
-            "note": "string concatenation \u2014 watch for quadratic behaviour",
-            "best": 1.444,
-            "median": 1.474,
-            "spread_pct": 2.1
-          },
-          "regex": {
-            "note": "the regex engine under bounded-backtracking",
-            "best": 1.679,
-            "median": 1.926,
-            "spread_pct": 14.7
-          },
-          "json": {
-            "note": "JSON stringify/parse round trip",
-            "best": 6.996,
-            "median": 7.165,
-            "spread_pct": 2.4
-          }
-        }
-      }
-    }
-  },
-  "bench_apps_four_way": {
-    "notes": "Four-way decomposition: R_I = zipp-nojit / node-jitless (interpreter efficiency, <1 beats V8), S_J = zipp-nojit / zipp (ZIPP JIT speedup), R_F = zipp / node (overall JIT competitiveness), S_V8 = node-jitless / node (V8 JIT speedup). ZIPP_NOJIT=1 disables all native codegen tiers including regex JIT.",
-    "release_s_pgo": {
-      "reps": 3,
-      "iters": 30,
-      "imports": "all",
-      "mask": "0xffff",
-      "verify_output": true,
-      "binary_sha256": "76bfe1a32d8df3ca129b62d49e219434de8f778d163e28f12d1e69a951369e6b",
-      "node_sha256": "3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237",
-      "apps": {
-        "linkedom": {
-          "node": {
-            "first_ms": 5.87,
-            "warm_ms": 1.17,
-            "wall_ms": 368.69
-          },
-          "node-jitless": {
-            "first_ms": 7.15,
-            "warm_ms": 4.77,
-            "wall_ms": 485.35
-          },
-          "zipp": {
-            "first_ms": 12.65,
-            "warm_ms": 2.13,
-            "wall_ms": 382.24
-          },
-          "zipp-nojit": {
-            "first_ms": 8.26,
-            "warm_ms": 6.85,
-            "wall_ms": 503.16
-          }
-        },
-        "defuddle": {
-          "node": {
-            "first_ms": 67.3,
-            "warm_ms": 21.27,
-            "wall_ms": 1020.98
-          },
-          "node-jitless": {
-            "first_ms": 121.3,
-            "warm_ms": 93.28,
-            "wall_ms": 3272.28
-          },
-          "zipp": {
-            "first_ms": 118.45,
-            "warm_ms": 43.16,
-            "wall_ms": 1786.13
-          },
-          "zipp-nojit": {
-            "first_ms": 150.9,
-            "warm_ms": 149.9,
-            "wall_ms": 5137.38
-          }
-        },
-        "webforai": {
-          "node": {
-            "first_ms": 56.3,
-            "warm_ms": 14.41,
-            "wall_ms": 823.4
-          },
-          "node-jitless": {
-            "first_ms": 191.68,
-            "warm_ms": 170.56,
-            "wall_ms": 5914.52
-          },
-          "zipp": {
-            "first_ms": 123.0,
-            "warm_ms": 39.08,
-            "wall_ms": 1616.37
-          },
-          "zipp-nojit": {
-            "first_ms": 114.64,
-            "warm_ms": 95.91,
-            "wall_ms": 3347.5
-          }
-        }
+        "file": "zipp_wasm_bg.wasm",
+        "raw_bytes": 5231966,
+        "gzip9_bytes": 1822712,
+        "brotli11_bytes": 1342676,
+        "sha256": "490b44d7e12372d263c801a262ad9ae7abd398fc61732639c4dd078a0487451d"
       },
-      "four_way_ratios": {
-        "linkedom": {
-          "warm": {
-            "R_I": 1.4363,
-            "S_J": 3.213,
-            "R_F": 1.8283,
-            "S_V8": 4.09
-          },
-          "first": {
-            "R_I": 1.1556,
-            "S_J": 0.653,
-            "R_F": 2.1556,
-            "S_V8": 1.218
-          },
-          "wall": {
-            "R_I": 1.0367,
-            "S_J": 1.3163,
-            "R_F": 1.0368,
-            "S_V8": 1.3164
-          }
-        },
-        "defuddle": {
-          "warm": {
-            "R_I": 1.607,
-            "S_J": 3.4732,
-            "R_F": 2.0291,
-            "S_V8": 4.3855
-          },
-          "first": {
-            "R_I": 1.2441,
-            "S_J": 1.274,
-            "R_F": 1.76,
-            "S_V8": 1.8023
-          },
-          "wall": {
-            "R_I": 1.57,
-            "S_J": 2.8763,
-            "R_F": 1.7494,
-            "S_V8": 3.205
-          }
-        },
-        "webforai": {
-          "warm": {
-            "R_I": 0.5624,
-            "S_J": 2.4543,
-            "R_F": 2.7111,
-            "S_V8": 11.832
-          },
-          "first": {
-            "R_I": 0.5981,
-            "S_J": 0.932,
-            "R_F": 2.1845,
-            "S_V8": 3.4044
-          },
-          "wall": {
-            "R_I": 0.566,
-            "S_J": 2.071,
-            "R_F": 1.9631,
-            "S_V8": 7.1831
-          }
-        }
+      "python": {
+        "file": "zipp_wasm_bg.wasm",
+        "raw_bytes": 7659325,
+        "gzip9_bytes": 2484713,
+        "brotli11_bytes": 1845361,
+        "sha256": "5f82096d6c4fee86db98a39697192938b493041a2dc6643b094d9441acee6ad2"
       },
-      "geomean_ratios": {
-        "warm": {
-          "R_I": 1.0909,
-          "S_J": 3.0143,
-          "R_F": 2.1586,
-          "S_V8": 5.9649
-        },
-        "first": {
-          "R_I": 0.9509,
-          "S_J": 0.9187,
-          "R_F": 2.0237,
-          "S_V8": 1.9551
-        },
-        "wall": {
-          "R_I": 0.973,
-          "S_J": 1.9867,
-          "R_F": 1.527,
-          "S_V8": 3.1178
-        }
+      "torch": {
+        "file": "zipp_torch.wasm",
+        "raw_bytes": 2162820,
+        "gzip9_bytes": 496386,
+        "brotli11_bytes": 403288,
+        "sha256": "e74a475aa8b686c931c64dd2765672ed28ec8f4ae99628b02a670a84619867c9"
+      },
+      "all": {
+        "file": "zipp_wasm_bg.wasm",
+        "raw_bytes": 9701743,
+        "gzip9_bytes": 2961562,
+        "brotli11_bytes": 2221203,
+        "sha256": "d3975e1735c4d0ac8aadf8d69270af1da2ab9c11c7620314cd48857f6563e335"
+      },
+      "php": {
+        "file": "zipp_wasm_bg.wasm",
+        "raw_bytes": 6432596,
+        "gzip9_bytes": 2129966,
+        "brotli11_bytes": 1577992,
+        "sha256": "e814b0a495669decb5fee2bfe3143f41163fb37ca4c2a9f59dd456a9aa7fd933"
+      },
+      "rust": {
+        "file": "zipp_wasm_bg.wasm",
+        "raw_bytes": 5904531,
+        "gzip9_bytes": 1977117,
+        "brotli11_bytes": 1457870,
+        "sha256": "008e00fa0638b2edb57cb5ad1a93686ea40f6a0a992473b00e0d9c20fcd8a186"
       }
     },
-    "release_o3_pgso": {
-      "reps": 3,
-      "iters": 30,
-      "imports": "all",
-      "mask": "0xffff",
-      "verify_output": true,
-      "binary_sha256": "984f1b586f07cb6ff7baad1f385eb824d03b1236c98f2242f944f88881324676",
-      "node_sha256": "3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237",
-      "apps": {
-        "linkedom": {
-          "node": {
-            "first_ms": 5.78,
-            "warm_ms": 1.05,
-            "wall_ms": 331.4
-          },
-          "node-jitless": {
-            "first_ms": 7.1,
-            "warm_ms": 4.78,
-            "wall_ms": 469.66
-          },
-          "zipp": {
-            "first_ms": 10.62,
-            "warm_ms": 1.94,
-            "wall_ms": 353.03
-          },
-          "zipp-nojit": {
-            "first_ms": 7.46,
-            "warm_ms": 6.31,
-            "wall_ms": 462.01
-          }
-        },
-        "defuddle": {
-          "node": {
-            "first_ms": 67.14,
-            "warm_ms": 21.24,
-            "wall_ms": 1006.62
-          },
-          "node-jitless": {
-            "first_ms": 123.71,
-            "warm_ms": 94.96,
-            "wall_ms": 3439.32
-          },
-          "zipp": {
-            "first_ms": 104.69,
-            "warm_ms": 41.74,
-            "wall_ms": 1683.05
-          },
-          "zipp-nojit": {
-            "first_ms": 136.03,
-            "warm_ms": 132.07,
-            "wall_ms": 4599.02
-          }
-        },
-        "webforai": {
-          "node": {
-            "first_ms": 57.97,
-            "warm_ms": 14.99,
-            "wall_ms": 814.72
-          },
-          "node-jitless": {
-            "first_ms": 186.95,
-            "warm_ms": 166.14,
-            "wall_ms": 5744.65
-          },
-          "zipp": {
-            "first_ms": 108.74,
-            "warm_ms": 35.14,
-            "wall_ms": 1512.41
-          },
-          "zipp-nojit": {
-            "first_ms": 100.18,
-            "warm_ms": 83.67,
-            "wall_ms": 2895.76
-          }
-        }
+    "oz_comparison": {
+      "javascript": {
+        "raw_bytes": 4715205,
+        "gzip9_bytes": 1780986,
+        "brotli11_bytes": 1293323
       },
-      "four_way_ratios": {
-        "linkedom": {
-          "warm": {
-            "R_I": 1.3201,
-            "S_J": 3.2458,
-            "R_F": 1.8429,
-            "S_V8": 4.5315
-          },
-          "first": {
-            "R_I": 1.0513,
-            "S_J": 0.7028,
-            "R_F": 1.8375,
-            "S_V8": 1.2283
-          },
-          "wall": {
-            "R_I": 0.9837,
-            "S_J": 1.3087,
-            "R_F": 1.0652,
-            "S_V8": 1.4172
-          }
-        },
-        "defuddle": {
-          "warm": {
-            "R_I": 1.3908,
-            "S_J": 3.1641,
-            "R_F": 1.965,
-            "S_V8": 4.4705
-          },
-          "first": {
-            "R_I": 1.0996,
-            "S_J": 1.2994,
-            "R_F": 1.5592,
-            "S_V8": 1.8425
-          },
-          "wall": {
-            "R_I": 1.3372,
-            "S_J": 2.7325,
-            "R_F": 1.672,
-            "S_V8": 3.4167
-          }
-        },
-        "webforai": {
-          "warm": {
-            "R_I": 0.5036,
-            "S_J": 2.381,
-            "R_F": 2.3436,
-            "S_V8": 11.0808
-          },
-          "first": {
-            "R_I": 0.5359,
-            "S_J": 0.9213,
-            "R_F": 1.8758,
-            "S_V8": 3.2251
-          },
-          "wall": {
-            "R_I": 0.5041,
-            "S_J": 1.9147,
-            "R_F": 1.8564,
-            "S_V8": 7.0511
-          }
-        }
-      },
-      "geomean_ratios": {
-        "warm": {
-          "R_I": 0.9742,
-          "S_J": 2.9025,
-          "R_F": 2.0398,
-          "S_V8": 6.0775
-        },
-        "first": {
-          "R_I": 0.8525,
-          "S_J": 0.944,
-          "R_F": 1.7516,
-          "S_V8": 1.9398
-        },
-        "wall": {
-          "R_I": 0.872,
-          "S_J": 1.8989,
-          "R_F": 1.4897,
-          "S_V8": 3.2441
-        }
+      "lite": {
+        "raw_bytes": 2710837,
+        "gzip9_bytes": 1062753,
+        "brotli11_bytes": 822221
       }
+    },
+    "bench_cjs": {
+      "env": {
+        "node": "v24.19.0",
+        "v8": "13.6.233.17-node.51",
+        "platform": "win32",
+        "arch": "x64",
+        "cpu": "AMD Ryzen 9 9950X3D 16-Core Processor          ",
+        "cores": 32
+      },
+      "host": {
+        "arith-int": {
+          "best": 0.097,
+          "median": 0.098,
+          "spread_pct": 1.3
+        },
+        "arith-mod": {
+          "best": 0.178,
+          "median": 0.18,
+          "spread_pct": 1.1
+        },
+        "arith-float": {
+          "best": 0.097,
+          "median": 0.098,
+          "spread_pct": 1.5
+        },
+        "prop-mono": {
+          "best": 0.044,
+          "median": 0.044,
+          "spread_pct": 0
+        },
+        "prop-poly": {
+          "best": 0.142,
+          "median": 0.148,
+          "spread_pct": 4.6
+        },
+        "alloc-object": {
+          "best": 0.037,
+          "median": 0.037,
+          "spread_pct": 0
+        },
+        "array-build": {
+          "best": 0.43,
+          "median": 0.446,
+          "spread_pct": 3.9
+        },
+        "array-hof": {
+          "best": 0.666,
+          "median": 0.691,
+          "spread_pct": 3.8
+        },
+        "call-deep": {
+          "best": 0.064,
+          "median": 0.064,
+          "spread_pct": 0.2
+        },
+        "string-build": {
+          "best": 0.172,
+          "median": 0.173,
+          "spread_pct": 0.5
+        },
+        "regex": {
+          "best": 0.082,
+          "median": 0.084,
+          "spread_pct": 3.2
+        },
+        "json": {
+          "best": 2.781,
+          "median": 2.813,
+          "spread_pct": 1.1
+        }
+      },
+      "builds": [
+        {
+          "dir": "crates/zipp-wasm/tests/node/pkg",
+          "wasmBytes": 4852677,
+          "boot": {
+            "module_compile_instantiate": {
+              "once": 7.982,
+              "bytes": 4852677
+            },
+            "engine_new": {
+              "best": 0.001,
+              "median": 0.001,
+              "spread_pct": 120
+            },
+            "init_empty_script": {
+              "best": 1.138,
+              "median": 1.308,
+              "spread_pct": 15
+            }
+          },
+          "steady": {
+            "arith-int": {
+              "note": "integer add in a tight loop \u2014 raw dispatch cost",
+              "best": 3.428,
+              "median": 3.517,
+              "spread_pct": 2.6
+            },
+            "arith-mod": {
+              "note": "JS % \u2014 wasm has no float-remainder instruction, so this can hit a software fmod",
+              "best": 2.089,
+              "median": 2.115,
+              "spread_pct": 1.2
+            },
+            "arith-float": {
+              "note": "f64 math \u2014 native wasm instructions",
+              "best": 2.566,
+              "median": 2.581,
+              "spread_pct": 0.6
+            },
+            "prop-mono": {
+              "note": "monomorphic property access \u2014 inline-cache hit path",
+              "best": 2.095,
+              "median": 2.103,
+              "spread_pct": 0.4
+            },
+            "prop-poly": {
+              "note": "polymorphic shapes \u2014 inline-cache miss path",
+              "best": 3.739,
+              "median": 3.756,
+              "spread_pct": 0.5
+            },
+            "alloc-object": {
+              "note": "allocation and GC pressure",
+              "best": 5.566,
+              "median": 5.649,
+              "spread_pct": 1.5
+            },
+            "array-build": {
+              "note": "array growth and element stores",
+              "best": 2.997,
+              "median": 3.007,
+              "spread_pct": 0.3
+            },
+            "array-hof": {
+              "note": "map/filter/reduce \u2014 closure call overhead",
+              "best": 2.422,
+              "median": 2.471,
+              "spread_pct": 2
+            },
+            "call-deep": {
+              "note": "recursive calls \u2014 frame setup and teardown",
+              "best": 0.002,
+              "median": 0.002,
+              "spread_pct": 15
+            },
+            "string-build": {
+              "note": "string concatenation \u2014 watch for quadratic behaviour",
+              "best": 1.412,
+              "median": 1.422,
+              "spread_pct": 0.7
+            },
+            "regex": {
+              "note": "the regex engine under bounded-backtracking",
+              "best": 1.487,
+              "median": 1.836,
+              "spread_pct": 23.5
+            },
+            "json": {
+              "note": "JSON stringify/parse round trip",
+              "best": 6.486,
+              "median": 6.679,
+              "spread_pct": 3
+            }
+          }
+        }
+      ]
     }
   },
   "test262": {
     "corpus_commit": "2e58f87d8350ad51224617a041c6e041d52f8444",
-    "binary_label": "release-s-pgo",
-    "binary_sha256": "76bfe1a32d8df3ca129b62d49e219434de8f778d163e28f12d1e69a951369e6b",
     "passed": 96563,
     "failed": 1,
     "skipped": 0,
