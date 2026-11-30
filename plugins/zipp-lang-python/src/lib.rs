@@ -337,8 +337,9 @@ pub(crate) mod code_cache {
     }
 }
 
+#[path = "../../../crates/zipp-vm/src/lang"]
 pub(crate) mod lang {
-    #[path = "../../../../crates/zipp-vm/src/lang/python/frontend/mod.rs"]
+    #[path = "python/frontend/mod.rs"]
     pub(crate) mod python_frontend;
 
     pub(crate) fn set_runtime_memo(enabled: bool) {

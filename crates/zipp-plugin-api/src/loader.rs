@@ -852,13 +852,13 @@ unsafe fn os_dlclose(handle: *mut c_void) {
 
 #[cfg(unix)]
 unsafe fn os_dlopen(path: &Path) -> Result<*mut c_void, String> {
-    use std::ffi::CString;
+    use std::ffi::{c_char, c_int, CString};
     use std::os::unix::ffi::OsStrExt;
     extern "C" {
-        fn dlopen(filename: *const i8, flags: i32) -> *mut c_void;
-        fn dlerror() -> *const i8;
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlerror() -> *const c_char;
     }
-    const RTLD_NOW: i32 = 2;
+    const RTLD_NOW: c_int = 2;
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| format!("invalid plugin path: {}", path.display()))?;
     let h = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
@@ -879,8 +879,9 @@ unsafe fn os_dlopen(path: &Path) -> Result<*mut c_void, String> {
 
 #[cfg(unix)]
 unsafe fn os_dlsym(handle: *mut c_void, symbol_nul: &[u8]) -> Option<*const c_void> {
+    use std::ffi::c_char;
     extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const i8) -> *const c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *const c_void;
     }
     let p = unsafe { dlsym(handle, symbol_nul.as_ptr().cast()) };
     if p.is_null() {
@@ -892,8 +893,9 @@ unsafe fn os_dlsym(handle: *mut c_void, symbol_nul: &[u8]) -> Option<*const c_vo
 
 #[cfg(unix)]
 unsafe fn os_dlclose(handle: *mut c_void) {
+    use std::ffi::c_int;
     extern "C" {
-        fn dlclose(handle: *mut c_void) -> i32;
+        fn dlclose(handle: *mut c_void) -> c_int;
     }
     unsafe {
         let _ = dlclose(handle);

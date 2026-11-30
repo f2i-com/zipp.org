@@ -171,8 +171,9 @@ pub(crate) mod code_cache {
     }
 }
 
+#[path = "../../../crates/zipp-vm/src/lang"]
 pub(crate) mod lang {
-    #[path = "../../../../crates/zipp-vm/src/lang/php/frontend/mod.rs"]
+    #[path = "php/frontend/mod.rs"]
     pub(crate) mod php_frontend;
 }
 

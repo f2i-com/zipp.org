@@ -172,8 +172,9 @@ pub(crate) mod code_cache {
     }
 }
 
+#[path = "../../../crates/zipp-vm/src/lang"]
 pub(crate) mod lang {
-    #[path = "../../../../crates/zipp-vm/src/lang/rust/frontend/mod.rs"]
+    #[path = "rust/frontend/mod.rs"]
     pub(crate) mod rust_frontend;
 }
 

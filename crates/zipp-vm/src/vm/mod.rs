@@ -399,6 +399,12 @@ impl FrameStack {
     pub(crate) fn capacity(&self) -> usize {
         self.inner.capacity()
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.inner.reserve(additional);
+    }
 }
 
 impl std::ops::Deref for FrameStack {

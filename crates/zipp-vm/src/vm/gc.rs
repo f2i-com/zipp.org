@@ -418,6 +418,7 @@ impl Vm<'_> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn collect_minor_now(&mut self) {
         if self.frames.is_empty() && self.gc_can_run_now() {
             self.gc();

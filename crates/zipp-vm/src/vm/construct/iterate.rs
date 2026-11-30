@@ -1432,7 +1432,7 @@ impl<'p> Vm<'p> {
     /// Snapshot the current [`ArrayIterWitness`] for inline JIT `GetIterator`
     /// fast paths when the boot `%Array.prototype%` / `%ArrayIteratorPrototype%`
     /// iterator protocol is pristine.
-    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
     pub(crate) fn array_iter_witness_snap(&self) -> Option<crate::codegen::ArrayIterWitnessSnap> {
         if !self.realm_global_objs.is_empty() || self.arr_proto == 0 || self.array_iter_proto == 0 {
             return None;
