@@ -1,4 +1,4 @@
-import { mountSoftNContainer } from '/container-demo/runtime/softn.js';
+import { mountSoftNContainer } from '/container-demo/runtime/softn.js?v=0.0.44';
 
 /** Minimal browser-native ZIP reader (Stored + Deflate via DecompressionStream) for the sandbox inspector. */
 async function openSoftNZip(bytes) {
@@ -197,8 +197,11 @@ async function mountDemo(appId) {
     const handle = await mountSoftNContainer(freshStage, {
       source: bytes,
       runtimeUrl: '/container-demo/runtime/',
-      // Reuse the site's v0.0.44 full JavaScript WASM from /sandbox/ without duplicating 5 MB.
+      // Pin cache-busted v0.0.44 engine URLs so browsers/CDNs never mix an older
+      // release's cached WASM with newer bindings (and reuse /sandbox/ full JS).
       engineWasm: {
+        lite: '/container-demo/runtime/engines/zipp-javascript-lite.wasm?v=0.0.44',
+        php: '/container-demo/runtime/engines/zipp-php.wasm?v=0.0.44',
         javascript: '/sandbox/zipp-0.0.44-javascript.wasm',
       },
       appId: `zipp-demo-${spec.id}-${Date.now()}-${seq}`,

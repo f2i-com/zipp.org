@@ -164,7 +164,7 @@ export function ProjectShowcase() {
             </p>
           </div>
           <div className="container-demo-actions">
-            <a className="button button-secondary" href={`/container-demo/?app=${demoApp}`} target="_blank" rel="noreferrer">
+            <a className="button button-secondary" href={`/container-demo/?app=${demoApp}&v=0.0.44`} target="_blank" rel="noreferrer">
               Open full screen ↗
             </a>
             <a className="text-link" href="https://formlogic.com/#live-demo" target="_blank" rel="noreferrer">
@@ -176,7 +176,7 @@ export function ProjectShowcase() {
         {demoOpen ? (
           <iframe
             className="container-demo-frame"
-            src={`/container-demo/?app=${demoApp}`}
+            src={`/container-demo/?app=${demoApp}&v=0.0.44`}
             title="Live FormLogic SoftN container running on ZIPP v0.0.44 WebAssembly"
           />
         ) : (
