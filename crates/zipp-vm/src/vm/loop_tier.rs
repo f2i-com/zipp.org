@@ -1151,18 +1151,37 @@ slow!(s_eq_jump, |cx| {
     go(cx, if r == k >> 1 { cx.target() } else { cx.after(2) })
 });
 
+/// Whether `bits` is a tagged non-double value (`Int`/`Bool`/`Null`/
+/// `SmallBigInt`/`Undefined`/`Heap`: top16 in `0x7FF9..=0x7FFD`, never NaN).
+#[inline(always)]
+fn is_tagged_non_double(bits: u64) -> bool {
+    (bits >> 48).wrapping_sub(0x7FF9) <= 4
+}
+
+/// Whether `bits` is a canonical bit-unique tag (`Bool`/`Null`/`SmallBigInt`/
+/// `Undefined`: top16 in `0x7FFA..=0x7FFC`), which is `===` only to identical bits.
+#[inline(always)]
+fn is_bit_unique_tag(bits: u64) -> bool {
+    (bits >> 48).wrapping_sub(0x7FFA) <= 2
+}
+
 h!(
     /// `FuseEqJump`: `c = (a === b)` negated when bit 0 of `k`; to the
-    /// target (forward) when that equals bit 1 of `k`, else on two. Two
-    /// Int32s are its own case.
+    /// target (forward) when that equals bit 1 of `k`, else on two. Handles
+    /// identical tagged values, two Int32s, and comparisons against
+    /// `null`/`undefined`/`bool`/`SmallBigInt` inline without bouncing.
     h_eq_jump,
     |cx| {
         let (x, y) = (cx.get(cx.a()), cx.get(cx.b()));
-        if !ints(x, y) {
+        let eq = if x == y && is_tagged_non_double(x) {
+            1u64
+        } else if ints(x, y) || is_bit_unique_tag(x) || is_bit_unique_tag(y) {
+            0u64
+        } else {
             return again!(cx, s_eq_jump);
-        }
+        };
         let k = cx.k();
-        let r = (x == y) as u64 ^ (k & 1);
+        let r = eq ^ (k & 1);
         cx.put(cx.c(), BOOL | r);
         go(cx, if r == k >> 1 { cx.target() } else { cx.after(2) })
     }
@@ -1186,15 +1205,21 @@ slow!(s_jump_if, |cx| {
 });
 
 h!(
-    /// A forward `JumpIfFalse` (`k` 0) or `JumpIfTrue` (`k` 1). A boolean
-    /// is its own case.
+    /// A forward `JumpIfFalse` (`k` 0) or `JumpIfTrue` (`k` 1). Handles
+    /// booleans, `null`, `undefined`, and Int32 inline without bouncing.
     h_jump_if,
     |cx| {
         let x = cx.get(cx.a());
-        if !is_bool(x) {
+        let t = if is_bool(x) {
+            x & 1
+        } else if x == Value::NULL.bits() || x == Value::UNDEFINED.bits() {
+            0
+        } else if is_int(x) {
+            (x as i32 != 0) as u64
+        } else {
             return again!(cx, s_jump_if);
-        }
-        go(cx, if x & 1 == cx.k() { cx.target() } else { cx.after(1) })
+        };
+        go(cx, if t == cx.k() { cx.target() } else { cx.after(1) })
     }
 );
 
@@ -2085,16 +2110,32 @@ heavy!(
                 // If this site warmed to a prototype-chain read after the
                 // function was first decoded (e.g. a later loop in a script),
                 // re-target its position to `h_get_prop_proto` so subsequent
-                // reads stay on the light handler.
-                if (*cx.op).h as usize == h_get_prop as usize && vm.ic_way0_is_proto(cx.d(), ip) {
+                // reads stay on the light handler; otherwise, if it warmed to
+                // an own-data slot, self-specialize directly into `h_get_prop_mono`.
+                let cur_h = (*cx.op).h as usize;
+                if (cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize)
+                    && vm.ic_way0_is_proto(cx.d(), ip)
+                {
                     (*(cx.op as *mut Op)).h = h_get_prop_proto;
+                } else {
+                    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                    if cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize {
+                        if let Some((shape, slot, _)) = vm.ic_get_prop_mono_resolve(cx.d(), ip, o, name) {
+                            let op_mut = cx.op as *mut Op;
+                            (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
+                            (*op_mut).h = h_get_prop_mono;
+                        }
+                    }
                 }
                 v
             }
             GetAct::Accessor { fid, closure, getter } => {
                 // An accessor site skips `h_get_prop` and `h_get_prop_memo`
                 // on subsequent reads.
-                if (*cx.op).h as usize == h_get_prop as usize && vm.ic_way0_is_acc(cx.d(), ip) {
+                let cur_h = (*cx.op).h as usize;
+                if (cur_h == h_get_prop as usize || cur_h == h_get_prop_mono as usize)
+                    && vm.ic_way0_is_acc(cx.d(), ip)
+                {
                     (*(cx.op as *mut Op)).h = h_get_prop_heavy;
                 }
                 // An object receiver needs no boxing, even for a sloppy
@@ -2173,25 +2214,86 @@ heavy!(
 );
 
 h!(
-    /// `GetProp`: `c = a.<name>` by the site cache's own-data hit, with no
-    /// wrapper around it and nothing out of line before the hand-off
-    /// (`ic_get_prop_own_slot`). Anything else is `h_get_prop_memo`'s, a
-    /// jump away. Each kind of read has a handler of its own (a site that
-    /// reads through its prototype chain starts at `h_get_prop_proto`,
-    /// `decode`): asked in one, the three cost it six saved registers and
-    /// two spills at its entry, which every read paid (prop_read 9% slower),
-    /// and asked in a second, the inherited read and the memo paid each
-    /// other's (proto_read 142 ms against 117).
+    /// Adaptive self-specialized `GetProp` handler: `(shape, slot)` lives
+    /// directly inside `Op::k` (the same 32-byte cache line as the handler
+    /// pointer), eliminating `cx.ip()`, `site_ics[func_id]`, `IcTable`, and
+    /// `SiteCell` pointer chases on monomorphic & burst-polymorphic reads.
+    #[inline(never)]
+    h_get_prop_mono,
+    |cx| {
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            let o = Value::from_bits(cx.get(cx.a()));
+            let vm = cx.vm();
+            if o.is_heap() && vm.deferred_ns_state.is_empty() {
+                let mir = vm.heap.hot_mirror_of(o.heap_index());
+                let k = cx.k();
+                if mir.shape == (k as u32) && crate::heap::fid_mirror_plain(mir.fid) {
+                    // SAFETY: `k` was only populated from a verified non-DICT
+                    // own-data shape/slot pair; matching shape + plain mirror
+                    // proves `vals` is live and holds `slot`.
+                    let v = *(mir.vals as *const Value).add((k >> 32) as usize);
+                    cx.put(cx.c(), v.bits());
+                    return go(cx, cx.after(1));
+                }
+            }
+            return again!(cx, h_get_prop_mono_miss);
+        }
+        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+        again!(cx, h_get_prop_heavy)
+    }
+);
+
+h!(
+    /// Miss path of `h_get_prop_mono`: resolves polymorphic own-data shapes
+    /// across `SiteCell`, `site.entries[0..n]`, and `own_slot_cache` (all key
+    /// lengths up to 24B using `cx.b()` as `name`), updating `Op::k` in place
+    /// before falling back to `h_get_prop_heavy`.
+    #[inline(never)]
+    h_get_prop_mono_miss,
+    |cx| {
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            let o = Value::from_bits(cx.get(cx.a()));
+            let vm = cx.vm();
+            if let Some((shape, slot, v)) = vm.ic_get_prop_mono_resolve(cx.d(), cx.ip(), o, cx.b()) {
+                (*(cx.op as *mut Op)).k = (shape as u64) | ((slot as u64) << 32);
+                cx.put(cx.c(), v.bits());
+                return go(cx, cx.after(1));
+            }
+        }
+        again!(cx, h_get_prop_heavy)
+    }
+);
+
+h!(
+    /// `GetProp`: initial handler before adaptive specialization. On the first
+    /// own-data hit (with JIT mirrors), patches `Op` in place to
+    /// `h_get_prop_mono` with `(shape, slot)` cached in `Op::k`.
     #[inline(never)]
     h_get_prop,
     |cx| {
         let o = Value::from_bits(cx.get(cx.a()));
         let vm = cx.vm();
-        if let Some(v) = vm.ic_get_prop_own_slot(cx.d(), cx.ip(), o) {
-            cx.put(cx.c(), v.bits());
-            return go(cx, cx.after(1));
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            if let Some((shape, slot, v)) = vm.ic_get_prop_mono_resolve(cx.d(), cx.ip(), o, cx.b()) {
+                let op_mut = cx.op as *mut Op;
+                (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
+                (*op_mut).h = h_get_prop_mono;
+                cx.put(cx.c(), v.bits());
+                return go(cx, cx.after(1));
+            }
+            return again!(cx, h_get_prop_heavy);
         }
-        again!(cx, h_get_prop_memo)
+        #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+        {
+            if let Some(v) = vm.ic_get_prop_own_slot(cx.d(), cx.ip(), o) {
+                cx.put(cx.c(), v.bits());
+                return go(cx, cx.after(1));
+            }
+            again!(cx, h_get_prop_memo)
+        }
     }
 );
 
@@ -2213,20 +2315,14 @@ h!(
     }
 );
 
+#[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
 h!(
-    /// `GetProp` past the own-data hit: for a name of up to 8 bytes,
-    /// another layout's own data property from the (shape, key) memo; for
-    /// longer keys (9..=24 bytes) or polymorphic sites, checks `site.entries`
-    /// and the full 3-word `own_slot_cache` via `ic_get_prop_mega_long`.
-    /// Anything else (an inherited property, an accessor, a receiver with no
-    /// shape) is `h_get_prop_heavy`'s. Out of line: a handler only one
-    /// other jumps to is inlined into it, prologue and all.
+    /// `GetProp` past the own-data hit for non-JIT builds.
     #[inline(never)]
     h_get_prop_memo,
     |cx| {
         let o = Value::from_bits(cx.get(cx.a()));
         let vm = cx.vm();
-        // Another layout's own data property, by the (shape, key) memo.
         if cx.b() & GETPROP_WORDS as u32 != 0 {
             if let Some(v) = vm.ic_get_prop_mega_short(cx.d(), cx.ip(), o, cx.k(), cx.b() & 0xFF) {
                 cx.put(cx.c(), v.bits());
@@ -2240,9 +2336,43 @@ h!(
     }
 );
 
-/// In `b` of a `GetProp` position: `k` holds the name's key word for the
-/// (shape, key) memo, and the low byte its length.
+/// In `b` of a `GetProp` position (non-JIT builds): `k` holds the name's key
+/// word for the (shape, key) memo, and the low byte its length.
+#[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
 const GETPROP_WORDS: u16 = 0x100;
+
+h!(
+    /// Adaptive self-specialized light `SetProp` handler: `(shape, slot)` lives
+    /// directly inside `Op::k` for write-proven own-data slots, bypassing
+    /// `heavy!` `b_set_prop` register save/restore and `site_ics` lookups for
+    /// primitive stores and young-generation object stores.
+    #[inline(never)]
+    h_set_prop_mono,
+    |cx| {
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+        {
+            let o = Value::from_bits(cx.get(cx.a()));
+            let v = Value::from_bits(cx.get(cx.b()));
+            let vm = cx.vm();
+            if o.is_heap() && vm.deferred_ns_state.is_empty() {
+                let idx = o.heap_index();
+                if idx != vm.global_this && (!v.is_heap() || !vm.heap.holder_needs_barrier(idx)) {
+                    let mir = vm.heap.hot_mirror_of(idx);
+                    let k = cx.k();
+                    if mir.shape == (k as u32) && crate::heap::fid_mirror_plain(mir.fid) {
+                        // SAFETY: `k` was only populated from `SiteCell::own_write`
+                        // (verified non-DICT, writable own data slot); holder is
+                        // either not old-gen or `v` is non-heap so no write barrier
+                        // is needed.
+                        *(mir.vals as *mut Value).add((k >> 32) as usize) = v;
+                        return go(cx, cx.after(1));
+                    }
+                }
+            }
+        }
+        again!(cx, h_set_prop)
+    }
+);
 
 heavy!(
     /// `SetProp`: `a.<name> = b` by the dispatch arm's steps (a private
@@ -2252,13 +2382,16 @@ heavy!(
     /// data property; the
     /// cache's other writes (an append), or the setter it names, called in
     /// a frame the runner pushes; then the general store. `c` the site's
-    /// strictness, `d` the function, `k` the name's constant.
+    /// strictness, `d` the function.
     h_set_prop,
     b_set_prop,
     |cx, go, out| {
         let vm = cx.vm();
         let (o, v) = (Value::from_bits(cx.get(cx.a())), Value::from_bits(cx.get(cx.b())));
         let ip = cx.ip();
+        let Instr::SetProp { name, .. } = *(vm.lite.loops.code as *const Instr).add(ip) else {
+            return out(cx);
+        };
         // A write to the global object can change how a global slot is
         // reached, which the runner asked once, at its entry.
         if o.is_heap() && o.heap_index() == vm.global_this {
@@ -2267,9 +2400,19 @@ heavy!(
         // The site's ways first, as the dispatch arm asks them: an own
         // slot of any layout the site has seen, an append, a setter.
         #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
-        match vm.ic_set_prop_way0(cx.d(), ip, o, v, cx.k() as u32) {
-            SetAct::Done => return go(cx, cx.after(1)),
+        match vm.ic_set_prop_way0(cx.d(), ip, o, v, name) {
+            SetAct::Done => {
+                if let Some((shape, slot)) = vm.ic_set_prop_mono_pair(cx.d(), ip, o) {
+                    let op_mut = cx.op as *mut Op;
+                    (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
+                    (*op_mut).h = h_set_prop_mono;
+                }
+                return go(cx, cx.after(1));
+            }
             SetAct::Setter { fid, closure, setter } => {
+                if (*cx.op).h as usize == h_set_prop_mono as usize {
+                    (*(cx.op as *mut Op)).h = h_set_prop;
+                }
                 // A shaped receiver is an object: no boxing. Try frameless
                 // leaf setter first before pushing a frame.
                 let (base, val) = (cx.frame_base(), cx.b() as u16);
@@ -2288,7 +2431,7 @@ heavy!(
         if vm.ic_set_prop_own_hit(cx.d(), ip, o, v) {
             return go(cx, cx.after(1));
         }
-        let key: &str = vm.func(cx.d() as usize).string_constants[cx.k() as usize].as_str();
+        let key: &str = vm.func(cx.d() as usize).string_constants[name as usize].as_str();
         let strict = vm.func(cx.d() as usize).is_strict || cx.c() != 0;
         if o.is_heap() {
             // 0 an ordinary object, 1 a Proxy, 2 anything else.
@@ -2305,8 +2448,19 @@ heavy!(
             }
         }
         match vm.ic_set_prop(cx.d(), ip, o, key, v) {
-            SetAct::Done => go(cx, cx.after(1)),
+            SetAct::Done => {
+                #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                if let Some((shape, slot)) = vm.ic_set_prop_mono_pair(cx.d(), ip, o) {
+                    let op_mut = cx.op as *mut Op;
+                    (*op_mut).k = (shape as u64) | ((slot as u64) << 32);
+                    (*op_mut).h = h_set_prop_mono;
+                }
+                go(cx, cx.after(1))
+            }
             SetAct::Setter { fid, closure, setter } => {
+                if (*cx.op).h as usize == h_set_prop_mono as usize {
+                    (*(cx.op as *mut Op)).h = h_set_prop;
+                }
                 // The lean push, as for a getter: an object receiver needs
                 // no boxing. The value is the setter's one argument.
                 if !vm.is_object_value(o) {
@@ -5054,13 +5208,6 @@ fn decode(
         // A private name's read or write is the dispatch arm's (brand
         // checks): it fills no way of the cache these two ask.
         Instr::GetProp { dst, obj, name } if !private(name) => {
-            // A name of at most 8 bytes: its key word for the (shape, key)
-            // memo, which the light handler asks inline (`GETPROP_WORDS`).
-            let key = f.string_constants[name as usize].as_bytes();
-            #[cfg(feature = "jit")]
-            let mega = super::ic::ic_mega_enabled();
-            #[cfg(not(feature = "jit"))]
-            let mega = false;
             // A site that has read through its prototype chain starts at
             // `h_get_prop_proto`; an accessor site starts at `h_get_prop_heavy`.
             let h: Handler = if proto_site(ip) {
@@ -5070,10 +5217,26 @@ fn decode(
             } else {
                 h_get_prop
             };
-            if key.len() <= 8 && mega {
-                op(h, obj, GETPROP_WORDS | key.len() as u16, dst, func_id, super::ic::key_words(key).0)
-            } else {
-                op(h, obj, 0, dst, func_id, name as u64)
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            {
+                Op {
+                    h,
+                    a: obj as u32,
+                    b: name,
+                    c: dst as u32,
+                    d: func_id,
+                    k: 0,
+                }
+            }
+            #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
+            {
+                let key = f.string_constants[name as usize].as_bytes();
+                let mega = false;
+                if key.len() <= 8 && mega {
+                    op(h, obj, GETPROP_WORDS | key.len() as u16, dst, func_id, super::ic::key_words(key).0)
+                } else {
+                    op(h, obj, 0, dst, func_id, name as u64)
+                }
             }
         }
         Instr::GetProp { dst, obj, name } if private(name) => {

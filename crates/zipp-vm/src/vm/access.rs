@@ -150,7 +150,32 @@ impl<'p> Vm<'p> {
     /// `typeof v`'s index in [`crate::bytecode::TYPEOF_NAMES`], the code a
     /// fused `TypeOfIs` names: what every `typeof` test compares. They
     /// compared the name's text instead, a `memcmp` per test.
-    pub(crate) fn type_code(&self, mut v: Value) -> u8 {
+    #[inline]
+    pub(crate) fn type_code(&self, v: Value) -> u8 {
+        const NUMBER: u8 = 0;
+        const BOOLEAN: u8 = 2;
+        const UNDEFINED: u8 = 3;
+        const OBJECT: u8 = 4;
+        const BIGINT: u8 = 7;
+        if v.is_int() || v.is_double() {
+            NUMBER
+        } else if v.is_heap() {
+            self.type_code_heap(v)
+        } else if v.is_undefined() {
+            UNDEFINED
+        } else if v.is_bool() {
+            BOOLEAN
+        } else if v.is_null() {
+            OBJECT
+        } else if v.is_small_bigint() {
+            BIGINT
+        } else {
+            UNDEFINED
+        }
+    }
+
+    #[inline(never)]
+    fn type_code_heap(&self, mut v: Value) -> u8 {
         const NUMBER: u8 = 0;
         const STRING: u8 = 1;
         const BOOLEAN: u8 = 2;
@@ -160,18 +185,18 @@ impl<'p> Vm<'p> {
         const SYMBOL: u8 = 6;
         const BIGINT: u8 = 7;
         loop {
-            if v.is_int() || v.is_double() {
-                return NUMBER;
-            } else if v.is_small_bigint() {
-                return BIGINT;
-            } else if v.is_bool() {
-                return BOOLEAN;
-            } else if v.is_undefined() {
-                return UNDEFINED;
-            } else if v.is_null() {
-                return OBJECT;
-            } else if !v.is_heap() {
-                return UNDEFINED;
+            if !v.is_heap() {
+                return if v.is_int() || v.is_double() {
+                    NUMBER
+                } else if v.is_small_bigint() {
+                    BIGINT
+                } else if v.is_bool() {
+                    BOOLEAN
+                } else if v.is_null() {
+                    OBJECT
+                } else {
+                    UNDEFINED
+                };
             }
             // An [[IsHTMLDDA]] exotic (`document.all`): `typeof` is "undefined".
             if self.is_htmldda_index(v.heap_index()) {

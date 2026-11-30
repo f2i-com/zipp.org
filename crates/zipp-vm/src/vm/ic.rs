@@ -2140,49 +2140,21 @@ impl<'p> Vm<'p> {
         Some(v)
     }
 
-    /// [`Self::ic_get_prop_mega`] for a name of at most 8 bytes whose key word
-    /// the caller computed once (`key_words`: `w0`, the second word 0): the
-    /// (shape, key) memo's own data slot, with nothing out of line and the
-    /// site's cell left as it is. The loop runner's light `GetProp` handler
-    /// asks it; the memo's switch (`ic_mega_enabled`) was asked when the
-    /// handler's position was built.
-    #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
-    #[inline(always)]
-    pub(crate) fn ic_get_prop_mega_short(&self, func_id: u32, ip: usize, recv: Value, w0: u64, len: u32) -> Option<Value> {
-        if !recv.is_heap() || !self.deferred_ns_state.is_empty() || !self.interp_own_resolve_vm_is_interpreter() {
-            return None;
-        }
-        let cell = self.ic_cell(func_id, ip)?;
-        if !cell.knows_own() {
-            return None;
-        }
-        let mir = self.heap.hot_mirror_of(recv.heap_index());
-        if mir.shape == crate::shape::DICT
-            || mir.shape > OWN_SLOT_MAX_SHAPE
-            || !crate::heap::fid_mirror_plain(mir.fid)
-        {
-            return None;
-        }
-        let sl = pack_shape_len(mir.shape, len as usize);
-        let e = self.own_slot_cache[own_slot_index(sl, w0, 0)].get();
-        if e.shape_len != sl || e.w0 != w0 || e.w1 != 0 || e.w2 != 0 || e.slot & OwnSlot::ACCESSOR != 0 {
-            return None;
-        }
-        let slot = e.slot & !OwnSlot::FLAGS;
-        cell.set_own(mir.shape, slot, false);
-        // SAFETY: the mirror's shape proves `vals` is the map's live value
-        // column, and the memo's answer for that shape that it holds the slot.
-        Some(unsafe { *(mir.vals as *const Value).add(slot as usize) })
-    }
-
-    /// [`Self::ic_get_prop_mega_short`] for any key length (9..=24 bytes in
-    /// `own_slot_cache`, plus polymorphic `site.entries[1..n]`): keeps
-    /// polymorphic DOM/parser keys like `_sectionStart`, `parentNode`,
-    /// `localName`, `childNodes`, `ownerDocument` out of `heavy!` `b_get_prop`.
+    /// Adaptive inline-cache resolver for `loop_tier`'s `h_get_prop` /
+    /// `h_get_prop_mono_miss`: resolves own-data reads via `SiteCell::own_read`,
+    /// `site.entries[0..site.n]`, and `own_slot_cache` (all key lengths up to
+    /// 24 bytes), returning `(shape, slot, value)` so the caller can cache
+    /// `(shape, slot)` directly inside its 32-byte `Op` struct.
     #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(never)]
-    pub(crate) fn ic_get_prop_mega_long(&self, func_id: u32, ip: usize, recv: Value, name: u32) -> Option<Value> {
-        if !recv.is_heap() || !self.deferred_ns_state.is_empty() || !self.interp_own_resolve_vm_is_interpreter() {
+    pub(crate) fn ic_get_prop_mono_resolve(
+        &self,
+        func_id: u32,
+        ip: usize,
+        recv: Value,
+        name: u32,
+    ) -> Option<(u32, u32, Value)> {
+        if !recv.is_heap() || !self.deferred_ns_state.is_empty() {
             return None;
         }
         let mir = self.heap.hot_mirror_of(recv.heap_index());
@@ -2190,27 +2162,49 @@ impl<'p> Vm<'p> {
             return None;
         }
         let cell = self.ic_cell(func_id, ip)?;
+        if let Some(slot) = cell.own_read(mir.shape) {
+            // SAFETY: matching shape proves `vals` is live and holds `slot`.
+            let v = unsafe { *(mir.vals as *const Value).add(slot as usize) };
+            return Some((mir.shape, slot, v));
+        }
         if let Some(site) = cell.site_ref() {
-            if site.n > 1 {
-                for e in &site.entries[1..site.n as usize] {
-                    if let IcEntry::OwnData { shape, slot } = *e {
-                        if shape == mir.shape {
-                            cell.set_own(mir.shape, slot, false);
-                            // SAFETY: matching shape proves `vals` is live and holds `slot`.
-                            return Some(unsafe { *(mir.vals as *const Value).add(slot as usize) });
-                        }
+            for e in &site.entries[..site.n as usize] {
+                if let IcEntry::OwnData { shape, slot } = *e {
+                    if shape == mir.shape {
+                        cell.set_own(mir.shape, slot, false);
+                        // SAFETY: matching shape proves `vals` is live and holds `slot`.
+                        let v = unsafe { *(mir.vals as *const Value).add(slot as usize) };
+                        return Some((mir.shape, slot, v));
                     }
                 }
             }
         }
-        if !cell.knows_own() || !ic_mega_enabled() {
+        if !cell.knows_own() || !ic_mega_enabled() || !self.interp_own_resolve_vm_is_interpreter() {
             return None;
         }
         let key: &'p str = self.func(func_id as usize).string_constants[name as usize].as_str();
         let slot = self.own_data_slot_cached(mir.shape, key)?;
         cell.set_own(mir.shape, slot, false);
         // SAFETY: matching shape proves `vals` is live and holds `slot`.
-        Some(unsafe { *(mir.vals as *const Value).add(slot as usize) })
+        let v = unsafe { *(mir.vals as *const Value).add(slot as usize) };
+        Some((mir.shape, slot, v))
+    }
+
+    /// Returns `(shape, slot)` when `(func_id, ip)` has a write-proven own-data
+    /// cache entry matching `recv`'s live shape (`SiteCell::own_write`), so
+    /// `loop_tier::b_set_prop` can self-specialize into `h_set_prop_mono`.
+    #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    #[inline]
+    pub(crate) fn ic_set_prop_mono_pair(&self, func_id: u32, ip: usize, recv: Value) -> Option<(u32, u32)> {
+        if !recv.is_heap() || !self.deferred_ns_state.is_empty() {
+            return None;
+        }
+        let mir = self.heap.hot_mirror_of(recv.heap_index());
+        if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
+            return None;
+        }
+        let slot = self.ic_cell(func_id, ip)?.own_write(mir.shape)?;
+        Some((mir.shape, slot))
     }
 
     /// [`Self::ic_get_prop_mega_short`] without the JIT's mirrors: no memo.
@@ -3317,50 +3311,10 @@ impl<'p> Vm<'p> {
         (hm.key_get(s) == Some(key) && !hm.is_accessor_at(s)).then(|| hm.val_at(s))
     }
 
-    /// [`Self::ic_get_prop_own_hit`]'s own-data half alone, with nothing out
-    /// of line: the receiver's own data slot by the site's own read or its
-    /// first way, in one of the program's own functions (`ic_func_eligible`'s
-    /// first answer; an eval's or a module's code is the heavy handler's).
-    /// The loop runner's light `GetProp` handler asks it. A handler that
-    /// calls out of line before its hand-off, or holds a stack address a call
-    /// took (`ic_func_eligible`'s switches initialize a `OnceLock` through a
-    /// closure on the stack), loses the hand-off's jump in a profile-guided
-    /// build.
-    #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
-    #[inline(always)]
-    pub(crate) fn ic_get_prop_own_slot(&self, func_id: u32, ip: usize, recv: Value) -> Option<Value> {
-        if !recv.is_heap() {
-            return None;
-        }
-        let mir = self.heap.hot_mirror_of(recv.heap_index());
-        if mir.shape == crate::shape::DICT
-            || !crate::heap::fid_mirror_plain(mir.fid)
-            || !self.deferred_ns_state.is_empty()
-        {
-            return None;
-        }
-        let cell = self.ic_cell(func_id, ip)?;
-        if let Some(slot) = cell.own_read(mir.shape) {
-            // SAFETY: as in `ic_get_prop_own_hit`.
-            return Some(unsafe { *(mir.vals as *const Value).add(slot as usize) });
-        }
-        let site = cell.site_ref()?;
-        if site.n == 0 {
-            return None;
-        }
-        match site.entries[0] {
-            // SAFETY: as in `ic_get_prop_own_hit`.
-            IcEntry::OwnData { shape, slot } if shape == mir.shape => {
-                Some(unsafe { *(mir.vals as *const Value).add(slot as usize) })
-            }
-            _ => None,
-        }
-    }
-
-    /// The loop runner's second `GetProp` check, after
-    /// [`Self::ic_get_prop_own_slot`] missed: the site's way 0 when it is a
-    /// stamped inherited-data way, as `ic_get_prop_way0` answers it, every
-    /// step of `ic_proto_stamped` inline. `None` for anything else.
+    /// The loop runner's inherited-data `GetProp` handler (`h_get_prop_proto`):
+    /// the site's way 0 when it is a stamped inherited-data way, as
+    /// `ic_get_prop_way0` answers it, every step of `ic_proto_stamped` inline.
+    /// `None` for anything else.
     #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(always)]
     pub(crate) fn ic_get_prop_proto_slot(&self, func_id: u32, ip: usize, recv: Value) -> Option<Value> {

@@ -16185,6 +16185,16 @@ impl Heap {
     /// float, reclaimed on the unchanged `major_at` schedule); on the
     /// measured rows the added float is zero (the stores are retained
     /// appends). `ZIPP_NO_VALGRAIN_REMSET=1` restores the holder-grain body.
+    /// Fast check for whether storing a heap value into `holder` requires
+    /// calling [`Self::write_barrier_val`]: false whenever the nursery is off
+    /// or `holder` is not in the old generation (matching `write_barrier_val`'s
+    /// exact entry guard).
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn holder_needs_barrier(&self, holder: u32) -> bool {
+        self.nursery && (self.gen[holder as usize] & GEN_STATE == GEN_OLD)
+    }
+
     #[inline]
     pub fn write_barrier_val(&mut self, holder: u32, v: Value) {
         if !self.nursery {

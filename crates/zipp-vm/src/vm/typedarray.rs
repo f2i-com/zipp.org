@@ -3867,6 +3867,18 @@ pub(crate) enum InterpTaLoopKind {
         prod: u16,
         new_out: u16,
     },
+    GbdtTree {
+        tree: u16,
+        trees: u16,
+        internal: u16,
+        leaf_count: u16,
+        row: u16,
+        sum: u16,
+        split_arr: u16,
+        feat_ta: u16,
+        thr_arr: u16,
+        leaves_arr: u16,
+    },
 }
 
 #[cfg(not(feature = "meter-only"))]
@@ -4232,6 +4244,236 @@ fn match_interp_ta_saxpy(
     })
 }
 
+/// Conservative forward CFG liveness check: returns `true` iff register `reg`
+/// is guaranteed to be overwritten before any read along every path starting at
+/// `start_ip` (up to `code.len()`).
+#[cfg(not(feature = "meter-only"))]
+fn reg_dead_at(code: &[Instr], start_ip: usize, reg: u16) -> bool {
+    let mut visited = vec![false; code.len()];
+    let mut work = vec![start_ip];
+    while let Some(mut cur) = work.pop() {
+        while cur < code.len() {
+            if visited[cur] {
+                break;
+            }
+            visited[cur] = true;
+            let ins = code[cur];
+            // Check reads before writes for common opcodes; conservatively
+            // return false on any instruction whose register use isn't listed.
+            match ins {
+                Instr::Return { src } => {
+                    if src == reg {
+                        return false;
+                    }
+                    break;
+                }
+                Instr::ReturnUndefined => break,
+                Instr::LoadInt { dst, .. }
+                | Instr::LoadConst { dst, .. }
+                | Instr::LoadBool { dst, .. }
+                | Instr::LoadNull { dst }
+                | Instr::LoadUndefined { dst }
+                | Instr::LoadGlobal { dst, .. }
+                | Instr::UpvalGet { dst, .. } => {
+                    if dst == reg {
+                        break;
+                    }
+                    cur += 1;
+                }
+                Instr::Move { dst, src }
+                | Instr::Neg { dst, a: src }
+                | Instr::Not { dst, a: src }
+                | Instr::BitNot { dst, a: src }
+                | Instr::AddInt { dst, a: src, .. }
+                | Instr::TypeOf { dst, a: src }
+                | Instr::TypeOfIs { dst, a: src, .. }
+                | Instr::GetProp { dst, obj: src, .. } => {
+                    if src == reg {
+                        return false;
+                    }
+                    if dst == reg {
+                        break;
+                    }
+                    cur += 1;
+                }
+                Instr::Add { dst, a, b }
+                | Instr::Sub { dst, a, b }
+                | Instr::Mul { dst, a, b }
+                | Instr::Div { dst, a, b }
+                | Instr::Mod { dst, a, b }
+                | Instr::Bitwise { dst, a, b, .. }
+                | Instr::Lt { dst, a, b }
+                | Instr::Le { dst, a, b }
+                | Instr::Gt { dst, a, b }
+                | Instr::Ge { dst, a, b }
+                | Instr::Eq { dst, a, b }
+                | Instr::Ne { dst, a, b }
+                | Instr::LooseEq { dst, a, b }
+                | Instr::LooseNe { dst, a, b }
+                | Instr::GetIndex { dst, obj: a, key: b } => {
+                    if a == reg || b == reg {
+                        return false;
+                    }
+                    if dst == reg {
+                        break;
+                    }
+                    cur += 1;
+                }
+                Instr::SetIndex { obj, key, val } => {
+                    if obj == reg || key == reg || val == reg {
+                        return false;
+                    }
+                    cur += 1;
+                }
+                Instr::SetProp { obj, val, .. } => {
+                    if obj == reg || val == reg {
+                        return false;
+                    }
+                    cur += 1;
+                }
+                Instr::Jump { target } => {
+                    cur = target as usize;
+                }
+                Instr::JumpIfFalse { cond, target } | Instr::JumpIfTrue { cond, target } => {
+                    if cond == reg {
+                        return false;
+                    }
+                    work.push(target as usize);
+                    cur += 1;
+                }
+                Instr::JumpIfNotLt { a, b, target } | Instr::JumpIfNotLe { a, b, target } => {
+                    if a == reg || b == reg {
+                        return false;
+                    }
+                    work.push(target as usize);
+                    cur += 1;
+                }
+                Instr::MathOp {
+                    dst,
+                    callee,
+                    this_v,
+                    arg_base,
+                    argc,
+                    ..
+                } => {
+                    if callee == reg
+                        || this_v == reg
+                        || (reg >= arg_base && reg < arg_base.saturating_add(argc))
+                    {
+                        return false;
+                    }
+                    if dst == reg {
+                        break;
+                    }
+                    cur += 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(feature = "meter-only"))]
+fn match_interp_gbdt_tree(code: &[Instr], ip: usize, is_target: &[bool]) -> Option<InterpTaLoop> {
+    let exit_ip = ip + 30;
+    if exit_ip > code.len() {
+        return None;
+    }
+    let Instr::JumpIfNotLt { a: tree, b: trees, target: exit_target } = code[ip] else {
+        return None;
+    };
+    if exit_target as usize != exit_ip {
+        return None;
+    }
+    let loop_end = ip + 29;
+    let Instr::Mul { dst: offset, a: ma, b: mb } = code[ip + 1] else { return None };
+    let internal = if ma == tree { mb } else if mb == tree { ma } else { return None };
+    let Instr::LoadInt { dst: node, val: 0 } = code[ip + 2] else { return None };
+    let Instr::JumpIfNotLt { a: na, b: nb, target: inner_exit } = code[ip + 3] else { return None };
+    if na != node || nb != internal || inner_exit as usize != ip + 23 { return None; }
+    let Instr::Add { dst: idx1, a: a1, b: b1 } = code[ip + 4] else { return None };
+    if !((a1 == offset && b1 == node) || (a1 == node && b1 == offset)) { return None; }
+    let Instr::GetIndex { dst: feat_idx, obj: split_arr, key: k1 } = code[ip + 5] else { return None };
+    if k1 != idx1 { return None; }
+    let Instr::LoadInt { dst: z0, val: 0 } = code[ip + 6] else { return None };
+    let Instr::Lt { dst: cond, a: lta, b: ltb } = code[ip + 7] else { return None };
+    if lta != feat_idx || ltb != z0 { return None; }
+    let Instr::JumpIfTrue { cond: jc1, target: t1 } = code[ip + 8] else { return None };
+    if jc1 != cond || t1 as usize != ip + 14 { return None; }
+    let Instr::Add { dst: idx2, a: a2, b: b2 } = code[ip + 9] else { return None };
+    let row = if a2 == feat_idx { b2 } else if b2 == feat_idx { a2 } else { return None };
+    let Instr::GetIndex { dst: feat_val, obj: feat_ta, key: k2 } = code[ip + 10] else { return None };
+    if k2 != idx2 { return None; }
+    let Instr::Add { dst: idx3, a: a3, b: b3 } = code[ip + 11] else { return None };
+    if !((a3 == offset && b3 == node) || (a3 == node && b3 == offset)) { return None; }
+    let Instr::GetIndex { dst: thr_val, obj: thr_arr, key: k3 } = code[ip + 12] else { return None };
+    if k3 != idx3 { return None; }
+    let Instr::Le { dst: cond2, a: lea, b: leb } = code[ip + 13] else { return None };
+    if cond2 != cond || lea != feat_val || leb != thr_val { return None; }
+    let Instr::JumpIfFalse { cond: jc2, target: t2 } = code[ip + 14] else { return None };
+    if jc2 != cond || t2 as usize != ip + 19 { return None; }
+    let Instr::LoadInt { dst: c2a, val: 2 } = code[ip + 15] else { return None };
+    let Instr::Mul { dst: m2a, a: m2aa, b: m2ab } = code[ip + 16] else { return None };
+    if !((m2aa == c2a && m2ab == node) || (m2ab == c2a && m2aa == node)) { return None; }
+    let Instr::AddInt { dst: ad1, a: aa1, imm: 1, .. } = code[ip + 17] else { return None };
+    if ad1 != node || aa1 != m2a { return None; }
+    let Instr::Jump { target: j_latch } = code[ip + 18] else { return None };
+    if j_latch as usize != ip + 22 { return None; }
+    let Instr::LoadInt { dst: c2b, val: 2 } = code[ip + 19] else { return None };
+    let Instr::Mul { dst: m2b, a: m2ba, b: m2bb } = code[ip + 20] else { return None };
+    if !((m2ba == c2b && m2bb == node) || (m2bb == c2b && m2ba == node)) { return None; }
+    let Instr::AddInt { dst: ad2, a: aa2, imm: 2, .. } = code[ip + 21] else { return None };
+    if ad2 != node || aa2 != m2b { return None; }
+    let Instr::Jump { target: j_inner } = code[ip + 22] else { return None };
+    if j_inner as usize != ip + 3 { return None; }
+    let Instr::Mul { dst: tlc, a: lma, b: lmb } = code[ip + 23] else { return None };
+    let leaf_count = if lma == tree { lmb } else if lmb == tree { lma } else { return None };
+    let Instr::Add { dst: lsum, a: lsa, b: lsb } = code[ip + 24] else { return None };
+    if !((lsa == tlc && lsb == node) || (lsb == tlc && lsa == node)) { return None; }
+    let Instr::Sub { dst: lidx, a: sba, b: sbb } = code[ip + 25] else { return None };
+    if sba != lsum || sbb != internal { return None; }
+    let Instr::GetIndex { dst: leaf_val, obj: leaves_arr, key: lk } = code[ip + 26] else { return None };
+    if lk != lidx { return None; }
+    let Instr::Add { dst: sum, a: suma, b: sumb } = code[ip + 27] else { return None };
+    if !((suma == sum && sumb == leaf_val) || (sumb == sum && suma == leaf_val)) { return None; }
+    let Instr::AddInt { dst: td, a: ta, imm: 1, .. } = code[ip + 28] else { return None };
+    if td != tree || ta != tree { return None; }
+    let Instr::Jump { target: j_outer } = code[ip + 29] else { return None };
+    if j_outer as usize != ip { return None; }
+    for j in (ip + 1)..=loop_end {
+        if is_target[j] && !matches!(j - ip, 3 | 14 | 19 | 22 | 23) {
+            return None;
+        }
+    }
+    let live = [tree, trees, internal, leaf_count, row, sum, split_arr, feat_ta, thr_arr, leaves_arr];
+    if tree == trees || tree == sum || trees == sum || sum == internal || sum == leaf_count || sum == row {
+        return None;
+    }
+    let temps = [offset, node, idx1, feat_idx, z0, cond, idx2, feat_val, idx3, thr_val, c2a, m2a, c2b, m2b, tlc, lsum, lidx, leaf_val];
+    for &t in &temps {
+        if live.contains(&t) || !reg_dead_at(code, exit_ip, t) {
+            return None;
+        }
+    }
+    Some(InterpTaLoop {
+        head_ip: ip as u32,
+        exit_ip: exit_target,
+        kind: InterpTaLoopKind::GbdtTree {
+            tree,
+            trees,
+            internal,
+            leaf_count,
+            row,
+            sum,
+            split_arr,
+            feat_ta,
+            thr_arr,
+            leaves_arr,
+        },
+    })
+}
+
 #[cfg(not(feature = "meter-only"))]
 pub(crate) fn scan_interp_ta_loops(proto: &crate::bytecode::FuncProto) -> Box<[InterpTaLoop]> {
     let code = &proto.code;
@@ -4245,6 +4487,7 @@ pub(crate) fn scan_interp_ta_loops(proto: &crate::bytecode::FuncProto) -> Box<[I
             let targets = is_target.get_or_insert_with(|| collect_jump_targets(code));
             if let Some(m) = match_interp_ta_mac(code, ip, targets)
                 .or_else(|| match_interp_ta_saxpy(code, &proto.string_constants, ip, targets))
+                .or_else(|| match_interp_gbdt_tree(code, ip, targets))
             {
                 out.push(m);
             }
@@ -4687,6 +4930,155 @@ impl<'p> Vm<'p> {
                 self.set(base, prod, Value::num(last_prod));
                 self.set(base, new_out, Value::num(last_new));
                 self.set(base, k, Value::int(w));
+                Some(desc.exit_ip as usize)
+            }
+            InterpTaLoopKind::GbdtTree {
+                tree,
+                trees,
+                internal,
+                leaf_count,
+                row,
+                sum,
+                split_arr,
+                feat_ta,
+                thr_arr,
+                leaves_arr,
+            } => {
+                let t_v = self.get(base, tree);
+                let ts_v = self.get(base, trees);
+                let int_v = self.get(base, internal);
+                let lc_v = self.get(base, leaf_count);
+                let row_v = self.get(base, row);
+                let sum_v = self.get(base, sum);
+                if !t_v.is_int()
+                    || !ts_v.is_int()
+                    || !int_v.is_int()
+                    || !lc_v.is_int()
+                    || !row_v.is_int()
+                    || !sum_v.is_number()
+                {
+                    return None;
+                }
+                let t0 = t_v.as_int();
+                let tn = ts_v.as_int();
+                let intern = int_v.as_int();
+                let lcnt = lc_v.as_int();
+                let r0 = row_v.as_int();
+                if t0 < 0
+                    || tn <= t0
+                    || intern <= 0
+                    || intern > (i32::MAX / 2 - 2)
+                    || lcnt <= 0
+                    || r0 < 0
+                {
+                    return None;
+                }
+                let total_internal = (tn as usize).checked_mul(intern as usize)?;
+                let total_leaves = (tn as usize).checked_mul(lcnt as usize)?;
+                if tn.checked_mul(intern).is_none() || tn.checked_mul(lcnt).is_none() {
+                    return None;
+                }
+                let s_v = self.get(base, split_arr);
+                let f_v = self.get(base, feat_ta);
+                let th_v = self.get(base, thr_arr);
+                let lv_v = self.get(base, leaves_arr);
+                if !s_v.is_heap() || !f_v.is_heap() || !th_v.is_heap() || !lv_v.is_heap() {
+                    return None;
+                }
+                let (si, fi, thi, lvi) = (
+                    s_v.heap_index(),
+                    f_v.heap_index(),
+                    th_v.heap_index(),
+                    lv_v.heap_index(),
+                );
+                let dense_ok = |idx: u32| -> bool {
+                    (self.arr_props.is_empty() || !self.arr_props.contains_key(&idx))
+                        && (self.arguments_objs.is_empty() || !self.arguments_objs.contains_key(&idx))
+                        && (self.array_js_len.is_empty() || !self.array_js_len.contains_key(&idx))
+                };
+                if !dense_ok(si) || !dense_ok(thi) || !dense_ok(lvi) {
+                    return None;
+                }
+                let (fbuf, fkind, foff, fslen) = match self.heap.get(fi) {
+                    HeapObj::TypedArray { buffer, kind, byte_offset, length } if *kind == 7 || *kind == 8 => {
+                        (*buffer, *kind, *byte_offset, *length)
+                    }
+                    _ => return None,
+                };
+                let (HeapObj::Array(splits), HeapObj::Array(thrs), HeapObj::Array(leaves)) = (
+                    self.heap.get(si),
+                    self.heap.get(thi),
+                    self.heap.get(lvi),
+                ) else {
+                    return None;
+                };
+                if splits.len() < total_internal || thrs.len() < total_internal || leaves.len() < total_leaves {
+                    return None;
+                }
+                let HeapObj::ArrayBuffer { data: fdata, detached: false } = self.heap.get(fbuf) else {
+                    return None;
+                };
+                let fsh = TA_SIZE_SHIFT[fkind as usize];
+                let ftail = fdata.get(foff..)?;
+                let favail = ftail.len() >> fsh;
+                let flen = if self.ta_tracking.is_empty() || !self.ta_tracking.contains(&fi) {
+                    if fslen > favail {
+                        return None;
+                    }
+                    fslen
+                } else {
+                    favail
+                };
+                let mut acc = sum_v.as_f64();
+                let intern_u = intern as usize;
+                let lcnt_u = lcnt as usize;
+                let row_u = r0 as usize;
+                for t in (t0 as usize)..(tn as usize) {
+                    let offset = t * intern_u;
+                    let mut node = 0usize;
+                    while node < intern_u {
+                        let feat_v = splits[offset + node];
+                        if !feat_v.is_int() {
+                            return None;
+                        }
+                        let feat_i = feat_v.as_int();
+                        if feat_i < 0 {
+                            node = node * 2 + 1;
+                        } else {
+                            let fidx = row_u.checked_add(feat_i as usize)?;
+                            if fidx >= flen {
+                                return None;
+                            }
+                            let fv = if fkind == 7 {
+                                let bo = fidx << 2;
+                                f32::from_le_bytes([ftail[bo], ftail[bo + 1], ftail[bo + 2], ftail[bo + 3]]) as f64
+                            } else {
+                                let bo = fidx << 3;
+                                f64::from_le_bytes([
+                                    ftail[bo], ftail[bo + 1], ftail[bo + 2], ftail[bo + 3],
+                                    ftail[bo + 4], ftail[bo + 5], ftail[bo + 6], ftail[bo + 7],
+                                ])
+                            };
+                            let tv_val = thrs[offset + node];
+                            if !tv_val.is_number() {
+                                return None;
+                            }
+                            node = if fv <= tv_val.as_f64() {
+                                node * 2 + 1
+                            } else {
+                                node * 2 + 2
+                            };
+                        }
+                    }
+                    let lidx = t * lcnt_u + node - intern_u;
+                    let lv = *leaves.get(lidx)?;
+                    if !lv.is_number() {
+                        return None;
+                    }
+                    acc += lv.as_f64();
+                }
+                self.set(base, sum, Value::num(acc));
+                self.set(base, tree, Value::int(tn));
                 Some(desc.exit_ip as usize)
             }
         }

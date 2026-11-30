@@ -2737,7 +2737,17 @@ impl<'p> Vm<'p> {
         if va.is_int() && vb.is_int() {
             return false;
         }
-        if (va.is_heap() && vb.is_heap()) || (va.is_number() && vb.is_number()) {
+        if va.is_heap() && vb.is_heap() {
+            // A shaped plain Object (only `HeapObj::Object` ever carries a
+            // non-DICT shape in `hot_mirror`) is never `===` equal to any
+            // other heap value with distinct bits (`next !== end`, `el !== root`).
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            if self.heap.hot_mirror_of(va.heap_index()).shape != crate::shape::DICT {
+                return false;
+            }
+            return self.strict_eq_vals(va, vb);
+        }
+        if va.is_number() && vb.is_number() {
             return self.strict_eq_vals(va, vb);
         }
         false
