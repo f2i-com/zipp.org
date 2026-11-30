@@ -4591,12 +4591,13 @@ impl ObjMap {
         attr: PropAttr,
         plan: &'static StaticKeyPlan,
     ) -> ObjMap {
-        debug_assert!(plan.len() == 1 && !plan.has_element_key());
+        debug_assert!(plan.len() == 1 && canonical_array_index_key(&plan.keys()[0]).is_none());
         let mut m = ObjMap::new_side_table();
         m.keys = PropKeys::Planned {
             all: PlanHandle::of_static(plan),
             visible_len: 1,
         };
+        m.has_element_key = plan.has_element_key();
         m.vals = ValStore::Vec(vec![val]);
         if attrs_elide_enabled()
             && attr.writable

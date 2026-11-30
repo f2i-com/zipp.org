@@ -269,7 +269,23 @@ jobs:
             "version=$v`ncommit=$env:EXPECTED_COMMIT`ntarget=${{ matrix.target }}`n",
             [System.Text.UTF8Encoding]::new($false)
           )
-          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
+          # Use forward slashes in ZIP entry names so Unix `unzip -p` matches `$name/BUILD-INFO.txt`.
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $rootDir = (Resolve-Path $env:RUNNER_TEMP).Path.TrimEnd('\', '/')
+          $dest = Join-Path (Resolve-Path 'dist').Path "$name.zip"
+          Remove-Item -Force $dest -ErrorAction SilentlyContinue
+          $zip = [System.IO.Compression.ZipFile]::Open($dest, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            Get-ChildItem -LiteralPath $stage -Recurse -File | ForEach-Object {
+              $rel = $_.FullName.Substring($rootDir.Length + 1).Replace('\', '/')
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal
+              ) | Out-Null
+            }
+          } finally {
+            $zip.Dispose()
+          }
 
       - name: Package the Linux CLI
         if: runner.os == 'Linux'

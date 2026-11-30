@@ -397,6 +397,7 @@ jobs:
                     node -e 'const z=require("zlib"),f=require("fs");if(!z.brotliDecompressSync(f.readFileSync(process.argv[1])).equals(f.readFileSync(process.argv[2])))process.exit(1)' \
                       "existing-assets/$asset" "existing-assets/${asset%.br}" ;;
                   *.zip) unzip -p "existing-assets/$asset" "${asset%.zip}/BUILD-INFO.txt" | grep -Fxq "commit=$EXPECTED_COMMIT" ;;
+                  *.tar.gz) tar -xOf "existing-assets/$asset" "${asset%.tar.gz}/BUILD-INFO.txt" | grep -Fxq "commit=$EXPECTED_COMMIT" ;;
                   *) LC_ALL=C grep -aqF "$EXPECTED_COMMIT" "existing-assets/$asset" ;;
                 esac
               done < expected-assets.txt
