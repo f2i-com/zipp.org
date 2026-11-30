@@ -2768,22 +2768,26 @@ impl<'p> Vm<'p> {
             }
             // Fast path for two pinned 1..=8B packed ASCII strings: bit 63 set in
             // `upvals_mirror` uniquely identifies a packed short ASCII `HeapObj::Str`,
-            // and `this_mirror` carries its exact length. Avoids two `Heap::objs`
-            // lookups + byte-slice comparisons on short identifier/tag equality.
+            // and `this_mirror` carries its exact length. Only probed when JIT is
+            // enabled (only JIT paths pin strings into `upvals_mirror`).
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            {
+            if self.jit_enabled {
                 let ua = self.heap.upvals_mirror_of(ai);
                 let ub = self.heap.upvals_mirror_of(bi);
                 if (ua & ub) & (1u64 << 63) != 0 {
                     return ua == ub && self.heap.this_mirror_of(ai) == self.heap.this_mirror_of(bi);
                 }
             }
-            if self.heap.is_str_like(ai) && self.heap.is_str_like(bi) {
-                return self.heap.str_eq(ai, bi);
-            }
-            // BigInt === BigInt compares by value (1n === 1n), not heap identity.
-            // Canonical form: a Small (i128) never equals a Big (beyond-i128).
+            // Single Heap::objs lookup per operand (avoids 2x is_str_like + 2x str_eq
+            // redundant indexing on both native interpreter and WASM).
             match (self.heap.get(ai), self.heap.get(bi)) {
+                (HeapObj::Str(a), HeapObj::Str(b)) => return a.as_bytes() == b.as_bytes(),
+                (
+                    HeapObj::Str(_) | HeapObj::Cons { .. },
+                    HeapObj::Str(_) | HeapObj::Cons { .. },
+                ) => return self.heap.str_eq(ai, bi),
+                // BigInt === BigInt compares by value (1n === 1n), not heap identity.
+                // Canonical form: a Small (i128) never equals a Big (beyond-i128).
                 (HeapObj::BigInt(x), HeapObj::BigInt(y)) => return x == y,
                 (HeapObj::BigIntBig(x), HeapObj::BigIntBig(y)) => return x == y,
                 _ => {}

@@ -2543,10 +2543,16 @@ pub struct Vm<'p> {
     /// What each function's frames dispatch on (`Vm::entered_code`), `None`
     /// until its first entry. Cleared when a body replaces its stub.
     entered_code: Vec<Option<&'p [crate::bytecode::Instr]>>,
-    /// Each function's frame facts for a tail call (`Vm::tail_call_lean`), 0
-    /// until first asked. Cleared when a body replaces its stub.
-    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    /// Each function's frame facts for tail calls and megamorphic call ICs
+    /// (`Vm::frame_desc_cached`), 0 until first asked. Cleared when a body
+    /// replaces its stub.
+    #[cfg(not(feature = "meter-only"))]
     frame_descs: Vec<u32>,
+    /// Pure-Rust interpreter loop kernels (counted Float32/Float64 TypedArray
+    /// MAC & SAXPY loops), lazily scanned per `func_id`. Cleared when a body
+    /// replaces its stub.
+    #[cfg(not(feature = "meter-only"))]
+    interp_ta_loops: Vec<Option<Box<[crate::vm::typedarray::InterpTaLoop]>>>,
     /// The compiler of the program's deferred function bodies, each compiled
     /// at its function's first call (`compile::LazySession`); `None` when
     /// every body compiled with the program.

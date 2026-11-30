@@ -10,27 +10,23 @@ use crate::value::Value;
 pub(crate) const UPVAL_CACHE_PACKED_BIT: u64 = 1u64 << 63;
 pub(crate) const UPVAL_CACHE_VALS_BIT: u64 = 1u64 << 62;
 
-/// Relocation-safe per-frame upvalue cache:
+/// Relocation-safe per-frame upvalue cache (16 bytes on both native and WASM):
 /// - `tag == 0`: uncached
-/// - `tag & UPVAL_CACHE_PACKED_BIT != 0`: `1..=2` inline cell captures packed
-///   into `tag` (`c0 | (c1 << 32)`) — zero memory load on both native and WASM
+/// - `tag & UPVAL_CACHE_PACKED_BIT != 0`: `1..=3` inline cell captures packed
+///   into `tag` (`c0` in low 32 bits, `n` in bits 32..34) and `extra`
+///   (`c1 | (c2 << 32)`) — zero memory load on both native and WASM.
 /// - `tag & UPVAL_CACHE_VALS_BIT != 0`: `1..=3` direct immutable `Value`
 ///   captures stored inline in `HeapObj::Closure::upvalues` (`Upvals::Vals`)
-/// - otherwise: on native `ptr` holds `Upvals::Heap::as_ptr()` and `tag` its
-///   length; on `safe-sandbox` `tag == 1` falls back to `closure_upvalue`.
+/// - otherwise: on native `extra` holds `Upvals::Heap::as_ptr() as u64` and
+///   `tag` its length; on `safe-sandbox` `tag == 1` falls back to `closure_upvalue`.
 #[derive(Clone, Copy)]
 pub(crate) struct UpvalCache {
-    #[cfg(not(feature = "safe-sandbox"))]
-    pub(crate) ptr: *const u32,
     pub(crate) tag: u64,
+    pub(crate) extra: u64,
 }
 
 impl UpvalCache {
-    pub(crate) const EMPTY: Self = Self {
-        #[cfg(not(feature = "safe-sandbox"))]
-        ptr: std::ptr::null(),
-        tag: 0,
-    };
+    pub(crate) const EMPTY: Self = Self { tag: 0, extra: 0 };
 }
 
 /// `ZIPP_INTERPSTATS=1`: which functions the INTERPRETER executes, counted as
@@ -256,7 +252,6 @@ impl<'p> Vm<'p> {
     }
 
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
-    #[cfg_attr(feature = "jit", cold)]
     #[inline(never)]
     fn dispatch_body_lite(&mut self, stop_depth: usize) -> Result<Value, Thrown> {
         self.dispatch_body::<true, false>(stop_depth)
@@ -1418,6 +1413,16 @@ impl<'p> Vm<'p> {
                             continue;
                         }
                         self.maybe_gc();
+                        // Pure-Rust TypedArray MAC/SAXPY loop superinstruction
+                        // (const-gated on LITE / safe-sandbox so JIT dispatch_body
+                        // pays zero instructions).
+                        #[cfg(not(feature = "meter-only"))]
+                        if (LITE || cfg!(feature = "safe-sandbox")) && self.interp_fuse_ok() {
+                            if let Some(exit_ip) = self.interp_ta_loop_at(func_id, base, target as usize) {
+                                ip = exit_ip;
+                                continue;
+                            }
+                        }
                         // The loop runner's back-edge (`vm/loop_tier.rs`).
                         #[cfg(not(feature = "safe-sandbox"))]
                         if LITE {
@@ -2056,6 +2061,16 @@ impl<'p> Vm<'p> {
                                         ip = bail as usize;
                                         continue;
                                     }
+                                }
+                            }
+                            // Pure-Rust TypedArray MAC/SAXPY loop superinstruction
+                            // (const-gated on LITE / safe-sandbox so JIT dispatch_body
+                            // pays zero instructions).
+                            #[cfg(not(feature = "meter-only"))]
+                            if (LITE || cfg!(feature = "safe-sandbox")) && self.interp_fuse_ok() {
+                                if let Some(exit_ip) = self.interp_ta_loop_at(func_id, base, t) {
+                                    ip = exit_ip;
+                                    continue;
                                 }
                             }
                             // The loop runner's back-edge (`vm/loop_tier.rs`).
@@ -3730,10 +3745,23 @@ impl<'p> Vm<'p> {
         true
     }
 
+    /// Cached [`Self::lean_call_desc`] via `frame_descs`, stripping lean flags
+    /// for generators and async functions. Available on both native and
+    /// `safe-sandbox` (WASM) so megamorphic call ICs avoid re-reading
+    /// `FuncProto` on every call.
+    #[cfg(not(feature = "meter-only"))]
+    #[inline(always)]
+    pub(crate) fn frame_desc_cached(&mut self, fid: u32) -> u32 {
+        match self.frame_descs.get(fid as usize) {
+            Some(&d) if d != 0 => d,
+            _ => self.frame_desc_fill(fid),
+        }
+    }
+
     /// Function `fid`'s entry in `frame_descs`, first asked: its
     /// [`Self::lean_call_desc`], with neither lean flag for a generator or an
     /// async function, whose call does not run its body in a frame.
-    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    #[cfg(not(feature = "meter-only"))]
     #[cold]
     #[inline(never)]
     fn frame_desc_fill(&mut self, fid: u32) -> u32 {
@@ -5793,11 +5821,13 @@ impl<'p> Vm<'p> {
     ) -> Option<Value> {
         let tag = cache.tag;
         if tag & UPVAL_CACHE_PACKED_BIT != 0 {
-            let cell = if idx == 0 {
-                tag as u32
-            } else {
-                debug_assert_eq!(idx, 1);
-                ((tag >> 32) & 0x7FFF_FFFF) as u32
+            let cell = match idx {
+                0 => tag as u32,
+                1 => cache.extra as u32,
+                _ => {
+                    debug_assert_eq!(idx, 2);
+                    (cache.extra >> 32) as u32
+                }
             };
             let v = self.heap.cell_get(cell);
             return (!v.is_uninitialized()).then_some(v);
@@ -5806,10 +5836,10 @@ impl<'p> Vm<'p> {
             return Some(self.closure_upvalue_val(closure, idx));
         }
         #[cfg(not(feature = "safe-sandbox"))]
-        if !cache.ptr.is_null() {
+        if cache.extra != 0 {
             let i = idx as usize;
             assert!(i < tag as usize, "upvalue index out of range");
-            let cell = unsafe { *cache.ptr.add(i) };
+            let cell = unsafe { *(cache.extra as usize as *const u32).add(i) };
             let v = self.heap.cell_get(cell);
             return (!v.is_uninitialized()).then_some(v);
         }
@@ -5821,7 +5851,6 @@ impl<'p> Vm<'p> {
         self.closure_upval_get_fill(cache, closure, idx)
     }
 
-    #[cold]
     #[inline(never)]
     fn closure_upval_get_fill(
         &self,
@@ -5844,9 +5873,9 @@ impl<'p> Vm<'p> {
     }
 
     /// Relocation-safe per-frame upvalue cache:
-    /// - `1..=2` inline captures pack directly into `tag` with bit 63 set
-    ///   (`c0 | (c1 << 32)`), giving zero-load reads on both native AND WASM.
-    /// - `>= 3` heap captures cache `(Vec::as_ptr(), len)` on native (never
+    /// - `1..=3` inline captures pack directly into `tag` (`c0`) and `extra`
+    ///   (`c1 | (c2 << 32)`), giving zero-load reads on both native AND WASM.
+    /// - `>= 4` heap captures cache `(Vec::as_ptr(), len)` on native (never
     ///   invalidated by `Heap::objs` growth) or fall back to `closure_upvalue`
     ///   on `safe-sandbox` (100% safe Rust).
     #[inline(always)]
@@ -5858,21 +5887,23 @@ impl<'p> Vm<'p> {
     ) -> u32 {
         let tag = cache.tag;
         if tag & UPVAL_CACHE_PACKED_BIT != 0 {
-            return if idx == 0 {
-                tag as u32
-            } else {
-                debug_assert_eq!(idx, 1);
-                ((tag >> 32) & 0x7FFF_FFFF) as u32
+            return match idx {
+                0 => tag as u32,
+                1 => cache.extra as u32,
+                _ => {
+                    debug_assert_eq!(idx, 2);
+                    (cache.extra >> 32) as u32
+                }
             };
         }
         #[cfg(not(feature = "safe-sandbox"))]
-        if !cache.ptr.is_null() {
+        if cache.extra != 0 {
             let i = idx as usize;
             assert!(i < tag as usize, "upvalue index out of range");
-            // SAFETY: `cache.ptr` comes from `Upvals::Heap(Vec<u32>)` on the
+            // SAFETY: `cache.extra` comes from `Upvals::Heap(Vec<u32>)` on the
             // rooted frame closure, whose heap buffer never moves when
             // `Heap::objs` grows, and `i < len`.
-            return unsafe { *cache.ptr.add(i) };
+            return unsafe { *(cache.extra as usize as *const u32).add(i) };
         }
         #[cfg(feature = "safe-sandbox")]
         if tag != 0 {
@@ -5881,7 +5912,6 @@ impl<'p> Vm<'p> {
         self.closure_upvalue_fill(cache, closure, idx)
     }
 
-    #[cold]
     #[inline(never)]
     fn closure_upvalue_fill(&self, cache: &mut UpvalCache, closure: u32, idx: u16) -> u32 {
         match self.heap.get(closure) {
@@ -5891,9 +5921,11 @@ impl<'p> Vm<'p> {
             } => {
                 let n = *len as usize;
                 assert!((idx as usize) < n, "upvalue index out of range");
-                if n == 1 || (n == 2 && slots[1] < 0x8000_0000) {
-                    let c1 = if n == 2 { slots[1] as u64 } else { 0 };
-                    cache.tag = UPVAL_CACHE_PACKED_BIT | (slots[0] as u64) | (c1 << 32);
+                if n >= 1 && n <= crate::heap::INLINE_UPVALS_CAP {
+                    let c1 = if n >= 2 { slots[1] as u64 } else { 0 };
+                    let c2 = if n >= 3 { slots[2] as u64 } else { 0 };
+                    cache.extra = c1 | (c2 << 32);
+                    cache.tag = UPVAL_CACHE_PACKED_BIT | ((n as u64) << 32) | (slots[0] as u64);
                 } else {
                     #[cfg(feature = "safe-sandbox")]
                     {
@@ -5908,7 +5940,7 @@ impl<'p> Vm<'p> {
             } => {
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
-                    cache.ptr = v.as_ptr();
+                    cache.extra = v.as_ptr() as usize as u64;
                     cache.tag = v.len() as u64;
                 }
                 #[cfg(feature = "safe-sandbox")]

@@ -362,8 +362,10 @@ impl<'p> Vm<'p> {
             eval_funcs: Vec::new(),
             funcs: program.functions.iter().collect(),
             entered_code: Vec::new(),
-            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            #[cfg(not(feature = "meter-only"))]
             frame_descs: Vec::new(),
+            #[cfg(not(feature = "meter-only"))]
+            interp_ta_loops: Vec::new(),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             lazy: None,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

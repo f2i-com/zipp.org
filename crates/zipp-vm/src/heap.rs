@@ -18295,6 +18295,33 @@ impl Heap {
         &mut self.objs[idx as usize]
     }
 
+    /// Safe disjoint borrow of two non-detached `ArrayBuffer` byte slices
+    /// (`dst` mutable, `src` immutable) when `dst != src`. Used by the pure-Rust
+    /// interpreter TypedArray SAXPY loop accelerator on both native and
+    /// `safe-sandbox` WASM without any `unsafe`.
+    #[cfg(not(feature = "meter-only"))]
+    #[inline]
+    pub(crate) fn get_two_bufs_mut(&mut self, dst: u32, src: u32) -> Option<(&mut [u8], &[u8])> {
+        if dst == src {
+            return None;
+        }
+        let (d, s) = (dst as usize, src as usize);
+        let (d_obj, s_obj) = if d < s {
+            let (lo, hi) = self.objs.split_at_mut(s);
+            (&mut lo[d], &hi[0])
+        } else {
+            let (lo, hi) = self.objs.split_at_mut(d);
+            (&mut hi[0], &lo[s])
+        };
+        match (d_obj, s_obj) {
+            (
+                HeapObj::ArrayBuffer { data: d_data, detached: false },
+                HeapObj::ArrayBuffer { data: s_data, detached: false },
+            ) => Some((&mut d_data[..], &s_data[..])),
+            _ => None,
+        }
+    }
+
     /// Clear slot `idx`'s array mirror entry without touching the store: the
     /// Array's JS length is leaving its dense store's (a virtual length), which
     /// an emitted `.length` read from the entry would miss.

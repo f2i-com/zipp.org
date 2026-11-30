@@ -2141,6 +2141,37 @@ heavy!(
     }
 );
 
+heavy!(
+    /// `JumpIfNotLt` at the head of a verified counted Float32/Float64
+    /// TypedArray MAC or SAXPY loop (`vm/typedarray.rs`): executes all
+    /// remaining iterations in pure Rust and jumps to `exit_ip` (`k`); if any
+    /// runtime guard declines, falls back to exact `JumpIfNotLt` semantics.
+    h_ta_loop,
+    b_ta_loop,
+    |cx, go, out| {
+        let vm = cx.vm();
+        if let Some(exit_ip) = vm.interp_ta_loop_at(cx.d(), cx.frame_base(), cx.ip()) {
+            let next = (vm.lite.loops.ops as *const Op).add(exit_ip);
+            return go(cx, next);
+        }
+        let x = Value::from_bits(cx.get(cx.a()));
+        let y = Value::from_bits(cx.get(cx.b()));
+        let lt = if x.is_int() && y.is_int() {
+            x.as_int() < y.as_int()
+        } else if x.is_number() && y.is_number() {
+            x.as_f64() < y.as_f64()
+        } else {
+            return out(cx);
+        };
+        let next = if lt {
+            cx.after(1)
+        } else {
+            (vm.lite.loops.ops as *const Op).add(cx.k() as usize)
+        };
+        go(cx, next)
+    }
+);
+
 h!(
     /// `GetProp`: `c = a.<name>` by the site cache's own-data hit, with no
     /// wrapper around it and nothing out of line before the hand-off
@@ -2184,7 +2215,9 @@ h!(
 
 h!(
     /// `GetProp` past the own-data hit: for a name of up to 8 bytes,
-    /// another layout's own data property from the (shape, key) memo.
+    /// another layout's own data property from the (shape, key) memo; for
+    /// longer keys (9..=24 bytes) or polymorphic sites, checks `site.entries`
+    /// and the full 3-word `own_slot_cache` via `ic_get_prop_mega_long`.
     /// Anything else (an inherited property, an accessor, a receiver with no
     /// shape) is `h_get_prop_heavy`'s. Out of line: a handler only one
     /// other jumps to is inlined into it, prologue and all.
@@ -2199,6 +2232,9 @@ h!(
                 cx.put(cx.c(), v.bits());
                 return go(cx, cx.after(1));
             }
+        } else if let Some(v) = vm.ic_get_prop_mega_long(cx.d(), cx.ip(), o, cx.k() as u32) {
+            cx.put(cx.c(), v.bits());
+            return go(cx, cx.after(1));
         }
         again!(cx, h_get_prop_heavy)
     }
@@ -4032,10 +4068,11 @@ heavy!(
 );
 
 /// Fill the running frame's relocation-safe upvalue cache on first access:
-/// - `1..=2` inline captures pack into `upv_tag` (`bit 63 | c0 | (c1 << 32)`)
-///   with `upv = 0` (zero memory load on reads, zero pointer into `Heap::objs`).
-/// - `>= 3` heap captures store `(Vec::as_ptr(), len)` (stable across `Heap::objs`
-///   growth).
+/// - `1..=3` inline captures pack into `upv_tag` (`bit 63 | (n << 32) | c0`)
+///   and `upv` (`c1 | (c2 << 32)`) — zero memory load on reads, zero pointer
+///   into `Heap::objs`, works for all 3 `Upvals::Inline` slots.
+/// - `>= 4` heap captures store `(Vec::as_ptr(), len)` (stable across
+///   `Heap::objs` growth).
 #[cold]
 #[inline(never)]
 unsafe fn upval_list(vm: *mut c_void) -> bool {
@@ -4050,12 +4087,13 @@ unsafe fn upval_list(vm: *mut c_void) -> bool {
             ..
         } => {
             let n = *len as usize;
-            if n == 0 || (n == 2 && slots[1] >= 0x8000_0000) {
+            if n == 0 || n > crate::heap::INLINE_UPVALS_CAP {
                 return false;
             }
-            let c1 = if n == 2 { slots[1] as u64 } else { 0 };
-            vm.lite.loops.upv = 0;
-            vm.lite.loops.upv_tag = (1u64 << 63) | (slots[0] as u64) | (c1 << 32);
+            let c1 = if n >= 2 { slots[1] as usize } else { 0 };
+            let c2 = if n >= 3 { slots[2] as usize } else { 0 };
+            vm.lite.loops.upv = c1 | (c2 << 32);
+            vm.lite.loops.upv_tag = (1u64 << 63) | ((n as u64) << 32) | (slots[0] as u64);
             true
         }
         HeapObj::Closure {
@@ -4092,16 +4130,14 @@ unsafe fn upval(cx: Cx, idx: u32) -> Option<(u32, Value)> {
     let t = &vm.lite.loops;
     let tag = t.upv_tag;
     let cell = if tag & (1u64 << 63) != 0 {
-        if idx == 0 {
-            tag as u32
-        } else if idx == 1 {
-            let c1 = ((tag >> 32) & 0x7FFF_FFFF) as u32;
-            if c1 == 0 {
-                return None;
-            }
-            c1
-        } else {
+        let n = ((tag >> 32) & 0x3) as u32;
+        if idx >= n {
             return None;
+        }
+        match idx {
+            0 => tag as u32,
+            1 => t.upv as u32,
+            _ => (t.upv >> 32) as u32,
         }
     } else if tag & (1u64 << 62) != 0 {
         let n = (tag & 0xFFFF_FFFF) as u32;
@@ -5037,7 +5073,7 @@ fn decode(
             if key.len() <= 8 && mega {
                 op(h, obj, GETPROP_WORDS | key.len() as u16, dst, func_id, super::ic::key_words(key).0)
             } else {
-                op(h, obj, 0, dst, func_id, 0)
+                op(h, obj, 0, dst, func_id, name as u64)
             }
         }
         Instr::GetProp { dst, obj, name } if private(name) => {
@@ -5784,6 +5820,24 @@ impl<'p> Vm<'p> {
         let mut ops: Box<[Op]> = (0..code.len())
             .map(|ip| decode(f, code, ip, func_id, &global_ok, &proto_site, &acc_site, &jump_targets))
             .collect();
+        if self.interp_fuse_ok() {
+            let ta_loops = self.interp_ta_loops_for(func_id);
+            for l in ta_loops {
+                let head = l.head_ip as usize;
+                if let Some(Instr::JumpIfNotLt { a, b, target }) = code.get(head).copied() {
+                    if (target as usize) < code.len() && (target as usize) > head {
+                        ops[head] = Op {
+                            h: h_ta_loop,
+                            a: a as u32,
+                            b: b as u32,
+                            c: 0,
+                            d: func_id,
+                            k: target as u64,
+                        };
+                    }
+                }
+            }
+        }
         let at = ops.as_mut_ptr() as *const Op;
         // Its loop heads: the distinct targets of its backward jumps.
         let mut heads: Vec<u32> = code
@@ -6548,7 +6602,6 @@ impl<'p> Vm<'p> {
         }
     }
 
-    #[cfg_attr(feature = "jit", cold)]
     #[inline(never)]
     fn loop_run(&mut self, func_id: u32, base: usize, head: usize, code: &'p [Instr]) -> usize {
         self.lite_ensure_tables();

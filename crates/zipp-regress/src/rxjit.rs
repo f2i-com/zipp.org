@@ -116,7 +116,10 @@ pub(crate) fn force(mode: Option<bool>) {
 
 fn env_disabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("ZIPP_NO_RX_JIT").is_some_and(|v| v != "0"))
+    *V.get_or_init(|| {
+        std::env::var_os("ZIPP_NO_RX_JIT").is_some_and(|v| v != "0")
+            || std::env::var_os("ZIPP_NOJIT").is_some_and(|v| v != "0")
+    })
 }
 
 fn threshold() -> u32 {

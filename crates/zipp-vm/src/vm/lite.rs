@@ -362,8 +362,8 @@ const _: () = assert!(LEAF_MAX_REGS.is_power_of_two());
 /// Declines (`Vm::lite_leaf_run`) after which a leaf takes a frame for good.
 const LEAF_BAIL_LIMIT: u8 = 32;
 /// Maximum nested pure-leaf call depth inside `lite_leaf_run_inner` (e.g.
-/// selector predicate -> tag -> getName -> ignoreCase).
-const LEAF_MAX_DEPTH: u8 = 4;
+/// long `css-select` OR chains -> tag -> getName -> ignoreCase).
+const LEAF_MAX_DEPTH: u8 = 24;
 
 /// Whether `p` is a leaf the lite loop runs without a frame: number
 /// arithmetic, comparisons, strict equality, moves, captured-variable,
@@ -812,7 +812,14 @@ impl<'p> Vm<'p> {
     /// call.
     #[inline(always)]
     fn lite_leaf_run(&mut self, fid: u32, closure: u32, this: Value, args: LeafArgs<'_>) -> Option<Value> {
-        self.lite_leaf_run_inner(fid, closure, this, args, 0)
+        let r = self.lite_leaf_run_inner(fid, closure, this, args, 0);
+        if r.is_some() {
+            let b = &mut self.lite.leaf_bails[fid as usize];
+            if *b != 0 {
+                *b = 0;
+            }
+        }
+        r
     }
 
     /// Bounded nested leaf call from `SuperGet` / `CallWithThis` / `SuperSet` /
@@ -843,7 +850,14 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
-        self.lite_leaf_run_inner(fid, closure, this, LeafArgs::Slice(args), depth)
+        let r = self.lite_leaf_run_inner(fid, closure, this, LeafArgs::Slice(args), depth);
+        if r.is_some() {
+            let b = &mut self.lite.leaf_bails[fid as usize];
+            if *b != 0 {
+                *b = 0;
+            }
+        }
+        r
     }
 
     /// Allocation-free `GetIndex` inside a leaf: dense settled array via
@@ -1665,7 +1679,6 @@ impl<'p> Vm<'p> {
     /// the lite loop (see the module doc): in the small copy while the
     /// functions are small-class, then in the full copy, which runs both
     /// classes, from the first full-class function on.
-    #[cfg_attr(feature = "jit", cold)]
     #[inline(never)]
     pub(crate) fn run_lite(&mut self, stop_depth: usize) -> Result<LiteExit, Thrown> {
         self.lite_ensure_tables();
@@ -1689,7 +1702,6 @@ impl<'p> Vm<'p> {
     /// One copy of the lite loop: `FULL` runs every lite instruction, the
     /// small copy only `lite_small_instr`'s and returns `LiteStep::Full` at a
     /// call into or a return to a full-class function.
-    #[cfg_attr(feature = "jit", cold)]
     #[inline(never)]
     fn run_lite_in<const FULL: bool>(
         &mut self,

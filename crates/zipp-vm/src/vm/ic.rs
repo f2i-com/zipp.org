@@ -2152,7 +2152,8 @@ impl<'p> Vm<'p> {
         if !recv.is_heap() || !self.deferred_ns_state.is_empty() || !self.interp_own_resolve_vm_is_interpreter() {
             return None;
         }
-        if !self.ic_cell(func_id, ip).is_some_and(SiteCell::knows_own) {
+        let cell = self.ic_cell(func_id, ip)?;
+        if !cell.knows_own() {
             return None;
         }
         let mir = self.heap.hot_mirror_of(recv.heap_index());
@@ -2167,15 +2168,62 @@ impl<'p> Vm<'p> {
         if e.shape_len != sl || e.w0 != w0 || e.w1 != 0 || e.w2 != 0 || e.slot & OwnSlot::ACCESSOR != 0 {
             return None;
         }
+        let slot = e.slot & !OwnSlot::FLAGS;
+        cell.set_own(mir.shape, slot, false);
         // SAFETY: the mirror's shape proves `vals` is the map's live value
         // column, and the memo's answer for that shape that it holds the slot.
-        Some(unsafe { *(mir.vals as *const Value).add((e.slot & !OwnSlot::FLAGS) as usize) })
+        Some(unsafe { *(mir.vals as *const Value).add(slot as usize) })
+    }
+
+    /// [`Self::ic_get_prop_mega_short`] for any key length (9..=24 bytes in
+    /// `own_slot_cache`, plus polymorphic `site.entries[1..n]`): keeps
+    /// polymorphic DOM/parser keys like `_sectionStart`, `parentNode`,
+    /// `localName`, `childNodes`, `ownerDocument` out of `heavy!` `b_get_prop`.
+    #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    #[inline(never)]
+    pub(crate) fn ic_get_prop_mega_long(&self, func_id: u32, ip: usize, recv: Value, name: u32) -> Option<Value> {
+        if !recv.is_heap() || !self.deferred_ns_state.is_empty() || !self.interp_own_resolve_vm_is_interpreter() {
+            return None;
+        }
+        let mir = self.heap.hot_mirror_of(recv.heap_index());
+        if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
+            return None;
+        }
+        let cell = self.ic_cell(func_id, ip)?;
+        if let Some(site) = cell.site_ref() {
+            if site.n > 1 {
+                for e in &site.entries[1..site.n as usize] {
+                    if let IcEntry::OwnData { shape, slot } = *e {
+                        if shape == mir.shape {
+                            cell.set_own(mir.shape, slot, false);
+                            // SAFETY: matching shape proves `vals` is live and holds `slot`.
+                            return Some(unsafe { *(mir.vals as *const Value).add(slot as usize) });
+                        }
+                    }
+                }
+            }
+        }
+        if !cell.knows_own() || !ic_mega_enabled() {
+            return None;
+        }
+        let key: &'p str = self.func(func_id as usize).string_constants[name as usize].as_str();
+        let slot = self.own_data_slot_cached(mir.shape, key)?;
+        cell.set_own(mir.shape, slot, false);
+        // SAFETY: matching shape proves `vals` is live and holds `slot`.
+        Some(unsafe { *(mir.vals as *const Value).add(slot as usize) })
     }
 
     /// [`Self::ic_get_prop_mega_short`] without the JIT's mirrors: no memo.
     #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(always)]
     pub(crate) fn ic_get_prop_mega_short(&self, _func_id: u32, _ip: usize, _recv: Value, _w0: u64, _len: u32) -> Option<Value> {
+        None
+    }
+
+    /// [`Self::ic_get_prop_mega_long`] without the JIT's mirrors: no memo.
+    #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
+    #[inline(always)]
+    pub(crate) fn ic_get_prop_mega_long(&self, _func_id: u32, _ip: usize, _recv: Value, _name: u32) -> Option<Value> {
         None
     }
 
@@ -3281,7 +3329,7 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(always)]
     pub(crate) fn ic_get_prop_own_slot(&self, func_id: u32, ip: usize, recv: Value) -> Option<Value> {
-        if !recv.is_heap() || !self.is_main_func(func_id) {
+        if !recv.is_heap() {
             return None;
         }
         let mir = self.heap.hot_mirror_of(recv.heap_index());
@@ -3316,7 +3364,7 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(always)]
     pub(crate) fn ic_get_prop_proto_slot(&self, func_id: u32, ip: usize, recv: Value) -> Option<Value> {
-        if !recv.is_heap() || !self.is_main_func(func_id) {
+        if !recv.is_heap() {
             return None;
         }
         let mir = self.heap.hot_mirror_of(recv.heap_index());
@@ -3587,9 +3635,6 @@ impl<'p> Vm<'p> {
     #[cfg(all(not(feature = "jit"), not(any(feature = "safe-sandbox", feature = "meter-only"))))]
     #[inline(always)]
     pub(crate) fn ic_get_prop_own_slot(&self, func_id: u32, ip: usize, recv: Value) -> Option<Value> {
-        if !self.is_main_func(func_id) {
-            return None;
-        }
         let (_, m) = self.ic_recv_map(recv)?;
         let cell = self.ic_cell(func_id, ip)?;
         let sh = m.shape();
@@ -7307,6 +7352,22 @@ impl<'p> Vm<'p> {
     /// [`Self::ic_call`] past its first way: every way, then the fill.
     #[inline(never)]
     fn ic_call_ways(&mut self, func_id: u32, ip: usize, callee: Value) -> Option<CallIcHit> {
+        // Fast path for already-megamorphic call sites (e.g. `css-select`
+        // combinators calling many distinct closures): skip scanning all 8
+        // stale ways and reuse `frame_desc_cached(fid)` instead of
+        // recomputing `lean_call_desc(fid)` from `FuncProto` every call.
+        #[cfg(not(feature = "meter-only"))]
+        if self
+            .ic_site(func_id, ip)
+            .is_some_and(|site| site.misses >= IC_MISS_LIMIT)
+            && self.ic_still_disabled(func_id, ip)
+        {
+            if let Some((fid, closure)) = self.ic_plain_fn(callee) {
+                let desc = self.frame_desc_cached(fid);
+                return Some(CallIcHit { fid, closure, desc });
+            }
+            return None;
+        }
         if let Some(site) = self.ic_site(func_id, ip) {
             for e in &site.entries[..site.n as usize] {
                 if let IcEntry::Callee {
@@ -7330,12 +7391,8 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
+            #[cfg(feature = "meter-only")]
             if site.misses >= IC_MISS_LIMIT && self.ic_still_disabled(func_id, ip) {
-                // Megamorphic plain-closure call site (e.g. selector/callback
-                // combinators): skip the IC fill, but still resolve plain
-                // functions/closures into `CallIcHit` so the dispatch loop takes
-                // `setup_call_lean_desc` / `setup_call_arrow` instead of falling
-                // through every exotic callable check into slow `setup_call`.
                 if let Some((fid, closure)) = self.ic_plain_fn(callee) {
                     let desc = self.lean_call_desc(fid);
                     return Some(CallIcHit {

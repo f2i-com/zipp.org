@@ -94,6 +94,10 @@ def main():
     parser.add_argument("--zipp-env", action="append", default=[], metavar="LABEL:KEY=VALUE[,KEY=VALUE]",
                         help="the first --zipp binary again under these settings (repeatable)")
     parser.add_argument("--node", default="node")
+    parser.add_argument("--node-jitless", action="store_true",
+                        help="also run Node.js with --jitless (V8 interpreter) as `node-jitless`")
+    parser.add_argument("--four-way", action="store_true",
+                        help="run 4-way matrix: node, node-jitless, zipp, and zipp-nojit (ZIPP_NOJIT=1) and print R_I, S_J, R_F ratios")
     parser.add_argument("--kinds", default=",".join(KINDS))
     parser.add_argument("--reps", type=int, default=7)
     parser.add_argument("--iters", type=int, default=15)
@@ -122,19 +126,30 @@ def main():
     if node_exe is None:
         parser.error(f"Node executable could not be located: {args.node}")
     engines = [("node", [os.path.abspath(node_exe)], base_env)]
+    if args.node_jitless or args.four_way:
+        engines.append(("node-jitless", [os.path.abspath(node_exe), "--jitless"], base_env))
     first_exe = None
+    first_zipp_label = None
     for spec in args.zipp:
         label, _, exe = spec.rpartition("=")
         exe = os.path.abspath(exe)
+        lbl = label or "zipp"
         first_exe = first_exe or exe
-        engines.append((label or "zipp", [exe, "run"], base_env))
+        first_zipp_label = first_zipp_label or lbl
+        engines.append((lbl, [exe, "run"], base_env))
     for spec in args.zipp_env:
         label, _, settings = spec.partition(":")
         env = dict(item.split("=", 1) for item in settings.split(",") if item)
         engines.append((label, [first_exe, "run"], {**base_env, **env}))
+    if args.four_way and not any(lbl == "zipp-nojit" for lbl, _, _ in engines):
+        engines.append((
+            "zipp-nojit",
+            [first_exe, "run"],
+            {**base_env, "ZIPP_NOJIT": "1"},
+        ))
     labels = [label for label, _, _ in engines]
     if not all(labels) or len(labels) != len(set(labels)):
-        parser.error("give each engine a unique, nonempty label (node is reserved)")
+        parser.error("give each engine a unique, nonempty label (node/node-jitless are reserved)")
 
     if args.json:
         paths = {label: cmd[0] for label, cmd, _ in engines}
@@ -185,15 +200,45 @@ def main():
             ratios = (f"{first / median(node['first']):8.2f} {warm / median(node['warm']):8.2f} "
                       f"{wall / median(node['wall']):8.2f}")
             print(f"{kind:10} {label:14} {first:9.2f} {warm:9.2f} {wall:9.1f}   {ratios}")
+
+    four_way = None
+    nojit_label = next((lbl for lbl in labels if lbl in ("zipp-nojit", "nojit")), None)
+    if "node-jitless" in labels and nojit_label and first_zipp_label:
+        four_way = {}
+        print("\n4-way decomposition (R_I = zipp_interp/node_jitless [<1 beats V8], "
+              "S_J = zipp_interp/zipp_jit, R_F = zipp_jit/node, S_V8 = node_jitless/node)")
+        print(f"{'app':10} {'metric':7} {'R_I':>8} {'S_J':>8} {'R_F':>8} {'S_V8':>8}")
+        for kind in kinds:
+            four_way[kind] = {}
+            for metric in ("warm", "first", "wall"):
+                t_node = median(rows[(kind, "node")][metric])
+                t_njit = median(rows[(kind, "node-jitless")][metric])
+                t_zjit = median(rows[(kind, first_zipp_label)][metric])
+                t_zint = median(rows[(kind, nojit_label)][metric])
+                r_i = t_zint / t_njit
+                s_j = t_zint / t_zjit
+                r_f = t_zjit / t_node
+                s_v8 = t_njit / t_node
+                four_way[kind][metric] = {
+                    "R_I": round(r_i, 4),
+                    "S_J": round(s_j, 4),
+                    "R_F": round(r_f, 4),
+                    "S_V8": round(s_v8, 4),
+                }
+                print(f"{kind:10} {metric:7} {r_i:8.2f} {s_j:8.2f} {r_f:8.2f} {s_v8:8.2f}")
+
     if args.json:
         for path, digest in hashes.items():
             if binary_hash(path) != digest:
                 sys.exit(f"engine executable changed during measurement: {path}")
+        payload = {"reps": args.reps, "iters": args.iters, "mask": args.mask, "imports": args.imports,
+                   "verify_output": args.verify_output,
+                   "engine_sha256": {label: hashes[path] for label, path in paths.items()},
+                   "observations": raw}
+        if four_way is not None:
+            payload["four_way_ratios"] = four_way
         with open(args.json, "w", encoding="utf-8") as out:
-            json.dump({"reps": args.reps, "iters": args.iters, "mask": args.mask, "imports": args.imports,
-                       "verify_output": args.verify_output,
-                       "engine_sha256": {label: hashes[path] for label, path in paths.items()},
-                       "observations": raw}, out, indent=1)
+            json.dump(payload, out, indent=1)
 
 
 if __name__ == "__main__":
