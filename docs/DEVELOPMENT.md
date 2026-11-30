@@ -10,8 +10,13 @@ How to build, verify and measure a change. The technical reference is
 ```powershell
 git status --short --branch
 git log -6 --oneline --decorate
+# Build core CLI (ES2025 + JIT + plugin loader)
 cargo build -p zipp-cli --release
 & target\release\zipp.exe --version --json
+
+# Build core CLI + all 7 modular C-ABI v2 dynamic plugins + plugins.sha256
+pwsh tools\build_all.ps1
+& target\release\zipp.exe --strict-plugins plugin list
 ```
 
 ## Local verification

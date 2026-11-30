@@ -1,39 +1,64 @@
 # Languages
 
-Zipp is one engine for several languages. The core is language-neutral in
-structure and JavaScript's in meaning: one bytecode, one VM, one heap and
-collector, one set of native tiers. A language is a frontend that compiles
-its source to that bytecode, plus whatever it adds where its semantics are
-not JavaScript's. JavaScript, TypeScript, Python 3.13, PHP 8.x and Rust are
-built in; this page is how they fit together and how another language would.
+Zipp is one modular engine for several languages. The core is language-neutral
+in structure and JavaScript's in meaning: one shared register bytecode
+(`crates/zipp-bytecode`), one VM, one heap and collector, one set of native
+tiers. A language frontend compiles its source to that bytecode, plus whatever
+runtime or VM hooks it adds where its semantics differ from JavaScript's.
+**JavaScript** is built into the core `zipp` binary; **TypeScript/TSX**,
+**Python 3.13**, **PHP 8.x**, **Rust**, and **Lua 5.4** ship as modular C-ABI v2
+dynamic plugins (`plugins/zipp-lang-*`) on native builds and compile statically
+into targeted WebAssembly variants (`crates/zipp-wasm`). See
+[`PLUGIN_ABI_STABILITY.md`](PLUGIN_ABI_STABILITY.md) for the dynamic plugin ABI.
 
 ## Layout
 
 ```text
-crates/zipp-vm/src/
-  lib.rs, embed.rs          the public API
-  bytecode.rs               the instruction set (`Instr`) and `FuncProto`
-  value.rs heap.rs shape.rs the value representation, objects, hidden classes
-  vm/                       the interpreter, the GC, the inline caches, builtins
-  codegen/                  the native tiers (x86-64; codegen_aarch64.rs)
-  lang/
-    mod.rs                  the `Language` trait and the table of languages
-    js/                     JavaScript: parse/ (jsx.rs: JSX), compile/, node/,
+crates/
+  zipp-bytecode/            shared register bytecode (`Instr`, `FuncProto`, `.zbc` codec)
+  zipp-plugin-api/          C-ABI v2 dynamic plugin loader, host vtable, SHA-256 verifier
+  zipp-regress/             ECMAScript regex engine (UTF-16, bounded backtracking, x86-64 JIT)
+  zipp-vm/src/
+    lib.rs, embed.rs        the public API
+    bytecode.rs             VM-side wrappers over `zipp-bytecode`
+    value.rs heap.rs shape.rs the value representation, objects, hidden classes
+    vm/                     the interpreter, the GC, the inline caches, builtins
+    codegen/                the native tiers (x86-64; codegen_aarch64.rs)
+    lang/
+      mod.rs                the `Language` trait and built-in language dispatch
+      js/                   JavaScript: parse/ (jsx.rs: JSX), compile/, node/,
                             front.rs, mod.rs
-    ts/                     TypeScript: types.rs, expr.rs, decl.rs, class.rs,
+      ts/                   TypeScript: types.rs, expr.rs, decl.rs, class.rs,
                             lower.rs, legacy.rs, elide.rs, config.rs, mod.rs
-    python/                 Python 3.13: parser/ (`zipp-pyparse`), frontend/,
+      python/               Python 3.13: parser/ (`zipp-pyparse`), frontend/,
                             runtime/, lib/, vm/, jit/, mod.rs
-    php/                    PHP 8.x: parser/ (`zipp-phpparse`), frontend/,
+      php/                  PHP 8.x: parser/ (`zipp-phpparse`), frontend/,
+                            runtime/, vm/, mod.rs (pure-Rust GD & OpenSSL AES)
+      rust/                 Rust: parser/ (`zipp-rsparse`), frontend/,
                             runtime/, vm/, mod.rs
-    rust/                   Rust: parser/ (`zipp-rsparse`), frontend/,
-                            runtime/, vm/, mod.rs
+plugins/
+  zipp-lang-lua/            Lua 5.4 frontend dynamic plugin (150 KB; compiles to ZBC)
+  zipp-lang-ts/             TypeScript / TSX / JSX dynamic plugin
+  zipp-lang-python/         Python 3.13 dynamic plugin
+  zipp-lang-php/            PHP 8.x dynamic plugin
+  zipp-lang-rust/           Rust dynamic plugin
+  zipp-plugin-node/         Node.js runtime helpers dynamic plugin
+  zipp-plugin-gpu/          Native WebGPU (`wgpu`) dynamic plugin (+ `zipp-plugin-gpu-core`)
 ```
 
-The module tree is older than the folders: each language's files keep the
-module names the core uses (`crate::compile` is JavaScript's compiler,
-`crate::vm::py_ops` is Python's instruction semantics), declared where they
-always were with a `#[path]` into `lang/`.
+In native CLI builds (`zipp-cli`), core `zipp` links only the ES2025 VM, JIT,
+and `zipp-plugin-api` loader (paying 0.0 ms plugin overhead for `zipp js` and
+importing zero `wgpu` / OS graphics libraries), and discovers language/runtime
+plugins dynamically from `plugins/` beside the binary (with optional SHA-256
+verification via `--strict-plugins` / `plugins.sha256`). In WebAssembly builds
+(`crates/zipp-wasm`), each variant selects its frontends via Cargo features.
+
+The module tree inside `crates/zipp-vm/src/` is older than the folders: each
+in-tree language keeps the module names the core uses (`crate::compile` is
+JavaScript's compiler, `crate::vm::py_ops` is Python's instruction semantics),
+declared with a `#[path]` into `lang/`. New standalone languages such as **Lua 5.4**
+(`plugins/zipp-lang-lua`) compile directly to `zipp-bytecode` (`ZBC`) without
+modifying `zipp-vm` at all.
 
 ## The base and what a language overrides
 

@@ -3,11 +3,11 @@
     "name": "ZIPP",
     "origin": "https://www.zipp.org",
     "tagline": "Portable Polyglot Runtime",
-    "description": "ZIPP, the Zippy Interpreter for Polyglot Programming, is a portable polyglot runtime: one Rust register VM for JavaScript, TypeScript, Python 3.13, PHP 8.x and Rust.",
+    "description": "ZIPP, the Zippy Interpreter for Polyglot Programming, is a modular polyglot runtime: one Rust register VM for JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4.",
     "image": "/zipp-og-card.png",
     "imageAlt": "A luminous purple-to-cyan lightning mark moving across a dark field",
     "repo": "https://github.com/f2i-com/zipp.org",
-    "homeDateModified": "2026-11-24",
+    "homeDateModified": "2026-11-30",
     "organization": {
       "name": "f2i",
       "url": "https://f2i.com"
@@ -58,7 +58,7 @@
       }
     ],
     "footer": {
-      "text": "ZIPP, the Zippy Interpreter for Polyglot Programming, is a portable polyglot runtime written in Rust: one VM for JavaScript, TypeScript, Python 3.13, PHP 8.x and Rust, released under Apache-2.0 and built in the open by [f2i](https://f2i.com). Documentation last updated 24 November 2026.",
+      "text": "ZIPP, the Zippy Interpreter for Polyglot Programming, is a modular polyglot runtime written in Rust: one VM for JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4, released under Apache-2.0 and built in the open by [f2i](https://f2i.com). Documentation last updated 30 November 2026.",
       "links": [
         {
           "label": "Home",
@@ -161,7 +161,7 @@
         "ECMAScript Test262 engine"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-11-24",
+      "dateModified": "2026-11-30",
       "priority": "0.9",
       "sections": [
         {
@@ -169,15 +169,15 @@
           "blocks": [
             {
               "type": "p",
-              "text": "ZIPP, the **Zippy Interpreter for Polyglot Programming**, is a portable polyglot runtime: one Rust register-bytecode VM that several languages compile to, so programs in different languages share one runtime, one sandbox and one set of embeddings, from the native CLI and a Rust library to WebAssembly in browsers, Node, Deno and Bun. JavaScript (ES2025, passing 99.999% of the pinned Test262 corpus unmodified), TypeScript/TSX, [Python 3.13](/python/) (with a bundled torch subset), [PHP 8.x](/php/) (with Composer PSR-4, Laravel/Slim/CakePHP parity and HTTP Worker Mode) and [Rust](/rust/) (scripts, multi-file Cargo projects and Axum/SQLx backends) run on it today. [docs/LANGUAGES.md](https://github.com/f2i-com/zipp.org/blob/main/docs/LANGUAGES.md) describes how each language plugs in. This page is about the JavaScript engine."
+              "text": "ZIPP, the **Zippy Interpreter for Polyglot Programming**, is a modular polyglot runtime: one Rust register-bytecode VM (`zipp-bytecode` + `zipp-vm`) that several languages compile to, so programs in different languages share one runtime, one sandbox and one set of embeddings, from the native CLI (with dynamic C-ABI v2 plugins) and a Rust library to WebAssembly in browsers, Node, Deno and Bun. JavaScript (ES2025, passing 99.999% of the pinned Test262 corpus unmodified), TypeScript/TSX, [Python 3.13](/python/) (with a bundled torch subset), [PHP 8.x](/php/) (with pure-Rust GD/AES, Composer PSR-4, Laravel/Slim/CakePHP parity and HTTP Worker Mode), [Rust](/rust/) (scripts, multi-file Cargo projects and Axum/SQLx backends) and **Lua 5.4** run on it today. [docs/LANGUAGES.md](https://github.com/f2i-com/zipp.org/blob/main/docs/LANGUAGES.md) and [docs/PLUGIN_ABI_STABILITY.md](https://github.com/f2i-com/zipp.org/blob/main/docs/PLUGIN_ABI_STABILITY.md) describe how each language and runtime capability plugs in. This page is about the JavaScript engine."
             },
             {
               "type": "p",
-              "text": "Zipp began on 29 May 2026 as a small typed language and became a JavaScript engine the next day. Since then it has grown into a full polyglot workspace in Rust — `zipp-vm`, a CLI, a WebAssembly embedding, a hardened sandbox runner, and frontends for JavaScript/TypeScript, Python 3.13, PHP 8.x and Rust compiling to the same register bytecode."
+              "text": "Zipp began on 29 May 2026 as a small typed language and became a JavaScript engine the next day. Since then it has grown into a modular polyglot workspace in Rust — `zipp-vm`, `zipp-bytecode`, `zipp-plugin-api`, a lean core CLI, a WebAssembly embedding, a hardened sandbox runner, and seven dynamic C-ABI v2 plugins (`lua`, `ts`, `node`, `php`, `rust`, `python`, `gpu`) compiling to the same register bytecode."
             },
             {
               "type": "p",
-              "text": "It is not a binding to V8, SpiderMonkey or JavaScriptCore, and it does not wrap QuickJS. Every stage from source text to native machine code is Zipp's own, with one vendored exception: a fork of the `regress` regular-expression engine. The Python, PHP and Rust parsers are Zipp's own pure-Rust parsers as well."
+              "text": "It is not a binding to V8, SpiderMonkey or JavaScriptCore, and it does not wrap QuickJS. Every stage from source text to native machine code is Zipp's own, with one vendored exception: `zipp-regress`, a fork of the `regress` regular-expression engine. The Python, PHP, Rust and Lua parsers are Zipp's own pure-Rust parsers as well."
             },
             {
               "type": "stats",
@@ -317,7 +317,7 @@
             },
             {
               "type": "p",
-              "text": "The CLI also runs ES modules (`zipp mjs`), TypeScript and TSX (`zipp app.ts`), Python (`zipp py`), PHP 8.x (`zipp php`, including `-S` and `--worker`), Rust (`zipp rs`, including `--test`, `--serve` and `--watch`), and picks a frontend from the file extension or shebang with `zipp run`; `zipp app.js` runs a program as `node` does. Bare source such as `x = 1` never silently defaults to one language. Native builds are published for Windows x86-64 and Linux x86-64, arm64 and armv7 on the [releases page](/releases/)."
+              "text": "The CLI also runs ES modules (`zipp mjs`), TypeScript and TSX (`zipp app.ts`), Python (`zipp py`), PHP 8.x (`zipp php`, including `-S` and `--worker`), Rust (`zipp rs`, including `--test`, `--serve` and `--watch`), Lua 5.4 (`zipp lua`), native WebGPU probes (`zipp gpu probe`), and picks a frontend from the file extension or shebang with `zipp run`; `zipp app.js` runs a program as `node` does. Pass `--strict-plugins` to enforce `plugins.sha256` digests or `--no-plugins` for core ES2025 only. Bare source such as `x = 1` never silently defaults to one language. Native builds and plugin bundles are published for Windows x86-64 and Linux x86-64, arm64 and armv7 on the [releases page](/releases/)."
             }
           ]
         },
@@ -374,7 +374,7 @@
               "items": [
                 {
                   "q": "Is Zipp production-ready?",
-                  "a": "It is a 0.0.x project, first committed on 29 May 2026; v0.0.40 shipped on 24 November 2026. The JavaScript engine is conformance-complete and benchmarked, the browser sandbox has been through two external correctness audits, and the Python, PHP and Rust frontends are actively tested against CPython, PHP 8.4 and Rust parity suites. Read the [release notes](/releases/) and decide per use case."
+                  "a": "It is a 0.0.x project, first committed on 29 May 2026; v0.0.44 shipped on 30 November 2026. The JavaScript engine is conformance-complete and benchmarked, the browser sandbox has been through two external correctness audits, and the Python, PHP, Rust and Lua frontends are actively tested against upstream parity suites. Read the [release notes](/releases/) and decide per use case."
                 },
                 {
                   "q": "Does Zipp have a JIT?",
@@ -437,18 +437,18 @@
         "generational garbage collector Rust"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-11-24",
+      "dateModified": "2026-11-30",
       "sections": [
         {
           "heading": "The pipeline",
           "blocks": [
             {
               "type": "p",
-              "text": "All five languages — JavaScript, TypeScript/TSX, Python 3.13, PHP 8.x and Rust — compile down to the same register bytecode (`crates/zipp-vm`) and share one NaN-boxed `Value` representation, one explicit frame stack, one non-moving generational nursery GC, and one metered host boundary. Each language has its own zero-unsafe Rust parser (`zipp-parse`, `zipp-pyparse`, `zipp-phpparse`, `zipp-rsparse`) and compiler folder, so frontends stay isolated while the execution engine, JIT tiers and WebAssembly sandbox stay shared."
+              "text": "All six languages — JavaScript, TypeScript/TSX, Python 3.13, PHP 8.x, Rust and Lua 5.4 — compile down to the same shared register bytecode (`crates/zipp-bytecode`, executed by `crates/zipp-vm`) and share one NaN-boxed `Value` representation, one explicit frame stack, one non-moving generational nursery GC, and one metered host boundary. From v0.0.44, native CLI builds ship a lean core binary (pure ES2025 VM + JIT + standalone `zipp sandbox` + zero-dependency `zipp-plugin-api` loader) while TypeScript, Python 3.13, PHP 8.x, Rust, Lua 5.4, Node runtime helpers, and native WebGPU (`zipp_plugin_gpu`) load dynamically on demand from `plugins/` with optional SHA-256 verification (`--strict-plugins`)."
             },
             {
               "type": "p",
-              "text": "Each language has its own folder under `src/lang/` and is one entry of a table, `languages()`, that the CLI's `--lang` names, file extensions, shebang detection and compile dispatch all go through. JavaScript is the base language: its instruction set is the one every language uses where the semantics agree. Python adds its own `Instr::Py*` instructions where they differ, run by its own executor and native tier, and its runtime is written in JavaScript that the same VM runs. [docs/LANGUAGES.md](https://github.com/f2i-com/zipp.org/blob/main/docs/LANGUAGES.md) lists the steps for adding a language and the rules every language keeps."
+              "text": "In-tree frontends live under `src/lang/` (used by WebAssembly feature variants and wrapped by `plugins/zipp-lang-*` on native), while standalone plugins such as **Lua 5.4** (`plugins/zipp-lang-lua`, 150 KB) compile directly to `zipp-bytecode` (`ZBC`) without modifying `zipp-vm`. JavaScript is the base language: its instruction set is the one every language uses where the semantics agree. [docs/LANGUAGES.md](https://github.com/f2i-com/zipp.org/blob/main/docs/LANGUAGES.md) and [docs/PLUGIN_ABI_STABILITY.md](https://github.com/f2i-com/zipp.org/blob/main/docs/PLUGIN_ABI_STABILITY.md) document the language and plugin contracts."
             },
             {
               "type": "table",
@@ -881,7 +881,7 @@
         "Zipp PHP frontend"
       ],
       "datePublished": "2026-11-21",
-      "dateModified": "2026-11-24",
+      "dateModified": "2026-11-30",
       "priority": "0.8",
       "sections": [
         {
@@ -889,7 +889,7 @@
           "blocks": [
             {
               "type": "p",
-              "text": "Zipp's pure-Rust parser (`zipp-phpparse`, `#![forbid(unsafe_code)]`, zero dependencies) lexes and parses dual-mode HTML and PHP 8.x syntax into an AST. The frontend resolves namespaces and `use` imports, analyzes scopes, and lowers directly into Zipp's register bytecode, sharing the same frame stack, garbage collector and native JIT as JavaScript."
+              "text": "Zipp's pure-Rust parser (`zipp-phpparse`, `#![forbid(unsafe_code)]`, zero dependencies) lexes and parses dual-mode HTML and PHP 8.x syntax into an AST. From v0.0.44, native builds load PHP dynamically via the `zipp_lang_php` C-ABI v2 plugin (1.24 MB), adding a pure-Rust **GD image engine** (`imagecreatetruecolor`, `imagepng`, `imagejpeg`, `imagewebp`, `imagegif`), pure-Rust **OpenSSL AES** (`AES-128/256-CBC/CTR/GCM`), and `glob()`. The frontend lowers directly into Zipp's shared register bytecode, sharing the same frame stack, garbage collector and native JIT as JavaScript."
             },
             {
               "type": "p",
@@ -1471,7 +1471,7 @@
         "WebAssembly GPU compute"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-09-25",
+      "dateModified": "2026-11-30",
       "sections": [
         {
           "heading": "What the GPU Lab is",
@@ -1482,7 +1482,7 @@
             },
             {
               "type": "p",
-              "text": "Natively, `zipp py` runs the same graphs on a hardware GPU. The `zipp-gpu` crate runs gpu-lab's JavaScript runtime unchanged in a second, trusted Zipp state over a WebGPU API shim backed by wgpu (Vulkan, Direct3D 12 or Metal, loaded at run time), so the native GPU executes the browser's own WGSL kernels. It is synchronous like the CPU evaluator, so a program's output does not depend on whether a GPU is present; the adapter is probed on a program's first graph; a compiled call the GPU cannot run is re-evaluated on the CPU; and `--no-gpu` or `ZIPP_GPU=0` keeps the CPU evaluator. Software adapters are not used. Float results agree with the browser's to about an ulp across shader compilers, and the exact operations (masks, dropout draws, slices, gathers, accumulation order) are bit for bit everywhere."
+              "text": "Natively, `zipp py` and `zipp gpu probe` run the same graphs on a hardware GPU. From v0.0.44, native WebGPU ships as the dynamic C-ABI v2 **`zipp_plugin_gpu`** plugin (`plugins/zipp-plugin-gpu` + `plugins/zipp-plugin-gpu-core`), keeping core `zipp` free of `wgpu` and OS graphics DLL imports while exposing a zero-copy `vm_typed_array_region` bridge. The plugin runs gpu-lab's JavaScript runtime unchanged over a WebGPU shim backed by `wgpu` (Vulkan, Direct3D 12 or Metal), so the native GPU executes the browser's own WGSL kernels. It is synchronous like the CPU evaluator, probes on first graph, falls back to CPU if the plugin is absent or disabled (`--no-gpu` / `ZIPP_GPU=0`), and rejects software adapters. Float results agree with the browser's to about an ulp across shader compilers, and exact operations (masks, dropout draws, slices, gathers, accumulation order) are bit for bit everywhere."
             }
           ]
         },
@@ -1954,7 +1954,7 @@
     {
       "slug": "benchmarks",
       "title": "Zipp Benchmarks: vs Node, Bun, Deno, QuickJS and CPython",
-      "description": "Zipp 0.0.40 measured: JIT vs Node 24 (0.583×, 29/30 wins), Bun and Deno, interpreter vs QuickJS (0.430×), and Python vs CPython 3.13 (0.626×).",
+      "description": "Zipp 0.0.44 measured: O3 PGO+PGSO vs Node 24 (0.494× normal, 0.549× all 30), 4-way interpreter vs V8 --jitless (0.935× wall), and canonical 4-engine captures.",
       "h1": "Zipp benchmarks",
       "breadcrumb": "Benchmarks",
       "lede": "This is the canonical home for Zipp's performance numbers. Every table below comes from a checked-in JSON capture with engine hashes, competitor hashes, per-repetition schedules and bootstrap replicates, so anyone can re-run it and anyone can cite it. Ratios are Zipp divided by the competitor: lower is faster.",
@@ -1970,7 +1970,7 @@
         "Python vs CPython benchmark"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-11-24",
+      "dateModified": "2026-11-30",
       "priority": "0.9",
       "extraStructuredData": [
         {
@@ -2068,6 +2068,96 @@
               "tone": "warning",
               "title": "One row left to beat Node everywhere",
               "text": "The stated goal is to be faster than Node, Bun and Deno on every maintained row with exact output. Zipp 0.0.40 beats Node on all 13 normal rows and 16 of 17 hostile rows (up from 25/30 in v0.0.31), leaving one Node gap (`allocation-survival` at 1.141×, down from 1.344×); see Where Zipp loses."
+            }
+          ]
+        },
+        {
+          "id": "v0-0-44-highlights",
+          "heading": "Release v0.0.44: real-world apps, 4-way interpreter vs V8 --jitless, and PGO+PGSO",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Measured on 30 November 2026 on Windows x86-64 (AMD Ryzen 9 9950X3D, `rustc 1.92.0`) with byte-identical output against **Node.js v24.19.0** ([bench/results/latest.json](https://github.com/f2i-com/zipp.org/blob/main/bench/results/latest.json), [docs/releases/0.0.44.md](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.44.md)). Separating interpreter performance (`ZIPP_NOJIT=1` vs `node --jitless`) from JIT performance shows Waves 1–14 cut pure-interpreter `webforai` time by **59.6%** (beating V8 `--jitless` at **0.58×** warm / **0.61×** wall) while pushing O3 PGO+PGSO to **0.494× Node** on `bench/real` (**13/13** wins) and **0.549× Node** across all 30 rows (**29/30** wins)."
+            },
+            {
+              "type": "table",
+              "caption": "Real-world applications (`bench/apps`, 7 reps × 15 iters, matched non-PGO fat-LTO, default JIT mode)",
+              "head": [
+                "App",
+                "v0.0.43 Warm",
+                "v0.0.44 Warm",
+                "vs v0.0.43",
+                "Warm vs Node",
+                "Wall vs Node"
+              ],
+              "rows": [
+                [
+                  "**linkedom** (HTML DOM parse + query)",
+                  "2.81 ms",
+                  "**2.54 ms**",
+                  "**−9.6% (1.11×)**",
+                  "2.68× → **2.46×**",
+                  "1.21× → **1.11×**"
+                ],
+                [
+                  "**defuddle** (article extract + Markdown)",
+                  "53.37 ms",
+                  "**43.11 ms**",
+                  "**−19.2% (1.24×)**",
+                  "2.45× → **1.99×**",
+                  "1.86× → **1.55×**"
+                ],
+                [
+                  "**webforai** (HTML → hast/mdast → MD)",
+                  "49.45 ms",
+                  "**39.07 ms**",
+                  "**−21.0% (1.27×)**",
+                  "3.22× → **2.52×**",
+                  "2.05× → **1.70×**"
+                ]
+              ]
+            },
+            {
+              "type": "table",
+              "caption": "Pure interpreter / NOJIT (`ZIPP_NOJIT=1`, 7 reps × 15 iters, matched non-PGO fat-LTO vs v0.0.43 and Node.js --jitless)",
+              "head": [
+                "App",
+                "v0.0.43 Warm",
+                "v0.0.44 Warm",
+                "Warm Change",
+                "v0.0.44 Wall",
+                "vs V8 --jitless (warm / wall)"
+              ],
+              "rows": [
+                [
+                  "**linkedom**",
+                  "8.62 ms",
+                  "**6.44 ms**",
+                  "**−25.3% (1.34×)**",
+                  "**365.9 ms** (−13.2%)",
+                  "1.40× / **0.96×**"
+                ],
+                [
+                  "**defuddle**",
+                  "175.50 ms",
+                  "**139.00 ms**",
+                  "**−20.8% (1.26×)**",
+                  "**2519.4 ms** (−19.4%)",
+                  "1.52× / 1.39×"
+                ],
+                [
+                  "**webforai**",
+                  "228.35 ms",
+                  "**92.30 ms**",
+                  "**−59.6% (2.47×)**",
+                  "**1761.5 ms** (−55.9%)",
+                  "**0.58× / 0.61×**"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "Across the three applications in pure interpreter mode, `v0.0.44` averages **0.935× V8 `--jitless` wall time** (**0.921×** first iteration, 1.074× warm), with a **2.68×** warm JIT acceleration factor (`S_J`). Under **O3 PGO+PGSO** (`12.50 MB`, trained on `bench/pgo-training`), `v0.0.44` reaches **0.494× Node** on `bench/real` (**13/13** wins, headline 10 **0.679×**), **0.594× Node** on `bench/hostile` (**16/17** wins), **0.549× Node** across all 30 rows (**29/30** wins), cold startup **9.90 ms** vs Node 35.69 ms (**3.61×** faster), `linkedom` **1.045× Node wall** (warm **2.43 ms**), `defuddle` **1.967× warm / 1.523× wall** (41.89 ms), and `webforai` **2.42× warm / 1.634× wall** (37.18 ms). The size-optimized `release-s` PGO+PGSO build (`9.15 MB`) measures **0.552×** on `bench/real` and **0.594×** across all 30 rows. In WebAssembly (`bench.cjs`, 40/40 boundary checks), `v0.0.44` improves across every `v0.0.43`-tracked workload (`arith-mod` **−10.3%**, `prop-mono` **−2.7%**, `alloc-object` **−1.6%**)."
             }
           ]
         },
@@ -4118,11 +4208,11 @@
     },
     {
       "slug": "releases",
-      "title": "Zipp Releases: v0.0.1 to v0.0.40, Downloads and Notes",
-      "description": "Every Zipp release from v0.0.1 on 30 August 2026 to v0.0.40 on 24 November 2026, with what changed, how releases are gated, and what each download contains.",
+      "title": "Zipp Releases: v0.0.1 to v0.0.44, Downloads and Notes",
+      "description": "Every Zipp release from v0.0.1 on 30 August 2026 to v0.0.44 on 30 November 2026, with what changed, how releases are gated, and what each download contains.",
       "h1": "Zipp releases",
       "breadcrumb": "Releases",
-      "lede": "Zipp publishes GitHub Releases only. Since v0.0.26 they are plain files: the native CLI for Windows x86-64, as a portable `.exe` and an `.msi` installer, and for Linux x86-64, arm64 and armv7, one `.wasm` file per WebAssembly engine (each also Brotli-compressed, as `.wasm.br`), and an embed kit; up to v0.0.25 they were x86-64 CLI archives for Windows and Linux and WebAssembly archives. Forty tags shipped between 30 August and 24 November 2026. This page lists them, explains what a release has to pass, and links the notes.",
+      "lede": "Zipp publishes GitHub Releases only. Since v0.0.26 they are plain files: the native CLI for Windows x86-64 (portable `.exe` and `.msi` installer) and Linux x86-64, arm64 and armv7, modular C-ABI v2 plugin bundles (from v0.0.44), one `.wasm` file per WebAssembly engine (each also Brotli-compressed as `.wasm.br`), and an embed kit. Forty-four tags shipped between 30 August and 30 November 2026. This page lists them, explains what a release has to pass, and links the notes.",
       "keywords": [
         "Zipp releases",
         "Zipp download",
@@ -4131,14 +4221,20 @@
         "Zipp changelog"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-11-24",
+      "dateModified": "2026-11-30",
       "sections": [
         {
-          "heading": "Latest: v0.0.40, 24 November 2026",
+          "heading": "Latest release: v0.0.44 (30 November 2026) · Bundled site engine: v0.0.40",
           "blocks": [
             {
+              "type": "callout",
+              "tone": "note",
+              "title": "v0.0.44 — modular C-ABI v2 plugins, Lua 5.4, dynamic WebGPU & Waves 1–14 speedups",
+              "text": "**[v0.0.44](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.44)** ([release notes](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.44.md)) transitions the native CLI to a modular C-ABI v2 dynamic plugin architecture (`plugins/zipp_lang_{lua,ts,php,rust,python}`, `zipp_plugin_{node,gpu}`, SHA-256 manifest enforcement via `--strict-plugins`), adds **Lua 5.4** and pure-Rust **PHP GD/AES**, cuts matched non-PGO app warm times by **9.6%–21.0%** (`defuddle` **1.99×** Node) and pure-interpreter `webforai` time by **59.6%** (**0.58×** V8 `--jitless`), and reaches **0.494× Node** on `bench/real` (**13/13** wins) and **0.549×** across all 30 rows (**29/30** wins) under O3 PGO+PGSO. The interactive playgrounds and embed starter on this site currently pin the published `v0.0.40` WebAssembly asset set tabulated below."
+            },
+            {
               "type": "p",
-              "text": "A major multi-round performance release delivering large speedups across real-world Python and JavaScript applications (`linkedom`, `defuddle`, `webforai`, `html2text`, `bs4_css`, `markdownify`), the official JS and Python benchmark suites (`0.58×` Node on `bench/real` with 13/13 wins; `0.62×` CPython on `tools/python_bench.py` with 26/36 wins), the regex engine (`1.90×` Node), WebAssembly / `safe-sandbox` builds, and the PHP and Rust runtimes — plus readable JS function names in Linux JIT perf-map labels (PR [#110](https://github.com/f2i-com/zipp.org/pull/110) by [@codeandsolder](https://github.com/codeandsolder)). See [docs/releases/0.0.40.md](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.40.md), [docs/releases/0.0.39.md](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.39.md), and [docs/releases/0.0.38.md](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.38.md) for the full notes across all three releases."
+              "text": "The table below lists the published **v0.0.40** asset byte sizes pinned by this site's embedded playgrounds and starter kit (see [docs/releases/0.0.40.md](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.40.md); for `v0.0.41`–`v0.0.44` see the All releases table below)."
             },
             {
               "type": "ul",
@@ -4324,6 +4420,26 @@
                 "Headline"
               ],
               "rows": [
+                [
+                  "[v0.0.44](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.44)",
+                  "2026-11-30",
+                  "Modular C-ABI v2 dynamic plugin VM (7 plugins: Lua 5.4, TS, Node, PHP with pure-Rust GD/AES, Rust, Python, native WebGPU `zipp_plugin_gpu`, `--strict-plugins`), Waves 1–14 interpreter/JIT gains (`bench/apps` −9.6% to −21.0% JIT, −20.8% to −59.6% interpreter, 0.935× V8 `--jitless` wall), O3 PGO+PGSO `0.494×` Node on `bench/real` (13/13) and `0.549×` all 30 (29/30), Windows Tier O 4 KiB stack probing, and faster WASM (`arith-mod` −10.3%). [Notes](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.44.md)"
+                ],
+                [
+                  "[v0.0.43](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.43)",
+                  "2026-11-28",
+                  "Tier O optimizing JIT enabled by default on x86-64, D3 direct register calls, polymorphic/depth-2 inlining, `Upvals::Vals` zero-cell immutable captures, native `super()` fast paths, 21%–35% faster real-world apps, 14%–21% faster pure interpreter, and smaller/faster WASM across all 11 workloads. [Notes](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.43.md)"
+                ],
+                [
+                  "[v0.0.42](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.42)",
+                  "2026-11-26",
+                  "Twelve performance fixes and five correctness fixes from profiling `linkedom`, `defuddle` and `webforai` against Node.js: GC callback lock release, dirty-only minor rooting, inline strict built-in tail calls, one-step module object literals, and `bench/apps` harness in-repo. [Notes](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.42.md)"
+                ],
+                [
+                  "[v0.0.41](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.41)",
+                  "2026-11-25",
+                  "Four-phase real-world speedup across JS (`linkedom` 1.67×) and Python apps (`bs4_css` 2.04×, `markdownify` 1.80×, `html2text` 1.54×), `0.55×` CPython on `python_bench.py`, native PEP 380 `yield from` and `generator.send`, lazy ASCII Python `re.Match`, and pristine `%String.prototype%` JIT fast paths. [Notes](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.41.md)"
+                ],
                 [
                   "[v0.0.40](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.40)",
                   "2026-11-24",
@@ -5600,6 +5716,52 @@
     "searchPlaceholder": "nursery, Annex B, PGO, WebGPU…",
     "intro": [],
     "entries": [
+      {
+        "slug": "v0-0-44-modular-plugins-lua-and-interpreter-breakthrough",
+        "date": "2026-11-30",
+        "title": "v0.0.44: modular plugins, Lua 5.4 & interpreter gains",
+        "summary": "v0.0.44 rebuilds native ZIPP as a modular C-ABI v2 plugin runtime with 7 dynamic plugins (adding Lua 5.4, pure-Rust PHP GD/AES, and dynamic wgpu WebGPU), cuts pure-interpreter webforai time by 59.6% (beating V8 --jitless at 0.58x warm / 0.61x wall), and reaches 0.494x Node on bench/real under O3 PGO+PGSO.",
+        "tags": [
+          "architecture",
+          "performance",
+          "javascript",
+          "php",
+          "gpu",
+          "wasm",
+          "release"
+        ],
+        "blocks": [
+          {
+            "type": "p",
+            "text": "**v0.0.44** merges the modular engine redevelopment with the v0.0.41–v0.0.43 Tier O JIT and real-world app optimizations, transitioning native ZIPP to a **modular C-ABI v2 dynamic plugin runtime** (`crates/zipp-bytecode` + `crates/zipp-plugin-api`) while delivering major interpreter and JIT gains across Waves 1–14."
+          },
+          {
+            "type": "h3",
+            "text": "One lean ES2025 core + seven dynamic plugins"
+          },
+          {
+            "type": "p",
+            "text": "Core `zipp` now ships only the ES2025 VM, native JIT, standalone `zipp sandbox` (`ZIPP_NO_PLUGINS=1`), and a zero-dependency C-ABI v2 plugin loader — paying 0.0 ms plugin overhead on `zipp js` and importing zero `wgpu` or OS graphics DLLs. Seven dynamic plugins load on demand from `plugins/` with optional SHA-256 manifest enforcement (`--strict-plugins` / `plugins.sha256`): **Lua 5.4** (`zipp_lang_lua`, 150 KB, compiling straight to shared `ZBC` bytecode), TypeScript/TSX (`zipp_lang_ts`), Node helpers (`zipp_plugin_node`), Rust (`zipp_lang_rust`), PHP 8.x (`zipp_lang_php`, adding a pure-Rust **GD image engine** and pure-Rust **OpenSSL AES**), Python 3.13 (`zipp_lang_python`), and native WebGPU (`zipp_plugin_gpu` over `wgpu` with zero-copy `vm_typed_array_region` host buffers, 11/11 hardware `native_gpu` tests passing)."
+          },
+          {
+            "type": "h3",
+            "text": "Measuring interpreter vs interpreter (ZIPP_NOJIT=1 vs V8 --jitless)"
+          },
+          {
+            "type": "ul",
+            "items": [
+              "Matched non-PGO fat-LTO `bench/apps` (default JIT mode vs `v0.0.43`): `linkedom` **2.54 ms** (**−9.6%**, 1.11× Node wall), `defuddle` **43.11 ms** (**−19.2%**, breaking under `2×` Node warm at **1.99×**), `webforai` **39.07 ms** (**−21.0%**, 1.70× Node wall).",
+              "Matched non-PGO pure interpreter (`ZIPP_NOJIT=1` vs `v0.0.43` and `node --jitless`): `linkedom` **6.44 ms** (**−25.3%**, **0.96×** V8 `--jitless` wall), `defuddle` **139.00 ms** (**−20.8%**), `webforai` **92.30 ms** (**−59.6% / 2.47× faster**, beating V8 `--jitless` at **0.58× warm / 0.61× wall**). 3-app geomean: **0.935× V8 `--jitless` wall** (**0.921×** first iter), JIT speedup **`S_J` = 2.68×**.",
+              "O3 PGO+PGSO (`12.50 MB`, trained on `bench/pgo-training`): `bench/real` **0.494× Node** (**13/13** wins, **2.02×** faster), `bench/hostile` **0.594× Node** (**16/17** wins), all 30 rows **0.549× Node** (**29/30** wins), cold startup **9.90 ms** vs Node 35.69 ms (**3.61×** faster), `linkedom` **1.045×** Node wall, `defuddle` **1.967×** warm / **1.523×** wall.",
+              "WebAssembly (`zipp-wasm`, all 8 variants, 40/40 boundary checks, unchanged 51-function import surface & 1 GiB cap): faster on every `v0.0.43`-tracked `bench.cjs` workload (`arith-mod` **−10.3%**, `prop-mono` **−2.7%**, `alloc-object` **−1.6%**); Test262 **96,563 / 96,564 (99.999%)**."
+            ]
+          },
+          {
+            "type": "p",
+            "text": "On Windows x86-64, v0.0.44 also fixes Tier O prologues for frames ≥ 4 KiB with 4 KiB guard-page stack probing (`__chkstk`), preventing access violations on large compiled functions such as PHP's `makeClassMeta`. Full notes and numbers: [docs/releases/0.0.44.md](https://github.com/f2i-com/zipp.org/blob/main/docs/releases/0.0.44.md) and the [benchmarks page](/benchmarks/#v0-0-44-highlights)."
+          }
+        ]
+      },
       {
         "slug": "v0-0-40-real-world-speed-perf-maps-and-softn-containers",
         "date": "2026-11-24",

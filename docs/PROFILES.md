@@ -4,9 +4,9 @@
 
 | Input | Use | Boundary |
 |---|---|---|
-| Trusted programs and benchmarks | `zipp js` / `zipp mjs` | Maximum-throughput native CLI with JITs enabled. |
-| Arbitrary browser-hosted code | [`zipp-wasm`](../crates/zipp-wasm/README.md) in a dedicated Worker | Interpreter-only `safe-sandbox` build; terminate and replace the Worker at the wall deadline and between tenants. |
-| Hardened native execution | [`zipp-sandbox`](../crates/zipp-sandbox/README.md) | Separately resolved, no-JIT, unsafe-forbidden engine with instruction, heap, output, import, and wall-time limits. |
+| Trusted programs and benchmarks | `zipp js` / `zipp mjs` (plus dynamic C-ABI v2 plugins for `ts`, `py`, `php`, `rs`, `lua`, `gpu`) | Maximum-throughput native CLI with JITs enabled. Pass `--strict-plugins` (or `ZIPP_PLUGIN_STRICT=1`) to enforce `plugins.sha256` digests, or `--no-plugins` to disable all dynamic plugins. |
+| Arbitrary browser-hosted code | [`zipp-wasm`](../crates/zipp-wasm/README.md) in a dedicated Worker | Interpreter-only `safe-sandbox` build; no dynamic plugins; terminate and replace the Worker at the wall deadline and between tenants. |
+| Hardened native execution | [`zipp-sandbox`](../crates/zipp-sandbox/README.md) (or `zipp sandbox`) | Separately resolved, no-JIT, no-plugin, unsafe-forbidden engine with instruction, heap, output, import, and wall-time limits. |
 
 Build the hardened native runner separately so Cargo cannot unify its safety
 features with the ordinary JIT workspace:

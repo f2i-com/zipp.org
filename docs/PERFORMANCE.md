@@ -1,8 +1,54 @@
 # Performance
 
+## Release 0.0.44, as measured (30 November 2026)
+
+Release **0.0.44** ships the modular C-ABI v2 plugin VM alongside Waves 1–14 of interpreter and JIT work. All measurements below were captured on Windows x86-64 (AMD Ryzen 9 9950X3D, `rustc 1.92.0`) with **byte-identical output** against **Node.js v24.19.0** (raw machine-readable report: [`bench/results/latest.json`](../bench/results/latest.json); release notes: [`docs/releases/0.0.44.md`](releases/0.0.44.md)).
+
+### 1. Real-world applications — matched non-PGO fat-LTO (`v0.0.44` vs. `v0.0.43`)
+
+Apples-to-apples against `v0.0.43`'s matched non-PGO fat-LTO measurements (`7` repetitions × `15` iterations, default JIT mode, `--verify-output`):
+
+| App | `v0.0.43` Warm | `v0.0.44` Warm | Change vs. `v0.0.43` | Warm vs. Node (`0.0.43` → `0.0.44`) | Wall vs. Node (`0.0.43` → `0.0.44`) |
+|---|---:|---:|---:|:---:|:---:|
+| **linkedom** (HTML DOM parse + query) | 2.81 ms | **2.54 ms** | **−9.6% (1.11×)** | 2.68× → **2.46×** | 1.21× → **1.11×** |
+| **defuddle** (article extract + Markdown) | 53.37 ms | **43.11 ms** | **−19.2% (1.24×)** | 2.45× → **1.99×** | 1.86× → **1.55×** |
+| **webforai** (HTML → hast/mdast → MD) | 49.45 ms | **39.07 ms** | **−21.0% (1.27×)** | 3.22× → **2.52×** | 2.05× → **1.70×** |
+
+### 2. Pure interpreter / NOJIT (`ZIPP_NOJIT=1`) vs. `v0.0.43` and V8 `--jitless`
+
+Matched non-PGO fat-LTO 4-way matrix (`7` reps × `15` iters against `node --jitless`):
+
+| App | `v0.0.43` Warm | `v0.0.44` Warm | Warm Change | `v0.0.43` Wall | `v0.0.44` Wall | Wall Change | `v0.0.44` vs. V8 `--jitless` ($R_I$, warm / wall) |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| **linkedom** | 8.62 ms | **6.44 ms** | **−25.3% (1.34×)** | 421.5 ms | **365.9 ms** | **−13.2%** | 1.40× / **0.96×** |
+| **defuddle** | 175.50 ms | **139.00 ms** | **−20.8% (1.26×)** | 3127.4 ms | **2519.4 ms** | **−19.4%** | 1.52× / 1.39× |
+| **webforai** | 228.35 ms | **92.30 ms** | **−59.6% (2.47×)** | 3991.6 ms | **1761.5 ms** | **−55.9%** | **0.58× / 0.61×** |
+
+3-app geomean vs. V8 `--jitless` (non-PGO): **$R_I$ = 0.935× wall** (**0.921× first**, 1.074× warm), JIT speedup **$S_J$ = 2.68×** warm.
+
+### 3. PGO+PGSO native builds (`release-s` 9.15 MB & `release` O3 12.50 MB)
+
+Trained on the fair, non-benchmark corpus (`bench/pgo-training`, JIT + interpreter passes):
+
+| Suite / Workload | `release-s` PGO+PGSO (9.15 MB) | `release` O3 PGO+PGSO (12.50 MB) |
+|---|:---:|:---:|
+| **Cold startup** (`examples/hello.js`, 11 reps) | **9.90 ms** vs. Node 35.69 ms (**3.61×** faster) | — |
+| **`bench/real`** (13 rows, 5 interleaved reps) | **0.552×** Node (**13/13** wins; headline 10 **0.764×**) | **0.494×** Node (**13/13** wins, **2.02×** faster; headline 10 **0.679×**) |
+| **`bench/hostile`** (17 rows, 5 interleaved reps) | **0.627×** Node (**16/17** wins) | **0.594×** Node (**16/17** wins, **1.68×** faster) |
+| **Combined 30 rows** (equal-row geomean) | **0.594×** Node (**29/30** wins) | **0.549×** Node (**29/30** wins, **1.82×** faster) |
+| **`bench/apps` — `linkedom`** (5 reps × 15 iters) | warm 2.66 ms (2.68×), wall **1.129×** Node | warm **2.43 ms** (2.46×), wall **1.045×** Node |
+| **`bench/apps` — `defuddle`** (5 reps × 15 iters) | warm 43.91 ms (2.06×), wall **1.614×** Node | warm **41.89 ms** (**1.967×**), wall **1.523×** Node |
+| **`bench/apps` — `webforai`** (5 reps × 15 iters) | warm 40.45 ms (2.63×), wall **1.797×** Node | warm **37.18 ms** (2.42×), wall **1.634×** Node |
+
+### 4. WebAssembly (`zipp-wasm` — `v0.0.44` vs. `v0.0.43`)
+
+On `crates/zipp-wasm/tests/node/bench.cjs` (Node v24.19.0 / V8 13.6, 40/40 boundary checks passing), `v0.0.44` improves across every `v0.0.43`-tracked workload: `arith-mod` **2.10 ms** vs. 2.34 ms (**−10.3%**), `prop-mono` **2.14 ms** vs. 2.20 ms (**−2.7%**), `alloc-object` **5.58 ms** vs. 5.67 ms (**−1.6%**), `prop-poly` **3.76 ms** vs. 3.79 ms (**−0.8%**), `arith-int` **3.49 ms** vs. 3.51 ms (**−0.6%**); boot compile+instantiate **8.00 ms**, preamble `initScript("")` **1.096 ms**. Shipped Brotli-11 wire sizes: `javascript-lite.wasm.br` **782 KB**, `javascript.wasm.br` **1.26 MB**, `javascript-typescript.wasm.br` **1.34 MB**, `javascript-rust.wasm.br` **1.46 MB**, `javascript-php.wasm.br` **1.58 MB**, `javascript-python-base.wasm.br` **1.85 MB**, `torch-package.wasm.br` **403 KB**, `javascript-python.wasm.br` **2.22 MB**.
+
+---
+
 ## Performance, measured honestly
 
-Start with the recorded native results. These are stamped benchmark captures,
+Start with the recorded canonical four-engine results. These are stamped benchmark captures,
 with the source revisions and raw evidence below; they are not a new measurement
 of every change on `main`. Ratios are **Zipp / competitor**, so **lower is faster**.
 All of them were measured on 24 November 2026 with the **0.0.40** engine (`0cd3eab8`).

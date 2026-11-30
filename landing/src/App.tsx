@@ -20,14 +20,14 @@ const COMMITS_URL = `${GITHUB_URL}/commits/main`
 /** The static documentation pages (rendered from site/content.json), with anchor text that names the destination. */
 const DOC_LINKS = [
   { href: '/javascript-engine/', title: 'JavaScript engine', text: 'What Zipp is, the language it implements, and how to run it.' },
-  { href: '/architecture/', title: 'JavaScript engine architecture', text: 'NaN-boxed values, the explicit-frame register VM, JIT tiers and the nursery GC.' },
+  { href: '/architecture/', title: 'JavaScript engine architecture', text: 'Modular C-ABI v2 plugin VM, NaN-boxed values, Tier O optimizing JIT and nursery GC.' },
   { href: '/test262/', title: 'Test262 conformance', text: '96,564 executions of the pinned corpus, the one expected failure, and the CI gate.' },
-  { href: '/benchmarks/', title: 'Zipp benchmarks', text: 'JIT against JIT, interpreter against interpreter, Python against CPython, with the raw data.' },
+  { href: '/benchmarks/', title: 'Zipp benchmarks', text: 'v0.0.44 real-world apps, 4-way interpreter vs V8 --jitless, PGO+PGSO, and raw data.' },
   { href: '/python/', title: 'Python frontend', text: 'Python 3.13 compiled to the same register bytecode, natively or in the browser.' },
-  { href: '/php/', title: 'PHP 8.x frontend', text: 'PHP 8.x compiled to register bytecode, with Laravel/Slim/CakePHP parity, Worker Mode and WASM.' },
+  { href: '/php/', title: 'PHP 8.x frontend', text: 'PHP 8.x with pure-Rust GD/AES, Laravel/Slim/CakePHP parity, Worker Mode and WASM.' },
   { href: '/rust/', title: 'Rust frontend', text: 'Rust scripts, multi-file Cargo projects, #[test], Axum/SQLx backends and browser WASM.' },
   { href: '/wasm/', title: 'WebAssembly runtime', text: 'The persistent, interpreter-only browser sandbox and every one of its limits.' },
-  { href: '/webgpu/', title: 'GPU compute', text: 'Float32 graphs from Python and JavaScript on WebGPU, WebGL2 or WASM kernels.' },
+  { href: '/webgpu/', title: 'GPU compute', text: 'Float32 graphs on WebGPU, WebGL2, WASM kernels, or native wgpu via zipp_plugin_gpu.' },
   { href: '/embedding/', title: 'Embedding guide', text: 'The Rust embed API, the browser Engine class, and the CLI as a host.' },
   { href: '/sandbox/', title: 'Sandboxing untrusted code', text: 'Three execution profiles, their guarantees, and their non-guarantees.' },
   { href: SANDBOX_PLAYGROUND_URL, title: 'Sandbox playground', text: 'Run JavaScript in a default-deny sandbox, with a switch for every permission and limit.' },
@@ -486,10 +486,10 @@ const controls = [
 ]
 
 const pipeline = [
-  ['01', 'Source', 'JS, TS, Python, PHP, Rust'],
-  ['02', 'Front end', 'One per language'],
-  ['03', 'Bytecode', 'Register-based VM'],
-  ['04', 'Hot loops', 'x86-64 OSR JIT'],
+  ['01', 'Source', 'JS, TS, Python, PHP, Rust, Lua'],
+  ['02', 'Front end', 'Modular C-ABI v2 plugins'],
+  ['03', 'Bytecode', 'Shared ZBC register VM'],
+  ['04', 'Hot code', 'x86-64 Tier O OSR JIT'],
 ]
 
 function ArrowIcon() {
@@ -896,10 +896,10 @@ function App() {
             </h1>
 
             <p className="hero-intro">
-              ZIPP is a portable polyglot runtime: one Rust register-bytecode VM that languages compile to,
+              ZIPP is a portable polyglot runtime: one modular Rust register-bytecode VM that languages compile to,
               so programs share one runtime, one sandbox and one set of embeddings, from the native CLI
-              and Rust to WebAssembly in browsers, Node, Deno and Bun.
-              <strong> JavaScript (ES2025, 99.999% of Test262), TypeScript, Python 3.13 (with torch), PHP 8.x and Rust run on it today.</strong>
+              (with C-ABI v2 dynamic plugins) and Rust to WebAssembly in browsers, Node, Deno and Bun.
+              <strong> JavaScript (ES2025, 99.999% of Test262), TypeScript, Python 3.13 (with torch), PHP 8.x, Rust and Lua 5.4 run on it today.</strong>
               {' '}The VM is built for more: <a href={LANGUAGES_URL} target="_blank" rel="noreferrer">how a language plugs in</a>.
             </p>
 
@@ -1090,7 +1090,7 @@ function App() {
             <p>Build the native CLI with stable Rust, run trusted scripts and modules, then move to the embedding API when your host needs a live VM.</p>
             <div className="quickstart-links">
               <a className="text-link" href={EMBEDDING_URL}>Embedding docs<ArrowIcon /></a>
-              <ExternalLink className="text-link" href={`${GITHUB_URL}/releases/tag/v0.0.40`}>Or download the v0.0.40 CLI</ExternalLink>
+              <ExternalLink className="text-link" href={RELEASE_URL}>Or download the latest CLI</ExternalLink>
               <ExternalLink className="text-link" href={GITHUB_URL}>Browse the source</ExternalLink>
             </div>
           </div>
@@ -1147,7 +1147,7 @@ function App() {
       <footer className="site-footer section-wrap">
         <a className="brand" href="#top" aria-label="Back to top"><Brand /></a>
         <p>
-          Portable polyglot runtime · JS, TS, Python, PHP &amp; Rust · one VM · part of{' '}
+          Portable polyglot runtime · JS, TS, Python, PHP, Rust &amp; Lua · one modular VM · part of{' '}
           <a href={F2I_URL} target="_blank" rel="noreferrer">f2i.com</a>
         </p>
         <div>
