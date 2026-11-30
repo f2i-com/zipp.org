@@ -12832,6 +12832,13 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     fn ready_arrays_take(&mut self) -> Option<u32> {
+        // Mirror `reuse_slot_begin` / `alloc_settled`: a loop that takes empty
+        // arrays from `ready_arrays` and grows each in place to a megabyte
+        // allocates nothing else, so the footprint poll must still observe it
+        // rather than waiting for a 256-slot batch refill.
+        if footprint_bytes() >= self.footprint_gc_at {
+            self.note_footprint_growth();
+        }
         let ra = &mut self.ready_arrays;
         if ra.next == ra.end && !self.ready_arrays_refill() {
             return None;

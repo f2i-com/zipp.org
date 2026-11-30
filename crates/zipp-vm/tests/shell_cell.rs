@@ -81,7 +81,10 @@ const MIXED: &str = r#"
 
     for (let i = 0; i < rounds; i++) {
       let o;
-      switch (i % 5) {
+      // Rotate across size classes in phase bursts so per-class pool buckets
+      // both hit in-place during a burst and steal across classes (mismatch
+      // strip) when the active class switches.
+      switch ((i >> 12) % 5) {
         case 0: o = two(i); break;
         case 1: o = three(i); break;
         case 2: o = five(i); break;

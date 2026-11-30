@@ -1484,7 +1484,10 @@ impl<'p> Vm<'p> {
         if slot != 3 {
             if !self.arr_props.is_empty() && self.arr_props.has(idx) {
                 if let Some(m) = self.arr_props.get(&idx) {
-                    if m.pos("@@iterator").is_some() || (slot == 0 && m.overlays_elements()) {
+                    if m.pos("@@iterator").is_some()
+                        || (closes && m.pos("return").is_some())
+                        || (slot == 0 && m.overlays_elements())
+                    {
                         return false;
                     }
                 }
