@@ -9153,6 +9153,12 @@ impl RegExpAsciiPlan {
             }
             b'u' => {
                 if bytes.get(i + 1) == Some(&b'{') {
+                    // Braced `\u{...}` is a Unicode escape ONLY under `/u`/`/v`;
+                    // in Annex B non-unicode mode `\u` is literal `'u'` followed
+                    // by a `{n}` quantifier (Test262 `unicode-braced.js`).
+                    if !unicode {
+                        return None;
+                    }
                     let mut j = i + 2;
                     let mut cp = 0u32;
                     let mut digits = 0usize;
