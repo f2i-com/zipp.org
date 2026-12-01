@@ -1486,6 +1486,9 @@ pub(crate) struct RegexpLastLazy {
     /// the units -- the same text `exec` matched against, recomputed on the
     /// rare read instead of copied for every match.
     pub ascii: bool,
+    /// True when any capture range (`ranges[1]` or `ranges[4..13]`) may be
+    /// `Some`, so a subsequent zero-capture match knows whether to clear them.
+    pub has_caps: bool,
 }
 
 /// The standard named properties of a pristine RegExp match-result Array.
@@ -1520,6 +1523,8 @@ struct DenseClosureHomes {
     values: Vec<Value>,
     present: Vec<u64>,
     len: usize,
+    fresh_keys: Vec<u32>,
+    fresh_overflow: bool,
 }
 
 impl DenseClosureHomes {
@@ -1579,6 +1584,14 @@ impl DenseClosureHomes {
         } else {
             self.present[word] |= mask;
             self.len += 1;
+            if !self.fresh_overflow {
+                if self.fresh_keys.len() < 4096 {
+                    self.fresh_keys.push(key);
+                } else {
+                    self.fresh_overflow = true;
+                    self.fresh_keys.clear();
+                }
+            }
             None
         };
         self.values[slot] = value;
@@ -1615,13 +1628,15 @@ impl DenseClosureHomes {
                 }
             }
         }
+        self.fresh_keys.clear();
+        self.fresh_overflow = false;
     }
 }
 
 enum ClosureHomeTable {
     Dense(DenseClosureHomes),
     #[cfg(not(target_arch = "wasm32"))]
-    Map(rustc_hash::FxHashMap<u32, Value>),
+    Map(rustc_hash::FxHashMap<u32, Value>, bool),
 }
 
 impl Default for ClosureHomeTable {
@@ -1646,7 +1661,7 @@ impl Default for ClosureHomeTable {
             if dense {
                 Self::Dense(DenseClosureHomes::default())
             } else {
-                Self::Map(rustc_hash::FxHashMap::default())
+                Self::Map(rustc_hash::FxHashMap::default(), false)
             }
         }
     }
@@ -1658,7 +1673,7 @@ impl ClosureHomeTable {
         match self {
             Self::Dense(table) => table.get(key),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Map(table) => table.get(key),
+            Self::Map(table, _) => table.get(key),
         }
     }
 
@@ -1674,16 +1689,20 @@ impl ClosureHomeTable {
         match self {
             Self::Dense(table) => table.insert(key, value),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Map(table) => table.insert(key, value),
+            Self::Map(table, has_young) => {
+                *has_young = true;
+                table.insert(key, value)
+            }
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn remove(&mut self, key: &u32) -> Option<Value> {
         match self {
             Self::Dense(table) => table.remove(key),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Map(table) => table.remove(key),
+            Self::Map(table, _) => table.remove(key),
         }
     }
 
@@ -1698,7 +1717,7 @@ impl ClosureHomeTable {
         match self {
             Self::Dense(table) => table.len(),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Map(table) => table.len(),
+            Self::Map(table, _) => table.len(),
         }
     }
 
@@ -1711,26 +1730,70 @@ impl ClosureHomeTable {
         match self {
             Self::Dense(table) => table.retain(keep),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Map(table) => table.retain(keep),
+            Self::Map(table, has_young) => {
+                table.retain(keep);
+                *has_young = false;
+            }
         }
     }
 
     /// Drop entries whose holder slot was reclaimed by a minor (both `freed`
     /// and `ready`-recycled slots).
     fn prune_freed_both(&mut self, freed: &[u32], ready: &[u32], live_bits: &[bool]) {
-        let scan_cost = match self {
-            Self::Dense(table) => table.retain_scan_cost(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Map(table) => table.capacity(),
-        };
-        if scan_cost <= freed.len() + ready.len() {
-            self.retain(|&key, _| live_bits[key as usize]);
-        } else {
-            for key in freed {
-                self.remove(key);
+        match self {
+            Self::Dense(table) => {
+                if table.len == 0 {
+                    table.fresh_keys.clear();
+                    table.fresh_overflow = false;
+                    return;
+                }
+                let total_dead = freed.len() + ready.len();
+                if !table.fresh_overflow {
+                    if table.fresh_keys.is_empty() {
+                        return;
+                    }
+                    if table.fresh_keys.len() <= total_dead.min(table.retain_scan_cost()) {
+                        let mut fresh = std::mem::take(&mut table.fresh_keys);
+                        for &k in &fresh {
+                            if !live_bits[k as usize] {
+                                table.remove(&k);
+                            }
+                        }
+                        fresh.clear();
+                        table.fresh_keys = fresh;
+                        return;
+                    }
+                }
+                if table.retain_scan_cost() <= total_dead {
+                    table.retain(|&key, _| live_bits[key as usize]);
+                } else {
+                    for key in freed {
+                        table.remove(key);
+                    }
+                    for key in ready {
+                        table.remove(key);
+                    }
+                    table.fresh_keys.clear();
+                    table.fresh_overflow = false;
+                }
             }
-            for key in ready {
-                self.remove(key);
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Map(table, has_young) => {
+                if !*has_young || table.is_empty() {
+                    *has_young = false;
+                    return;
+                }
+                if table.capacity() <= freed.len() + ready.len() {
+                    table.retain(|&key, _| live_bits[key as usize]);
+                } else {
+                    for key in freed {
+                        table.remove(key);
+                    }
+                    for key in ready {
+                        table.remove(key);
+                    }
+                }
+                *has_young = false;
             }
         }
     }
@@ -1742,7 +1805,7 @@ impl ClosureHomeTable {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     fn map_for_test() -> Self {
-        Self::Map(rustc_hash::FxHashMap::default())
+        Self::Map(rustc_hash::FxHashMap::default(), false)
     }
 }
 
@@ -1821,20 +1884,29 @@ impl JitGuardedMap {
         }
     }
 
-    pub(crate) fn insert(&mut self, k: u32, v: u32) -> Option<u32> {
+    pub(crate) fn insert(&mut self, flags: &mut u8, bit: u8, k: u32, v: u32) -> Option<u32> {
         self.nonempty_raw = 1;
+        *flags |= bit;
         self.map.insert(k, v)
     }
 
-    pub(crate) fn remove(&mut self, k: &u32) -> Option<u32> {
+    pub(crate) fn remove(&mut self, flags: &mut u8, bit: u8, k: &u32) -> Option<u32> {
         let out = self.map.remove(k);
-        self.nonempty_raw = u8::from(!self.map.is_empty());
+        let non_empty = !self.map.is_empty();
+        self.nonempty_raw = u8::from(non_empty);
+        if !non_empty {
+            *flags &= !bit;
+        }
         out
     }
 
-    pub(crate) fn retain<F: FnMut(&u32, &mut u32) -> bool>(&mut self, f: F) {
+    pub(crate) fn retain<F: FnMut(&u32, &mut u32) -> bool>(&mut self, flags: &mut u8, bit: u8, f: F) {
         self.map.retain(f);
-        self.nonempty_raw = u8::from(!self.map.is_empty());
+        let non_empty = !self.map.is_empty();
+        self.nonempty_raw = u8::from(non_empty);
+        if !non_empty {
+            *flags &= !bit;
+        }
     }
 }
 
@@ -3090,6 +3162,26 @@ pub struct Vm<'p> {
     /// `emit_mega_set_prop_stub` (0 until `jit_add_memo` is lazily allocated).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) jit_add_memo_raw: usize,
+    /// Polymorphic `(shape, slot)` observations harvested from Tier O cold
+    /// `<stub:mega_prop>` hits, keyed by `(target_func_id, target_ip)` so both
+    /// top-level and inlined `GetPropShape` / `InlineMegaGetProp` sites can
+    /// self-upgrade to `Op::GetPropPoly` on replan.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    opt_poly_obs: rustc_hash::FxHashMap<(u32, u32), Vec<(u32, u32)>>,
+    /// Number of poly-shape replans performed per Tier O caller `func_id` (capped at 2).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    opt_poly_replans: rustc_hash::FxHashMap<u32, u8>,
+    /// Callers that observed at least one new `(shape, slot)` during their current
+    /// poly-harvest budget window and should replan once their budget hits 0.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    opt_poly_harvest_gained: rustc_hash::FxHashSet<u32>,
+    /// Per-`func_id` countdown budget checked inline on Tier O cold `<stub:mega_prop>`
+    /// hits (`0` = skip harvest; `> 0` = call `jit_opt_poly_harvest`).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    opt_harvest_budget: Vec<u32>,
+    /// Raw pointer mirror of `opt_harvest_budget` (`0` until first Tier O compile).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) opt_harvest_budget_raw: usize,
     /// Direct-mapped Symbol-keyed class-instance property-append memo for
     /// `jit_set_index` and interpreter `set_index` (`this[NEXT] = ...` in LinkeDOM).
     sym_add_memo: Vec<SymAddMemoEntry>,
@@ -3180,13 +3272,13 @@ pub struct Vm<'p> {
     /// see [`proxy_regexp::RegexpIterRec`] for the record's fields.
     // W11 (B124): FxHashMap — the fused matchAll step probes this map once
     // per step (600k/run on regex-log-scan); SipHash was ~17ns of that probe.
-    regexp_string_iters: rustc_hash::FxHashMap<u32, proxy_regexp::RegexpIterRec>,
+    regexp_string_iters: crate::slot_table::YoungTrackMap<u32, proxy_regexp::RegexpIterRec>,
     /// Drained matchAll scans for live `ITFB_FUSED` iterators, keyed by the
     /// same iterator heap index as (and pruned alongside) the
     /// `regexp_string_iters` record — see [`proxy_regexp::MatchBatch`].
     /// Integers only: GC never traces it (the paired record roots the
     /// matcher and subject).
-    matchall_batches: rustc_hash::FxHashMap<u32, proxy_regexp::MatchBatch>,
+    matchall_batches: crate::slot_table::YoungTrackMap<u32, proxy_regexp::MatchBatch>,
     /// Allocation scratch for the batch's per-step publish (the capture Vec a
     /// `regress::Match` owns) and per-drain triple storage: taken empty,
     /// returned cleared, so the steady state re-mallocs neither. Plain ranges
@@ -3280,7 +3372,7 @@ pub struct Vm<'p> {
     /// getter / `toString` / re-compile paths check this first so a
     /// lone-surrogate pattern round-trips exactly. Holds no `Value`s (pure
     /// bytes, idx-keyed): GC only needs the sweep-time retain in gc.rs.
-    regexp_exact_source: rustc_hash::FxHashMap<u32, Vec<u8>>,
+    regexp_exact_source: crate::slot_table::YoungTrackMap<u32, Vec<u8>>,
     /// Compiled-pattern cache, keyed by (source text, regress flags, byteopt):
     /// `RegExp.prototype[@@matchAll]` / `@@split` CONSTRUCT a species clone of
     /// the regex per call (per spec), which would re-parse + re-compile the
@@ -3385,7 +3477,7 @@ pub struct Vm<'p> {
     /// rather than the receiver's chain (kind-aware: shadowed/missing
     /// getter/setter errors). NOT a GC root: pruned when the class dies (no
     /// live accessor can then need it).
-    brand_owner: rustc_hash::FxHashMap<u64, u32>,
+    brand_owner: crate::slot_table::YoungTrackMap<u64, u32>,
     /// Remembered answers of `resolve_private_in`, keyed by the innermost
     /// brand of the accessing chain and the private name's id (see
     /// `Vm::resolve_private_memo`). Lazily allocated on first private-member
@@ -3406,19 +3498,23 @@ pub struct Vm<'p> {
     /// object → its class. Consulted (behind `ObjMap::class_proto`) when such a
     /// prototype is mutated; an entry is trusted only while `prototypes` still
     /// pairs the two. Pruned with the other slot-keyed tables.
-    class_proto_owner: rustc_hash::FxHashMap<u32, u32>,
+    class_proto_owner: crate::slot_table::YoungTrackMap<u32, u32>,
     /// Plain objects (typically TypeScript/JS enum tables like `State`) whose
     /// constant integer properties were baked into a Tier-C switch jump table.
     /// Marked with `ObjMap::class_proto` + `pin_mirror_dict` so every mutation
     /// goes through `note_class_proto_mutation`, which steps `Heap::versions[idx]`
     /// to invalidate the switch guard immediately.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    const_watched_objs: rustc_hash::FxHashSet<u32>,
+    const_watched_objs: crate::slot_table::YoungTrackSet,
+    /// Objects that were previously in `const_watched_objs` and later mutated;
+    /// excluded from future `build_const_prop_plan` auto-watching.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    const_watched_invalidated: crate::slot_table::YoungTrackSet,
     /// A built-in constructor object's `name` as created ([[InitialName]]),
     /// captured just before the first redefinition or deletion of its own
     /// `name` so `Function.prototype.toString` keeps rendering a well-formed
     /// NativeFunction. Pruned with the other slot-keyed tables.
-    ctor_initial_name: rustc_hash::FxHashMap<u32, String>,
+    ctor_initial_name: crate::slot_table::YoungTrackMap<u32, String>,
     /// Explicit `[[Prototype]]` recorded for an `Object.create(proto)` object,
     /// keyed by the new object's heap index (read by `Object.getPrototypeOf`).
     proto_of: crate::slot_table::ProtoTable,
@@ -3472,11 +3568,11 @@ pub struct Vm<'p> {
     regexp_result_props: crate::slot_table::SlotTable<RegexpResultProps, true>,
     /// Resizable ArrayBuffers: heap idx → maxByteLength. Presence marks a buffer
     /// as resizable (a side table avoids changing the ArrayBuffer heap variant).
-    ab_max: rustc_hash::FxHashMap<u32, usize>,
+    ab_max: crate::slot_table::YoungTrackMap<u32, usize>,
     /// Length-tracking TypedArrays/DataViews (created on a resizable buffer with
     /// no explicit length): heap idx set. Their effective length follows the
     /// buffer's current byte length.
-    ta_tracking: rustc_hash::FxHashSet<u32>,
+    ta_tracking: crate::slot_table::YoungTrackSet,
     /// Heap indices of async activations (`AsyncState` / `AsyncGenerator`) that
     /// may still be suspended. A suspended activation is referenced only by the
     /// await-reaction it registered — a cycle the program cannot otherwise reach
@@ -3927,7 +4023,7 @@ pub struct Vm<'p> {
     /// value (e.g. a promise-valued last statement) must NOT be adopted
     /// (adoption makes a completed module look suspended and deadlocks its
     /// importers). Entries are removed at settle; pruned on GC sweep.
-    module_body_results: rustc_hash::FxHashSet<u32>,
+    module_body_results: crate::slot_table::YoungTrackSet,
     /// Body promises of modules whose evaluation SUSPENDED (top-level await,
     /// or deps still pending): canonical path → the promise importers settle
     /// from. A LATER import of the same module (its namespace is already
@@ -3992,6 +4088,11 @@ pub struct Vm<'p> {
     /// The `const` subset of eval_lexical_globals: a write to an INITIALIZED
     /// one throws TypeError (the initializing write sees UNINITIALIZED).
     eval_const_globals: rustc_hash::FxHashSet<u32>,
+    /// Private global slots of synchronously-evaluated, eval-free ES module
+    /// `const` declarations whose values are permanently initialized and
+    /// immutable (never overwritten or collected while the VM lives).
+    #[allow(dead_code)]
+    immutable_module_consts: rustc_hash::FxHashSet<u32>,
     /// Realm slots declared var/function by `$262.evalScript` scripts —
     /// HasVarDeclaration for later scripts' lexical-collision checks.
     eval_var_globals: rustc_hash::FxHashSet<u32>,
@@ -4065,7 +4166,7 @@ pub struct Vm<'p> {
     /// SipHash there was a fifth of a module program's run. (A `SlotTable`
     /// here was tried: it made every program 4-6% slower, modules or not,
     /// by moving the `Vm`'s hot fields; this struct's layout is load-bearing.)
-    module_namespaces: rustc_hash::FxHashMap<u32, ExportSlots>,
+    module_namespaces: crate::slot_table::YoungTrackMap<u32, ExportSlots>,
     /// Modules CURRENTLY being linked (cycle detection): resolved path → its OWN
     /// export name→live-slot map (re-exports not yet resolved). Present only during
     /// `import_module`; a re-export back into an in-progress module (a self/mutual
@@ -4612,14 +4713,12 @@ pub struct Vm<'p> {
     pub(crate) arr_proto_iter_slot_ptr: u64,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) arr_proto_iter_ver: u32,
-    /// Snapshot of pristine `%String.prototype%.charCodeAt` slot pointer,
-    /// value bits, and `%String.prototype%` version for inline ASCII `charCodeAt`.
+    /// Snapshot of pristine `%String.prototype%.charCodeAt` slot pointer and
+    /// value bits for inline ASCII `charCodeAt` (guarded by `STR_PROTO_CCA_CLEAN`).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) str_proto_cca_slot_ptr: u64,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) str_proto_cca_fn_bits: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) str_proto_cca_ver: u32,
     /// Ordinary functions whose `prototype` was made non-writable
     /// (`Object.defineProperty(f, "prototype", {writable: false})`,
     /// `Object.freeze(f)`). Each also has a `fn_proto_override` entry (its
@@ -4816,16 +4915,7 @@ pub struct Vm<'p> {
     /// Current native self-recursion depth (guards `jit_self_call`).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     jit_recurse_depth: u32,
-    /// Current nesting of region call helpers (`jit_call_method_ic` /
-    /// `jit_call_ic`): each level nests `run_loop` on the Rust stack, so it is
-    /// capped at `JIT_REGION_CALL_MAX` (past it the call deopts to the
-    /// interpreter's flat frames). Unlike `jit_recurse_depth`, a non-zero value
-    /// does NOT close the JIT gates: nested execution may compile/enter
-    /// functions and regions (the calling region re-derives its movable pinned
-    /// pointers after every call helper).
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    jit_call_depth: u32,
-    /// How deep `jit_call_depth` may go in this VM (`native_call_cap`).
+    /// How deep `jit.hot.call_depth` may go in this VM (`native_call_cap`).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     jit_call_cap: u32,
     /// Exact root identities for the current Tier-C native activation. Every
@@ -4940,7 +5030,7 @@ pub struct Vm<'p> {
     /// Heap slots currently occupied by WeakMap/WeakSet/WeakRef/registry
     /// objects. This is an index only, never a root; the weak phase validates
     /// each slot's current variant and prunes dead/reused entries.
-    weak_containers: rustc_hash::FxHashSet<u32>,
+    weak_containers: crate::slot_table::YoungTrackSet,
     /// WeakMap/WeakSet entries written or updated since the last GC: `(container_idx, pos)`
     /// where `pos == usize::MAX` requests a full scan of that container on the next minor.
     /// Entries untouched since the last GC have OLD keys and OLD values, so minor GC

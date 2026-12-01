@@ -6346,6 +6346,25 @@ impl<'p> Vm<'p> {
     ) -> crate::codegen::OptCallees<'p> {
         let mut opt_callees = crate::codegen::OptCallees::default();
         if self.jit.opt_compiles_now(func_id) {
+            const POLY_HARVEST_BUDGET: u32 = 256;
+            const MAX_POLY_REPLANS: u8 = 1;
+            const POLY_HARVEST_MAX_OPS: usize = 400;
+            let replans = self.opt_poly_replans.get(&func_id).copied().unwrap_or(0);
+            if replans < MAX_POLY_REPLANS
+                && self.func(func_id as usize).code.len() <= POLY_HARVEST_MAX_OPS
+                && !crate::vm::icstats_enabled()
+            {
+                let fi = func_id as usize;
+                if self.opt_harvest_budget.len() <= fi {
+                    self.opt_harvest_budget.resize(fi + 1, 0);
+                    self.opt_harvest_budget_raw = self.opt_harvest_budget.as_ptr() as usize;
+                }
+                self.opt_harvest_budget[fi] = POLY_HARVEST_BUDGET;
+                self.opt_poly_harvest_gained.remove(&func_id);
+                opt_callees.harvest_poly = true;
+            } else if let Some(b) = self.opt_harvest_budget.get_mut(func_id as usize) {
+                *b = 0;
+            }
             opt_callees.const_props = self.build_const_prop_plan(func_id);
             opt_callees.keyed_get = self.build_keyed_get_plan(func_id);
             opt_callees.keyed_set = self.build_keyed_set_plan(func_id);
@@ -6380,6 +6399,12 @@ impl<'p> Vm<'p> {
                             opt_callees.poly.insert(ip, ways);
                         } else if let Some(&(sh, sl)) = ways.first() {
                             prop_shape.entry(ip).or_insert((sh, sl));
+                        } else if self.jit.any_ic_site_for(func_id, ip as u32, |site| {
+                            self.jit_add_ways
+                                .get(site as usize)
+                                .is_some_and(|w| w.after != 0 && w.func == func_id)
+                        }) {
+                            opt_callees.add_sets.insert(ip);
                         }
                     }
                     Instr::LoadClassValue { class_id, .. } => {
@@ -6629,6 +6654,39 @@ impl<'p> Vm<'p> {
                 }
             }
             opt_callees.class_epoch = self.mi_class_epoch;
+        }
+        if !self.immutable_module_consts.is_empty() {
+            let mut record_consts = |code: &[Instr]| {
+                for ins in code {
+                    if let Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } = *ins {
+                        if !opt_callees.const_globals.contains_key(&idx)
+                            && self.immutable_module_consts.contains(&idx)
+                            && self.global_slot_directly_routable(idx)
+                        {
+                            if let Some(v) = self.globals.get(idx as usize).copied() {
+                                if !v.is_uninitialized() {
+                                    let bits = v.bits();
+                                    opt_callees.const_globals.insert(idx, bits);
+                                    if v.is_heap() {
+                                        let fid = match self.heap.get(v.heap_index()) {
+                                            HeapObj::Func(id) => Some(*id),
+                                            HeapObj::Closure { func, .. } => Some(*func),
+                                            _ => None,
+                                        };
+                                        if let Some(fid) = fid.filter(|&id| id < crate::heap::FID_MIRROR_FUNC_MAX) {
+                                            opt_callees.const_global_fids.insert(bits, fid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            record_consts(&self.func(func_id as usize).code);
+            for callee in opt_callees.bodies.values() {
+                record_consts(&callee.proto.code);
+            }
         }
         opt_callees
     }

@@ -1150,6 +1150,7 @@ mod tests {
         assert_eq!(vm.heap.len(), before, "invalid plan ids are pure declines");
 
         vm.gc_stress = true;
+        vm.heap.set_jit_slow_flag(crate::heap::JIT_SLOW_GC_STRESS, true);
         let bits = jit_new_planned_object(vm_ptr, ((func_id as u64) << 32) | plan as u64);
         assert_ne!(bits, crate::codegen::SELF_CALL_DEOPT);
         let object = Value::from_bits(bits);
@@ -1275,6 +1276,7 @@ mod tests {
         }
 
         vm.gc_stress = true;
+        vm.heap.set_jit_slow_flag(crate::heap::JIT_SLOW_GC_STRESS, true);
         for (n, expected) in [
             (-1, "-1"),
             (100, "100"),

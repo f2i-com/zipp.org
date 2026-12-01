@@ -2206,7 +2206,7 @@ impl<'p> Vm<'p> {
                         // A function created under a dynamic EvalScope keeps
                         // resolving its bindings (Dyn global ops consult it).
                         if let Some(sc) = self.ensure_frame_eval_scope(frame_idx) {
-                            self.closure_eval_scope.insert(v.heap_index(), sc);
+                            self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, v.heap_index(), sc);
                         }
                         // A function created by createRealm-child code carries
                         // the child's realm tag (no-op in the main realm).
@@ -4137,6 +4137,7 @@ impl<'p> Vm<'p> {
                 .copied()
                 .unwrap_or(0),
             str_proto_ver,
+            str_proto_setup_clean: self.heap.hot.str_proto_flags & crate::heap::STR_PROTO_SETUP_CLEAN != 0,
             str_proto_slot_ptrs,
             arr_proto_ver,
             arr_proto_slot_ptrs,
@@ -5585,7 +5586,7 @@ impl<'p> Vm<'p> {
         // scope.
         self.inherit_private_brands(callee, v.heap_index(), func_id);
         if let Some(sc) = self.ensure_frame_eval_scope(frame_idx) {
-            self.closure_eval_scope.insert(v.heap_index(), sc);
+            self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, v.heap_index(), sc);
         }
         self.realm_tag_new(v.heap_index());
         v

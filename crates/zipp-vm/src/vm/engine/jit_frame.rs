@@ -32,7 +32,7 @@ impl<'p> Vm<'p> {
                 && !proto.is_generator
                 && (self.is_object_value(recv) || proto.is_strict)
             {
-                self.jit_call_depth += 1;
+                self.jit.hot.call_depth += 1;
                 let res = self.call_compiled_windowed(
                     callee_v,
                     recv,
@@ -43,7 +43,7 @@ impl<'p> Vm<'p> {
                     fid,
                     closure,
                 );
-                self.jit_call_depth -= 1;
+                self.jit.hot.call_depth -= 1;
                 if let Some(res) = res {
                     return match res {
                         Ok(v) => v.bits(),
@@ -103,13 +103,13 @@ impl<'p> Vm<'p> {
             };
         }
         let stop = self.frames.len() - 1;
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let native = self.jit_frame_run_native(fid, stop);
         let r = match native {
             Some(r) => r,
             None => self.run_loop(stop),
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(_) => {

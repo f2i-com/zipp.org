@@ -707,11 +707,6 @@ impl<'s> Session<'s> {
     }
 }
 
-/// Direct zero-capture fused native scan without constructing a `BacktrackExecutor`.
-pub(crate) fn run_scan_first(code: &JitCode, bytes: &[u8], start: usize) -> ScanOutcome {
-    with_session(code, bytes, |sess| sess.scan_first(start, |_, _, _| {}))
-}
-
 // ---------------------------------------------------------------------------
 // Compile-time planning: classify the insn stream, or decline.
 // ---------------------------------------------------------------------------

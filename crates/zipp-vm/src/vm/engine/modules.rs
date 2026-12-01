@@ -918,6 +918,42 @@ impl<'p> Vm<'p> {
         let star_reexports = prog.module_star_reexports.clone();
         let ns_reexports = prog.module_ns_reexports.clone();
         let imports = prog.module_imports.clone();
+        // Own declared top-level bindings (`const`/`let`/`var`/`function`/`class`)
+        // in an eval-free ES module whose slots are never targeted by any inner
+        // function's global store become permanently immutable once the module
+        // body fulfills synchronously (every ES module compiles `functions[0]` as
+        // async for top-level await support, so fulfillment is checked after exec).
+        let owned_const_cslots: Vec<u32> = if !prog.module_decl_globals.is_empty()
+            && !prog.functions.is_empty()
+            && !prog.functions.iter().any(|f| !f.eval_sites.is_empty())
+        {
+            let mut excluded: rustc_hash::FxHashSet<u32> = imports
+                .iter()
+                .map(|e| e.local_slot)
+                .collect();
+            for f in prog.functions.iter().skip(1) {
+                for ins in &f.code {
+                    match *ins {
+                        crate::bytecode::Instr::StoreGlobal { idx, .. }
+                        | crate::bytecode::Instr::StoreGlobalStrict { idx, .. }
+                        | crate::bytecode::Instr::StoreGlobalResolved { idx, .. }
+                        | crate::bytecode::Instr::StoreGlobalDyn { idx, .. }
+                        | crate::bytecode::Instr::EvalScopeSet { idx, .. }
+                        | crate::bytecode::Instr::FuseIntBitwiseStoreGlobal { idx, .. } => {
+                            excluded.insert(idx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            prog.module_decl_globals
+                .iter()
+                .copied()
+                .filter(|c| !excluded.contains(c))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let dir = path.parent().map(|p| p.to_path_buf());
         // STATIC imports resolve BEFORE this module's body prepares/runs
         // (dependencies instantiate + evaluate first, per the link order):
@@ -1582,7 +1618,20 @@ impl<'p> Vm<'p> {
                                 }
                                 Ok((full2, ambiguous))
                             }
-                            _ => Ok((full2, ambiguous)),
+                            Some((crate::heap::PromiseState::Fulfilled, _)) | None => {
+                                for cslot in &owned_const_cslots {
+                                    if let Some(&rs) = gmap.get(*cslot as usize) {
+                                        if self
+                                            .globals
+                                            .get(rs as usize)
+                                            .is_some_and(|v| !v.is_uninitialized())
+                                        {
+                                            self.immutable_module_consts.insert(rs);
+                                        }
+                                    }
+                                }
+                                Ok((full2, ambiguous))
+                            }
                         }
                     }
                     Err(e) => Err(e),
@@ -1883,6 +1932,8 @@ impl<'p> Vm<'p> {
         self.deferred_ns_state
             .insert(idx, (path, mtype.map(str::to_string)));
         self.deferred_ns_nonempty = 1;
+        self.heap
+            .set_jit_slow_flag(crate::heap::JIT_SLOW_DEFERRED_NS, true);
         Ok(Value::heap(idx))
     }
 
@@ -1919,6 +1970,10 @@ impl<'p> Vm<'p> {
     pub(crate) fn defer_ns_adopt(&mut self, idx: u32, real: Value) {
         self.deferred_ns_state.remove(&idx);
         self.deferred_ns_nonempty = (!self.deferred_ns_state.is_empty()) as u8;
+        self.heap.set_jit_slow_flag(
+            crate::heap::JIT_SLOW_DEFERRED_NS,
+            self.deferred_ns_nonempty != 0,
+        );
         if real.is_heap() {
             let rid = real.heap_index();
             if let Some(map) = self.module_namespaces.get(&rid).cloned() {

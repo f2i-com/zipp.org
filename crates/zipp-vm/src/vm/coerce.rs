@@ -2848,7 +2848,7 @@ impl<'p> Vm<'p> {
                 }
             };
             if not_htmldda {
-                if self.heap.has_non_interned_falsy == 0 && idx != crate::heap::INTERN_EMPTY {
+                if self.heap.hot.has_non_interned_falsy == 0 && idx != crate::heap::INTERN_EMPTY {
                     return true;
                 }
                 let mir = self.heap.hot_mirror_of(idx);

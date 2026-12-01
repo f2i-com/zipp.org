@@ -2503,11 +2503,11 @@ impl<'p> Vm<'p> {
                         if nid == STR_MEMO_CHAR_CODE_AT && self.realm_global_objs.is_empty() {
                             if let HeapObj::Object(map) = self.heap.get(proto) {
                                 // SAFETY: slot was just verified within `map` and is
-                                // guarded by `str_proto_cca_ver == versions[str_proto]`.
+                                // guarded by `HeapHot::str_proto_flags & STR_PROTO_CCA_CLEAN`.
                                 self.str_proto_cca_slot_ptr =
                                     unsafe { map.vals_ptr_raw().add(slot as usize) as u64 };
                                 self.str_proto_cca_fn_bits = expected_bits;
-                                self.str_proto_cca_ver = self.heap.version_of(proto);
+                                self.heap.hot.str_proto_flags |= crate::heap::STR_PROTO_CCA_CLEAN;
                             }
                         }
                     }
@@ -2572,59 +2572,76 @@ impl<'p> Vm<'p> {
         name: &str,
         kind: u8,
     ) -> bool {
-        if self.realm_global_objs.nonempty_raw == 0 && self.proto_of.raw_bits(idx) == 0 {
-            #[cfg(feature = "jit")]
-            let kind_and_no_own_ok = {
-                let fid = self.heap.hot_mirror_of(idx).fid;
-                (kind == 4 && fid == crate::heap::FID_MIRROR_MAP)
-                    || (kind == 3 && fid == crate::heap::FID_MIRROR_SET)
-            };
-            #[cfg(not(feature = "jit"))]
-            let kind_and_no_own_ok = false;
-            let mproto = if kind_and_no_own_ok {
-                if kind == 4 {
-                    self.map_proto
-                } else {
-                    self.set_proto
-                }
-            } else if self.arr_props.is_empty() || !self.arr_props.has(idx) {
-                match (self.heap.get(idx), kind) {
-                    (HeapObj::Map { .. }, 4) => self.map_proto,
-                    (HeapObj::Set(_), 3) => self.set_proto,
-                    _ => return false,
-                }
+        if self.realm_global_objs.nonempty_raw == 0 {
+            let mproto_expected = if kind == 4 {
+                self.map_proto
             } else {
-                0
+                self.set_proto
             };
-            if mproto != 0 {
-                if let Some((ver, pslot, fn_bits)) =
-                    self.coll_intrinsic_memo[(kind == 4) as usize][nid]
-                {
-                    if self.heap.version_of(mproto) == ver {
-                        if let HeapObj::Object(map) = self.heap.get(mproto) {
-                            if map.val_get_ref(pslot as usize).map(|v| v.bits()) == Some(fn_bits) {
-                                return true;
+            let proto_bits = self.proto_of.raw_bits(idx);
+            if proto_bits == 0 {
+                #[cfg(feature = "jit")]
+                let kind_and_no_own_ok = {
+                    let fid = self.heap.hot_mirror_of(idx).fid;
+                    (kind == 4 && fid == crate::heap::FID_MIRROR_MAP)
+                        || (kind == 3 && fid == crate::heap::FID_MIRROR_SET)
+                };
+                #[cfg(not(feature = "jit"))]
+                let kind_and_no_own_ok = false;
+                let mproto = if kind_and_no_own_ok {
+                    mproto_expected
+                } else if self.arr_props.is_empty() || !self.arr_props.has(idx) {
+                    match (self.heap.get(idx), kind) {
+                        (HeapObj::Map { .. }, 4) => self.map_proto,
+                        (HeapObj::Set(_), 3) => self.set_proto,
+                        _ => return false,
+                    }
+                } else {
+                    0
+                };
+                if mproto != 0 {
+                    if let Some((ver, pslot, fn_bits)) =
+                        self.coll_intrinsic_memo[(kind == 4) as usize][nid]
+                    {
+                        if self.heap.version_of(mproto) == ver {
+                            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+                            {
+                                let mir = self.heap.hot_mirror_of(mproto);
+                                if mir.shape != crate::shape::DICT && mir.vals != 0 {
+                                    // SAFETY: `mproto`'s version matches `ver`, so its settled
+                                    // `ObjMap` values slice has `pslot < len` and is live at `mir.vals`.
+                                    let got = unsafe {
+                                        (*(mir.vals as *const Value).add(pslot as usize)).bits()
+                                    };
+                                    if got == fn_bits {
+                                        return true;
+                                    }
+                                }
+                            }
+                            if let HeapObj::Object(map) = self.heap.get(mproto) {
+                                if map.val_get_ref(pslot as usize).map(|v| v.bits()) == Some(fn_bits) {
+                                    return true;
+                                }
                             }
                         }
                     }
                 }
-            }
-        } else if crate::vm::coll_proof_cache_enabled() && self.realm_global_objs.is_empty() {
-            let cslot = ((idx as usize).wrapping_mul(31) ^ nid) & (COLL_PROOF_SLOTS - 1);
-            let (ci, cv, cn, ck) = self.coll_proof_cache[cslot];
-            if ci == idx && cv == self.heap.version_of(idx) && cn == nid as u8 && ck == kind {
-                let mproto = if kind == 4 {
-                    self.map_proto
-                } else {
-                    self.set_proto
-                };
-                if let Some((ver, pslot, fn_bits)) =
-                    self.coll_intrinsic_memo[(kind == 4) as usize][nid]
-                {
-                    if self.heap.version_of(mproto) == ver {
-                        if let HeapObj::Object(map) = self.heap.get(mproto) {
-                            if map.val_get_ref(pslot as usize).map(|v| v.bits()) == Some(fn_bits) {
-                                return true;
+            } else if mproto_expected == 0 || proto_bits != Value::heap(mproto_expected).bits() {
+                // Subclass or custom prototype (e.g. `DOMTokenList extends Set`):
+                // `collection_method_is_intrinsic_slow` always rejects `actual != Value::heap(proto)`.
+                return false;
+            } else if crate::vm::coll_proof_cache_enabled() {
+                let cslot = ((idx as usize).wrapping_mul(31) ^ nid) & (COLL_PROOF_SLOTS - 1);
+                let (ci, cv, cn, ck) = self.coll_proof_cache[cslot];
+                if ci == idx && cv == self.heap.version_of(idx) && cn == nid as u8 && ck == kind {
+                    if let Some((ver, pslot, fn_bits)) =
+                        self.coll_intrinsic_memo[(kind == 4) as usize][nid]
+                    {
+                        if self.heap.version_of(mproto_expected) == ver {
+                            if let HeapObj::Object(map) = self.heap.get(mproto_expected) {
+                                if map.val_get_ref(pslot as usize).map(|v| v.bits()) == Some(fn_bits) {
+                                    return true;
+                                }
                             }
                         }
                     }

@@ -1872,7 +1872,7 @@ fn emit_gbdt_tree_loop_prefix(
     let tree_loop = ops.new_dynamic_label();
     let node_loop = ops.new_dynamic_label();
     let take_left = ops.new_dynamic_label();
-    let node_step_done = ops.new_dynamic_label();
+    let leaf_read = ops.new_dynamic_label();
     let sum_ok = ops.new_dynamic_label();
 
     // 1. Empty-trip check: if !(tree < trees) (including NaN), exit directly.
@@ -1901,20 +1901,23 @@ fn emit_gbdt_tree_loop_prefix(
             dynasm!(ops ; mov DWORD [rsp + slot], eax);
         }
     };
-    // Stack scratch `[rsp+0..32]`:
+    // Stack scratch `[rsp+0..24]` (Win64 shadow area):
     //   [rsp+0..4]   = tree (u32)
     //   [rsp+4..8]   = internal (u32)
     //   [rsp+8..12]  = row (u32)
     //   [rsp+12..16] = trees (u32)
-    //   [rsp+16..24] = split_cur = split_ptr + offset * 8 (u64)
-    //   [rsp+24..32] = thr_cur   = thr_ptr   + offset * 8 (u64)
+    //   [rsp+16..20] = leaf_count (u32)
     emit_u30_check(ops, m.tree, tree_h, 0);
     emit_u30_check(ops, m.internal, internal_h, 4);
     emit_u30_check(ops, m.row, row_h, 8);
     emit_u30_check(ops, m.trees, trees_h, 12);
-    emit_u30_check(ops, m.leaf_count, leaf_count_h, -1);
-    // 2. Hoisted bounds & overflow checks:
-    //    internal >= 1, trees * internal <= split_len & thr_len & 2^30-1.
+    emit_u30_check(ops, m.leaf_count, leaf_count_h, 16);
+    // 2. Hoisted bounds & overflow checks (before pushing r8..r15 so `fallback` needs no pops):
+    //    - internal >= 1, trees * internal <= split_len & thr_len & 2^30-1
+    //    - row <= feat_len (so `feat_rem = feat_len - row` is exact unsigned)
+    //    - internal < leaf_count && trees * leaf_count <= leaves_len
+    //      (binary tree exit satisfies `0 <= node - internal <= internal < leaf_count`,
+    //       proving every `leaves[tree * leaf_count + node - internal]` in bounds!)
     dynasm!(ops
         ; mov eax, DWORD [rsp + 4]        // internal
         ; test eax, eax
@@ -1928,26 +1931,68 @@ fn emit_gbdt_tree_loop_prefix(
         ; ja => fallback
         ; cmp rax, [rsp + thr_off + 16]
         ; ja => fallback
-        // Pre-advance split_cur and thr_cur by initial `offset = tree * internal`.
-        ; mov eax, DWORD [rsp + 0]
-        ; mov ecx, DWORD [rsp + 4]
-        ; imul rax, rcx
-        ; shl rax, 3
-        ; mov rdx, [rsp + split_off + 8]
-        ; add rdx, rax
-        ; mov [rsp + 16], rdx
-        ; mov rdx, [rsp + thr_off + 8]
-        ; add rdx, rax
-        ; mov [rsp + 24], rdx
+        ; mov eax, DWORD [rsp + 8]        // row
+        ; cmp rax, [rsp + feat_off + 16]
+        ; ja => fallback
+        ; mov eax, DWORD [rsp + 16]       // leaf_count
+        ; cmp eax, DWORD [rsp + 4]        // require leaf_count > internal
+        ; jbe => fallback
+        ; imul rax, rcx                   // trees * leaf_count
+        ; cmp rax, [rsp + leaves_off + 16]
+        ; ja => fallback
+        // Save r8..r15 (8 × 8B = 64B, preserving 16B stack alignment) and keep
+        // all 8 loop invariants in GPRs (zero stack loads inside node_loop/tree_loop):
+        //   r8  = feat_row_ptr = feat_ptr + row * elem_size
+        //   r9  = split_cur    = split_ptr + tree * internal * 8
+        //   r10 = thr_cur      = thr_ptr   + tree * internal * 8
+        //   r11 = feat_rem     = feat_len - row
+        //   r12 = internal     (u64)
+        //   r13 = leaves_cur   = leaves_ptr + tree * leaf_count * 8
+        //   r14 = trees_rem    = trees - tree (u32 countdown >= 1)
+        //   r15 = leaf_stride  = leaf_count * 8 (u64)
+        ; push r8
+        ; push r9
+        ; push r10
+        ; push r11
+        ; push r12
+        ; push r13
+        ; push r14
+        ; push r15
+        ; mov r12d, DWORD [rsp + 4 + 64]  // internal (zero-extended)
+        ; mov eax, DWORD [rsp + 0 + 64]   // tree
+        ; mov r14d, DWORD [rsp + 12 + 64] // trees
+        ; sub r14d, eax                   // trees_rem = trees - tree >= 1
+        ; mov rcx, rax
+        ; imul rcx, r12
+        ; shl rcx, 3                      // tree * internal * 8
+        ; mov r9, [rsp + split_off + 8 + 64]
+        ; add r9, rcx
+        ; mov r10, [rsp + thr_off + 8 + 64]
+        ; add r10, rcx
+        ; mov r15d, DWORD [rsp + 16 + 64] // leaf_count (zero-extended)
+        ; mov rcx, rax
+        ; imul rcx, r15
+        ; shl rcx, 3                      // tree * leaf_count * 8
+        ; mov r13, [rsp + leaves_off + 8 + 64]
+        ; add r13, rcx
+        ; shl r15, 3                      // leaf_stride = leaf_count * 8
+        ; mov edx, DWORD [rsp + 8 + 64]   // row (zero-extended)
+        ; mov r11, [rsp + feat_off + 16 + 64]
+        ; sub r11, rdx                    // feat_rem = feat_len - row
+        ; mov r8, [rsp + feat_off + 8 + 64]
     );
-    // 3. Outer tree loop: `for (tree; tree < trees; tree++)`.
+    if m.feat_kind == 7 {
+        dynasm!(ops ; lea r8, [r8 + rdx * 4]);
+    } else {
+        dynasm!(ops ; lea r8, [r8 + rdx * 8]);
+    }
+    // 3. Outer tree loop: `for (trees_rem; trees_rem > 0; trees_rem--)`.
     dynasm!(ops
         ; => tree_loop
         ; xor eax, eax                    // node = 0
         ; => node_loop
-        // Load splitFeatures[offset + node] directly via pre-advanced `split_cur`.
-        ; mov rdx, [rsp + 16]
-        ; mov rcx, [rdx + rax * 8]
+        // Load splitFeatures[offset + node] directly via `r9` (`split_cur`).
+        ; mov rcx, [r9 + rax * 8]
         ; mov rdx, rcx
         ; shr rdx, 48
         ; cmp edx, INT_TAG_HI as i32
@@ -1955,25 +2000,21 @@ fn emit_gbdt_tree_loop_prefix(
         ; movsxd rcx, ecx                 // feature = i32 (sign-extended)
         ; test ecx, ecx
         ; js => take_left
-        // feature >= 0: load features[row + feature] into xmm0.
-        ; mov edx, DWORD [rsp + 8]        // row
-        ; add rcx, rdx                    // row + feature
-        ; cmp rcx, [rsp + feat_off + 16]
+        // feature >= 0: load features[row + feature] via `r8` (`feat_row_ptr`) & `r11` (`feat_rem`).
+        ; cmp rcx, r11
         ; jae => mid_fallback
-        ; mov rdx, [rsp + feat_off + 8]
     );
     if m.feat_kind == 7 {
         dynasm!(ops
-            ; movss xmm0, [rdx + rcx * 4]
+            ; movss xmm0, [r8 + rcx * 4]
             ; cvtss2sd xmm0, xmm0
         );
     } else {
-        dynasm!(ops ; movsd xmm0, [rdx + rcx * 8]);
+        dynasm!(ops ; movsd xmm0, [r8 + rcx * 8]);
     }
-    // Load thresholds[offset + node] directly via pre-advanced `thr_cur` into xmm1.
+    // Load thresholds[offset + node] directly via `r10` (`thr_cur`) into xmm1.
     dynasm!(ops
-        ; mov rdx, [rsp + 24]
-        ; mov rcx, [rdx + rax * 8]
+        ; mov rcx, [r10 + rax * 8]
         ; mov rdx, rcx
         ; shr rdx, 48
         ; cmp edx, INT_TAG_HI as i32
@@ -1992,38 +2033,36 @@ fn emit_gbdt_tree_loop_prefix(
         ; movzx ecx, cl
         ; lea rax, [rax + rax + 1]
         ; add rax, rcx
-        ; jmp => node_step_done
+        ; cmp rax, r12
+        ; jb => node_loop
+        ; jmp => leaf_read
         ; => take_left
         ; lea rax, [rax + rax + 1]
-        ; => node_step_done
-        ; mov ecx, DWORD [rsp + 4]        // internal
-        ; cmp rax, rcx
+        ; cmp rax, r12
         ; jb => node_loop
-        // 4. Leaf read: leaves[tree * leafCount + node - internal].
-        ; mov edx, DWORD [rsp + 0]        // tree
-        ; cvttsd2si rcx, Rx(leaf_count_h) // leafCount (validated u30 in prologue)
-        ; imul rdx, rcx
-        ; add rdx, rax                    // tree * leafCount + node
-        ; mov ecx, DWORD [rsp + 4]        // internal
-        ; sub rdx, rcx                    // leaf_idx
-        ; cmp rdx, [rsp + leaves_off + 16]
-        ; jae => mid_fallback
-        ; mov rcx, [rsp + leaves_off + 8]
-        ; mov rax, [rcx + rdx * 8]
+        // 4. Leaf read: leaves[tree * leafCount + (node - internal)] (bounds hoisted in prologue).
+        ; => leaf_read
+        ; sub rax, r12
+        ; mov rax, [r13 + rax * 8]
     );
     emit_box_to_home(ops, 0, mid_fallback);
     dynasm!(ops
         ; addsd Rx(sum_h), xmm0
-        // Advance split_cur & thr_cur by `internal * 8`, and `tree += 1`.
-        ; mov ecx, DWORD [rsp + 4]        // internal
-        ; shl rcx, 3
-        ; add [rsp + 16], rcx
-        ; add [rsp + 24], rcx
-        ; mov eax, DWORD [rsp + 0]
-        ; inc eax
-        ; mov DWORD [rsp + 0], eax
-        ; cmp eax, DWORD [rsp + 12]       // trees
-        ; jb => tree_loop
+        // Advance split_cur, thr_cur, leaves_cur and decrement trees_rem.
+        ; lea rcx, [r12 * 8]
+        ; add r9, rcx
+        ; add r10, rcx
+        ; add r13, r15
+        ; dec r14d
+        ; jnz => tree_loop
+        ; pop r15
+        ; pop r14
+        ; pop r13
+        ; pop r12
+        ; pop r11
+        ; pop r10
+        ; pop r9
+        ; pop r8
         // Canonicalize sum once if any leaf produced NaN.
         ; ucomisd Rx(sum_h), Rx(sum_h)
         ; jnp => sum_ok
@@ -2033,7 +2072,17 @@ fn emit_gbdt_tree_loop_prefix(
         ; movaps Rx(tree_h), Rx(trees_h)
         ; jmp => after_loop
         ; => mid_fallback
-        ; mov eax, DWORD [rsp + 0]
+        // Recover exact current tree = trees - trees_rem before restoring r8..r15.
+        ; mov eax, DWORD [rsp + 12 + 64]
+        ; sub eax, r14d
+        ; pop r15
+        ; pop r14
+        ; pop r13
+        ; pop r12
+        ; pop r11
+        ; pop r10
+        ; pop r9
+        ; pop r8
         ; cvtsi2sd Rx(tree_h), rax
         ; => fallback
     );

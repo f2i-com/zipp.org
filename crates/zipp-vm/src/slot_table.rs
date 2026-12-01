@@ -955,15 +955,219 @@ impl ProtoTable {
                 return;
             }
         }
-        for &i in freed {
+        const PREFETCH_AHEAD: usize = 16;
+        let vlen = self.vals.len();
+        let vptr = self.vals.as_ptr();
+        for (j, &i) in freed.iter().enumerate() {
+            if j + PREFETCH_AHEAD < freed.len() {
+                let a = freed[j + PREFETCH_AHEAD] as usize;
+                if a < vlen {
+                    crate::heap::prefetch_line(vptr.wrapping_add(a));
+                }
+            }
             self.forget(i);
         }
-        for &i in ready {
+        for (j, &i) in ready.iter().enumerate() {
+            if j + PREFETCH_AHEAD < ready.len() {
+                let a = ready[j + PREFETCH_AHEAD] as usize;
+                if a < vlen {
+                    crate::heap::prefetch_line(vptr.wrapping_add(a));
+                }
+            }
             self.forget(i);
         }
         self.fresh_keys.clear();
         self.fresh_keys_overflow = false;
         self.rust_count = self.count;
+    }
+}
+
+/// Thin wrapper around `FxHashMap<K, V>` that tracks whether any insertion
+/// happened since the last GC prune (`has_young`). When `!has_young`, every
+/// key/value in the map survived at least one collection and is old, so a
+/// minor GC skips scanning the table in O(1).
+pub(crate) struct YoungTrackMap<K, V> {
+    map: rustc_hash::FxHashMap<K, V>,
+    has_young: bool,
+}
+
+impl<K, V> Default for YoungTrackMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: rustc_hash::FxHashMap::default(),
+            has_young: false,
+        }
+    }
+}
+
+impl<K, V> std::ops::Deref for YoungTrackMap<K, V> {
+    type Target = rustc_hash::FxHashMap<K, V>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> YoungTrackMap<K, V> {
+    #[inline]
+    pub(crate) fn insert(&mut self, k: K, v: V) -> Option<V> {
+        self.has_young = true;
+        self.map.insert(k, v)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn entry(&mut self, k: K) -> std::collections::hash_map::Entry<'_, K, V> {
+        self.has_young = true;
+        self.map.entry(k)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+        self.map.get_mut(k)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn remove(&mut self, k: &K) -> Option<V> {
+        self.map.remove(k)
+    }
+
+    #[inline]
+    pub(crate) fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F) {
+        self.map.retain(f);
+        self.has_young = false;
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn has_young(&self) -> bool {
+        self.has_young
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn clear_young(&mut self) {
+        self.has_young = false;
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.has_young = false;
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a YoungTrackMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl<V> YoungTrackMap<u32, V> {
+    #[inline(never)]
+    pub(crate) fn prune_freed_slices(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
+        if !self.has_young || self.map.is_empty() {
+            self.has_young = false;
+            return;
+        }
+        if self.map.capacity() <= freed.len() + ready.len() {
+            self.map.retain(|&k, _| live[k as usize]);
+        } else {
+            for i in freed {
+                self.map.remove(i);
+            }
+            for i in ready {
+                self.map.remove(i);
+            }
+        }
+        self.has_young = false;
+    }
+}
+
+/// Thin wrapper around `FxHashSet<u32>` with `has_young` epoch tracking so
+/// minor GC skips untouched startup sets in O(1).
+#[derive(Default)]
+pub(crate) struct YoungTrackSet {
+    set: rustc_hash::FxHashSet<u32>,
+    has_young: bool,
+}
+
+impl std::ops::Deref for YoungTrackSet {
+    type Target = rustc_hash::FxHashSet<u32>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.set
+    }
+}
+
+impl<'a> IntoIterator for &'a YoungTrackSet {
+    type Item = &'a u32;
+    type IntoIter = std::collections::hash_set::Iter<'a, u32>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.set.iter()
+    }
+}
+
+impl YoungTrackSet {
+    #[inline]
+    pub(crate) fn insert(&mut self, k: u32) -> bool {
+        self.has_young = true;
+        self.set.insert(k)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn remove(&mut self, k: &u32) -> bool {
+        self.set.remove(k)
+    }
+
+    #[inline]
+    pub(crate) fn retain<F: FnMut(&u32) -> bool>(&mut self, f: F) {
+        self.set.retain(f);
+        self.has_young = false;
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn has_young(&self) -> bool {
+        self.has_young
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        self.set.clear();
+        self.has_young = false;
+    }
+
+    #[inline(never)]
+    pub(crate) fn prune_freed_slices(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
+        if !self.has_young || self.set.is_empty() {
+            self.has_young = false;
+            return;
+        }
+        if self.set.capacity() <= freed.len() + ready.len() {
+            self.set.retain(|&k| live[k as usize]);
+        } else {
+            for i in freed {
+                self.set.remove(i);
+            }
+            for i in ready {
+                self.set.remove(i);
+            }
+        }
+        self.has_young = false;
     }
 }
 

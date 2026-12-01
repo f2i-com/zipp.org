@@ -852,12 +852,17 @@ impl<'p> Vm<'p> {
             {
                 continue;
             }
+            let key_immutable = matches!(
+                self.heap.get(site.key_idx),
+                HeapObj::Symbol { .. } | HeapObj::Str(_)
+            );
             out.insert(
                 ip,
                 crate::codegen::KeyedGetPlan {
                     key_bits: site.key_bits,
                     key_idx: site.key_idx,
                     key_ver: site.key_ver,
+                    key_immutable,
                     ways: site.ways[..site.n as usize].to_vec(),
                 },
             );
@@ -965,12 +970,17 @@ impl<'p> Vm<'p> {
             {
                 continue;
             }
+            let key_immutable = matches!(
+                self.heap.get(site.key_idx),
+                HeapObj::Symbol { .. } | HeapObj::Str(_)
+            );
             out.insert(
                 ip,
                 crate::codegen::KeyedGetPlan {
                     key_bits: site.key_bits,
                     key_idx: site.key_idx,
                     key_ver: site.key_ver,
+                    key_immutable,
                     ways: site.ways[..site.n as usize].to_vec(),
                 },
             );

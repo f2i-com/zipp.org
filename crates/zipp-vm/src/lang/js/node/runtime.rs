@@ -322,6 +322,7 @@ impl<'p> Vm<'p> {
             ("inspect", NODE_HOST_INSPECT),
             ("readStdin", NODE_HOST_READ_STDIN),
             ("timer", NODE_HOST_TIMER),
+            ("cloneFast", NODE_HOST_CLONE_FAST),
         ] {
             let f = Value::heap(self.heap.alloc(HeapObj::Native(id)));
             m.define(name, f, attr);
@@ -612,8 +613,192 @@ impl<'p> Vm<'p> {
                 let line = self.inspect_line(1, |_| v);
                 self.alloc_str(line)
             }
+            NODE_HOST_CLONE_FAST => {
+                // Fast native Rust path for `structuredClone(value)` over plain
+                // objects, dense arrays, dates, and primitives (including cycles).
+                // Returns `fallback` (`arg(1)`) on any exotic/accessor/symbol/error
+                // value so `clone.js` handles spec-exact fallbacks and DataCloneError.
+                self.node_structured_clone_fast(arg(0), arg(1))
+            }
             _ => Value::UNDEFINED,
         })
+    }
+
+    /// Native Rust fast path for `structuredClone(value)` (no `options` / transfer
+    /// list). Clones plain objects (preserving `StaticKeyPlan` & shape via
+    /// `ready_take`/`ValSlab`), dense arrays, dates, strings, bigints, and
+    /// primitives with cycle preservation; returns `fallback` on anything else.
+    fn node_structured_clone_fast(&mut self, val: Value, fallback: Value) -> Value {
+        if !val.is_heap() {
+            return val;
+        }
+        if self.obj_proto == 0
+            || self.arr_proto == 0
+            || self.obj_proto_setup_ver == u32::MAX
+            || self.heap.version_of(self.obj_proto) != self.obj_proto_setup_ver
+            || !self.realm_global_objs.is_empty()
+            || !self.obj_realm.is_empty()
+            || self.heap.is_pretenuring()
+            || self.heap.payload_accounting_enabled()
+        {
+            return fallback;
+        }
+        // Ensure `Array.prototype` has no custom `@@toStringTag` override.
+        if let HeapObj::Object(m) = self.heap.get(self.arr_proto) {
+            if m.pos("@@toStringTag").is_some() {
+                return fallback;
+            }
+        }
+        let _gc = self.gc_lock_guard();
+        let mut seen: rustc_hash::FxHashMap<u32, Value> = rustc_hash::FxHashMap::default();
+        self.node_clone_fast_rec(val, &mut seen, 0)
+            .unwrap_or(fallback)
+    }
+
+    fn node_clone_fast_rec(
+        &mut self,
+        v: Value,
+        seen: &mut rustc_hash::FxHashMap<u32, Value>,
+        depth: u32,
+    ) -> Option<Value> {
+        if !v.is_heap() {
+            return Some(v);
+        }
+        if depth > 256 {
+            return None;
+        }
+        let idx = v.heap_index();
+        match self.heap.get(idx) {
+            HeapObj::Str(_) | HeapObj::Cons { .. } | HeapObj::BigInt(_) => return Some(v),
+            _ => {}
+        }
+        if let Some(&prev) = seen.get(&idx) {
+            return Some(prev);
+        }
+        if idx == self.obj_proto || idx == self.global_this || idx == self.arr_proto {
+            return None;
+        }
+        if self.proto_of.raw_bits(idx) != 0 {
+            return None;
+        }
+        match self.heap.get(idx) {
+            HeapObj::Date(ms) => {
+                if !self.arr_props.is_empty() && self.arr_props.has(idx) {
+                    return None;
+                }
+                let ms = *ms;
+                let dst = Value::heap(self.heap.alloc(HeapObj::Date(ms)));
+                seen.insert(idx, dst);
+                Some(dst)
+            }
+            HeapObj::Array(items) => {
+                if (!self.arr_props.is_empty() && self.arr_props.has(idx))
+                    || (!self.arguments_objs.is_empty() && self.arguments_objs.contains_key(&idx))
+                {
+                    return None;
+                }
+                let len = items.len();
+                if items.iter().any(|x| x.is_hole()) {
+                    return None;
+                }
+                let dst_val = if len == 0 {
+                    self.alloc_array_current_realm(Vec::new())
+                } else {
+                    let mut out_vec = self.heap.take_arr_buf(len);
+                    out_vec.resize(len, Value::UNDEFINED);
+                    self.alloc_array_current_realm(out_vec)
+                };
+                let dst_idx = dst_val.heap_index();
+                seen.insert(idx, dst_val);
+                for k in 0..len {
+                    let elem = match self.heap.get(idx) {
+                        HeapObj::Array(a) => a[k],
+                        _ => unreachable!(),
+                    };
+                    let cloned = if !elem.is_heap() {
+                        elem
+                    } else {
+                        self.node_clone_fast_rec(elem, seen, depth + 1)?
+                    };
+                    if let HeapObj::Array(dst_a) = self.heap.get_mut(dst_idx) {
+                        dst_a[k] = cloned;
+                    }
+                }
+                Some(dst_val)
+            }
+            HeapObj::Object(_) => {
+                if let Some((dst_idx, n)) = self.heap.clone_plain_shaped_object(idx) {
+                    let dst_val = Value::heap(dst_idx);
+                    seen.insert(idx, dst_val);
+                    for k in 0..n {
+                        let elem = match self.heap.get(dst_idx) {
+                            HeapObj::Object(m) => m.val_at(k),
+                            _ => unreachable!(),
+                        };
+                        if elem.is_heap()
+                            && !matches!(
+                                self.heap.get(elem.heap_index()),
+                                HeapObj::Str(_) | HeapObj::Cons { .. } | HeapObj::BigInt(_)
+                            )
+                        {
+                            let cloned = self.node_clone_fast_rec(elem, seen, depth + 1)?;
+                            if let HeapObj::Object(m) = self.heap.get_mut(dst_idx) {
+                                m.set_val_at(k, cloned);
+                            }
+                        }
+                    }
+                    return Some(dst_val);
+                }
+                // General plain object fallback (`DICT` / `PropKeys::Vec` / mixed
+                // attrs / element keys) without accessors or hidden/symbol keys.
+                let pairs: Vec<(String, Value)> = {
+                    let HeapObj::Object(src) = self.heap.get(idx) else {
+                        return None;
+                    };
+                    if src.class.is_some()
+                        || src.is_ctor
+                        || src.is_raw_json
+                        || src.class_proto
+                    {
+                        return None;
+                    }
+                    for i in 0..src.slot_len() {
+                        if src.is_hole(i) {
+                            continue;
+                        }
+                        if crate::vm::helpers_numeric::is_hidden_key(src.key_at(i))
+                            || src.attr_at(i).accessor
+                        {
+                            return None;
+                        }
+                    }
+                    let order = crate::vm::helpers_numeric::spec_key_order_map(src);
+                    let mut out = Vec::with_capacity(order.len());
+                    for i in order {
+                        if !src.is_hole(i) && src.attr_at(i).enumerable {
+                            out.push((src.key_at(i).to_owned(), src.val_at(i)));
+                        }
+                    }
+                    out
+                };
+                let dst_idx = self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new())));
+                let dst_val = Value::heap(dst_idx);
+                seen.insert(idx, dst_val);
+                for (k, v) in pairs {
+                    let cloned = if !v.is_heap() {
+                        v
+                    } else {
+                        self.node_clone_fast_rec(v, seen, depth + 1)?
+                    };
+                    if let HeapObj::Object(m) = self.heap.get_mut(dst_idx) {
+                        m.define(&k, cloned, PropAttr::data());
+                    }
+                }
+                self.heap.refresh_mirror(dst_idx);
+                Some(dst_val)
+            }
+            _ => None,
+        }
     }
 
     /// Run `process.nextTick`'s queue. A throw ends the program as an

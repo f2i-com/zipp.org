@@ -374,7 +374,7 @@ pub(crate) extern "win64" fn jit_region_make_fn(
                 vm.maybe_gc();
                 let idx = vm.heap.alloc_func_settled(func_id);
                 if let Some(sc) = vm.ensure_frame_eval_scope(frame_idx) {
-                    vm.closure_eval_scope.insert(idx, sc);
+                    vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, sc);
                 }
                 vm.realm_tag_new(idx);
                 Value::heap(idx).bits()
@@ -557,7 +557,7 @@ pub(crate) extern "win64" fn jit_make_closure(
             vm.record_closure_new_target(idx, new_target);
         }
         if let Some(scope) = eval_scope {
-            vm.closure_eval_scope.insert(idx, scope);
+            vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, scope);
         }
         // A function defined inside a class body keeps that body's brand
         // chain (`make_closure_with_cells`): its private names and, for a class

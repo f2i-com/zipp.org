@@ -287,6 +287,40 @@ impl SlotKeyed for crate::slot_table::ProtoTable {
     }
 }
 
+impl<V> SlotKeyed for crate::slot_table::YoungTrackMap<u32, V> {
+    #[inline(never)]
+    fn retain_marked(&mut self, marks: &[bool]) {
+        self.retain(|&k, _| marks[k as usize]);
+    }
+
+    #[inline]
+    fn prune_freed(&mut self, freed: &[u32], live: &[bool]) {
+        self.prune_freed_slices(freed, &[], live);
+    }
+
+    #[inline]
+    fn prune_freed_both(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
+        self.prune_freed_slices(freed, ready, live);
+    }
+}
+
+impl SlotKeyed for crate::slot_table::YoungTrackSet {
+    #[inline(never)]
+    fn retain_marked(&mut self, marks: &[bool]) {
+        self.retain(|&k| marks[k as usize]);
+    }
+
+    #[inline]
+    fn prune_freed(&mut self, freed: &[u32], live: &[bool]) {
+        self.prune_freed_slices(freed, &[], live);
+    }
+
+    #[inline]
+    fn prune_freed_both(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
+        self.prune_freed_slices(freed, ready, live);
+    }
+}
+
 impl Vm<'_> {
     /// Pin everything allocated so far (called once, after setup + hoisting).
     pub(crate) fn set_gc_floor(&mut self) {
@@ -1398,6 +1432,10 @@ impl Vm<'_> {
         if !self.const_watched_objs.is_empty() {
             self.const_watched_objs.retain(|&idx| marks.get(idx as usize).copied().unwrap_or(false));
         }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if !self.const_watched_invalidated.is_empty() {
+            self.const_watched_invalidated.retain(|&idx| marks.get(idx as usize).copied().unwrap_or(false));
+        }
         self.ctor_initial_name.retain_marked(&marks);
         self.fn_props.retain_marked(&marks);
         self.arr_props.retain_marked(&marks);
@@ -1439,7 +1477,7 @@ impl Vm<'_> {
         if self.brand_owner.len() != owners {
             self.clear_private_memo();
         }
-        self.closure_eval_scope.retain(|&k, _| marks[k as usize]);
+        self.closure_eval_scope.retain(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, |&k, _| marks[k as usize]);
         self.eval_scope_parent.retain_marked(&marks);
         self.shadow_fn_realm.retain_marked(&marks);
         self.private_fields.retain_marked(&marks);
@@ -1649,10 +1687,20 @@ impl Vm<'_> {
         // all-true again: exactly the next minor's base. Stash it for reuse.
         // A ready object's slot goes back to true too: the next minor finds
         // it in the young log, as it finds every young slot.
-        for &i in &self.heap.free_indices()[free_before..] {
+        const MARKS_PREFETCH: usize = 16;
+        let freed_suffix = &self.heap.free_indices()[free_before..];
+        let mptr = marks.as_ptr();
+        for (j, &i) in freed_suffix.iter().enumerate() {
+            if j + MARKS_PREFETCH < freed_suffix.len() {
+                crate::heap::prefetch_line(mptr.wrapping_add(freed_suffix[j + MARKS_PREFETCH] as usize));
+            }
             marks[i as usize] = true;
         }
-        for &i in self.heap.young_log() {
+        let young_slice = self.heap.young_log();
+        for (j, &i) in young_slice.iter().enumerate() {
+            if j + MARKS_PREFETCH < young_slice.len() {
+                crate::heap::prefetch_line(mptr.wrapping_add(young_slice[j + MARKS_PREFETCH] as usize));
+            }
             marks[i as usize] = true;
         }
         self.heap.stash_nonyoung_marks(marks);
@@ -1771,9 +1819,9 @@ impl Vm<'_> {
         prune_both!(self.pending_ctor_proto);
         prune_both!(self.class_proto_owner);
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        if !self.const_watched_objs.is_empty() {
-            self.const_watched_objs.retain(|&idx| live_bits[idx as usize]);
-        }
+        prune_both!(self.const_watched_objs);
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        prune_both!(self.const_watched_invalidated);
         #[cfg(not(feature = "wasm-lite"))]
         {
             prune_both!(self.zdt_tz);
@@ -1783,7 +1831,7 @@ impl Vm<'_> {
             self.deleted_callable_intrinsics
                 .retain(|&(k, _)| live_bits[k as usize]);
         }
-        if !self.brand_owner.is_empty() {
+        if !self.brand_owner.is_empty() && self.brand_owner.has_young() {
             let owners = self.brand_owner.len();
             self.brand_owner.retain(|_, &mut c| live_bits[c as usize]);
             if self.brand_owner.len() != owners {
@@ -1806,19 +1854,21 @@ impl Vm<'_> {
         prune_both!(self.fn_props);
         let method_brand_entries = self.method_brand.len();
         prune_both!(self.method_brand);
-        if !self.ctor_owner.is_empty() {
+        if !self.ctor_owner.is_empty()
+            && !self.ctor_owner.fresh_keys().is_some_and(|fk| fk.is_empty())
+        {
             self.ctor_owner
                 .retain(|&k, &mut c| live_bits[k as usize] && live_bits[c as usize]);
         }
         if !self.closure_eval_scope.is_empty() {
             if self.closure_eval_scope.capacity() <= freed.len() + ready.len() {
-                self.closure_eval_scope.retain(|&k, _| live_bits[k as usize]);
+                self.closure_eval_scope.retain(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, |&k, _| live_bits[k as usize]);
             } else {
                 for i in freed {
-                    self.closure_eval_scope.remove(i);
+                    self.closure_eval_scope.remove(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, i);
                 }
                 for i in ready {
-                    self.closure_eval_scope.remove(i);
+                    self.closure_eval_scope.remove(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, i);
                 }
             }
         }

@@ -168,6 +168,7 @@ pub(crate) enum PropSlow {
     InlineMega {
         key_id: u32,
         callee_fid: u32,
+        callee_ip: u32,
         name: u32,
     },
 }
@@ -207,6 +208,10 @@ pub(crate) struct Inputs<'a> {
     pub(crate) new_empty_colls: &'a FxHashMap<usize, (u64, bool)>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
     pub(crate) super_ctors: &'a FxHashMap<usize, &'static super::super::SuperCtorPlan>,
+    /// Pure property-append (`AddWay`) `SetProp` sites (`OptCallees::add_sets`).
+    pub(crate) add_sets: &'a rustc_hash::FxHashSet<usize>,
+    /// Whether cold `<stub:mega_prop>` hits may harvest `(shape, slot)` ways.
+    pub(crate) harvest_poly: bool,
     /// Constant enum-object switch jump-table plans keyed by chain start ip.
     pub(crate) enum_switches: &'a FxHashMap<usize, super::super::EnumSwitchPlan>,
     /// Global slots not directly routable at compile time.
@@ -222,6 +227,10 @@ pub(crate) struct Inputs<'a> {
     pub(crate) cross_plan: &'a super::CrossCallPlan,
     pub(crate) class_read: &'a super::ClassReadPlan,
     pub(crate) opt_non_d3: &'a rustc_hash::FxHashSet<u32>,
+    /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
+    pub(crate) const_globals: &'a FxHashMap<u32, u64>,
+    /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
+    pub(crate) const_global_fids: &'a FxHashMap<u64, u32>,
 }
 
 /// The registers of a call Tier C's emitted cross-call lanes make ahead of
@@ -239,6 +248,9 @@ pub(crate) enum CallLane {
         args_v: [Option<V>; 3],
         dst: u16,
         d3_probe: bool,
+        /// Optional loop-hoisted `(TryD3Target(callee_v), ReadD3EvictGen)` pair
+        /// validated against `JitHotTables::d3_evict_gen` in one L1 compare.
+        d3_cached: Option<(V, V)>,
     },
     /// `CallMethod`: a dedicated helper for its name (`intr`), then the
     /// own-method lane, class-method arms, and inline megamorphic lookup.
@@ -251,6 +263,7 @@ pub(crate) enum CallLane {
         intr: Option<MethodIntr>,
         mega_ok: bool,
         d3_probe: bool,
+        class_proven: bool,
     },
     /// `GetProp` read by its slow helper: Tier C's inline proto/class/cache
     /// fast paths first (`Func::ic_sites`), receivers of any kind, chains
@@ -267,6 +280,7 @@ pub(crate) enum CallLane {
         str_slot_ptr: u64,
         arr_slot_ptr: u64,
         kind_idx: Option<u8>,
+        class_proven: bool,
     },
     /// `SetProp` written via Tier C's inline cache probe + `mega_set_prop_stub`
     /// first (`Func::ic_sites`), falling back to `jit_set_prop_slow`.
@@ -403,6 +417,9 @@ pub(crate) enum Op {
     /// ToInt32 of a boxed Number (an Int as it is), as `F64ToI32`;
     /// anything but a Number fails.
     TaggedToI32(V),
+    /// Exact int32 unbox of a boxed value: succeeds ONLY for `Value::is_int`
+    /// (tag `0x7FF9`); any double or non-number deopts.
+    TaggedToI32Exact(V),
     /// `a >>> k` for a constant `k` in 1..=31, which always fits an i32.
     UshrI(V, u8),
     /// Any representation boxed (a double by `Value::num`'s rule).
@@ -446,15 +463,24 @@ pub(crate) enum Op {
         slow: PropSlow,
     },
     /// An object literal of a known plan and shape (Tier C's baked form):
-    /// a ready object filled from the window the frame state fills
-    /// (`emit_ready_literal_of`), else `jit_finalize_object_thin`.
+    /// a ready object filled directly from SSA `vals` (deferring window flush
+    /// to cold `jit_finalize_object_thin` on ready-pool miss).
     Literal {
         plan_ptr: u64,
         shape: u32,
         val_base: u16,
         count: u16,
-        dst: u16,
         ip: u32,
+        vals: Vec<V>,
+    },
+    /// A small dense array literal (`<= READY_ARRAY_CAP`) filled directly from
+    /// SSA `vals` via `ready_arrays` (both windowed Tier O and Pure D3), falling
+    /// back to `jit_new_array` on empty pool or GC stress.
+    NewArrayLit {
+        vals: Vec<V>,
+        ip: u32,
+        a: u64,
+        b: u64,
     },
     /// An array or object literal at `ip` through its allocating helper
     /// (`jit_new_array`, `jit_finalize_object`: `vm`, window, `a`, `b`),
@@ -470,6 +496,12 @@ pub(crate) enum Op {
     /// unpatched, returning `upvals_mirror[oidx]` (`> 1` flat ASCII ptr, `< 0`
     /// packed 1..=8B ASCII, `0`/`1` slow) as `Rep::Raw`.
     CharCodeStr(V),
+    /// Deopting string guard for split `GetProp(obj, "charCodeAt")`: proves
+    /// `obj` is a heap String (flattening a `Cons` rope if needed) and
+    /// `%String.prototype%.charCodeAt` is unpatched, returning the same
+    /// `Rep::Raw` mirror word as `CharCodeStr` (which GVN reuses at the
+    /// matching `CallWithThis`) and deopting on non-strings / patched proto.
+    GuardCharCodeStr(V),
     /// Register-based flat-ASCII `str.charCodeAt(idx)` using pre-validated `ptr`
     /// from `Op::CharCodeStr(obj)`: inline zero-FFI byte load via `this_mirror`
     /// + `[ptr + idx]`, cold pure helper `jit_char_code_at`, deopt on decline.
@@ -499,6 +531,7 @@ pub(crate) enum Op {
         obj: V,
         key_id: u32,
         callee_fid: u32,
+        callee_ip: u32,
         name: u32,
     },
     /// `a + b`, the whole operator (`jit_concat`: strings, coercions), with
@@ -597,15 +630,46 @@ pub(crate) enum Op {
     /// Made once per object and block (`Builder::shape_memo`) while nothing
     /// that may reshape it runs (`Op::may_reshape`).
     ShapeVals { obj: V, shape: u32 },
+    /// Non-deopting shape check producing `hot_mirror[obj].vals` (`Raw`) when
+    /// `obj` is a heap object of `shape`, or `0` on mismatch. Synthesized by
+    /// `hoist::try_shape_cse` for `>= 2` dominated `GetPropShape`/`SetPropShape`
+    /// accesses on the same `(obj, shape)` with no intervening unrelated reshape.
+    TryShapeVals { obj: V, shape: u32 },
+    /// Read `JitHotTables::d3_evict_gen` (`I32`) as a loop-entry snapshot
+    /// paired with hoisted `Op::TryD3Target` entries.
+    ReadD3EvictGen,
+    /// Non-deopting preheader probe of `d3_table[hot_mirror[callee].fid]`
+    /// (`Raw`): returns raw `d3_table` entry (bit 0 = commit-tail flag) or `0`
+    /// if `callee` is not a heap function with a live D3 entry.
+    TryD3Target(V),
     /// Unchecked `hot_mirror[obj].vals` pointer load (`Raw`), emitted only by
     /// `hoist::dom_gvn` when a dominating `GuardClass` already proved `obj` is
     /// a heap object with its expected shape and no intervening reshape occurred.
     HotVals(V),
     /// The value in `slot` of a values pointer.
     LoadSlot { vals: V, slot: u32 },
+    /// Fast slot load from a `TryShapeVals` pointer (`vals != 0`), falling back
+    /// to `slow` (non-deopting `<stub:mega_prop>` + poly harvest, or deopt) when
+    /// `vals == 0`.
+    LoadSlotOrSlow {
+        vals: V,
+        obj: V,
+        slot: u32,
+        slow: PropSlow,
+    },
     /// `val` into `slot` of `obj`'s values pointer, the nursery barrier
     /// after a heap value.
     StoreSlot { vals: V, obj: V, val: V, slot: u32 },
+    /// Fast slot store + nursery barrier into a `TryShapeVals` pointer
+    /// (`vals != 0`), falling back to `SetPropSlow` when `vals == 0`.
+    StoreSlotOrSlow {
+        vals: V,
+        obj: V,
+        val: V,
+        slot: u32,
+        ip: u32,
+        packed: u64,
+    },
     /// `GetIterator` / `IterPrime` through their pure helpers (`vm`, the
     /// value); a decline deopts.
     IterPure { helper: u64, src: V },
@@ -676,6 +740,16 @@ pub(crate) enum Op {
         n_upvals: u16,
         is_vals: bool,
     },
+    /// Commit-tail primitive cell store for an inlined closure (`depth == 0`,
+    /// no deopting/mutating op reachable after it): validates `upvals_mirror`,
+    /// non-const/non-TDZ cell, and non-heap value before committing to
+    /// `cell_vals_mirror`; deopts cleanly to `call_fs` on any guard miss.
+    CalleeUpvalSet {
+        callee: V,
+        idx: u16,
+        n_upvals: u16,
+        val: V,
+    },
     /// Inlined arrow callee's lexically captured `this` read from
     /// `this_mirror[callee]`; deopts to `call_fs` on uninitialized `this`.
     CalleeThis { callee: V },
@@ -726,6 +800,16 @@ pub(crate) enum Op {
         obj: V,
         val: V,
         ways: Vec<(u32, u32)>,
+        ip: u32,
+        packed: u64,
+    },
+    /// Pure property-append `SetProp` (`AddWay`, e.g. `this.x = v` in class
+    /// constructors): invokes `<stub:mega_set_dict>` directly on GPRs without
+    /// window spills or empty `ic_table` overwrite probes, falling back to
+    /// `jit_set_prop_slow` only on non-zero return.
+    SetPropAdd {
+        obj: V,
+        val: V,
         ip: u32,
         packed: u64,
     },
@@ -925,6 +1009,7 @@ impl Op {
         matches!(
             self,
             Op::CallOut { .. }
+                | Op::SetPropAdd { .. }
                 | Op::StrAppend(..)
                 | Op::MathCall1(..)
                 | Op::MathCall2(..)
@@ -934,6 +1019,7 @@ impl Op {
                 | Op::NewClass { .. }
                 | Op::AllocOut { .. }
                 | Op::Literal { .. }
+                | Op::NewArrayLit { .. }
                 | Op::IterPure { .. }
                 | Op::IterStep { .. }
                 | Op::Handler { .. }
@@ -986,11 +1072,14 @@ impl Op {
             self,
             Op::CallOut { .. }
                 | Op::SetPropShape { .. }
+                | Op::StoreSlotOrSlow { .. }
                 | Op::SetPropPoly { .. }
+                | Op::SetPropAdd { .. }
                 | Op::AddT(..)
                 | Op::StrAppend(..)
                 | Op::UpvalSet(..)
                 | Op::GetPropShape { slow: PropSlow::Top { .. }, .. }
+                | Op::LoadSlotOrSlow { slow: PropSlow::Top { .. }, .. }
                 | Op::GetPropPoly { slow: PropSlow::Top { .. }, .. }
                 | Op::StrCase { inlined: false, .. }
                 | Op::Length { pure_deopt: false, .. }
@@ -1001,6 +1090,7 @@ impl Op {
                 | Op::NewClass { .. }
                 | Op::AllocOut { .. }
                 | Op::Literal { .. }
+                | Op::NewArrayLit { .. }
                 | Op::IterPure { .. }
                 | Op::IterStep { .. }
                 | Op::Handler { .. }
@@ -1040,6 +1130,7 @@ impl Op {
         matches!(
             self,
             Op::IterPure { .. }
+                | Op::SetPropAdd { .. }
                 | Op::CallOut {
                     lane: CallLane::Prop { .. } | CallLane::SetProp { .. },
                     ..
@@ -1103,6 +1194,7 @@ impl Op {
             | Op::RegExpLitProbe { .. }
             | Op::RegExpLitTest { .. }
             | Op::IterProbe
+            | Op::ReadD3EvictGen
             | Op::CallOut {
                 lane: CallLane::None,
                 ..
@@ -1111,7 +1203,6 @@ impl Op {
             | Op::NewClass { .. }
             | Op::ClassConst { .. }
             | Op::AllocOut { .. }
-            | Op::Literal { .. }
             | Op::IterStep { .. }
             | Op::WindowLoad(_)
             | Op::Handler { .. }
@@ -1120,8 +1211,19 @@ impl Op {
             | Op::JumpFinally { .. }
             | Op::UpvalGet(_)
             | Op::MathGuard { recv: None, .. } => {}
+            Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => {
+                for &u in vals {
+                    f(u);
+                }
+            }
             Op::CallOut {
-                lane: CallLane::Plain { callee_v, this_v, args_v, .. },
+                lane: CallLane::Plain {
+                    callee_v,
+                    this_v,
+                    args_v,
+                    d3_cached,
+                    ..
+                },
                 ..
             } => {
                 f(callee_v);
@@ -1130,6 +1232,10 @@ impl Op {
                 }
                 for a in args_v.into_iter().flatten() {
                     f(a);
+                }
+                if let Some((tgt_v, gen_v)) = d3_cached {
+                    f(tgt_v);
+                    f(gen_v);
                 }
             }
             Op::CallOut {
@@ -1190,6 +1296,7 @@ impl Op {
             | Op::TaggedToF64(a)
             | Op::F64ToI32(a)
             | Op::TaggedToI32(a)
+            | Op::TaggedToI32Exact(a)
             | Op::UshrI(a, _)
             | Op::AddIK(a, _, _)
             | Op::Box(a)
@@ -1200,6 +1307,8 @@ impl Op {
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
             | Op::ShapeVals { obj: a, .. }
+            | Op::TryShapeVals { obj: a, .. }
+            | Op::TryD3Target(a)
             | Op::HotVals(a)
             | Op::IterPure { src: a, .. }
             | Op::Throw { v: a, .. }
@@ -1208,6 +1317,7 @@ impl Op {
             | Op::InlineMegaGetProp { obj: a, .. }
             | Op::StrCase { obj: a, .. }
             | Op::CharCodeStr(a)
+            | Op::GuardCharCodeStr(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -1225,7 +1335,10 @@ impl Op {
             }
             | Op::StrictEqAtom { a, atom_ok: b, .. }
             | Op::SetPropShape { obj: a, val: b, .. }
+            | Op::LoadSlotOrSlow { vals: a, obj: b, .. }
             | Op::SetPropPoly { obj: a, val: b, .. }
+            | Op::SetPropAdd { obj: a, val: b, .. }
+            | Op::CalleeUpvalSet { callee: a, val: b, .. }
             | Op::MathCall2(_, a, b)
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
@@ -1262,6 +1375,7 @@ impl Op {
             Op::IsArray { val: a, callee: b, this_v: c, .. }
             | Op::ObjectKeys { obj: a, callee: b, this_v: c, .. }
             | Op::StoreSlot { vals: a, obj: b, val: c, .. }
+            | Op::StoreSlotOrSlow { vals: a, obj: b, val: c, .. }
             | Op::InitDataPropDyn { obj: a, key: b, val: c, .. }
             | Op::SetIndex { obj: a, key: b, val: c, .. }
             | Op::CharCodeAt { ptr: a, obj: b, idx: c } => {
@@ -1301,6 +1415,7 @@ impl Op {
             | Op::RegExpLitProbe { .. }
             | Op::RegExpLitTest { .. }
             | Op::IterProbe
+            | Op::ReadD3EvictGen
             | Op::CallOut {
                 lane: CallLane::None,
                 ..
@@ -1309,7 +1424,6 @@ impl Op {
             | Op::NewClass { .. }
             | Op::ClassConst { .. }
             | Op::AllocOut { .. }
-            | Op::Literal { .. }
             | Op::IterStep { .. }
             | Op::WindowLoad(_)
             | Op::Handler { .. }
@@ -1318,13 +1432,24 @@ impl Op {
             | Op::JumpFinally { .. }
             | Op::UpvalGet(_)
             | Op::MathGuard { recv: None, .. } => {}
+            Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } => {
+                for u in vals.iter_mut() {
+                    *u = f(*u);
+                }
+            }
             Op::Phi(ins) => {
                 for u in ins.iter_mut() {
                     *u = f(*u);
                 }
             }
             Op::CallOut {
-                lane: CallLane::Plain { callee_v, this_v, args_v, .. },
+                lane: CallLane::Plain {
+                    callee_v,
+                    this_v,
+                    args_v,
+                    d3_cached,
+                    ..
+                },
                 ..
             } => {
                 *callee_v = f(*callee_v);
@@ -1333,6 +1458,10 @@ impl Op {
                 }
                 for a in args_v.iter_mut().flatten() {
                     *a = f(*a);
+                }
+                if let Some((tgt_v, gen_v)) = d3_cached {
+                    *tgt_v = f(*tgt_v);
+                    *gen_v = f(*gen_v);
                 }
             }
             Op::CallOut {
@@ -1393,6 +1522,7 @@ impl Op {
             | Op::TaggedToF64(a)
             | Op::F64ToI32(a)
             | Op::TaggedToI32(a)
+            | Op::TaggedToI32Exact(a)
             | Op::UshrI(a, _)
             | Op::AddIK(a, _, _)
             | Op::Box(a)
@@ -1403,6 +1533,8 @@ impl Op {
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
             | Op::ShapeVals { obj: a, .. }
+            | Op::TryShapeVals { obj: a, .. }
+            | Op::TryD3Target(a)
             | Op::HotVals(a)
             | Op::IterPure { src: a, .. }
             | Op::Throw { v: a, .. }
@@ -1411,6 +1543,7 @@ impl Op {
             | Op::InlineMegaGetProp { obj: a, .. }
             | Op::StrCase { obj: a, .. }
             | Op::CharCodeStr(a)
+            | Op::GuardCharCodeStr(a)
             | Op::IterToArray { src: a, .. }
             | Op::GetPriv { obj: a, .. }
             | Op::Length { obj: a, .. }
@@ -1430,7 +1563,10 @@ impl Op {
             }
             | Op::StrictEqAtom { a, atom_ok: b, .. }
             | Op::SetPropShape { obj: a, val: b, .. }
+            | Op::LoadSlotOrSlow { vals: a, obj: b, .. }
             | Op::SetPropPoly { obj: a, val: b, .. }
+            | Op::SetPropAdd { obj: a, val: b, .. }
+            | Op::CalleeUpvalSet { callee: a, val: b, .. }
             | Op::MathCall2(_, a, b)
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
@@ -1467,6 +1603,7 @@ impl Op {
             Op::IsArray { val: a, callee: b, this_v: c, .. }
             | Op::ObjectKeys { obj: a, callee: b, this_v: c, .. }
             | Op::StoreSlot { vals: a, obj: b, val: c, .. }
+            | Op::StoreSlotOrSlow { vals: a, obj: b, val: c, .. }
             | Op::InitDataPropDyn { obj: a, key: b, val: c, .. }
             | Op::SetIndex { obj: a, key: b, val: c, .. }
             | Op::CharCodeAt { ptr: a, obj: b, idx: c } => {
@@ -1585,10 +1722,21 @@ pub(crate) const ALL_SITES: u32 = u32::MAX - 1;
 /// guard deopt inside the inlined callee (which disables re-inlining at `ip`
 /// without triggering a round-2 eviction into `ALL_SITES`).
 pub(crate) const GUARD_FID_BIT: u32 = 1 << 30;
+/// Bit set in `FrameState::why` on exact-int32 arithmetic/compare speculation
+/// (`Op::TaggedToI32Exact` / `AddI` / `SubI` / `AddIK`) so a double deopt
+/// downgrades ONLY the int32 speculation to `f64` (`AddF`/`SubF`/`CmpF`)
+/// without marking the site fully `generic` (`AddT`/`CmpT`).
+pub(crate) const SPEC_I32_BIT: u32 = 1 << 29;
 
 /// Whether `generic` (`Inputs::generic`) makes the site `ip` generic.
 fn is_generic(generic: Option<&rustc_hash::FxHashSet<u32>>, ip: u32) -> bool {
     generic.is_some_and(|g| g.contains(&ip) || g.contains(&ALL_SITES))
+}
+
+/// Whether exact-int32 speculation is disabled at `ip` (either fully generic
+/// or previously deopted on a double/overflow via `SPEC_I32_BIT`).
+fn is_i32_spec_off(generic: Option<&rustc_hash::FxHashSet<u32>>, ip: u32) -> bool {
+    generic.is_some_and(|g| g.contains(&ip) || g.contains(&(ip | SPEC_I32_BIT)) || g.contains(&ALL_SITES))
 }
 
 pub(crate) struct Func {
@@ -1644,10 +1792,14 @@ pub(crate) struct Func {
     pub(crate) lazy_plan: super::super::proto_mem::LazyPlan,
     /// Whether this body may run frame-free (`proto_mem::lazy_frame_free_opt`).
     pub(crate) lazy_ff: bool,
+    /// Whether cold `<stub:mega_prop>` hits may harvest `(shape, slot)` ways.
+    pub(crate) harvest_poly: bool,
+    /// Verified `func_id`s for folded immutable module functions (`Value bits -> fid`).
+    pub(crate) const_global_fids: FxHashMap<u64, u32>,
 }
 
 /// The typed-array records a body keeps, as Tier C's `ta_cache_regs`.
-const MAX_TA_RECORDS: usize = 4;
+const MAX_TA_RECORDS: usize = 12;
 
 /// The registers whose typed arrays a body keeps a record of: the receivers
 /// of its element accesses, the most used first.
@@ -1788,7 +1940,11 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         Instr::UpvalGet { dst, idx } if top || (a.callee_has_obj && (idx as usize) < p.upvalues.len()) => {
             (vec![], Some(dst))
         }
-        Instr::UpvalSet { src, .. } if top => (vec![src], None),
+        Instr::UpvalSet { idx, src }
+            if top || (a.callee_has_obj && !p.upvalues_are_vals() && (idx as usize) < p.upvalues.len()) =>
+        {
+            (vec![src], None)
+        }
         Instr::MakeCell { reg } | Instr::MakeCellFnName { reg } if top => (vec![reg], Some(reg)),
         Instr::MakeCellTdz { reg } if top => (vec![], Some(reg)),
         Instr::MarkCellConst { reg } if top => (vec![reg], None),
@@ -2400,12 +2556,63 @@ fn inlinable_ops(
     stack.push(fid);
     let mut total_ops = n;
     let mut reads_this = false;
+    let mut saw_upval_set = false;
     let mut ok = true;
     for (ip, i) in c.code.iter().enumerate() {
         let Some((uses, def)) = uses_def(i, ip, &admit) else {
             ok = false;
             break;
         };
+        if matches!(*i, Instr::UpvalSet { .. }) {
+            // Commit-tail soundness: only directly-inlined (`depth == 0`)
+            // callees with at most one `UpvalSet` whose post-write suffix is
+            // strictly pure and non-deopting (so a later guard can never roll
+            // back to `call_fs` after the cell write already committed).
+            if depth != 0 || saw_upval_set {
+                ok = false;
+                break;
+            }
+            saw_upval_set = true;
+            let mut seen = vec![false; n];
+            let mut work = Vec::new();
+            if ip + 1 < n {
+                seen[ip + 1] = true;
+                work.push(ip + 1);
+            }
+            while let Some(cur) = work.pop() {
+                match c.code[cur] {
+                    Instr::Return { .. } | Instr::ReturnUndefined => {}
+                    Instr::LoadUndefined { .. }
+                    | Instr::LoadInt { .. }
+                    | Instr::LoadBool { .. }
+                    | Instr::LoadNull { .. }
+                    | Instr::Move { .. } => {
+                        if cur + 1 < n && !seen[cur + 1] {
+                            seen[cur + 1] = true;
+                            work.push(cur + 1);
+                        }
+                    }
+                    Instr::Jump { target } => {
+                        let t = target as usize;
+                        if t <= cur || t >= n {
+                            ok = false;
+                            break;
+                        }
+                        if !seen[t] {
+                            seen[t] = true;
+                            work.push(t);
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
         let is_inline_str_case = matches!(
             *i,
             Instr::CallMethod { name, argc: 0, .. }
@@ -2508,6 +2715,7 @@ fn inline_cfg_ret_rep(
     callee: &super::OptCallee,
     entry_reps: Vec<Rep>,
     callees: &FxHashMap<u32, super::OptCallee>,
+    const_globals: &FxHashMap<u32, u64>,
     depth: u8,
 ) -> Option<Rep> {
     let c = callee.proto;
@@ -2567,9 +2775,9 @@ fn inline_cfg_ret_rep(
                             for k in 0..(argc as usize).min(sub.proto.param_count as usize) {
                                 sub_reps[1 + k] = reps[arg_base as usize + k];
                             }
-                            inline_sim(sub, sub_reps.clone(), argc as usize)
+                            inline_sim(sub, sub_reps.clone(), argc as usize, const_globals)
                                 .map(|(r, _)| r)
-                                .or_else(|| inline_cfg_ret_rep(sub, sub_reps, callees, depth + 1))
+                                .or_else(|| inline_cfg_ret_rep(sub, sub_reps, callees, const_globals, depth + 1))
                                 .unwrap_or(Rep::Tagged)
                         } else {
                             Rep::Tagged
@@ -2581,6 +2789,9 @@ fn inline_cfg_ret_rep(
                     Rep::Tagged
                 };
                 let over = match *i {
+                    Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } => {
+                        const_globals.get(&idx).map(|&bits| const_prop_rep(bits))
+                    }
                     Instr::GetProp { .. } => callee.const_props.get(&ip).map(|&(_, _, bits)| const_prop_rep(bits)),
                     Instr::GlobalFn {
                         op: crate::bytecode::GlobalFn::Boolean,
@@ -2617,7 +2828,12 @@ enum Known {
 /// of an argument not passed), the ops built in order, the last a return,
 /// and the representation it returns. `None`: a branch or nested call the
 /// straight-line path does not decide, so `inline_cfg` handles it.
-fn inline_sim(callee: &super::OptCallee, mut reps: Vec<Rep>, argc: usize) -> Option<(Rep, Vec<usize>)> {
+fn inline_sim(
+    callee: &super::OptCallee,
+    mut reps: Vec<Rep>,
+    argc: usize,
+    const_globals: &FxHashMap<u32, u64>,
+) -> Option<(Rep, Vec<usize>)> {
     let c = callee.proto;
     let n = c.code.len();
     let mut known = vec![Known::Unknown; reps.len()];
@@ -2668,6 +2884,9 @@ fn inline_sim(callee: &super::OptCallee, mut reps: Vec<Rep>, argc: usize) -> Opt
         }
         path.push(ip);
         let over = match *i {
+            Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } => {
+                const_globals.get(&idx).map(|&bits| const_prop_rep(bits))
+            }
             Instr::GetProp { .. } => callee.const_props.get(&ip).map(|&(_, _, bits)| const_prop_rep(bits)),
             Instr::GlobalFn {
                 op: crate::bytecode::GlobalFn::Boolean,
@@ -2681,6 +2900,22 @@ fn inline_sim(callee: &super::OptCallee, mut reps: Vec<Rep>, argc: usize) -> Opt
             Instr::LoadUndefined { .. } => Known::Undef,
             Instr::LoadNull { .. } => Known::Null,
             Instr::LoadBool { val, .. } => Known::Bool(val),
+            Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. }
+                if const_globals.contains_key(&idx) =>
+            {
+                let val = Value::from_bits(const_globals[&idx]);
+                if val.is_undefined() {
+                    Known::Undef
+                } else if val.is_null() {
+                    Known::Null
+                } else if val.is_bool() {
+                    Known::Bool(val.as_bool())
+                } else if val.is_number() {
+                    Known::Num
+                } else {
+                    Known::Unknown
+                }
+            }
             Instr::Move { src, .. } => known[src as usize],
             Instr::Eq { a, b, .. } | Instr::Ne { a, b, .. } => {
                 let eq = matches!(*i, Instr::Eq { .. });
@@ -2915,6 +3150,8 @@ struct Fn<'a> {
     new_empty_colls: Option<&'a FxHashMap<usize, (u64, bool)>>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
     super_ctors: Option<&'a FxHashMap<usize, &'static super::super::SuperCtorPlan>>,
+    /// Pure property-append (`AddWay`) `SetProp` sites (top-level only).
+    add_sets: Option<&'a rustc_hash::FxHashSet<usize>>,
     /// Global slots routed through pure slow helpers (none in a callee).
     slow_global_loads: Option<&'a rustc_hash::FxHashSet<u32>>,
     /// Nested inlining map for depth-1 callees (`ip -> Site`).
@@ -2942,12 +3179,44 @@ struct Fn<'a> {
     cross_plan: Option<&'a super::CrossCallPlan>,
     class_read: Option<&'a super::ClassReadPlan>,
     opt_non_d3: Option<&'a rustc_hash::FxHashSet<u32>>,
+    /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
+    const_globals: &'a FxHashMap<u32, u64>,
+    /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
+    const_global_fids: &'a FxHashMap<u64, u32>,
+    /// Exact-int32 speculation blame key (`caller_ip | SPEC_I32_BIT`) propagated
+    /// into inlined callees (`None` at top level or once `SPEC_I32_BIT` fired).
+    i32_spec_blame: Option<u32>,
 }
 
 impl Fn<'_> {
     /// Whether the top level's op at `ip` deopted in an earlier body.
     fn generic(&self, ip: usize) -> bool {
         is_generic(self.generic, ip as u32)
+    }
+
+    /// Whether exact-int32 speculation is disabled at `ip`.
+    fn i32_spec_off(&self, ip: usize) -> bool {
+        is_i32_spec_off(self.generic, ip as u32)
+    }
+
+    /// Exact-int32 speculation blame key for arithmetic/comparison at `ip`:
+    /// enabled at top-level sites and inside inlined callees unless
+    /// `SPEC_I32_BIT` (or Tier C float feedback at top level) has fired.
+    fn i32_spec_why(&self, ip: usize) -> Option<u32> {
+        if self.is_top {
+            (!self.i32_spec_off(ip) && !self.arith_double(ip)).then_some(ip as u32 | SPEC_I32_BIT)
+        } else {
+            self.i32_spec_blame
+        }
+    }
+
+    /// Blame key to propagate into an inlined callee at `ip`.
+    fn i32_spec_for_inline(&self, ip: usize) -> Option<u32> {
+        if self.is_top {
+            (!self.i32_spec_off(ip)).then_some(ip as u32 | SPEC_I32_BIT)
+        } else {
+            self.i32_spec_blame
+        }
     }
 
     /// Whether Tier C's arithmetic feedback saw a double at `ip`.
@@ -3687,10 +3956,10 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         for k in 0..(argc as usize).min(c.param_count as usize) {
             creps[1 + k] = reps[arg_base as usize + k];
         }
-        if let Some((r, _)) = inline_sim(callee, creps.clone(), argc as usize) {
+        if let Some((r, _)) = inline_sim(callee, creps.clone(), argc as usize, inputs.const_globals) {
             r
         } else {
-            inline_cfg_ret_rep(callee, creps, inputs.callees, 0).unwrap_or(Rep::Tagged)
+            inline_cfg_ret_rep(callee, creps, inputs.callees, inputs.const_globals, 0).unwrap_or(Rep::Tagged)
         }
     };
     // `None`: not yet reached.
@@ -3712,10 +3981,18 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                     .arith_fb
                     .and_then(|fb| fb.get(ip).copied())
                     .is_some_and(|b| b & super::super::ARITH_FB_DOUBLE != 0);
+                let i32_off = is_i32_spec_off(inputs.generic, ip as u32);
                 let over = if addt.contains(&ip) {
                     Some(Rep::Tagged)
                 } else if ushr_i.contains(&ip) {
                     Some(Rep::I32)
+                } else if let Some(&bits) = match code[ip] {
+                    Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } => {
+                        inputs.const_globals.get(&idx)
+                    }
+                    _ => None,
+                } {
+                    Some(const_prop_rep(bits))
                 } else if !generic(ip)
                     && matches!(code[ip], Instr::GetProp { .. })
                     && inputs.const_props.contains_key(&ip)
@@ -3742,10 +4019,27 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                     )
                 {
                     Some(Rep::I32)
-                } else if (generic(ip) || fb_dbl)
+                } else if (i32_off || fb_dbl)
                     && matches!(code[ip], Instr::Add { .. } | Instr::Sub { .. } | Instr::AddInt { .. })
                 {
                     Some(Rep::F64)
+                } else if !i32_off
+                    && !fb_dbl
+                    && match code[ip] {
+                        Instr::Sub { a, b, .. } => {
+                            matches!(reps[a as usize], Rep::I32 | Rep::Tagged)
+                                && matches!(reps[b as usize], Rep::I32 | Rep::Tagged)
+                        }
+                        Instr::Add { a, b, .. } => {
+                            (reps[a as usize] == Rep::I32 && matches!(reps[b as usize], Rep::I32 | Rep::Tagged))
+                                || (reps[b as usize] == Rep::I32
+                                    && matches!(reps[a as usize], Rep::I32 | Rep::Tagged))
+                        }
+                        Instr::AddInt { a, .. } => matches!(reps[a as usize], Rep::I32 | Rep::Tagged),
+                        _ => false,
+                    }
+                {
+                    Some(Rep::I32)
                 } else if has_bool_fn
                     && matches!(
                         code[ip],
@@ -3809,6 +4103,10 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         atom_memo: Vec::new(),
         const_obj_memo: Vec::new(),
         global_memo: Vec::new(),
+        ta_count: 0,
+        inlined_ta: FxHashMap::default(),
+        const_globals: inputs.const_globals,
+        const_global_fids: inputs.const_global_fids,
     };
     // Identify shaped GetProp/SetProp sites that share `(obj, shape)` with at
     // least one other shaped access in the same basic block before a call/reshape
@@ -3817,13 +4115,16 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
     let mut multi_prop = vec![false; n];
     for &bb in &order {
         let mut seen: Vec<(u16, u32, usize)> = Vec::new();
+        let mut cca_regs: Vec<u16> = Vec::new();
         for ip in starts[bb]..end_of(bb) {
+            let mut pushed_cca = false;
             match code[ip] {
-                Instr::GetProp { obj, name, .. }
+                Instr::GetProp { dst, obj, name }
                     if !inputs.poly.contains_key(&ip)
                         && !top_reads.contains_key(&ip)
                         && !inputs.const_props.contains_key(&ip) =>
                 {
+                    cca_regs.retain(|&r| r != dst);
                     if let Some(&(shape, _)) = inputs.prop_shape.get(&ip) {
                         if let Some(&(_, _, first)) = seen.iter().find(|&&(r, sh, _)| r == obj && sh == shape) {
                             multi_prop[first] = true;
@@ -3835,6 +4136,14 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                         && p.string_constants.get(name as usize).is_some_and(|k| k == "length")
                     {
                         // Pure `Op::Length { pure_deopt: true }` never reshapes.
+                    } else if !is_generic(inputs.generic, ip as u32)
+                        && inputs.heap.char_code_at_intrinsic_bits != 0
+                        && !inputs.class_read.contains_key(&ip)
+                        && p.string_constants.get(name as usize).is_some_and(|k| k == "charCodeAt")
+                    {
+                        // Pure `Op::GuardCharCodeStr` never reshapes.
+                        cca_regs.push(dst);
+                        pushed_cca = true;
                     } else {
                         seen.clear();
                     }
@@ -3850,6 +4159,23 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                     } else {
                         seen.clear();
                     }
+                }
+                Instr::CallMethod { dst, name, argc: 1, .. }
+                    if !is_generic(inputs.generic, ip as u32)
+                        && !inputs.class_read.contains_key(&ip)
+                        && !inputs.poly_methods.contains_key(&ip)
+                        && p.string_constants.get(name as usize).is_some_and(|k| k == "charCodeAt") =>
+                {
+                    // Pure `Op::CharCodeStr` + `Op::CharCodeAt` never reshapes.
+                    cca_regs.retain(|&r| r != dst);
+                }
+                Instr::CallWithThis { dst, callee, argc: 1, .. }
+                    if !is_generic(inputs.generic, ip as u32)
+                        && inputs.heap.char_code_at_intrinsic_bits != 0
+                        && cca_regs.contains(&callee) =>
+                {
+                    // Lowered to pure `Op::CharCodeStr` + `Op::CharCodeAt`.
+                    cca_regs.retain(|&r| r != dst);
                 }
                 Instr::Call { .. }
                 | Instr::CallMethod { .. }
@@ -3871,6 +4197,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                 | Instr::GetIndex { .. }
                 | Instr::StrAppendInPlace { .. } => {
                     seen.clear();
+                    cca_regs.clear();
                 }
                 Instr::GlobalFn {
                     op: crate::bytecode::GlobalFn::Boolean,
@@ -3879,15 +4206,20 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                 } if argc <= 1 && has_bool_fn => {}
                 Instr::GlobalFn { .. } => {
                     seen.clear();
+                    cca_regs.clear();
                 }
                 _ => {}
             }
             if let Some(d) = ud[ip].1 {
                 seen.retain(|&(r, _, _)| r != d);
+                if !pushed_cca {
+                    cca_regs.retain(|&r| r != d);
+                }
             }
         }
     }
     let top_ta = ta_regs(code);
+    b.ta_count = top_ta.len() as u8;
     let top_handlers = super::super::proto_has_handler_ops(p);
     let lazy_plan = if top_handlers {
         super::super::proto_mem::lazy_tries_opt(code)
@@ -3919,6 +4251,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         keyed_set: Some(inputs.keyed_set),
         new_empty_colls: Some(inputs.new_empty_colls),
         super_ctors: Some(inputs.super_ctors),
+        add_sets: Some(inputs.add_sets),
         slow_global_loads: Some(inputs.slow_global_loads),
         callee_sites: None,
         callee_v: None,
@@ -3932,6 +4265,9 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         cross_plan: Some(inputs.cross_plan),
         class_read: Some(inputs.class_read),
         opt_non_d3: Some(inputs.opt_non_d3),
+        const_globals: inputs.const_globals,
+        const_global_fids: inputs.const_global_fids,
+        i32_spec_blame: None,
     };
     // A loop may jump back to bytecode ip 0. In that case the bytecode
     // entry is a loop header, not a unique predecessor-free entry block.
@@ -4233,7 +4569,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         math: inputs.math,
         gen_lane: false,
         body_gen: 0,
-        ta_records: top_ta.len() as u8,
+        ta_records: b.ta_count,
         cross: FxHashMap::default(),
         heap: None,
         reg_count: p.reg_count.max(1),
@@ -4252,6 +4588,8 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         route_epoch: 0,
         lazy_plan,
         lazy_ff,
+        harvest_poly: inputs.harvest_poly,
+        const_global_fids: inputs.const_global_fids.clone(),
     })
 }
 
@@ -4391,6 +4729,20 @@ fn translate(
                                 Some(s),
                             );
                         }
+                    }
+                    None if f.is_top && f.add_sets.is_some_and(|m| m.contains(&ip)) => {
+                        let o = b.tagged(defs[obj as usize]);
+                        let x = b.tagged(defs[val as usize]);
+                        b.push_out(
+                            Op::SetPropAdd {
+                                obj: o,
+                                val: x,
+                                ip: ip as u32,
+                                packed,
+                            },
+                            Rep::Void,
+                            Some(s),
+                        );
                     }
                     None => {
                         let obj_v = defs[obj as usize];
@@ -4538,12 +4890,16 @@ fn translate(
         Instr::LoadNull { dst } => defs[dst as usize] = b.konst(Op::ConstTagged(Value::NULL.bits()), Rep::Tagged),
         Instr::LoadUndefined { dst } => defs[dst as usize] = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged),
         Instr::LoadGlobal { dst, idx } => {
-            let s = fs.id(b, defs);
-            defs[dst as usize] = if f.slow_global_loads.is_some_and(|set| set.contains(&idx)) {
-                b.push_out(Op::LoadGlobalSlow { idx, ip: ip as u32 }, Rep::Tagged, Some(s))
+            if let Some(&bits) = f.const_globals.get(&idx) {
+                defs[dst as usize] = b.const_val(bits);
             } else {
-                b.load_global(idx, s)
-            };
+                let s = fs.id(b, defs);
+                defs[dst as usize] = if f.slow_global_loads.is_some_and(|set| set.contains(&idx)) {
+                    b.push_out(Op::LoadGlobalSlow { idx, ip: ip as u32 }, Rep::Tagged, Some(s))
+                } else {
+                    b.load_global(idx, s)
+                };
+            }
         }
         Instr::Move { dst, src } => defs[dst as usize] = defs[src as usize],
         Instr::Add { dst, a, b: c } if f.addt.is_some_and(|s| s.contains(&ip)) => {
@@ -4555,7 +4911,21 @@ fn translate(
         Instr::UpvalSet { idx, src } => {
             let x = b.tagged(defs[src as usize]);
             let s = fs.id(b, defs);
-            b.push_out(Op::UpvalSet(idx, x), Rep::Void, Some(s));
+            if f.is_top {
+                b.push_out(Op::UpvalSet(idx, x), Rep::Void, Some(s));
+            } else {
+                let cv = f.callee_v?;
+                b.push_out(
+                    Op::CalleeUpvalSet {
+                        callee: cv,
+                        idx,
+                        n_upvals: f.p.upvalues.len() as u16,
+                        val: x,
+                    },
+                    Rep::Void,
+                    Some(s),
+                );
+            }
         }
         Instr::GetIterator { dst, src } | Instr::IterPrime { dst, iter: src } => {
             let x = b.tagged(defs[src as usize]);
@@ -4602,16 +4972,27 @@ fn translate(
         Instr::NewArray { dst, arg_base, argc } => {
             let s = fs.id(b, defs);
             let window = u64::from(f.p.reg_count.max(1));
-            defs[dst as usize] = b.push_out(
+            let a = window << 32 | (arg_base as u64) << 16 | argc as u64;
+            let op = if f.is_top
+                && (argc as usize) <= crate::heap::READY_ARRAY_CAP
+                && (arg_base as usize + argc as usize) <= f.p.reg_count as usize
+            {
+                let vals: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                Op::NewArrayLit {
+                    vals,
+                    ip: ip as u32,
+                    a,
+                    b: 0,
+                }
+            } else {
                 Op::AllocOut {
                     helper: helper(crate::vm::jit_new_array as *const ()),
                     ip: ip as u32,
-                    a: window << 32 | (arg_base as u64) << 16 | argc as u64,
+                    a,
                     b: 0,
-                },
-                Rep::Tagged,
-                Some(s),
-            );
+                }
+            };
+            defs[dst as usize] = b.push_out(op, Rep::Tagged, Some(s));
         }
         Instr::FinalizeObject {
             dst,
@@ -4638,14 +5019,15 @@ fn translate(
                 for key in pl.keys() {
                     shape = crate::shape::add(shape, key, data);
                 }
+                let vals: Vec<V> = (0..count).map(|k| defs[(val_base + k) as usize]).collect();
                 defs[dst as usize] = b.push_out(
                     Op::Literal {
                         plan_ptr: pl as *const crate::bytecode::StaticKeyPlan as u64,
                         shape,
                         val_base,
                         count,
-                        dst,
                         ip: ip as u32,
+                        vals,
                     },
                     Rep::Tagged,
                     Some(s),
@@ -4667,17 +5049,25 @@ fn translate(
             let o = b.tagged(defs[obj as usize]);
             let k = b.index_key(defs[key as usize]);
             let s = fs.id(b, defs);
+            let ta = if f.is_top {
+                f.ta_regs.iter().position(|&r| r == obj).map(|k| k as u8)
+            } else if let Some(&slot) = b.inlined_ta.get(&(f.func_id, obj)) {
+                Some(slot)
+            } else if (b.ta_count as usize) < MAX_TA_RECORDS {
+                let slot = b.ta_count;
+                b.ta_count += 1;
+                b.inlined_ta.insert((f.func_id, obj), slot);
+                Some(slot)
+            } else {
+                None
+            };
             defs[dst as usize] = b.push_out(
                 Op::GetIndex {
                     obj: o,
                     key: k,
                     ip: ip as u32,
                     packed: obj as u64 | (key as u64) << 16,
-                    ta: if f.is_top {
-                        f.ta_regs.iter().position(|&r| r == obj).map(|k| k as u8)
-                    } else {
-                        None
-                    },
+                    ta,
                     inlined: !f.is_top,
                     keyed: f.keyed_get.and_then(|m| m.get(&ip)).cloned(),
                 },
@@ -4705,24 +5095,47 @@ fn translate(
             );
         }
         Instr::Add { dst, a, b: c } | Instr::Sub { dst, a, b: c }
-            if !f.generic(ip) && !f.arith_double(ip) && b.rep(defs[a as usize]) == Rep::I32 && b.rep(defs[c as usize]) == Rep::I32 =>
+            if f.i32_spec_why(ip).is_some()
+                && ((b.rep(defs[a as usize]) == Rep::I32 && b.rep(defs[c as usize]) == Rep::I32)
+                    || match *ins {
+                        Instr::Sub { .. } => {
+                            matches!(b.rep(defs[a as usize]), Rep::I32 | Rep::Tagged)
+                                && matches!(b.rep(defs[c as usize]), Rep::I32 | Rep::Tagged)
+                        }
+                        Instr::Add { .. } => {
+                            (b.rep(defs[a as usize]) == Rep::I32
+                                && matches!(b.rep(defs[c as usize]), Rep::I32 | Rep::Tagged))
+                                || (b.rep(defs[c as usize]) == Rep::I32
+                                    && matches!(b.rep(defs[a as usize]), Rep::I32 | Rep::Tagged))
+                        }
+                        _ => false,
+                    }) =>
         {
-            // Small-integer speculation: an overflow resumes the interpreter
-            // here, and the site is a double's next time (`generic`).
-            let (x, y) = (defs[a as usize], defs[c as usize]);
+            // Small-integer speculation: a non-int32 operand or overflow
+            // resumes the interpreter here and sets `SPEC_I32_BIT` so the site
+            // downgrades cleanly to `f64` (`AddF`/`SubF`) rather than `AddT`
+            // (and preserves inlining when inside an inlined callee).
+            let why = f.i32_spec_why(ip).expect("checked");
+            let x = b.i32_exact(defs[a as usize], why, fs, defs);
+            let y = b.i32_exact(defs[c as usize], why, fs, defs);
             let wrap = f.trunc.get(ip).copied().unwrap_or(false);
             let op = if matches!(*ins, Instr::Add { .. }) {
                 Op::AddI(x, y, wrap)
             } else {
                 Op::SubI(x, y, wrap)
             };
-            let s = fs.id(b, defs);
+            let s = fs.id_why(b, defs, why);
             defs[dst as usize] = b.push_out(op, Rep::I32, Some(s));
         }
-        Instr::AddInt { dst, a, imm, .. } if !f.generic(ip) && !f.arith_double(ip) && b.rep(defs[a as usize]) == Rep::I32 => {
-            let s = fs.id(b, defs);
+        Instr::AddInt { dst, a, imm, .. }
+            if f.i32_spec_why(ip).is_some()
+                && matches!(b.rep(defs[a as usize]), Rep::I32 | Rep::Tagged) =>
+        {
+            let why = f.i32_spec_why(ip).expect("checked");
+            let x = b.i32_exact(defs[a as usize], why, fs, defs);
+            let s = fs.id_why(b, defs, why);
             let wrap = f.trunc.get(ip).copied().unwrap_or(false);
-            defs[dst as usize] = b.push_out(Op::AddIK(defs[a as usize], imm, wrap), Rep::I32, Some(s));
+            defs[dst as usize] = b.push_out(Op::AddIK(x, imm, wrap), Rep::I32, Some(s));
         }
         Instr::Add { dst, a, b: c } | Instr::Sub { dst, a, b: c } | Instr::Mul { dst, a, b: c } | Instr::Div { dst, a, b: c } => {
             let x = b.f64(defs[a as usize], fs, defs);
@@ -4921,6 +5334,7 @@ fn translate(
                         str_slot_ptr,
                         arr_slot_ptr,
                         kind_idx,
+                        class_proven: false,
                     },
                 }
             };
@@ -4955,7 +5369,7 @@ fn translate(
                     Some(s_guard),
                 );
                 let cv = b.konst(Op::ConstTagged(value), Rep::Tagged);
-                b.inline_call(callee, fid, Some(cv), o, &[], s, f.callees, f.inline_depth + 1)?
+                b.inline_call(callee, fid, Some(cv), o, &[], s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
             } else if let Some(InlinePlan::ClassPoly {
                 callee,
                 fid,
@@ -4967,7 +5381,7 @@ fn translate(
             {
                 let o = b.tagged(defs[obj as usize]);
                 let fb = make_top_prop_slow(false);
-                b.inline_class_poly(callee, *fid, *value, *epoch, ways, o, &[], s, fb, f.callees)?
+                b.inline_class_poly(callee, *fid, *value, *epoch, ways, o, &[], s, f.i32_spec_for_inline(ip), fb, f.callees)?
             } else if let Some(&op) = f.math_reads.get(&ip) {
                 // `Math.<op>` for a `MathOp`: the receiver is the intrinsic
                 // `Math` holding its intrinsic method, a constant then.
@@ -5024,6 +5438,7 @@ fn translate(
                         PropSlow::InlineMega {
                             key_id: inline_key_id,
                             callee_fid: f.func_id as u32,
+                            callee_ip: ip as u32,
                             name,
                         }
                     };
@@ -5053,6 +5468,7 @@ fn translate(
                     PropSlow::InlineMega {
                         key_id: inline_key_id,
                         callee_fid: f.func_id as u32,
+                        callee_ip: ip as u32,
                         name,
                     }
                 };
@@ -5065,6 +5481,20 @@ fn translate(
                     Rep::Tagged,
                     Some(s),
                 )
+            } else if (!f.is_top || !f.generic(ip))
+                && f.heap.char_code_at_intrinsic_bits != 0
+                && !f.class_read.is_some_and(|m| m.contains_key(&ip))
+                && f.p
+                    .string_constants
+                    .get(name as usize)
+                    .is_some_and(|k| k == "charCodeAt")
+            {
+                let o = b.tagged(defs[obj as usize]);
+                let _ptr = b.push_out(Op::GuardCharCodeStr(o), Rep::Raw, Some(s));
+                b.konst(
+                    Op::ConstTagged(f.heap.char_code_at_intrinsic_bits),
+                    Rep::Tagged,
+                )
             } else if !f.is_top {
                 let o = b.tagged(defs[obj as usize]);
                 b.push_out(
@@ -5072,6 +5502,7 @@ fn translate(
                         obj: o,
                         key_id: inline_key_id,
                         callee_fid: f.func_id as u32,
+                        callee_ip: ip as u32,
                         name,
                     },
                     Rep::Tagged,
@@ -5129,30 +5560,43 @@ fn translate(
                     },
                     dst,
                     d3_probe,
+                    d3_cached: None,
                 },
             };
             defs[dst as usize] = match inline {
                 Some(&InlinePlan::Single(callee_info, Site::Call { fid })) => {
                     let cv = b.tagged(defs[callee as usize]);
-                    let s_fid = fs.id_why(b, defs, ip as u32 | GUARD_FID_BIT);
-                    b.push_out(Op::GuardFid { v: cv, fid }, Rep::Void, Some(s_fid));
+                    let fid_proven = matches!(
+                        b.insts[cv as usize].op,
+                        Op::ConstTagged(bits) if f.const_global_fids.get(&bits) == Some(&fid)
+                    );
+                    if !fid_proven {
+                        let s_fid = fs.id_why(b, defs, ip as u32 | GUARD_FID_BIT);
+                        b.push_out(Op::GuardFid { v: cv, fid }, Rep::Void, Some(s_fid));
+                    }
                     let this = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
                 }
                 Some(InlinePlan::Poly(arms)) => {
                     let cv = b.tagged(defs[callee as usize]);
                     let this = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_poly_call(arms, cv, this, &args, s, fallback_op(), f.callees)?
+                    b.inline_poly_call(arms, cv, this, &args, s, f.i32_spec_for_inline(ip), fallback_op(), f.callees)?
                 }
                 _ if nested.is_some() => {
                     let (callee_info, fid) = nested.expect("checked");
                     let cv = b.tagged(defs[callee as usize]);
-                    b.push_out(Op::GuardFid { v: cv, fid }, Rep::Void, Some(s));
+                    let fid_proven = matches!(
+                        b.insts[cv as usize].op,
+                        Op::ConstTagged(bits) if f.const_global_fids.get(&bits) == Some(&fid)
+                    );
+                    if !fid_proven {
+                        b.push_out(Op::GuardFid { v: cv, fid }, Rep::Void, Some(s));
+                    }
                     let this = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
                 }
                 _ => {
                     if !f.is_top {
@@ -5256,6 +5700,7 @@ fn translate(
                             ) && !crate::vm::is_private_key(s)
                         }),
                         d3_probe,
+                        class_proven: false,
                     },
                 }
             };
@@ -5280,7 +5725,7 @@ fn translate(
                 let o = b.tagged(defs[obj as usize]);
                 let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
                 let fb = make_top_method_slow();
-                b.inline_class_poly(callee_info, fid, value, epoch, ways, o, &args, s, fb, f.callees)?
+                b.inline_class_poly(callee_info, fid, value, epoch, ways, o, &args, s, f.i32_spec_for_inline(ip), fb, f.callees)?
             } else {
             match method_target {
                 Some((callee_info, Site::Method { shape, slot, fid })) => {
@@ -5297,7 +5742,7 @@ fn translate(
                     );
                     b.push_out(Op::GuardFid { v: m, fid }, Rep::Void, Some(s));
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(m), o, &args, s, f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
                 }
                 Some((
                     callee_info,
@@ -5329,16 +5774,17 @@ fn translate(
                     );
                     let cv = b.konst(Op::ConstTagged(value), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), o, &args, s, f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
                 }
-                _ if (!f.is_top || !f.generic(ip))
+                _ if (!f.is_top || !f.generic.is_some_and(|g| g.contains(&ALL_SITES)))
                     && argc == 1
                     && f.p.string_constants.get(name as usize).is_some_and(|k| k == "charCodeAt") =>
                 {
                     let o = b.tagged(defs[obj as usize]);
                     let k = b.index_key(defs[arg_base as usize]);
                     let ptr = b.emit(Op::CharCodeStr(o), Rep::Raw);
-                    b.push_out(Op::CharCodeAt { ptr, obj: o, idx: k }, Rep::I32, Some(s))
+                    let rep = if f.is_top && f.generic(ip) { Rep::Tagged } else { Rep::I32 };
+                    b.push_out(Op::CharCodeAt { ptr, obj: o, idx: k }, rep, Some(s))
                 }
                 _ if (!f.is_top || !f.generic(ip))
                     && argc == 0
@@ -5425,30 +5871,57 @@ fn translate(
                     },
                     dst,
                     d3_probe,
+                    d3_cached: None,
                 },
             };
             defs[dst as usize] = match inline {
                 Some(&InlinePlan::Single(callee_info, Site::Call { fid })) => {
                     let cv = b.tagged(defs[callee as usize]);
-                    let s_fid = fs.id_why(b, defs, ip as u32 | GUARD_FID_BIT);
-                    b.push_out(Op::GuardFid { v: cv, fid }, Rep::Void, Some(s_fid));
+                    let fid_proven = matches!(
+                        b.insts[cv as usize].op,
+                        Op::ConstTagged(bits) if f.const_global_fids.get(&bits) == Some(&fid)
+                    );
+                    if !fid_proven {
+                        let s_fid = fs.id_why(b, defs, ip as u32 | GUARD_FID_BIT);
+                        b.push_out(Op::GuardFid { v: cv, fid }, Rep::Void, Some(s_fid));
+                    }
                     let this = b.tagged(defs[this_v as usize]);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
                 }
                 Some(InlinePlan::Poly(arms)) => {
                     let cv = b.tagged(defs[callee as usize]);
                     let this = b.tagged(defs[this_v as usize]);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_poly_call(arms, cv, this, &args, s, fallback_op(), f.callees)?
+                    b.inline_poly_call(arms, cv, this, &args, s, f.i32_spec_for_inline(ip), fallback_op(), f.callees)?
                 }
                 _ if nested.is_some() => {
                     let (callee_info, fid) = nested.expect("checked");
                     let cv = b.tagged(defs[callee as usize]);
-                    b.push_out(Op::GuardFid { v: cv, fid }, Rep::Void, Some(s));
+                    let fid_proven = matches!(
+                        b.insts[cv as usize].op,
+                        Op::ConstTagged(bits) if f.const_global_fids.get(&bits) == Some(&fid)
+                    );
+                    if !fid_proven {
+                        b.push_out(Op::GuardFid { v: cv, fid }, Rep::Void, Some(s));
+                    }
                     let this = b.tagged(defs[this_v as usize]);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.callees, f.inline_depth + 1)?
+                    b.inline_call(callee_info, fid, Some(cv), this, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                }
+                _ if (!f.is_top || !f.generic.is_some_and(|g| g.contains(&ALL_SITES)))
+                    && argc == 1
+                    && f.heap.char_code_at_intrinsic_bits != 0
+                    && matches!(
+                        b.insts[defs[callee as usize] as usize].op,
+                        Op::ConstTagged(bits) if bits == f.heap.char_code_at_intrinsic_bits
+                    ) =>
+                {
+                    let o = b.tagged(defs[this_v as usize]);
+                    let k = b.index_key(defs[arg_base as usize]);
+                    let ptr = b.emit(Op::CharCodeStr(o), Rep::Raw);
+                    let rep = if f.is_top && f.generic(ip) { Rep::Tagged } else { Rep::I32 };
+                    b.push_out(Op::CharCodeAt { ptr, obj: o, idx: k }, rep, Some(s))
                 }
                 _ => {
                     if !f.is_top {
@@ -5698,12 +6171,16 @@ fn translate(
             return Some(Flow::Exit);
         }
         Instr::LoadGlobalOrUndefined { dst, idx } => {
-            let s = fs.id(b, defs);
-            defs[dst as usize] = if f.slow_global_loads.is_some_and(|set| set.contains(&idx)) {
-                b.push_out(Op::LoadGlobalOrUndefSlow { idx, ip: ip as u32 }, Rep::Tagged, Some(s))
+            if let Some(&bits) = f.const_globals.get(&idx) {
+                defs[dst as usize] = b.const_val(bits);
             } else {
-                b.push_out(Op::LoadGlobalOrUndef(idx), Rep::Tagged, Some(s))
-            };
+                let s = fs.id(b, defs);
+                defs[dst as usize] = if f.slow_global_loads.is_some_and(|set| set.contains(&idx)) {
+                    b.push_out(Op::LoadGlobalOrUndefSlow { idx, ip: ip as u32 }, Rep::Tagged, Some(s))
+                } else {
+                    b.push_out(Op::LoadGlobalOrUndef(idx), Rep::Tagged, Some(s))
+                };
+            }
         }
         Instr::LoadCallee { dst } => {
             let s = fs.id(b, defs);
@@ -6530,10 +7007,11 @@ impl FsCtx<'_> {
 
     fn id_why(&mut self, b: &mut Builder, defs: &[V], why: u32) -> u32 {
         let base_id = self.id(b, defs);
+        let base_ip = b.states[base_id as usize].ip;
         let regs = b.states[base_id as usize].regs.clone();
         let id = b.states.len() as u32;
         b.states.push(FrameState {
-            ip: self.ip,
+            ip: base_ip,
             why,
             regs,
         });
@@ -6541,7 +7019,7 @@ impl FsCtx<'_> {
     }
 }
 
-struct Builder {
+struct Builder<'a> {
     insts: Vec<Inst>,
     states: Vec<FrameState>,
     blocks: Vec<Block>,
@@ -6573,9 +7051,29 @@ struct Builder {
     /// The current block's directly-routable `LoadGlobal(idx)` CSE cache,
     /// cleared on `Op::may_reshape()` and `Op::StoreGlobal(..)`.
     global_memo: Vec<(u32, V)>,
+    /// Number of stack `TA_RECORD` slots allocated across top-level and inlined `GetIndex`es.
+    ta_count: u8,
+    /// Shared `TA_RECORD` slot per `(inlined_callee_fid, callee_obj_reg)`.
+    inlined_ta: FxHashMap<(u64, u16), u8>,
+    /// Immutable evaluated ES module `const` global values (`gidx -> Value bits`).
+    const_globals: &'a FxHashMap<u32, u64>,
+    /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
+    const_global_fids: &'a FxHashMap<u64, u32>,
 }
 
-impl Builder {
+impl Builder<'_> {
+    fn const_val(&mut self, bits: u64) -> V {
+        let val = Value::from_bits(bits);
+        if val.is_int() {
+            self.konst(Op::ConstI32(val.as_int()), Rep::I32)
+        } else if val.is_number() {
+            self.konst(Op::ConstF64(val.as_f64()), Rep::F64)
+        } else if val.is_bool() {
+            self.konst(Op::ConstBool(val.as_bool()), Rep::Bool)
+        } else {
+            self.konst(Op::ConstTagged(bits), Rep::Tagged)
+        }
+    }
     fn is_atom_or_prim(&mut self, x: V) -> V {
         if let Some(&(_, ok)) = self.atom_memo.iter().find(|&&(v, _)| v == x) {
             return ok;
@@ -6692,7 +7190,7 @@ impl Builder {
         for (k, &a) in args.iter().take(c.param_count as usize).enumerate() {
             reps[1 + k] = self.rep(a);
         }
-        inline_sim(callee, reps, args.len()).map(|(_, path)| path)
+        inline_sim(callee, reps, args.len(), self.const_globals).map(|(_, path)| path)
     }
 
     /// Inline `callee` at the current call site: straight-line when `inline_sim`
@@ -6706,13 +7204,14 @@ impl Builder {
         this: V,
         args: &[V],
         call_fs: u32,
+        i32_spec_blame: Option<u32>,
         callees: &FxHashMap<u32, super::OptCallee>,
         depth: u8,
     ) -> Option<V> {
         let res = if let Some(path) = self.inline_path(callee, args) {
-            self.inline(callee, callee_v, this, args, call_fs, &path, callees, depth)
+            self.inline(callee, callee_v, this, args, call_fs, i32_spec_blame, &path, callees, depth)
         } else {
-            self.inline_cfg(callee, callee_v, this, args, call_fs, callees, depth)
+            self.inline_cfg(callee, callee_v, this, args, call_fs, i32_spec_blame, callees, depth)
         };
         if res.is_some() && !self.inlined_callees.contains(&callee_fid) {
             self.inlined_callees.push(callee_fid);
@@ -6731,6 +7230,7 @@ impl Builder {
         this: V,
         args: &[V],
         call_fs: u32,
+        i32_spec_blame: Option<u32>,
         fallback_op: Op,
         callees: &FxHashMap<u32, super::OptCallee>,
     ) -> Option<V> {
@@ -6759,7 +7259,7 @@ impl Builder {
             self.const_obj_memo = entry_const_objs.clone();
             self.global_memo = entry_globals.clone();
             self.cur_preds = vec![check_blk];
-            let rv = self.inline_call(callee_info, fid, Some(callee_v), this, args, call_fs, callees, 1)?;
+            let rv = self.inline_call(callee_info, fid, Some(callee_v), this, args, call_fs, i32_spec_blame, callees, 1)?;
             let rv_t = self.tagged(rv);
             let arm_exit = self.cur_block;
             debug_assert_eq!(arm_exit as usize, self.blocks.len());
@@ -6829,6 +7329,7 @@ impl Builder {
         this: V,
         args: &[V],
         call_fs: u32,
+        i32_spec_blame: Option<u32>,
         fallback_op: Op,
         callees: &FxHashMap<u32, super::OptCallee>,
     ) -> Option<V> {
@@ -6864,7 +7365,7 @@ impl Builder {
         self.global_memo = entry_globals.clone();
         self.cur_preds = vec![check_blk];
         let cv = self.konst(Op::ConstTagged(value), Rep::Tagged);
-        let rv = self.inline_call(callee_info, fid, Some(cv), this, args, call_fs, callees, 1)?;
+        let rv = self.inline_call(callee_info, fid, Some(cv), this, args, call_fs, i32_spec_blame, callees, 1)?;
         let rv_t = self.tagged(rv);
         let arm_exit = self.cur_block;
         debug_assert_eq!(arm_exit as usize, self.blocks.len());
@@ -6921,6 +7422,7 @@ impl Builder {
         this: V,
         args: &[V],
         call_fs: u32,
+        i32_spec_blame: Option<u32>,
         path: &[usize],
         callees: &FxHashMap<u32, super::OptCallee>,
         depth: u8,
@@ -6939,6 +7441,8 @@ impl Builder {
             defs[1 + k] = a;
         }
         let heap = self.heap;
+        let const_globals = self.const_globals;
+        let const_global_fids = self.const_global_fids;
         let callee = Fn {
             p: c,
             is_top: false,
@@ -6963,6 +7467,7 @@ impl Builder {
             keyed_set: None,
             new_empty_colls: None,
             super_ctors: None,
+            add_sets: None,
             slow_global_loads: None,
             callee_sites: (depth == 1).then_some(&callee_info.sites),
             callee_v,
@@ -6976,6 +7481,9 @@ impl Builder {
             cross_plan: None,
             class_read: None,
             opt_non_d3: None,
+            const_globals,
+            const_global_fids,
+            i32_spec_blame,
         };
         let mut fs = FsCtx {
             ip: 0,
@@ -7010,6 +7518,7 @@ impl Builder {
         this: V,
         args: &[V],
         call_fs: u32,
+        i32_spec_blame: Option<u32>,
         callees: &FxHashMap<u32, super::OptCallee>,
         depth: u8,
     ) -> Option<V> {
@@ -7077,6 +7586,8 @@ impl Builder {
         let undef = self.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged);
         let math = self.math;
         let heap = self.heap;
+        let const_globals = self.const_globals;
+        let const_global_fids = self.const_global_fids;
         let callee = Fn {
             p: c,
             is_top: false,
@@ -7101,6 +7612,7 @@ impl Builder {
             keyed_set: None,
             new_empty_colls: None,
             super_ctors: None,
+            add_sets: None,
             slow_global_loads: None,
             callee_sites: (depth == 1).then_some(&callee_info.sites),
             callee_v,
@@ -7114,6 +7626,9 @@ impl Builder {
             cross_plan: None,
             class_read: None,
             opt_non_d3: None,
+            const_globals,
+            const_global_fids,
+            i32_spec_blame,
         };
         let mut fs = FsCtx {
             ip: 0,
@@ -7314,6 +7829,17 @@ impl Builder {
         if self.rep(x) == Rep::I32 && self.rep(y) == Rep::I32 {
             return self.emit(Op::CmpI(cmp, x, y), Rep::Bool);
         }
+        if let Some(why) = f.i32_spec_why(ip) {
+            if ((self.rep(x) == Rep::I32 && self.rep(y) == Rep::Tagged)
+                || (self.rep(y) == Rep::I32 && self.rep(x) == Rep::Tagged))
+                && !matches!(self.insts[x as usize].op, Op::ConstTagged(bits) if !Value::from_bits(bits).is_int())
+                && !matches!(self.insts[y as usize].op, Op::ConstTagged(bits) if !Value::from_bits(bits).is_int())
+            {
+                let xi = self.i32_exact(x, why, fs, defs);
+                let yi = self.i32_exact(y, why, fs, defs);
+                return self.emit(Op::CmpI(cmp, xi, yi), Rep::Bool);
+            }
+        }
         let xf = self.f64(x, fs, defs);
         let yf = self.f64(y, fs, defs);
         self.emit(Op::CmpF(cmp, xf, yf), Rep::Bool)
@@ -7356,6 +7882,24 @@ impl Builder {
                 c
             }
         }
+    }
+
+    /// `v` as an exact i32: succeeds only when `v` is already `Rep::I32` or a
+    /// boxed `Value::is_int` (`Op::TaggedToI32Exact`, blaming `why` on deopt so
+    /// float values downgrade cleanly to `f64`).
+    fn i32_exact(&mut self, v: V, why: u32, fs: &mut FsCtx, defs: &[V]) -> V {
+        if self.rep(v) == Rep::I32 {
+            return v;
+        }
+        if let Some(&(_, _, c)) = self.memo.iter().find(|&&(a, r, c)| {
+            a == v && r == Rep::I32 && matches!(self.insts[c as usize].op, Op::TaggedToI32Exact(_))
+        }) {
+            return c;
+        }
+        let s = fs.id_why(self, defs, why);
+        let c = self.push_out(Op::TaggedToI32Exact(v), Rep::I32, Some(s));
+        self.memo.push((v, Rep::I32, c));
+        c
     }
 
     /// `v` as an i32 by ToInt32.

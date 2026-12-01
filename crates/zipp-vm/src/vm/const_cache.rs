@@ -368,6 +368,7 @@ mod tests {
         let slot = cached.heap_index();
         vm.heap.set_nursery(false);
         vm.gc_stress = true;
+        vm.heap.set_jit_slow_flag(crate::heap::JIT_SLOW_GC_STRESS, true);
         vm.maybe_gc();
 
         assert!(!vm.heap.free_indices().contains(&slot));

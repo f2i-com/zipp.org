@@ -1655,9 +1655,15 @@ pub(crate) extern "win64" fn jit_opt_deopt(vm: *mut core::ffi::c_void, func_id: 
     let vm = unsafe { &mut *(vm as *mut Vm) };
     if crate::jitlog_enabled() && vm.jit.opt_first_deopt(func_id, ip) {
         let code = &vm.func(func_id as usize).code;
-        let raw_ip = if ip == u32::MAX { ip } else { ip & !(1u32 << 30) };
+        let raw_ip = if ip == u32::MAX {
+            ip
+        } else {
+            ip & !((1u32 << 30) | (1u32 << 29))
+        };
         let tag = if ip != u32::MAX && (ip & (1u32 << 30)) != 0 {
             " (GuardFid)"
+        } else if ip != u32::MAX && (ip & (1u32 << 29)) != 0 {
+            " (SpecI32)"
         } else {
             ""
         };
@@ -6627,14 +6633,20 @@ fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bit
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let re_idx = recv.heap_index();
-    let ok_re = match vm.heap.get(re_idx) {
-        HeapObj::RegExp(re) => {
-            (re.core.flag_bits & (crate::vm::proxy_regexp::ITFB_GLOBAL | crate::vm::proxy_regexp::ITFB_STICKY)) == 0
-                && re.last_index.is_int()
+    let Some(fbits) = (match vm.heap.get(re_idx) {
+        HeapObj::RegExp(re)
+            if (re.core.flag_bits
+                & (crate::vm::proxy_regexp::ITFB_GLOBAL | crate::vm::proxy_regexp::ITFB_STICKY))
+                == 0
+                && re.last_index.is_int() =>
+        {
+            Some(re.core.flag_bits)
         }
-        _ => false,
+        _ => None,
+    }) else {
+        return crate::codegen::SELF_CALL_DEOPT;
     };
-    if !ok_re || !matches!(vm.heap.get(input.heap_index()), HeapObj::Str(_)) {
+    if !matches!(vm.heap.get(input.heap_index()), HeapObj::Str(_)) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let test_ok = match callee_bits {
@@ -6644,7 +6656,7 @@ fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bit
     if !test_ok || !vm.regexp_exec_fast_ok(re_idx) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    match vm.regexp_exec_impl(re_idx, input, false) {
+    match vm.regexp_exec_impl_prebits(re_idx, input, false, Some(fbits)) {
         Ok(r) => Value::bool(r != Value::NULL).bits(),
         Err(_) => crate::codegen::SELF_CALL_DEOPT,
     }
@@ -8987,6 +8999,103 @@ pub(crate) fn warm_mega_method_memo(
 /// zero FFI. Returns `SELF_CALL_DEOPT` on getters, Proxies, private keys,
 /// deferred namespaces, or non-heap receivers so the caller deopts cleanly to
 /// `call_fs` without executing any user code or mutating JS state.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+/// Harvest an observed `(shape, slot)` pair on a Tier O `GetPropShape` /
+/// `GetPropPoly` / `InlineMegaGetProp` cold `<stub:mega_prop>` hit so both
+/// top-level and inlined polymorphic reads self-upgrade to `Op::GetPropPoly`
+/// without being permanently trapped at 1 shape. Pure read-only heap access:
+/// never allocates JS objects, triggers GC, or runs user JS.
+/// Bit 31 of `target_ip` in `jit_opt_poly_harvest` marks a `SetProp` site
+/// (only writable own-data slots are harvested; absent slots are never recorded).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const POLY_HARVEST_SET_BIT: u32 = 1 << 31;
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_opt_poly_harvest(
+    vm: *mut core::ffi::c_void,
+    obj_bits: u64,
+    packed_fids: u64,
+    packed_ip_name: u64,
+) {
+    const MAX_POLY_WAYS: usize = 8;
+    const MAX_POLY_REPLANS: u8 = 1;
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let caller_fid = (packed_fids >> 32) as u32;
+    let target_fid = packed_fids as u32;
+    let raw_target_ip = (packed_ip_name >> 32) as u32;
+    let is_set = (raw_target_ip & POLY_HARVEST_SET_BIT) != 0;
+    let target_ip = raw_target_ip & !POLY_HARVEST_SET_BIT;
+    let name_idx = packed_ip_name as u32;
+    let Some(budget) = vm.opt_harvest_budget.get_mut(caller_fid as usize) else {
+        return;
+    };
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let remaining = *budget;
+    let obj = Value::from_bits(obj_bits);
+    if obj.is_heap() && vm.deferred_ns_state.is_empty() {
+        let idx = obj.heap_index();
+        if let Some(key) = vm
+            .func(target_fid as usize)
+            .string_constants
+            .get(name_idx as usize)
+        {
+            if !is_private_key(key) && vm.ic_obj_ok(idx) {
+                let pair = match vm.heap.get(idx) {
+                    HeapObj::Object(m) if !m.is_ctor && m.shape() != crate::shape::DICT => {
+                        let sh = m.shape();
+                        if let Some(slot) = vm.own_pos(m, key) {
+                            let attr = m.attr_at(slot);
+                            if !attr.accessor && (!is_set || attr.writable) {
+                                Some((sh, slot as u32))
+                            } else {
+                                None
+                            }
+                        } else if !is_set
+                            && m.class.is_none()
+                            && !vm.proto_of.has(idx)
+                            && vm.obj_proto != 0
+                            && vm.obj_proto_setup_ver != u32::MAX
+                            && vm.heap.version_of(vm.obj_proto) == vm.obj_proto_setup_ver
+                            && vm.realm_global_objs.is_empty()
+                            && vm.obj_proto_lacks_key(key.as_str())
+                        {
+                            Some((sh, crate::codegen::SHAPE_PAIR_ABSENT_SLOT))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((sh, sl)) = pair {
+                    let obs = vm.opt_poly_obs.entry((target_fid, target_ip)).or_default();
+                    if obs.iter().any(|&(s, _)| s == sh) {
+                        // Shape already observed (e.g. via another caller sharing this
+                        // inlined callee), yet missed caller's compiled ways => replan helps.
+                        vm.opt_poly_harvest_gained.insert(caller_fid);
+                    } else if obs.len() < MAX_POLY_WAYS {
+                        obs.push((sh, sl));
+                        vm.opt_poly_harvest_gained.insert(caller_fid);
+                    }
+                }
+            }
+        }
+    }
+    if remaining == 0 {
+        if vm.opt_poly_harvest_gained.remove(&caller_fid) {
+            let entry = vm.opt_poly_replans.entry(caller_fid).or_insert(0);
+            if *entry < MAX_POLY_REPLANS {
+                *entry += 1;
+                vm.jit.opt_poly_replan(caller_fid);
+            }
+        } else {
+            vm.opt_poly_replans.insert(caller_fid, MAX_POLY_REPLANS);
+        }
+    }
+}
+
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_inline_mega_get_prop(
     vm: *mut core::ffi::c_void,
@@ -11799,11 +11908,11 @@ env_off_switch! {
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AddWay {
-    func: u32,
+    pub(crate) func: u32,
     name: u32,
     /// `shape::DICT` (0) marks an empty way.
     before: u32,
-    after: u32,
+    pub(crate) after: u32,
     /// The receiver's [[Prototype]] as a heap index, `u32::MAX` for null.
     /// Unused for a class instance, whose prototype is its class's.
     proto: u32,
@@ -13711,9 +13820,9 @@ impl<'p> Vm<'p> {
     /// Whether one more native call level would pass this VM's cap.
     #[inline(always)]
     pub(crate) fn at_call_cap(&self) -> bool {
-        let at = self.jit_call_depth >= self.jit_call_cap;
+        let at = self.jit.hot.call_depth >= self.jit_call_cap;
         if at && crate::jitlog_enabled() {
-            eprintln!("[jit] native call cap depth={}", self.jit_call_depth);
+            eprintln!("[jit] native call cap depth={}", self.jit.hot.call_depth);
         }
         at
     }
@@ -14162,7 +14271,7 @@ pub(crate) extern "win64" fn jit_cross3_finish(
         // The callee's own deeper call threw and its native code signalled
         // unwind via a bail with the throw pending: unwind, never resume.
         vm.regs.truncate(new_base);
-        vm.jit_call_depth -= 1;
+        vm.jit.hot.call_depth -= 1;
         vm.osr_deopt_exempt = true;
         return crate::codegen::CALL_THREW;
     }
@@ -14173,7 +14282,7 @@ pub(crate) extern "win64" fn jit_cross3_finish(
         let e = vm.alloc_error_from_message("RangeError: Maximum call stack size exceeded");
         vm.pending_throw = Some(e);
         vm.regs.truncate(new_base);
-        vm.jit_call_depth -= 1;
+        vm.jit.hot.call_depth -= 1;
         vm.osr_deopt_exempt = true;
         return crate::codegen::CALL_THREW;
     }
@@ -14257,7 +14366,7 @@ pub(crate) extern "win64" fn jit_cross3_finish(
             }
         }
     };
-    vm.jit_call_depth -= 1;
+    vm.jit.hot.call_depth -= 1;
     out
 }
 

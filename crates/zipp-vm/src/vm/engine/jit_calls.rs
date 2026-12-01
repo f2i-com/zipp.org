@@ -841,7 +841,7 @@ impl<'p> Vm<'p> {
                 callee: cv,
             });
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let regs_ptr = unsafe { self.regs.as_mut_ptr().add(new_base) } as *mut u64;
         let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
         // SAFETY: `entry` is `fid`'s Tier-C win64 code (mmap'd, never moves);
@@ -862,7 +862,7 @@ impl<'p> Vm<'p> {
                     self.frames.pop();
                 }
                 self.regs.truncate(new_base);
-                self.jit_call_depth -= 1;
+                self.jit.hot.call_depth -= 1;
                     crate::vm::helpers_misc::crossstats::decline(
                         crate::vm::helpers_misc::crossstats::DECL_ACTIVATION,
                     );
@@ -966,7 +966,7 @@ impl<'p> Vm<'p> {
                     self.alloc_error_from_message("RangeError: Maximum call stack size exceeded");
                 self.pending_throw = Some(e);
                 self.regs.truncate(new_base);
-                self.jit_call_depth -= 1;
+                self.jit.hot.call_depth -= 1;
                 self.osr_deopt_exempt = true;
                 return CALL_THREW;
             }
@@ -1014,7 +1014,7 @@ impl<'p> Vm<'p> {
                 CALL_THREW
             }
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         out
     }
 
@@ -1606,9 +1606,9 @@ impl<'p> Vm<'p> {
         // a builtin's callback does; anything else gets its frame.
         if let Some(this) = self.frame_free_this(fid, callee, recv) {
             let at = base + arg_base as usize;
-            self.jit_call_depth += 1;
+            self.jit.hot.call_depth += 1;
             let r = self.call_compiled_windowed(callee, this, WinArgs::Regs { at, argc }, fid, closure);
-            self.jit_call_depth -= 1;
+            self.jit.hot.call_depth -= 1;
             if let Some(r) = r {
                 return match r {
                     Ok(v) => v.bits(),
@@ -1735,13 +1735,13 @@ impl<'p> Vm<'p> {
             spill.extend((0..argc).map(|i| self.get(base, arg_base + i)));
             &spill
         };
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         // The compiled caller may have no interpreter frame: an Error this
         // creates still names it (`mark_error_data`).
         let site = std::mem::replace(&mut self.jit_new_site, (packed_fip, self.frames.len()));
         let r = self.construct(cv, args);
         self.jit_new_site = site;
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -1775,7 +1775,7 @@ impl<'p> Vm<'p> {
             // the operand read (the window's Values are roots).
             self.maybe_gc();
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let v = self.get(base, a);
         let r: Result<Value, Thrown> = match op {
             0 => self.get_iterator(v),
@@ -1815,7 +1815,7 @@ impl<'p> Vm<'p> {
                 }
             }
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -1888,13 +1888,13 @@ impl<'p> Vm<'p> {
             spill = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
             &spill
         };
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = if self.static_fn_is_intrinsic(op, callee, this_v) {
             self.static_fn_exec(op, args)
         } else {
             self.call_value(callee, this_v, args)
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -1923,7 +1923,7 @@ impl<'p> Vm<'p> {
         let arg_base = ((packed_args >> 16) & 0xFFFF) as u16;
         let is_construct = (packed_args >> 32) & 1 != 0;
         self.maybe_gc();
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r: Result<Value, Thrown> = (|| {
             if callee != 0xFFFF {
                 let live = self.get(base, callee);
@@ -1958,7 +1958,7 @@ impl<'p> Vm<'p> {
             }
             Ok(v)
         })();
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -1994,7 +1994,7 @@ impl<'p> Vm<'p> {
             // are roots, so the safe point precedes the operand reads.
             self.maybe_gc();
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let o = self.get(base, a);
         let r = if op == 0 {
             let s = self.get(base, b);
@@ -2019,7 +2019,7 @@ impl<'p> Vm<'p> {
                 }
             }
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(()) => o.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -2064,14 +2064,14 @@ impl<'p> Vm<'p> {
         // reads (the window's Values are roots).
         self.maybe_gc();
         let live = self.get(base, callee);
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = if self.global_fn_is_intrinsic(op, live) {
             self.global_fn_value(op, base, arg_base, argc)
         } else {
             let args: Vec<Value> = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
             self.call_value(live, Value::UNDEFINED, &args)
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -2114,7 +2114,7 @@ impl<'p> Vm<'p> {
             self.osr_deopt_exempt = true;
             return SELF_CALL_DEOPT;
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let proto = self.super_base(home, is_static);
         let r = match self.require_object_coercible(proto) {
             Err(t) => Err(t),
@@ -2123,7 +2123,7 @@ impl<'p> Vm<'p> {
                 self.get_member(proto, key, this)
             }
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -2268,7 +2268,7 @@ impl<'p> Vm<'p> {
         {
             return SELF_CALL_DEOPT;
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = match op {
             0 => self.private_get_slow_in(ctx, func_id, ip, name, o, key).map(|v| v.map(|v| v.bits())),
             1 => {
@@ -2281,7 +2281,7 @@ impl<'p> Vm<'p> {
                     .map(|took| took.then_some(v.bits()))
             }
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(Some(bits)) => bits,
             // Resolved names never reach the textual tail that answers this.
@@ -2315,13 +2315,13 @@ impl<'p> Vm<'p> {
         self.maybe_gc();
         let p = self.get(base, (packed_args & 0xFFFF) as u16);
         let f = self.get(base, ((packed_args >> 16) & 0xFFFF) as u16);
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = if (packed_args >> 32) & 1 == 1 {
             self.new_regexp_literal(packed_fip, p, f)
         } else {
             self.new_regexp_value(p, f, false)
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -2352,9 +2352,9 @@ impl<'p> Vm<'p> {
         let a = self.get(base, (packed_args & 0xFFFF) as u16);
         let pat = ((packed_args >> 16) & 0xFF_FFFF) as u32;
         let flg = (packed_args >> 40) as u32;
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = self.regexp_literal_test(func_id as u32, pat, flg, a);
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -2409,7 +2409,7 @@ impl<'p> Vm<'p> {
         // Each of the others allocates its list: the window's Values are
         // roots, so the safe point precedes the operand reads.
         self.maybe_gc();
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let o = self.get(base, obj);
         let r = if op == 3 {
             // ForIn/OfHeadEvaluation: a null/undefined receiver iterates
@@ -2435,7 +2435,7 @@ impl<'p> Vm<'p> {
                     .and_then(|o| self.object_enum_own(o, what))
             }
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -2479,7 +2479,7 @@ impl<'p> Vm<'p> {
         }
         // The window's Values are roots: the safe point may precede the reads.
         self.maybe_gc();
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r: Result<Value, Thrown> = match op {
             0 => self.object_rest_value(
                 base,
@@ -2522,7 +2522,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2532,7 +2532,7 @@ impl<'p> Vm<'p> {
                     self.exec_new_map(sv)
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2542,7 +2542,7 @@ impl<'p> Vm<'p> {
                     self.exec_new_set(sv)
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2555,7 +2555,7 @@ impl<'p> Vm<'p> {
                     if !args_v.is_heap()
                         || !matches!(self.heap.get(args_v.heap_index()), HeapObj::Array(_))
                     {
-                        self.jit_call_depth -= 1;
+                        self.jit.hot.call_depth -= 1;
                         return SELF_CALL_DEOPT;
                     }
                     let key: &'p str =
@@ -2591,7 +2591,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2608,7 +2608,7 @@ impl<'p> Vm<'p> {
                     if !args_v.is_heap()
                         || !matches!(self.heap.get(args_v.heap_index()), HeapObj::Array(_))
                     {
-                        self.jit_call_depth -= 1;
+                        self.jit.hot.call_depth -= 1;
                         return SELF_CALL_DEOPT;
                     }
                     let mut buf = [Value::UNDEFINED; 8];
@@ -2630,7 +2630,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2641,7 +2641,7 @@ impl<'p> Vm<'p> {
                     if !args_v.is_heap()
                         || !matches!(self.heap.get(args_v.heap_index()), HeapObj::Array(_))
                     {
-                        self.jit_call_depth -= 1;
+                        self.jit.hot.call_depth -= 1;
                         return SELF_CALL_DEOPT;
                     }
                     let mut buf = [Value::UNDEFINED; 8];
@@ -2663,7 +2663,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2683,7 +2683,7 @@ impl<'p> Vm<'p> {
                     })
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2702,7 +2702,7 @@ impl<'p> Vm<'p> {
                     self.exec_json_stringify(v, space_v, callee, this_v)
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2716,7 +2716,7 @@ impl<'p> Vm<'p> {
                     self.exec_json_parse(arg, callee, this_v)
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2725,7 +2725,7 @@ impl<'p> Vm<'p> {
                     Ok(self.super_ctor_fetch(home_class_id))
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2739,7 +2739,7 @@ impl<'p> Vm<'p> {
                     .super_ctor_call(base, ip, ctor, home_class_id, arg_base, argc)
                     .map(|()| self.get(base, 0)),
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2752,7 +2752,7 @@ impl<'p> Vm<'p> {
                     .super_ctor_spread_call(base, ip, ctor, home_class_id, args)
                     .map(|()| self.get(base, 0)),
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2767,7 +2767,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2790,7 +2790,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2804,7 +2804,7 @@ impl<'p> Vm<'p> {
                     })
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2828,7 +2828,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
@@ -2839,16 +2839,16 @@ impl<'p> Vm<'p> {
                     self.get_index_concat(o, name, k, func_id)
                 }
                 _ => {
-                    self.jit_call_depth -= 1;
+                    self.jit.hot.call_depth -= 1;
                     return SELF_CALL_DEOPT;
                 }
             },
             _ => {
-                self.jit_call_depth -= 1;
+                self.jit.hot.call_depth -= 1;
                 return SELF_CALL_DEOPT;
             }
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -2893,7 +2893,7 @@ impl<'p> Vm<'p> {
         // operand reads; an op that allocates every iteration (a fresh array)
         // then cannot starve the collector.
         self.maybe_gc();
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = match op {
             0 => {
                 let s = self.get(base, a);
@@ -2934,7 +2934,7 @@ impl<'p> Vm<'p> {
                 }
             }
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -2973,9 +2973,9 @@ impl<'p> Vm<'p> {
             self.osr_deopt_exempt = true;
             return SELF_CALL_DEOPT;
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = self.to_str_value(v);
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(s) => s.bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -3034,9 +3034,9 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = self.instance_of_op(c, v);
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(b) => Value::bool(b).bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -3087,9 +3087,9 @@ impl<'p> Vm<'p> {
         if let Some(v) = self.ctor_store_new(target.0, cv.heap_index(), Value::UNDEFINED, base, arg_base, argc) {
             return Some(v.bits());
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let made = self.flat_new_class_make(cv, target);
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         let (fid, closure, obj, f) = match made {
             Ok(made) => made,
             Err(t) => {
@@ -3101,9 +3101,9 @@ impl<'p> Vm<'p> {
         self.host_result_roots.push(obj);
         if self.ctor_body_framefree(fid) {
             let at = base + arg_base as usize;
-            self.jit_call_depth += 1;
+            self.jit.hot.call_depth += 1;
             let r = self.call_compiled_windowed(f, obj, WinArgs::Regs { at, argc }, fid, closure);
-            self.jit_call_depth -= 1;
+            self.jit.hot.call_depth -= 1;
             if let Some(r) = r {
                 self.host_result_roots.truncate(rooted);
                 return Some(match r {
@@ -3173,9 +3173,9 @@ impl<'p> Vm<'p> {
         if self.heap.gc_requested() {
             self.maybe_gc();
         }
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let r = self.super_ctor_call(base, ip, ctor, home_class_id, arg_base, argc);
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match r {
             Ok(()) => self.get(base, 0).bits(),
             Err(t) => self.jit_thrown_to_sentinel(t),
@@ -3306,9 +3306,9 @@ impl<'p> Vm<'p> {
             }
             if self.ctor_body_framefree(fid) {
                 let at = base + arg_base as usize;
-                self.jit_call_depth += 1;
+                self.jit.hot.call_depth += 1;
                 let r = self.call_compiled_windowed(f, obj, WinArgs::Regs { at, argc }, fid, closure);
-                self.jit_call_depth -= 1;
+                self.jit.hot.call_depth -= 1;
                 if let Some(r) = r {
                     self.host_result_roots.truncate(rooted);
                     return Some(match r {
@@ -3350,9 +3350,9 @@ impl<'p> Vm<'p> {
         // Explicit derived constructor (either `cv` itself or an explicit derived
         // ancestor reached through plain ctor-less subclasses): try frame-free first.
         let at = base + arg_base as usize;
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let ff = self.call_derived_ctor_windowed(chain_slot, entry, obj, at, argc, cv);
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         let fail = |vm: &mut Self, message: &'static str| {
             vm.osr_deopt_exempt = true;
             Some(vm.jit_thrown_to_sentinel(Thrown::from_static(message)))
@@ -3489,9 +3489,9 @@ impl<'p> Vm<'p> {
         // compiled caller's call of it would: no frame for it to read.
         if self.ctor_body_framefree(fid) {
             let at = base + arg_base as usize;
-            self.jit_call_depth += 1;
+            self.jit.hot.call_depth += 1;
             let r = self.call_compiled_windowed(cv, obj, WinArgs::Regs { at, argc }, fid, closure);
-            self.jit_call_depth -= 1;
+            self.jit.hot.call_depth -= 1;
             if let Some(r) = r {
                 self.host_result_roots.truncate(rooted);
                 return Some(match r {
@@ -3746,9 +3746,9 @@ impl<'p> Vm<'p> {
                             }
                             if let Some(this) = self.frame_free_this(fid, callee, recv) {
                                 let at = base + arg_base as usize;
-                                self.jit_call_depth += 1;
+                                self.jit.hot.call_depth += 1;
                                 let r = self.call_compiled_windowed(callee, this, WinArgs::Regs { at, argc }, fid, closure);
-                                self.jit_call_depth -= 1;
+                                self.jit.hot.call_depth -= 1;
                                 if let Some(r) = r {
                                     return match r {
                                         Ok(v) => v.bits(),
@@ -4030,9 +4030,9 @@ impl<'p> Vm<'p> {
         // a builtin's callback does (`call_compiled_windowed`).
         if let Some(this) = self.frame_free_this(fid, callee_v, this_v) {
             let at = base + arg_base as usize;
-            self.jit_call_depth += 1;
+            self.jit.hot.call_depth += 1;
             let r = self.call_compiled_windowed(callee_v, this, WinArgs::Regs { at, argc }, fid, closure);
-            self.jit_call_depth -= 1;
+            self.jit.hot.call_depth -= 1;
             if let Some(r) = r {
                 return match r {
                     Ok(v) => v.bits(),
@@ -4384,7 +4384,7 @@ impl<'p> Vm<'p> {
             // `call_native`, Vec arg allocation, and `call_value_plain`.
             if self.jit.fn_state(fid) == crate::codegen::FN_COMPILED {
                 let at = base + args_at as usize;
-                self.jit_call_depth += 1;
+                self.jit.hot.call_depth += 1;
                 let res = self.call_compiled_windowed(
                     recv,
                     this_v,
@@ -4392,7 +4392,7 @@ impl<'p> Vm<'p> {
                     fid,
                     closure,
                 );
-                self.jit_call_depth -= 1;
+                self.jit.hot.call_depth -= 1;
                 if let Some(res) = res {
                     return Some(match res {
                         Ok(v) => v.bits(),
@@ -4459,7 +4459,7 @@ impl<'p> Vm<'p> {
             return Some(bits);
         }
         if !truncated && self.jit.fn_state(fid) == crate::codegen::FN_COMPILED {
-            self.jit_call_depth += 1;
+            self.jit.hot.call_depth += 1;
             let res = self.call_compiled_windowed(
                 recv,
                 this_v,
@@ -4467,7 +4467,7 @@ impl<'p> Vm<'p> {
                 fid,
                 closure,
             );
-            self.jit_call_depth -= 1;
+            self.jit.hot.call_depth -= 1;
             if let Some(res) = res {
                 return Some(match res {
                     Ok(v) => v.bits(),

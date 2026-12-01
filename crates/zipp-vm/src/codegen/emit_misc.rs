@@ -311,9 +311,8 @@ pub(crate) fn emit_ready_make_closure(
     use crate::bytecode::UpvalSource;
     use crate::heap::UPVAL_MIRROR_PACKED_BIT;
     use crate::vm::host_api::{
-        JIT_ACT_UPVALS_OFFSET, JIT_EVAL_SCOPE_NONEMPTY_OFFSET, JIT_GC_STRESS_OFFSET,
-        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_OBJ_REALM_NONEMPTY_OFFSET,
-        JIT_OBJS_RAW_OFFSET, JIT_READY_CLOSURES_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
+        JIT_ACT_UPVALS_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_OBJS_RAW_OFFSET,
+        JIT_READY_CLOSURES_OFFSET, JIT_SLOW_FLAGS_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
         JIT_UPVALS_MIRROR_RAW_OFFSET,
     };
     let (miss, done) = (ops.new_dynamic_label(), ops.new_dynamic_label());
@@ -324,13 +323,12 @@ pub(crate) fn emit_ready_make_closure(
     let heap_tag_hi16 = (crate::value::Value::heap(0).bits() >> 48) as i32;
 
     // Step 1: all guards BEFORE advancing `ready_closures.next` (pure prefix).
+    const CLOSURE_MASK: i8 = (crate::heap::JIT_SLOW_GC_STRESS
+        | crate::heap::JIT_SLOW_OBJ_REALM
+        | crate::heap::JIT_SLOW_EVAL_SCOPE) as i8;
     dynasm!(ops
-        ; cmp BYTE [rdi + JIT_GC_STRESS_OFFSET as i32], 0
-        ; jne =>miss
-        ; cmp BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32], 0
-        ; jne =>miss
-        ; cmp BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32], 0
-        ; jne =>miss
+        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], CLOSURE_MASK
+        ; jnz =>miss
     );
     if needs_parent_upvals {
         dynasm!(ops
@@ -517,7 +515,14 @@ pub(crate) fn emit_ready_make_closure(
         );
     } else {
         match n {
-            0 => {}
+            0 => {
+                // `sweep_dead_young_slot` leaves recycled `ready_closures`'
+                // `upvals_mirror` untouched for the next popper to overwrite.
+                dynasm!(ops
+                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                    ; mov QWORD [rcx + rax * 8], 0
+                );
+            }
             1 => {
                 dynasm!(ops
                     ; mov r8d, DWORD [rdx + cl.inline_slots_off]
@@ -2839,10 +2844,9 @@ pub(crate) fn emit_inline_ascii_char_code_at(
     done_lbl: dynasmrt::DynamicLabel,
 ) {
     use crate::vm::host_api::{
-        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
-        JIT_STR_PROTO_CCA_FN_BITS_OFFSET, JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET,
-        JIT_STR_PROTO_CCA_VER_OFFSET, JIT_STR_PROTO_IDX_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
-        JIT_UPVALS_MIRROR_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_STR_PROTO_CCA_FN_BITS_OFFSET,
+        JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET, JIT_STR_PROTO_FLAGS_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
+        JIT_UPVALS_MIRROR_RAW_OFFSET,
     };
     let cca_slow = ops.new_dynamic_label();
     dynasm!(ops
@@ -2856,16 +2860,9 @@ pub(crate) fn emit_inline_ascii_char_code_at(
         ; shr rax, 48
         ; cmp eax, 0x7FF9                           // TAG_INT >> 48
         ; jne => cca_slow
-        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne => cca_slow
-        ; mov r11, [rdi + JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET as i32]
-        ; test r11, r11
+        ; test BYTE [rdi + JIT_STR_PROTO_FLAGS_OFFSET as i32], crate::heap::STR_PROTO_CCA_CLEAN as i8
         ; jz => cca_slow
-        ; mov eax, DWORD [rdi + JIT_STR_PROTO_IDX_OFFSET as i32]
-        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-        ; mov r9d, DWORD [rdi + JIT_STR_PROTO_CCA_VER_OFFSET as i32]
-        ; cmp DWORD [r10 + rax * 4], r9d
-        ; jne => cca_slow
+        ; mov r11, [rdi + JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET as i32]
         ; mov r10, [r11]
         ; cmp r10, [rdi + JIT_STR_PROTO_CCA_FN_BITS_OFFSET as i32]
         ; jne => cca_slow
@@ -3312,9 +3309,8 @@ pub(crate) fn emit_inline_str_prop_char_code_at(
     done_lbl: dynasmrt::DynamicLabel,
 ) {
     use crate::vm::host_api::{
-        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
-        JIT_STR_PROTO_CCA_FN_BITS_OFFSET, JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET,
-        JIT_STR_PROTO_CCA_VER_OFFSET, JIT_STR_PROTO_IDX_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_STR_PROTO_CCA_FN_BITS_OFFSET,
+        JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET, JIT_STR_PROTO_FLAGS_OFFSET,
     };
     let slow = ops.new_dynamic_label();
     dynasm!(ops
@@ -3323,10 +3319,7 @@ pub(crate) fn emit_inline_str_prop_char_code_at(
         ; shr rax, 48
         ; cmp eax, 0x7FFD                           // TAG_HEAP >> 48
         ; jne => slow
-        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
-        ; mov r11, [rdi + JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET as i32]
-        ; test r11, r11
+        ; test BYTE [rdi + JIT_STR_PROTO_FLAGS_OFFSET as i32], crate::heap::STR_PROTO_CCA_CLEAN as i8
         ; jz => slow
         ; mov ecx, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
@@ -3334,11 +3327,7 @@ pub(crate) fn emit_inline_str_prop_char_code_at(
         ; cmp DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32],
             crate::heap::FID_MIRROR_STR as i32
         ; jne => slow
-        ; mov eax, DWORD [rdi + JIT_STR_PROTO_IDX_OFFSET as i32]
-        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-        ; mov r9d, DWORD [rdi + JIT_STR_PROTO_CCA_VER_OFFSET as i32]
-        ; cmp DWORD [r10 + rax * 4], r9d
-        ; jne => slow
+        ; mov r11, [rdi + JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET as i32]
         ; mov rax, [r11]
         ; cmp rax, [rdi + JIT_STR_PROTO_CCA_FN_BITS_OFFSET as i32]
         ; jne => slow
@@ -3535,15 +3524,15 @@ pub(crate) fn emit_arr_mirror_iter_step(
     done: dynasmrt::DynamicLabel,
 ) {
     use crate::vm::host_api::{
-        JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_GC_REQUESTED_OFFSET, JIT_GC_STRESS_OFFSET,
+        JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_SLOW_FLAGS_OFFSET,
     };
     let miss = ops.new_dynamic_label();
     let exhausted = ops.new_dynamic_label();
+    const GC_MASK: i8 =
+        (crate::heap::JIT_SLOW_GC_REQUESTED | crate::heap::JIT_SLOW_GC_STRESS) as i8;
     dynasm!(ops
-        ; cmp BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32], 0
-        ; jne => miss
-        ; cmp BYTE [rdi + JIT_GC_STRESS_OFFSET as i32], 0
-        ; jne => miss
+        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], GC_MASK
+        ; jnz => miss
         ; mov rax, [rbx + dreg(iter)]
         ; mov r10, rax
         ; shr r10, 48
@@ -3618,15 +3607,15 @@ pub(crate) fn emit_concat_memo_fast(
     done: dynasmrt::DynamicLabel,
 ) {
     use crate::vm::host_api::{
-        JIT_CONCAT_MEMO_RAW_OFFSET, JIT_GC_REQUESTED_OFFSET, JIT_GC_STRESS_OFFSET,
-        JIT_HOT_MIRROR_LEN_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        JIT_CONCAT_MEMO_RAW_OFFSET, JIT_HOT_MIRROR_LEN_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+        JIT_VERSIONS_RAW_OFFSET,
     };
     let miss = ops.new_dynamic_label();
+    const GC_MASK: i8 =
+        (crate::heap::JIT_SLOW_GC_REQUESTED | crate::heap::JIT_SLOW_GC_STRESS) as i8;
     dynasm!(ops
-        ; cmp BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32], 0
-        ; jne => miss
-        ; cmp BYTE [rdi + JIT_GC_STRESS_OFFSET as i32], 0
-        ; jne => miss
+        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], GC_MASK
+        ; jnz => miss
         ; mov r11, [rdi + JIT_CONCAT_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
         ; jz => miss

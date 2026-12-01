@@ -505,7 +505,13 @@ impl<'p> Vm<'p> {
         };
 
         if op == crate::bytecode::RegExpMethod::Match {
-            if self.arr_props.get(&re).is_some()
+            #[cfg(not(feature = "safe-sandbox"))]
+            if let Some(res) = self.regexp_match_pristine_direct(re, recv) {
+                super::builtins::builtin_stats_count(self, recv, name);
+                super::proxy_regexp::rxstats::count_string_call_direct_hit(false, from_jit);
+                return res.map(Some);
+            }
+            if (!self.arr_props.is_empty() && self.arr_props.has(re))
                 || !self.regexp_method_is_intrinsic(re, "@@match", native::REGEXP_SYM_MATCH)
             {
                 super::proxy_regexp::rxstats::count_string_call_direct_decline();
@@ -549,7 +555,7 @@ impl<'p> Vm<'p> {
         if !(primitive_string || self.is_callable(replacement))
             // Conservative exact-instance proof: even an unrelated expando
             // sends the call to the fully observable protocol.
-            || self.arr_props.get(&re).is_some()
+            || (!self.arr_props.is_empty() && self.arr_props.has(re))
             || !self.regexp_replace_fast_ok(re)
         {
             super::proxy_regexp::rxstats::count_string_call_direct_decline();
@@ -558,7 +564,7 @@ impl<'p> Vm<'p> {
 
         let global = matches!(
             self.heap.get(re),
-            HeapObj::RegExp(re) if re.flags.contains('g')
+            HeapObj::RegExp(re) if (re.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0
         );
         super::builtins::builtin_stats_count(self, recv, name);
         super::proxy_regexp::rxstats::count_string_call_direct_hit(true, from_jit);
@@ -1937,31 +1943,37 @@ impl<'p> Vm<'p> {
         lim: usize,
     ) -> Result<Option<Value>, Thrown> {
         let alloc_error = || Thrown::from_static("RangeError: Invalid array length");
-        // Check receiver & separator without cloning either.
-        let (ascii, hay_len, no_match) = match (self.heap.get(idx), self.heap.get(sep_idx)) {
-            (HeapObj::Str(hay), HeapObj::Str(sep))
-                if hay.is_wellformed() && sep.is_wellformed() && sep.units() != 0 =>
-            {
-                if lim == 0 {
-                    return Ok(Some(Value::heap(self.heap.alloc_array_settled(Vec::new()))));
+        // Check receiver & separator without cloning either, recording the
+        // first match offset so single-byte splits do not rescan `0..first`.
+        let (ascii, hay_len, single_byte_first) =
+            match (self.heap.get(idx), self.heap.get(sep_idx)) {
+                (HeapObj::Str(hay), HeapObj::Str(sep))
+                    if hay.is_wellformed() && sep.is_wellformed() && sep.units() != 0 =>
+                {
+                    if lim == 0 {
+                        return Ok(Some(Value::heap(self.heap.alloc_array_settled(Vec::new()))));
+                    }
+                    let hb = hay.as_bytes();
+                    let sb = sep.as_bytes();
+                    if sb.len() == 1 {
+                        match memchr::memchr(sb[0], hb) {
+                            None => (hay.is_ascii(), hb.len(), None),
+                            Some(pos) => (hay.is_ascii(), hb.len(), Some((Some((sb[0], pos)), true))),
+                        }
+                    } else if Self::find_bytes(hb, sb).is_some() {
+                        (hay.is_ascii(), hb.len(), Some((None, true)))
+                    } else {
+                        (hay.is_ascii(), hb.len(), None)
+                    }
                 }
-                let hb = hay.as_bytes();
-                let sb = sep.as_bytes();
-                let found = if sb.len() == 1 {
-                    memchr::memchr(sb[0], hb).is_some()
-                } else {
-                    Self::find_bytes(hb, sb).is_some()
-                };
-                (hay.is_ascii(), hb.len(), !found)
-            }
-            _ => return Ok(None),
-        };
-        if no_match {
+                _ => return Ok(None),
+            };
+        let Some((sb_first, _)) = single_byte_first else {
             self.split_admit(1, hay_len)?;
             let mut parts = self.heap.take_arr_buf(1);
             parts.push(Value::heap(idx));
             return Ok(Some(Value::heap(self.heap.alloc_array_settled(parts))));
-        }
+        };
         let counted = hay_len > SPLIT_ADMIT_BYTES && self.split_counts_first();
         if counted {
             let count = match (self.heap.get(idx), self.heap.get(sep_idx)) {
@@ -1978,36 +1990,78 @@ impl<'p> Vm<'p> {
             };
             self.split_admit(count, hay_len)?;
         }
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut stack_ranges = [(0usize, 0usize); 32];
+        let mut stack_len = 0usize;
+        let mut heap_ranges: Vec<(usize, usize)> = Vec::new();
         {
             let (HeapObj::Str(hay), HeapObj::Str(sep)) =
                 (self.heap.get(idx), self.heap.get(sep_idx))
             else {
                 return Ok(None);
             };
-            let s = hay.as_str_wf();
-            let n = sep.as_str_wf();
-            let mut chars = n.chars();
-            let single = match (chars.next(), chars.next()) {
-                (Some(c), None) => Some(c),
-                _ => None,
-            };
-            let base = s.as_ptr() as usize;
-            let mut push = |p: &str| -> Result<(), Thrown> {
-                if ranges.len() == ranges.capacity() {
-                    ranges
-                        .try_reserve(ranges.len().max(16))
+            let mut push_range = |a: usize, b: usize| -> Result<(), Thrown> {
+                if heap_ranges.is_empty() && stack_len < stack_ranges.len() {
+                    stack_ranges[stack_len] = (a, b);
+                    stack_len += 1;
+                    return Ok(());
+                }
+                if heap_ranges.is_empty() {
+                    heap_ranges
+                        .try_reserve(stack_ranges.len() * 2)
+                        .map_err(|_| alloc_error())?;
+                    heap_ranges.extend_from_slice(&stack_ranges[..stack_len]);
+                } else if heap_ranges.len() == heap_ranges.capacity() {
+                    heap_ranges
+                        .try_reserve(heap_ranges.len().max(16))
                         .map_err(|_| alloc_error())?;
                 }
-                let off = p.as_ptr() as usize - base;
-                ranges.push((off, off + p.len()));
+                heap_ranges.push((a, b));
                 Ok(())
             };
-            match single {
-                Some(c) => s.split(c).take(lim).try_for_each(&mut push)?,
-                None => s.split(n).take(lim).try_for_each(&mut push)?,
+            if let Some((byte, first)) = sb_first {
+                let hb = hay.as_bytes();
+                push_range(0, first)?;
+                let base = first + 1;
+                let mut start = base;
+                let mut pushed = 1usize;
+                if pushed < lim {
+                    for rel in memchr::memchr_iter(byte, &hb[base..]) {
+                        let pos = base + rel;
+                        push_range(start, pos)?;
+                        start = pos + 1;
+                        pushed += 1;
+                        if pushed == lim {
+                            break;
+                        }
+                    }
+                    if pushed < lim {
+                        push_range(start, hb.len())?;
+                    }
+                }
+            } else {
+                let s = hay.as_str_wf();
+                let n = sep.as_str_wf();
+                let mut chars = n.chars();
+                let single = match (chars.next(), chars.next()) {
+                    (Some(c), None) => Some(c),
+                    _ => None,
+                };
+                let base = s.as_ptr() as usize;
+                let mut push = |p: &str| -> Result<(), Thrown> {
+                    let off = p.as_ptr() as usize - base;
+                    push_range(off, off + p.len())
+                };
+                match single {
+                    Some(c) => s.split(c).take(lim).try_for_each(&mut push)?,
+                    None => s.split(n).take(lim).try_for_each(&mut push)?,
+                }
             }
         }
+        let ranges: &[(usize, usize)] = if heap_ranges.is_empty() {
+            &stack_ranges[..stack_len]
+        } else {
+            &heap_ranges
+        };
         if !counted {
             self.split_admit(ranges.len(), hay_len)?;
         }
@@ -2023,7 +2077,7 @@ impl<'p> Vm<'p> {
         if pretenure {
             self.heap.pretenure_begin();
         }
-        for &(a, b) in &ranges {
+        for &(a, b) in ranges {
             let len = b - a;
             if len == 0 {
                 parts.push(Value::heap(crate::heap::INTERN_EMPTY));

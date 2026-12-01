@@ -92,7 +92,8 @@ impl<'p> Vm<'p> {
         // The class body's private scope: the class's lexical brand chain.
         if let Some(brands) = self.method_brand.get(&ci).cloned() {
             self.method_brand.insert(f.heap_index(), brands);
-            self.ctor_owner.insert(f.heap_index(), ci);
+            let prev = self.ctor_owner.insert(f.heap_index(), ci);
+            debug_assert!(prev.is_none());
         }
         // An old class may now hold a young function.
         self.heap.write_barrier_val(ci, f);

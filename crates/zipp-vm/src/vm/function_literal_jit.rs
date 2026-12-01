@@ -101,10 +101,10 @@ pub(crate) extern "win64" fn jit_make_func(vm: *mut core::ffi::c_void, packed_fi
         // falls back to the re-reading `alloc` when the thin fold is off.
         let idx = vm.heap.alloc_func_settled(plan.child);
         if let Some(scope) = plan.eval_scope {
-            vm.closure_eval_scope.insert(idx, scope);
+            vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, scope);
         }
         if plan.realm != 0 {
-            vm.obj_realm.insert(idx, plan.realm);
+            vm.obj_realm.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, plan.realm);
         }
         Value::heap(idx).bits()
     })
@@ -217,10 +217,11 @@ mod tests {
         let scope = vm
             .heap
             .alloc(HeapObj::EvalScope(std::collections::HashMap::new()));
-        vm.closure_eval_scope.insert(active, scope);
-        vm.obj_realm.insert(active, 7);
+        vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, active, scope);
+        vm.obj_realm.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, active, 7);
         vm.jit_tierc_activation = TiercActivationState::new(true, true, NO_CLOSURE, active, 0);
         vm.gc_stress = true;
+        vm.heap.set_jit_slow_flag(crate::heap::JIT_SLOW_GC_STRESS, true);
 
         let vm_ptr = &mut vm as *mut Vm as *mut core::ffi::c_void;
         let packed = ((caller as u64) << 32) | ip as u64;

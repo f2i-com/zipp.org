@@ -1415,6 +1415,21 @@ impl<'p> Vm<'p> {
             );
         self.jit
             .harvest_ic_shape_pairs(func_id, ip as u32, allow_absent, &mut ways, MAX_POLY_WAYS);
+        if ways.len() < MAX_POLY_WAYS {
+            if let Some(obs) = self.opt_poly_obs.get(&(func_id, ip as u32)) {
+                for &(sh, sl) in obs {
+                    if sl == crate::codegen::SHAPE_PAIR_ABSENT_SLOT && !allow_absent {
+                        continue;
+                    }
+                    if sh != crate::shape::DICT && !ways.iter().any(|&(s, _)| s == sh) {
+                        ways.push((sh, sl));
+                        if ways.len() >= MAX_POLY_WAYS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         ways
     }
 
@@ -1440,6 +1455,21 @@ impl<'p> Vm<'p> {
         }
         self.jit
             .harvest_ic_shape_pairs(func_id, ip as u32, false, &mut ways, MAX_POLY_WAYS);
+        if ways.len() < MAX_POLY_WAYS {
+            if let Some(obs) = self.opt_poly_obs.get(&(func_id, ip as u32)) {
+                for &(sh, sl) in obs {
+                    if sl == crate::codegen::SHAPE_PAIR_ABSENT_SLOT {
+                        continue;
+                    }
+                    if sh != crate::shape::DICT && !ways.iter().any(|&(s, _)| s == sh) {
+                        ways.push((sh, sl));
+                        if ways.len() >= MAX_POLY_WAYS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         ways
     }
 

@@ -296,6 +296,10 @@ impl<'p> Vm<'p> {
             || !cb.is_heap()
             || len == 0
             || len > i32::MAX as usize
+            || !matches!(
+                self.heap.get(idx),
+                HeapObj::Array(items) if items.first().is_some_and(|v| v.is_number())
+            )
             || self.arr_props.contains_key(&idx)
         {
             return ScanRun::From(0);
@@ -1482,7 +1486,7 @@ impl<'p> Vm<'p> {
         });
         if proto != main_proto {
             if let Some(r) = self.native_callee_realm {
-                self.obj_realm.insert(idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
             }
         }
         Value::heap(idx)
@@ -1503,7 +1507,7 @@ impl<'p> Vm<'p> {
         });
         if proto != main_proto {
             if let Some(r) = self.native_callee_realm {
-                self.obj_realm.insert(idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
             }
         }
         Value::heap(idx)
@@ -4011,7 +4015,9 @@ impl<'p> Vm<'p> {
                                         }
                                     }
                                     let js = crate::heap::JsStr::from_ascii_slice(&stack[..total_bytes]);
-                                    return Ok(Some(Value::heap(vm.heap.alloc_str_settled(js))));
+                                    return Ok(Some(Value::heap(
+                                        vm.heap.alloc_str_settled_packed_ascii(js),
+                                    )));
                                 }
                                 let mut out: Vec<u8> = if total_bytes <= crate::heap::BYTE_POOL_MAX_CAP {
                                     vm.heap.take_byte_buf(total_bytes)
@@ -4533,6 +4539,55 @@ impl<'p> Vm<'p> {
                     HeapObj::Array(items) => items.len(),
                     _ => 0,
                 };
+                // Pure-Rust fast lane for intrinsic `Boolean` predicates
+                // (e.g. `arr.find(Boolean)`, `arr.some(Boolean)`): `Boolean`
+                // ignores `thisArg`, never allocates, and cannot mutate `arr`.
+                if self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
+                    && (matches!(name, "some" | "every")
+                        || (!self.arr_props.contains_key(&idx)
+                            && !self.array_js_len.contains_key(&idx)
+                            && !self.proto_of.contains_key(&idx)
+                            && !(self.array_proto_has_index && self.array_has_holes(idx))))
+                {
+                    let mut hit: Option<Value> = None;
+                    if let HeapObj::Array(items) = self.heap.get(idx) {
+                        let n = len.min(items.len());
+                        for (i, &v) in items[..n].iter().enumerate() {
+                            if v.is_hole() {
+                                continue;
+                            }
+                            let t = self.truthy(v);
+                            match name {
+                                "find" if t => {
+                                    hit = Some(v);
+                                    break;
+                                }
+                                "findIndex" if t => {
+                                    hit = Some(Value::int(i as i32));
+                                    break;
+                                }
+                                "some" if t => {
+                                    hit = Some(Value::bool(true));
+                                    break;
+                                }
+                                "every" if !t => {
+                                    hit = Some(Value::bool(false));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    return Ok(Some(match hit {
+                        Some(v) => v,
+                        None => match name {
+                            "find" => Value::UNDEFINED,
+                            "findIndex" => Value::int(-1),
+                            "some" => Value::bool(false),
+                            _ => Value::bool(true),
+                        },
+                    }));
+                }
                 // A kernel-eligible predicate (`compile_scan_kernel`) over a
                 // dense Array with no index overlay runs the leading elements
                 // natively; the loop below goes on where it stopped short
@@ -4717,6 +4772,11 @@ impl<'p> Vm<'p> {
                     && self.jit_recurse_depth == 0
                     && cb.is_heap()
                     && start < snapshot_len
+                    && acc.is_number()
+                    && matches!(
+                        self.heap.get(idx),
+                        HeapObj::Array(items) if items.get(start).is_some_and(|v| v.is_number())
+                    )
                 {
                     if let Some((fid, ups)) = self.heap.as_callable(cb.heap_index()) {
                         if let Some((upv, n_up)) = self.kernel_upvals(ups) {
@@ -5609,18 +5669,22 @@ impl<'p> Vm<'p> {
         // exact call/meter contract cannot be reproduced, the complete sort
         // stays on the established callback implementation.
         let numeric_sub_code = self.exact_numeric_sub_sort_cmp(cmp, items);
-        // Native-callback fast path: a compiled non-capturing comparator is called
-        // directly over one reused register window (skipping a per-comparison frame
-        // build + run_loop re-entry). `native = None` falls back to call_value.
-        let mut native = self.native_cb_entry(cmp, Value::UNDEFINED);
+        // Zero-window D3 direct comparator fast path: skips `native_cb_entry`,
+        // register-window resize/clear, and activation push/pop unless `d3_cmp`
+        // is absent or returns `SELF_CALL_DEOPT`.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let mut d3_cmp = if numeric_sub_code.is_none() {
+            self.d3_cb_target(cmp)
+        } else {
+            None
+        };
+        // Native-callback fast path (lazily initialized only when neither
+        // `numeric_sub_code` nor `d3_cmp` handles a comparison): a compiled
+        // non-capturing comparator is called directly over one reused register
+        // window. `native = None` falls back to `call_value`.
+        let mut native: Option<super::misc_methods::NativeCb> = None;
+        let mut native_init = false;
         let win = self.regs.len();
-        if let Some(super::misc_methods::NativeCb { callee_regs, .. }) = native {
-            if self.regs_would_overflow(win + callee_regs) {
-                native = None;
-            } else {
-                self.regs.resize(win + callee_regs, Value::UNDEFINED);
-            }
-        }
         // Ping-pong between two local buffers (not self.regs/heap, so a comparator
         // that re-enters the VM and allocates can't invalidate them). Every caller
         // owns a private gathered/snapshot list and propagates an abrupt comparator
@@ -5647,17 +5711,63 @@ impl<'p> Vm<'p> {
                             break 'outer;
                         }
                         None => {
-                            let c = match self.run_cb_elem(
-                                &native,
-                                win,
-                                cmp,
-                                &[a[l], a[r]],
-                                Value::UNDEFINED,
-                            ) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    err = Some(e);
-                                    break 'outer;
+                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            let d3_res = if let Some((bridge, d3_entry, cb_idx)) = d3_cmp {
+                                if self.heap.gc_requested {
+                                    d3_cmp = None;
+                                    None
+                                } else {
+                                    let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                                    let undef = Value::UNDEFINED.bits();
+                                    let r_bits = bridge(
+                                        d3_entry,
+                                        vm_ptr,
+                                        undef,
+                                        cb_idx,
+                                        a[l].bits(),
+                                        a[r].bits(),
+                                        undef,
+                                    );
+                                    if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                                        d3_cmp = None;
+                                        None
+                                    } else {
+                                        Some(Value::from_bits(r_bits))
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                            let d3_res: Option<Value> = None;
+                            let c = if let Some(c) = d3_res {
+                                c
+                            } else {
+                                if !native_init {
+                                    native_init = true;
+                                    native = self.native_cb_entry(cmp, Value::UNDEFINED);
+                                    if let Some(super::misc_methods::NativeCb { callee_regs, .. }) =
+                                        native
+                                    {
+                                        if self.regs_would_overflow(win + callee_regs) {
+                                            native = None;
+                                        } else {
+                                            self.regs.resize(win + callee_regs, Value::UNDEFINED);
+                                        }
+                                    }
+                                }
+                                match self.run_cb_elem(
+                                    &native,
+                                    win,
+                                    cmp,
+                                    &[a[l], a[r]],
+                                    Value::UNDEFINED,
+                                ) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break 'outer;
+                                    }
                                 }
                             };
                             // SortCompare steps 5-7: the comparator result goes
@@ -5667,6 +5777,12 @@ impl<'p> Vm<'p> {
                             if c.is_number() {
                                 c.as_f64()
                             } else {
+                                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                                {
+                                    // `ToNumber` on an object can run arbitrary JS
+                                    // (`valueOf`), so drop the cached D3 fast path.
+                                    d3_cmp = None;
+                                }
                                 match self.to_number_strict(c) {
                                     Ok(n) => n,
                                     Err(e) => {

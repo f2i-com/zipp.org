@@ -352,8 +352,10 @@ impl<'p> Vm<'p> {
                     | Instr::StoreGlobalStrict { idx, .. }
                     | Instr::StoreGlobalResolved { idx, .. }
                     | Instr::StoreGlobalDyn { idx, .. }
-                    | Instr::EvalScopeSet { idx, .. } => {
+                    | Instr::EvalScopeSet { idx, .. }
+                    | Instr::FuseIntBitwiseStoreGlobal { idx, .. } => {
                         self.bytecode_stored_slots.insert(idx);
+                        self.immutable_module_consts.remove(&idx);
                         self.bump_global_gen(idx);
                     }
                     _ => {}
@@ -672,7 +674,7 @@ impl<'p> Vm<'p> {
                 if let Some(sc) = eval_scope_idx {
                     if let Some(name) = self.global_slot_name(slot as u32) {
                         if eval_prog.eval_dynamic_names.iter().any(|n| *n == name) {
-                            self.closure_eval_scope.insert(v.heap_index(), sc);
+                            self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, v.heap_index(), sc);
                             // Nursery barrier: a fresh (young) function bound
                             // into a possibly-old EvalScope.
                             self.heap.write_barrier_val(sc, v);
@@ -791,7 +793,7 @@ impl<'p> Vm<'p> {
         // The eval frame resolves the caller's dynamic EvalScope through
         // the same stamp the Dyn ops use for closures.
         if let Some(sc) = eval_scope_idx {
-            self.closure_eval_scope.insert(script.heap_index(), sc);
+            self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, script.heap_index(), sc);
         }
         // The eval frame's new.target is the CALLER's (consumed at frame setup).
         self.pending_new_target = caller_new_target;

@@ -624,7 +624,7 @@ env_off_switch! {
 /// with SSE on x86_64 (baseline; not in the safe-sandbox profile, which has
 /// no unsafe code); nothing elsewhere.
 #[inline(always)]
-fn prefetch_line<T>(p: *const T) {
+pub(crate) fn prefetch_line<T>(p: *const T) {
     #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
     // SAFETY: PREFETCHT0 is a hint with no architectural effect.
     unsafe {
@@ -11096,7 +11096,81 @@ pub const INTERN_PREFIX_EXTRA: u32 = INTERN_PAD2_COUNT;
 /// prefix, the pad2 table contains multi-character `Str`s.
 pub const INTERN_PINNED_END: u32 = INTERN_PAD2_END;
 
+/// Bit positions inside [`HeapHot::jit_slow_flags`], packing the 7 rare JIT
+/// slow-path guards into a single byte in the hot mirror cache line.
+pub(crate) const JIT_SLOW_GC_REQUESTED: u8 = 1 << 0;
+pub(crate) const JIT_SLOW_GC_STRESS: u8 = 1 << 1;
+pub(crate) const JIT_SLOW_OBJ_REALM: u8 = 1 << 2;
+pub(crate) const JIT_SLOW_EVAL_SCOPE: u8 = 1 << 3;
+#[allow(dead_code)]
+pub(crate) const JIT_SLOW_REALM_GLOBALS: u8 = 1 << 4;
+#[allow(dead_code)]
+pub(crate) const JIT_SLOW_TRUTHY_HEAP: u8 = 1 << 5;
+#[allow(dead_code)]
+pub(crate) const JIT_SLOW_DEFERRED_NS: u8 = 1 << 6;
+/// Mask of the 5 call-gate flags (`GC_REQUESTED | GC_STRESS | OBJ_REALM | EVAL_SCOPE | REALM_GLOBALS`),
+/// excluding `JIT_SLOW_TRUTHY_HEAP` (set by any non-interned empty string / `0n`) and `JIT_SLOW_DEFERRED_NS`.
+#[allow(dead_code)]
+pub(crate) const JIT_SLOW_CALL_MASK: u8 = JIT_SLOW_GC_REQUESTED
+    | JIT_SLOW_GC_STRESS
+    | JIT_SLOW_OBJ_REALM
+    | JIT_SLOW_EVAL_SCOPE
+    | JIT_SLOW_REALM_GLOBALS;
+/// `%String.prototype%` has not been structurally mutated since VM setup and
+/// `realm_global_objs` is empty (setup-time `str_proto_slot_ptrs` remain valid).
+#[allow(dead_code)]
+pub(crate) const STR_PROTO_SETUP_CLEAN: u8 = 1 << 0;
+/// `Vm::str_proto_cca_slot_ptr` is non-null, points to the live own data slot
+/// for `String.prototype.charCodeAt`, and `realm_global_objs` is empty.
+#[allow(dead_code)]
+pub(crate) const STR_PROTO_CCA_CLEAN: u8 = 1 << 1;
+
+/// Cache-line-aligned hot JIT mirror bases, bounds, and rare-guard flags
+/// (exactly 64 bytes = 1 cache line) so property reads, upvalue loads, array
+/// reads, truthy checks, and allocation/call guards share one L1 cache line.
+#[repr(C, align(64))]
+#[allow(dead_code)]
+pub(crate) struct HeapHot {
+    pub(crate) hot_mirror_raw: u64,
+    pub(crate) upvals_mirror_raw: u64,
+    pub(crate) objs_raw: u64,
+    pub(crate) arr_mirror_raw: u64,
+    pub(crate) cell_vals_mirror_raw: u64,
+    pub(crate) versions_raw: u64,
+    pub(crate) hot_mirror_len: u32,
+    pub(crate) arr_mirror_len: u32,
+    pub(crate) htmldda_idx: u32,
+    pub(crate) jit_slow_flags: u8,
+    pub(crate) has_non_interned_falsy: u8,
+    pub(crate) has_typed_array: u8,
+    pub(crate) str_proto_flags: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<HeapHot>() == 64);
+
+impl HeapHot {
+    const fn new() -> Self {
+        Self {
+            hot_mirror_raw: 0,
+            upvals_mirror_raw: 0,
+            objs_raw: 0,
+            arr_mirror_raw: 0,
+            cell_vals_mirror_raw: 0,
+            versions_raw: 0,
+            hot_mirror_len: 0,
+            arr_mirror_len: 0,
+            htmldda_idx: u32::MAX,
+            jit_slow_flags: 0,
+            has_non_interned_falsy: 0,
+            has_typed_array: 0,
+            str_proto_flags: 0,
+        }
+    }
+}
+
 pub struct Heap {
+    /// Cache-line-co-located hot JIT mirror pointers, lengths, and slow flags.
+    pub(crate) hot: HeapHot,
     objs: Vec<HeapObj>,
     /// Last reconciled live payload total and its monotonic peak. Per-slot
     /// charges let collection/reuse subtract the correct tracked size without
@@ -11132,15 +11206,9 @@ pub struct Heap {
     /// no per-object check while the value stands: one compare for a chain
     /// of any depth. Never 0, which entries hold for "not stamped".
     pub(crate) chain_epoch: u32,
-    /// Non-zero once any `HeapObj::TypedArray` has been allocated in this heap;
-    /// lets compiled `GetIndex`/`SetIndex` skip the typed-array receiver cache
-    /// and `jit_get_index_ta_fill` completely on typed-array-free programs.
-    pub(crate) has_typed_array: u8,
-    /// Non-zero if a non-interned empty `Str`, zero-length `Cons`, or `BigInt(0)`
-    /// was ever installed outside `INTERN_EMPTY`; when `0`, every `TAG_HEAP` value
-    /// other than `INTERN_EMPTY` and `IsHTMLDDA` is provably truthy without loading
-    /// `hot_mirror`, `arr_mirror`, or `objs`.
-    pub(crate) has_non_interned_falsy: u8,
+    /// Heap index of `%String.prototype%` (or `u32::MAX` before VM setup),
+    /// watched by `version_step` to clear `HeapHot::str_proto_flags`.
+    str_proto_idx: u32,
     /// One-code-point strings handed out by [`Heap::cp_str`], direct-mapped by
     /// code point: (code point, slot, the slot's version when cached). A slot
     /// freed or reused since has another version, so a stale entry is seen
@@ -11255,39 +11323,13 @@ pub struct Heap {
     pub(crate) atoms_raw: u64,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) atoms_words: u64,
-    /// Raw bases of the mirrors and version table, re-cached whenever the
-    /// vectors grow. Shape/cell/closure probes load their bases THROUGH the VM
-    /// (`[rdi + offset]`) on every access. Tier-C loads `versions_raw` only on
-    /// entry; an allocation or user-code call still re-derives its pinned r13
-    /// through the existing helper before any later version read.
-    #[cfg(feature = "jit")]
-    pub(crate) hot_mirror_raw: u64,
-    /// Number of entries addressable through `hot_mirror_raw`.  Emitted
-    /// guards check this before dereferencing a heap-tagged value so a
-    /// malformed/corrupted payload fails closed instead of reading past the
-    /// mirror. Kept beside the raw base and refreshed by the same chokepoint.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) hot_mirror_len: u32,
-    pub(crate) cell_vals_mirror_raw: u64,
     #[cfg(feature = "jit")]
     pub(crate) this_mirror_raw: u64,
-    #[cfg(feature = "jit")]
-    pub(crate) upvals_mirror_raw: u64,
-    /// `arr_mirror`'s base and entry count, for the emitted element reads.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) arr_mirror_raw: u64,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) arr_mirror_len: u32,
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) versions_raw: u64,
     /// Cached shape property counts (`0` = uncached, `1..=254` = len + 1,
     /// `255` = `>= 254`) for `holder_is_small` in the write barrier, avoiding
     /// thread-local `RefCell<shape::Table>` borrows on every old-holder store.
     #[cfg(feature = "jit")]
     shape_len_cache: Vec<u8>,
-    /// Raw base of `Heap::objs`, refreshed whenever `objs` can reallocate.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) objs_raw: u64,
     /// Objects a literal can take without a call, by slab class.
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) ready: [ReadyClass; VAL_SLAB_CLASS_COUNT],
@@ -12324,25 +12366,11 @@ impl Heap {
             },
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             arr_mirror: vec![[0, 0]; versions.len()],
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            arr_mirror_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            arr_mirror_len: 0,
-            #[cfg(feature = "jit")]
-            hot_mirror_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            hot_mirror_len: 0,
-            cell_vals_mirror_raw: 0,
+            hot: HeapHot::new(),
             #[cfg(feature = "jit")]
             this_mirror_raw: 0,
             #[cfg(feature = "jit")]
-            upvals_mirror_raw: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            versions_raw: 0,
-            #[cfg(feature = "jit")]
             shape_len_cache: Vec::new(),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            objs_raw: 0,
             #[cfg(not(feature = "safe-sandbox"))]
             ready: std::array::from_fn(|_| ReadyClass {
                 next: 0,
@@ -12372,8 +12400,7 @@ impl Heap {
             versions,
             spare: 0,
             chain_epoch: 1,
-            has_typed_array: 0,
-            has_non_interned_falsy: 0,
+            str_proto_idx: u32::MAX,
             cp_strs: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             array_snapshot_epoch: 0,
@@ -12496,21 +12523,21 @@ impl Heap {
     fn recache_mirror_raws(&mut self) {
         #[cfg(feature = "jit")]
         {
-            self.hot_mirror_raw = self.hot_mirror.as_ptr() as u64;
+            self.hot.hot_mirror_raw = self.hot_mirror.as_ptr() as u64;
             self.this_mirror_raw = self.this_mirror.as_ptr() as u64;
-            self.upvals_mirror_raw = self.upvals_mirror.as_ptr() as u64;
+            self.hot.upvals_mirror_raw = self.upvals_mirror.as_ptr() as u64;
         }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            self.hot_mirror_len = self.hot_mirror.len() as u32;
-            self.arr_mirror_raw = self.arr_mirror.as_ptr() as u64;
-            self.arr_mirror_len = self.arr_mirror.len() as u32;
+            self.hot.hot_mirror_len = self.hot_mirror.len() as u32;
+            self.hot.arr_mirror_raw = self.arr_mirror.as_ptr() as u64;
+            self.hot.arr_mirror_len = self.arr_mirror.len() as u32;
         }
-        self.cell_vals_mirror_raw = self.cell_vals_mirror.as_ptr() as u64;
+        self.hot.cell_vals_mirror_raw = self.cell_vals_mirror.as_ptr() as u64;
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            self.versions_raw = self.versions.as_ptr() as u64;
-            self.objs_raw = self.objs.as_ptr() as u64;
+            self.hot.versions_raw = self.versions.as_ptr() as u64;
+            self.hot.objs_raw = self.objs.as_ptr() as u64;
             self.gen_raw = if self.nursery {
                 self.gen.as_ptr() as u64
             } else {
@@ -12717,7 +12744,7 @@ impl Heap {
         if std::mem::take(&mut rc.uncounted) {
             self.live += used;
             if self.live >= self.gc_threshold {
-                self.gc_requested = true;
+                self.set_gc_requested(true);
             }
         }
         let rc = &mut self.ready_cells;
@@ -12762,7 +12789,7 @@ impl Heap {
         if std::mem::take(&mut rc.uncounted) {
             self.live += used;
             if self.live >= self.gc_threshold {
-                self.gc_requested = true;
+                self.set_gc_requested(true);
             }
         }
         let rc = &mut self.ready_closures;
@@ -12863,7 +12890,7 @@ impl Heap {
         if std::mem::take(&mut ra.uncounted) {
             self.live += used;
             if self.live >= self.gc_threshold {
-                self.gc_requested = true;
+                self.set_gc_requested(true);
             }
         }
         let ra = &mut self.ready_arrays;
@@ -12941,7 +12968,11 @@ impl Heap {
                 #[cfg(feature = "jit")]
                 {
                     self.hot_mirror[i].fid = func;
-                    self.this_mirror[i] = this_val.bits();
+                    if this_val != Value::UNDEFINED {
+                        self.this_mirror[i] = this_val.bits();
+                    } else {
+                        debug_assert_eq!(self.this_mirror[i], Value::UNDEFINED.bits());
+                    }
                     self.upvals_mirror[i] = mirror;
                 }
                 if self.oracle {
@@ -12989,7 +13020,11 @@ impl Heap {
             #[cfg(feature = "jit")]
             {
                 self.hot_mirror[i].fid = func;
-                self.this_mirror[i] = this_val.bits();
+                if this_val != Value::UNDEFINED {
+                    self.this_mirror[i] = this_val.bits();
+                } else {
+                    debug_assert_eq!(self.this_mirror[i], Value::UNDEFINED.bits());
+                }
                 self.upvals_mirror[i] = mirror;
             }
             if self.oracle {
@@ -13912,7 +13947,7 @@ impl Heap {
         if std::mem::take(&mut r.uncounted) {
             self.live += used;
             if self.live >= self.gc_threshold {
-                self.gc_requested = true;
+                self.set_gc_requested(true);
             }
         }
         let r = &mut self.ready[class];
@@ -14313,6 +14348,156 @@ impl Heap {
         self.alloc(HeapObj::Object(boxed))
     }
 
+    /// Clone a plain shaped all-data non-symbol `HeapObj::Object` into a fresh
+    /// settled object with identical `PlanHandle`, `shape`, and initial values,
+    /// reusing `ready_take` / `obj_pool` + `ValSlab` with zero `mi_malloc`s.
+    /// Returns `Some((dst_idx, prop_count))` on success or `None` if `src_idx`
+    /// is not a plain shaped all-data object (caller handles `DICT` / exotic).
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[allow(dead_code)]
+    pub(crate) fn clone_plain_shaped_object(&mut self, src_idx: u32) -> Option<(u32, usize)> {
+        let HeapObj::Object(src) = self.objs.get(src_idx as usize)? else {
+            return None;
+        };
+        if src.class.is_some()
+            || src.is_ctor
+            || src.is_raw_json
+            || src.class_proto
+            || src.has_element_key
+            || src.has_holes()
+            || src.shape == crate::shape::DICT
+        {
+            return None;
+        }
+        let PropAttrs::AllData { len: attr_len } = src.attrs else {
+            return None;
+        };
+        let PropKeys::Planned { all, visible_len } = &src.keys else {
+            return None;
+        };
+        let n = *visible_len;
+        if n != attr_len as usize || n != src.vals.len() {
+            return None;
+        }
+        for k in &src.keys.as_ref()[..n] {
+            if crate::vm::helpers_numeric::is_hidden_key(k) {
+                return None;
+            }
+        }
+        if n == 0 {
+            let dst = self.alloc_ctor_object(0, None);
+            return Some((dst, 0));
+        }
+        let shape = src.shape;
+        let borrowed = all.is_borrowed();
+        // SAFETY: if `borrowed`, `all` is a borrowed `PlanHandle` living in this
+        // exact same `Heap`, so copying its non-owning handle into a newly
+        // allocated object in this same `Heap` obeys the identical lifetime
+        // contract as `src`. Otherwise clone the owned `Arc`.
+        let plan_handle = if borrowed {
+            unsafe { std::ptr::read(all) }
+        } else {
+            all.clone()
+        };
+        let mut stack_vals = [Value::UNDEFINED; 16];
+        let mut heap_vals = Vec::new();
+        let src_slice = src.vals.as_slice();
+        if n <= stack_vals.len() {
+            stack_vals[..n].copy_from_slice(src_slice);
+        } else {
+            heap_vals.extend_from_slice(src_slice);
+        }
+        let vals: &[Value] = if n <= stack_vals.len() {
+            &stack_vals[..n]
+        } else {
+            &heap_vals[..n]
+        };
+        let class = val_slab_class(n);
+        if self.thin_alloc && borrowed && n < PLANNED_INDEX_THRESHOLD {
+            if let Some(ready) = class.and_then(|c| self.ready_take(c as usize)) {
+                // SAFETY: `ready.vals` has room for `class` (`>= n`) and is unaliased;
+                // `ready.map` is a fresh `ready_reset` `ObjMap` whose `keys` holds a
+                // borrowed empty `PlanHandle`.
+                unsafe {
+                    copy_vals_by_word(
+                        vals.as_ptr(),
+                        std::ptr::with_exposed_provenance_mut::<Value>(ready.vals),
+                        n,
+                    );
+                    let m = &mut *std::ptr::with_exposed_provenance_mut::<ObjMap>(ready.map);
+                    if let PropKeys::Planned { all: dst_all, visible_len: dst_len } = &mut m.keys {
+                        if dst_all.is_borrowed() {
+                            std::ptr::write(dst_all, plan_handle);
+                        } else {
+                            *dst_all = plan_handle;
+                        }
+                        *dst_len = n;
+                    }
+                    if let ValStore::Slab { owner_and_len, .. } = &mut m.vals {
+                        *owner_and_len |= n;
+                    }
+                    m.attrs = PropAttrs::AllData { len: n as u32 };
+                    m.shape = shape;
+                }
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[ready.idx as usize].shape = shape;
+                }
+                return Some((ready.idx, n));
+            }
+        }
+        let (shell, store) = if self.thin_alloc {
+            if let Some(sc) = class {
+                let (sh, mut st) = self.take_shell_and_empty_slab(sc);
+                if let ValStore::Slab {
+                    base,
+                    owner_and_len,
+                } = &mut st
+                {
+                    // SAFETY: fresh slab cell of capacity `>= n`.
+                    unsafe {
+                        copy_vals_by_word(
+                            vals.as_ptr(),
+                            std::ptr::with_exposed_provenance_mut::<Value>(*base),
+                            n,
+                        );
+                    }
+                    *owner_and_len |= n;
+                }
+                (sh, st)
+            } else {
+                let mut sh = self.pop_obj_shell_for_class(None);
+                if let Some(b) = sh.as_deref_mut() {
+                    b.vals.strip_slab();
+                }
+                (sh, ValStore::Vec(vals.to_vec()))
+            }
+        } else {
+            (None, ValStore::Vec(vals.to_vec()))
+        };
+        let mut m = ObjMap::new();
+        m.set_keys(PropKeys::Planned {
+            all: plan_handle,
+            visible_len: n,
+        });
+        m.vals = store;
+        m.attrs = PropAttrs::AllData { len: n as u32 };
+        m.shape = shape;
+        if n >= PLANNED_INDEX_THRESHOLD {
+            m.index = Some(PropIndex::build(&m.keys));
+        }
+        m.refresh_inline_add_flag();
+        let boxed = match shell {
+            Some(mut b) => {
+                *b = m;
+                b
+            }
+            None => Box::new(m),
+        };
+        let dst = self.alloc_object_settled_thin(boxed, shape);
+        Some((dst, n))
+    }
+
     #[cfg(feature = "safe-sandbox")]
     #[inline]
     fn safe_obj_entry_bytes(m: &ObjMap) -> usize {
@@ -14372,6 +14557,60 @@ impl Heap {
         self.alloc(HeapObj::Object(boxed))
     }
 
+    /// [`Heap::clone_plain_shaped_object`] in the checked profile.
+    #[cfg(feature = "safe-sandbox")]
+    #[allow(dead_code)]
+    pub(crate) fn clone_plain_shaped_object(&mut self, src_idx: u32) -> Option<(u32, usize)> {
+        let HeapObj::Object(src) = self.objs.get(src_idx as usize)? else {
+            return None;
+        };
+        if src.class.is_some()
+            || src.is_ctor
+            || src.is_raw_json
+            || src.class_proto
+            || src.has_element_key
+            || src.has_holes()
+            || src.shape == crate::shape::DICT
+        {
+            return None;
+        }
+        let PropAttrs::AllData { len: attr_len } = src.attrs else {
+            return None;
+        };
+        let PropKeys::Planned { all, visible_len } = &src.keys else {
+            return None;
+        };
+        let n = *visible_len;
+        if n != attr_len as usize || n != src.vals.len() {
+            return None;
+        }
+        for k in &src.keys.as_ref()[..n] {
+            if crate::vm::helpers_numeric::is_hidden_key(k) {
+                return None;
+            }
+        }
+        if n == 0 {
+            let dst = self.alloc_ctor_object(0, None);
+            return Some((dst, 0));
+        }
+        let shape = src.shape;
+        let plan_handle = all.clone();
+        let vals = src.vals.as_slice().to_vec();
+        let mut m = ObjMap::new();
+        m.set_keys(PropKeys::Planned {
+            all: plan_handle,
+            visible_len: n,
+        });
+        m.vals = ValStore::Vec(vals);
+        m.attrs = PropAttrs::AllData { len: n as u32 };
+        m.shape = shape;
+        if n >= PLANNED_INDEX_THRESHOLD {
+            m.index = Some(PropIndex::build(&m.keys));
+        }
+        let dst = self.alloc(HeapObj::Object(Box::new(m)));
+        Some((dst, n))
+    }
+
     /// B257: install a finalized object whose mirror is known, writing the
     /// slot as `HeapObj::Object(boxed)` in place (tag + pointer) instead of
     /// building the 80-byte enum on the stack and moving it through the
@@ -14414,7 +14653,7 @@ impl Heap {
     fn reuse_slot_begin(&mut self) {
         self.live += 1;
         if self.live >= self.gc_threshold {
-            self.gc_requested = true;
+            self.set_gc_requested(true);
         }
         // The next reuse writes the next free slot, its mirror, version, and
         // nursery gen byte — all last touched by the sweep that freed them.
@@ -14827,6 +15066,12 @@ impl Heap {
     /// whole builders. Inert unless the nursery is latched on (`alloc` only
     /// reads the depth under `self.nursery`).
     #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_pretenuring(&self) -> bool {
+        self.pretenure != 0
+    }
+
+    #[inline]
     pub fn pretenure_begin(&mut self) {
         if self.pretenure_on {
             self.pretenure += 1;
@@ -14866,11 +15111,12 @@ impl Heap {
             #[cfg(feature = "jit")]
             HeapObj::RegExp(_) => kind_hot_mirror(HotMirror::REGEXP),
             HeapObj::Str(_) | HeapObj::Cons { len: 0, .. } | HeapObj::BigInt(0) => {
-                self.has_non_interned_falsy = 1;
+                self.hot.has_non_interned_falsy = 1;
+                self.hot.jit_slow_flags |= JIT_SLOW_TRUTHY_HEAP;
                 clear_hot_mirror()
             }
             HeapObj::TypedArray { .. } => {
-                self.has_typed_array = 1;
+                self.hot.has_typed_array = 1;
                 clear_hot_mirror()
             }
             _ => clear_hot_mirror(),
@@ -14919,7 +15165,7 @@ impl Heap {
     /// whose heap ceilings the WebAssembly modules enforce, still takes a
     /// major every time.
     fn big_payload_due(&mut self) {
-        self.gc_requested = true;
+        self.set_gc_requested(true);
         self.big_triggers = self.big_triggers.saturating_add(1);
         #[cfg(not(feature = "safe-sandbox"))]
         let major = !self.nursery || self.big_triggers >= BIG_TRIGGERS_PER_MAJOR;
@@ -14992,7 +15238,7 @@ impl Heap {
                     // major step, and only a major can say how much of it
                     // is garbage (objects that were promoted and then
                     // dropped, with what they hold).
-                    self.gc_requested = true;
+                    self.set_gc_requested(true);
                     self.major_due = true;
                 }
             }
@@ -15011,12 +15257,12 @@ impl Heap {
             && grown / FOOTPRINT_WALK_BYTES_PER_ALLOC >= allocs
         {
             self.growth_walk_due = true;
-            self.gc_requested = true;
+            self.set_gc_requested(true);
         }
         if in_few_objects {
             // A minor without a ceiling (see `FOOTPRINT_STEP`): whether a
             // major follows is decided from the level that minor leaves.
-            self.gc_requested = true;
+            self.set_gc_requested(true);
             #[cfg(feature = "safe-sandbox")]
             {
                 self.major_due = true;
@@ -15300,7 +15546,7 @@ impl Heap {
                 .saturating_add(grown);
             if self.payload_since_gc >= FOOTPRINT_STEP {
                 self.payload_since_gc = 0;
-                self.gc_requested = true;
+                self.set_gc_requested(true);
             }
         }
         if big >= BIG_PAYLOAD_BYTES {
@@ -15336,7 +15582,7 @@ impl Heap {
         };
         self.live += 1;
         if self.live >= self.gc_threshold {
-            self.gc_requested = true;
+            self.set_gc_requested(true);
         }
         let leaf = if is_obj_leaf(&obj) { GEN_LEAF } else { 0 };
         // Reuse a reclaimed slot when one is available (its version is bumped so a
@@ -15749,7 +15995,7 @@ impl Heap {
             return;
         }
         self.major_due = true;
-        self.gc_requested = true;
+        self.set_gc_requested(true);
         let step = (cap / 16).max(1024);
         self.objs.reserve_exact(step);
         self.resident_payload_charged.reserve_exact(step);
@@ -16048,13 +16294,14 @@ impl Heap {
         // behind its Box a second one (the two hottest lines of `free_slot`).
         // Ask for the slot, version, gen, and hot_mirror eight entries ahead and,
         // once it has had time to arrive, a dead object's map four ahead.
-        const SLOT_AHEAD: usize = 8;
-        const MAP_AHEAD: usize = 4;
+        const SLOT_AHEAD: usize = 20;
+        const MAP_AHEAD: usize = 8;
         let log_len = log.len();
         for j in 0..log_len {
             let idx = log[j];
             if j + SLOT_AHEAD < log_len {
                 let a = log[j + SLOT_AHEAD] as usize;
+                prefetch_line(marks.as_ptr().wrapping_add(a));
                 prefetch_line(self.objs.as_ptr().wrapping_add(a));
                 prefetch_line(self.versions.as_ptr().wrapping_add(a));
                 prefetch_line(self.gen.as_ptr().wrapping_add(a));
@@ -16079,9 +16326,17 @@ impl Heap {
                     match near_obj {
                         HeapObj::Object(m) => prefetch_objmap(&**m),
                         #[cfg(feature = "jit")]
-                        HeapObj::Closure { .. } => {
-                            prefetch_line(self.this_mirror.as_ptr().wrapping_add(near));
-                            prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(near));
+                        HeapObj::Closure {
+                            upvalues,
+                            this_val,
+                            ..
+                        } => {
+                            if *this_val != Value::UNDEFINED {
+                                prefetch_line(self.this_mirror.as_ptr().wrapping_add(near));
+                            }
+                            if ready_clo_want == 0 || !upvalues.is_inline() {
+                                prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(near));
+                            }
                         }
                         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                         HeapObj::Array(_) => {
@@ -16613,7 +16868,7 @@ impl Heap {
             self.safe_pool_bytes = 0;
         }
         self.major_due = true;
-        self.gc_requested = true;
+        self.set_gc_requested(true);
     }
 
     /// Majors completed so far (see the field).
@@ -16773,8 +17028,8 @@ impl Heap {
     /// first `audit_resident_bytes`, so until that has happened the O(1)
     /// resident estimate reports no payload at all — a caller that relies on
     /// the cheap figure to convict has to force one walk while this is false.
-    #[cfg(feature = "instrument")]
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn payload_accounting_enabled(&self) -> bool {
         self.payload_accounting.get()
     }
@@ -16784,6 +17039,21 @@ impl Heap {
     #[inline]
     pub fn gc_requested(&self) -> bool {
         self.gc_requested
+    }
+
+    #[inline]
+    pub(crate) fn set_jit_slow_flag(&mut self, bit: u8, on: bool) {
+        if on {
+            self.hot.jit_slow_flags |= bit;
+        } else {
+            self.hot.jit_slow_flags &= !bit;
+        }
+    }
+
+    #[inline]
+    fn set_gc_requested(&mut self, on: bool) {
+        self.gc_requested = on;
+        self.set_jit_slow_flag(JIT_SLOW_GC_REQUESTED, on);
     }
 
     /// The currently-free slot indices (so the GC can protect them from a
@@ -16953,12 +17223,24 @@ impl Heap {
                 if *ready_clo_want > 0 && inline {
                     upvalues.clear_inline();
                     *func = 0;
-                    *this_val = Value::UNDEFINED;
+                    if *this_val != Value::UNDEFINED {
+                        *this_val = Value::UNDEFINED;
+                        #[cfg(feature = "jit")]
+                        {
+                            self.this_mirror[i] = Value::UNDEFINED.bits();
+                        }
+                    } else {
+                        #[cfg(feature = "jit")]
+                        debug_assert_eq!(self.this_mirror[i], Value::UNDEFINED.bits());
+                    }
+                    // Every popper of `ready_closures` overwrites `hot_mirror[i].fid`
+                    // and `upvals_mirror[i]`, and `shape`/`vals` are already `0`;
+                    // unpopped ready slots clear both on free/major GC. Skipping
+                    // both writes saves 2 random cache-line dirty misses per closure.
                     #[cfg(feature = "jit")]
                     {
-                        self.hot_mirror[i] = HotMirror::CLEAR;
-                        self.this_mirror[i] = Value::UNDEFINED.bits();
-                        self.upvals_mirror[i] = 0;
+                        debug_assert_eq!(self.hot_mirror[i].shape, 0);
+                        debug_assert_eq!(self.hot_mirror[i].vals, 0);
                     }
                     self.ready_closures.buf.push(idx);
                     self.version_retire(idx);
@@ -16971,7 +17253,11 @@ impl Heap {
                 #[cfg(feature = "jit")]
                 {
                     self.hot_mirror[i] = HotMirror::CLEAR;
-                    self.this_mirror[i] = Value::UNDEFINED.bits();
+                    if *this_val != Value::UNDEFINED {
+                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                    } else {
+                        debug_assert_eq!(self.this_mirror[i], Value::UNDEFINED.bits());
+                    }
                     self.upvals_mirror[i] = 0;
                 }
                 if accounting {
@@ -17992,7 +18278,7 @@ impl Heap {
         } else {
             self.major_at
         };
-        self.gc_requested = false;
+        self.set_gc_requested(false);
         self.live_at_major = live;
         self.majors_done = self.majors_done.wrapping_add(1);
         self.minors_since_major = 0;
@@ -18045,7 +18331,7 @@ impl Heap {
             self.major_due = true;
         }
         self.gc_threshold = live.saturating_add(self.young_budget);
-        self.gc_requested = false;
+        self.set_gc_requested(false);
         self.minors_since_major += 1;
     }
 
@@ -18093,10 +18379,11 @@ impl Heap {
             HeapObj::Str(s) if s.units() == 0
         ) || matches!(&obj, HeapObj::Cons { len: 0, .. } | HeapObj::BigInt(0))
         {
-            self.has_non_interned_falsy = 1;
+            self.hot.has_non_interned_falsy = 1;
+            self.hot.jit_slow_flags |= JIT_SLOW_TRUTHY_HEAP;
         }
         if matches!(&obj, HeapObj::TypedArray { .. }) {
-            self.has_typed_array = 1;
+            self.hot.has_typed_array = 1;
         }
         if self.nursery {
             self.gen[idx as usize] &= !(GEN_STR_PINNED | GEN_ATOM);
@@ -18182,10 +18469,20 @@ impl Heap {
         }
     }
 
+    /// Record `%String.prototype%`'s heap index so any structural version bump
+    /// automatically clears `HeapHot::str_proto_flags`.
+    #[inline]
+    pub(crate) fn set_str_proto_idx(&mut self, idx: u32) {
+        self.str_proto_idx = idx;
+    }
+
     /// One step of slot `idx`'s version for a change to the object in it; a
     /// guarded chain member's also moves `chain_epoch`.
     #[inline(always)]
     pub(crate) fn version_step(&mut self, idx: u32) {
+        if idx == self.str_proto_idx {
+            self.hot.str_proto_flags = 0;
+        }
         let v = self.versions[idx as usize].get();
         self.versions[idx as usize].set(v.wrapping_add(1));
         if CHAIN_STAMPS && v & VERSION_GUARD != 0 {
@@ -18499,7 +18796,8 @@ impl Heap {
                 );
                 let non_empty = js.units() > 0;
                 if !non_empty {
-                    self.has_non_interned_falsy = 1;
+                    self.hot.has_non_interned_falsy = 1;
+                    self.hot.jit_slow_flags |= JIT_SLOW_TRUTHY_HEAP;
                 }
                 self.reuse_slot_begin();
                 self.reuse_slot_write(idx, HeapObj::Str(js));

@@ -988,8 +988,8 @@ impl<'p> Vm<'p> {
             }
             // Tag both objects with this realm, and map the main proto → realm proto
             // so GetFunctionRealm's GetPrototypeFromConstructor fallback works.
-            self.obj_realm.insert(ctor_idx, r);
-            self.obj_realm.insert(proto_idx, r);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, ctor_idx, r);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, proto_idx, r);
             if main_proto != 0 {
                 self.realms[r as usize].insert(main_proto, proto_idx);
             }
@@ -1074,8 +1074,8 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            self.obj_realm.insert(ta_ctor_idx, r);
-            self.obj_realm.insert(ta_proto_idx, r);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, ta_ctor_idx, r);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, ta_proto_idx, r);
             if self.ta_base_proto != 0 {
                 self.realms[r as usize].insert(self.ta_base_proto, ta_proto_idx);
             }
@@ -1196,8 +1196,8 @@ impl<'p> Vm<'p> {
                 // Route `Reflect.construct(facade, …)` / calls to the main
                 // ctor's logic with this realm ACTIVE (fn-like compile).
                 self.realm_ctor_main.insert(ctor_idx, main_ctor);
-                self.obj_realm.insert(ctor_idx, r);
-                self.obj_realm.insert(fnp_idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, ctor_idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, fnp_idx, r);
                 self.realms[r as usize].insert(main_fn_proto, fnp_idx);
                 // The instance-proto image (%GeneratorPrototype% /
                 // %AsyncGeneratorPrototype%): next/return/throw etc. as fresh
@@ -1247,7 +1247,7 @@ impl<'p> Vm<'p> {
                     if let Some(t) = inst_chain {
                         self.proto_of.insert(instp_idx, Value::heap(t));
                     }
-                    self.obj_realm.insert(instp_idx, r);
+                    self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, instp_idx, r);
                     self.realms[r as usize].insert(main_inst_proto, instp_idx);
                 }
             }
@@ -1292,7 +1292,7 @@ impl<'p> Vm<'p> {
                 if let Some(root) = realm_iter_proto {
                     self.proto_of.insert(proto_idx, Value::heap(root));
                 }
-                self.obj_realm.insert(proto_idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, proto_idx, r);
                 self.realms[r as usize].insert(main_proto, proto_idx);
             }
         }
@@ -1318,7 +1318,7 @@ impl<'p> Vm<'p> {
                 }
             }
             let o_idx = self.heap.alloc(HeapObj::Object(Box::new(m)));
-            self.obj_realm.insert(o_idx, r);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, o_idx, r);
             g.define(ns, Value::heap(o_idx), data);
         }
         // Bare global functions (`other.parseInt`, …) as fresh same-id Natives,
@@ -1338,7 +1338,7 @@ impl<'p> Vm<'p> {
         ] {
             if let Some(&main_fn) = self.builtin_globals.get(name) {
                 let copy = self.realm_copy_value(Value::heap(main_fn), r);
-                self.obj_realm.insert(copy.heap_index(), r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, copy.heap_index(), r);
                 g.define(name, copy, data);
             }
         }
@@ -1353,11 +1353,12 @@ impl<'p> Vm<'p> {
         g.define("NaN", Value::num(f64::NAN), frozen);
         g.define("Infinity", Value::num(f64::INFINITY), frozen);
         let g_idx = self.heap.alloc(HeapObj::Object(Box::new(g)));
-        self.obj_realm.insert(g_idx, r);
+        self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, g_idx, r);
         // Register as a child-realm global: keys the realm's own binding table
         // (active_realm / realm_globals) and the get/set interception that makes
         // `other.x` read/write the same binding a bare `x` sees inside the realm.
-        self.realm_global_objs.insert(g_idx, r);
+        self.realm_global_objs.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_REALM_GLOBALS, g_idx, r);
+        self.heap.hot.str_proto_flags = 0;
         #[cfg(not(feature = "safe-sandbox"))]
         self.heap.ready_disable();
         // Excluded receiver (ic_obj_ok): defines continue on this map after
@@ -1366,7 +1367,7 @@ impl<'p> Vm<'p> {
         // The realm's own `eval`: a distinct function object whose call runs the
         // code against THIS realm's global bindings (call_value intercepts it).
         let eval_idx = self.heap.alloc(HeapObj::Native(native::GLOBAL_EVAL));
-        self.obj_realm.insert(eval_idx, r);
+        self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, eval_idx, r);
         self.realm_fns.insert(eval_idx, (g_idx, 0));
         // `globalThis` is the realm's global object itself.
         if let HeapObj::Object(gm) = self.heap.get_mut(g_idx) {
@@ -1394,7 +1395,7 @@ impl<'p> Vm<'p> {
         let script_idx = self
             .heap
             .alloc(HeapObj::Native(native::DOLLAR262_EVAL_SCRIPT));
-        self.obj_realm.insert(script_idx, r);
+        self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, script_idx, r);
         self.realm_fns.insert(script_idx, (g_idx, 1));
         realm.define("evalScript", Value::heap(script_idx), PropAttr::data());
         realm.define("global", Value::heap(g_idx), data);
@@ -1468,7 +1469,7 @@ impl<'p> Vm<'p> {
         let idx = self
             .heap
             .alloc(HeapObj::Native(native::FN_THROW_TYPE_ERROR));
-        self.obj_realm.insert(idx, r);
+        self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
         self.realm_throw_type_errors.insert(r, idx);
         Value::heap(idx)
     }
@@ -1500,7 +1501,7 @@ impl<'p> Vm<'p> {
             let home = self.native_home(self.arr_proto);
             if home != self.arr_proto {
                 self.proto_of.insert(idx, Value::heap(home));
-                self.obj_realm.insert(idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
             }
         }
         Value::heap(idx)
@@ -1522,7 +1523,7 @@ impl<'p> Vm<'p> {
             let home = self.native_home(self.obj_proto);
             if home != self.obj_proto {
                 self.proto_of.insert(idx, Value::heap(home));
-                self.obj_realm.insert(idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
             }
         }
         Value::heap(idx)
@@ -1552,7 +1553,7 @@ impl<'p> Vm<'p> {
             .and_then(|m| m.get(&main_proto))
         {
             self.proto_of.insert(idx, Value::heap(home));
-            self.obj_realm.insert(idx, realm);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, realm);
         }
     }
 
@@ -1605,7 +1606,7 @@ impl<'p> Vm<'p> {
         if let Some(&rp) = self.realms.get(r as usize).and_then(|m| m.get(&main_proto)) {
             self.proto_of.insert(idx, Value::heap(rp));
         }
-        self.obj_realm.insert(idx, r);
+        self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
     }
 
     /// Final shape for a `FinalizeObject` plan: the exact fold `shape::add`
@@ -1695,7 +1696,7 @@ impl<'p> Vm<'p> {
     pub(crate) fn realm_tag_new(&mut self, idx: u32) {
         if !self.realm_global_objs.is_empty() {
             if let Some(r) = self.current_realm_id() {
-                self.obj_realm.insert(idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
             }
         }
     }
@@ -1753,7 +1754,7 @@ impl<'p> Vm<'p> {
         };
         if let Some(&rp) = self.realms.get(r as usize).and_then(|m| m.get(&main_p)) {
             self.proto_of.insert(idx, Value::heap(rp));
-            self.obj_realm.insert(idx, r);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
         }
     }
 
@@ -1786,7 +1787,7 @@ impl<'p> Vm<'p> {
         };
         if let Some(&rp) = self.realms.get(r as usize).and_then(|m| m.get(&main_p)) {
             self.proto_of.insert(boxed.heap_index(), Value::heap(rp));
-            self.obj_realm.insert(boxed.heap_index(), r);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, boxed.heap_index(), r);
         }
     }
 
@@ -1871,7 +1872,7 @@ impl<'p> Vm<'p> {
         // carries the realm tag for GetFunctionRealm / error identity.
         if v.is_heap() && self.is_callable(v) {
             if let Some(&r) = self.realm_global_objs.get(&gidx) {
-                self.obj_realm.insert(v.heap_index(), r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, v.heap_index(), r);
             }
         }
         Ok(v)
@@ -1888,7 +1889,7 @@ impl<'p> Vm<'p> {
             if let HeapObj::Native(id) = self.heap.get(v.heap_index()) {
                 let id = *id;
                 let idx = self.heap.alloc(HeapObj::Native(id));
-                self.obj_realm.insert(idx, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
                 return Value::heap(idx);
             }
         }
@@ -4016,7 +4017,9 @@ impl<'p> Vm<'p> {
             TE_ENCODE | TE_ENCODE_INTO | TE_ENCODING_GET | TD_DECODE | TD_ENCODING_GET
             | TD_FATAL_GET | TD_IGNORE_BOM_GET => self.text_codec_native(id, this, args)?,
             #[cfg(feature = "node")]
-            NODE_HOST_WRITE..=NODE_HOST_TIMER => self.node_host_native(id, args)?,
+            NODE_HOST_WRITE..=NODE_HOST_TIMER | NODE_HOST_CLONE_FAST => {
+                self.node_host_native(id, args)?
+            }
             #[cfg(feature = "php")]
             PHP_OUTPUT..=PHP_ARR_GET => self.php_native_call(id, args)?,
             #[cfg(feature = "rust")]
@@ -6288,7 +6291,7 @@ impl<'p> Vm<'p> {
                 });
                 if proto != main_proto {
                     if let Some(r) = self.native_callee_realm {
-                        self.obj_realm.insert(it, r);
+                        self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, it, r);
                     }
                 }
                 let fbits = (global as u8) | ((full_unicode as u8) << 1) | extra_bits;
@@ -6354,7 +6357,7 @@ impl<'p> Vm<'p> {
         });
         if proto != main_proto {
             if let Some(r) = self.native_callee_realm {
-                self.obj_realm.insert(it, r);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, it, r);
             }
         }
         let fbits = (global as u8) | ((full_unicode as u8) << 1);

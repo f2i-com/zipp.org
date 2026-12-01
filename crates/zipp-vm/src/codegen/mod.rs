@@ -2171,6 +2171,7 @@ pub struct HeapHelperAddrs {
     /// Compile-time `%String.prototype%` version + live data-slot pointers
     /// (`*const Value as u64`) for `STR_PROTO_FAST_NAMES` (`0` = absent or accessor).
     pub str_proto_ver: u32,
+    pub str_proto_setup_clean: bool,
     pub str_proto_slot_ptrs: [u64; STR_PROTO_FAST_COUNT],
     /// The same for `%Array.prototype%` and `ARR_PROTO_FAST_NAMES`.
     pub arr_proto_ver: u32,
@@ -2397,6 +2398,7 @@ impl HeapHelperAddrs {
             str_to_lower_intrinsic_bits: self.str_to_lower_intrinsic_bits,
             str_to_upper_intrinsic_bits: self.str_to_upper_intrinsic_bits,
             str_proto_ver: self.str_proto_ver,
+            str_proto_setup_clean: self.str_proto_setup_clean,
             str_proto_slot_ptrs: self.str_proto_slot_ptrs,
             arr_proto_ver: self.arr_proto_ver,
             arr_proto_slot_ptrs: self.arr_proto_slot_ptrs,
@@ -4158,6 +4160,30 @@ impl Default for D3PartialStreak {
     }
 }
 
+/// Cache-line-aligned hot JIT dispatch tables & call depth so D3/CROSS3 table
+/// probes, bounds checks, and recursive `call_depth` updates hit a single L1 line.
+#[repr(C, align(64))]
+#[derive(Default)]
+pub(crate) struct JitHotTables {
+    pub(crate) d3_table_raw: u64,
+    pub(crate) cross_table_raw: u64,
+    pub(crate) d3_table_len: u32,
+    pub(crate) cross_table_len: u32,
+    pub(crate) call_depth: u32,
+    /// Monotonic counter bumped whenever any live `d3_table` slot is cleared or
+    /// overwritten (host eviction/replan, bulk reset, or PartialPure JIT disarm),
+    /// validating loop-hoisted `Op::TryD3Target` entries in one L1 load.
+    pub(crate) d3_evict_gen: u32,
+    /// Remaining pure D3 tail-call hops before a transient deopt (bounds
+    /// infinite recursion without preventing deep finite combinator chains).
+    pub(crate) d3_tail_budget: u16,
+    /// `1` when the most recent D3 deopt was a permanent/tainting deopt, `0`
+    /// for transient deopts (empty ready pool, partial disarm, tail budget).
+    pub(crate) d3_last_deopt_tainted: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<JitHotTables>() == 64);
+
 /// Per-function JIT state: call counts, compiled code, and a blacklist of
 /// functions that aren't eligible (so we don't re-attempt them every tick).
 /// The `region_*` maps mirror this for OSR loop regions, keyed by
@@ -4226,20 +4252,12 @@ pub struct Jit {
     /// mask a lane zeroes with stays provably current across same-shape
     /// recompiles.
     pub(crate) cross_table: Vec<CrossEntryRec>,
-    /// Raw base of `cross_table`, re-derived through the VM per access and
-    /// re-cached here on growth (the mirror discipline).
-    pub(crate) cross_table_raw: u64,
-    /// Current length of `cross_table`, mirrored for `cross3_dyn_stub`'s
-    /// bounds check (which simultaneously rejects non-Func/Closure mirror fids
-    /// since every sentinel `FID_MIRROR_*` is >= `0x7FFF_FFFE`).
-    pub(crate) cross_table_len: u32,
     /// Direct Tier-O-to-Tier-O register-call entry pointers, indexed by `func_id`
     /// (`0` = no D3 entry). Cleared on every eviction or non-Tier-O recompile.
     pub(crate) d3_table: Vec<u64>,
-    /// Raw base of `d3_table`, mirrored for native D3 call probes.
-    pub(crate) d3_table_raw: u64,
-    /// Current length of `d3_table`, mirrored for native D3 bounds checks.
-    pub(crate) d3_table_len: u32,
+    /// Cache-line-co-located raw bases, lengths, and native `call_depth` for
+    /// D3 and CROSS3 native call probes.
+    pub(crate) hot: JitHotTables,
     /// Direct-mapped 256-slot tainted non-leaf D3 closure index table.
     pub(crate) d3_tainted: D3Tainted,
     /// Direct-mapped 256-slot consecutive cold-branch miss counters for partial D3.
@@ -4937,6 +4955,7 @@ impl Jit {
         for e in self.d3_table.iter_mut() {
             *e = 0;
         }
+        self.hot.d3_evict_gen = self.hot.d3_evict_gen.wrapping_add(1);
         self.d3_tainted.0.fill(0);
         self.d3_partial_streak.0.fill(0);
         self.opt_non_d3.clear();
@@ -5243,6 +5262,7 @@ impl Jit {
         (small, wide)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_cross_entry(
         &mut self,
         func_id: u32,
@@ -5256,6 +5276,7 @@ impl Jit {
         lazy_ff: bool,
         route_epoch: u32,
         has_direct_globals: bool,
+        tier_o_zero_free: bool,
     ) {
         self.set_d3_entry(func_id, 0);
         self.state_epoch = self.state_epoch.wrapping_add(1);
@@ -5296,8 +5317,8 @@ impl Jit {
         self.cross_wide_uninit[i] = wide_uninit_mask;
         if self.cross_table.len() <= i {
             self.cross_table.resize(i + 1, CrossEntryRec::default());
-            self.cross_table_raw = self.cross_table.as_ptr() as u64;
-            self.cross_table_len = self.cross_table.len() as u32;
+            self.hot.cross_table_raw = self.cross_table.as_ptr() as u64;
+            self.hot.cross_table_len = self.cross_table.len() as u32;
         }
         if prev_mask != uninit_mask || wide_changed {
             self.cross_table[i].mask_gen = self.cross_table[i].mask_gen.wrapping_add(1);
@@ -5330,7 +5351,14 @@ impl Jit {
         // and every lane baked against the fid keeps routing to the helper.
         self.cross_table[i].entry = if needs_frame { 0 } else { entry as u64 };
         let reg_count = proto.reg_count.max(1);
-        let (wide_zero, dyn_uninit_mask) = if reg_count <= 64 && uninit_mask != u64::MAX {
+        let (wide_zero, dyn_uninit_mask) = if tier_o_zero_free && proto.param_count <= 62 {
+            // Tier O initializes all locals `> param_count` to `UNDEFINED` in
+            // SSA and materializes every live slot via `write_state_full` on
+            // bail/deopt; dynamic `<stub:cross3_dyn>` only needs to fill
+            // missing parameters without bumping `mask_gen` or evicting static
+            // baked `CROSS3` callers.
+            (false, 0)
+        } else if reg_count <= 64 && uninit_mask != u64::MAX && proto.param_count <= 62 {
             (false, uninit_mask)
         } else if let Some(w) = self.cross_wide_uninit[i].as_deref() {
             if w.iter().skip(1).all(|&x| x == 0) {
@@ -5463,8 +5491,8 @@ impl Jit {
             let need = max_fid as usize + 1;
             if self.cross_table.len() < need {
                 self.cross_table.resize(need, CrossEntryRec::default());
-                self.cross_table_raw = self.cross_table.as_ptr() as u64;
-                self.cross_table_len = self.cross_table.len() as u32;
+                self.hot.cross_table_raw = self.cross_table.as_ptr() as u64;
+                self.hot.cross_table_len = self.cross_table.len() as u32;
             }
         }
         if !cross_retry_enabled() || !cross_rebake_enabled() {
@@ -5598,14 +5626,21 @@ impl Jit {
         let i = func_id as usize;
         if entry == 0 {
             if let Some(slot) = self.d3_table.get_mut(i) {
-                *slot = 0;
+                if *slot != 0 {
+                    *slot = 0;
+                    self.hot.d3_evict_gen = self.hot.d3_evict_gen.wrapping_add(1);
+                }
             }
             return;
         }
         if self.d3_table.len() <= i {
             self.d3_table.resize(i + 1, 0);
-            self.d3_table_raw = self.d3_table.as_ptr() as u64;
-            self.d3_table_len = self.d3_table.len() as u32;
+            self.hot.d3_table_raw = self.d3_table.as_ptr() as u64;
+            self.hot.d3_table_len = self.d3_table.len() as u32;
+        }
+        let prev = self.d3_table[i];
+        if prev != 0 && prev != entry {
+            self.hot.d3_evict_gen = self.hot.d3_evict_gen.wrapping_add(1);
         }
         self.d3_table[i] = entry;
         // Clear any closures tainted before this callee gained a D3 entry so
@@ -5858,7 +5893,7 @@ impl Jit {
         // register-homed INT/DOUBLE OSR loop regions (e.g. pinned TypedArray
         // dot-product loops) until Tier O hoists TypedArray loops itself,
         // while admitting `pins=0` MEM regions (`yield_heads` non-empty) directly.
-        let has_reg_region = self.has_reg_region(func_id) || self.has_stream_region(func_id);
+        let has_reg_region = self.has_dominant_reg_region(func_id, proto.code.len());
         let opt_now = !has_reg_region && self.opt_compiles_now(func_id);
         if opt_now {
             let body_gen = self.opt_next_gen();
@@ -5874,7 +5909,20 @@ impl Jit {
                 self.register_ic_sites(base, func_id, OPT_IC_ENTRY, &proto.code, 0);
                 base
             });
-            let arith_fb_vec = self.arith_feedback(func_id).map(<[u8]>::to_vec);
+            let mut arith_fb_vec = self.arith_feedback(func_id).map(<[u8]>::to_vec);
+            // Any live DOUBLE OSR region on `func_id` already ran floating-point
+            // ops without populating Tier C's `arith_fb`: seed `ARITH_FB_DOUBLE`
+            // over its IP span so Tier O emits `F64` directly without `SpecI32` deopts.
+            for (&(rf, _), r) in &self.regions {
+                if rf == func_id && !r.is_mem && !r.is_int {
+                    let fb = arith_fb_vec.get_or_insert_with(|| vec![0u8; proto.code.len()]);
+                    let lo = (r.start as usize).min(fb.len());
+                    let hi = ((r.end as usize) + 1).min(fb.len());
+                    for b in &mut fb[lo..hi] {
+                        *b |= ARITH_FB_DOUBLE;
+                    }
+                }
+            }
             let opt_heap = heap_helpers.to_heap_helpers(func_id, ic_base.unwrap_or(0));
             let gen_lane = heap_helpers.inline_store_lane_ok;
             if !self
@@ -5962,6 +6010,11 @@ impl Jit {
                         };
                         (small, wide)
                     };
+                    let tier_o_zero_free = !needs_frame
+                        && crosscall2_enabled()
+                        && !has_handlers
+                        && proto.rest_reg.is_none()
+                        && proto.param_count <= 62;
                     let has_globals = proto_has_direct_globals(&proto.code)
                         || inlined_callees.iter().any(|&cid| {
                             opt_callees
@@ -5984,6 +6037,7 @@ impl Jit {
                         lazy_ff,
                         route_epoch,
                         has_globals,
+                        tier_o_zero_free,
                     );
                     if d3_entry != 0
                         && !needs_frame
@@ -6278,6 +6332,7 @@ impl Jit {
                     lazy_ff,
                     route_epoch,
                     has_globals,
+                    false,
                 );
                 return;
             }
@@ -6476,6 +6531,29 @@ impl Jit {
         self.regions
             .iter()
             .any(|(&(f, _), r)| f == func_id && r.has_stream)
+    }
+
+    /// `true` iff `func_id` owns a dominant register-homed OSR region (or stream
+    /// reducer) that Tier O should yield to, rather than a tiny ancillary loop
+    /// (<20% of a >=120-op orchestrator like `scoreBlocksNeural`).
+    #[inline]
+    pub fn has_dominant_reg_region(&self, func_id: u32, code_len: usize) -> bool {
+        if self.has_stream_region(func_id) {
+            return true;
+        }
+        if !self.has_reg_region(func_id) {
+            return false;
+        }
+        if code_len < 120 {
+            return true;
+        }
+        let reg_ops: usize = self
+            .regions
+            .iter()
+            .filter(|(&(f, _), r)| f == func_id && !r.is_mem)
+            .map(|(_, r)| (r.end.saturating_sub(r.start) as usize) + 1)
+            .sum();
+        reg_ops * 5 >= code_len
     }
 
     /// W9: should the whole-function offer for `func_id` be declined because a
@@ -7904,6 +7982,21 @@ impl Jit {
     /// total entries into `out`. Includes `SHAPE_PAIR_ABSENT_SLOT` entries only
     /// when `allow_absent` is true (caller proved `%Object.prototype%` lacks
     /// the key and is still at `obj_proto_setup_ver`).
+    /// Returns true if any registered IC site for `(func_id, op_ip)` satisfies `pred`.
+    pub(crate) fn any_ic_site_for(&self, func_id: u32, op_ip: u32, mut pred: impl FnMut(u32) -> bool) -> bool {
+        let Some(ranges) = self.fn_ic_ranges.get(&func_id) else {
+            return false;
+        };
+        for &(base, len) in ranges.iter().rev() {
+            for site in base..base.saturating_add(len) {
+                if self.ic_site_meta.get(site as usize).is_some_and(|m| m.op_ip == op_ip) && pred(site) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn harvest_ic_shape_pairs(
         &self,
         func_id: u32,

@@ -182,7 +182,7 @@ impl<'p> Vm<'p> {
                     .and_then(|m| m.get(&self.obj_proto))
                 {
                     self.proto_of.insert(p, Value::heap(rp));
-                    self.obj_realm.insert(p, r);
+                    self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, p, r);
                 }
             }
         }
@@ -2070,6 +2070,11 @@ impl<'p> Vm<'p> {
         } else {
             u32::MAX
         };
+        self.heap.hot.htmldda_idx = self.htmldda_idx;
+        if self.is_htmldda.len() > 1 {
+            self.heap
+                .set_jit_slow_flag(crate::heap::JIT_SLOW_TRUTHY_HEAP, true);
+        }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
             self.typeof_special_max = if self.htmldda_scalar_enabled && self.is_htmldda.len() <= 1 {
@@ -2419,6 +2424,27 @@ impl<'p> Vm<'p> {
         // every install above — the name-dispatched fast paths prove against
         // exactly this state before serving an intrinsic.
         self.capture_proto_baselines();
+        if self.str_proto != 0 {
+            self.heap.set_str_proto_idx(self.str_proto);
+            if self.realm_global_objs.is_empty() {
+                self.heap.hot.str_proto_flags = crate::heap::STR_PROTO_SETUP_CLEAN;
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                if let Some(&expected_bits) = self.str_proto_baseline.get("charCodeAt") {
+                    if let HeapObj::Object(map) = self.heap.get(self.str_proto) {
+                        if let Some(slot) = map.pos("charCodeAt") {
+                            if !map.attr_at(slot).accessor
+                                && map.val_at(slot).bits() == expected_bits
+                            {
+                                self.str_proto_cca_slot_ptr =
+                                    map.vals_ptr_raw().wrapping_add(slot) as u64;
+                                self.str_proto_cca_fn_bits = expected_bits;
+                                self.heap.hot.str_proto_flags |= crate::heap::STR_PROTO_CCA_CLEAN;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

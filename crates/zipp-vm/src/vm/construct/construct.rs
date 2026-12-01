@@ -468,7 +468,7 @@ impl<'p> Vm<'p> {
                 }
                 let res = res?;
                 if res.is_heap() {
-                    self.obj_realm.insert(res.heap_index(), cr);
+                    self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, res.heap_index(), cr);
                 }
                 return Ok(res);
             }
@@ -482,8 +482,8 @@ impl<'p> Vm<'p> {
                 m.is_ctor = true;
                 m.define("prototype", Value::heap(proto_idx), PropAttr::data());
                 let idx = self.heap.alloc(HeapObj::Object(Box::new(m)));
-                self.obj_realm.insert(idx, cr);
-                self.obj_realm.insert(proto_idx, cr);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, cr);
+                self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, proto_idx, cr);
                 return Ok(Value::heap(idx));
             }
         }

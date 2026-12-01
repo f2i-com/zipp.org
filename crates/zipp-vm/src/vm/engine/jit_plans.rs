@@ -2131,17 +2131,18 @@ impl<'p> Vm<'p> {
         out
     }
 
-    /// Constant own-data primitive properties read off objects already watched
-    /// by `const_watched_objs` (such as enum tables `CODE_POINTS` / `State`
-    /// pinned to dictionary mode by `build_enum_switch_plan`). Maps `GetProp`
-    /// ip -> `(enum_obj_idx, enum_obj_ver, primitive_val_bits)`.
+    /// Constant own-data primitive properties read off objects in
+    /// `const_watched_objs` (including enum tables `CharCodes` / `CODE_POINTS` /
+    /// `State` auto-watched on first Tier O plan and pinned to dictionary mode).
+    /// Maps `GetProp` ip -> `(enum_obj_idx, enum_obj_ver, primitive_val_bits)`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) fn build_const_prop_plan(
-        &self,
+        &mut self,
         func_id: u32,
     ) -> rustc_hash::FxHashMap<usize, (u32, u32, u64)> {
+        const MAX_CONST_WATCHED: usize = 256;
         let mut out = rustc_hash::FxHashMap::default();
-        if self.const_watched_objs.is_empty() || self.py_plans_skipped(func_id) || self.jit.metered() {
+        if self.py_plans_skipped(func_id) || self.jit.metered() {
             return out;
         }
         let proto = self.func(func_id as usize);
@@ -2174,13 +2175,52 @@ impl<'p> Vm<'p> {
                     .map(|cells| cells.iter().map(|&cell| self.heap.cell_get(cell)).collect()),
                 _ => None,
             });
+        let can_watch_more = self.const_watched_objs.len() < MAX_CONST_WATCHED;
         let watched_idx = |v: Value| -> Option<u32> {
             if !v.is_heap() {
                 return None;
             }
             let oidx = v.heap_index();
-            self.const_watched_objs.contains(&oidx).then_some(oidx)
+            if self.const_watched_invalidated.contains(&oidx) {
+                return None;
+            }
+            if self.const_watched_objs.contains(&oidx) {
+                return Some(oidx);
+            }
+            if !can_watch_more {
+                return None;
+            }
+            let HeapObj::Object(m) = self.heap.get(oidx) else {
+                return None;
+            };
+            if m.is_ctor || m.class_proto {
+                return None;
+            }
+            let slen = m.slot_len();
+            if m.extensible && !(4..=256).contains(&slen) {
+                return None;
+            }
+            if slen == 0 || slen > 256 {
+                return None;
+            }
+            for s in 0..slen {
+                if m.is_hole(s) {
+                    continue;
+                }
+                if m.is_accessor_at(s) {
+                    return None;
+                }
+                let sv = m.val_at(s);
+                if sv.is_uninitialized() {
+                    return None;
+                }
+                if sv.is_heap() && !matches!(self.heap.get(sv.heap_index()), HeapObj::Str(_)) {
+                    return None;
+                }
+            }
+            Some(oidx)
         };
+        let mut pending: Vec<(usize, u32, u64)> = Vec::new();
         let mut reg_watched: Vec<Option<u32>> = vec![None; nregs];
         for (ip, instr) in code.iter().enumerate() {
             if targeted[ip] {
@@ -2221,7 +2261,7 @@ impl<'p> Vm<'p> {
                                 if !m.is_accessor_at(slot) {
                                     let pv = m.val_at(slot);
                                     if !pv.is_uninitialized() && !pv.is_heap() {
-                                        out.insert(ip, (oidx, self.heap.version_of(oidx), pv.bits()));
+                                        pending.push((ip, oidx, pv.bits()));
                                     }
                                 }
                             }
@@ -2274,6 +2314,20 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
+        }
+        for (ip, oidx, bits) in pending {
+            if !self.const_watched_objs.contains(&oidx) {
+                if self.const_watched_objs.len() >= MAX_CONST_WATCHED {
+                    continue;
+                }
+                if let HeapObj::Object(m) = self.heap.get_mut(oidx) {
+                    m.mark_class_proto();
+                }
+                self.heap.pin_mirror_dict(oidx);
+                self.heap.version_step(oidx);
+                self.const_watched_objs.insert(oidx);
+            }
+            out.insert(ip, (oidx, self.heap.version_of(oidx), bits));
         }
         out
     }

@@ -1935,6 +1935,7 @@ pub(crate) struct HeapHelpers {
     pub(crate) str_to_lower_intrinsic_bits: u64,
     pub(crate) str_to_upper_intrinsic_bits: u64,
     pub(crate) str_proto_ver: u32,
+    pub(crate) str_proto_setup_clean: bool,
     pub(crate) str_proto_slot_ptrs: [u64; super::STR_PROTO_FAST_COUNT],
     pub(crate) arr_proto_ver: u32,
     pub(crate) arr_proto_slot_ptrs: [u64; super::ARR_PROTO_FAST_COUNT],

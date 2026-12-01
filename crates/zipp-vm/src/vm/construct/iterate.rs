@@ -722,7 +722,7 @@ impl<'p> Vm<'p> {
         let home = self.native_home(self.fn_proto);
         self.proto_of.insert(idx, Value::heap(home));
         if let Some(r) = self.native_callee_realm {
-            self.obj_realm.insert(idx, r);
+            self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
         }
         Ok(Value::heap(idx))
     }

@@ -40,6 +40,11 @@ pub(crate) struct KeyedGetPlan {
     pub(crate) key_bits: u64,
     pub(crate) key_idx: u32,
     pub(crate) key_ver: u32,
+    /// True when `key_idx` holds an immutable `HeapObj::Symbol` or `HeapObj::Str`:
+    /// paired with a compile-time rooted `ConstTagged(key_bits)` operand, its
+    /// slot can never be freed/reused or version-bumped, so the runtime
+    /// `versions[key_idx] == key_ver` load/compare can be elided.
+    pub(crate) key_immutable: bool,
     pub(crate) ways: Vec<(u32, u32)>,
 }
 
@@ -98,6 +103,18 @@ pub(crate) struct OptCallees<'a> {
     pub(crate) new_empty_colls: FxHashMap<usize, (u64, bool)>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
     pub(crate) super_ctors: FxHashMap<usize, &'static super::SuperCtorPlan>,
+    /// Pure property-append (`AddWay`) `SetProp` sites with no overwrite ways
+    /// (`this.x = v` in constructors), eligible for direct GPR `Op::SetPropAdd`.
+    pub(crate) add_sets: rustc_hash::FxHashSet<usize>,
+    /// True when `func_id` still has poly-shape replan budget remaining so cold
+    /// `<stub:mega_prop>` hits may harvest observed `(shape, slot)` pairs.
+    pub(crate) harvest_poly: bool,
+    /// Permanently immutable, initialized ES module global slots
+    /// (`global_idx -> Value bits`) folded to constants in Tier O.
+    pub(crate) const_globals: FxHashMap<u32, u64>,
+    /// Verified `func_id`s for folded `const_globals` holding user functions/closures
+    /// (`Value bits -> fid`), allowing zero-instruction `GuardFid` and direct D3 dispatch.
+    pub(crate) const_global_fids: FxHashMap<u64, u32>,
 }
 
 /// The call sites with one or more plain user-function callees: a `CallMethod`
@@ -502,6 +519,8 @@ pub(crate) fn compile(
         keyed_set: &callees.keyed_set,
         new_empty_colls: &callees.new_empty_colls,
         super_ctors: &callees.super_ctors,
+        add_sets: &callees.add_sets,
+        harvest_poly: callees.harvest_poly,
         enum_switches: env.enum_switches,
         slow_global_loads: env.slow_global_loads,
         prop_shape,
@@ -516,8 +535,11 @@ pub(crate) fn compile(
         cross_plan,
         class_read,
         opt_non_d3: env.opt_non_d3,
+        const_globals: &callees.const_globals,
+        const_global_fids: &callees.const_global_fids,
     };
     let mut func = build::build(proto, func_id, &inputs)?;
+    func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
     hoist::optimize(&mut func);
     func.gen_lane = env.gen_lane;
     func.body_gen = env.body_gen;
@@ -528,7 +550,6 @@ pub(crate) fn compile(
         .filter(|(_, s)| !s.cross3.is_empty() || s.cross3m.is_some() || s.proto_read.is_some() || s.class_method)
         .map(|(&ip, &s)| (ip as u32, s))
         .collect();
-    func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
     func.captured = proto
         .code
         .iter()
@@ -777,6 +798,15 @@ impl super::Jit {
         *self.opt_replans.entry(func_id).or_insert(0) += 1;
         if crate::jitlog_enabled() && self.compiled.contains_key(&func_id) {
             eprintln!("[jit] Tier O fn{func_id} EVICTED (replan: read at ip {ip} now has shapes)");
+        }
+        self.evict_opt(func_id);
+    }
+
+    /// Recompile `func_id`'s Tier O body after cold `<stub:mega_prop>` hits
+    /// harvested additional `(shape, slot)` ways for top-level or inlined reads.
+    pub(crate) fn opt_poly_replan(&mut self, func_id: u32) {
+        if crate::jitlog_enabled() && self.compiled.contains_key(&func_id) {
+            eprintln!("[jit] Tier O fn{func_id} EVICTED (poly-harvest replan)");
         }
         self.evict_opt(func_id);
     }

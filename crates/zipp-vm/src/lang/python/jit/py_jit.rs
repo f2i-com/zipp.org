@@ -72,7 +72,7 @@ impl<'p> Vm<'p> {
                 vm.osr_deopt_exempt = true;
                 return PY_BAIL;
             }
-            vm.jit_call_depth += 1;
+            vm.jit.hot.call_depth += 1;
         }
         let mut r = vm.py_exec(func_id, base, ip, instr);
         // `PyCall` pushed its callee's frame, or an attribute instruction a
@@ -87,7 +87,7 @@ impl<'p> Vm<'p> {
             r = Some(vm.jit_py_call_run(base, dst).map(|()| ip + 1));
         }
         if guest {
-            vm.jit_call_depth -= 1;
+            vm.jit.hot.call_depth -= 1;
             if matches!(r, Some(Err(_))) {
                 vm.osr_deopt_exempt = true;
             }
@@ -164,7 +164,7 @@ impl<'p> Vm<'p> {
                             v.osr_deopt_exempt = true;
                             return PY_BAIL;
                         }
-                        v.jit_call_depth += 1;
+                        v.jit.hot.call_depth += 1;
                         let r = if n <= 4 {
                             let mut argv = [Value::UNDEFINED; 4];
                             argv[..n].copy_from_slice(&v.regs[arg_start..arg_start + n]);
@@ -180,7 +180,7 @@ impl<'p> Vm<'p> {
                                 Ok(None) => vm.py_str_method_fallback_entry(fv, argv),
                             })
                         };
-                        v.jit_call_depth -= 1;
+                        v.jit.hot.call_depth -= 1;
                         return match r {
                             Ok(x) => {
                                 v.set(base, dst, x);
@@ -215,9 +215,9 @@ impl<'p> Vm<'p> {
                         v.osr_deopt_exempt = true;
                         return PY_BAIL;
                     }
-                    v.jit_call_depth += 1;
+                    v.jit.hot.call_depth += 1;
                     let r = v.with_argv(base, arg_base, argc, |vm, argv| vm.py_str_method_fallback_entry(fv, argv));
-                    v.jit_call_depth -= 1;
+                    v.jit.hot.call_depth -= 1;
                     return match r {
                         Ok(x) => {
                             v.set(base, dst, x);
@@ -250,9 +250,9 @@ impl<'p> Vm<'p> {
                                     v.osr_deopt_exempt = true;
                                     return PY_BAIL;
                                 }
-                                v.jit_call_depth += 1;
+                                v.jit.hot.call_depth += 1;
                                 let res = v.py_new_gen_direct(fv, rfid, rclos, rentry, None, base, arg_base, argc);
-                                v.jit_call_depth -= 1;
+                                v.jit.hot.call_depth -= 1;
                                 if let Some(r) = res {
                                     return match r {
                                         Ok(g) => {
@@ -287,9 +287,9 @@ impl<'p> Vm<'p> {
                                             v.osr_deopt_exempt = true;
                                             return PY_BAIL;
                                         }
-                                        v.jit_call_depth += 1;
+                                        v.jit.hot.call_depth += 1;
                                         let res = v.py_new_gen_direct(inner_f, rfid, rclos, rentry, Some(bound_self), base, arg_base, argc);
-                                        v.jit_call_depth -= 1;
+                                        v.jit.hot.call_depth -= 1;
                                         if let Some(r) = res {
                                             return match r {
                                                 Ok(g) => {
@@ -696,9 +696,9 @@ impl<'p> Vm<'p> {
                     self.osr_deopt_exempt = true;
                     return Some(crate::codegen::PY_BAIL);
                 }
-                self.jit_call_depth += 1;
+                self.jit.hot.call_depth += 1;
                 let res = self.py_new_gen_direct(inner_f, rfid, rclos, rentry, Some(bound_self), base, arg_base, argc);
-                self.jit_call_depth -= 1;
+                self.jit.hot.call_depth -= 1;
                 if let Some(r) = res {
                     return Some(match r {
                         Ok(g) => {
@@ -771,7 +771,7 @@ impl<'p> Vm<'p> {
         stop: usize,
         fid: u32,
     ) -> u64 {
-        self.jit_call_depth += 1;
+        self.jit.hot.call_depth += 1;
         let route = self.route_run_begin();
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Jit);
         let regs_ptr = unsafe { self.regs.as_mut_ptr().add(new_base) } as *mut u64;
@@ -790,7 +790,7 @@ impl<'p> Vm<'p> {
             }
             self.tail_reuse_streak = 0;
             self.regs.truncate(new_base);
-            self.jit_call_depth -= 1;
+            self.jit.hot.call_depth -= 1;
             self.regs[base + dst as usize] = Value::from_bits(bits);
             return crate::codegen::PY_NEXT;
         }
@@ -826,7 +826,7 @@ impl<'p> Vm<'p> {
         } else {
             self.run_loop(stop)
         };
-        self.jit_call_depth -= 1;
+        self.jit.hot.call_depth -= 1;
         match res {
             Ok(val) => {
                 self.regs[base + dst as usize] = val;
@@ -1619,13 +1619,13 @@ impl<'p> Vm<'p> {
             vm.osr_deopt_exempt = true;
             return crate::codegen::CALL_THREW;
         }
-        vm.jit_call_depth += 1;
+        vm.jit.hot.call_depth += 1;
         let r = if nat == 1 {
             vm.py_gen_next(Value::from_bits(this))
         } else {
             vm.py_iter_next(Value::from_bits(this))
         };
-        vm.jit_call_depth -= 1;
+        vm.jit.hot.call_depth -= 1;
         match r {
             Ok(v) => v.bits(),
             Err(t) => {

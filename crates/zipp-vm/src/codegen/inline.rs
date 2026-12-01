@@ -561,14 +561,14 @@ pub(crate) fn emit_inline_leaf_call(
         crate::codegen::emit_class_read_guard(ops, recv, &lane, fallback);
     } else if let Some((shape, slot)) = plan.own_method_guard {
         use crate::vm::host_api::{
-            JIT_DEFERRED_NS_NONEMPTY_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_LEN_OFFSET,
-            JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_VERSIONS_RAW_OFFSET,
+            JIT_HOT_FID_OFF, JIT_HOT_MIRROR_LEN_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET,
+            JIT_HOT_VALS_OFF, JIT_SLOW_FLAGS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
         };
         // Guard: receiver in `callee` (`obj` reg) is a settled shaped object at
         // `shape` with own data slot `slot` holding exact `(callee_bits, callee_ver)`.
         dynasm!(ops
-            ; cmp BYTE [rdi + JIT_DEFERRED_NS_NONEMPTY_OFFSET as i32], 0
-            ; jne => fallback
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
+            ; jnz => fallback
             ; mov rax, [rbx + dreg(callee)]
             ; mov r10, rax
             ; shr r10, 48

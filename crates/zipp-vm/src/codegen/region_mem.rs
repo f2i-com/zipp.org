@@ -6625,6 +6625,10 @@ pub(crate) enum Cross3Callee {
     /// lane leaves the method its lookup helper resolved; the invoke stores
     /// the same bits there again.
     Stash,
+    /// Like `Stash`, plus a direct entry label immediately after the callee
+    /// tag/fid guard for `emit_class_read_guard` hits whose constant closure
+    /// already matches `plan.fid` (caller sets `rax`, `[rsp + c3 + 48]`, `r10d`).
+    StashWithKnown(dynasmrt::DynamicLabel),
 }
 
 /// B189b: the fully-emitted same-proto cross call at a plain `Call` site.
@@ -6656,7 +6660,9 @@ pub(crate) fn emit_cross3_call(
     let fb = ops.new_dynamic_label();
     match callee {
         Cross3Callee::Reg(r) => dynasm!(ops ; mov rax, [rbx + dreg(r)]),
-        Cross3Callee::Stash => dynasm!(ops ; mov rax, [rsp + c3 + 48]),
+        Cross3Callee::Stash | Cross3Callee::StashWithKnown(_) => {
+            dynasm!(ops ; mov rax, [rsp + c3 + 48]);
+        }
     }
     // -- callee guard: tag + identity-free fid match; leaves callee idx in
     // r10d and the callee BITS in rax (the invoke stashes them). B195: the
@@ -6673,6 +6679,9 @@ pub(crate) fn emit_cross3_call(
         ; cmp DWORD [r11 + r10 * 8 + JIT_HOT_FID_OFF as i32], plan.fid as i32
         ; jne => fb
     );
+    if let Cross3Callee::StashWithKnown(known_lbl) = callee {
+        dynasm!(ops ; => known_lbl);
+    }
     // If this is a sloppy method call (`CallWithThis` / `CallMethod` / getter),
     // prove the receiver is a shaped `HeapObj::Object` (`mir.shape != DICT`) so
     // `this` passes verbatim without `ToObject` boxing (uses r11/rcx only,
@@ -6943,10 +6952,8 @@ fn emit_cross3_invoke(
 ) {
     use crate::vm::host_api::{
         JIT_ACTIVATION_OFFSET, JIT_CALL_DEPTH_OFFSET, JIT_CROSS_TABLE_RAW_OFFSET,
-        JIT_EVAL_SCOPE_NONEMPTY_OFFSET, JIT_GC_REQUESTED_OFFSET, JIT_GC_STRESS_OFFSET,
-        JIT_GLOBAL_ROUTE_EPOCH_OFFSET, JIT_OBJ_REALM_NONEMPTY_OFFSET,
-        JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_REGS_HW_OFFSET, JIT_REGS_LEN_OFFSET,
-        JIT_REGS_PTR_OFFSET, JIT_ROOT_DEPTH_OFFSET, JIT_ROOT_SLOTS_OFFSET,
+        JIT_GLOBAL_ROUTE_EPOCH_OFFSET, JIT_REGS_HW_OFFSET, JIT_REGS_LEN_OFFSET,
+        JIT_REGS_PTR_OFFSET, JIT_ROOT_DEPTH_OFFSET, JIT_ROOT_SLOTS_OFFSET, JIT_SLOW_FLAGS_OFFSET,
         JIT_THIS_MIRROR_RAW_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET,
     };
     let inline_regs = crate::codegen::cross3_inline_enabled();
@@ -6983,11 +6990,7 @@ fn emit_cross3_invoke(
         // the enter call). Combine all five rare slow-path flag bytes into a
         // single branch before mutating any state.
         ; mov [rsp + c3 + 48], rax
-        ; movzx r11d, BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32]
-        ; or r11b, BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32]
-        ; or r11b, BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32]
-        ; or r11b, BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32]
-        ; or r11b, BYTE [rdi + JIT_GC_STRESS_OFFSET as i32]
+        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
         ; jnz => fb
         ; cmp DWORD [rdi + depth], crate::vm::native_call_cap() as i32
         ; jae => fb

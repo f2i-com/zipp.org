@@ -30,9 +30,15 @@
   const typedArrayProto = getPrototypeOf(Uint8Array.prototype);
   const taTag = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get;
   const objToString = Object.prototype.toString;
+  const CLONE_FALLBACK = {};
+  const cloneFast = host.cloneFast;
   function structuredClone(value, options) {
     if (arguments.length === 0) {
       throw new TypeError('The "value" argument must be specified');
+    }
+    if (options === undefined && cloneFast) {
+      const fast = cloneFast(value, CLONE_FALLBACK);
+      if (fast !== CLONE_FALLBACK) return fast;
     }
     const memory = new MapCtor();
     function clone(v) {

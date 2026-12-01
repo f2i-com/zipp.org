@@ -1360,6 +1360,7 @@ impl<'p> Vm<'p> {
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if !self.const_watched_objs.is_empty() && self.const_watched_objs.contains(&obj_idx) {
             self.heap.version_step(obj_idx);
+            self.const_watched_invalidated.insert(obj_idx);
         }
         if self.class_proto_owner.is_empty() {
             return;

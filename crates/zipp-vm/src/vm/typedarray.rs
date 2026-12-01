@@ -1851,7 +1851,7 @@ impl<'p> Vm<'p> {
             self.proto_of.insert(idx, Value::heap(p));
             if p != self.arraybuffer_proto {
                 if let Some(r) = self.native_callee_realm {
-                    self.obj_realm.insert(idx, r);
+                    self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
                 }
             }
         }

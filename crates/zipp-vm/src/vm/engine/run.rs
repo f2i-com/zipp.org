@@ -1210,7 +1210,7 @@ impl<'p> Vm<'p> {
                 }
                 let r = r?;
                 if r.is_heap() && cr != 0 {
-                    self.obj_realm.insert(r.heap_index(), cr);
+                    self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, r.heap_index(), cr);
                     // `other.Object(primitive)` boxes with the REALM's wrapper
                     // prototype (no-op for a non-Boxed result).
                     self.realm_box_proto(r, cr);

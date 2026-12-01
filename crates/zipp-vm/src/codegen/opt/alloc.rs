@@ -30,8 +30,9 @@ pub(crate) enum Loc {
 
 /// The registers the allocator hands out. The emitter keeps rax, rcx, rdx,
 /// r10 and r11 (and xmm0-xmm3) for its own sequences and spilled operands;
-/// rbx, rsi and rdi hold the window, the bail word and the VM.
-pub(crate) const GPRS: [u8; 7] = [8, 9, 12, 13, 14, 15, 5];
+/// rbx and rdi hold the window and the VM (the bail word lives in a frame
+/// slot, freeing rsi as a sixth callee-saved GPR).
+pub(crate) const GPRS: [u8; 8] = [8, 9, 6, 12, 13, 14, 15, 5];
 pub(crate) const XMMS: [u8; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 pub(crate) struct Alloc {

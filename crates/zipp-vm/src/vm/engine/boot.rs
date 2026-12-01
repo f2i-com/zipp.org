@@ -512,6 +512,16 @@ impl<'p> Vm<'p> {
             jit_add_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             jit_add_memo_raw: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            opt_poly_obs: rustc_hash::FxHashMap::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            opt_poly_replans: rustc_hash::FxHashMap::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            opt_poly_harvest_gained: rustc_hash::FxHashSet::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            opt_harvest_budget: Vec::new(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            opt_harvest_budget_raw: 0,
             sym_add_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             sym_add_memo_raw: 0,
@@ -545,8 +555,8 @@ impl<'p> Vm<'p> {
             shape_key_plans: Default::default(),
             for_in_barren: rustc_hash::FxHashMap::default(),
             for_in_silent: rustc_hash::FxHashMap::default(),
-            regexp_string_iters: rustc_hash::FxHashMap::default(),
-            matchall_batches: rustc_hash::FxHashMap::default(),
+            regexp_string_iters: Default::default(),
+            matchall_batches: Default::default(),
             matchall_caps_scratch: Vec::new(),
             matchall_flat_scratch: Vec::new(),
             regex_subject_units: None,
@@ -571,7 +581,7 @@ impl<'p> Vm<'p> {
             native_recursion_depth: 0,
             tail_reuse_streak: 0,
             array_stringify_active: Vec::new(),
-            regexp_exact_source: rustc_hash::FxHashMap::default(),
+            regexp_exact_source: Default::default(),
             regex_compile_cache: rustc_hash::FxHashMap::default(),
             regex_core_cache: Vec::new(),
             gc_mark_stack: Vec::new(),
@@ -593,14 +603,16 @@ impl<'p> Vm<'p> {
             ctor_owner: crate::slot_table::SlotTable::default(),
             brand_private_names: rustc_hash::FxHashMap::default(),
             brand_names_pruned_len: 0,
-            brand_owner: rustc_hash::FxHashMap::default(),
+            brand_owner: Default::default(),
             private_memo: Vec::new(),
             private_epoch: 0,
             prototypes: crate::slot_table::SlotTable::default(),
-            class_proto_owner: rustc_hash::FxHashMap::default(),
+            class_proto_owner: Default::default(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            const_watched_objs: rustc_hash::FxHashSet::default(),
-            ctor_initial_name: rustc_hash::FxHashMap::default(),
+            const_watched_objs: Default::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            const_watched_invalidated: Default::default(),
+            ctor_initial_name: Default::default(),
             proto_of: crate::slot_table::ProtoTable::default(),
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             lite: Default::default(),
@@ -805,6 +817,7 @@ impl<'p> Vm<'p> {
             eval_cjs_module: false,
             eval_lexical_globals: Default::default(),
             eval_const_globals: Default::default(),
+            immutable_module_consts: Default::default(),
             eval_var_globals: Default::default(),
             eval_prelude_mode: false,
             arguments_objs: crate::slot_table::SlotTable::default(),
@@ -956,8 +969,6 @@ impl<'p> Vm<'p> {
             str_proto_cca_slot_ptr: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             str_proto_cca_fn_bits: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            str_proto_cca_ver: u32::MAX,
             fn_proto_readonly: rustc_hash::FxHashSet::default(),
             objproto_method_memo: [(crate::shape::DICT, 0, 0); 3],
             is_htmldda: Default::default(),
@@ -1050,8 +1061,6 @@ impl<'p> Vm<'p> {
             jit_refused: crate::env_var_os("ZIPP_NOJIT").is_some(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             jit_recurse_depth: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            jit_call_depth: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             jit_call_cap: super::super::native_call_cap(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -1150,6 +1159,12 @@ impl<'p> Vm<'p> {
             #[cfg(feature = "plugin-host")]
             plugin_raw_output: String::new(),
         };
+        if vm.gc_stress {
+            vm.heap.set_jit_slow_flag(crate::heap::JIT_SLOW_GC_STRESS, true);
+        }
+        if !vm.htmldda_scalar_enabled {
+            vm.heap.set_jit_slow_flag(crate::heap::JIT_SLOW_TRUTHY_HEAP, true);
+        }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
             vm.derived_ctor_stack_raw =

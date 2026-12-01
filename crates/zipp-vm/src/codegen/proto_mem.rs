@@ -5464,17 +5464,15 @@ pub(crate) fn compile_proto_mem(
                     // replaces the activation lookup. Either path returns
                     // the callable's bits or the deopt sentinel, so the
                     // join shares one check and one store.
-                    use crate::vm::host_api::{
-                        JIT_EVAL_SCOPE_NONEMPTY_OFFSET, JIT_OBJ_REALM_NONEMPTY_OFFSET,
-                    };
+                    use crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET;
                     let plain = crate::vm::jit_make_func_plain as *const () as usize;
                     let full = ops.new_dynamic_label();
                     let join = ops.new_dynamic_label();
+                    const FUNC_MASK: i8 =
+                        (crate::heap::JIT_SLOW_OBJ_REALM | crate::heap::JIT_SLOW_EVAL_SCOPE) as i8;
                     dynasm!(ops
-                        ; cmp BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32], 0
-                        ; jne => full
-                        ; cmp BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32], 0
-                        ; jne => full
+                        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], FUNC_MASK
+                        ; jnz => full
                         ; mov rcx, rdi
                         ; mov rdx, QWORD child as i64
                         ; mov rax, QWORD plain as i64
@@ -9520,10 +9518,8 @@ pub(crate) fn compile_proto_mem(
                     && argc == proto.param_count
                 {
                     use crate::vm::host_api::{
-                        JIT_ACTIVATION_OFFSET, JIT_EVAL_SCOPE_NONEMPTY_OFFSET,
-                        JIT_GC_REQUESTED_OFFSET, JIT_GC_STRESS_OFFSET, JIT_HOT_FID_OFF,
-                        JIT_HOT_MIRROR_RAW_OFFSET, JIT_OBJ_REALM_NONEMPTY_OFFSET,
-                        JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
+                        JIT_ACTIVATION_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET,
+                        JIT_SLOW_FLAGS_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET,
                         JIT_UPVALS_MIRROR_RAW_OFFSET,
                     };
                     let tail_miss = ops.new_dynamic_label();
@@ -9542,11 +9538,7 @@ pub(crate) fn compile_proto_mem(
                         ; lea r11, [r11 + r10 * 8]
                         ; cmp DWORD [r11 + r10 * 8 + JIT_HOT_FID_OFF as i32], func_id as i32
                         ; jne => tail_miss
-                        ; movzx r9d, BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32]
-                        ; or r9b, BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32]
-                        ; or r9b, BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32]
-                        ; or r9b, BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32]
-                        ; or r9b, BYTE [rdi + JIT_GC_STRESS_OFFSET as i32]
+                        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
                         ; jnz => tail_miss
                         ; inc DWORD [rsp + tail_cnt_off]
                     );
@@ -11522,8 +11514,8 @@ fn ta_cache_regs(proto: &FuncProto, metered: bool) -> Vec<u16> {
         }
     }
     counts.retain(|&(_, n, lp)| n >= 2 || lp);
-    crate::cold_sort::sort_by(&mut counts, |a, b| b.1.cmp(&a.1));
-    counts.into_iter().take(4).map(|(r, _, _)| r).collect()
+    crate::cold_sort::sort_by(&mut counts, |a, b| (b.2, b.1).cmp(&(a.2, a.1)));
+    counts.into_iter().take(12).map(|(r, _, _)| r).collect()
 }
 
 /// `dst = obj[key]` through the typed array `obj`'s register held when this
@@ -11695,8 +11687,7 @@ pub(crate) fn emit_ta_write_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmr
         ops.new_dynamic_label(),
         ops.new_dynamic_label(),
     );
-    let (i8_, i16_, i32_, clamp, f32i, f64i, f32d, f64d) = (
-        ops.new_dynamic_label(),
+    let (i8_, i16_, i32_, clamp, f32i, f64i, f32d) = (
         ops.new_dynamic_label(),
         ops.new_dynamic_label(),
         ops.new_dynamic_label(),
@@ -11714,19 +11705,32 @@ pub(crate) fn emit_ta_write_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmr
         ; sub r10d, (INT_TAG_HI + 1) as i32
         ; cmp r10d, 3                           // Bool/Null/Undefined/Heap
         ; jbe => fail
-        ; jmp => dbl
+        // A double: only into a float kind (fall through directly from tag check).
+        ; => dbl
+        ; cmp ecx, 7 ; je => f32d
+        ; cmp ecx, 8 ; jne => fail
+        ; mov QWORD [r9 + rdx * 8], r8
+        ; jmp => ok
+        ; => f32d
+        ; movq xmm0, r8
+        ; cvtsd2ss xmm0, xmm0
+        ; movss DWORD [r9 + rdx * 4], xmm0
+        ; => ok
+        ; mov eax, 1
+        ; ret
         // An Int: its low bits for the integer kinds (ToInt8 and the rest of
         // an int32 are its truncation), clamped for Uint8Clamped.
         ; => int
         ; cmp ecx, 1 ; je => i8_
-        ; cmp ecx, 0 ; je => i8_
         ; cmp ecx, 5 ; je => i32_
+        ; cmp ecx, 7 ; je => f32i
+        ; cmp ecx, 8 ; je => f64i
+        ; cmp ecx, 2 ; je => clamp
         ; cmp ecx, 6 ; je => i32_
+        ; cmp ecx, 0 ; je => i8_
         ; cmp ecx, 3 ; je => i16_
         ; cmp ecx, 4 ; je => i16_
-        ; cmp ecx, 2 ; je => clamp
-        ; cmp ecx, 7 ; je => f32i
-        ; jmp => f64i
+        ; jmp => fail
         ; => i8_
         ; mov BYTE [r9 + rdx], r8b
         ; jmp => ok
@@ -11756,21 +11760,6 @@ pub(crate) fn emit_ta_write_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmr
         ; cvtsi2sd xmm0, r8d
         ; movsd QWORD [r9 + rdx * 8], xmm0
         ; jmp => ok
-        // A double: only into a float kind.
-        ; => dbl
-        ; cmp ecx, 8 ; je => f64d
-        ; cmp ecx, 7 ; je => f32d
-        ; jmp => fail
-        ; => f32d
-        ; movq xmm0, r8
-        ; cvtsd2ss xmm0, xmm0
-        ; movss DWORD [r9 + rdx * 4], xmm0
-        ; jmp => ok
-        ; => f64d
-        ; mov QWORD [r9 + rdx * 8], r8
-        ; => ok
-        ; mov eax, 1
-        ; ret
         ; => fail
         ; xor eax, eax
         ; ret
@@ -12782,10 +12771,8 @@ pub(crate) fn emit_keyed_memo_has_stub(
         ; => shaped_class_has
         ; test ecx, KSM_CLASS_MASK as i32
         ; jz => slow
-        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
-        ; cmp BYTE [rdi + JIT_DEFERRED_NS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], (crate::heap::JIT_SLOW_REALM_GLOBALS | crate::heap::JIT_SLOW_DEFERRED_NS) as i8
+        ; jnz => slow
         ; mov eax, DWORD [r10 + JIT_HOT_FID_OFF as i32]
         ; cmp eax, DWORD [r9 + 24]
         ; jne => slow
@@ -13035,10 +13022,8 @@ pub(crate) fn emit_keyed_memo_set_stub(
         // Zero-FFI inline Symbol append for shaped class instances via
         // `sym_add_memo` (4096 × 64B). Preserves `rdi, rdx, r8, r9` on bail.
         ; => sym_add_try
-        ; cmp BYTE [rdi + JIT_DEFERRED_NS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
-        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], (crate::heap::JIT_SLOW_DEFERRED_NS | crate::heap::JIT_SLOW_REALM_GLOBALS) as i8
+        ; jnz => slow
         ; cmp edx, DWORD [rdi + JIT_OBJ_PROTO_IDX_OFFSET as i32]
         ; je => slow
         ; cmp QWORD [rdi + JIT_SYM_ADD_MEMO_RAW_OFFSET as i32], 0
@@ -13095,7 +13080,21 @@ pub(crate) fn emit_keyed_memo_set_stub(
         ; mov eax, edx
         ; cmp DWORD [r10 + rax * 4], 0x7FFF_FFFEu32 as i32
         ; ja => slow
-        ; imul rax, rax, rl.obj_stride
+    );
+    if rl.obj_stride > 0 && (rl.obj_stride as u32).is_power_of_two() {
+        let sh = rl.obj_stride.trailing_zeros() as i8;
+        dynasm!(ops ; shl rax, sh);
+    } else if rl.obj_stride == 80 {
+        dynasm!(ops
+            ; lea rax, [rax + rax * 4]
+            ; shl rax, 4
+        );
+    } else {
+        dynasm!(ops
+            ; imul rax, rax, rl.obj_stride
+        );
+    }
+    dynasm!(ops
         ; add rax, [rdi + JIT_OBJS_RAW_OFFSET as i32]
         ; mov r10, [rax + rl.obj_box_off]
         ; test BYTE [r10 + rl.extra_flags], crate::heap::OBJ_FLAG_INLINE_ADD as i8
@@ -13258,8 +13257,8 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; shr rax, 48
         ; cmp eax, TAG_HEAP_HI as i32
         ; jne => slow
-        ; cmp BYTE [rdi + JIT_DEFERRED_NS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
+        ; jnz => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r10, [r10 + rax * 8]
@@ -13270,8 +13269,11 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test eax, eax
         ; jz => dict_body
         // Megamorphic shaped read: probe 2-way `shape_prop_memo` (8192 × 32B) by `(shape, key_id)`.
-        ; imul eax, eax, 0x9E37_79B1u32 as i32
+        // Pack `(key_id << 32) | shape` into `rcx` before the hash multiply to avoid reloading `shape`.
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
+        ; shl rcx, 32
+        ; or rcx, rax
+        ; imul eax, eax, 0x9E37_79B1u32 as i32
         ; xor eax, r11d
         ; shr eax, 19
         ; shl rax, 5
@@ -13279,13 +13281,10 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; shl rcx, 32
-        ; mov eax, DWORD [r10]
-        ; or rax, rcx
-        ; cmp QWORD [r11], rax
+        ; cmp QWORD [r11], rcx
         ; je => shape_hit
         ; add r11, 16
-        ; cmp QWORD [r11], rax
+        ; cmp QWORD [r11], rcx
         ; jne => slow
         ; => shape_hit
         ; mov eax, DWORD [r11 + 8]
@@ -13381,8 +13380,8 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; => es5_proto
         ; cmp edx, DWORD [rdi + JIT_GLOBAL_THIS_IDX_OFFSET as i32]
         ; je => slow
-        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_REALM_GLOBALS as i8
+        ; jnz => slow
         ; mov eax, edx
         ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
         ; jae => slow
@@ -13438,8 +13437,8 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; shr rax, 48
         ; cmp eax, TAG_HEAP_HI as i32
         ; jne => slow
-        ; cmp BYTE [rdi + JIT_DEFERRED_NS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
+        ; jnz => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r10, [r10 + rax * 8]
@@ -13456,8 +13455,10 @@ pub(crate) fn emit_mega_get_prop_stub(
         // `SHAPE_PROP_CLASS_MISS`) inline via `shape_special`. Own data props
         // (`slot >= 0`) still fall to `=> slow` so identity ways and
         // `direct_miss_gate` warm up.
-        ; imul eax, eax, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
+        ; shl rcx, 32
+        ; or rcx, rax
+        ; imul eax, eax, 0x9E37_79B1u32 as i32
         ; xor eax, r11d
         ; shr eax, 19
         ; shl rax, 5
@@ -13465,13 +13466,10 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; shl rcx, 32
-        ; mov eax, DWORD [r10]
-        ; or rax, rcx
-        ; cmp QWORD [r11], rax
+        ; cmp QWORD [r11], rcx
         ; je => dict_shape_hit
         ; add r11, 16
-        ; cmp QWORD [r11], rax
+        ; cmp QWORD [r11], rcx
         ; jne => slow
         ; => dict_shape_hit
         ; mov eax, DWORD [r11 + 8]
@@ -13555,10 +13553,9 @@ pub(crate) fn emit_mega_set_prop_stub(
 ) {
     use crate::vm::host_api::{
         JIT_ADD_MEMO_RAW_OFFSET, JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
-        JIT_DEFERRED_NS_NONEMPTY_OFFSET, JIT_DICT_PROP_MEMO_RAW_OFFSET,
-        JIT_FN_PROPS_GEN_OFFSET, JIT_GEN_RAW_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF,
-        JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET,
-        JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+        JIT_DICT_PROP_MEMO_RAW_OFFSET, JIT_FN_PROPS_GEN_OFFSET, JIT_GEN_RAW_OFFSET,
+        JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF,
+        JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
         JIT_SHAPE_PROP_MEMO_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
     };
     let rl = crate::heap::ready_layout();
@@ -13576,8 +13573,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; shr rax, 48
         ; cmp eax, TAG_HEAP_HI as i32
         ; jne => slow
-        ; cmp BYTE [rdi + JIT_DEFERRED_NS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
+        ; jnz => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r10, [r10 + rax * 8]
@@ -13618,8 +13615,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; shr rax, 48
         ; cmp eax, TAG_HEAP_HI as i32
         ; jne => slow
-        ; cmp BYTE [rdi + JIT_DEFERRED_NS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
+        ; jnz => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r10, [r10 + rax * 8]
@@ -13692,8 +13689,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         // constructor `this.x = v` sites). Uses caller's Win64 shadow slots
         // `[rsp + 8]`/`[rsp + 16]` and preserves `rdi, rdx, r8, r9` on bail.
         ; => add_way_try
-        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_REALM_GLOBALS as i8
+        ; jnz => slow
         ; cmp edx, DWORD [rdi + JIT_GLOBAL_THIS_IDX_OFFSET as i32]
         ; je => slow
         ; cmp edx, DWORD [rdi + JIT_OBJ_PROTO_IDX_OFFSET as i32]
@@ -13781,7 +13778,21 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; mov eax, edx
         ; cmp DWORD [r10 + rax * 4], 0x7FFF_FFFEu32 as i32
         ; ja => slow
-        ; imul rax, rax, rl.obj_stride
+    );
+    if rl.obj_stride > 0 && (rl.obj_stride as u32).is_power_of_two() {
+        let sh = rl.obj_stride.trailing_zeros() as i8;
+        dynasm!(ops ; shl rax, sh);
+    } else if rl.obj_stride == 80 {
+        dynasm!(ops
+            ; lea rax, [rax + rax * 4]
+            ; shl rax, 4
+        );
+    } else {
+        dynasm!(ops
+            ; imul rax, rax, rl.obj_stride
+        );
+    }
+    dynasm!(ops
         ; add rax, [rdi + JIT_OBJS_RAW_OFFSET as i32]
         ; mov r10, [rax + rl.obj_box_off]
         ; test BYTE [r10 + rl.extra_flags], crate::heap::OBJ_FLAG_INLINE_ADD as i8
@@ -13897,10 +13908,8 @@ pub(crate) fn emit_fn_get_call_stub(
         ; => stub
         ; cmp BYTE [rdi + has_off as i32], 0
         ; jne => decline
-        ; cmp BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32], 0
-        ; jne => decline
-        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne => decline
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], (crate::heap::JIT_SLOW_OBJ_REALM | crate::heap::JIT_SLOW_REALM_GLOBALS) as i8
+        ; jnz => decline
         ; mov r10, rax
         ; shr r10, 48
         ; cmp r10d, TAG_HEAP_HI as i32
@@ -14196,19 +14205,16 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; cmp r9d, DWORD [rdi + JIT_CROSS_TABLE_LEN_OFFSET as i32]
         ; jae => not_direct_fn
         ; => direct_fn_ok
-        // Combine all five rare slow-path flag bytes into a single branch (shared by D3 and windowed paths).
-        ; movzx r11d, BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32]
-        ; or r11b, BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32]
-        ; or r11b, BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32]
-        ; or r11b, BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32]
-        ; or r11b, BYTE [rdi + JIT_GC_STRESS_OFFSET as i32]
+        // Single packed byte check covering all five rare call-gate flags (shared by D3 and windowed paths).
+        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
         ; jnz => fast_decline
         ; cmp DWORD [rdi + depth], crate::vm::native_call_cap() as i32
         ; jae => fast_decline
     );
     if crate::codegen::opt::opt_d3_enabled() {
         use crate::vm::host_api::{
-            JIT_D3_TABLE_LEN_OFFSET, JIT_D3_TABLE_RAW_OFFSET, JIT_D3_TAINTED_OFFSET,
+            JIT_D3_LAST_DEOPT_TAINTED_OFFSET, JIT_D3_TABLE_LEN_OFFSET, JIT_D3_TABLE_RAW_OFFSET,
+            JIT_D3_TAIL_BUDGET_OFFSET, JIT_D3_TAINTED_OFFSET,
         };
         let d3_skip = ops.new_dynamic_label();
         let d3_restore_rax = ops.new_dynamic_label();
@@ -14217,6 +14223,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         let d3_args_two = ops.new_dynamic_label();
         let d3_args_ready = ops.new_dynamic_label();
         let d3_missed = ops.new_dynamic_label();
+        let d3_no_taint = ops.new_dynamic_label();
         // Fast D3 probe BEFORE loading `cross_table[fid]` or allocating the 120B windowed frame.
         dynasm!(ops
             ; test ecx, 0x4FC
@@ -14262,6 +14269,7 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; mov r8, r9
             ; => d3_args_ready
             ; mov ecx, DWORD [rsp + 24]
+            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
             ; call r11
             ; mov r10, QWORD SELF_CALL_DEOPT as i64
             ; cmp rax, r10
@@ -14275,6 +14283,12 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; mov r10d, DWORD [rsp + 24]
             ; mov r9d, DWORD [rsp + 28]
             ; add rsp, 40
+            ; cmp BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
+            ; je => d3_no_taint
+            ; mov eax, r10d
+            ; and eax, 255
+            ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], r10d
+            ; => d3_no_taint
             ; => d3_restore_rax
             ; mov rax, QWORD (0x7FFDu64 << 48) as i64
             ; or rax, r10
@@ -15176,6 +15190,7 @@ impl SharedStubs {
             ; mov r8, [rsp + 48]
             ; mov r9, [rsp + 56]
             ; mov r10, [rsp + 64]
+            ; mov WORD [rdi + crate::vm::host_api::JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
             ; call rax
             ; pop rdi
             ; ret
@@ -16061,11 +16076,7 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov eax, DWORD [rdx + 28]
         ; cmp DWORD [r11 + r10 * 4], eax
         ; jne => fast_decline
-        ; movzx eax, BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32]
-        ; or al, BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32]
-        ; or al, BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32]
-        ; or al, BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32]
-        ; or al, BYTE [rdi + JIT_GC_STRESS_OFFSET as i32]
+        ; movzx eax, BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32]
         ; or al, BYTE [rdi + JIT_PENDING_CTOR_PROTO_NE_OFFSET as i32]
         ; jnz => fast_decline
         ; cmp QWORD [rdi + JIT_THIS_TDZ_LEN_OFFSET as i32], 0
@@ -16460,11 +16471,7 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; mov r10d, DWORD [rdx + 4]
             ; cmp DWORD [r11 + r9 * 4], r10d
             ; jne => fast_decline
-            ; movzx r10d, BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32]
-            ; or r10b, BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32]
-            ; or r10b, BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32]
-            ; or r10b, BYTE [rdi + JIT_GC_REQUESTED_OFFSET as i32]
-            ; or r10b, BYTE [rdi + JIT_GC_STRESS_OFFSET as i32]
+            ; movzx r10d, BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32]
             ; or r10b, BYTE [rdi + JIT_PENDING_CTOR_PROTO_NE_OFFSET as i32]
             ; jnz => fast_decline
             ; cmp QWORD [rdi + JIT_THIS_TDZ_LEN_OFFSET as i32], 0
@@ -16814,15 +16821,15 @@ pub(crate) fn emit_ta_read_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt
     );
     dynasm!(ops
         ; => stub
+        ; cmp ecx, 7 ; je => f32_
         ; cmp ecx, 1 ; je => u8_
-        ; cmp ecx, 2 ; je => u8_
         ; cmp ecx, 5 ; je => i32_
-        ; cmp ecx, 6 ; je => u32_
         ; cmp ecx, 8 ; je => f64_
-        ; cmp ecx, 0 ; je => i8_
+        ; cmp ecx, 2 ; je => u8_
+        ; cmp ecx, 6 ; je => u32_
         ; cmp ecx, 3 ; je => i16_
         ; cmp ecx, 4 ; je => u16_
-        ; jmp => f32_
+        ; jmp => i8_
         ; => u8_
         ; movzx eax, BYTE [r9 + rdx]
         ; jmp => int
@@ -16846,35 +16853,36 @@ pub(crate) fn emit_ta_read_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt
         ; cvtsi2sd xmm0, rax                    // exact below 2^32, never integral i32
         ; movq rax, xmm0
         ; ret
+        ; => f64_
+        ; movsd xmm0, [r9 + rdx * 8]
+        ; jmp => num
         ; => f32_
         ; movss xmm0, [r9 + rdx * 4]
         ; cvtss2sd xmm0, xmm0
-        ; jmp => num
-        ; => f64_
-        ; movsd xmm0, [r9 + rdx * 8]
         ; => num
         // `Value::num`: an exact i32 other than -0 is an Int, NaN canonical.
+        // `xmm1` came from `cvtsi2sd` (never NaN), so `ucomisd xmm1, xmm0` sets
+        // PF=1 iff `xmm0` is NaN — skip any second `ucomisd xmm0, xmm0`.
         ; cvttsd2si ecx, xmm0
         ; xorps xmm1, xmm1
         ; cvtsi2sd xmm1, ecx
         ; ucomisd xmm1, xmm0
-        ; jp => as_dbl
+        ; jp => canon
         ; jne => as_dbl
         ; test ecx, ecx
         ; jnz >narrow
         ; movq rax, xmm0
         ; bt rax, 63
-        ; jc => as_dbl
+        ; jc >ret_rax
         ; narrow:
         ; mov eax, ecx
         ; => int
         ; mov eax, eax
         ; mov r10, QWORD INT_TAG as i64
         ; or rax, r10
+        ; ret_rax:
         ; ret
         ; => as_dbl
-        ; ucomisd xmm0, xmm0
-        ; jp => canon
         ; movq rax, xmm0
         ; ret
         ; => canon

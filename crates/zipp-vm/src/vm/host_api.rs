@@ -107,7 +107,21 @@ fn merge_probe() {
 /// field is private to `vm`, so the offset is computed here, inside the module
 /// tree that can see it (the `JIT_RECURSE_DEPTH_OFFSET` precedent).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) const JIT_CALL_DEPTH_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit_call_depth);
+pub(crate) const JIT_CALL_DEPTH_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, call_depth);
+/// Remaining pure-D3 tail-call hops (`JitHotTables::d3_tail_budget`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_D3_TAIL_BUDGET_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, d3_tail_budget);
+/// `1` when the last D3 deopt was permanent/tainting, `0` when transient
+/// (`JitHotTables::d3_last_deopt_tainted`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_D3_LAST_DEOPT_TAINTED_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, jit)
+        + core::mem::offset_of!(crate::codegen::Jit, hot)
+        + core::mem::offset_of!(crate::codegen::JitHotTables, d3_last_deopt_tainted);
 
 /// Byte offsets of VM-owned scalar epochs read by persistent native code.
 ///
@@ -131,7 +145,9 @@ pub(crate) const JIT_CLASS_PROTO_EPOCH_OFFSET: usize =
 /// HashSet/counter ablation by routing heap operands back to the helper when
 /// the scalar lane is disabled.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) const JIT_HTMLDDA_IDX_OFFSET: usize = core::mem::offset_of!(Vm<'static>, htmldda_idx);
+pub(crate) const JIT_HTMLDDA_IDX_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, htmldda_idx);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_HTMLDDA_SCALAR_ENABLED_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, htmldda_scalar_enabled);
@@ -147,7 +163,8 @@ pub(crate) const JIT_TYPEOF_SPECIAL_MAX_OFFSET: usize =
 pub(crate) const JIT_GLOBALS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, globals_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_VERSIONS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, versions_raw);
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, versions_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_IC_TABLE_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
     + core::mem::offset_of!(crate::codegen::Jit, ic_table_raw);
@@ -184,8 +201,9 @@ pub(crate) const JIT_READY_ARRAYS_OFFSET: usize = core::mem::offset_of!(Vm<'stat
     + core::mem::offset_of!(crate::heap::Heap, ready_arrays);
 /// Raw pointer to `Heap::objs` (`*const HeapObj`), refreshed on every reallocation.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) const JIT_OBJS_RAW_OFFSET: usize =
-    core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, objs_raw);
+pub(crate) const JIT_OBJS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, objs_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const _: () = {
     use crate::heap::{ReadyArrays, ReadyCells, ReadyClosures};
@@ -277,13 +295,15 @@ const _: () = {
 /// baked address would dangle after growth.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_HOT_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, hot_mirror_raw);
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, hot_mirror_raw);
 /// Number of valid entries behind `JIT_HOT_MIRROR_RAW_OFFSET`.  A tagged heap
 /// payload is still bounds-checked before emitted code indexes the mirror,
 /// matching the defensive check made by the helper fallback.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_HOT_MIRROR_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, hot_mirror_len);
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, hot_mirror_len);
 /// B195: the hot record's compile-checked layout — the emitted probes
 /// address `base + idx*16` (one `lea` doubling the scale-8 index) and then
 /// read the shape at +0, the fid at +4 and the vals base at +8.
@@ -306,7 +326,8 @@ const _: () = {
 /// derive-per-access rule as the mirrors above.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_CELL_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, cell_vals_mirror_raw);
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, cell_vals_mirror_raw);
 /// B201: the sticky nonempty bytes gating the emitted inline cell ops.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_CONST_CELLS_NE_OFFSET: usize =
@@ -351,17 +372,20 @@ pub(crate) const JIT_THIS_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'s
     + core::mem::offset_of!(crate::heap::Heap, this_mirror_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_UPVALS_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, upvals_mirror_raw);
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, upvals_mirror_raw);
 
 /// VM-relative offsets of the heap's array mirror base and entry count (see
 /// `Heap::arr_mirror`): loaded through the VM on every access, as the shape
 /// mirror's are, since a helper's allocation can move the mirror.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ARR_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, arr_mirror_raw);
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, arr_mirror_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ARR_MIRROR_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, arr_mirror_len);
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, arr_mirror_len);
 /// Sticky protector byte (`Vm::array_proto_has_index`): 0 while neither
 /// `%Array.prototype%` nor `%Object.prototype%` carries an indexed property,
 /// licensing inline `undefined` on out-of-bounds plain dense Array reads.
@@ -455,6 +479,12 @@ pub(crate) const JIT_GC_REQUESTED_OFFSET: usize = core::mem::offset_of!(Vm<'stat
     + core::mem::offset_of!(crate::heap::Heap, gc_requested);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_GC_STRESS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, gc_stress);
+/// Packed bitmask of the 7 rare JIT guards (`JIT_SLOW_*` in `heap.rs`):
+/// `gc_requested | gc_stress | obj_realm | closure_eval_scope | realm_global_objs | truthy_heap | deferred_ns`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_SLOW_FLAGS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, jit_slow_flags);
 /// B199: raw base of the live cross-entry table, derived through the VM per
 /// access (growth re-caches it). Records are 32 bytes: entry @+0 (0 = none),
 /// mask_gen @+8, dyn_flags @+12, uninit_mask @+16, reg_count @+24,
@@ -462,17 +492,26 @@ pub(crate) const JIT_GC_STRESS_OFFSET: usize = core::mem::offset_of!(Vm<'static>
 /// and `cross3_dyn_stub` shifts `fid << 5`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_CROSS_TABLE_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
-    + core::mem::offset_of!(crate::codegen::Jit, cross_table_raw);
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, cross_table_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_CROSS_TABLE_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
-    + core::mem::offset_of!(crate::codegen::Jit, cross_table_len);
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, cross_table_len);
 /// Direct Tier-O-to-Tier-O register-call entry table (`Jit::d3_table`).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_D3_TABLE_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
-    + core::mem::offset_of!(crate::codegen::Jit, d3_table_raw);
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, d3_table_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_D3_TABLE_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
-    + core::mem::offset_of!(crate::codegen::Jit, d3_table_len);
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, d3_table_len);
+/// Monotonic generation bumped on any `d3_table` eviction, overwrite, or disarm.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_D3_EVICT_GEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
+    + core::mem::offset_of!(crate::codegen::Jit, hot)
+    + core::mem::offset_of!(crate::codegen::JitHotTables, d3_evict_gen);
 /// Direct-mapped 256-slot tainted non-leaf D3 closure index table (`Jit::d3_tainted`).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_D3_TAINTED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit)
@@ -548,17 +587,20 @@ pub(crate) const JIT_STR_PROTO_CCA_SLOT_PTR_OFFSET: usize =
 pub(crate) const JIT_STR_PROTO_CCA_FN_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, str_proto_cca_fn_bits);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) const JIT_STR_PROTO_CCA_VER_OFFSET: usize =
-    core::mem::offset_of!(Vm<'static>, str_proto_cca_ver);
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_DEFAULT_ARRAY_ITER_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, default_array_iter);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) const JIT_HAS_TYPED_ARRAY_OFFSET: usize =
-    core::mem::offset_of!(Vm<'static>, heap) + core::mem::offset_of!(crate::heap::Heap, has_typed_array);
+pub(crate) const JIT_HAS_TYPED_ARRAY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, has_typed_array);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_HAS_NON_INTERNED_FALSY_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
-    + core::mem::offset_of!(crate::heap::Heap, has_non_interned_falsy);
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, has_non_interned_falsy);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_STR_PROTO_FLAGS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, hot)
+    + core::mem::offset_of!(crate::heap::HeapHot, str_proto_flags);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_GLOBAL_THIS_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, global_this);
@@ -581,9 +623,13 @@ pub(crate) const JIT_CLASS_PROP_MEMO_RAW_OFFSET: usize =
 pub(crate) const JIT_ADD_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_add_memo_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_OPT_HARVEST_RAW_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, opt_harvest_budget_raw);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_SYM_ADD_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, sym_add_memo_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[allow(dead_code)]
 pub(crate) const JIT_DEFERRED_NS_NONEMPTY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, deferred_ns_nonempty);
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
