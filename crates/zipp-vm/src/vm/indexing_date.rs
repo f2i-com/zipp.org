@@ -217,7 +217,11 @@ impl<'p> Vm<'p> {
         };
         let (owner, by_object) = keyed_memo_owner(oidx, m);
         let e = self.keyed_slot_memo[keyed_memo_index(owner, kidx)];
-        if e.owner != owner || e.key != kidx || e.by_object != by_object || e.flags & KSM_ABSENT_MASK != 0 {
+        if e.owner != owner
+            || e.key != kidx
+            || e.by_object != by_object
+            || e.flags & (KSM_ABSENT_MASK | KSM_CLASS_MASK) != 0
+        {
             return None;
         }
         let s = e.slot as usize;

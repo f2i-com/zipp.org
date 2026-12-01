@@ -48,11 +48,63 @@ fn run_ok(src: &str) -> Vec<String> {
     out.output
 }
 
+const CLASS_HAS_THEN_KEYED_ACCESS: &str = r#"
+class FakeIDB {
+  constructor(id) {
+    this.a = id;
+    this.b = 2;
+    this.c = 3;
+    this.d = 4;
+    this.e = 5;
+    this.f = 6;
+    this.g = 7;
+  }
+  transaction() { return this.a + 100; }
+  get readyState() { return "done"; }
+}
+function wrap(target) {
+  return new Proxy(target, {
+    get(t, prop, recv) {
+      if (prop in t) {
+        const v = t[prop];
+        return typeof v === "function" ? v.bind(t) : v;
+      }
+      return t[prop];
+    },
+    set(t, prop, val) {
+      const had = prop in t;
+      t[prop] = val;
+      return had || true;
+    },
+  });
+}
+let txSum = 0;
+let missCount = 0;
+let stateHits = 0;
+for (let i = 0; i < 400; i++) {
+  const p = wrap(new FakeIDB(i));
+  txSum += p.transaction();
+  if (p.readyState === "done") stateHits++;
+  if (p.nonExistent === undefined) missCount++;
+  p.addedProp = i;
+  if (p.addedProp !== i) throw new Error("write mismatch");
+}
+console.log(txSum + " " + stateHits + " " + missCount);
+"#;
+
 #[test]
 fn absent_memo_keeps_inherited_keys_of_ordinary_objects() {
     assert_eq!(
         run_ok(INHERITED_AFTER_NULL_PROTO),
         ["0 0 50000 function", "40000 40000 0"]
+    );
+}
+
+#[test]
+fn absent_memo_keeps_class_has_entries_out_of_keyed_slot_reads_and_writes() {
+    assert_eq!(
+        run_ok(CLASS_HAS_THEN_KEYED_ACCESS),
+        ["119800 400 400"]
     );
 }
 
