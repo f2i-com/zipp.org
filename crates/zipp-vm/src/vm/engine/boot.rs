@@ -959,7 +959,7 @@ impl<'p> Vm<'p> {
             array_ctor_bits: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             array_is_array_bits: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(any(feature = "node", all(feature = "jit", target_arch = "x86_64")))]
             obj_proto_setup_ver: u32::MAX,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             sym_iterator_bits: 0,

@@ -2159,10 +2159,10 @@ const STATIC_NAMES: &[(u16, &str, u8)] = &[
     (NODE_HOST_READ_STDIN, "readStdin", 2),
     #[cfg(feature = "node")]
     (NODE_HOST_TIMER, "timer", 2),
-    #[cfg(feature = "node")]
-    (NODE_HOST_CLONE_FAST, "cloneFast", 2),
     #[cfg(feature = "webassembly")]
     (WASM_HOST_OP, "op", 1),
+    #[cfg(feature = "node")]
+    (NODE_HOST_CLONE_FAST, "cloneFast", 2),
     #[cfg(feature = "php")]
     (PHP_OUTPUT, "", 1),
     #[cfg(feature = "php")]

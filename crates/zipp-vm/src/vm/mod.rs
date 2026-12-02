@@ -4707,8 +4707,9 @@ pub struct Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) array_is_array_bits: u64,
     /// Snapshot of `heap.version_of(obj_proto)` at the end of `setup_globals`,
-    /// guarding `SHAPE_PAIR_ABSENT_SLOT` inline shape-way hits in `emit_ic_probe`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    /// guarding `SHAPE_PAIR_ABSENT_SLOT` inline shape-way hits in `emit_ic_probe`
+    /// and the native `structuredClone` fast path.
+    #[cfg(any(feature = "node", all(feature = "jit", target_arch = "x86_64")))]
     pub(crate) obj_proto_setup_ver: u32,
     /// Snapshot of `Symbol.iterator` Value bits and pristine
     /// `%Array.prototype%[Symbol.iterator]` slot pointer & version for inline

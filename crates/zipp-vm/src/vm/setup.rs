@@ -2117,18 +2117,6 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            if self.obj_proto != 0 {
-                // Recorded as a guarded chain member's (`Heap::guard_version`),
-                // which `%Object.prototype%` becomes with the first cached
-                // prototype chain: the mark changes the version word, and
-                // this record is never taken again. Recorded unmarked, it
-                // stopped matching at that first chain, and from then on no
-                // read of a missing property was answered from the shape
-                // memo (`jit_fill_absent_ic`, `emit_mega_get_prop_stub`):
-                // each one called the miss helper, 66 ns for five such reads
-                // of a pattern object where they now take 23.
-                self.obj_proto_setup_ver = self.heap.guard_version(self.obj_proto);
-            }
             if self.symbol_ctor != 0 {
                 if let HeapObj::Object(m) = self.heap.get(self.symbol_ctor) {
                     if let Some(v) = m.get("iterator") {
@@ -2150,6 +2138,19 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
+        }
+        #[cfg(any(feature = "node", all(feature = "jit", target_arch = "x86_64")))]
+        if self.obj_proto != 0 {
+            // Recorded as a guarded chain member's (`Heap::guard_version`),
+            // which `%Object.prototype%` becomes with the first cached
+            // prototype chain: the mark changes the version word, and
+            // this record is never taken again. Recorded unmarked, it
+            // stopped matching at that first chain, and from then on no
+            // read of a missing property was answered from the shape
+            // memo (`jit_fill_absent_ic`, `emit_mega_get_prop_stub`):
+            // each one called the miss helper, 66 ns for five such reads
+            // of a pattern object where they now take 23.
+            self.obj_proto_setup_ver = self.heap.guard_version(self.obj_proto);
         }
         // `$262.agent`: the full multi-agent surface (vm/agents.rs).
         let agent_obj_idx = self.setup_build(
