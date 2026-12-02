@@ -78,36 +78,36 @@ files, checksummed in its `SHA256SUMS`:
 
 | File | What it is |
 | --- | --- |
-| `zipp-0.0.44-windows-x86_64-portable.exe` | Windows command line (lean ES2025 core + JIT + C-ABI v2 plugin loader). Run it from anywhere. |
-| `zipp-0.0.44-windows-x86_64-installer.msi` | The same, installed for your user and added to `PATH` (no administrator rights needed). |
-| `zipp-0.0.44-windows-x86_64-plugins.zip` | Dynamic C-ABI v2 plugins (`ts`, `py`, `php`, `rs`, `lua`, `node`, `gpu`) + `plugins.sha256` manifest. Extract `plugins/` beside `zipp.exe`. |
-| `zipp-0.0.44-linux-x86_64`, `-linux-arm64`, `-linux-armv7` | Linux command line for x86-64, 64-bit Arm and 32-bit Arm (hard float), built against glibc 2.35. |
-| `zipp-0.0.44-linux-<arch>-plugins.tar.gz` | Dynamic C-ABI v2 language/runtime/GPU plugins + `plugins.sha256` for each Linux architecture. |
-| `zipp-0.0.44-javascript.wasm` | The JavaScript engine for browsers and server runtimes. |
-| `zipp-0.0.44-javascript-typescript.wasm` | The same with TypeScript and TSX. |
-| `zipp-0.0.44-javascript-lite.wasm` | The same without `Intl` and `Temporal`, built for size. |
-| `zipp-0.0.44-javascript-python.wasm` | JavaScript and Python, with torch built in. |
-| `zipp-0.0.44-javascript-python-base.wasm` + `zipp-0.0.44-torch-package.wasm` | JavaScript and Python, with torch as a separate add-on. |
-| `zipp-0.0.44-javascript-php.wasm` | JavaScript and PHP 8.x, with `PhpApp` SAPI and SQL bridge support. |
-| `zipp-0.0.44-javascript-rust.wasm` | JavaScript and Rust, with Axum/SQLx worker-boot support. |
-| `zipp-0.0.44-<engine>.wasm.br` | Each of those `.wasm` files compressed with Brotli: about a quarter of the size. Serve it with `Content-Encoding: br` (the browser decodes it); the plain `.wasm` is the default. |
-| `zipp-0.0.44-wasm-embed-kit.zip` | `zipp.mjs`, the one file that loads and sandboxes any of the `.wasm` engines, with types, examples and docs. |
+| `zipp-0.0.45-windows-x86_64-portable.exe` | Windows command line (lean ES2025 core + JIT + C-ABI v2 plugin loader). Run it from anywhere. |
+| `zipp-0.0.45-windows-x86_64-installer.msi` | The same, installed for your user and added to `PATH` (no administrator rights needed). |
+| `zipp-0.0.45-windows-x86_64-plugins.zip` | Dynamic C-ABI v2 plugins (`ts`, `py`, `php`, `rs`, `lua`, `node`, `gpu`) + `plugins.sha256` manifest. Extract `plugins/` beside `zipp.exe`. |
+| `zipp-0.0.45-linux-x86_64`, `-linux-arm64`, `-linux-armv7` | Linux command line for x86-64, 64-bit Arm and 32-bit Arm (hard float), built against glibc 2.35. |
+| `zipp-0.0.45-linux-<arch>-plugins.tar.gz` | Dynamic C-ABI v2 language/runtime/GPU plugins + `plugins.sha256` for each Linux architecture. |
+| `zipp-0.0.45-javascript.wasm` | The JavaScript engine for browsers and server runtimes. |
+| `zipp-0.0.45-javascript-typescript.wasm` | The same with TypeScript and TSX. |
+| `zipp-0.0.45-javascript-lite.wasm` | The same without `Intl` and `Temporal`, built for size. |
+| `zipp-0.0.45-javascript-python.wasm` | JavaScript and Python, with torch built in. |
+| `zipp-0.0.45-javascript-python-base.wasm` + `zipp-0.0.45-torch-package.wasm` | JavaScript and Python, with torch as a separate add-on. |
+| `zipp-0.0.45-javascript-php.wasm` | JavaScript and PHP 8.x, with `PhpApp` SAPI and SQL bridge support. |
+| `zipp-0.0.45-javascript-rust.wasm` | JavaScript and Rust, with Axum/SQLx worker-boot support. |
+| `zipp-0.0.45-<engine>.wasm.br` | Each of those `.wasm` files compressed with Brotli: about a quarter of the size. Serve it with `Content-Encoding: br` (the browser decodes it); the plain `.wasm` is the default. |
+| `zipp-0.0.45-wasm-embed-kit.zip` | `zipp.mjs`, the one file that loads and sandboxes any of the `.wasm` engines, with types, examples and docs. |
 
 **Windows** (PowerShell):
 
 ```powershell
-$version = '0.0.44'
+$version = '0.0.45'
 Invoke-WebRequest "https://github.com/f2i-com/zipp.org/releases/download/v$version/zipp-$version-windows-x86_64-portable.exe" -OutFile zipp.exe
 .\zipp.exe js .\app.js
 ```
 
-Or download and open `zipp-0.0.44-windows-x86_64-installer.msi`, then use
+Or download and open `zipp-0.0.45-windows-x86_64-installer.msi`, then use
 `zipp` in a new terminal.
 
 **Linux**:
 
 ```sh
-version=0.0.44
+version=0.0.45
 arch=x86_64   # or arm64, armv7
 curl -fL -o zipp "https://github.com/f2i-com/zipp.org/releases/download/v$version/zipp-$version-linux-$arch"
 chmod +x zipp
@@ -159,22 +159,22 @@ hardened runner, [`zipp-sandbox`](crates/zipp-sandbox/README.md): no JIT, no
 
 ## Embed it in a web page or Node.js
 
-You need two files from the [release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.44):
+You need two files from the [release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.45):
 
 1. **One engine `.wasm`.** Pick the smallest that runs your language:
 
    | You need | Download |
    | --- | --- |
-   | JavaScript, smallest (no `Intl`, no `Temporal`) | `zipp-0.0.44-javascript-lite.wasm` |
-   | JavaScript, complete | `zipp-0.0.44-javascript.wasm` |
-   | JavaScript and TypeScript | `zipp-0.0.44-javascript-typescript.wasm` |
-   | JavaScript and Python | `zipp-0.0.44-javascript-python-base.wasm` |
-   | JavaScript and Python with torch | `zipp-0.0.44-javascript-python.wasm`, or the `-base` engine plus `zipp-0.0.44-torch-package.wasm` when only some pages need torch |
-   | JavaScript and PHP 8.x | `zipp-0.0.44-javascript-php.wasm` |
-   | JavaScript and Rust | `zipp-0.0.44-javascript-rust.wasm` |
+   | JavaScript, smallest (no `Intl`, no `Temporal`) | `zipp-0.0.45-javascript-lite.wasm` |
+   | JavaScript, complete | `zipp-0.0.45-javascript.wasm` |
+   | JavaScript and TypeScript | `zipp-0.0.45-javascript-typescript.wasm` |
+   | JavaScript and Python | `zipp-0.0.45-javascript-python-base.wasm` |
+   | JavaScript and Python with torch | `zipp-0.0.45-javascript-python.wasm`, or the `-base` engine plus `zipp-0.0.45-torch-package.wasm` when only some pages need torch |
+   | JavaScript and PHP 8.x | `zipp-0.0.45-javascript-php.wasm` |
+   | JavaScript and Rust | `zipp-0.0.45-javascript-rust.wasm` |
 
 2. **`zipp.mjs`**, the loader, from
-   [`zipp-0.0.44-wasm-embed-kit.zip`](https://github.com/f2i-com/zipp.org/releases/download/v0.0.44/zipp-0.0.44-wasm-embed-kit.zip).
+   [`zipp-0.0.45-wasm-embed-kit.zip`](https://github.com/f2i-com/zipp.org/releases/download/v0.0.45/zipp-0.0.45-wasm-embed-kit.zip).
    It loads any of the engines.
 
 Put both next to your page, serve the folder over HTTP (`python -m http.server`
@@ -184,7 +184,7 @@ with nothing allowed:
 ```js
 import { loadZipp } from "./zipp.mjs";
 
-const zipp = await loadZipp("./zipp-0.0.44-javascript.wasm");
+const zipp = await loadZipp("./zipp-0.0.45-javascript.wasm");
 const sandbox = await zipp.createSandbox();       // nothing is permitted
 try {
   const { output } = await sandbox.run('console.log("Hello from ZIPP")');
@@ -196,8 +196,8 @@ try {
 
 For Python, load a `-python` engine and pass `{ language: "python" }` to
 `createSandbox`. For full-stack PHP 8.x or Rust backends in the browser, load
-`zipp-0.0.44-javascript-php.wasm` (`PhpApp` SAPI + `PDO`/`mysqli`) or
-`zipp-0.0.44-javascript-rust.wasm` (Axum/SQLx worker-boot) and attach host
+`zipp-0.0.45-javascript-php.wasm` (`PhpApp` SAPI + `PDO`/`mysqli`) or
+`zipp-0.0.45-javascript-rust.wasm` (Axum/SQLx worker-boot) and attach host
 capabilities through composable `addAppBridge(namespace, bridge)` plugins (for
 example XDB SQLite), sharing the guest VM's instruction budget without expanding
 the audited 51-function WASM import surface. Then grant only what the program
@@ -289,6 +289,21 @@ Measured the same day on `0cd3eab8`:
 | ZIPP's interpreter / Bun no-JIT · Deno jitless · Node jitless, 30 rows | **0.500×** · **0.652×** · **0.706×** |
 | ZIPP Python / CPython 3.13.14, 36 programs, in-process work time (26/36 wins) | **0.626×** (0.601× micro, 0.456× wall) |
 | Published `zipp-0.0.40-windows-x86_64-portable.exe` / Node, 13 everyday rows (canonical PGO A/B: 0.997×) | **0.533×** |
+
+### Tier O/D3 JIT, RegExp parity & 30/30 suite wins (`v0.0.45`)
+
+Measured on Windows x86-64 (Ryzen 9 9950X3D, non-PGO fat-LTO release build vs.
+Node.js v24.19.0, 100% Node-identical output; full notes in
+[`docs/releases/0.0.45.md`](docs/releases/0.0.45.md)):
+
+- **`bench/real` (13 everyday rows)**: **0.548×** Node (**1.82×** faster, **13/13** wins).
+- **`bench/hostile` (17 stress rows)**: **0.596×** Node (**1.68×** faster, **17/17** wins — including `allocation-survival` at **0.984×** Node, completing a **30/30** sweep across `bench/real` + `bench/hostile`).
+- **`bench/regex` (16 patterns)**: **0.906×** Node geomean (down from `1.317×`), beating V8 on `literal-ascii` (**0.14×**), `compile` (**0.26×**), `captures` (**0.49×**), `unicode-props` (**0.58×**), and `literal-utf16` (**0.70×**).
+- **`bench/apps` (unmodified JS DOM/Markdown apps, 7 reps × 30 iters, non-PGO)**:
+  - `linkedom`: warm **1.76 ms** (**−30.7%** vs. `v0.0.44`'s 2.54 ms; **1.63×** Node warm / **1.06×** Node wall)
+  - `defuddle`: warm **38.58 ms** (**−10.5%** vs. `v0.0.44`'s 43.11 ms; **1.85×** Node warm / **1.57×** Node wall)
+  - `webforai`: warm **32.11 ms** (**−17.8%** vs. `v0.0.44`'s 39.07 ms; **2.15×** Node warm / **1.74×** Node wall)
+- **Test262**: **96,563 / 96,564 (99.999%)**, 0 unexpected failures, 0 skips.
 
 ### Modular VM, real-world apps & 4-way Interpreter vs. V8 `--jitless` (`v0.0.44`, `90ea5961`)
 
