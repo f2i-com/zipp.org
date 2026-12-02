@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "zipp-torch"
-version = "0.0.45"
+version = "0.0.46"
