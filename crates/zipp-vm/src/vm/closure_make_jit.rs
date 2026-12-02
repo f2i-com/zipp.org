@@ -372,8 +372,9 @@ pub(crate) extern "win64" fn jit_region_make_fn(
         match instr {
             Instr::MakeFunc { func_id, .. } if (func_id as usize) < func_count => {
                 vm.maybe_gc();
-                let idx = vm.heap.alloc_func_settled(func_id);
+                let idx = vm.heap.alloc_func_ready(func_id);
                 if let Some(sc) = vm.ensure_frame_eval_scope(frame_idx) {
+                    vm.heap.clear_leaf(idx);
                     vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, sc);
                 }
                 vm.realm_tag_new(idx);
@@ -557,6 +558,7 @@ pub(crate) extern "win64" fn jit_make_closure(
             vm.record_closure_new_target(idx, new_target);
         }
         if let Some(scope) = eval_scope {
+            vm.heap.clear_leaf(idx);
             vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, scope);
         }
         // A function defined inside a class body keeps that body's brand

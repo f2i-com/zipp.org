@@ -561,11 +561,13 @@ pub(crate) fn emit_inline_leaf_call(
         crate::codegen::emit_class_read_guard(ops, recv, &lane, fallback);
     } else if let Some((shape, slot)) = plan.own_method_guard {
         use crate::vm::host_api::{
-            JIT_HOT_FID_OFF, JIT_HOT_MIRROR_LEN_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET,
-            JIT_HOT_VALS_OFF, JIT_SLOW_FLAGS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+            JIT_EVAL_SCOPE_NONEMPTY_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_LEN_OFFSET,
+            JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_REALM_NONEMPTY_OFFSET,
+            JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+            JIT_UPVALS_MIRROR_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
         };
         // Guard: receiver in `callee` (`obj` reg) is a settled shaped object at
-        // `shape` with own data slot `slot` holding exact `(callee_bits, callee_ver)`.
+        // `shape` with own data slot `slot`.
         dynasm!(ops
             ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
             ; jnz => fallback
@@ -586,15 +588,48 @@ pub(crate) fn emit_inline_leaf_call(
             ; jz => fallback
             ; mov r11, [r11 + JIT_HOT_VALS_OFF as i32]
             ; mov rax, [r11 + (slot as i32) * 8]
-            ; mov r10, QWORD plan.callee_bits as i64
-            ; cmp rax, r10
-            ; jne => fallback
-            ; mov ecx, eax
-            ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-            ; mov edx, [r11 + rcx * 4]
-            ; cmp edx, DWORD plan.callee_ver as i32
-            ; jne => fallback
         );
+        if let Some(fid) = plan
+            .same_proto_fid
+            .filter(|_| inline_same_proto_guard_enabled())
+        {
+            // Rotating capture-free own method (e.g. object-literal method
+            // minted per factory call): guard heap tag + hot_mirror.fid == fid +
+            // zero upvals_mirror + empty realm/eval side tables.
+            dynasm!(ops
+                ; mov r10, rax
+                ; shr r10, 48
+                ; cmp r10d, TAG_HEAP_HI as i32
+                ; jne => fallback
+                ; mov r10d, eax
+                ; cmp r10d, DWORD [rdi + JIT_HOT_MIRROR_LEN_OFFSET as i32]
+                ; jae => fallback
+                ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                ; lea r11, [r11 + r10 * 8]
+                ; cmp DWORD [r11 + r10 * 8 + JIT_HOT_FID_OFF as i32], fid as i32
+                ; jne => fallback
+                ; mov r11, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                ; cmp QWORD [r11 + r10 * 8], 0
+                ; jne => fallback
+                ; movzx r11d, BYTE [rdi + JIT_OBJ_REALM_NONEMPTY_OFFSET as i32]
+                ; or r11b, BYTE [rdi + JIT_EVAL_SCOPE_NONEMPTY_OFFSET as i32]
+                ; or r11b, BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32]
+                ; jnz => fallback
+            );
+        } else {
+            // Exact single-instance identity + version guard (singleton adapter
+            // or closure with captured upvalues).
+            dynasm!(ops
+                ; mov r10, QWORD plan.callee_bits as i64
+                ; cmp rax, r10
+                ; jne => fallback
+                ; mov ecx, eax
+                ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                ; mov edx, [r11 + rcx * 4]
+                ; cmp edx, DWORD plan.callee_ver as i32
+                ; jne => fallback
+            );
+        }
     } else if let Some(fid) = plan.same_proto_fid {
         if inline_same_proto_guard_enabled() {
             use crate::vm::host_api::{

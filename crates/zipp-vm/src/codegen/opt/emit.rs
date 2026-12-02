@@ -16,7 +16,9 @@
 use dynasmrt::{dynasm, DynamicLabel, DynasmApi, DynasmLabelApi};
 
 use super::alloc::{Alloc, Loc};
-use super::build::{CallLane, Cmp, Func, JumpFinallyMode, MethodIntr, Op, PropSlow, Rep, Term, V};
+use super::build::{
+    CallLane, Cmp, Func, JumpFinallyMode, MethodIntr, Op, PropSlow, RegExpExecMode, Rep, Term, V,
+};
 use crate::bytecode::{BitwiseOp, MathFn};
 use crate::codegen::JitFn;
 use crate::value::Value;
@@ -1628,6 +1630,14 @@ impl Em<'_> {
                     ; or r8, rax
                 );
             }
+            Rep::Bool => {
+                let rk = self.gpr(key, R11);
+                dynasm!(self.ops
+                    ; mov r8d, Rd(rk)
+                    ; mov rax, QWORD TAG_BOOL as i64
+                    ; or r8, rax
+                );
+            }
             Rep::F64 => {
                 let xk = self.xmm(key, X1);
                 self.box_f64(xk, 8);
@@ -1672,8 +1682,46 @@ impl Em<'_> {
         }
         match self.rep(v) {
             Rep::Tagged => {
-                let rv = self.gpr(v, RAX);
-                dynasm!(self.ops ; mov [rbx + off], Rq(rv));
+                match self.f.insts[v as usize].op {
+                    Op::RegExpMethod {
+                        exec_mode: RegExpExecMode::Spans { .. },
+                        ..
+                    } => {
+                        let rv = self.gpr(v, RAX);
+                        let not_virt = self.ops.new_dynamic_label();
+                        dynasm!(self.ops
+                            ; mov rax, Rq(rv)
+                            ; mov rcx, QWORD Value::TRUE.bits() as i64
+                            ; cmp rax, rcx
+                            ; jne => not_virt
+                        );
+                        self.save_vol();
+                        dynasm!(self.ops
+                            ; mov rcx, rdi
+                            ; mov rax, QWORD crate::vm::jit_materialize_exec_spans as *const () as i64
+                            ; call rax
+                        );
+                        self.restore_vol();
+                        dynasm!(self.ops
+                            ; => not_virt
+                            ; mov [rbx + off], rax
+                        );
+                    }
+                    Op::RegExpSpanGroups { .. } => {
+                        self.save_vol();
+                        dynasm!(self.ops
+                            ; mov rcx, rdi
+                            ; mov rax, QWORD crate::vm::jit_materialize_exec_spans_groups as *const () as i64
+                            ; call rax
+                        );
+                        self.restore_vol();
+                        dynasm!(self.ops ; mov [rbx + off], rax);
+                    }
+                    _ => {
+                        let rv = self.gpr(v, RAX);
+                        dynasm!(self.ops ; mov [rbx + off], Rq(rv));
+                    }
+                }
             }
             rep @ (Rep::I32 | Rep::Bool) => {
                 let rv = self.gpr(v, RDX);
@@ -2468,6 +2516,7 @@ impl Em<'_> {
                             name,
                             is_call,
                             is_apply,
+                            is_last_index,
                             str_char_code_at,
                             str_slot_ptr,
                             arr_slot_ptr,
@@ -2497,6 +2546,31 @@ impl Em<'_> {
                             let prop_done = self.ops.new_dynamic_label();
                             let ro = self.gpr(obj_v, RDX);
                             dynasm!(self.ops ; mov rdx, Rq(ro));
+                            if is_last_index {
+                                use crate::vm::host_api::{
+                                    JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET,
+                                };
+                                let not_re = self.ops.new_dynamic_label();
+                                dynasm!(self.ops
+                                    ; mov rax, rdx
+                                    ; shr rax, 48
+                                    ; cmp eax, 0x7FFD
+                                    ; jne => not_re
+                                    ; mov eax, edx
+                                    ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                                    ; lea r10, [r10 + rax * 8]
+                                    ; cmp DWORD [r10 + rax * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_REGEXP as i32
+                                    ; jne => not_re
+                                    ; mov rcx, rdi
+                                    ; mov rax, QWORD crate::vm::jit_regexp_get_last_index as *const () as i64
+                                    ; call rax
+                                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                    ; cmp rax, r10
+                                    ; je => d3_deopt
+                                    ; jmp => prop_done
+                                    ; => not_re
+                                );
+                            }
                             if let Some(cl) = self.f.class_read.get(&ip).copied() {
                                 use crate::vm::host_api::{
                                     JIT_CLASS_PROTO_EPOCH_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET,
@@ -3453,8 +3527,51 @@ impl Em<'_> {
                     val,
                     val_v,
                     name,
+                    is_last_index,
                 } = lane
                 {
+                    let done_li = (is_last_index && self.rep(obj_v) == Rep::Tagged)
+                        .then(|| self.ops.new_dynamic_label());
+                    if let Some(done_li) = done_li {
+                        use crate::vm::host_api::{JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET};
+                        let not_re = self.ops.new_dynamic_label();
+                        let re_slow = self.ops.new_dynamic_label();
+                        let ro = self.gpr(obj_v, RDX);
+                        dynasm!(self.ops
+                            ; mov rdx, Rq(ro)
+                            ; mov rax, rdx
+                            ; shr rax, 48
+                            ; cmp eax, 0x7FFD
+                            ; jne => not_re
+                            ; mov eax, edx
+                            ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                            ; lea r10, [r10 + rax * 8]
+                            ; cmp DWORD [r10 + rax * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_REGEXP as i32
+                            ; jne => not_re
+                            ; mov [rsp + 0], rdx
+                        );
+                        self.key_to_r8(val_v);
+                        dynasm!(self.ops
+                            ; mov [rsp + 8], r8
+                            ; mov rdx, [rsp + 0]
+                            ; mov rcx, rdi
+                            ; mov rax, QWORD crate::vm::jit_regexp_set_last_index as *const () as i64
+                            ; call rax
+                            ; test rax, rax
+                            ; jz => done_li
+                            ; => re_slow
+                            ; mov rax, [rsp + 0]
+                            ; mov [rbx + 8 * obj as i32], rax
+                            ; mov rax, [rsp + 8]
+                            ; mov [rbx + 8 * val as i32], rax
+                        );
+                        self.write_state_cond(s);
+                        self.call_written(helper, ip, packed, argc);
+                        dynasm!(self.ops
+                            ; jmp => done_li
+                            ; => not_re
+                        );
+                    }
                     if self.f.ic_sites.contains_key(&ip) && self.f.heap.is_some() {
                         self.ensure_window_reg(obj, obj_v);
                         self.ensure_window_reg(val, val_v);
@@ -3464,6 +3581,9 @@ impl Em<'_> {
                             .set_prop_ic_probe(obj, val, ip, miss)
                             .expect("checked ic_sites and heap");
                         dynasm!(self.ops ; => done);
+                        if let Some(done_li) = done_li {
+                            dynasm!(self.ops ; => done_li);
+                        }
                         self.deferred_cold.push(ColdTask::CallOutSetPropMiss {
                             lbl: miss,
                             done,
@@ -3479,10 +3599,21 @@ impl Em<'_> {
                             ic_direct,
                         });
                         self.invalidate_window_state(s);
+                        if done_li.is_some() {
+                            self.invalidate_window_reg(obj);
+                            self.invalidate_window_reg(val);
+                        }
                         return;
                     }
-                    self.write_state(s);
+                    if done_li.is_some() {
+                        self.write_state_cond(s);
+                    } else {
+                        self.write_state(s);
+                    }
                     self.call_written(helper, ip, packed, argc);
+                    if let Some(done_li) = done_li {
+                        dynasm!(self.ops ; => done_li);
+                    }
                     return;
                 }
                 if let CallLane::Prop {
@@ -3492,6 +3623,8 @@ impl Em<'_> {
                     name,
                     is_call,
                     is_apply,
+                    is_last_index,
+                    is_groups: _,
                     str_char_code_at,
                     str_slot_ptr,
                     arr_slot_ptr,
@@ -3510,10 +3643,41 @@ impl Em<'_> {
                         }
                     }
                     if let Some(heap) = self.f.heap {
-                        self.ensure_window_reg(obj, obj_v);
                         let done = self.ops.new_dynamic_label();
                         let join = self.ops.new_dynamic_label();
                         let miss = self.ops.new_dynamic_label();
+                        if is_last_index && self.rep(obj_v) == Rep::Tagged {
+                            use crate::vm::host_api::{
+                                JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET,
+                            };
+                            let not_re = self.ops.new_dynamic_label();
+                            let ro = self.gpr(obj_v, RDX);
+                            dynasm!(self.ops
+                                ; mov rdx, Rq(ro)
+                                ; mov rax, rdx
+                                ; shr rax, 48
+                                ; cmp eax, 0x7FFD
+                                ; jne => not_re
+                                ; mov eax, edx
+                                ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                                ; lea r10, [r10 + rax * 8]
+                                ; cmp DWORD [r10 + rax * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_REGEXP as i32
+                                ; jne => not_re
+                                ; mov rcx, rdi
+                                ; mov rax, QWORD crate::vm::jit_regexp_get_last_index as *const () as i64
+                                ; call rax
+                                ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                ; cmp rax, r10
+                                ; jne => join
+                            );
+                            self.write_state_cond(s);
+                            self.call_written(helper, ip, packed, argc);
+                            dynasm!(self.ops
+                                ; jmp => join
+                                ; => not_re
+                            );
+                        }
+                        self.ensure_window_reg(obj, obj_v);
                         if let Some(clane) = self.f.class_read.get(&ip).copied() {
                             super::super::proto_mem::emit_class_read_get(&mut self.ops, obj, dst, &clane, done);
                         }
@@ -3574,6 +3738,9 @@ impl Em<'_> {
                         });
                         self.invalidate_window_state(s);
                         self.invalidate_window_reg(dst);
+                        if is_last_index && self.rep(obj_v) == Rep::Tagged {
+                            self.invalidate_window_reg(obj);
+                        }
                         if i.rep != Rep::Void {
                             let (d, st) = self.dst_gpr(v);
                             dynasm!(self.ops ; mov Rq(d), rax);
@@ -6434,8 +6601,9 @@ impl Em<'_> {
                         JIT_CONCAT_MEMO_RAW_OFFSET, JIT_HOT_MIRROR_LEN_OFFSET,
                         JIT_SLOW_FLAGS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
                     };
-                    let miss = self.ops.new_dynamic_label();
-                    let done = self.ops.new_dynamic_label();
+                    let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
+                    let miss = d3_miss.unwrap_or_else(|| self.ops.new_dynamic_label());
+                    let done = d3_miss.is_none().then(|| self.ops.new_dynamic_label());
                     let dst_reg = (i.rep != Rep::Void).then(|| self.dst_gpr(v));
                     // Register-only inline `concat_memo` probe (touches only
                     // `rax, rcx, rdx, r10, r11`, preserving all allocator regs
@@ -6493,17 +6661,19 @@ impl Em<'_> {
                     if let Some((d, _)) = dst_reg {
                         dynasm!(self.ops ; mov Rq(d), rax);
                     }
-                    dynasm!(self.ops ; => done);
-                    self.deferred_cold.push(ColdTask::AddTSlow {
-                        lbl: miss,
-                        done,
-                        a,
-                        b,
-                        dst: dst_reg.map(|(d, _)| d),
-                        s,
-                        ip,
-                    });
-                    self.invalidate_window_state(s);
+                    if let Some(done) = done {
+                        dynasm!(self.ops ; => done);
+                        self.deferred_cold.push(ColdTask::AddTSlow {
+                            lbl: miss,
+                            done,
+                            a,
+                            b,
+                            dst: dst_reg.map(|(d, _)| d),
+                            s,
+                            ip,
+                        });
+                        self.invalidate_window_state(s);
+                    }
                     if let Some((d, st)) = dst_reg {
                         self.done_gpr(d, st);
                     }
@@ -8032,6 +8202,82 @@ impl Em<'_> {
                 self.done_gpr(d, st);
             }
             Op::MakeFunc { ip } => {
+                #[cfg(not(feature = "safe-sandbox"))]
+                if crate::heap::ready_objects_enabled() {
+                    if let (Some(&child), Some(func_off)) =
+                        (f.plain_makefunc.get(&ip), crate::heap::func_layout())
+                    {
+                        use crate::vm::host_api::{
+                            JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_OBJS_RAW_OFFSET,
+                            JIT_READY_FUNCS_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+                        };
+                        let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
+                        let miss = d3_miss.unwrap_or_else(|| self.ops.new_dynamic_label());
+                        let done = d3_miss.is_none().then(|| self.ops.new_dynamic_label());
+                        let mask: i8 = if d3_miss.is_some() {
+                            (crate::heap::JIT_SLOW_GC_REQUESTED
+                                | crate::heap::JIT_SLOW_GC_STRESS
+                                | crate::heap::JIT_SLOW_OBJ_REALM
+                                | crate::heap::JIT_SLOW_EVAL_SCOPE) as i8
+                        } else {
+                            (crate::heap::JIT_SLOW_GC_STRESS
+                                | crate::heap::JIT_SLOW_OBJ_REALM
+                                | crate::heap::JIT_SLOW_EVAL_SCOPE) as i8
+                        };
+                        dynasm!(self.ops
+                            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], mask
+                            ; jnz => miss
+                            ; mov rax, [rdi + JIT_READY_FUNCS_OFFSET as i32]
+                            ; cmp rax, [rdi + JIT_READY_FUNCS_OFFSET as i32 + 8]
+                            ; je => miss
+                            ; lea rcx, [rax + 4]
+                            ; mov [rdi + JIT_READY_FUNCS_OFFSET as i32], rcx
+                            ; mov eax, DWORD [rax]
+                            ; mov rdx, rax
+                            ; shl rdx, 6
+                            ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                            ; mov DWORD [rdx + func_off], child as i32
+                            ; mov rcx, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                            ; mov r10, rax
+                            ; shl r10, 4
+                            ; mov DWORD [rcx + r10 + JIT_HOT_FID_OFF as i32], child as i32
+                            ; mov r11, QWORD Value::heap(0).bits() as i64
+                            ; or rax, r11
+                        );
+                        if let Some(done) = done {
+                            let slow_full = self.ops.new_dynamic_label();
+                            dynasm!(self.ops
+                                ; jmp => done
+                                ; => miss
+                            );
+                            let s = i.fs.expect("MakeFunc has a frame state");
+                            self.write_state_cond(s);
+                            dynasm!(self.ops
+                                ; mov rcx, rdi
+                                ; mov edx, child as i32
+                                ; mov rax, QWORD crate::vm::jit_make_func_plain as *const () as i64
+                                ; call rax
+                                ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                ; cmp rax, r10
+                                ; jne => done
+                                ; => slow_full
+                            );
+                            let fip = ((f.func_id as u64) << 32 | ip as u64) as i64;
+                            dynasm!(self.ops
+                                ; mov rcx, rdi
+                                ; mov rdx, QWORD fip
+                                ; mov rax, QWORD crate::vm::jit_make_func as *const () as i64
+                                ; call rax
+                            );
+                            self.leave_on_sentinel(ip);
+                            dynasm!(self.ops ; => done);
+                        }
+                        let (d, st) = self.dst_gpr(v);
+                        dynasm!(self.ops ; mov Rq(d), rax);
+                        self.done_gpr(d, st);
+                        return;
+                    }
+                }
                 let s = i.fs.expect("MakeFunc has a frame state");
                 self.write_state(s);
                 let fip = ((f.func_id as u64) << 32 | ip as u64) as i64;
@@ -8295,6 +8541,7 @@ impl Em<'_> {
             }
             Op::RegExpMethod {
                 op,
+                exec_mode,
                 callee,
                 callee_v,
                 this_v,
@@ -8342,9 +8589,78 @@ impl Em<'_> {
                     return;
                 }
                 let s = i.fs.expect("RegExpMethod has a frame state");
+                if let (
+                    R::Exec,
+                    RegExpExecMode::Spans {
+                        req_len_mask,
+                        req_num_mask,
+                        allow_named,
+                    },
+                    Some(a0),
+                ) = (op, exec_mode, arg0_v)
+                {
+                    self.stress_check(s);
+                    let deopt = self.use_stub(Some(s));
+                    let req_masks: u64 = (req_len_mask as u64)
+                        | ((req_num_mask as u64) << 16)
+                        | (u64::from(allow_named) << 32);
+                    let rt = self.gpr(this_ssa, RDX);
+                    dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
+                    let ra = self.gpr(a0, RDX);
+                    dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    let rc = self.gpr(callee_v, RDX);
+                    dynasm!(self.ops
+                        ; mov r9, Rq(rc)
+                        ; mov r8, [rsp + 8]
+                        ; mov rdx, [rsp + 0]
+                        ; mov rcx, rdi
+                        ; mov r10, QWORD req_masks as i64
+                        ; mov [rsp + 32], r10
+                        ; mov rax, QWORD crate::vm::jit_regexp_exec_spans as *const () as i64
+                        ; call rax
+                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                        ; cmp rax, r10
+                        ; je => deopt
+                    );
+                    let (d, st) = self.dst_gpr(v);
+                    dynasm!(self.ops ; mov Rq(d), rax);
+                    self.done_gpr(d, st);
+                    return;
+                }
                 let heap = f.heap.expect("Tier O bodies have their helpers");
-                self.write_state(s);
                 let done = self.ops.new_dynamic_label();
+                if op == R::Test && argc == 1 {
+                    if let Some(a0) = arg0_v {
+                        if self.rep(this_ssa) == Rep::Tagged
+                            && self.rep(callee_v) == Rep::Tagged
+                            && self.rep(a0) == Rep::Tagged
+                        {
+                            let rt = self.gpr(this_ssa, RDX);
+                            dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
+                            let ra = self.gpr(a0, RDX);
+                            dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                            let rc = self.gpr(callee_v, RDX);
+                            dynasm!(self.ops
+                                ; mov r9, Rq(rc)
+                                ; mov r8, [rsp + 8]
+                                ; mov rdx, [rsp + 0]
+                                ; mov rcx, rdi
+                                ; mov rax, QWORD crate::vm::jit_d3_regexp_test as *const () as i64
+                                ; call rax
+                                ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                ; cmp rax, r10
+                                ; jne => done
+                            );
+                            self.write_state_cond(s);
+                        } else {
+                            self.write_state(s);
+                        }
+                    } else {
+                        self.write_state(s);
+                    }
+                } else {
+                    self.write_state(s);
+                }
                 let direct_on = match op {
                     R::Test | R::Exec => crate::vm::regexp_call_direct_enabled(),
                     R::MatchAll | R::Match if argc >= 1 => crate::vm::string_regexp_call_direct_enabled(),
@@ -8364,8 +8680,15 @@ impl Em<'_> {
                             } else {
                                 dynasm!(self.ops ; mov r8, [rbx + 8 * arg_base as i32]);
                             }
+                            let mode_code = if op == R::Test {
+                                1i32
+                            } else if exec_mode == RegExpExecMode::BoolOnly {
+                                2i32
+                            } else {
+                                0i32
+                            };
                             dynasm!(self.ops
-                                ; mov r9d, i32::from(op == R::Test)
+                                ; mov r9d, mode_code
                                 ; mov rax, QWORD heap.regexp_call_direct as i64
                             );
                         }
@@ -8399,6 +8722,183 @@ impl Em<'_> {
                     ; => done
                     ; mov Rq(d), rax
                 );
+                self.done_gpr(d, st);
+            }
+            Op::ToNum { src, ip } => {
+                let s = i.fs.expect("ToNum has a frame state");
+                self.stress_check(s);
+                let bail = self.add_plain_bail(s, ip);
+                let done = self.ops.new_dynamic_label();
+                let rs = self.gpr(src, RAX);
+                dynasm!(self.ops
+                    ; mov rax, Rq(rs)
+                    ; mov rcx, rax
+                    ; shr rcx, 48
+                    ; sub ecx, 0x7FFA
+                    ; cmp ecx, 5
+                    ; ja => done
+                    ; mov rdx, rax
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::jit_to_num_slow as *const () as i64
+                    ; call rax
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => bail
+                    ; => done
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
+            Op::RegExpSpanLen { exec_v, k } => {
+                let s = i.fs.expect("RegExpSpanLen has a frame state");
+                self.stress_check(s);
+                let deopt = self.use_stub(Some(s));
+                let re = self.gpr(exec_v, RAX);
+                let base_off = crate::vm::host_api::JIT_EXEC_SPANS_OFFSET as i32;
+                let valid_off = base_off + crate::vm::host_api::JIT_EXEC_SPANS_VALID_OFF as i32;
+                let st_off = base_off + (k as i32) * 8;
+                let en_off = st_off + 4;
+                dynasm!(self.ops
+                    ; mov rcx, QWORD Value::TRUE.bits() as i64
+                    ; cmp Rq(re), rcx
+                    ; jne => deopt
+                    ; cmp DWORD [rdi + valid_off], 0
+                    ; je => deopt
+                    ; mov eax, DWORD [rdi + en_off]
+                    ; sub eax, DWORD [rdi + st_off]
+                );
+                let (d, st) = self.dst_gpr(v);
+                if i.rep == Rep::I32 {
+                    dynasm!(self.ops ; mov Rd(d), eax);
+                } else {
+                    dynasm!(self.ops
+                        ; mov rcx, QWORD TAG_INT as i64
+                        ; or rax, rcx
+                        ; mov Rq(d), rax
+                    );
+                }
+                self.done_gpr(d, st);
+            }
+            Op::RegExpSpanIndex { exec_v } => {
+                let s = i.fs.expect("RegExpSpanIndex has a frame state");
+                self.stress_check(s);
+                let deopt = self.use_stub(Some(s));
+                let re = self.gpr(exec_v, RAX);
+                let base_off = crate::vm::host_api::JIT_EXEC_SPANS_OFFSET as i32;
+                let valid_off = base_off + crate::vm::host_api::JIT_EXEC_SPANS_VALID_OFF as i32;
+                dynasm!(self.ops
+                    ; mov rcx, QWORD Value::TRUE.bits() as i64
+                    ; cmp Rq(re), rcx
+                    ; jne => deopt
+                    ; cmp DWORD [rdi + valid_off], 0
+                    ; je => deopt
+                    ; mov eax, DWORD [rdi + base_off]
+                    ; mov rcx, QWORD TAG_INT as i64
+                    ; or rax, rcx
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
+            Op::RegExpSpanNum { exec_v, k } => {
+                let s = i.fs.expect("RegExpSpanNum has a frame state");
+                self.stress_check(s);
+                let deopt = self.use_stub(Some(s));
+                let re = self.gpr(exec_v, RAX);
+                let base_off = crate::vm::host_api::JIT_EXEC_SPANS_OFFSET as i32;
+                let valid_off = base_off + crate::vm::host_api::JIT_EXEC_SPANS_VALID_OFF as i32;
+                dynasm!(self.ops
+                    ; mov rcx, QWORD Value::TRUE.bits() as i64
+                    ; cmp Rq(re), rcx
+                    ; jne => deopt
+                    ; cmp DWORD [rdi + valid_off], 0
+                    ; je => deopt
+                    ; mov rcx, rdi
+                    ; mov edx, k as i32
+                    ; mov rax, QWORD crate::vm::jit_exec_span_to_num as *const () as i64
+                    ; call rax
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
+            Op::RegExpSpanGroups { exec_v } => {
+                let s = i.fs.expect("RegExpSpanGroups has a frame state");
+                self.stress_check(s);
+                let deopt = self.use_stub(Some(s));
+                let re = self.gpr(exec_v, RAX);
+                let base_off = crate::vm::host_api::JIT_EXEC_SPANS_OFFSET as i32;
+                let valid_off = base_off + crate::vm::host_api::JIT_EXEC_SPANS_VALID_OFF as i32;
+                dynasm!(self.ops
+                    ; mov rcx, QWORD Value::TRUE.bits() as i64
+                    ; cmp Rq(re), rcx
+                    ; jne => deopt
+                    ; cmp DWORD [rdi + valid_off], 0
+                    ; je => deopt
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rcx);
+                self.done_gpr(d, st);
+            }
+            Op::RegExpSpanGroupLen {
+                groups_v,
+                packed,
+                by_shape,
+            } => {
+                let s = i.fs.expect("RegExpSpanGroupLen has a frame state");
+                self.stress_check(s);
+                let deopt = self.use_stub(Some(s));
+                let rg = self.gpr(groups_v, RAX);
+                dynasm!(self.ops
+                    ; mov rcx, QWORD Value::TRUE.bits() as i64
+                    ; cmp Rq(rg), rcx
+                    ; jne => deopt
+                    ; mov rcx, rdi
+                    ; mov rdx, QWORD packed as i64
+                    ; mov r8d, i32::from(by_shape)
+                    ; mov rax, QWORD crate::vm::jit_exec_span_group_len as *const () as i64
+                    ; call rax
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => deopt
+                );
+                let (d, st) = self.dst_gpr(v);
+                if i.rep == Rep::I32 {
+                    dynasm!(self.ops ; mov Rd(d), eax);
+                } else {
+                    dynasm!(self.ops
+                        ; mov rcx, QWORD TAG_INT as i64
+                        ; or rax, rcx
+                        ; mov Rq(d), rax
+                    );
+                }
+                self.done_gpr(d, st);
+            }
+            Op::RegExpSpanGroupNum {
+                groups_v,
+                packed,
+                by_shape,
+            } => {
+                let s = i.fs.expect("RegExpSpanGroupNum has a frame state");
+                self.stress_check(s);
+                let deopt = self.use_stub(Some(s));
+                let rg = self.gpr(groups_v, RAX);
+                dynasm!(self.ops
+                    ; mov rcx, QWORD Value::TRUE.bits() as i64
+                    ; cmp Rq(rg), rcx
+                    ; jne => deopt
+                    ; mov rcx, rdi
+                    ; mov rdx, QWORD packed as i64
+                    ; mov r8d, i32::from(by_shape)
+                    ; mov rax, QWORD crate::vm::jit_exec_span_group_num as *const () as i64
+                    ; call rax
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => deopt
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
             }
             Op::IterProbe => {
@@ -12453,7 +12953,8 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::Throw { .. }
         | Op::BailOnly { .. }
         | Op::HasProp { .. }
-        | Op::LenOf { .. } => true,
+        | Op::LenOf { .. }
+        | Op::ToNum { .. } => true,
         Op::RegExpMethod {
             op: crate::bytecode::RegExpMethod::Test,
             argc: 1,
@@ -12493,6 +12994,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
             ..
         } => true,
         Op::MakeClosure { ip, .. } => d3_make_closure_ok(f, *ip),
+        Op::MakeFunc { ip } => d3_make_func_ok(f, *ip),
         Op::Literal {
             plan_ptr,
             shape,
@@ -12501,7 +13003,29 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         } => d3_literal_ok(*plan_ptr, *shape, *count),
         Op::NewArrayLit { vals, .. } => d3_new_array_lit_ok(vals.len()),
         Op::NewObject { hint, .. } => d3_new_object_ok(*hint),
+        Op::AddT(a, b) => d3_add_t_ok(f, *a, *b),
         _ => false,
+    }
+}
+
+fn d3_add_t_ok(f: &Func, a: V, b: V) -> bool {
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        let a_ok = match f.insts[a as usize].op {
+            Op::ConstTagged(bits) => Value::from_bits(bits).is_heap(),
+            _ => true,
+        };
+        let b_is_int = match f.insts[b as usize].op {
+            Op::Box(u) => f.insts[u as usize].rep == Rep::I32,
+            Op::ConstTagged(bits) => Value::from_bits(bits).is_int(),
+            _ => false,
+        };
+        a_ok && b_is_int
+    }
+    #[cfg(feature = "safe-sandbox")]
+    {
+        let _ = (f, a, b);
+        false
     }
 }
 
@@ -12560,6 +13084,20 @@ fn d3_make_closure_ok(f: &Func, ip: u32) -> bool {
             && crate::heap::ready_objects_enabled()
             && crate::heap::closure_layout().is_some()
     })
+}
+
+fn d3_make_func_ok(f: &Func, ip: u32) -> bool {
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        crate::heap::ready_objects_enabled()
+            && crate::heap::func_layout().is_some()
+            && f.plain_makefunc.contains_key(&ip)
+    }
+    #[cfg(feature = "safe-sandbox")]
+    {
+        let _ = (f, ip);
+        false
+    }
 }
 
 /// Result of resolving a method callee before invoking its D3 entry.
@@ -12943,6 +13481,7 @@ fn d3_op_makes_call(op: &Op) -> bool {
             | Op::LoadGlobalSlow { .. }
             | Op::LoadGlobalOrUndefSlow { .. }
             | Op::RegExpMethod { .. }
+            | Op::ToNum { .. }
             | Op::StrictEqH(..)
             | Op::StrictEqAtom { .. }
             | Op::TaggedTruthy(_)

@@ -339,6 +339,17 @@ pub enum AsciiFast {
     AnchoredSeq(Box<[ByteBitmap]>),
     /// Matches a greedy run `C+` (`min >= 1`, unbounded) anywhere (`/\s+/`, `/\w+/`).
     SingleByteRun { bm: ByteBitmap, min: usize },
+    /// Exact zero-capture ASCII literal alternation (with optional `\b` at start
+    /// and/or end), verified in leftmost-first pattern order after an Aho-Corasick
+    /// DFA candidate find.
+    #[cfg(not(feature = "compact-utf16"))]
+    MultiLit {
+        dfa: Box<crate::multilit::MultiLitDfa>,
+        lits: Box<[Box<[u8]>]>,
+        word_start: bool,
+        word_end: bool,
+        icase: bool,
+    },
 }
 
 #[cfg(not(feature = "bounded-backtracking"))]
@@ -422,6 +433,65 @@ impl AsciiFast {
                     None
                 }
             }
+            #[cfg(not(feature = "compact-utf16"))]
+            AsciiFast::MultiLit {
+                dfa,
+                lits,
+                word_start,
+                word_end,
+                icase,
+            } => {
+                #[inline(always)]
+                fn is_word(b: u8) -> bool {
+                    b.is_ascii_alphanumeric() || b == b'_'
+                }
+                let word_start = *word_start;
+                let word_end = *word_end;
+                let icase = *icase;
+                let mut cur = start;
+                while cur < bytes.len() {
+                    let st = if sticky {
+                        if !dfa.matches_at(bytes, cur) {
+                            return None;
+                        }
+                        cur
+                    } else {
+                        let Some(rel) = dfa.find_first_start(&bytes[cur..]) else {
+                            return None;
+                        };
+                        cur + rel
+                    };
+                    let start_ok = !word_start
+                        || (is_word(bytes[st]) != (st > 0 && is_word(bytes[st - 1])));
+                    if start_ok {
+                        let tail = &bytes[st..];
+                        for lit in lits.iter() {
+                            let l = lit.len();
+                            if l <= tail.len() {
+                                let matched = if icase {
+                                    tail[..l].eq_ignore_ascii_case(lit)
+                                } else {
+                                    &tail[..l] == &**lit
+                                };
+                                if matched {
+                                    let en = st + l;
+                                    if !word_end
+                                        || (is_word(bytes[en - 1])
+                                            != (en < bytes.len() && is_word(bytes[en])))
+                                    {
+                                        return Some(st..en);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if sticky {
+                        return None;
+                    }
+                    cur = st + 1;
+                }
+                None
+            }
         }
     }
 
@@ -429,6 +499,14 @@ impl AsciiFast {
         match self {
             AsciiFast::AnchoredSeq(bms) => {
                 bms.len().saturating_mul(core::mem::size_of::<ByteBitmap>())
+            }
+            #[cfg(not(feature = "compact-utf16"))]
+            AsciiFast::MultiLit { dfa, lits, .. } => {
+                dfa.resident_bytes()
+                    + lits
+                        .iter()
+                        .map(|l| l.len() + core::mem::size_of::<Box<[u8]>>())
+                        .sum::<usize>()
             }
             _ => 0,
         }

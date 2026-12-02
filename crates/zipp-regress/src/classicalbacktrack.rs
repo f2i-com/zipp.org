@@ -1867,85 +1867,27 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         let Some(plan) = self.matcher.re.suffix_start.as_ref() else {
             return SuffixSearch::Fallback;
         };
-        match plan {
-            suffix_start::Plan::RequiredPrefix { literal } => {
-                let Some(candidate) = inp.find_bytes(start, literal.finder()) else {
-                    return SuffixSearch::Exhausted;
-                };
+        let Some(bytes) = inp.ascii_bytes() else {
+            return SuffixSearch::Fallback;
+        };
+        let origin = inp.left_end();
+        let start_off = inp.pos_to_offset(start);
+        match plan.next_candidate(bytes, start_off) {
+            suffix_start::ByteSuffixSearch::Found {
+                candidate,
+                fail_resume,
+            } => {
                 rxstat!(SUFFIX_LITERAL_HITS);
-                let Some(fail_resume) = inp.next_right_pos(candidate) else {
-                    return SuffixSearch::Exhausted;
-                };
                 rxstat!(SUFFIX_CANDIDATES);
                 SuffixSearch::Found {
-                    candidate,
-                    fail_resume,
+                    candidate: origin + candidate,
+                    fail_resume: origin + fail_resume,
                 }
             }
-            suffix_start::Plan::RunLiteral {
-                literal,
-                class,
-                min,
-                max,
-            } => {
-                let Some(mut literal_resume) = inp.try_move_right(start, *min) else {
-                    return SuffixSearch::Exhausted;
-                };
-                loop {
-                    let Some(delimiter) = inp.find_bytes(literal_resume, literal.finder()) else {
-                        return SuffixSearch::Exhausted;
-                    };
-                    rxstat!(SUFFIX_LITERAL_HITS);
-                    // The literal is nonempty, so delimiter is strictly before
-                    // right_end and delimiter+1 always exists.
-                    let Some(fail_resume) = inp.next_right_pos(delimiter) else {
-                        return SuffixSearch::Exhausted;
-                    };
-
-                    let proof_limit = max.unwrap_or(usize::MAX);
-                    let scan_limit = proof_limit.min(suffix_start::MAX_BACKSCAN);
-                    let mut candidate = delimiter;
-                    let mut run_len = 0usize;
-                    while candidate != start && run_len < scan_limit {
-                        let Some(byte) = inp.peek_byte_left(candidate) else {
-                            break;
-                        };
-                        if !class.contains(byte) {
-                            break;
-                        }
-                        let Some(previous) = inp.next_left_pos(candidate) else {
-                            break;
-                        };
-                        candidate = previous;
-                        run_len += 1;
-                    }
-
-                    // If a wider/unbounded run still has a class byte before
-                    // the cap, an earlier candidate may exist. Abandon this
-                    // prefilter for the current caller start; the incumbent
-                    // search restarts at `start`, not delimiter or candidate.
-                    if scan_limit == suffix_start::MAX_BACKSCAN
-                        && proof_limit > scan_limit
-                        && candidate != start
-                        && inp
-                            .peek_byte_left(candidate)
-                            .is_some_and(|b| class.contains(b))
-                    {
-                        rxstat!(SUFFIX_CAP_FALLBACKS);
-                        return SuffixSearch::Fallback;
-                    }
-
-                    if run_len >= *min {
-                        rxstat!(SUFFIX_CANDIDATES);
-                        return SuffixSearch::Found {
-                            candidate,
-                            fail_resume,
-                        };
-                    }
-                    // This occurrence has too few class bytes immediately
-                    // before it. d+1 retains overlapping literal occurrences.
-                    literal_resume = fail_resume;
-                }
+            suffix_start::ByteSuffixSearch::Exhausted => SuffixSearch::Exhausted,
+            suffix_start::ByteSuffixSearch::Fallback => {
+                rxstat!(SUFFIX_CAP_FALLBACKS);
+                SuffixSearch::Fallback
             }
         }
     }

@@ -566,6 +566,8 @@ impl<'p> Vm<'p> {
             regex_transient_bytes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             regexp_scalar_exec_pending: None,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            exec_spans: crate::vm::ExecSpansCache::EMPTY,
             // Keep the safe profile's fixed Annex-B record resident from VM
             // creation, eliminating the first successful RegExp's otherwise
             // infallible Vec growth. Initial legacy statics are empty strings.

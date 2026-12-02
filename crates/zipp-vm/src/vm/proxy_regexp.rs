@@ -66,6 +66,53 @@ fn utf16_len_of_utf8(bytes: &[u8]) -> usize {
     units
 }
 
+/// True if valid UTF-8 `bytes` contains either byte `0xA0` (covering U+00A0 and
+/// any multi-byte character whose continuation byte is 0xA0, so an ASCII-only
+/// `\s` bracket cannot spuriously match byte 0xA0) or any non-ASCII ECMAScript
+/// WhiteSpace / LineTerminator code point (U+1680, U+2000..=U+200A, U+2028,
+/// U+2029, U+202F, U+205F, U+3000, U+FEFF).
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline]
+fn has_non_ascii_es_ws_or_a0(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i + 8 <= len {
+            let chunk = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if (chunk & 0x8080_8080_8080_8080) != 0 {
+                break;
+            }
+            i += 8;
+        }
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        match b {
+            0xA0 => return true,
+            0xE1 if i + 2 < len && bytes[i + 1] == 0x9A && bytes[i + 2] == 0x80 => return true,
+            0xE2 if i + 2 < len => {
+                let b1 = bytes[i + 1];
+                let b2 = bytes[i + 2];
+                if (b1 == 0x80 && (matches!(b2, 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF)))
+                    || (b1 == 0x81 && b2 == 0x9F)
+                {
+                    return true;
+                }
+            }
+            0xE3 if i + 2 < len && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x80 => return true,
+            0xEF if i + 2 < len && bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Convert an already-ToLength-clamped integer to a host index without the
 /// wasm32 `u64 as usize` wraparound. RegExp search indices beyond the largest
 /// host-addressable string index are semantically just out of range, so
@@ -3042,13 +3089,33 @@ impl<'p> Vm<'p> {
             }
         }
         let ascii_units = subj_units_fast;
-        if is_ascii && ascii_units <= u32::MAX as usize {
+        let can_run_ascii_on_utf8 = !is_ascii
+            && is_wellformed
+            && ascii_units <= u32::MAX as usize
+            && match (self.heap.get(re), self.heap.get(s_idx)) {
+                (HeapObj::RegExp(r), HeapObj::Str(js))
+                    if r.regex.capture_count() <= 8
+                        && js.as_bytes().len() <= u32::MAX as usize =>
+                {
+                    match r.core.ascii_only_non_unicode_cached() {
+                        Some(false) => true,
+                        Some(true) => !has_non_ascii_es_ws_or_a0(js.as_bytes()),
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
+        if (is_ascii && ascii_units <= u32::MAX as usize) || can_run_ascii_on_utf8 {
             let small_ngroups = match self.heap.get(re) {
                 HeapObj::RegExp(r) if r.regex.capture_count() <= 8 => Some(r.regex.capture_count()),
                 _ => None,
             };
             if let Some(ngroups) = small_ngroups {
-                self.ensure_regexp_ascii_twin_deferred(re, ascii_units);
+                let scan_len = match self.heap.get(s_idx) {
+                    HeapObj::Str(js) => js.as_bytes().len(),
+                    _ => ascii_units,
+                };
+                self.ensure_regexp_ascii_twin_deferred(re, scan_len);
                 let mut stack_spans = [(0usize, 0usize); 32];
                 let mut stack_len = 0usize;
                 let mut heap_spans: Vec<(usize, usize)> = Vec::new();
@@ -3097,18 +3164,49 @@ impl<'p> Vm<'p> {
                     })?;
                     v
                 };
-                for &(st, en) in spans {
-                    elems.push(self.ascii_slice_value(s_idx, st..en));
+                if is_ascii {
+                    for &(st, en) in spans {
+                        elems.push(self.ascii_slice_value(s_idx, st..en));
+                    }
+                    self.regexp_record_statics_caps(
+                        input,
+                        s_idx,
+                        last_span.0,
+                        last_span.1,
+                        &last_caps[..ngroups],
+                        ascii_units,
+                        true,
+                    );
+                } else {
+                    // Every matched span consists solely of pure ASCII bytes (< 0x80).
+                    for &(st, en) in spans {
+                        elems.push(self.known_ascii_slice_value(s_idx, st..en));
+                    }
+                    let ustart = match self.heap.get(s_idx) {
+                        HeapObj::Str(js) => utf16_len_of_utf8(&js.as_bytes()[..last_span.0]),
+                        _ => 0,
+                    };
+                    let uend = ustart + (last_span.1 - last_span.0);
+                    if ngroups > 0 {
+                        let base_b = last_span.0;
+                        for cap in &mut last_caps[..ngroups] {
+                            if let Some(cr) = cap.as_mut() {
+                                let cs = ustart + (cr.start - base_b);
+                                let ce = ustart + (cr.end - base_b);
+                                *cr = cs..ce;
+                            }
+                        }
+                    }
+                    self.regexp_record_statics_caps(
+                        input,
+                        s_idx,
+                        ustart,
+                        uend,
+                        &last_caps[..ngroups],
+                        ascii_units,
+                        false,
+                    );
                 }
-                self.regexp_record_statics_caps(
-                    input,
-                    s_idx,
-                    last_span.0,
-                    last_span.1,
-                    &last_caps[..ngroups],
-                    ascii_units,
-                    true,
-                );
                 return Ok(Value::heap(self.heap.alloc_array_settled(elems)));
             }
         }
@@ -3380,6 +3478,82 @@ impl<'p> Vm<'p> {
                             true,
                         );
                     }
+                }
+                return Ok(Some(Value::heap(self.heap.alloc_array_settled(a))));
+            }
+            // Zero-allocation ASCII split via `for_each_ascii_caps` for 0-capture
+            // patterns not covered by `RegExpAsciiPlan` (e.g. `/\s*[,;]\s*/`):
+            // reuses one `rxjit` session with zero `Vec<regress::Match>` allocations.
+            if ascii_units > 0
+                && ascii_units <= u32::MAX as usize
+                && matches!(self.heap.get(re), HeapObj::RegExp(r) if r.regex.capture_count() == 0)
+            {
+                self.ensure_regexp_ascii_twin_deferred(re, ascii_units);
+                let mut p = 0usize;
+                let mut hit_lim = false;
+                let mut last_match: Option<(usize, usize)> = None;
+                let mut attempts = 0u64;
+                if let (HeapObj::RegExp(r), HeapObj::Str(js)) =
+                    (self.heap.get(re), self.heap.get(s_idx))
+                {
+                    let subj = js.as_str_wf();
+                    let regex = match r.ascii_twin.get() {
+                        Some(Some(twin)) => &**twin,
+                        _ => &*r.regex,
+                    };
+                    regex.for_each_ascii_caps(subj, true, &mut [], |mr, _| {
+                        if mr.start >= ascii_units {
+                            return false;
+                        }
+                        attempts += 1;
+                        last_match = Some((mr.start, mr.end));
+                        if mr.end == p {
+                            return true;
+                        }
+                        let nspans = if heap_spans.is_empty() && stack_len < stack_spans.len() {
+                            stack_spans[stack_len] = (p, mr.start);
+                            stack_len += 1;
+                            stack_len
+                        } else {
+                            if heap_spans.is_empty() {
+                                heap_spans.reserve(stack_spans.len() * 2);
+                                heap_spans.extend_from_slice(&stack_spans[..stack_len]);
+                            }
+                            heap_spans.push((p, mr.start));
+                            heap_spans.len()
+                        };
+                        p = mr.end;
+                        if nspans as u64 == lim {
+                            hit_lim = true;
+                            return false;
+                        }
+                        true
+                    });
+                }
+                self.preflight_native_iteration_work(attempts + 1)?;
+                let pieces: &[(usize, usize)] = if heap_spans.is_empty() {
+                    &stack_spans[..stack_len]
+                } else {
+                    &heap_spans
+                };
+                let est = if hit_lim { pieces.len() } else { pieces.len() + 1 };
+                let mut a: Vec<Value> = if est <= crate::heap::ARR_POOL_MAX_CAP {
+                    self.heap.take_arr_buf(est)
+                } else {
+                    Vec::with_capacity(est.min(4096))
+                };
+                if pieces.is_empty() && !hit_lim && p == 0 {
+                    a.push(input);
+                } else {
+                    for &(st, en) in pieces {
+                        a.push(self.ascii_slice_value(s_idx, st..en));
+                    }
+                    if !hit_lim {
+                        a.push(self.ascii_slice_value(s_idx, p..ascii_units));
+                    }
+                }
+                if let Some((ms, me)) = last_match {
+                    self.regexp_record_statics_literal(input, s_idx, ms, me, ascii_units, true);
                 }
                 return Ok(Some(Value::heap(self.heap.alloc_array_settled(a))));
             }
@@ -3953,81 +4127,77 @@ impl<'p> Vm<'p> {
                 0,
             )
         };
-        // Pure-literal SIMD `memmem::Finder` fast path: avoids `Vec<u16>` decode
-        // and `BacktrackExecutor` for `.test()`, `.exec()`, and `.match()` on
-        // pure, non-empty, case-sensitive, surrogate-free literal regexes.
+        // Unified ASCII/literal fast-path dispatch (one `OnceLock` load per call):
+        // pure-literal `memmem::Finder`, deterministic zero-capture `RegExpAsciiPlan`,
+        // or negative `RegExpAsciiPrefilter`.
         #[cfg(not(feature = "safe-sandbox"))]
         if !has_indices && (!stateful || is_ascii) {
             let lit_res = match (self.heap.get(re_idx), self.heap.get(s_idx)) {
                 (HeapObj::RegExp(re), HeapObj::Str(js))
                     if js.is_wellformed() && js.units() <= u32::MAX as usize =>
                 {
-                    if let Some(lit) = re.core.pure_literal_finder() {
-                        let hay = js.as_bytes();
-                        let subj_units = js.units();
-                        let found_byte = if stateful && start > subj_units {
-                            None
-                        } else {
-                            let byte_start = if stateful { start } else { 0 };
-                            if sticky {
-                                hay[byte_start..]
-                                    .starts_with(lit.finder.needle())
-                                    .then_some(byte_start)
+                    match re.core.ascii_dispatch_cached() {
+                        crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                            let hay = js.as_bytes();
+                            let subj_units = js.units();
+                            let found_byte = if stateful && start > subj_units {
+                                None
                             } else {
-                                lit.finder.find(&hay[byte_start..]).map(|rel| byte_start + rel)
-                            }
-                        };
-                        Some(found_byte.map(|byte_pos| {
-                            let mstart = if is_ascii {
-                                byte_pos
-                            } else {
-                                utf16_len_of_utf8(&hay[..byte_pos])
+                                let byte_start = if stateful { start } else { 0 };
+                                if sticky {
+                                    hay[byte_start..]
+                                        .starts_with(lit.finder.needle())
+                                        .then_some(byte_start)
+                                } else {
+                                    lit.finder.find(&hay[byte_start..]).map(|rel| byte_start + rel)
+                                }
                             };
-                            (
-                                mstart,
-                                mstart + lit.utf16_len,
-                                subj_units,
-                                byte_pos,
-                                byte_pos + lit.finder.needle().len(),
-                            )
-                        }))
-                    } else if is_ascii {
-                        let hay = js.as_bytes();
-                        let subj_units = hay.len();
-                        if stateful && start > subj_units {
-                            Some(None)
-                        } else {
-                            let byte_start = if stateful { start } else { 0 };
-                            if re.regex.capture_count() == 0 {
-                                if let Some(plan) = re.core.ascii_plan_cached() {
-                                    match plan.find_next_checked(hay, byte_start, sticky) {
-                                        crate::heap::AsciiPlanMatch::Found(st, en) => {
-                                            Some(Some((st, en, subj_units, st, en)))
-                                        }
-                                        crate::heap::AsciiPlanMatch::Miss => Some(None),
-                                        crate::heap::AsciiPlanMatch::Fallback => None,
+                            Some(found_byte.map(|byte_pos| {
+                                let mstart = if is_ascii {
+                                    byte_pos
+                                } else {
+                                    utf16_len_of_utf8(&hay[..byte_pos])
+                                };
+                                (
+                                    mstart,
+                                    mstart + lit.utf16_len,
+                                    subj_units,
+                                    byte_pos,
+                                    byte_pos + lit.finder.needle().len(),
+                                )
+                            }))
+                        }
+                        crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) if is_ascii => {
+                            let hay = js.as_bytes();
+                            let subj_units = hay.len();
+                            if stateful && start > subj_units {
+                                Some(None)
+                            } else {
+                                let byte_start = if stateful { start } else { 0 };
+                                match plan.find_next_checked(hay, byte_start, sticky) {
+                                    crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                        Some(Some((st, en, subj_units, st, en)))
                                     }
-                                } else if !re
-                                    .core
-                                    .ascii_prefilter_cached()
-                                    .may_match(hay, byte_start, sticky)
-                                {
+                                    crate::heap::AsciiPlanMatch::Miss => Some(None),
+                                    crate::heap::AsciiPlanMatch::Fallback => None,
+                                }
+                            }
+                        }
+                        crate::heap::RegExpAsciiDispatch::Prefilter(pf) if is_ascii => {
+                            let hay = js.as_bytes();
+                            let subj_units = hay.len();
+                            if stateful && start > subj_units {
+                                Some(None)
+                            } else {
+                                let byte_start = if stateful { start } else { 0 };
+                                if !pf.may_match(hay, byte_start, sticky) {
                                     Some(None)
                                 } else {
                                     None
                                 }
-                            } else if !re
-                                .core
-                                .ascii_prefilter_cached()
-                                .may_match(hay, byte_start, sticky)
-                            {
-                                Some(None)
-                            } else {
-                                None
                             }
                         }
-                    } else {
-                        None
+                        _ => None,
                     }
                 }
                 _ => None,
@@ -4086,20 +4256,27 @@ impl<'p> Vm<'p> {
                 };
             }
         }
-        // Zero-allocation ASCII fast path for 0..=8 unnamed captures: skips
-        // `Match` / `BacktrackExecutor` / `Vec<GroupData>` / `Vec<Option<Range>>`
-        // construction on `.test()`, `.exec()`, and non-global `.match()`.
+        // Zero-allocation ASCII fast path for 0..=8 captures (unnamed or cached
+        // `RegExpGroupsPlan` named groups): skips `Match` / `BacktrackExecutor` /
+        // `Vec<GroupData>` / `Vec<Option<Range>>` construction on `.test()`, `.exec()`,
+        // and non-global `.match()`.
         #[cfg(not(feature = "safe-sandbox"))]
         if is_ascii && !has_indices && !matches!(prebits, Some(b) if b & ITFB_SPLIT_SCAN != 0) {
-            let small_ngroups = match self.heap.get(re_idx) {
+            let small_info = match self.heap.get(re_idx) {
                 HeapObj::RegExp(re)
-                    if re.regex.capture_count() <= 8 && !re.regex.has_named_groups() =>
+                    if re.regex.capture_count() <= 8
+                        && (!re.regex.has_named_groups()
+                            || re.core.groups_plan_cached().is_some()) =>
                 {
-                    Some(re.regex.capture_count())
+                    Some((
+                        re.regex.capture_count(),
+                        re.regex.has_named_groups(),
+                        re.ascii_twin.get().is_none(),
+                    ))
                 }
                 _ => None,
             };
-            if let Some(ngroups) = small_ngroups {
+            if let Some((ngroups, has_named, need_twin)) = small_info {
                 let subj_units = if slim_exec_enabled() {
                     ascii_units
                 } else {
@@ -4109,7 +4286,9 @@ impl<'p> Vm<'p> {
                 let found_range = if start > subj_units {
                     None
                 } else {
-                    self.ensure_regexp_ascii_twin_deferred(re_idx, subj_units);
+                    if need_twin {
+                        self.ensure_regexp_ascii_twin_deferred(re_idx, subj_units);
+                    }
                     let subj: &str = match self.heap.get(s_idx) {
                         HeapObj::Str(js) => js.as_str_wf(),
                         _ => "",
@@ -4174,6 +4353,35 @@ impl<'p> Vm<'p> {
                             };
                             elems.push(v);
                         }
+                        let groups = if has_named {
+                            let re_core = match self.heap.get(re_idx) {
+                                HeapObj::RegExp(re) => std::sync::Arc::clone(&re.core),
+                                _ => unreachable!(),
+                            };
+                            let gp = re_core
+                                .groups_plan_cached()
+                                .expect("guarded above by groups_plan_cached().is_some()");
+                            let n = gp.cap_indices.len();
+                            let mut stack_vals = [Value::UNDEFINED; 8];
+                            debug_assert!(n <= 8);
+                            for (slot, cap_list) in gp.cap_indices.iter().enumerate() {
+                                let mut val = Value::UNDEFINED;
+                                for &ci in cap_list.iter() {
+                                    let ci = ci as usize;
+                                    if caps[ci].is_some() {
+                                        val = elems[1 + ci];
+                                        break;
+                                    }
+                                }
+                                stack_vals[slot] = val;
+                            }
+                            let gidx =
+                                self.heap.alloc_finalized(&gp.plan, &stack_vals[..n], gp.shape);
+                            self.proto_of.insert(gidx, Value::NULL);
+                            Value::heap(gidx)
+                        } else {
+                            Value::UNDEFINED
+                        };
                         let arr_idx = self.alloc_array_current_realm(elems).heap_index();
                         debug_assert!(!self.arr_props.contains_key(&arr_idx));
                         debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
@@ -4183,7 +4391,7 @@ impl<'p> Vm<'p> {
                                 values: [
                                     Value::num(mstart as f64),
                                     input_val,
-                                    Value::UNDEFINED,
+                                    groups,
                                     Value::UNDEFINED,
                                 ],
                             },
@@ -4603,7 +4811,7 @@ impl<'p> Vm<'p> {
     /// `subj_units <= u32::MAX`).
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
-    fn regexp_record_statics_literal(
+    pub(crate) fn regexp_record_statics_literal(
         &mut self,
         input_val: Value,
         s_idx: u32,
@@ -4652,7 +4860,7 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn regexp_record_statics_caps(
+    pub(crate) fn regexp_record_statics_caps(
         &mut self,
         input_val: Value,
         s_idx: u32,
@@ -5507,6 +5715,69 @@ impl<'p> Vm<'p> {
         Value::heap(self.heap.alloc_str_settled(js))
     }
 
+    /// Slice `r` out of flat string `s_idx` where the caller has ALREADY proven
+    /// every byte in `bytes[r]` is pure ASCII (`< 0x80`), even if other parts of
+    /// `s_idx` contain non-ASCII UTF-8 bytes.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn known_ascii_slice_value(
+        &mut self,
+        s_idx: u32,
+        r: std::ops::Range<usize>,
+    ) -> Value {
+        if r.start == r.end {
+            return Value::heap(crate::heap::INTERN_EMPTY);
+        }
+        let (whole, interned, len) = match self.heap.get(s_idx) {
+            HeapObj::Str(js) => {
+                let b = js.as_bytes();
+                let sl = &b[r.clone()];
+                let whole = r.start == 0 && r.end == b.len();
+                let intern = if sl.len() == 1 {
+                    Some(sl[0] as u32)
+                } else if sl.len() == 2
+                    && sl[0].is_ascii_digit()
+                    && sl[1].is_ascii_digit()
+                {
+                    Some(
+                        crate::heap::INTERN_PAD2_START
+                            + ((sl[0] - b'0') as u32 * 10 + (sl[1] - b'0') as u32),
+                    )
+                } else {
+                    None
+                };
+                (whole, intern, sl.len())
+            }
+            _ => return Value::heap(crate::heap::INTERN_EMPTY),
+        };
+        if whole {
+            return Value::heap(s_idx);
+        }
+        if let Some(id) = interned {
+            return Value::heap(id);
+        }
+        if len <= crate::heap::STR_INLINE_CAP {
+            let js = match self.heap.get(s_idx) {
+                HeapObj::Str(js) => crate::heap::JsStr::from_ascii_slice(&js.as_bytes()[r]),
+                _ => return Value::heap(crate::heap::INTERN_EMPTY),
+            };
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            let idx = if len <= 8 && self.jit_enabled {
+                self.heap.alloc_str_settled_packed_ascii(js)
+            } else {
+                self.heap.alloc_str_settled(js)
+            };
+            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            let idx = self.heap.alloc_str_settled(js);
+            return Value::heap(idx);
+        }
+        let mut bytes = self.heap.take_byte_buf(len);
+        if let HeapObj::Str(js) = self.heap.get(s_idx) {
+            bytes.extend_from_slice(&js.as_bytes()[r]);
+        }
+        Value::heap(self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(bytes)))
+    }
+
     /// `Set(R, "lastIndex", v, true)` on a real RegExp. Fast path writes the
     /// heap slot directly when nothing can make the Set observable or fail:
     /// no arr_props entry for the object (so no attr override and no freeze
@@ -5787,6 +6058,141 @@ impl<'p> Vm<'p> {
         Ok(Some(result))
     }
 
+    /// Allocation-free `exec` direct lane when the caller only inspects nullness
+    /// or truthiness (`if (re.exec(s))`, `while ((m = re.exec(s)) !== null)`):
+    /// executes the exact `RegExp.prototype.exec` protocol (`lastIndex`, Annex-B
+    /// statics, throws) with `build = false`, returning `Value::TRUE` on match
+    /// and `Value::NULL` on miss.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn regexp_call_direct_exec_bool(
+        &mut self,
+        callee: Value,
+        recv: Value,
+        input: Value,
+    ) -> Result<Option<Value>, Thrown> {
+        if !recv.is_heap()
+            || !matches!(self.heap.get(recv.heap_index()), HeapObj::RegExp(_))
+            || !self.captured_regexp_method_is_intrinsic(crate::bytecode::RegExpMethod::Exec, callee)
+        {
+            rxstats::count_call_direct_decline();
+            return Ok(None);
+        }
+        let re = recv.heap_index();
+        super::builtins::builtin_stats_count(self, recv, "exec");
+        rxstats::count_call_direct_hit(false, true);
+        let r = self.regexp_exec_impl(re, input, false)?;
+        Ok(Some(r))
+    }
+
+    /// Cold deopt/bail materializer for Tier O's `ExecSpansCache`: turns the
+    /// cached raw byte spans into the exact JS match Array + `RegexpResultProps`
+    /// (+ `.groups` when `has_named != 0`). Idempotent via `exec_spans.materialized`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn materialize_exec_spans(&mut self) -> Value {
+        if self.exec_spans.valid == 0 {
+            return Value::NULL;
+        }
+        if self.exec_spans.materialized != Value::UNDEFINED {
+            return self.exec_spans.materialized;
+        }
+        let _gc = self.gc_lock_guard();
+        let ngroups = self.exec_spans.ngroups as usize;
+        let s_idx = self.exec_spans.s_idx;
+        let re_idx = self.exec_spans.re_idx;
+        let input_val = self.exec_spans.subject;
+        let has_named = self.exec_spans.has_named != 0;
+        let spans = self.exec_spans.spans;
+        let mstart = spans[0] as usize;
+        let mend = spans[1] as usize;
+        let whole = self.ascii_slice_value(s_idx, mstart..mend);
+        let mut elems = self.heap.take_arr_buf(1 + ngroups);
+        elems.push(whole);
+        for g in 0..ngroups {
+            let cs = spans[2 + 2 * g];
+            let ce = spans[3 + 2 * g];
+            let v = if cs == u32::MAX {
+                Value::UNDEFINED
+            } else if cs as usize == mstart && ce as usize == mend {
+                whole
+            } else {
+                self.ascii_slice_value(s_idx, cs as usize..ce as usize)
+            };
+            elems.push(v);
+        }
+        let groups = if has_named {
+            let re_core = match self.heap.get(re_idx) {
+                HeapObj::RegExp(re) => std::sync::Arc::clone(&re.core),
+                _ => unreachable!("rooted re_idx must remain RegExp"),
+            };
+            if let Some(gp) = re_core.groups_plan_cached() {
+                let n = gp.cap_indices.len();
+                let mut stack_vals = [Value::UNDEFINED; 8];
+                debug_assert!(n <= 8);
+                for (slot, cap_list) in gp.cap_indices.iter().enumerate() {
+                    let mut val = Value::UNDEFINED;
+                    for &ci in cap_list.iter() {
+                        let ci = ci as usize;
+                        if spans[2 + 2 * ci] != u32::MAX {
+                            val = elems[1 + ci];
+                            break;
+                        }
+                    }
+                    stack_vals[slot] = val;
+                }
+                let gidx = self.heap.alloc_finalized(&gp.plan, &stack_vals[..n], gp.shape);
+                self.proto_of.insert(gidx, Value::NULL);
+                Value::heap(gidx)
+            } else {
+                Value::UNDEFINED
+            }
+        } else {
+            Value::UNDEFINED
+        };
+        let arr_idx = self.alloc_array_current_realm(elems).heap_index();
+        debug_assert!(!self.arr_props.contains_key(&arr_idx));
+        debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
+        self.regexp_result_props.insert_fresh(
+            arr_idx,
+            RegexpResultProps {
+                values: [
+                    Value::num(mstart as f64),
+                    input_val,
+                    groups,
+                    Value::UNDEFINED,
+                ],
+            },
+        );
+        rxstats::count_compact();
+        if !match_variant_enabled() {
+            self.materialize_regexp_result_props(arr_idx);
+        }
+        let out = Value::heap(arr_idx);
+        self.exec_spans.materialized = out;
+        out
+    }
+
+    /// Cold deopt/bail materializer returning the `.groups` object of the
+    /// active `ExecSpansCache` match.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn materialize_exec_spans_groups(&mut self) -> Value {
+        let arr = self.materialize_exec_spans();
+        if !arr.is_heap() {
+            return Value::UNDEFINED;
+        }
+        let arr_idx = arr.heap_index();
+        if let Some(g) = self.regexp_result_prop(arr_idx, "groups") {
+            return g;
+        }
+        self.arr_props
+            .get(&arr_idx)
+            .and_then(|m| m.pos("groups").map(|slot| m.val_at(slot)))
+            .unwrap_or(Value::UNDEFINED)
+    }
+
     /// [`Self::ensure_regexp_ascii_twin`] for one exec over a `subject_len`
     /// byte ASCII subject. The twin is a second compile with its own
     /// optimizer passes, which a regex made and run once or twice never earns
@@ -5869,7 +6275,17 @@ impl<'p> Vm<'p> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn ensure_regexp_ascii_twin_deferred(&mut self, re_idx: u32, subject_len: usize) {
+        if matches!(self.heap.get(re_idx), HeapObj::RegExp(re) if re.ascii_twin.get().is_some()) {
+            return;
+        }
+        self.ensure_regexp_ascii_twin_deferred_slow(re_idx, subject_len);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_regexp_ascii_twin_deferred_slow(&mut self, re_idx: u32, subject_len: usize) {
         if subject_len < TWIN_DEFER_MAX_SUBJECT
             && matches!(self.heap.get(re_idx), HeapObj::RegExp(re)
                 if re.ascii_twin.get().is_none() && twin_deferrable(re.source.as_bytes(), re.flags.as_bytes()))
@@ -5885,7 +6301,7 @@ impl<'p> Vm<'p> {
             }
             self.regex_twin_defer.remove(&re_idx);
         }
-        self.ensure_regexp_ascii_twin(re_idx);
+        self.ensure_regexp_ascii_twin_slow(re_idx);
     }
 
     /// Ensure the BYTE-OPTIMIZED twin compile (`RegExpCore::ascii_twin`)
@@ -5894,7 +6310,17 @@ impl<'p> Vm<'p> {
     /// `build_regexp`, incl. the exact-bytes lone-surrogate form). A failed
     /// compile is recorded as `None` so it isn't retried; callers fall
     /// back to `find_from_ascii` on the unoptimized program (also byte-safe).
+    #[inline(always)]
     pub(crate) fn ensure_regexp_ascii_twin(&mut self, re_idx: u32) {
+        if matches!(self.heap.get(re_idx), HeapObj::RegExp(re) if re.ascii_twin.get().is_some()) {
+            return;
+        }
+        self.ensure_regexp_ascii_twin_slow(re_idx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_regexp_ascii_twin_slow(&mut self, re_idx: u32) {
         let (source, flags) = match self.heap.get(re_idx) {
             // Already computed (twin or recorded failure): nothing to do.
             HeapObj::RegExp(re) if re.ascii_twin.get().is_some() => return,
@@ -7320,6 +7746,70 @@ impl<'p> Vm<'p> {
                         let mstart = b.flat[base] as usize;
                         let mend = b.flat[base + 1] as usize;
                         let ncaps = b.ncaps as usize;
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        if ncaps <= 8 && (fbits & ITFB_INDICES == 0) {
+                            let mut cap_ranges: [Option<std::ops::Range<usize>>; 8] =
+                                [const { None }; 8];
+                            for g in 0..ncaps {
+                                let (s, e) =
+                                    (b.flat[base + 2 + 2 * g], b.flat[base + 3 + 2 * g]);
+                                cap_ranges[g] =
+                                    (s != u32::MAX).then(|| s as usize..e as usize);
+                            }
+                            b.next += 1;
+                            b.expected_li = mend as u32 + (mstart == mend) as u32;
+                            rxstats::count_step_fused();
+                            let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::RegexExec);
+                            let _gc = self.gc_lock_guard();
+                            if fbits & (ITFB_GLOBAL | ITFB_STICKY) != 0 {
+                                debug_assert!(self.arr_props.get(&regexp).is_none());
+                                if let HeapObj::RegExp(re) = self.heap.get_mut(regexp) {
+                                    re.last_index = Value::num(mend as f64);
+                                }
+                            }
+                            self.regexp_record_statics_caps(
+                                string,
+                                s_idx,
+                                mstart,
+                                mend,
+                                &cap_ranges[..ncaps],
+                                subj_units,
+                                true,
+                            );
+                            let whole = self.ascii_slice_value(s_idx, mstart..mend);
+                            let mut elems = self.heap.take_arr_buf(1 + ncaps);
+                            elems.push(whole);
+                            for cap in &cap_ranges[..ncaps] {
+                                let v = match cap {
+                                    Some(cr) if cr.start == mstart && cr.end == mend => whole,
+                                    Some(cr) => self.ascii_slice_value(s_idx, cr.clone()),
+                                    None => Value::UNDEFINED,
+                                };
+                                elems.push(v);
+                            }
+                            let arr_idx = self.alloc_array_current_realm(elems).heap_index();
+                            debug_assert!(!self.arr_props.contains_key(&arr_idx));
+                            debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
+                            self.regexp_result_props.insert_fresh(
+                                arr_idx,
+                                RegexpResultProps {
+                                    values: [
+                                        Value::num(mstart as f64),
+                                        string,
+                                        Value::UNDEFINED,
+                                        Value::UNDEFINED,
+                                    ],
+                                },
+                            );
+                            rxstats::count_compact();
+                            if !match_variant_enabled() {
+                                self.materialize_regexp_result_props(arr_idx);
+                            }
+                            if mstart == mend {
+                                self.set_regexp_last_index(regexp, mend as u64 + 1);
+                            }
+                            return Some(Ok((Value::heap(arr_idx), false)));
+                        }
                         // The capture Vec cycles through the scratch slot
                         // (`fused_publish` returns it there cleared), so the
                         // steady-state publish re-mallocs nothing.
@@ -8677,6 +9167,173 @@ impl<'p> Vm<'p> {
                 }
             } else if self.is_callable(repl) {
                 self.ensure_regexp_ascii_twin_deferred(re, subj_len_hint);
+                // Zero-Match-allocation fast path for unnamed 0..=8 capture
+                // functional replacers on ASCII subjects: runs ONE `for_each_ascii_caps`
+                // pass collecting compact u32 spans into a flat buffer (reusing one
+                // `rxjit` session with zero `BacktrackExecutor` / `Match` allocations).
+                let small_unnamed = if subj_len_hint <= u32::MAX as usize {
+                    match self.heap.get(re) {
+                        HeapObj::RegExp(r)
+                            if r.regex.capture_count() <= 8 && !r.regex.has_named_groups() =>
+                        {
+                            Some(r.regex.capture_count())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(ngroups) = small_unnamed {
+                    let stride = 2 + 2 * ngroups;
+                    let mut flat: Vec<u32> = Vec::new();
+                    let mut cur_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+                    let mut last_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+                    if let (HeapObj::Str(js), HeapObj::RegExp(r)) =
+                        (self.heap.get(s_idx), self.heap.get(re))
+                    {
+                        let subj = js.as_str_wf();
+                        let regex = match r.ascii_twin.get() {
+                            Some(Some(twin)) => &**twin,
+                            _ => &*r.regex,
+                        };
+                        regex.for_each_ascii_caps(
+                            subj,
+                            global,
+                            &mut cur_caps[..ngroups],
+                            |mr, caps| {
+                                flat.push(mr.start as u32);
+                                flat.push(mr.end as u32);
+                                for g in 0..ngroups {
+                                    match &caps[g] {
+                                        Some(cr) => {
+                                            flat.push(cr.start as u32);
+                                            flat.push(cr.end as u32);
+                                        }
+                                        None => {
+                                            flat.push(u32::MAX);
+                                            flat.push(u32::MAX);
+                                        }
+                                    }
+                                    last_caps[g] = caps[g].clone();
+                                }
+                                true
+                            },
+                        );
+                    }
+                    if flat.is_empty() {
+                        return Ok(Value::heap(s_idx));
+                    }
+                    let n_matches = flat.len() / stride;
+                    let last_base = (n_matches - 1) * stride;
+                    let subj_len = subj_len_hint;
+                    self.regexp_record_statics_caps(
+                        Value::heap(s_idx),
+                        s_idx,
+                        flat[last_base] as usize,
+                        flat[last_base + 1] as usize,
+                        &last_caps[..ngroups],
+                        subj_len,
+                        true,
+                    );
+                    let mut subject_buf = self.heap.take_byte_buf(subj_len);
+                    if let HeapObj::Str(js) = self.heap.get(s_idx) {
+                        subject_buf.extend_from_slice(js.as_bytes());
+                    }
+                    let mut out = self.heap.take_byte_buf(subj_len.saturating_add(16));
+                    let mut out_ascii = true;
+                    let mut last = 0usize;
+                    let mut err: Option<Thrown> = None;
+                    let argv_len = ngroups + 3;
+                    let mut stack_argv = [Value::UNDEFINED; 12];
+                    for mi in 0..n_matches {
+                        let base = mi * stride;
+                        let st = flat[base] as usize;
+                        let en = flat[base + 1] as usize;
+                        if st < last {
+                            continue;
+                        }
+                        out.extend_from_slice(&subject_buf[last..st]);
+                        let whole = self.ascii_slice_value(s_idx, st..en);
+                        stack_argv[0] = whole;
+                        for g in 0..ngroups {
+                            let cs = flat[base + 2 + 2 * g];
+                            let ce = flat[base + 3 + 2 * g];
+                            stack_argv[1 + g] = if cs == u32::MAX {
+                                Value::UNDEFINED
+                            } else if cs as usize == st && ce as usize == en {
+                                whole
+                            } else {
+                                self.ascii_slice_value(s_idx, cs as usize..ce as usize)
+                            };
+                        }
+                        stack_argv[1 + ngroups] = Value::num(st as f64);
+                        stack_argv[2 + ngroups] = Value::heap(s_idx);
+                        let r = match self.call_value(repl, Value::UNDEFINED, &stack_argv[..argv_len]) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        };
+                        let rv = match self.to_str_value(r) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        };
+                        let rv_idx = rv.heap_index();
+                        if matches!(self.heap.get(rv_idx), HeapObj::Cons { .. }) {
+                            self.heap.flatten(rv_idx);
+                        }
+                        if let HeapObj::Str(rj) = self.heap.get(rv_idx) {
+                            let bytes = rj.as_bytes();
+                            if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                                err = Some(Thrown::from_static("RangeError: Invalid string length"));
+                                break;
+                            }
+                            if rj.is_ascii() {
+                                out.extend_from_slice(bytes);
+                            } else {
+                                out_ascii = false;
+                                crate::heap::wtf8_push(&mut out, bytes);
+                            }
+                        }
+                        last = en;
+                    }
+                    if let Some(e) = err {
+                        self.heap.return_byte_buf(subject_buf);
+                        self.heap.return_byte_buf(out);
+                        return Err(e);
+                    }
+                    out.extend_from_slice(&subject_buf[last..]);
+                    self.heap.return_byte_buf(subject_buf);
+                    if out_ascii {
+                        let val = match out.len() {
+                            0 => {
+                                self.heap.return_byte_buf(out);
+                                Value::heap(crate::heap::INTERN_EMPTY)
+                            }
+                            1 => {
+                                let b = out[0] as u32;
+                                self.heap.return_byte_buf(out);
+                                Value::heap(b)
+                            }
+                            len if len <= crate::heap::STR_INLINE_CAP => {
+                                let js = crate::heap::JsStr::from_ascii_slice(&out);
+                                self.heap.return_byte_buf(out);
+                                Value::heap(self.heap.alloc_str_settled(js))
+                            }
+                            _ => Value::heap(
+                                self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(out)),
+                            ),
+                        };
+                        return Ok(val);
+                    }
+                    return Ok(Value::heap(
+                        self.heap.alloc_str_settled(crate::heap::JsStr::from_wtf8(out)),
+                    ));
+                }
                 // Fast path for functional replacers on ASCII subjects:
                 // - 0 matches: return subject immediately with zero allocations.
                 // - 1 match: keep `first` on the stack (no `Vec<regress::Match>`).

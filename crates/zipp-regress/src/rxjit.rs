@@ -39,9 +39,9 @@
 use crate::bytesearch::{ByteSet, charset_contains};
 use crate::insn::{CompiledRegex, Insn, StartPredicate};
 use crate::matchers::{ASCIICharProperties, CharProperties};
+use core::cell::{Cell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
-use std::cell::RefCell;
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
@@ -114,12 +114,23 @@ pub(crate) fn force(mode: Option<bool>) {
     );
 }
 
+#[inline(always)]
 fn env_disabled() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var_os("ZIPP_NO_RX_JIT").is_some_and(|v| v != "0")
-            || std::env::var_os("ZIPP_NOJIT").is_some_and(|v| v != "0")
-    })
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => env_disabled_slow(&V),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn env_disabled_slow(cell: &AtomicU8) -> bool {
+    let off = std::env::var_os("ZIPP_NO_RX_JIT").is_some_and(|v| v != "0")
+        || std::env::var_os("ZIPP_NOJIT").is_some_and(|v| v != "0");
+    cell.store(if off { 2 } else { 1 }, Ordering::Relaxed);
+    off
 }
 
 fn threshold() -> u32 {
@@ -148,14 +159,27 @@ pub(crate) fn session_force(mode: Option<bool>) {
     );
 }
 
+#[inline(always)]
 fn session_env_disabled() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("ZIPP_NO_RX_SCANSESSION").is_some_and(|v| v != "0"))
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => env_flag_slow(&V, "ZIPP_NO_RX_SCANSESSION"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn env_flag_slow(cell: &AtomicU8, name: &str) -> bool {
+    let off = std::env::var_os(name).is_some_and(|v| v != "0");
+    cell.store(if off { 2 } else { 1 }, Ordering::Relaxed);
+    off
 }
 
 /// Whether the advance loop may hoist the per-attempt wrapper into a session
 /// (`ZIPP_NO_RX_SCANSESSION=1` keeps the legacy `run_attempt` path).
-#[inline]
+#[inline(always)]
 pub(crate) fn session_enabled() -> bool {
     match SESSION_FORCE.load(Ordering::Relaxed) {
         1 => false,
@@ -181,15 +205,20 @@ pub(crate) fn acqgate_force(mode: Option<bool>) {
     );
 }
 
+#[inline(always)]
 fn acqgate_env_disabled() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("ZIPP_NO_RX_ACQGATE").is_some_and(|v| v != "0"))
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => env_flag_slow(&V, "ZIPP_NO_RX_ACQGATE"),
+    }
 }
 
 /// Whether the session entry probes read-only (`acquire_if_compiled`) instead
 /// of ticking the use counter once per scan call (`ZIPP_NO_RX_ACQGATE=1`
 /// restores the entry tick).
-#[inline]
+#[inline(always)]
 pub(crate) fn acqgate_enabled() -> bool {
     match ACQGATE_FORCE.load(Ordering::Relaxed) {
         1 => false,
@@ -216,9 +245,14 @@ pub(crate) fn groupinit_force(mode: Option<bool>) {
     );
 }
 
+#[inline(always)]
 fn groupinit_env_disabled() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("ZIPP_NO_RX_GROUPINIT").is_some_and(|v| v != "0"))
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => env_flag_slow(&V, "ZIPP_NO_RX_GROUPINIT"),
+    }
 }
 
 /// Whether the compiled prologue owns the per-attempt capture-slot reset
@@ -407,93 +441,126 @@ struct Scratch {
     bt: Vec<u64>,
 }
 
+struct ScratchCell {
+    in_use: Cell<bool>,
+    inner: UnsafeCell<Scratch>,
+}
+
+struct ScratchGuard<'a>(&'a Cell<bool>);
+impl Drop for ScratchGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 thread_local! {
-    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch {
-        groups: Vec::new(),
-        loops: Vec::new(),
-        // 1024 entries of 4 u64s to start; grows on demand.
-        bt: vec![0u64; 4096],
-    });
+    static SCRATCH: ScratchCell = ScratchCell {
+        in_use: Cell::new(false),
+        inner: UnsafeCell::new(Scratch {
+            groups: Vec::new(),
+            loops: Vec::new(),
+            // 1024 entries of 4 u64s to start; grows on demand.
+            bt: vec![0u64; 4096],
+        }),
+    };
 }
 
 /// Hard cap on the native backtrack buffer (u64s): 32 MB. Past this the
 /// attempt reruns in the interpreter (whose stack is a plain growable Vec).
 const MAX_BT_U64S: usize = 1 << 22;
 
+#[inline(always)]
+fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
+    SCRATCH.with(|cell| {
+        if !cell.in_use.get() {
+            cell.in_use.set(true);
+            let _guard = ScratchGuard(&cell.in_use);
+            // SAFETY: `in_use` guarantees exclusive mutable access on this thread
+            // for the duration of `f` (even across unwind via `_guard`).
+            let s = unsafe { &mut *cell.inner.get() };
+            f(s)
+        } else {
+            let mut fallback = Scratch {
+                groups: Vec::new(),
+                loops: Vec::new(),
+                bt: vec![0u64; 4096],
+            };
+            f(&mut fallback)
+        }
+    })
+}
+
 /// Run one native attempt at byte offset `start`. On a match, `set_group` is
 /// called for every capture group with (index, start, end) — u64::MAX = unset.
+#[inline]
 pub(crate) fn run_attempt(
     code: &JitCode,
     bytes: &[u8],
     start: usize,
     mut set_group: impl FnMut(usize, u64, u64),
 ) -> Outcome {
-    SCRATCH.with(|s| {
-        let s = &mut *s.borrow_mut();
-        loop {
-            // The scratch is shared across regexes on this thread, so the
-            // LENGTH is always re-established; the VALUE fill is the emitted
-            // prologue's job whenever it owns the reset.
-            let need = code.groups * 2;
-            if s.groups.len() != need {
-                s.groups.clear();
-                s.groups.resize(need, u64::MAX);
-            } else if !code.resets_groups {
-                s.groups.fill(u64::MAX);
+    with_scratch(|s| loop {
+        // The scratch is shared across regexes on this thread, so the
+        // LENGTH is always re-established; the VALUE fill is the emitted
+        // prologue's job whenever it owns the reset.
+        let need = code.groups * 2;
+        if s.groups.len() < need {
+            s.groups.resize(need, u64::MAX);
+        } else if !code.resets_groups && need > 0 {
+            s.groups[..need].fill(u64::MAX);
+        }
+        let need_loops = code.loops * 2;
+        if s.loops.len() < need_loops {
+            s.loops.resize(need_loops, 0);
+        } else if !code.resets_loops && need_loops > 0 {
+            s.loops[..need_loops].fill(0);
+        }
+        let mut ctx = JitCtx {
+            input: bytes.as_ptr(),
+            len: bytes.len() as u64,
+            start: start as u64,
+            groups: s.groups.as_mut_ptr(),
+            bt_base: s.bt.as_mut_ptr(),
+            // Entries are 4 u64s; the last allowed entry starts 4 short.
+            bt_limit: unsafe { s.bt.as_mut_ptr().add(s.bt.len() - 4) },
+            skip_hint: u64::MAX,
+            loops: s.loops.as_mut_ptr(),
+            scan_mode: 0,
+        };
+        // SAFETY: the code only reads `bytes[0..len)`, reads/writes the
+        // scratch arrays within the bounds passed here, and follows the
+        // declared calling convention.
+        let r = unsafe { (code.entry)(&mut ctx) };
+        match r {
+            -2 => {
+                let grown = s.bt.len() * 2;
+                if grown > MAX_BT_U64S {
+                    BAILS.fetch_add(1, Ordering::Relaxed);
+                    return Outcome::Bail;
+                }
+                s.bt.resize(grown, 0);
+                // Retry from scratch: an attempt is deterministic.
             }
-            let need_loops = code.loops * 2;
-            if s.loops.len() != need_loops {
-                s.loops.clear();
-                s.loops.resize(need_loops, 0);
-            } else if !code.resets_loops && need_loops > 0 {
-                s.loops.fill(0);
+            -1 => {
+                if crate::classicalbacktrack::rxstats::enabled() {
+                    NATIVE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                }
+                return Outcome::NoMatch {
+                    skip_hint: ctx.skip_hint,
+                };
             }
-            let mut ctx = JitCtx {
-                input: bytes.as_ptr(),
-                len: bytes.len() as u64,
-                start: start as u64,
-                groups: s.groups.as_mut_ptr(),
-                bt_base: s.bt.as_mut_ptr(),
-                // Entries are 4 u64s; the last allowed entry starts 4 short.
-                bt_limit: unsafe { s.bt.as_mut_ptr().add(s.bt.len() - 4) },
-                skip_hint: u64::MAX,
-                loops: s.loops.as_mut_ptr(),
-                scan_mode: 0,
-            };
-            // SAFETY: the code only reads `bytes[0..len)`, reads/writes the
-            // scratch arrays within the bounds passed here, and follows the
-            // declared calling convention.
-            let r = unsafe { (code.entry)(&mut ctx) };
-            match r {
-                -2 => {
-                    let grown = s.bt.len() * 2;
-                    if grown > MAX_BT_U64S {
-                        BAILS.fetch_add(1, Ordering::Relaxed);
-                        return Outcome::Bail;
-                    }
-                    s.bt.resize(grown, 0);
-                    // Retry from scratch: an attempt is deterministic.
+            end => {
+                if crate::classicalbacktrack::rxstats::enabled() {
+                    NATIVE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
                 }
-                -1 => {
-                    if crate::classicalbacktrack::rxstats::enabled() {
-                        NATIVE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Outcome::NoMatch {
-                        skip_hint: ctx.skip_hint,
-                    };
+                for g in 0..code.groups {
+                    set_group(g, s.groups[g * 2], s.groups[g * 2 + 1]);
                 }
-                end => {
-                    if crate::classicalbacktrack::rxstats::enabled() {
-                        NATIVE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    for g in 0..code.groups {
-                        set_group(g, s.groups[g * 2], s.groups[g * 2 + 1]);
-                    }
-                    return Outcome::Match {
-                        end: end as usize,
-                        skip_hint: ctx.skip_hint,
-                    };
-                }
+                return Outcome::Match {
+                    end: end as usize,
+                    skip_hint: ctx.skip_hint,
+                };
             }
         }
     })
@@ -517,6 +584,7 @@ pub(crate) struct Session<'s> {
 /// scratch backs the session; if it is already borrowed (regress-internal
 /// re-entry — none exists today) the session degrades to freshly allocated
 /// buffers rather than panicking.
+#[inline]
 pub(crate) fn with_session<R>(
     code: &JitCode,
     bytes: &[u8],
@@ -525,56 +593,37 @@ pub(crate) fn with_session<R>(
     if session_count_enabled() {
         SESSIONS.fetch_add(1, Ordering::Relaxed);
     }
-    SCRATCH.with(|s| match s.try_borrow_mut() {
-        Ok(mut s) => {
-            let s = &mut *s;
-            f(&mut Session::new(
-                code,
-                bytes,
-                &mut s.groups,
-                &mut s.loops,
-                &mut s.bt,
-            ))
-        }
-        Err(_) => {
-            let mut groups = Vec::new();
-            let mut loops = Vec::new();
-            let mut bt = vec![0u64; 4096];
-            f(&mut Session::new(
-                code,
-                bytes,
-                &mut groups,
-                &mut loops,
-                &mut bt,
-            ))
-        }
+    with_scratch(|s| {
+        f(&mut Session::new(
+            code,
+            bytes,
+            &mut s.groups,
+            &mut s.loops,
+            &mut s.bt,
+        ))
     })
 }
 
 impl<'s> Session<'s> {
+    #[inline]
     fn new(
         code: &'s JitCode,
-        bytes: &[u8],
+        bytes: &'s [u8],
         groups: &'s mut Vec<u64>,
         loops: &'s mut Vec<u64>,
         bt: &'s mut Vec<u64>,
     ) -> Self {
-        // Establish the LENGTH (the scratch is shared across regexes on this
-        // thread); the value fill is the emitted prologue's job when it owns
-        // the reset — see `Session::attempt`.
         let need = code.groups * 2;
-        if groups.len() != need {
-            groups.clear();
+        if groups.len() < need {
             groups.resize(need, u64::MAX);
-        } else if !code.resets_groups {
-            groups.fill(u64::MAX);
+        } else if !code.resets_groups && need > 0 {
+            groups[..need].fill(u64::MAX);
         }
         let need_loops = code.loops * 2;
-        if loops.len() != need_loops {
-            loops.clear();
+        if loops.len() < need_loops {
             loops.resize(need_loops, 0);
         } else if !code.resets_loops && need_loops > 0 {
-            loops.fill(0);
+            loops[..need_loops].fill(0);
         }
         let ctx = JitCtx {
             input: bytes.as_ptr(),
@@ -1133,6 +1182,172 @@ fn plan(re: &CompiledRegex) -> Option<Plan> {
     Some(Plan { nodes, tables })
 }
 
+#[derive(Clone, Copy)]
+enum TableStops {
+    None,
+    One(u8),
+    Two(u8, u8),
+    General,
+}
+
+fn classify_table_stops(tbl: &[u8; 256]) -> TableStops {
+    let mut stops = [0u8; 2];
+    let mut count = 0usize;
+    for (b, &v) in tbl.iter().enumerate() {
+        if v == 0 {
+            if count < 2 {
+                stops[count] = b as u8;
+            }
+            count += 1;
+            if count > 2 {
+                return TableStops::General;
+            }
+        }
+    }
+    match count {
+        0 => TableStops::None,
+        1 => TableStops::One(stops[0]),
+        2 => TableStops::Two(stops[0], stops[1]),
+        _ => TableStops::General,
+    }
+}
+
+fn classify_table_range(tbl: &[u8; 256]) -> Option<(u8, u8)> {
+    let mut lo = None;
+    let mut hi = 0u8;
+    let mut ended = false;
+    for (b, &v) in tbl.iter().enumerate() {
+        if v != 0 {
+            if ended {
+                return None;
+            }
+            if lo.is_none() {
+                lo = Some(b as u8);
+            }
+            hi = b as u8;
+        } else if lo.is_some() {
+            ended = true;
+        }
+    }
+    let lo = lo?;
+    (hi.wrapping_sub(lo) < 127).then_some((lo, hi))
+}
+
+fn classify_bitmap_range(bm: &crate::bytesearch::ByteBitmap) -> Option<(u8, u8)> {
+    let mut lo = None;
+    let mut hi = 0u8;
+    let mut ended = false;
+    for b in 0..=255u8 {
+        if bm.contains(b) {
+            if ended {
+                return None;
+            }
+            if lo.is_none() {
+                lo = Some(b);
+            }
+            hi = b;
+        } else if lo.is_some() {
+            ended = true;
+        }
+    }
+    let lo = lo?;
+    (hi.wrapping_sub(lo) < 127).then_some((lo, hi))
+}
+
+fn lazy_follow_byte(nodes: &[Node], tables: &[[u8; 256]], ip: usize) -> Option<u8> {
+    let mut k = ip + 2;
+    while matches!(nodes.get(k), Some(Node::End(_))) {
+        k += 1;
+    }
+    match nodes.get(k) {
+        Some(Node::Seq(bytes)) if !bytes.is_empty() => Some(bytes[0]),
+        Some(&Node::Test(ft)) => {
+            let mut found = None;
+            for (b, &v) in tables[ft].iter().enumerate() {
+                if v != 0 {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(b as u8);
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+/// Forward dataflow over `nodes`: `has_choice_before[ip]` is true iff some
+/// backtrack choice point (`Alt`, non-possessive `Loop`, or `EnterLoop`) can
+/// execute on a path reaching `ip`. When false, `Begin(g)` / `Reset(g)` need
+/// not push a 32-byte `->rg` restore entry onto the backtrack stack because no
+/// choice point exists below them to observe a restored capture slot.
+fn compute_choice_before(nodes: &[Node]) -> Vec<bool> {
+    let n = nodes.len();
+    let mut seen_no = vec![false; n];
+    let mut seen_yes = vec![false; n];
+    let mut work: Vec<(usize, bool)> = Vec::with_capacity(n);
+    if n > 0 {
+        seen_no[0] = true;
+        work.push((0, false));
+    }
+    while let Some((ip, has_choice)) = work.pop() {
+        let mut push = |target: usize, ch: bool| {
+            if target >= n {
+                return;
+            }
+            let slot = if ch {
+                &mut seen_yes[target]
+            } else {
+                &mut seen_no[target]
+            };
+            if !*slot {
+                *slot = true;
+                work.push((target, ch));
+            }
+        };
+        match &nodes[ip] {
+            Node::Goal | Node::JustFail | Node::Skip => {}
+            &Node::Jump(t) => push(t, has_choice),
+            &Node::Alt(sec) => {
+                // Primary runs with the Alt choice on the stack; secondary runs
+                // after popping that Alt choice.
+                push(ip + 1, true);
+                push(sec, has_choice);
+            }
+            &Node::Loop {
+                greedy, possessive, ..
+            } => {
+                let pushes_choice = !greedy || !possessive;
+                push(ip + 2, has_choice || pushes_choice);
+            }
+            &Node::EnterLoop { exit, .. } => {
+                push(ip + 1, true);
+                push(exit, true);
+            }
+            &Node::LoopAgain { begin } => {
+                push(begin, true);
+            }
+            Node::Lookaround { continuation, .. } => {
+                push(*continuation, has_choice);
+            }
+            _ => {
+                push(ip + 1, has_choice);
+            }
+        }
+    }
+    seen_yes
+}
+
+fn intern_splat(splats: &mut Vec<(u8, DynamicLabel)>, ops: &mut dynasmrt::x64::Assembler, b: u8) -> DynamicLabel {
+    if let Some(&(_, lbl)) = splats.iter().find(|&&(x, _)| x == b) {
+        return lbl;
+    }
+    let lbl = ops.new_dynamic_label();
+    splats.push((b, lbl));
+    lbl
+}
+
 // ---------------------------------------------------------------------------
 // Code emission.
 // ---------------------------------------------------------------------------
@@ -1158,20 +1373,150 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
         Byte1(u8),
         Byte2(u8, u8),
         Byte3(u8, u8, u8),
+        Seq { first: u8, last: u8, last_off: i32 },
+        SeqICase {
+            first_lo: u8,
+            last_lo: u8,
+            last_off: i32,
+            first_alpha: bool,
+            last_alpha: bool,
+        },
+        Range { lo: u8, hi: u8 },
         Table(usize),
+    }
+
+    /// Inspect leading fixed-byte / ASCII-icase-pair nodes of `plan` to extract
+    /// a `>= 2`-byte case-insensitive literal prefix for SSE2 first+last scanning
+    /// (e.g. `/hello\s+world/gi` -> `'h'|'H'` at 0 and `'o'|'O'` at 4).
+    fn extract_icase_prefix(plan: &Plan) -> Option<(u8, bool, u8, bool, i32)> {
+        let mut first: Option<(u8, bool)> = None;
+        let mut last: Option<(u8, bool)> = None;
+        let mut total = 0usize;
+        for node in &plan.nodes {
+            match node {
+                Node::Begin(_) | Node::End(_) | Node::Reset(_) => continue,
+                Node::Seq(bs) => {
+                    for &b in bs {
+                        if total >= 16 {
+                            break;
+                        }
+                        let item = (b, false);
+                        if first.is_none() {
+                            first = Some(item);
+                        }
+                        last = Some(item);
+                        total += 1;
+                    }
+                }
+                &Node::Test(t) => {
+                    if total >= 16 {
+                        break;
+                    }
+                    let tbl = &plan.tables[t];
+                    let mut cnt = 0usize;
+                    let mut b0 = 0u8;
+                    let mut b1 = 0u8;
+                    for (idx, &v) in tbl.iter().enumerate() {
+                        if v != 0 {
+                            if cnt == 0 {
+                                b0 = idx as u8;
+                            } else if cnt == 1 {
+                                b1 = idx as u8;
+                            }
+                            cnt += 1;
+                            if cnt > 2 {
+                                break;
+                            }
+                        }
+                    }
+                    let item = if cnt == 1 {
+                        (b0, false)
+                    } else if cnt == 2 && b0.is_ascii_alphabetic() && (b0 ^ 0x20) == b1 {
+                        (b0 | 0x20, true)
+                    } else {
+                        break;
+                    };
+                    if first.is_none() {
+                        first = Some(item);
+                    }
+                    last = Some(item);
+                    total += 1;
+                }
+                _ => break,
+            }
+        }
+        if total >= 2 {
+            let (f, fa) = first?;
+            let (l, la) = last?;
+            Some((f, fa, l, la, (total - 1) as i32))
+        } else {
+            None
+        }
     }
 
     let scan_pred = if resets_groups && resets_loops {
         match &re.start_pred {
             StartPredicate::Arbitrary => ScanPred::Arbitrary,
-            &StartPredicate::ByteSet1([b0]) => ScanPred::Byte1(b0),
-            &StartPredicate::ByteSet2([b0, b1]) => ScanPred::Byte2(b0, b1),
-            &StartPredicate::ByteSet3([b0, b1, b2]) => ScanPred::Byte3(b0, b1, b2),
-            StartPredicate::ByteBracket(bm) => {
-                let t = build_table(&mut plan.tables, |b| bm.contains(b));
-                ScanPred::Table(t)
+            &StartPredicate::ByteSet1([b0]) => {
+                if let Some((first_lo, first_alpha, last_lo, last_alpha, last_off)) =
+                    extract_icase_prefix(&plan)
+                {
+                    if first_alpha || last_alpha {
+                        ScanPred::SeqICase {
+                            first_lo,
+                            last_lo,
+                            last_off,
+                            first_alpha,
+                            last_alpha,
+                        }
+                    } else {
+                        ScanPred::Seq {
+                            first: first_lo,
+                            last: last_lo,
+                            last_off,
+                        }
+                    }
+                } else {
+                    ScanPred::Byte1(b0)
+                }
             }
-            StartPredicate::ByteSeq(_) | StartPredicate::StartAnchored => ScanPred::None,
+            &StartPredicate::ByteSet2([b0, b1]) => {
+                if let Some((first_lo, first_alpha, last_lo, last_alpha, last_off)) =
+                    extract_icase_prefix(&plan)
+                {
+                    ScanPred::SeqICase {
+                        first_lo,
+                        last_lo,
+                        last_off,
+                        first_alpha,
+                        last_alpha,
+                    }
+                } else {
+                    ScanPred::Byte2(b0, b1)
+                }
+            }
+            &StartPredicate::ByteSet3([b0, b1, b2]) => ScanPred::Byte3(b0, b1, b2),
+            StartPredicate::ByteSeq(finder) => {
+                let needle = finder.needle();
+                if needle.len() >= 2 && needle.len() <= 1024 {
+                    ScanPred::Seq {
+                        first: needle[0],
+                        last: needle[needle.len() - 1],
+                        last_off: (needle.len() - 1) as i32,
+                    }
+                } else {
+                    ScanPred::None
+                }
+            }
+            StartPredicate::ByteBracket(bm) => {
+                if let Some((lo, hi)) = classify_bitmap_range(bm) {
+                    ScanPred::Range { lo, hi }
+                } else {
+                    let t = build_table(&mut plan.tables, |b| bm.contains(b));
+                    ScanPred::Table(t)
+                }
+            }
+            StartPredicate::StartAnchored => ScanPred::None,
             #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::MultiLiteral(_) | StartPredicate::StartAnchoredMultiLit(_) => {
                 ScanPred::None
@@ -1181,7 +1526,9 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
         ScanPred::None
     };
 
+    let has_choice_before = compute_choice_before(&plan.nodes);
     let mut ops = dynasmrt::x64::Assembler::new().ok()?;
+    let mut splats: Vec<(u8, DynamicLabel)> = Vec::new();
     let nodes = &plan.nodes;
     let labels: Vec<DynamicLabel> = nodes.iter().map(|_| ops.new_dynamic_label()).collect();
     let run_loop_labels: Vec<Option<DynamicLabel>> = nodes
@@ -1204,6 +1551,8 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
         /// A lazy one-character loop's entry: handler, continuation, and
         /// the body's byte table.
         Lazy(DynamicLabel, DynamicLabel, usize),
+        /// A lazy one-character loop fast-forwarding directly to follow byte `fb`.
+        LazySkip(DynamicLabel, DynamicLabel, usize, u8, TableStops),
         /// A non-greedy general loop's entry: handler, loop body label, loop byte offset.
         EnterNonGreedy(DynamicLabel, DynamicLabel, i32),
     }
@@ -1366,6 +1715,90 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                         ; limok:
                     );
                 }
+                if greedy && scan >= 16 {
+                    match classify_table_stops(&plan.tables[t]) {
+                        TableStops::None => {
+                            dynasm!(ops ; mov rax, rcx ; jmp >scandone);
+                        }
+                        TableStops::One(s0) => {
+                            let l0 = intern_splat(&mut splats, &mut ops, s0);
+                            dynasm!(ops
+                                ; gsimd1:
+                                ; mov rdx, rcx
+                                ; sub rdx, rax
+                                ; cmp rdx, 16
+                                ; jb >scan
+                                ; movdqu xmm4, [r12 + rax]
+                                ; pcmpeqb xmm4, [=>l0]
+                                ; pmovmskb edx, xmm4
+                                ; test edx, edx
+                                ; jnz >ghit1
+                                ; add rax, 16
+                                ; jmp <gsimd1
+                                ; ghit1:
+                                ; bsf edx, edx
+                                ; add rax, rdx
+                                ; jmp >scandone
+                            );
+                        }
+                        TableStops::Two(s0, s1) => {
+                            let l0 = intern_splat(&mut splats, &mut ops, s0);
+                            let l1 = intern_splat(&mut splats, &mut ops, s1);
+                            dynasm!(ops
+                                ; gsimd2:
+                                ; mov rdx, rcx
+                                ; sub rdx, rax
+                                ; cmp rdx, 16
+                                ; jb >scan
+                                ; movdqu xmm4, [r12 + rax]
+                                ; movdqa xmm5, xmm4
+                                ; pcmpeqb xmm4, [=>l0]
+                                ; pcmpeqb xmm5, [=>l1]
+                                ; por xmm4, xmm5
+                                ; pmovmskb edx, xmm4
+                                ; test edx, edx
+                                ; jnz >ghit2
+                                ; add rax, 16
+                                ; jmp <gsimd2
+                                ; ghit2:
+                                ; bsf edx, edx
+                                ; add rax, rdx
+                                ; jmp >scandone
+                            );
+                        }
+                        TableStops::General => {
+                            if let Some((lo, hi)) = classify_table_range(&plan.tables[t]) {
+                                let lb = intern_splat(&mut splats, &mut ops, lo.wrapping_add(0x80));
+                                let lt = intern_splat(
+                                    &mut splats,
+                                    &mut ops,
+                                    (hi - lo + 1).wrapping_add(0x80),
+                                );
+                                dynasm!(ops
+                                    ; gsimdr:
+                                    ; mov rdx, rcx
+                                    ; sub rdx, rax
+                                    ; cmp rdx, 16
+                                    ; jb >scan
+                                    ; movdqu xmm4, [r12 + rax]
+                                    ; psubb xmm4, [=>lb]
+                                    ; movdqa xmm5, [=>lt]
+                                    ; pcmpgtb xmm5, xmm4
+                                    ; pmovmskb edx, xmm5
+                                    ; xor edx, 0xFFFF
+                                    ; test edx, edx
+                                    ; jnz >ghitr
+                                    ; add rax, 16
+                                    ; jmp <gsimdr
+                                    ; ghitr:
+                                    ; bsf edx, edx
+                                    ; add rax, rdx
+                                    ; jmp >scandone
+                                );
+                            }
+                        }
+                    }
+                }
                 dynasm!(ops
                     ; scan:
                     ; cmp rax, rcx
@@ -1390,9 +1823,7 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                 if !greedy {
                     // Lazy (mirrors run_scm_loop): rax == rdx == min_pos.
                     // r8 = the last position an iteration may end at,
-                    // min(len, start + max). The entry holds the position
-                    // reached and r8; it is pushed only if one more
-                    // iteration can match here.
+                    // min(len, start + max).
                     if max >= i32::MAX as u64 {
                         dynasm!(ops ; mov r8, r13);
                     } else {
@@ -1405,24 +1836,144 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                             ; lazylim:
                         );
                     }
-                    let h = ops.new_dynamic_label();
-                    handlers.push(Handler::Lazy(h, labels[ip + 2], t));
-                    dynasm!(ops
-                        ; cmp rdx, r8
-                        ; jae >nolazy
-                        ; movzx ecx, BYTE [r12 + rdx]
-                        ; cmp BYTE [r9 + rcx], 0
-                        ; je >nolazy
-                        ; cmp r14, r15
-                        ; ja ->overflow
-                        ; lea rcx, [=>h]
-                        ; mov [r14], rcx
-                        ; mov [r14 + 8], rdx
-                        ; mov [r14 + 16], r8
-                        ; add r14, 32
-                        ; nolazy:
-                        ; mov rbx, rdx
-                    );
+                    if let Some(fb) = lazy_follow_byte(nodes, &plan.tables, ip) {
+                        let stops = classify_table_stops(&plan.tables[t]);
+                        let lfb = intern_splat(&mut splats, &mut ops, fb);
+                        dynasm!(ops ; mov rax, rdx);
+                        match stops {
+                            TableStops::None => {
+                                dynasm!(ops
+                                    ; lsimd0:
+                                    ; mov rcx, r8
+                                    ; sub rcx, rax
+                                    ; cmp rcx, 16
+                                    ; jb >ltail
+                                    ; movdqu xmm4, [r12 + rax]
+                                    ; pcmpeqb xmm4, [=>lfb]
+                                    ; pmovmskb ecx, xmm4
+                                    ; test ecx, ecx
+                                    ; jnz >lhit0
+                                    ; add rax, 16
+                                    ; jmp <lsimd0
+                                    ; lhit0:
+                                    ; bsf ecx, ecx
+                                    ; add rax, rcx
+                                    ; jmp >found_fb
+                                );
+                            }
+                            TableStops::One(s0) => {
+                                let ls0 = intern_splat(&mut splats, &mut ops, s0);
+                                dynasm!(ops
+                                    ; lsimd1:
+                                    ; mov rcx, r8
+                                    ; sub rcx, rax
+                                    ; cmp rcx, 16
+                                    ; jb >ltail
+                                    ; movdqu xmm4, [r12 + rax]
+                                    ; movdqa xmm5, xmm4
+                                    ; pcmpeqb xmm4, [=>lfb]
+                                    ; pcmpeqb xmm5, [=>ls0]
+                                    ; por xmm4, xmm5
+                                    ; pmovmskb ecx, xmm4
+                                    ; test ecx, ecx
+                                    ; jnz >lhit1
+                                    ; add rax, 16
+                                    ; jmp <lsimd1
+                                    ; lhit1:
+                                    ; bsf ecx, ecx
+                                    ; add rax, rcx
+                                    ; cmp BYTE [r12 + rax], fb as i8
+                                    ; je >found_fb
+                                    ; jmp ->bt
+                                );
+                            }
+                            TableStops::Two(s0, s1) => {
+                                let ls0 = intern_splat(&mut splats, &mut ops, s0);
+                                let ls1 = intern_splat(&mut splats, &mut ops, s1);
+                                dynasm!(ops
+                                    ; lsimd2:
+                                    ; mov rcx, r8
+                                    ; sub rcx, rax
+                                    ; cmp rcx, 16
+                                    ; jb >ltail
+                                    ; movdqu xmm4, [r12 + rax]
+                                    ; movdqa xmm5, xmm4
+                                    ; pcmpeqb xmm5, [=>lfb]
+                                    ; movdqa xmm0, xmm4
+                                    ; pcmpeqb xmm0, [=>ls0]
+                                    ; por xmm5, xmm0
+                                    ; pcmpeqb xmm4, [=>ls1]
+                                    ; por xmm5, xmm4
+                                    ; pmovmskb ecx, xmm5
+                                    ; test ecx, ecx
+                                    ; jnz >lhit2
+                                    ; add rax, 16
+                                    ; jmp <lsimd2
+                                    ; lhit2:
+                                    ; bsf ecx, ecx
+                                    ; add rax, rcx
+                                    ; cmp BYTE [r12 + rax], fb as i8
+                                    ; je >found_fb
+                                    ; jmp ->bt
+                                );
+                            }
+                            TableStops::General => {}
+                        }
+                        dynasm!(ops
+                            ; ltail:
+                            ; cmp rax, r8
+                            ; jae >latlim
+                            ; movzx ecx, BYTE [r12 + rax]
+                            ; cmp cl, fb as i8
+                            ; je >found_fb
+                            ; cmp BYTE [r9 + rcx], 0
+                            ; je ->bt
+                            ; add rax, 1
+                            ; jmp <ltail
+                            ; latlim:
+                            ; cmp rax, r13
+                            ; jae ->bt
+                            ; cmp BYTE [r12 + rax], fb as i8
+                            ; jne ->bt
+                            ; found_fb:
+                        );
+                        if plan.tables[t][fb as usize] != 0 {
+                            let h = ops.new_dynamic_label();
+                            handlers.push(Handler::LazySkip(h, labels[ip + 2], t, fb, stops));
+                            dynasm!(ops
+                                ; cmp rax, r8
+                                ; jae >nolazy
+                                ; cmp r14, r15
+                                ; ja ->overflow
+                                ; lea rcx, [=>h]
+                                ; mov [r14], rcx
+                                ; mov [r14 + 8], rax
+                                ; mov [r14 + 16], r8
+                                ; add r14, 32
+                                ; nolazy:
+                            );
+                        }
+                        dynasm!(ops ; mov rbx, rax);
+                    } else {
+                        let h = ops.new_dynamic_label();
+                        handlers.push(Handler::Lazy(h, labels[ip + 2], t));
+                        dynasm!(ops
+                            ; cmp rdx, r8
+                            ; jae >nolazy
+                            ; movzx ecx, BYTE [r12 + rdx]
+                            ; cmp BYTE [r9 + rcx], 0
+                            ; je >nolazy
+                            ; cmp r14, r15
+                            ; ja ->overflow
+                            ; lea rcx, [=>h]
+                            ; mov [r14], rcx
+                            ; mov [r14 + 8], rdx
+                            ; mov [r14 + 16], r8
+                            ; add r14, 32
+                            ; nolazy:
+                            ; mov rbx, rdx
+                        );
+                    }
                 } else if possessive {
                     // Provably-dead backtrack entry elided (possessify.rs);
                     // record the run end for the failed-attempt skip.
@@ -1516,16 +2067,20 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
             }
             &Node::Begin(g) => {
                 let off = (g as i32) * 16;
-                push_entry_header!(->rg);
-                dynasm!(ops
-                    ; mov QWORD [r14 + 8], off
-                    ; mov rax, [rbp + off]
-                    ; mov [r14 + 16], rax
-                    ; mov rcx, [rbp + off + 8]
-                    ; mov [r14 + 24], rcx
-                    ; add r14, 32
-                    ; mov [rbp + off], rbx
-                );
+                if has_choice_before[ip] {
+                    push_entry_header!(->rg);
+                    dynasm!(ops
+                        ; mov QWORD [r14 + 8], off
+                        ; mov rax, [rbp + off]
+                        ; mov [r14 + 16], rax
+                        ; mov rcx, [rbp + off + 8]
+                        ; mov [r14 + 24], rcx
+                        ; add r14, 32
+                        ; mov [rbp + off], rbx
+                    );
+                } else {
+                    dynasm!(ops ; mov [rbp + off], rbx);
+                }
             }
             &Node::End(g) => {
                 let off = (g as i32) * 16;
@@ -1533,17 +2088,24 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
             }
             &Node::Reset(g) => {
                 let off = (g as i32) * 16;
-                push_entry_header!(->rg);
-                dynasm!(ops
-                    ; mov QWORD [r14 + 8], off
-                    ; mov rax, [rbp + off]
-                    ; mov [r14 + 16], rax
-                    ; mov rcx, [rbp + off + 8]
-                    ; mov [r14 + 24], rcx
-                    ; add r14, 32
-                    ; mov QWORD [rbp + off], -1
-                    ; mov QWORD [rbp + off + 8], -1
-                );
+                if has_choice_before[ip] {
+                    push_entry_header!(->rg);
+                    dynasm!(ops
+                        ; mov QWORD [r14 + 8], off
+                        ; mov rax, [rbp + off]
+                        ; mov [r14 + 16], rax
+                        ; mov rcx, [rbp + off + 8]
+                        ; mov [r14 + 24], rcx
+                        ; add r14, 32
+                        ; mov QWORD [rbp + off], -1
+                        ; mov QWORD [rbp + off + 8], -1
+                    );
+                } else {
+                    dynasm!(ops
+                        ; mov QWORD [rbp + off], -1
+                        ; mov QWORD [rbp + off + 8], -1
+                    );
+                }
             }
             &Node::Sol { multiline, lt } => {
                 dynasm!(ops
@@ -2182,6 +2744,127 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                     ; jmp ->bt
                 );
             }
+            // NonGreedyLoop1Char with follow-byte fast-forward: consume the
+            // failed `fb` byte and jump straight to the next `fb` candidate.
+            Handler::LazySkip(h, cont, t, fb, stops) => {
+                let lfb = intern_splat(&mut splats, &mut ops, fb);
+                dynasm!(ops
+                    ; =>h
+                    ; mov rax, [r14 - 24]
+                    ; mov r8, [r14 - 16]
+                    ; add rax, 1
+                    ; lea r9, [=>tbl_labels[t]]
+                );
+                match stops {
+                    TableStops::None => {
+                        dynasm!(ops
+                            ; hsimd0:
+                            ; mov rcx, r8
+                            ; sub rcx, rax
+                            ; cmp rcx, 16
+                            ; jb >htail
+                            ; movdqu xmm4, [r12 + rax]
+                            ; pcmpeqb xmm4, [=>lfb]
+                            ; pmovmskb ecx, xmm4
+                            ; test ecx, ecx
+                            ; jnz >hhit0
+                            ; add rax, 16
+                            ; jmp <hsimd0
+                            ; hhit0:
+                            ; bsf ecx, ecx
+                            ; add rax, rcx
+                            ; jmp >hfound
+                        );
+                    }
+                    TableStops::One(s0) => {
+                        let ls0 = intern_splat(&mut splats, &mut ops, s0);
+                        dynasm!(ops
+                            ; hsimd1:
+                            ; mov rcx, r8
+                            ; sub rcx, rax
+                            ; cmp rcx, 16
+                            ; jb >htail
+                            ; movdqu xmm4, [r12 + rax]
+                            ; movdqa xmm5, xmm4
+                            ; pcmpeqb xmm4, [=>lfb]
+                            ; pcmpeqb xmm5, [=>ls0]
+                            ; por xmm4, xmm5
+                            ; pmovmskb ecx, xmm4
+                            ; test ecx, ecx
+                            ; jnz >hhit1
+                            ; add rax, 16
+                            ; jmp <hsimd1
+                            ; hhit1:
+                            ; bsf ecx, ecx
+                            ; add rax, rcx
+                            ; cmp BYTE [r12 + rax], fb as i8
+                            ; je >hfound
+                            ; jmp >hpop
+                        );
+                    }
+                    TableStops::Two(s0, s1) => {
+                        let ls0 = intern_splat(&mut splats, &mut ops, s0);
+                        let ls1 = intern_splat(&mut splats, &mut ops, s1);
+                        dynasm!(ops
+                            ; hsimd2:
+                            ; mov rcx, r8
+                            ; sub rcx, rax
+                            ; cmp rcx, 16
+                            ; jb >htail
+                            ; movdqu xmm4, [r12 + rax]
+                            ; movdqa xmm5, xmm4
+                            ; pcmpeqb xmm5, [=>lfb]
+                            ; movdqa xmm0, xmm4
+                            ; pcmpeqb xmm0, [=>ls0]
+                            ; por xmm5, xmm0
+                            ; pcmpeqb xmm4, [=>ls1]
+                            ; por xmm5, xmm4
+                            ; pmovmskb ecx, xmm5
+                            ; test ecx, ecx
+                            ; jnz >hhit2
+                            ; add rax, 16
+                            ; jmp <hsimd2
+                            ; hhit2:
+                            ; bsf ecx, ecx
+                            ; add rax, rcx
+                            ; cmp BYTE [r12 + rax], fb as i8
+                            ; je >hfound
+                            ; jmp >hpop
+                        );
+                    }
+                    TableStops::General => {}
+                }
+                dynasm!(ops
+                    ; htail:
+                    ; cmp rax, r8
+                    ; jae >hatlim
+                    ; movzx ecx, BYTE [r12 + rax]
+                    ; cmp cl, fb as i8
+                    ; je >hfound
+                    ; cmp BYTE [r9 + rcx], 0
+                    ; je >hpop
+                    ; add rax, 1
+                    ; jmp <htail
+                    ; hatlim:
+                    ; cmp rax, r13
+                    ; jae >hpop
+                    ; cmp BYTE [r12 + rax], fb as i8
+                    ; jne >hpop
+                    ; hfound:
+                    ; cmp rax, r8
+                    ; jae >hlast
+                    ; mov [r14 - 24], rax
+                    ; mov rbx, rax
+                    ; jmp =>cont
+                    ; hlast:
+                    ; sub r14, 32
+                    ; mov rbx, rax
+                    ; jmp =>cont
+                    ; hpop:
+                    ; sub r14, 32
+                    ; jmp ->bt
+                );
+            }
             // EnterNonGreedyLoop: replace top entry with SetLoopData(orig_pos),
             // push SetLoopData(entry_pos), advance iters/entry, enter body.
             Handler::EnterNonGreedy(h, taken, off) => {
@@ -2289,6 +2972,50 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                     ; mov eax, s2
                     ; movd xmm3, eax
                     ; pshufd xmm3, xmm3, 0
+                );
+            }
+            ScanPred::Seq { first, last, .. } => {
+                let s0 = u32::from_ne_bytes([first, first, first, first]) as i32;
+                let s1 = u32::from_ne_bytes([last, last, last, last]) as i32;
+                dynasm!(ops
+                    ; mov eax, s0
+                    ; movd xmm1, eax
+                    ; pshufd xmm1, xmm1, 0
+                    ; mov eax, s1
+                    ; movd xmm2, eax
+                    ; pshufd xmm2, xmm2, 0
+                );
+            }
+            ScanPred::SeqICase {
+                first_lo, last_lo, ..
+            } => {
+                let s0 = u32::from_ne_bytes([0x20, 0x20, 0x20, 0x20]) as i32;
+                let s1 = u32::from_ne_bytes([first_lo, first_lo, first_lo, first_lo]) as i32;
+                let s2 = u32::from_ne_bytes([last_lo, last_lo, last_lo, last_lo]) as i32;
+                dynasm!(ops
+                    ; mov eax, s0
+                    ; movd xmm1, eax
+                    ; pshufd xmm1, xmm1, 0
+                    ; mov eax, s1
+                    ; movd xmm2, eax
+                    ; pshufd xmm2, xmm2, 0
+                    ; mov eax, s2
+                    ; movd xmm3, eax
+                    ; pshufd xmm3, xmm3, 0
+                );
+            }
+            ScanPred::Range { lo, hi } => {
+                let bias = lo.wrapping_add(0x80);
+                let thresh = (hi - lo + 1).wrapping_add(0x80);
+                let s0 = u32::from_ne_bytes([bias, bias, bias, bias]) as i32;
+                let s1 = u32::from_ne_bytes([thresh, thresh, thresh, thresh]) as i32;
+                dynasm!(ops
+                    ; mov eax, s0
+                    ; movd xmm1, eax
+                    ; pshufd xmm1, xmm1, 0
+                    ; mov eax, s1
+                    ; movd xmm2, eax
+                    ; pshufd xmm2, xmm2, 0
                 );
             }
             ScanPred::Arbitrary | ScanPred::Table(_) | ScanPred::None => {}
@@ -2419,6 +3146,149 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                     ; try_cand:
                 );
             }
+            ScanPred::Seq {
+                first,
+                last,
+                last_off,
+            } => {
+                dynasm!(ops
+                    ; mov r8, r13
+                    ; sub r8, last_off
+                    ; jbe ->ret_nomatch
+                    ; cmp rbx, r8
+                    ; jae ->ret_nomatch
+                    ; simdseq:
+                    ; mov rax, r8
+                    ; sub rax, rbx
+                    ; cmp rax, 16
+                    ; jb >tailseq
+                    ; movdqu xmm4, [r12 + rbx]
+                    ; movdqu xmm5, [r12 + rbx + last_off]
+                    ; pcmpeqb xmm4, xmm1
+                    ; pcmpeqb xmm5, xmm2
+                    ; pand xmm4, xmm5
+                    ; pmovmskb eax, xmm4
+                    ; test eax, eax
+                    ; jnz >hitseq
+                    ; add rbx, 16
+                    ; jmp <simdseq
+                    ; hitseq:
+                    ; bsf eax, eax
+                    ; add rbx, rax
+                    ; jmp >try_cand
+                    ; tailseq:
+                    ; cmp rbx, r8
+                    ; jae ->ret_nomatch
+                    ; cmp BYTE [r12 + rbx], first as i8
+                    ; jne >seqnext
+                    ; cmp BYTE [r12 + rbx + last_off], last as i8
+                    ; je >try_cand
+                    ; seqnext:
+                    ; add rbx, 1
+                    ; jmp <tailseq
+                    ; try_cand:
+                );
+            }
+            ScanPred::SeqICase {
+                first_lo,
+                last_lo,
+                last_off,
+                first_alpha,
+                last_alpha,
+            } => {
+                dynasm!(ops
+                    ; mov r8, r13
+                    ; sub r8, last_off
+                    ; jbe ->ret_nomatch
+                    ; cmp rbx, r8
+                    ; jae ->ret_nomatch
+                    ; simdseqi:
+                    ; mov rax, r8
+                    ; sub rax, rbx
+                    ; cmp rax, 16
+                    ; jb >tailseqi
+                    ; movdqu xmm4, [r12 + rbx]
+                    ; movdqu xmm5, [r12 + rbx + last_off]
+                );
+                if first_alpha {
+                    dynasm!(ops ; por xmm4, xmm1);
+                }
+                if last_alpha {
+                    dynasm!(ops ; por xmm5, xmm1);
+                }
+                dynasm!(ops
+                    ; pcmpeqb xmm4, xmm2
+                    ; pcmpeqb xmm5, xmm3
+                    ; pand xmm4, xmm5
+                    ; pmovmskb eax, xmm4
+                    ; test eax, eax
+                    ; jnz >hitseqi
+                    ; add rbx, 16
+                    ; jmp <simdseqi
+                    ; hitseqi:
+                    ; bsf eax, eax
+                    ; add rbx, rax
+                    ; jmp >try_cand
+                    ; tailseqi:
+                    ; cmp rbx, r8
+                    ; jae ->ret_nomatch
+                    ; mov al, BYTE [r12 + rbx]
+                );
+                if first_alpha {
+                    dynasm!(ops ; or al, 0x20);
+                }
+                dynasm!(ops
+                    ; cmp al, first_lo as i8
+                    ; jne >seqinext
+                    ; mov al, BYTE [r12 + rbx + last_off]
+                );
+                if last_alpha {
+                    dynasm!(ops ; or al, 0x20);
+                }
+                dynasm!(ops
+                    ; cmp al, last_lo as i8
+                    ; je >try_cand
+                    ; seqinext:
+                    ; add rbx, 1
+                    ; jmp <tailseqi
+                    ; try_cand:
+                );
+            }
+            ScanPred::Range { lo, hi } => {
+                let span = (hi - lo) as i32;
+                dynasm!(ops
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; simdr:
+                    ; mov rax, r13
+                    ; sub rax, rbx
+                    ; cmp rax, 16
+                    ; jb >tailr
+                    ; movdqu xmm4, [r12 + rbx]
+                    ; psubb xmm4, xmm1
+                    ; movdqa xmm5, xmm2
+                    ; pcmpgtb xmm5, xmm4
+                    ; pmovmskb eax, xmm5
+                    ; test eax, eax
+                    ; jnz >hitr
+                    ; add rbx, 16
+                    ; jmp <simdr
+                    ; hitr:
+                    ; bsf eax, eax
+                    ; add rbx, rax
+                    ; jmp >try_cand
+                    ; tailr:
+                    ; cmp rbx, r13
+                    ; jae ->ret_nomatch
+                    ; movzx eax, BYTE [r12 + rbx]
+                    ; sub eax, lo as i32
+                    ; cmp eax, span
+                    ; jbe >try_cand
+                    ; add rbx, 1
+                    ; jmp <tailr
+                    ; try_cand:
+                );
+            }
             ScanPred::Table(t) => {
                 dynasm!(ops
                     ; lea r8, [=>tbl_labels[t]]
@@ -2462,7 +3332,18 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
         );
         None
     };
-    // --- Data: the byte-class tables. ---
+    // --- Data: 16-byte aligned SIMD splat constants, then byte-class tables. ---
+    if !splats.is_empty() {
+        while ops.offset().0 & 15 != 0 {
+            ops.push(0);
+        }
+        for (b, lbl) in splats {
+            dynasm!(ops ; =>lbl);
+            for _ in 0..16 {
+                ops.push(b);
+            }
+        }
+    }
     for (i, tbl) in plan.tables.iter().enumerate() {
         dynasm!(ops ; =>tbl_labels[i]);
         for &b in tbl.iter() {
@@ -2471,6 +3352,7 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
     }
 
     let buf = ops.finalize().ok()?;
+    debug_assert_eq!(buf.ptr(dynasmrt::AssemblyOffset(0)) as usize & 15, 0);
     let entry = unsafe {
         core::mem::transmute::<*const u8, unsafe extern "win64" fn(*mut JitCtx) -> i64>(
             buf.ptr(dynasmrt::AssemblyOffset(0)),

@@ -680,7 +680,15 @@ pub(crate) fn emit_limited(n: &ir::Regex, max_bytes: usize) -> Result<CompiledRe
     }
     #[cfg(not(feature = "bounded-backtracking"))]
     {
-        result.ascii_fast = detect_ascii_fast(&result);
+        #[cfg(not(feature = "compact-utf16"))]
+        {
+            result.ascii_fast = detect_ascii_fast(&result)
+                .or_else(|| crate::multilit::extract_exact_multilit(n, result.groups));
+        }
+        #[cfg(feature = "compact-utf16")]
+        {
+            result.ascii_fast = detect_ascii_fast(&result);
+        }
     }
     // Populate group names, unless all are empty.
     debug_assert!(

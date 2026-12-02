@@ -798,6 +798,7 @@ impl<'p> Vm<'p> {
                     self.fn_proto_override.insert(idx, v);
                     if v.is_heap() {
                         let p = v.heap_index();
+                        self.heap.clear_leaf(idx);
                         self.prototypes.insert(idx, p);
                         self.prototypes_fresh.push(p);
                     }
@@ -1022,10 +1023,12 @@ impl<'p> Vm<'p> {
                         })
                     };
                     let m = ObjMap::side_table_single_planned_with_attr(stored, attr, plan);
+                    self.heap.clear_leaf(idx);
                     self.fn_props.insert(idx, m);
                 } else {
                     let mut m = ObjMap::new_side_table();
                     m.define(key, stored, attr);
+                    self.heap.clear_leaf(idx);
                     self.fn_props.insert(idx, m);
                 }
             }

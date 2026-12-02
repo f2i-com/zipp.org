@@ -654,6 +654,7 @@ impl<'p> Vm<'p> {
                         )));
                         self.gen_link_proto(g, gen_callee);
                         if f.eval_scope != u32::MAX {
+                            self.heap.clear_leaf(g);
                             self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, g, f.eval_scope);
                         }
                         return Ok(Value::heap(g));
@@ -726,6 +727,7 @@ impl<'p> Vm<'p> {
             // A param-prologue direct eval created a dynamic EvalScope on the
             // (now-parked) frame: keep it resolvable across suspensions.
             if esc != u32::MAX {
+                self.heap.clear_leaf(g);
                 self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, g, esc);
             }
             return Ok(Value::heap(g));
@@ -1011,6 +1013,7 @@ impl<'p> Vm<'p> {
                                 let f = self.frames.pop().unwrap();
                                 let back = self.repark_window(saved, new_base);
                                 if f.eval_scope != u32::MAX {
+                                    self.heap.clear_leaf(idx);
                                     self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, f.eval_scope);
                                 }
                                 self.heap.write_barrier(idx);
@@ -1106,6 +1109,7 @@ impl<'p> Vm<'p> {
             let parked = std::mem::take(&mut self.pending_yield_handlers);
             let esc = std::mem::replace(&mut self.pending_yield_eval_scope, u32::MAX);
             if esc != u32::MAX {
+                self.heap.clear_leaf(idx);
                 self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, esc);
             }
             // Nursery barrier: the re-parked window may hold young values and
@@ -1397,6 +1401,7 @@ impl<'p> Vm<'p> {
         let f = self.frames.pop().unwrap();
         let idx = f.gen;
         if f.eval_scope != u32::MAX {
+            self.heap.clear_leaf(idx);
             self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, f.eval_scope);
         }
         if let HeapObj::Generator(g) = self.heap.get_mut(idx) {

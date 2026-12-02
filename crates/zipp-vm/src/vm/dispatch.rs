@@ -2206,6 +2206,7 @@ impl<'p> Vm<'p> {
                         // A function created under a dynamic EvalScope keeps
                         // resolving its bindings (Dyn global ops consult it).
                         if let Some(sc) = self.ensure_frame_eval_scope(frame_idx) {
+                            self.heap.clear_leaf(v.heap_index());
                             self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, v.heap_index(), sc);
                         }
                         // A function created by createRealm-child code carries
@@ -4147,6 +4148,10 @@ impl<'p> Vm<'p> {
                 0 => 0,
                 idx => Value::heap(idx).bits(),
             },
+            number_fn_bits: match self.global_fn_intrinsics[crate::bytecode::GlobalFn::Number.index()] {
+                0 => 0,
+                idx => Value::heap(idx).bits(),
+            },
             get_prop_slow: jit_get_prop_slow as *const () as usize,
             set_prop_slow: jit_set_prop_slow as *const () as usize,
             get_prop_acc: crate::vm::helpers_misc::jit_get_prop_acc as *const () as usize,
@@ -5586,6 +5591,7 @@ impl<'p> Vm<'p> {
         // scope.
         self.inherit_private_brands(callee, v.heap_index(), func_id);
         if let Some(sc) = self.ensure_frame_eval_scope(frame_idx) {
+            self.heap.clear_leaf(v.heap_index());
             self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, v.heap_index(), sc);
         }
         self.realm_tag_new(v.heap_index());

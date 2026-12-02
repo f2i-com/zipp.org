@@ -531,6 +531,7 @@ pub(crate) fn compile(
         generic: env.generic,
         arith_fb: env.arith_fb,
         plain_closures: &env.callable_make.plain_closures,
+        plain_makefunc: &env.callable_make.plain_makefunc,
         heap: &env.heap,
         cross_plan,
         class_read,
@@ -540,6 +541,7 @@ pub(crate) fn compile(
     };
     let mut func = build::build(proto, func_id, &inputs)?;
     func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
+    hoist::optimize_regexp_exec(&mut func, proto, env.generic);
     hoist::optimize(&mut func);
     func.gen_lane = env.gen_lane;
     func.body_gen = env.body_gen;

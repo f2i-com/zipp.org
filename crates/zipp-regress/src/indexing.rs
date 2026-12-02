@@ -70,6 +70,13 @@ where
         None
     }
 
+    /// Raw bytes when this input is `AsciiInput` (byte-addressed with ASCII
+    /// element semantics); `None` for all other inputs.
+    #[inline(always)]
+    fn ascii_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// PATCH (see rxjit.rs): the raw bytes when this input is byte-addressed
     /// with ASCII element semantics (`AsciiInput`) — the only input type the
     /// native regex code path may run over. Default: none.
@@ -688,6 +695,11 @@ impl<'a> InputIndexer for AsciiInput<'a> {
         Some(self.input)
     }
 
+    #[inline(always)]
+    fn ascii_bytes(&self) -> Option<&[u8]> {
+        Some(self.input)
+    }
+
     /// PATCH (see rxjit.rs): AsciiInput is the byte-addressed input the
     /// native code path understands.
     #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
@@ -1197,7 +1209,12 @@ impl<'a> InputIndexer for Utf16Input<'a> {
         filter: &crate::startpredicate::UnitFilter,
     ) -> Option<Self::Position> {
         let s = self.input;
-        let mut i = self.pos_to_offset(pos);
+        let start = self.pos_to_offset(pos);
+        if !filter.has_low_surrogate() {
+            let rel = filter.find_in_u16(s.get(start..)?)?;
+            return Some(Self::Position::new(start + rel));
+        }
+        let mut i = start;
         while let Some(&u) = s.get(i) {
             if filter.contains(u) {
                 return Some(Self::Position::new(i));
@@ -1422,7 +1439,7 @@ impl<'a> InputIndexer for Ucs2Input<'a> {
     ) -> Option<Self::Position> {
         let s = self.input;
         let start = self.pos_to_offset(pos);
-        let i = s.get(start..)?.iter().position(|&u| filter.contains(u))?;
+        let i = filter.find_in_u16(s.get(start..)?)?;
         Some(Self::Position::new(start + i))
     }
 

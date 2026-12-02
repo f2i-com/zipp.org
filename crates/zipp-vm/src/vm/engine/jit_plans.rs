@@ -4023,6 +4023,15 @@ impl<'p> Vm<'p> {
             let callee = self.func(fid as usize);
             let same_proto = if with_this && class_guard.is_none() && own_method_guard.is_none() {
                 poly_on && callee.upvalues.is_empty()
+            } else if own_method_guard.is_some() {
+                // Rotating capture-free own method (e.g. object-literal method
+                // minted per factory call): guard shape+slot then hot_mirror.fid
+                // instead of pinning one single Func heap instance.
+                poly_on
+                    && !callee.lexical_this
+                    && callee.upvalues.is_empty()
+                    && self.get_function_realm(Value::from_bits(callee_bits)) == 0
+                    && (self.is_main_func(fid) || self.loader_module_func(fid))
             } else {
                 same_proto
             };

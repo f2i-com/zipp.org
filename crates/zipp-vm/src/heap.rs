@@ -2843,6 +2843,44 @@ impl ReadyClosures {
     }
 }
 
+/// Pre-allocated `HeapObj::Func(0)` slots (`next..end` of `buf` of `u32` slot
+/// indices), mirroring [`ReadyClosures`]. Each slot already holds `HeapObj::Func(0)`
+/// with `HotMirror { shape: DICT, fid: 0, vals: 0 }` and `GEN_YOUNG | GEN_LEAF`.
+#[cfg(not(feature = "safe-sandbox"))]
+#[repr(C)]
+pub(crate) struct ReadyFuncs {
+    pub(crate) next: usize,
+    pub(crate) end: usize,
+    start: usize,
+    buf: Vec<u32>,
+    batch: usize,
+    taken: usize,
+    demand: usize,
+    uncounted: bool,
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl ReadyFuncs {
+    fn new() -> Self {
+        Self {
+            next: 0,
+            end: 0,
+            start: 0,
+            buf: Vec::new(),
+            batch: READY_BATCH_MIN,
+            taken: 0,
+            demand: 0,
+            uncounted: false,
+        }
+    }
+
+    fn open(&mut self) {
+        self.start = self.buf.as_ptr().expose_provenance();
+        self.next = self.start;
+        self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
+    }
+}
+
 /// Capacity of pre-allocated `HeapObj::Array` slots in [`ReadyArrays`].
 #[cfg(not(feature = "safe-sandbox"))]
 pub(crate) const READY_ARRAY_CAP: usize = 4;
@@ -3081,6 +3119,36 @@ pub(crate) fn closure_layout() -> Option<ClosureLayout> {
             vals_len_off,
             vals_off,
         })
+    })
+}
+
+/// Byte offset of the `u32` function ID inside `HeapObj::Func(u32)` when
+/// `size_of::<HeapObj>() == 64`, self-verified at startup for inline JIT `MakeFunc`.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) fn func_layout() -> Option<i32> {
+    static LAYOUT: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| {
+        if std::mem::size_of::<HeapObj>() != 64 {
+            return None;
+        }
+        let obj = HeapObj::Func(0x1234_5678);
+        let base = std::ptr::from_ref(&obj).cast::<u8>().expose_provenance();
+        let HeapObj::Func(fid) = &obj else {
+            return None;
+        };
+        let off = (std::ptr::from_ref(fid).cast::<u8>().expose_provenance() - base) as i32;
+        let mut probe = HeapObj::Func(0);
+        // SAFETY: `off` was just derived from the identical enum variant.
+        unsafe {
+            *(std::ptr::from_mut(&mut probe)
+                .cast::<u8>()
+                .offset(off as isize)
+                .cast::<u32>()) = 42;
+        }
+        match probe {
+            HeapObj::Func(42) => Some(off),
+            _ => None,
+        }
     })
 }
 
@@ -8611,6 +8679,28 @@ pub enum AsciiPlanMatch {
     Fallback,
 }
 
+/// Single deterministic step inside [`RegExpAsciiPlan::DetSeq`].
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy, Debug)]
+pub enum DetStep {
+    /// Greedy `min..=max` of 128-bit ASCII `lut`.
+    Class { lut: [u64; 2], min: u32, max: u32 },
+    /// Optional non-capturing group `(?: sep_lut class{min,max} )?` (`min >= 1`),
+    /// taken iff `sep_lut` matches and is followed by `>= min` bytes of `lut`.
+    OptSepClass { sep_lut: [u64; 2], lut: [u64; 2], min: u32, max: u32 },
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl DetStep {
+    #[inline(always)]
+    fn min_len(&self) -> u32 {
+        match *self {
+            DetStep::Class { min, .. } => min,
+            DetStep::OptSepClass { .. } => 0,
+        }
+    }
+}
+
 #[cfg(not(feature = "safe-sandbox"))]
 #[derive(Debug)]
 pub enum RegExpAsciiPlan {
@@ -8656,10 +8746,129 @@ pub enum RegExpAsciiPlan {
         single_first: Option<u8>,
         ci: bool,
     },
+    /// Deterministic non-backtracking sequence of ASCII classes and optional
+    /// separator-prefixed classes (e.g. `/[A-Za-z_$][\w$]*/`, `/\d+(?:\.\d+)?/`,
+    /// `/^-?\d+(?:\.\d+)?$/`). Every non-fixed step is proven disjoint from its
+    /// follow-set.
+    DetSeq {
+        anchor_start: bool,
+        anchor_end: bool,
+        steps: Box<[DetStep]>,
+        first_lut: [u64; 2],
+        first_tbl: [u8; 16],
+        single_first: Option<u8>,
+    },
+    /// Escaped delimited literal `open (?: body | escape esc_body )* close`
+    /// (e.g. `/"(?:[^"\\\n]|\\.)*"/`), where `body_lut` contains neither `close`
+    /// nor `escape` (zero backtracking, O(n)).
+    EscapedDelim {
+        open: u8,
+        escape: u8,
+        body_lut: [u64; 2],
+        esc_lut: [u64; 2],
+        close: u8,
+        min_iters: u32,
+    },
+    /// Pairwise-disjoint top-level alternation of unanchored non-empty plans
+    /// (e.g. `/[ \t\n]+|\/\/[^\n]*\n/`). At any byte position at most one branch
+    /// can match, preserving leftmost-first semantics in O(1) dispatch.
+    DisjointAlt {
+        branches: Box<[RegExpAsciiPlan]>,
+        branch_firsts: Box<[[u64; 2]]>,
+        union_lut: [u64; 2],
+    },
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
 impl RegExpAsciiPlan {
+    #[inline(always)]
+    fn lut_nibble_tbl(lut: [u64; 2]) -> [u8; 16] {
+        let mut tbl = [0u8; 16];
+        let mut b = 0u8;
+        while b < 128 {
+            if Self::lut_has(lut, b) {
+                tbl[(b & 0x0F) as usize] |= 1u8 << (b >> 4);
+            }
+            b += 1;
+        }
+        tbl
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn has_ssse3() -> bool {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static CACHE: AtomicU8 = AtomicU8::new(0);
+        match CACHE.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let on = std::arch::is_x86_feature_detected!("ssse3");
+                CACHE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+                on
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn find_lut_ssse3(tbl: &[u8; 16], hay: &[u8], start: usize) -> Option<usize> {
+        use std::arch::x86_64::*;
+        const BIT_LO: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        let tbl_v = _mm_loadu_si128(tbl.as_ptr() as *const __m128i);
+        let bit_v = _mm_loadu_si128(BIT_LO.as_ptr() as *const __m128i);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let zero = _mm_setzero_si128();
+        let ptr = hay.as_ptr();
+        let len = hay.len();
+        let mut off = start;
+        while off + 16 <= len {
+            let v = _mm_loadu_si128(ptr.add(off) as *const __m128i);
+            let lo = _mm_and_si128(v, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+            let hit = _mm_and_si128(_mm_shuffle_epi8(tbl_v, lo), _mm_shuffle_epi8(bit_v, hi));
+            let m = (!_mm_movemask_epi8(_mm_cmpeq_epi8(hit, zero))) & 0xFFFF;
+            if m != 0 {
+                return Some(off + m.trailing_zeros() as usize);
+            }
+            off += 16;
+        }
+        None
+    }
+
+    /// Find the first byte at or after `start` in all-ASCII `hay` matching `lut`,
+    /// using an inline short-gap scalar check followed by 16-byte SSSE3 `pshufb`.
+    #[inline]
+    fn find_first_in_lut(lut: [u64; 2], tbl: &[u8; 16], hay: &[u8], start: usize) -> Option<usize> {
+        let len = hay.len();
+        let mut i = start;
+        // Fast path for tiny inter-match gaps (1–4 bytes, e.g. spaces between tokens).
+        let fast_end = (start + 4).min(len);
+        while i < fast_end {
+            if Self::lut_has(lut, hay[i]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len - i >= 16 && Self::has_ssse3() {
+            // SAFETY: SSSE3 checked above; `i <= len`.
+            if let Some(hit) = unsafe { Self::find_lut_ssse3(tbl, hay, i) } {
+                return Some(hit);
+            }
+            i = i + ((len - i) & !15);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = tbl;
+        while i < len {
+            if Self::lut_has(lut, hay[i]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
     #[inline(always)]
     pub(crate) fn lut_has(lut: [u64; 2], b: u8) -> bool {
         debug_assert!(b < 128);
@@ -9043,6 +9252,201 @@ impl RegExpAsciiPlan {
                 }
                 None
             }
+            RegExpAsciiPlan::DetSeq {
+                anchor_start,
+                anchor_end,
+                steps,
+                first_lut,
+                first_tbl,
+                single_first,
+            } => {
+                let try_at = |st: usize| -> Option<(usize, usize)> {
+                    let mut i = st;
+                    for step in steps.iter() {
+                        match *step {
+                            DetStep::Class { lut, min, max } => {
+                                let lim = i.saturating_add(max as usize).min(len);
+                                let start_i = i;
+                                while i < lim && Self::lut_has(lut, hay[i]) {
+                                    i += 1;
+                                }
+                                if i - start_i < min as usize {
+                                    return None;
+                                }
+                            }
+                            DetStep::OptSepClass { sep_lut, lut, min, max } => {
+                                if i < len && Self::lut_has(sep_lut, hay[i]) {
+                                    let min_u = min as usize;
+                                    let after_sep = i + 1;
+                                    if after_sep + min_u <= len {
+                                        let lim = after_sep.saturating_add(max as usize).min(len);
+                                        let mut j = after_sep;
+                                        while j < lim && Self::lut_has(lut, hay[j]) {
+                                            j += 1;
+                                        }
+                                        if j - after_sep >= min_u {
+                                            i = j;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if *anchor_end && i != len {
+                        return None;
+                    }
+                    Some((st, i))
+                };
+                if *anchor_start {
+                    if pos != 0 || len == 0 || !Self::lut_has(*first_lut, hay[0]) {
+                        return None;
+                    }
+                    return try_at(0);
+                }
+                if sticky {
+                    if pos >= len || !Self::lut_has(*first_lut, hay[pos]) {
+                        return None;
+                    }
+                    return try_at(pos);
+                }
+                let mut cur = pos;
+                while cur < len {
+                    let st = if let Some(b0) = *single_first {
+                        cur + memchr::memchr(b0, &hay[cur..])?
+                    } else {
+                        Self::find_first_in_lut(*first_lut, first_tbl, hay, cur)?
+                    };
+                    if let Some(m) = try_at(st) {
+                        return Some(m);
+                    }
+                    cur = st + 1;
+                }
+                None
+            }
+            RegExpAsciiPlan::EscapedDelim {
+                open,
+                escape,
+                body_lut,
+                esc_lut,
+                close,
+                min_iters,
+            } => {
+                let open = *open;
+                let escape = *escape;
+                let close = *close;
+                let body_lut = *body_lut;
+                let esc_lut = *esc_lut;
+                let min_iters = *min_iters;
+                let try_at = |st: usize| -> Option<(usize, usize)> {
+                    if st >= len || hay[st] != open {
+                        return None;
+                    }
+                    let mut i = st + 1;
+                    let mut iters = 0u32;
+                    while i < len {
+                        let b = hay[i];
+                        if b == close {
+                            return (iters >= min_iters).then_some((st, i + 1));
+                        }
+                        if b == escape {
+                            if i + 1 < len && Self::lut_has(esc_lut, hay[i + 1]) {
+                                i += 2;
+                                iters = iters.saturating_add(1);
+                                continue;
+                            }
+                            return None;
+                        }
+                        if Self::lut_has(body_lut, b) {
+                            i += 1;
+                            iters = iters.saturating_add(1);
+                            continue;
+                        }
+                        return None;
+                    }
+                    None
+                };
+                if sticky {
+                    return try_at(pos);
+                }
+                let mut cur = pos;
+                while cur < len {
+                    let st = cur + memchr::memchr(open, &hay[cur..])?;
+                    if let Some(m) = try_at(st) {
+                        return Some(m);
+                    }
+                    cur = st + 1;
+                }
+                None
+            }
+            RegExpAsciiPlan::DisjointAlt {
+                branches,
+                branch_firsts,
+                union_lut,
+            } => {
+                let union_lut = *union_lut;
+                if sticky {
+                    if pos >= len {
+                        return None;
+                    }
+                    let b = hay[pos];
+                    if !Self::lut_has(union_lut, b) {
+                        return None;
+                    }
+                    for (br, flut) in branches.iter().zip(branch_firsts.iter()) {
+                        if Self::lut_has(*flut, b) {
+                            return br.find_next(hay, pos, true);
+                        }
+                    }
+                    return None;
+                }
+                let mut i = pos;
+                while i < len {
+                    let b = hay[i];
+                    if Self::lut_has(union_lut, b) {
+                        for (br, flut) in branches.iter().zip(branch_firsts.iter()) {
+                            if Self::lut_has(*flut, b) {
+                                if let Some(m) = br.find_next(hay, i, true) {
+                                    return Some(m);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                None
+            }
+        }
+    }
+
+    /// Sound first-byte LUT for unanchored, non-empty plans (used by `DisjointAlt`).
+    fn first_byte_lut(&self) -> Option<[u64; 2]> {
+        match self {
+            RegExpAsciiPlan::CharClass { lut, .. } => Some(*lut),
+            RegExpAsciiPlan::Newline => {
+                let mut lut = [0u64; 2];
+                Self::lut_set(&mut lut, b'\n');
+                Self::lut_set(&mut lut, b'\r');
+                Some(lut)
+            }
+            RegExpAsciiPlan::PrefixClassSuffix { prefix, ci, .. } => {
+                let mut lut = [0u64; 2];
+                Self::lut_set_ci(&mut lut, prefix[0], *ci);
+                Some(lut)
+            }
+            RegExpAsciiPlan::LiteralAlt { first_lut, .. } => Some(*first_lut),
+            RegExpAsciiPlan::DetSeq {
+                anchor_start: false,
+                anchor_end: false,
+                first_lut,
+                ..
+            } => Some(*first_lut),
+            RegExpAsciiPlan::EscapedDelim { open, .. } => {
+                let mut lut = [0u64; 2];
+                Self::lut_set(&mut lut, *open);
+                Some(lut)
+            }
+            _ => None,
         }
     }
 
@@ -9054,7 +9458,8 @@ impl RegExpAsciiPlan {
         let multiline = flags.contains('m');
         let dot_all = flags.contains('s');
         let unicode = flags.contains('u');
-        Self::compile_inner(source, ci, multiline, dot_all, unicode).unwrap_or(RegExpAsciiPlan::None)
+        Self::compile_inner(source, ci, multiline, dot_all, unicode, true)
+            .unwrap_or(RegExpAsciiPlan::None)
     }
 
     fn parse_hex(bytes: &[u8], i: usize, n: usize) -> Option<u32> {
@@ -9483,12 +9888,330 @@ impl RegExpAsciiPlan {
         None
     }
 
+    fn compile_det_seq(
+        source: &str,
+        ci: bool,
+        multiline: bool,
+        dot_all: bool,
+        unicode: bool,
+    ) -> Option<RegExpAsciiPlan> {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        if len == 0 || Self::find_top_level_pipe(bytes).is_some() {
+            return None;
+        }
+        let mut start = 0usize;
+        let mut end = len;
+        let mut anchor_start = false;
+        let mut anchor_end = false;
+        if !multiline && bytes[0] == b'^' {
+            anchor_start = true;
+            start = 1;
+        }
+        if !multiline && end > start && bytes[end - 1] == b'$' {
+            let mut bs = 0usize;
+            let mut k = end - 1;
+            while k > start && bytes[k - 1] == b'\\' {
+                bs += 1;
+                k -= 1;
+            }
+            if bs % 2 == 0 {
+                anchor_end = true;
+                end -= 1;
+            }
+        }
+        if start >= end {
+            return None;
+        }
+        let body = &source[..end];
+        let body_bytes = body.as_bytes();
+        let mut steps: Vec<DetStep> = Vec::with_capacity(6);
+        let mut i = start;
+        while i < end {
+            if steps.len() >= 8 {
+                return None;
+            }
+            if body_bytes.get(i..i + 3) == Some(b"(?:") {
+                // Optional non-capturing `(?: sep_atom class_atom{min,max} )?` (`min >= 1`).
+                let (sep_piece, si) = Self::parse_single_atom(body, i + 3, ci, dot_all, unicode)?;
+                let sep_lut = sep_piece.to_lut(ci);
+                if sep_lut == [0, 0] || si >= end {
+                    return None;
+                }
+                let (cls_piece, ci_end) = Self::parse_single_atom(body, si, ci, dot_all, unicode)?;
+                let ((min, max), qi) = Self::parse_quant(body_bytes, ci_end)?;
+                if min < 1 || qi + 1 >= end || body_bytes[qi] != b')' || body_bytes[qi + 1] != b'?' {
+                    return None;
+                }
+                if body_bytes.get(qi + 2) == Some(&b'?') {
+                    return None;
+                }
+                let lut = cls_piece.to_lut(ci);
+                if lut == [0, 0] {
+                    return None;
+                }
+                steps.push(DetStep::OptSepClass { sep_lut, lut, min, max });
+                i = qi + 2;
+            } else {
+                let (piece, ni) = Self::parse_single_atom(body, i, ci, dot_all, unicode)?;
+                let ((min, max), qi) = Self::parse_quant(body_bytes, ni)?;
+                let lut = piece.to_lut(ci);
+                if lut == [0, 0] || max == 0 {
+                    return None;
+                }
+                steps.push(DetStep::Class { lut, min, max });
+                i = qi;
+            }
+        }
+        if steps.len() < 2 || !steps.iter().any(|s| s.min_len() >= 1) {
+            return None;
+        }
+        // Require a mandatory leading step when unanchored so `first_lut` stays
+        // tight and leading-optional patterns (like `/\s*[,;]\s*/`) keep using
+        // `zipp-regress`'s `suffix_start` SIMD prefilter.
+        if !anchor_start && steps[0].min_len() == 0 {
+            return None;
+        }
+        let mut follow = [0u64; 2];
+        for step in steps.iter().rev() {
+            match *step {
+                DetStep::Class { lut, min, max } => {
+                    if min != max && ((lut[0] & follow[0]) != 0 || (lut[1] & follow[1]) != 0) {
+                        return None;
+                    }
+                    if min >= 1 {
+                        follow = lut;
+                    } else {
+                        follow[0] |= lut[0];
+                        follow[1] |= lut[1];
+                    }
+                }
+                DetStep::OptSepClass { sep_lut, lut, min, max } => {
+                    if (sep_lut[0] & follow[0]) != 0 || (sep_lut[1] & follow[1]) != 0 {
+                        return None;
+                    }
+                    if min != max && ((lut[0] & follow[0]) != 0 || (lut[1] & follow[1]) != 0) {
+                        return None;
+                    }
+                    follow[0] |= sep_lut[0];
+                    follow[1] |= sep_lut[1];
+                }
+            }
+        }
+        if follow == [0, 0] {
+            return None;
+        }
+        let single_first = if follow[0].count_ones() + follow[1].count_ones() == 1 {
+            Some(if follow[0] != 0 {
+                follow[0].trailing_zeros() as u8
+            } else {
+                64 + follow[1].trailing_zeros() as u8
+            })
+        } else {
+            None
+        };
+        Some(RegExpAsciiPlan::DetSeq {
+            anchor_start,
+            anchor_end,
+            steps: steps.into_boxed_slice(),
+            first_lut: follow,
+            first_tbl: Self::lut_nibble_tbl(follow),
+            single_first,
+        })
+    }
+
+    fn compile_escaped_delim(
+        source: &str,
+        ci: bool,
+        dot_all: bool,
+        unicode: bool,
+    ) -> Option<RegExpAsciiPlan> {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let (AsciiPiece::Byte(open), i) = Self::parse_single_atom(source, 0, ci, dot_all, unicode)?
+        else {
+            return None;
+        };
+        if (ci && open.is_ascii_alphabetic()) || bytes.get(i..i + 3) != Some(b"(?:") {
+            return None;
+        }
+        let mut j = i + 3;
+        let mut in_class = false;
+        let mut pipe: Option<usize> = None;
+        while j < len {
+            let b = bytes[j];
+            if b == b'\\' {
+                j += 2;
+                continue;
+            }
+            if in_class {
+                if b == b']' {
+                    in_class = false;
+                }
+            } else {
+                match b {
+                    b'[' => in_class = true,
+                    b'(' => return None,
+                    b')' => break,
+                    b'|' => {
+                        if pipe.is_some() {
+                            return None;
+                        }
+                        pipe = Some(j);
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        let pipe = pipe?;
+        if j >= len || bytes[j] != b')' {
+            return None;
+        }
+        let min_iters = match bytes.get(j + 1) {
+            Some(&b'*') => 0u32,
+            Some(&b'+') => 1u32,
+            _ => return None,
+        };
+        if bytes.get(j + 2) == Some(&b'?') {
+            return None;
+        }
+        let (AsciiPiece::Byte(close), ci_end) =
+            Self::parse_single_atom(source, j + 2, ci, dot_all, unicode)?
+        else {
+            return None;
+        };
+        if ci_end != len || (ci && close.is_ascii_alphabetic()) {
+            return None;
+        }
+        let arm_a = &source[i + 3..pipe];
+        let arm_b = &source[pipe + 1..j];
+        let parse_body = |arm: &str| -> Option<[u64; 2]> {
+            let (piece, next) = Self::parse_single_atom(arm, 0, ci, dot_all, unicode)?;
+            if next != arm.len() {
+                return None;
+            }
+            let lut = piece.to_lut(ci);
+            (lut != [0, 0]).then_some(lut)
+        };
+        let parse_esc = |arm: &str| -> Option<(u8, [u64; 2])> {
+            let (AsciiPiece::Byte(esc), n1) = Self::parse_single_atom(arm, 0, ci, dot_all, unicode)?
+            else {
+                return None;
+            };
+            if ci && esc.is_ascii_alphabetic() {
+                return None;
+            }
+            let (piece2, n2) = Self::parse_single_atom(arm, n1, ci, dot_all, unicode)?;
+            if n2 != arm.len() {
+                return None;
+            }
+            let lut = piece2.to_lut(ci);
+            (lut != [0, 0]).then_some((esc, lut))
+        };
+        let (body_lut, escape, esc_lut) = if let (Some(bl), Some((esc, el))) =
+            (parse_body(arm_a), parse_esc(arm_b))
+        {
+            (bl, esc, el)
+        } else if let (Some(bl), Some((esc, el))) = (parse_body(arm_b), parse_esc(arm_a)) {
+            (bl, esc, el)
+        } else {
+            return None;
+        };
+        if close == escape || Self::lut_has(body_lut, close) || Self::lut_has(body_lut, escape) {
+            return None;
+        }
+        Some(RegExpAsciiPlan::EscapedDelim {
+            open,
+            escape,
+            body_lut,
+            esc_lut,
+            close,
+            min_iters,
+        })
+    }
+
+    fn compile_disjoint_alt(
+        source: &str,
+        ci: bool,
+        multiline: bool,
+        dot_all: bool,
+        unicode: bool,
+    ) -> Option<RegExpAsciiPlan> {
+        if multiline {
+            return None;
+        }
+        let bytes = source.as_bytes();
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        let mut depth = 0u32;
+        let mut in_class = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if in_class {
+                if b == b']' {
+                    in_class = false;
+                }
+            } else {
+                match b {
+                    b'[' => in_class = true,
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b'|' if depth == 0 => {
+                        if parts.len() >= 8 {
+                            return None;
+                        }
+                        parts.push(&source[seg_start..i]);
+                        seg_start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.push(&source[seg_start..]);
+        if parts.len() < 2 || parts.len() > 8 || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let mut branches = Vec::with_capacity(parts.len());
+        let mut branch_firsts = Vec::with_capacity(parts.len());
+        let mut union_lut = [0u64; 2];
+        for part in parts {
+            let plan = Self::compile_inner(part, ci, multiline, dot_all, unicode, false)?;
+            if plan.can_match_empty() {
+                return None;
+            }
+            let flut = plan.first_byte_lut()?;
+            if (union_lut[0] & flut[0]) != 0 || (union_lut[1] & flut[1]) != 0 {
+                return None;
+            }
+            union_lut[0] |= flut[0];
+            union_lut[1] |= flut[1];
+            branches.push(plan);
+            branch_firsts.push(flut);
+        }
+        Some(RegExpAsciiPlan::DisjointAlt {
+            branches: branches.into_boxed_slice(),
+            branch_firsts: branch_firsts.into_boxed_slice(),
+            union_lut,
+        })
+    }
+
     fn compile_inner(
         source: &str,
         ci: bool,
         multiline: bool,
         dot_all: bool,
         unicode: bool,
+        allow_alt: bool,
     ) -> Option<RegExpAsciiPlan> {
         let bytes = source.as_bytes();
         let len = bytes.len();
@@ -9579,7 +10302,7 @@ impl RegExpAsciiPlan {
                     });
                 }
             }
-            return None;
+            return Self::compile_det_seq(source, ci, multiline, dot_all, unicode);
         }
         if !multiline && bytes[len - 1] == b'$' && len > 1 && (len < 2 || bytes[len - 2] != b'\\') {
             // Try `C{min,max}$`.
@@ -9602,7 +10325,7 @@ impl RegExpAsciiPlan {
                     });
                 }
             }
-            return None;
+            return Self::compile_det_seq(source, ci, multiline, dot_all, unicode);
         }
 
         // 3. Unanchored single class/atom with quantifier `C`, `C+`, `C{m,n}` (`min >= 1`).
@@ -9624,7 +10347,14 @@ impl RegExpAsciiPlan {
                     && bytes.get(qi1) == Some(&b'|')
                     && qi1 + 1 < len
                 {
-                    return Self::compile_inner(&source[qi1 + 1..], ci, multiline, dot_all, unicode);
+                    return Self::compile_inner(
+                        &source[qi1 + 1..],
+                        ci,
+                        multiline,
+                        dot_all,
+                        unicode,
+                        allow_alt,
+                    );
                 }
             }
         }
@@ -9675,92 +10405,117 @@ impl RegExpAsciiPlan {
 
         // 5. Literal alternation: either top-level `a|b|c` (or single case-insensitive
         //    literal `/foo/i`), OR `prefix(?:a|b|c)suffix` (e.g. `/&(?:nbsp|amp|...);/g`).
-        let (prefix, alt_slice, suffix) =
-            if let Some((pref, pi)) = Self::parse_literal_run(bytes, 0, len, unicode) {
-                if pi == len {
-                    // Pure ASCII literal (case-insensitive reaches here when `pure_literal_finder`
-                    // declined; case-sensitive is already handled by `pure_literal_finder`).
-                    if !pref.is_empty() && ci {
-                        (Vec::new(), bytes, Vec::new())
-                    } else {
+        let lit_alt_parts = Self::parse_literal_run(bytes, 0, len, unicode).and_then(|(pref, pi)| {
+            if pi == len {
+                // Pure ASCII literal (case-insensitive reaches here when `pure_literal_finder`
+                // declined; case-sensitive is already handled by `pure_literal_finder`).
+                if !pref.is_empty() && ci {
+                    Some((Vec::new(), bytes, Vec::new()))
+                } else {
+                    None
+                }
+            } else if bytes.get(pi..pi + 3) == Some(b"(?:") {
+                let mut close = pi + 3;
+                while close < len && bytes[close] != b')' {
+                    if bytes[close] == b'\\' {
+                        close += 2;
+                    } else if bytes[close] == b'(' {
                         return None;
+                    } else {
+                        close += 1;
                     }
-                } else if bytes.get(pi..pi + 3) == Some(b"(?:") {
-                    let mut close = pi + 3;
-                    while close < len && bytes[close] != b')' {
-                        if bytes[close] == b'\\' {
-                            close += 2;
-                        } else if bytes[close] == b'(' {
-                            return None;
-                        } else {
-                            close += 1;
+                }
+                if close >= len || bytes[close] != b')' {
+                    return None;
+                }
+                let (suf, si) = Self::parse_literal_run(bytes, close + 1, len, unicode)?;
+                if si != len {
+                    return None;
+                }
+                Some((pref, &bytes[pi + 3..close], suf))
+            } else if bytes[pi] == b'|' {
+                Some((Vec::new(), bytes, Vec::new()))
+            } else {
+                None
+            }
+        });
+        if let Some((prefix, alt_slice, suffix)) = lit_alt_parts {
+            let mut alts: Vec<Box<[u8]>> = Vec::new();
+            let mut cur = 0usize;
+            let mut ok = true;
+            loop {
+                let Some((lit, next)) =
+                    Self::parse_literal_run(alt_slice, cur, alt_slice.len(), unicode)
+                else {
+                    ok = false;
+                    break;
+                };
+                if prefix.len() + lit.len() + suffix.len() == 0 {
+                    ok = false;
+                    break;
+                }
+                alts.push(lit.into_boxed_slice());
+                if next == alt_slice.len() {
+                    break;
+                }
+                if alt_slice[next] != b'|' {
+                    ok = false;
+                    break;
+                }
+                cur = next + 1;
+            }
+            if ok && !alts.is_empty() {
+                let mut first_lut = [0u64; 2];
+                let mut single_ok = true;
+                let single_first = if !prefix.is_empty() {
+                    Self::lut_set_ci(&mut first_lut, prefix[0], ci);
+                    (!ci).then_some(prefix[0])
+                } else {
+                    let mut single: Option<u8> = Some(alts[0][0]);
+                    for a in &alts {
+                        if a.is_empty() {
+                            single_ok = false;
+                            break;
+                        }
+                        Self::lut_set_ci(&mut first_lut, a[0], ci);
+                        if single != Some(a[0]) {
+                            single = None;
                         }
                     }
-                    if close >= len || bytes[close] != b')' {
-                        return None;
-                    }
-                    let (suf, si) = Self::parse_literal_run(bytes, close + 1, len, unicode)?;
-                    if si != len {
-                        return None;
-                    }
-                    (pref, &bytes[pi + 3..close], suf)
-                } else if bytes[pi] == b'|' {
-                    (Vec::new(), bytes, Vec::new())
-                } else {
-                    return None;
+                    if ci { None } else { single }
+                };
+                if single_ok {
+                    return Some(RegExpAsciiPlan::LiteralAlt {
+                        prefix: prefix.into_boxed_slice(),
+                        alts: alts.into_boxed_slice(),
+                        suffix: suffix.into_boxed_slice(),
+                        first_lut,
+                        single_first,
+                        ci,
+                    });
                 }
-            } else {
-                return None;
-            };
+            }
+        }
 
-        let mut alts: Vec<Box<[u8]>> = Vec::new();
-        let mut cur = 0usize;
-        loop {
-            let (lit, next) = Self::parse_literal_run(alt_slice, cur, alt_slice.len(), unicode)?;
-            if prefix.len() + lit.len() + suffix.len() == 0 {
-                return None;
-            }
-            alts.push(lit.into_boxed_slice());
-            if next == alt_slice.len() {
-                break;
-            }
-            if alt_slice[next] != b'|' {
-                return None;
-            }
-            cur = next + 1;
+        // 6. Escaped delimited string literal (`/"(?:[^"\\\n]|\\.)*"/`).
+        if let Some(plan) = Self::compile_escaped_delim(source, ci, dot_all, unicode) {
+            return Some(plan);
         }
-        if alts.is_empty() {
-            return None;
+
+        // 7. Deterministic multi-step ASCII sequence (`/[A-Za-z_$][\w$]*/`, `/\d+(?:\.\d+)?/`).
+        if let Some(plan) = Self::compile_det_seq(source, ci, multiline, dot_all, unicode) {
+            return Some(plan);
         }
-        let mut first_lut = [0u64; 2];
-        let single_first = if !prefix.is_empty() {
-            Self::lut_set_ci(&mut first_lut, prefix[0], ci);
-            (!ci).then_some(prefix[0])
-        } else {
-            let mut single: Option<u8> = Some(alts[0][0]);
-            for a in &alts {
-                if a.is_empty() {
-                    return None;
-                }
-                Self::lut_set_ci(&mut first_lut, a[0], ci);
-                if single != Some(a[0]) {
-                    single = None;
-                }
+
+        // 8. Pairwise-disjoint top-level alternation (`/[ \t\n]+|\/\/[^\n]*\n/`).
+        if allow_alt {
+            if let Some(plan) = Self::compile_disjoint_alt(source, ci, multiline, dot_all, unicode)
+            {
+                return Some(plan);
             }
-            if ci {
-                None
-            } else {
-                single
-            }
-        };
-        Some(RegExpAsciiPlan::LiteralAlt {
-            prefix: prefix.into_boxed_slice(),
-            alts: alts.into_boxed_slice(),
-            suffix: suffix.into_boxed_slice(),
-            first_lut,
-            single_first,
-            ci,
-        })
+        }
+
+        None
     }
 }
 
@@ -9953,6 +10708,19 @@ pub struct RegExpGroupsPlan {
     pub cap_indices: Box<[Box<[u32]>]>,
 }
 
+/// Unified lazily-derived ASCII fast-path dispatch for [`RegExpCore`].
+/// Consolidates pure-literal `memmem::Finder`, deterministic 0-capture
+/// [`RegExpAsciiPlan`], and negative [`RegExpAsciiPrefilter`] into ONE
+/// `OnceLock` lookup per exec/match/replace/split call.
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Debug)]
+pub enum RegExpAsciiDispatch {
+    PureLiteral(RegExpPureLiteral),
+    AsciiPlan(RegExpAsciiPlan),
+    Prefilter(RegExpAsciiPrefilter),
+    None,
+}
+
 #[derive(Debug)]
 pub struct RegExpCore {
     pub regex: std::sync::Arc<regress::Regex>,
@@ -9962,20 +10730,18 @@ pub struct RegExpCore {
     /// core construction so `exec`/`match`/`split` never rescan `flags.bytes()`.
     pub flag_bits: u8,
     pub ascii_twin: std::sync::OnceLock<Option<std::sync::Arc<regress::Regex>>>,
-    /// Lazily derived pure-literal `memmem::Finder` for non-empty, surrogate-free,
-    /// case-sensitive literal patterns.
+    /// Unified ASCII fast-path dispatch (pure literal / deterministic ASCII plan /
+    /// negative prefilter / none) resolved once per `RegExpCore`.
     #[cfg(not(feature = "safe-sandbox"))]
-    pub pure_literal: std::sync::OnceLock<Option<RegExpPureLiteral>>,
-    /// Lazily derived deterministic ASCII fast-path plan for common zero-capture
-    /// patterns (`/\s+/g`, `/^\s+|\s+$/g`, `/[...]+/g`, `/<[^>]+>/g`, etc.).
-    #[cfg(not(feature = "safe-sandbox"))]
-    pub ascii_plan: std::sync::OnceLock<RegExpAsciiPlan>,
-    /// Lazily derived necessary-condition ASCII negative prefilter for regexes
-    /// that fall through to `regress` (e.g. capture groups or anchored prefixes).
-    #[cfg(not(feature = "safe-sandbox"))]
-    pub ascii_prefilter: std::sync::OnceLock<RegExpAsciiPrefilter>,
+    pub ascii_dispatch: std::sync::OnceLock<RegExpAsciiDispatch>,
     /// Lazily derived `StaticKeyPlan` + shape for named-capture `.groups` objects.
     pub groups_plan: std::sync::OnceLock<Option<RegExpGroupsPlan>>,
+    /// Lazily derived non-unicode ASCII-only classification:
+    /// `Some(false)` = unconditionally ASCII-only on well-formed UTF-8;
+    /// `Some(true)` = ASCII-only when subject has no non-ASCII ES whitespace / 0xA0;
+    /// `None` = may match non-ASCII or empty.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub ascii_only_non_unicode: std::sync::OnceLock<Option<bool>>,
 }
 
 impl RegExpCore {
@@ -10002,48 +10768,71 @@ impl RegExpCore {
             flag_bits,
             ascii_twin: std::sync::OnceLock::new(),
             #[cfg(not(feature = "safe-sandbox"))]
-            pure_literal: std::sync::OnceLock::new(),
-            #[cfg(not(feature = "safe-sandbox"))]
-            ascii_plan: std::sync::OnceLock::new(),
-            #[cfg(not(feature = "safe-sandbox"))]
-            ascii_prefilter: std::sync::OnceLock::new(),
+            ascii_dispatch: std::sync::OnceLock::new(),
             groups_plan: std::sync::OnceLock::new(),
+            #[cfg(not(feature = "safe-sandbox"))]
+            ascii_only_non_unicode: std::sync::OnceLock::new(),
+        })
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub fn ascii_dispatch_cached(&self) -> &RegExpAsciiDispatch {
+        self.ascii_dispatch.get_or_init(|| {
+            if let Some(lit) = self.regex.pure_literal() {
+                if !lit.is_empty() {
+                    let utf16_len = lit.encode_utf16().count();
+                    let finder = Box::new(memchr::memmem::Finder::new(lit.as_bytes()).into_owned());
+                    return RegExpAsciiDispatch::PureLiteral(RegExpPureLiteral { finder, utf16_len });
+                }
+            }
+            if self.regex.capture_count() == 0 {
+                let plan = RegExpAsciiPlan::compile(&self.source, &self.flags);
+                if !matches!(plan, RegExpAsciiPlan::None) {
+                    return RegExpAsciiDispatch::AsciiPlan(plan);
+                }
+            }
+            let pf = RegExpAsciiPrefilter::compile(&self.source, &self.flags);
+            if !matches!(pf, RegExpAsciiPrefilter::None) {
+                return RegExpAsciiDispatch::Prefilter(pf);
+            }
+            RegExpAsciiDispatch::None
         })
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub fn ascii_plan_cached(&self) -> Option<&RegExpAsciiPlan> {
-        let p = self
-            .ascii_plan
-            .get_or_init(|| RegExpAsciiPlan::compile(&self.source, &self.flags));
-        match p {
-            RegExpAsciiPlan::None => None,
-            other => Some(other),
+        match self.ascii_dispatch_cached() {
+            RegExpAsciiDispatch::AsciiPlan(p) => Some(p),
+            _ => None,
         }
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub fn ascii_prefilter_cached(&self) -> &RegExpAsciiPrefilter {
-        self.ascii_prefilter
-            .get_or_init(|| RegExpAsciiPrefilter::compile(&self.source, &self.flags))
+        match self.ascii_dispatch_cached() {
+            RegExpAsciiDispatch::Prefilter(pf) => pf,
+            _ => &RegExpAsciiPrefilter::None,
+        }
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub fn pure_literal_finder(&self) -> Option<&RegExpPureLiteral> {
-        self.pure_literal
-            .get_or_init(|| {
-                let lit = self.regex.pure_literal()?;
-                if lit.is_empty() {
-                    return None;
-                }
-                let utf16_len = lit.encode_utf16().count();
-                let finder = Box::new(memchr::memmem::Finder::new(lit.as_bytes()).into_owned());
-                Some(RegExpPureLiteral { finder, utf16_len })
-            })
-            .as_ref()
+        match self.ascii_dispatch_cached() {
+            RegExpAsciiDispatch::PureLiteral(lit) => Some(lit),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub fn ascii_only_non_unicode_cached(&self) -> Option<bool> {
+        *self
+            .ascii_only_non_unicode
+            .get_or_init(|| self.regex.ascii_only_non_unicode())
     }
 
     #[inline]
@@ -11339,6 +12128,9 @@ pub struct Heap {
     /// Pre-allocated `HeapObj::Closure` slots for inline `MakeClosure`/`MakeArrow`.
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) ready_closures: ReadyClosures,
+    /// Pre-allocated `HeapObj::Func` slots for inline plain `MakeFunc`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) ready_funcs: ReadyFuncs,
     /// Pre-allocated dense `HeapObj::Array` slots for inline `NewArray`.
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) ready_arrays: ReadyArrays,
@@ -11831,12 +12623,12 @@ const GEN_ATOM: u8 = 0b1000_0000;
 
 #[inline(always)]
 fn is_obj_leaf(obj: &HeapObj) -> bool {
-    // Only true immutable primitives that can never hold side-table edges
-    // (`proto_of`, `arr_props`, `fn_props`, `private_fields`, `prototypes`,
-    // `closure_home`, `closure_eval_scope`) are GC leaves.
+    // True primitives plus fresh `HeapObj::Func` (whose `GEN_LEAF` bit is cleared
+    // before any side-table edge is attached in `fn_props`, `prototypes`, `proto_of`,
+    // `private_fields`, `closure_eval_scope`, `closure_home`, or `closure_new_target`).
     matches!(
         obj,
-        HeapObj::Str(_) | HeapObj::BigInt(_) | HeapObj::BigIntBig(_)
+        HeapObj::Str(_) | HeapObj::BigInt(_) | HeapObj::BigIntBig(_) | HeapObj::Func(_)
     )
 }
 
@@ -12387,6 +13179,8 @@ impl Heap {
             #[cfg(not(feature = "safe-sandbox"))]
             ready_closures: ReadyClosures::new(),
             #[cfg(not(feature = "safe-sandbox"))]
+            ready_funcs: ReadyFuncs::new(),
+            #[cfg(not(feature = "safe-sandbox"))]
             ready_arrays: ReadyArrays::new(),
             #[cfg(not(feature = "safe-sandbox"))]
             ready_untaken: 0,
@@ -12854,6 +13648,84 @@ impl Heap {
             self.upvals_mirror[idx as usize] = 0;
         }
         idx
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    fn ready_funcs_take(&mut self) -> Option<u32> {
+        let rf = &mut self.ready_funcs;
+        if rf.next == rf.end && !self.ready_funcs_refill() {
+            return None;
+        }
+        let rf = &mut self.ready_funcs;
+        // SAFETY: `next` is inside `buf`, below `end`.
+        let idx = unsafe { *std::ptr::with_exposed_provenance::<u32>(rf.next) };
+        rf.next += std::mem::size_of::<u32>();
+        Some(idx)
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
+    #[inline(never)]
+    fn ready_funcs_refill(&mut self) -> bool {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+            return false;
+        }
+        let rf = &mut self.ready_funcs;
+        let used = rf.buf.len();
+        rf.taken += used;
+        if std::mem::take(&mut rf.uncounted) {
+            self.live += used;
+            if self.live >= self.gc_threshold {
+                self.set_gc_requested(true);
+            }
+        }
+        let rf = &mut self.ready_funcs;
+        let want = rf.batch;
+        rf.batch = (want * 2).min(READY_BATCH_MAX);
+        let mut buf = std::mem::take(&mut rf.buf);
+        buf.clear();
+        buf.reserve(want);
+        for _ in 0..want {
+            let idx = self.alloc_ready_func_slot();
+            buf.push(idx);
+        }
+        self.ready_funcs.buf = buf;
+        self.ready_funcs.open();
+        true
+    }
+
+    /// Allocate a fresh untaken ready function slot holding `HeapObj::Func(0)`
+    /// with `HotMirror { shape: DICT, fid: 0, vals: 0 }` and `GEN_YOUNG | GEN_LEAF`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn alloc_ready_func_slot(&mut self) -> u32 {
+        if self.thin_alloc && !self.payload_accounting.get() {
+            if let Some(idx) = self.pop_free() {
+                self.reuse_slot_begin();
+                self.reuse_slot_write(idx, HeapObj::Func(0));
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[idx as usize] = HotMirror {
+                        shape: crate::shape::DICT,
+                        fid: 0,
+                        vals: 0,
+                    };
+                }
+                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                return idx;
+            }
+        }
+        self.alloc_settled(
+            HeapObj::Func(0),
+            #[cfg(feature = "jit")]
+            Some(HotMirror {
+                shape: crate::shape::DICT,
+                fid: 0,
+                vals: 0,
+            }),
+            #[cfg(not(feature = "jit"))]
+            no_hot_mirror(),
+        )
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
@@ -13994,6 +14866,9 @@ impl Heap {
         self.ready_closures.demand = self.ready_closures.demand.min(budget);
         self.ready_closures.buf.clear();
         self.ready_closures.buf.reserve(self.ready_closures.demand);
+        self.ready_funcs.demand = self.ready_funcs.demand.min(budget);
+        self.ready_funcs.buf.clear();
+        self.ready_funcs.buf.reserve(self.ready_funcs.demand);
         self.ready_arrays.demand = self.ready_arrays.demand.min(budget);
         self.ready_arrays.buf.clear();
         self.ready_arrays.buf.reserve(self.ready_arrays.demand);
@@ -14011,6 +14886,8 @@ impl Heap {
         self.ready_cells.uncounted = !self.ready_cells.buf.is_empty();
         self.ready_closures.open();
         self.ready_closures.uncounted = !self.ready_closures.buf.is_empty();
+        self.ready_funcs.open();
+        self.ready_funcs.uncounted = !self.ready_funcs.buf.is_empty();
         self.ready_arrays.open();
         self.ready_arrays.uncounted = !self.ready_arrays.buf.is_empty();
     }
@@ -14050,6 +14927,16 @@ impl Heap {
         rl.next = rl.end;
         rl.buf.clear();
         rl.uncounted = false;
+
+        let rf = &mut self.ready_funcs;
+        self.ready_untaken += (rf.end - rf.next) / std::mem::size_of::<u32>();
+        let used = (rf.next - rf.start) / std::mem::size_of::<u32>();
+        rf.demand = (rf.taken + used) * 5 / 4;
+        rf.taken = 0;
+        rf.start = rf.end;
+        rf.next = rf.end;
+        rf.buf.clear();
+        rf.uncounted = false;
 
         let ra = &mut self.ready_arrays;
         self.ready_untaken += (ra.end - ra.next) / std::mem::size_of::<u32>();
@@ -14781,6 +15668,25 @@ impl Heap {
         idx
     }
 
+    /// Allocate a capture-free function from the recycled `ready_funcs` buffer
+    /// when available, falling back to `alloc_func_settled`.
+    #[allow(dead_code)] // the x86 JIT helpers are the callers
+    pub(crate) fn alloc_func_ready(&mut self, fid: u32) -> u32 {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if let Some(idx) = self.ready_funcs_take() {
+            let i = idx as usize;
+            if let HeapObj::Func(f) = &mut self.objs[i] {
+                *f = fid;
+            }
+            #[cfg(feature = "jit")]
+            {
+                self.hot_mirror[i].fid = fid;
+            }
+            return idx;
+        }
+        self.alloc_func_settled(fid)
+    }
+
     /// B257: allocate a capture-free function value with its mirror
     /// (`{DICT, fid, 0}`, exactly `refresh_mirror`'s `Func` arm) written
     /// directly instead of re-read from the slot.
@@ -14799,7 +15705,7 @@ impl Heap {
                         vals: 0,
                     };
                 }
-                self.reuse_slot_stamp_with(idx, 0);
+                self.reuse_slot_stamp_with(idx, GEN_LEAF);
                 if self.oracle {
                     self.thin_stats[3] += 1;
                 }
@@ -16269,6 +17175,12 @@ impl Heap {
             0
         };
         #[cfg(not(feature = "safe-sandbox"))]
+        let mut ready_func_want: usize = if recycle.is_some() {
+            self.ready_funcs.demand
+        } else {
+            0
+        };
+        #[cfg(not(feature = "safe-sandbox"))]
         let mut ready_arr_want: usize = if recycle.is_some() {
             self.ready_arrays.demand
         } else {
@@ -16365,6 +17277,7 @@ impl Heap {
                         ready_obj_mask = 0;
                         ready_cell_want = 0;
                         ready_clo_want = 0;
+                        ready_func_want = 0;
                         ready_arr_want = 0;
                     }
                     let res = self.sweep_dead_young_slot(
@@ -16378,6 +17291,7 @@ impl Heap {
                         &mut ready_obj_mask,
                         &mut ready_cell_want,
                         &mut ready_clo_want,
+                        &mut ready_func_want,
                         &mut ready_arr_want,
                         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                         &mut swept_any_array,
@@ -16944,6 +17858,7 @@ impl Heap {
                         + vec_capacity_bytes(&self.upval_pool)
                         + vec_capacity_bytes(&self.ready_cells.buf)
                         + vec_capacity_bytes(&self.ready_closures.buf)
+                        + vec_capacity_bytes(&self.ready_funcs.buf)
                         + vec_capacity_bytes(&self.ready_arrays.buf)
                         + self.concat_memo.len() * std::mem::size_of::<ConcatMemoEntry>()
                         + {
@@ -17114,6 +18029,7 @@ impl Heap {
         ready_obj_mask: &mut u8,
         ready_cell_want: &mut usize,
         ready_clo_want: &mut usize,
+        ready_func_want: &mut usize,
         ready_arr_want: &mut usize,
         #[cfg(all(feature = "jit", target_arch = "x86_64"))] swept_any_array: &mut bool,
     ) -> u8 {
@@ -17353,6 +18269,36 @@ impl Heap {
                 self.free_slot_tail_reserved(idx, nursery);
                 0
             }
+            HeapObj::Func(fid) => {
+                if *ready_func_want > 0 {
+                    *fid = 0;
+                    #[cfg(feature = "jit")]
+                    {
+                        debug_assert_eq!(self.hot_mirror[i].shape, crate::shape::DICT);
+                        debug_assert_eq!(self.hot_mirror[i].vals, 0);
+                    }
+                    self.ready_funcs.buf.push(idx);
+                    self.version_retire(idx);
+                    unsafe {
+                        *self.gen.get_unchecked_mut(i) = GEN_YOUNG | GEN_LEAF;
+                    }
+                    *ready_func_want -= 1;
+                    return 2;
+                }
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                if accounting {
+                    self.clear_payload_charge(idx);
+                }
+                // SAFETY: `Func` is payload-free.
+                unsafe {
+                    std::ptr::write(self.objs.as_mut_ptr().add(i), HeapObj::Date(f64::NAN));
+                }
+                self.free_slot_tail_reserved(idx, nursery);
+                0
+            }
             #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
             HeapObj::Str(js) if js.is_inline() && js.marks.get().is_none() => {
                 #[cfg(feature = "jit")]
@@ -17439,7 +18385,6 @@ impl Heap {
             }
             | HeapObj::BoundResolver { .. }
             | HeapObj::CombinatorResolver { .. }
-            | HeapObj::Func(_)
             | HeapObj::Cons { .. }
             | HeapObj::Native(_)
             | HeapObj::Date(_)
@@ -18387,7 +19332,7 @@ impl Heap {
         }
         if self.nursery {
             self.gen[idx as usize] &= !(GEN_STR_PINNED | GEN_ATOM);
-            if is_obj_leaf(&obj) {
+            if !matches!(&obj, HeapObj::Func(_)) && is_obj_leaf(&obj) {
                 self.gen[idx as usize] |= GEN_LEAF;
             } else {
                 self.gen[idx as usize] &= !GEN_LEAF;

@@ -1178,6 +1178,7 @@ impl<'p> Vm<'p> {
                 self.note_class_instance_reproto(o.heap_index());
             }
         }
+        self.heap.clear_leaf(o.heap_index());
         self.proto_of.insert(o.heap_index(), proto);
         // Replacing a live object's [[Prototype]] changes what every chain
         // lookup THROUGH it resolves — bump its version so version-guarded

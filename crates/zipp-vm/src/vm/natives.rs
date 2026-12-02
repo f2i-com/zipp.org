@@ -1552,6 +1552,7 @@ impl<'p> Vm<'p> {
             .get(realm as usize)
             .and_then(|m| m.get(&main_proto))
         {
+            self.heap.clear_leaf(idx);
             self.proto_of.insert(idx, Value::heap(home));
             self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, realm);
         }
@@ -1604,6 +1605,7 @@ impl<'p> Vm<'p> {
             None => return,
         };
         if let Some(&rp) = self.realms.get(r as usize).and_then(|m| m.get(&main_proto)) {
+            self.heap.clear_leaf(idx);
             self.proto_of.insert(idx, Value::heap(rp));
         }
         self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);
@@ -6226,7 +6228,7 @@ impl<'p> Vm<'p> {
     }
 
     #[inline(never)]
-    fn native_regexp_sym_matchall(&mut self, this: Value, a0: Value) -> Result<Value, Thrown> {
+    pub(crate) fn native_regexp_sym_matchall(&mut self, this: Value, a0: Value) -> Result<Value, Thrown> {
         if !self.is_object_value(this) {
             return Err(Thrown::from_static(
                 "TypeError: RegExp.prototype[Symbol.matchAll] called on a non-object",
@@ -6244,26 +6246,36 @@ impl<'p> Vm<'p> {
                     HeapObj::RegExp(re) => (re.core.clone(), re.last_index),
                     _ => unreachable!("as_regexp checked the tag"),
                 };
-                let flags = &core.flags;
-                let li = {
+                let li = if li_raw.is_int() {
+                    li_raw.as_int().max(0) as usize
+                } else {
                     let d = li_raw.as_f64().trunc();
                     let d = if d.is_nan() { 0.0 } else { d };
                     d.max(0.0).min(((1u64 << 53) - 1) as f64) as usize
                 };
-                let global = flags.contains('g');
-                let full_unicode = flags.contains('u') || flags.contains('v');
                 use crate::vm::proxy_regexp::{
-                    RegexpIterRec, ITFB_FUSED, ITFB_INDICES, ITFB_STICKY,
+                    RegexpIterRec, ITFB_FUSED, ITFB_GLOBAL, ITFB_INDICES, ITFB_STICKY,
+                    ITFB_UNICODE,
                 };
+                let cb = core.flag_bits;
+                let global = cb & ITFB_GLOBAL != 0;
+                let full_unicode = cb & ITFB_UNICODE != 0;
                 let mut extra_bits = 0u8;
-                if global && s_val.is_heap() {
-                    self.heap.flatten(s_val.heap_index());
-                    if matches!(self.heap.get(s_val.heap_index()),
-                                HeapObj::Str(js) if js.is_ascii())
-                    {
-                        extra_bits = ITFB_FUSED
-                            | if flags.contains('y') { ITFB_STICKY } else { 0 }
-                            | if flags.contains('d') { ITFB_INDICES } else { 0 };
+                let mut subj_units = 0usize;
+                if s_val.is_heap() {
+                    let s_idx = s_val.heap_index();
+                    if matches!(self.heap.get(s_idx), HeapObj::Cons { .. }) {
+                        self.heap.flatten(s_idx);
+                    }
+                    if let HeapObj::Str(js) = self.heap.get(s_idx) {
+                        if js.is_ascii() {
+                            subj_units = js.as_bytes().len();
+                            if global {
+                                extra_bits = ITFB_FUSED | (cb & (ITFB_STICKY | ITFB_INDICES));
+                            }
+                        } else {
+                            subj_units = js.units();
+                        }
                     }
                 }
                 if extra_bits & ITFB_FUSED != 0
@@ -6295,11 +6307,6 @@ impl<'p> Vm<'p> {
                     }
                 }
                 let fbits = (global as u8) | ((full_unicode as u8) << 1) | extra_bits;
-                let subj_units = if s_val.is_heap() {
-                    self.heap.str_units(s_val.heap_index()).unwrap_or(0)
-                } else {
-                    0
-                };
                 self.regexp_string_iters.insert(
                     it,
                     RegexpIterRec {
@@ -6470,6 +6477,7 @@ impl<'p> Vm<'p> {
         } else {
             Value::num(len)
         };
+        self.heap.clear_leaf(idx);
         self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
         let m = self
             .fn_props

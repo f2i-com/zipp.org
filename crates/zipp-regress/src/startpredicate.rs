@@ -362,6 +362,13 @@ fn compute_start_predicate(n: &Node, unicode_mode: bool) -> Pred {
 pub struct UnitFilter {
     lo: [u64; 4],
     hi: [u64; 4],
+    /// Exact start `u16` code units when the filter admits `1..=4` distinct
+    /// units (e.g. `{'h','H'}` or `{'Σ','σ','ς'}`), enabling 8-unit SSE2 scans.
+    /// `exact_len == 0` disables the exact-unit fast path.
+    exact: [u16; 4],
+    exact_len: u8,
+    /// Whether any UTF-16 low surrogate (`0xDC00..=0xDFFF`) is accepted.
+    has_low_surrogate: bool,
 }
 
 #[cfg(feature = "utf16")]
@@ -376,8 +383,28 @@ impl UnitFilter {
         (map[b >> 6] >> (b & 63)) & 1 != 0
     }
 
+    #[inline(always)]
+    pub fn has_low_surrogate(&self) -> bool {
+        self.has_low_surrogate
+    }
+
+    /// Find the first `u16` unit in `units` accepted by this filter.
+    #[inline]
+    pub fn find_in_u16(&self, units: &[u16]) -> Option<usize> {
+        match self.exact_len {
+            1 => find_u16_1(self.exact[0], units),
+            2 => find_u16_2(self.exact[0], self.exact[1], units),
+            3 => find_u16_3(self.exact[0], self.exact[1], self.exact[2], units),
+            4 => find_u16_4(self.exact, units),
+            _ => units.iter().position(|&u| self.contains(u)),
+        }
+    }
+
     /// Units `a..=b` (both at most 0xFFFF).
     fn add_units(&mut self, a: u32, b: u32) {
+        if a <= 0xDFFF && b >= 0xDC00 {
+            self.has_low_surrogate = true;
+        }
         let mut u = a;
         while u <= b && u < 256 {
             self.lo[(u >> 6) as usize] |= 1 << (u & 63);
@@ -394,19 +421,214 @@ impl UnitFilter {
         let mut f = UnitFilter {
             lo: [0; 4],
             hi: [0; 4],
+            exact: [0; 4],
+            exact_len: 0,
+            has_low_surrogate: false,
+        };
+        let mut exact_ok = true;
+        let push_exact = |u: u16, f: &mut UnitFilter, ok: &mut bool| {
+            if !*ok {
+                return;
+            }
+            let len = f.exact_len as usize;
+            if f.exact[..len].contains(&u) {
+                return;
+            }
+            if len < 4 {
+                f.exact[len] = u;
+                f.exact_len = (len + 1) as u8;
+            } else {
+                *ok = false;
+                f.exact_len = 0;
+            }
         };
         for iv in cps.intervals() {
             let (a, b) = (iv.first, iv.last);
             if a <= 0xFFFF {
-                f.add_units(a, b.min(0xFFFF));
+                let hi_bmp = b.min(0xFFFF);
+                f.add_units(a, hi_bmp);
+                if exact_ok {
+                    if hi_bmp - a >= 4 {
+                        exact_ok = false;
+                        f.exact_len = 0;
+                    } else {
+                        for u in a..=hi_bmp {
+                            push_exact(u as u16, &mut f, &mut exact_ok);
+                        }
+                    }
+                }
             }
             if b >= 0x1_0000 {
-                let a = a.max(0x1_0000);
-                f.add_units(0xD800 + ((a - 0x1_0000) >> 10), 0xD800 + ((b - 0x1_0000) >> 10));
+                let a_sup = a.max(0x1_0000);
+                let hs_lo = 0xD800 + ((a_sup - 0x1_0000) >> 10);
+                let hs_hi = 0xD800 + ((b - 0x1_0000) >> 10);
+                f.add_units(hs_lo, hs_hi);
+                if exact_ok {
+                    if hs_hi - hs_lo >= 4 {
+                        exact_ok = false;
+                        f.exact_len = 0;
+                    } else {
+                        for u in hs_lo..=hs_hi {
+                            push_exact(u as u16, &mut f, &mut exact_ok);
+                        }
+                    }
+                }
             }
         }
         f
     }
+}
+
+#[cfg(feature = "utf16")]
+#[inline]
+fn find_u16_1(n0: u16, units: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+    {
+        if units.len() >= 8 {
+            use core::arch::x86_64::*;
+            unsafe {
+                let v0 = _mm_set1_epi16(n0 as i16);
+                let ptr = units.as_ptr();
+                let len = units.len();
+                let mut off = 0usize;
+                while off + 8 <= len {
+                    let v = _mm_loadu_si128(ptr.add(off) as *const __m128i);
+                    let mask = _mm_movemask_epi8(_mm_cmpeq_epi16(v, v0)) as u32;
+                    if mask != 0 {
+                        return Some(off + (mask.trailing_zeros() as usize >> 1));
+                    }
+                    off += 8;
+                }
+                while off < len {
+                    if *ptr.add(off) == n0 {
+                        return Some(off);
+                    }
+                    off += 1;
+                }
+                return None;
+            }
+        }
+    }
+    units.iter().position(|&u| u == n0)
+}
+
+#[cfg(feature = "utf16")]
+#[inline]
+fn find_u16_2(n0: u16, n1: u16, units: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+    {
+        if units.len() >= 8 {
+            use core::arch::x86_64::*;
+            unsafe {
+                let v0 = _mm_set1_epi16(n0 as i16);
+                let v1 = _mm_set1_epi16(n1 as i16);
+                let ptr = units.as_ptr();
+                let len = units.len();
+                let mut off = 0usize;
+                while off + 8 <= len {
+                    let v = _mm_loadu_si128(ptr.add(off) as *const __m128i);
+                    let hit = _mm_or_si128(_mm_cmpeq_epi16(v, v0), _mm_cmpeq_epi16(v, v1));
+                    let mask = _mm_movemask_epi8(hit) as u32;
+                    if mask != 0 {
+                        return Some(off + (mask.trailing_zeros() as usize >> 1));
+                    }
+                    off += 8;
+                }
+                while off < len {
+                    let u = *ptr.add(off);
+                    if u == n0 || u == n1 {
+                        return Some(off);
+                    }
+                    off += 1;
+                }
+                return None;
+            }
+        }
+    }
+    units.iter().position(|&u| u == n0 || u == n1)
+}
+
+#[cfg(feature = "utf16")]
+#[inline]
+fn find_u16_3(n0: u16, n1: u16, n2: u16, units: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+    {
+        if units.len() >= 8 {
+            use core::arch::x86_64::*;
+            unsafe {
+                let v0 = _mm_set1_epi16(n0 as i16);
+                let v1 = _mm_set1_epi16(n1 as i16);
+                let v2 = _mm_set1_epi16(n2 as i16);
+                let ptr = units.as_ptr();
+                let len = units.len();
+                let mut off = 0usize;
+                while off + 8 <= len {
+                    let v = _mm_loadu_si128(ptr.add(off) as *const __m128i);
+                    let hit = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi16(v, v0), _mm_cmpeq_epi16(v, v1)),
+                        _mm_cmpeq_epi16(v, v2),
+                    );
+                    let mask = _mm_movemask_epi8(hit) as u32;
+                    if mask != 0 {
+                        return Some(off + (mask.trailing_zeros() as usize >> 1));
+                    }
+                    off += 8;
+                }
+                while off < len {
+                    let u = *ptr.add(off);
+                    if u == n0 || u == n1 || u == n2 {
+                        return Some(off);
+                    }
+                    off += 1;
+                }
+                return None;
+            }
+        }
+    }
+    units.iter().position(|&u| u == n0 || u == n1 || u == n2)
+}
+
+#[cfg(feature = "utf16")]
+#[inline]
+fn find_u16_4(ns: [u16; 4], units: &[u16]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+    {
+        if units.len() >= 8 {
+            use core::arch::x86_64::*;
+            unsafe {
+                let v0 = _mm_set1_epi16(ns[0] as i16);
+                let v1 = _mm_set1_epi16(ns[1] as i16);
+                let v2 = _mm_set1_epi16(ns[2] as i16);
+                let v3 = _mm_set1_epi16(ns[3] as i16);
+                let ptr = units.as_ptr();
+                let len = units.len();
+                let mut off = 0usize;
+                while off + 8 <= len {
+                    let v = _mm_loadu_si128(ptr.add(off) as *const __m128i);
+                    let hit = _mm_or_si128(
+                        _mm_or_si128(_mm_cmpeq_epi16(v, v0), _mm_cmpeq_epi16(v, v1)),
+                        _mm_or_si128(_mm_cmpeq_epi16(v, v2), _mm_cmpeq_epi16(v, v3)),
+                    );
+                    let mask = _mm_movemask_epi8(hit) as u32;
+                    if mask != 0 {
+                        return Some(off + (mask.trailing_zeros() as usize >> 1));
+                    }
+                    off += 8;
+                }
+                while off < len {
+                    let u = *ptr.add(off);
+                    if u == ns[0] || u == ns[1] || u == ns[2] || u == ns[3] {
+                        return Some(off);
+                    }
+                    off += 1;
+                }
+                return None;
+            }
+        }
+    }
+    units
+        .iter()
+        .position(|&u| u == ns[0] || u == ns[1] || u == ns[2] || u == ns[3])
 }
 
 /// What a node says about the first element of a match it takes part in.
@@ -423,7 +645,7 @@ enum First {
 }
 
 #[cfg(feature = "utf16")]
-fn first_elements(n: &Node) -> First {
+fn first_elements(n: &Node, unicode_mode: bool) -> First {
     use codepointset::{CodePointSet, Interval};
     let one = |c: u32| {
         let mut s = CodePointSet::new();
@@ -432,11 +654,23 @@ fn first_elements(n: &Node) -> First {
     };
     match n {
         Node::Empty | Node::Anchor { .. } | Node::WordBoundary { .. } => First::Zero,
-        // A case-folded char matches every char that folds to it, which this
-        // does not enumerate; a backreference may be empty; reaching the goal
-        // ends the match where it stands.
         Node::Goal | Node::BackRef { .. } | Node::NamedBackRef { .. } => First::Any,
-        Node::Char { icase: true, .. } => First::Any,
+        &Node::Char { c, icase: true } => {
+            let unfolded = if unicode_mode {
+                unicode::unfold_char(c)
+            } else {
+                unicode::unfold_uppercase_char(c)
+            };
+            if unfolded.is_empty() {
+                First::Any
+            } else {
+                let mut s = CodePointSet::new();
+                for u in unfolded {
+                    s.add(Interval::new(u, u));
+                }
+                First::Set(s)
+            }
+        }
         &Node::Char { c, icase: false } => First::Set(one(c)),
         Node::CharSet(chars) => {
             let mut s = CodePointSet::new();
@@ -468,7 +702,7 @@ fn first_elements(n: &Node) -> First {
         Node::Cat(nodes) => {
             let mut acc: Option<CodePointSet> = None;
             for node in nodes {
-                match first_elements(node) {
+                match first_elements(node, unicode_mode) {
                     First::Zero => {}
                     First::Any => return First::Any,
                     First::Opt(s) => match &mut acc {
@@ -491,7 +725,10 @@ fn first_elements(n: &Node) -> First {
                 None => First::Zero,
             }
         }
-        Node::Alt(left, right) => match (first_elements(left), first_elements(right)) {
+        Node::Alt(left, right) => match (
+            first_elements(left, unicode_mode),
+            first_elements(right, unicode_mode),
+        ) {
             (First::Any, _) | (_, First::Any) => First::Any,
             (First::Zero, First::Zero) => First::Zero,
             (First::Zero, First::Set(s) | First::Opt(s))
@@ -505,7 +742,7 @@ fn first_elements(n: &Node) -> First {
                 First::Opt(a)
             }
         },
-        Node::CaptureGroup { contents, .. } => first_elements(contents),
+        Node::CaptureGroup { contents, .. } => first_elements(contents, unicode_mode),
         // A positive lookahead's first element is the one at this position;
         // a lookbehind or a negated assertion says nothing about it.
         Node::LookaroundAssertion {
@@ -513,13 +750,13 @@ fn first_elements(n: &Node) -> First {
             backwards: false,
             contents,
             ..
-        } => match first_elements(contents) {
+        } => match first_elements(contents, unicode_mode) {
             First::Set(s) => First::Set(s),
             _ => First::Zero,
         },
         Node::LookaroundAssertion { .. } => First::Zero,
         Node::Loop { loopee, quant, .. } | Node::Loop1CharBody { loopee, quant } => {
-            match first_elements(loopee) {
+            match first_elements(loopee, unicode_mode) {
                 First::Set(s) if quant.min == 0 => First::Opt(s),
                 other => other,
             }
@@ -531,7 +768,7 @@ fn first_elements(n: &Node) -> First {
 /// with an element the filter can rule on (see [`UnitFilter`]).
 #[cfg(feature = "utf16")]
 pub fn unit_filter_for_re(re: &ir::Regex) -> Option<Box<UnitFilter>> {
-    match first_elements(&re.node) {
+    match first_elements(&re.node, re.flags.unicode_mode()) {
         First::Set(s) => {
             let f = UnitFilter::from_cps(&s);
             // Every unit passes: the filter would only cost its lookups.

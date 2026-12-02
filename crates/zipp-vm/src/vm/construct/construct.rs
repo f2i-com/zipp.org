@@ -374,6 +374,7 @@ impl<'p> Vm<'p> {
     pub(crate) fn set_ctor_proto(&mut self, result: Value, over: Option<Value>) -> Value {
         if let Some(p) = over {
             if result.is_heap() {
+                self.heap.clear_leaf(result.heap_index());
                 self.proto_of.insert(result.heap_index(), p);
             }
         }
@@ -1801,10 +1802,12 @@ impl<'p> Vm<'p> {
             self.heap.replace(oidx, cloned);
             self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
             if let Some(m) = self.fn_props.remove(&tvi) {
+                self.heap.clear_leaf(oidx);
                 self.fn_props.insert(oidx, m);
                 self.heap.bump_version(tvi);
             }
             if let Some(p) = self.prototypes.remove(&tvi) {
+                self.heap.clear_leaf(oidx);
                 self.prototypes.insert(oidx, p);
                 self.prototypes_fresh.push(p);
             }
@@ -1815,6 +1818,7 @@ impl<'p> Vm<'p> {
                 self.fn_proto_readonly.insert(oidx);
             }
             if sub_proto.is_heap() {
+                self.heap.clear_leaf(oidx);
                 self.proto_of.insert(oidx, sub_proto);
             }
             return Ok(true);

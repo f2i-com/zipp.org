@@ -1476,6 +1476,7 @@ impl<'p> Vm<'p> {
         #[cfg(feature = "safe-sandbox")]
         let map = ObjMap::side_table_single(key.to_string(), val);
         let vals_ptr = map.vals_ptr_raw() as u64;
+        self.heap.clear_leaf(oi);
         self.fn_props.insert_fresh(oi, map);
         self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
         match key {
@@ -2212,6 +2213,7 @@ impl<'p> Vm<'p> {
                 self.fn_proto_override.insert(idx, val);
                 if val.is_heap() {
                     let p = val.heap_index();
+                    self.heap.clear_leaf(idx);
                     self.prototypes.insert(idx, p);
                     self.prototypes_fresh.push(p);
                 }
@@ -2255,6 +2257,7 @@ impl<'p> Vm<'p> {
                     "bind" => self.fn_props_has_bind = 1,
                     _ => {}
                 }
+                self.heap.clear_leaf(idx);
                 let added = self
                     .fn_props
                     .entry(idx)

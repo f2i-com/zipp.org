@@ -22,9 +22,51 @@ use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
 #[cfg(feature = "std")]
 use std::collections::VecDeque;
 
-use crate::bytesearch::ByteSearcher;
+use crate::bytesearch::{ByteBitmap, ByteSearcher};
 use crate::ir::Node;
 use crate::unicode;
+
+/// SIMD-accelerated first-byte prefilter used by `MultiLitDfa::find_first_start`
+/// whenever the DFA is at root state `0` and the number of distinct first bytes
+/// is at most 3 (`memchr` / `memchr2` / `memchr3`). Larger start sets occur so
+/// frequently in prose that the flat 2-load Aho-Corasick loop outperforms
+/// per-gap SIMD setup.
+#[derive(Debug, Clone)]
+enum StartFilter {
+    None,
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+}
+
+impl StartFilter {
+    fn from_literals(minimal: &[Vec<u8>], icase: bool) -> Self {
+        let mut bm = ByteBitmap::default();
+        for lit in minimal {
+            if let Some(&b) = lit.first() {
+                bm.set(b);
+                if icase && b.is_ascii_lowercase() {
+                    bm.set(b.to_ascii_uppercase());
+                }
+            }
+        }
+        match bm.count_bits() {
+            1 => {
+                let [a] = bm.as_array::<1>();
+                StartFilter::One(a)
+            }
+            2 => {
+                let [a, b] = bm.as_array::<2>();
+                StartFilter::Two(a, b)
+            }
+            3 => {
+                let [a, b, c] = bm.as_array::<3>();
+                StartFilter::Three(a, b, c)
+            }
+            _ => StartFilter::None,
+        }
+    }
+}
 
 /// Maximum alternation arms inspected before bailing out (keeps pathological
 /// 20,000-arm keyword lists from spending compile time building a DFA).
@@ -56,6 +98,8 @@ pub struct MultiLitDfa {
     num_classes: u16,
     /// Maximum length among all stored minimal prefixes.
     max_lit_len: u16,
+    /// Optional SIMD first-byte prefilter when in root state `0`.
+    start_filter: StartFilter,
 }
 
 impl MultiLitDfa {
@@ -286,6 +330,8 @@ impl MultiLitDfa {
             }
         }
 
+        let start_filter = StartFilter::from_literals(&minimal, icase);
+
         Some(Self {
             byte_to_class,
             next: next_flat.into_boxed_slice(),
@@ -294,7 +340,47 @@ impl MultiLitDfa {
             state_depth: state_depth.into_boxed_slice(),
             num_classes: nc_u16,
             max_lit_len: max_lit_len as u16,
+            start_filter,
         })
+    }
+
+    #[inline(always)]
+    fn scan_with_filter<F: Fn(&[u8]) -> Option<usize>>(
+        &self,
+        bytes: &[u8],
+        find_start: F,
+    ) -> Option<usize> {
+        let len = bytes.len();
+        let btc = &self.byte_to_class;
+        let next = &*self.next;
+        let accept_off = self.accept_offset as usize;
+        let mut state = 0usize;
+        let mut i = 0usize;
+        while i < len {
+            if state == 0 {
+                let rel = find_start(&bytes[i..])?;
+                i += rel;
+            }
+            #[cfg(not(feature = "prohibit-unsafe"))]
+            let cls = unsafe { *btc.get_unchecked(*bytes.get_unchecked(i) as usize) as usize };
+            #[cfg(feature = "prohibit-unsafe")]
+            let cls = btc[bytes[i] as usize] as usize;
+
+            #[cfg(not(feature = "prohibit-unsafe"))]
+            {
+                state = unsafe { *next.get_unchecked(state + cls) as usize };
+            }
+            #[cfg(feature = "prohibit-unsafe")]
+            {
+                state = next[state + cls] as usize;
+            }
+
+            if state >= accept_off {
+                return Some(self.finish_earliest(bytes, i, state));
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Scan `bytes` and return the exact leftmost byte offset where any stored
@@ -304,6 +390,21 @@ impl MultiLitDfa {
         let len = bytes.len();
         if len == 0 {
             return None;
+        }
+        match &self.start_filter {
+            StartFilter::One(b0) => {
+                let b0 = *b0;
+                return self.scan_with_filter(bytes, |s| memchr::memchr(b0, s));
+            }
+            StartFilter::Two(b0, b1) => {
+                let (b0, b1) = (*b0, *b1);
+                return self.scan_with_filter(bytes, |s| memchr::memchr2(b0, b1, s));
+            }
+            StartFilter::Three(b0, b1, b2) => {
+                let (b0, b1, b2) = (*b0, *b1, *b2);
+                return self.scan_with_filter(bytes, |s| memchr::memchr3(b0, b1, b2, s));
+            }
+            StartFilter::None => {}
         }
         let btc = &self.byte_to_class;
         let next = &*self.next;
@@ -633,6 +734,168 @@ pub(crate) fn extract_multi_lit_dfa(root: &Node, unicode_mode: bool) -> Option<M
     }
 
     MultiLitDfa::build(&arms, any_icase)
+}
+
+/// Expand a pure finite literal / alternation / concatenation IR node into the
+/// exact ordered list of ASCII byte strings it matches (leftmost-first order),
+/// bailing out if any unsupported node is encountered or expansion exceeds 32
+/// literals or 64 bytes per literal.
+#[cfg(all(not(feature = "bounded-backtracking"), not(feature = "compact-utf16")))]
+fn expand_exact_lits(
+    node: &Node,
+    unicode_mode: bool,
+    icase: bool,
+    out: &mut Vec<Vec<u8>>,
+) -> Option<()> {
+    const MAX_EXACT_LITS: usize = 32;
+    const MAX_LIT_LEN: usize = 64;
+    match node {
+        Node::Empty | Node::Goal => {
+            if out.len() >= MAX_EXACT_LITS {
+                return None;
+            }
+            out.push(Vec::new());
+            Some(())
+        }
+        Node::ByteSequence(bv) => {
+            if !bv.is_ascii() || bv.len() > MAX_LIT_LEN || out.len() >= MAX_EXACT_LITS {
+                return None;
+            }
+            out.push(bv.clone());
+            Some(())
+        }
+        Node::Char { .. } | Node::ByteSet(_) | Node::CharSet(_) => {
+            let (b, is_ic) = extract_single_ascii(node, unicode_mode)?;
+            if is_ic && !icase {
+                return None;
+            }
+            if !is_ic && icase && b.is_ascii_alphabetic() {
+                // Mixed case-sensitive letter inside an icase alternation (unlikely).
+                return None;
+            }
+            if out.len() >= MAX_EXACT_LITS {
+                return None;
+            }
+            out.push(vec![b]);
+            Some(())
+        }
+        Node::Alt(left, right) => {
+            expand_exact_lits(left, unicode_mode, icase, out)?;
+            expand_exact_lits(right, unicode_mode, icase, out)
+        }
+        Node::Cat(children) => {
+            let mut acc: Vec<Vec<u8>> = vec![Vec::new()];
+            for ch in children {
+                let mut part: Vec<Vec<u8>> = Vec::new();
+                expand_exact_lits(ch, unicode_mode, icase, &mut part)?;
+                if acc.len().saturating_mul(part.len()) > MAX_EXACT_LITS {
+                    return None;
+                }
+                let mut next = Vec::with_capacity(acc.len() * part.len());
+                for a in &acc {
+                    for p in &part {
+                        if a.len() + p.len() > MAX_LIT_LEN {
+                            return None;
+                        }
+                        let mut combined = Vec::with_capacity(a.len() + p.len());
+                        combined.extend_from_slice(a);
+                        combined.extend_from_slice(p);
+                        next.push(combined);
+                    }
+                }
+                acc = next;
+            }
+            if out.len() + acc.len() > MAX_EXACT_LITS {
+                return None;
+            }
+            out.extend(acc);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Detect a zero-capture exact ASCII literal alternation (optionally wrapped in
+/// leading and/or trailing `\b`, e.g. `/\b(?:error|warning|fatal|panic|timeout)\b/g`
+/// or `/(?:cache (?:hit|miss)|user (?:request|retry))/g`) and build an
+/// [`crate::insn::AsciiFast::MultiLit`] that executes directly in Aho-Corasick
+/// with zero `BacktrackExecutor` / `rxjit` calls.
+#[cfg(all(not(feature = "bounded-backtracking"), not(feature = "compact-utf16")))]
+pub(crate) fn extract_exact_multilit(
+    re: &crate::ir::Regex,
+    groups: u32,
+) -> Option<crate::insn::AsciiFast> {
+    if groups != 0 {
+        return None;
+    }
+    let unicode_mode = re.flags.unicode_mode();
+    let icase = re.flags.icase;
+    if icase && unicode_mode {
+        return None;
+    }
+    let mut word_start = false;
+    let mut word_end = false;
+    let core: Vec<&Node> = match &re.node {
+        Node::Cat(children) => {
+            let mut slice = children.as_slice();
+            while matches!(slice.last(), Some(Node::Goal | Node::Empty)) {
+                slice = &slice[..slice.len() - 1];
+            }
+            while matches!(slice.first(), Some(Node::Empty)) {
+                slice = &slice[1..];
+            }
+            if matches!(slice.first(), Some(Node::WordBoundary { invert: false, .. })) {
+                word_start = true;
+                slice = &slice[1..];
+            }
+            if matches!(slice.last(), Some(Node::WordBoundary { invert: false, .. })) {
+                word_end = true;
+                slice = &slice[..slice.len() - 1];
+            }
+            slice.iter().collect()
+        }
+        other => vec![other],
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let mut lits: Vec<Vec<u8>> = vec![Vec::new()];
+    for node in core {
+        let mut part = Vec::new();
+        expand_exact_lits(node, unicode_mode, icase, &mut part)?;
+        if lits.len().saturating_mul(part.len()) > 32 {
+            return None;
+        }
+        let mut next = Vec::with_capacity(lits.len() * part.len());
+        for a in &lits {
+            for p in &part {
+                if a.len() + p.len() > 64 {
+                    return None;
+                }
+                let mut combined = Vec::with_capacity(a.len() + p.len());
+                combined.extend_from_slice(a);
+                combined.extend_from_slice(p);
+                next.push(combined);
+            }
+        }
+        lits = next;
+    }
+    if lits.len() < 2 || lits.iter().any(|l| l.is_empty()) {
+        return None;
+    }
+    let dfa = MultiLitDfa::build(&lits, icase)?;
+    let boxed_lits: Box<[Box<[u8]>]> = lits
+        .into_iter()
+        .map(Vec::into_boxed_slice)
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    Some(crate::insn::AsciiFast::MultiLit {
+        dfa: Box::new(dfa),
+        lits: boxed_lits,
+        word_start,
+        word_end,
+        icase,
+    })
 }
 
 /// Iterative check for whether `node` unwraps directly to a `Node::Alt`.

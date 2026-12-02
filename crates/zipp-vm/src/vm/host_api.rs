@@ -195,6 +195,10 @@ pub(crate) const JIT_READY_CELLS_OFFSET: usize =
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_READY_CLOSURES_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
     + core::mem::offset_of!(crate::heap::Heap, ready_closures);
+/// The heap's ready plain functions (`Heap::ready_funcs`): `next` at +0, `end` at +8.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_READY_FUNCS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
+    + core::mem::offset_of!(crate::heap::Heap, ready_funcs);
 /// The heap's ready arrays (`Heap::ready_arrays`): `next` at +0, `end` at +8.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_READY_ARRAYS_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)
@@ -206,11 +210,13 @@ pub(crate) const JIT_OBJS_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>,
     + core::mem::offset_of!(crate::heap::HeapHot, objs_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const _: () = {
-    use crate::heap::{ReadyArrays, ReadyCells, ReadyClosures};
+    use crate::heap::{ReadyArrays, ReadyCells, ReadyClosures, ReadyFuncs};
     assert!(core::mem::offset_of!(ReadyCells, next) == 0);
     assert!(core::mem::offset_of!(ReadyCells, end) == 8);
     assert!(core::mem::offset_of!(ReadyClosures, next) == 0);
     assert!(core::mem::offset_of!(ReadyClosures, end) == 8);
+    assert!(core::mem::offset_of!(ReadyFuncs, next) == 0);
+    assert!(core::mem::offset_of!(ReadyFuncs, end) == 8);
     assert!(core::mem::offset_of!(ReadyArrays, next) == 0);
     assert!(core::mem::offset_of!(ReadyArrays, end) == 8);
 };
@@ -342,6 +348,18 @@ pub(crate) const JIT_FN_NAME_CELLS_NE_OFFSET: usize =
 pub(crate) const JIT_ACT_UPVALS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_tierc_activation)
         + core::mem::offset_of!(crate::vm::TiercActivationState, upvals_raw);
+/// VM-relative byte offsets into `Vm::exec_spans` for Tier O escape-free `re.exec()`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_EXEC_SPANS_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, exec_spans);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_EXEC_SPANS_VALID_OFF: usize =
+    core::mem::offset_of!(crate::vm::ExecSpansCache, valid);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const _: () = {
+    assert!(core::mem::offset_of!(crate::vm::ExecSpansCache, spans) == 0);
+    assert!(JIT_EXEC_SPANS_VALID_OFF == 84);
+};
 
 /// B189b: base of the whole Tier-C activation state (24 repr(C) bytes the
 /// emitted call lane saves, installs and restores as three qwords), plus the

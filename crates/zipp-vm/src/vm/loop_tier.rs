@@ -4953,6 +4953,7 @@ heavy!(
         let v = Value::heap(vm.heap.alloc(HeapObj::Func(cx.d())));
         let top = vm.frames.len() - 1;
         if let Some(sc) = vm.ensure_frame_eval_scope(top) {
+            vm.heap.clear_leaf(v.heap_index());
             vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, v.heap_index(), sc);
         }
         vm.realm_tag_new(v.heap_index());

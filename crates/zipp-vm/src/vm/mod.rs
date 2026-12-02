@@ -3308,6 +3308,12 @@ pub struct Vm<'p> {
     /// region exit first materializes it into its skipped global binding.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     regexp_scalar_exec_pending: Option<proxy_regexp::RegexpScalarExecPending>,
+    /// Allocation-free span cache for Tier O escape-free `re.exec(s)` results:
+    /// holds raw byte spans `(start, end)` for groups `0..=8` plus the subject
+    /// and regex handles so `.length`, `+m[k]`, `.index`, and `.groups` reads
+    /// avoid heap allocations, while cold bails materialize the exact Array.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) exec_spans: ExecSpansCache,
     /// RegExp legacy statics backing `RegExp.input`/`$_`/`lastMatch`/`$&`/
     /// `lastParen`/`$+`/`leftContext`/`$``/`rightContext`/`$'`/`$1`–`$9`, laid
     /// out as [input, lastMatch, lastParen, leftContext, rightContext, $1..$9]
@@ -5325,6 +5331,36 @@ mod function_literal_jit;
 mod gc;
 mod helpers_datetime;
 mod helpers_json;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[repr(C)]
+pub(crate) struct ExecSpansCache {
+    /// `[start_0, end_0, ..., start_8, end_8]` in bytes (`u32::MAX` = unmatched).
+    pub(crate) spans: [u32; 18],
+    pub(crate) ngroups: u32,
+    pub(crate) s_idx: u32,
+    pub(crate) re_idx: u32,
+    pub(crate) valid: u32,
+    pub(crate) has_named: u32,
+    pub(crate) _pad: u32,
+    pub(crate) subject: Value,
+    pub(crate) materialized: Value,
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+impl ExecSpansCache {
+    pub(crate) const EMPTY: Self = Self {
+        spans: [u32::MAX; 18],
+        ngroups: 0,
+        s_idx: 0,
+        re_idx: 0,
+        valid: 0,
+        has_named: 0,
+        _pad: 0,
+        subject: Value::UNDEFINED,
+        materialized: Value::UNDEFINED,
+    };
+}
+
 mod helpers_misc;
 pub(crate) mod helpers_num2;
 pub(crate) mod helpers_numeric;

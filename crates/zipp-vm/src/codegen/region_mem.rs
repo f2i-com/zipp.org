@@ -6985,6 +6985,7 @@ fn emit_cross3_invoke(
     let act = JIT_ACTIVATION_OFFSET as i32;
     let depth = JIT_CALL_DEPTH_OFFSET as i32;
     let c3 = iv.c3;
+    let d3_ret_done = ops.new_dynamic_label();
     dynasm!(ops
         // Stash the callee bits (the finish helper needs them; r10/rax die at
         // the enter call). Combine all five rare slow-path flag bytes into a
@@ -6995,6 +6996,79 @@ fn emit_cross3_invoke(
         ; cmp DWORD [rdi + depth], crate::vm::native_call_cap() as i32
         ; jae => fb
     );
+    if crate::codegen::opt::opt_d3_enabled()
+        && iv.direct_target.is_none()
+        && iv.argc <= 3
+        && !matches!(iv.this_src, Cross3This::ArrowMirror)
+    {
+        use crate::vm::host_api::{
+            JIT_D3_LAST_DEOPT_TAINTED_OFFSET, JIT_D3_TABLE_LEN_OFFSET, JIT_D3_TABLE_RAW_OFFSET,
+            JIT_D3_TAIL_BUDGET_OFFSET, JIT_D3_TAINTED_OFFSET,
+        };
+        let d3_skip = ops.new_dynamic_label();
+        let d3_missed = ops.new_dynamic_label();
+        let d3_no_taint = ops.new_dynamic_label();
+        // Fast D3 probe BEFORE loading `cross_table[fid]` or opening a windowed
+        // register frame. Preserves `r10d` (and `[rsp + c3 + 48]`) across both
+        // `d3_skip` and `d3_missed`.
+        dynasm!(ops
+            ; cmp DWORD [rdi + JIT_D3_TABLE_LEN_OFFSET as i32], iv.fid as i32
+            ; jbe => d3_skip
+            ; mov r11, [rdi + JIT_D3_TABLE_RAW_OFFSET as i32]
+            ; mov r11, [r11 + (iv.fid as i32) * 8]
+            ; test r11, r11
+            ; jz => d3_skip
+            ; mov ecx, r10d
+            ; and ecx, 255
+            ; cmp DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rcx * 4], r10d
+            ; je => d3_skip
+            ; and r11, -2
+            ; mov ecx, r10d
+        );
+        match iv.this_src {
+            Cross3This::Receiver(obj_reg) => {
+                dynasm!(ops ; mov rdx, [rbx + dreg(obj_reg)]);
+            }
+            Cross3This::Undefined | Cross3This::Bits(_) => {
+                dynasm!(ops ; mov rdx, QWORD Value::UNDEFINED.bits() as i64);
+            }
+            Cross3This::ArrowMirror => unreachable!(),
+        }
+        if iv.argc >= 1 {
+            dynasm!(ops ; mov r8, [rbx + dreg(iv.arg_base)]);
+        } else {
+            dynasm!(ops ; mov r8, QWORD Value::UNDEFINED.bits() as i64);
+        }
+        if iv.argc >= 2 {
+            dynasm!(ops ; mov r9, [rbx + dreg(iv.arg_base + 1)]);
+        } else {
+            dynasm!(ops ; mov r9, QWORD Value::UNDEFINED.bits() as i64);
+        }
+        if iv.argc >= 3 {
+            dynasm!(ops ; mov r10, [rbx + dreg(iv.arg_base + 2)]);
+        } else {
+            dynasm!(ops ; mov r10, QWORD Value::UNDEFINED.bits() as i64);
+        }
+        dynasm!(ops
+            ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
+            ; call r11
+            ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+            ; cmp rax, r10
+            ; je => d3_missed
+            ; mov [rbx + dreg(iv.dst)], rax
+            ; jmp => d3_ret_done
+            ; => d3_missed
+            ; mov rax, [rsp + c3 + 48]
+            ; mov r10d, eax
+            ; cmp BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
+            ; je => d3_no_taint
+            ; mov ecx, r10d
+            ; and ecx, 255
+            ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rcx * 4], r10d
+            ; => d3_no_taint
+            ; => d3_skip
+        );
+    }
     if iv.direct_target.is_some() {
         if !iv.no_globals {
             dynasm!(ops
@@ -7346,6 +7420,7 @@ fn emit_cross3_invoke(
             ; mov [rbx + dreg(iv.dst)], rax
         );
     }
+    dynasm!(ops ; => d3_ret_done);
     if refetch_pinned {
         emit_refetch_pinned(ops, heap.versions_base, Some(heap.ic_base));
     }

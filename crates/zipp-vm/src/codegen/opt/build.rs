@@ -220,6 +220,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) arith_fb: Option<&'a [u8]>,
     /// Statically proven plain closure plans (`CallableMakePlan::plain_closures`).
     pub(crate) plain_closures: &'a FxHashMap<usize, super::super::PlainClosurePlan>,
+    /// Statically proven plain capture-free function plans (`CallableMakePlan::plain_makefunc`).
+    pub(crate) plain_makefunc: &'a FxHashMap<usize, u32>,
     /// Helper addresses + compile-time `atoms` snapshot (`HeapHelpers::is_atom_bits`).
     pub(crate) heap: &'a super::super::HeapHelpers,
     /// Cross-call and class-read plans plus already-proven non-D3 functions,
@@ -276,6 +278,8 @@ pub(crate) enum CallLane {
         name: u32,
         is_call: bool,
         is_apply: bool,
+        is_last_index: bool,
+        is_groups: bool,
         str_char_code_at: bool,
         str_slot_ptr: u64,
         arr_slot_ptr: u64,
@@ -292,6 +296,25 @@ pub(crate) enum CallLane {
         val: u16,
         val_v: V,
         name: u32,
+        is_last_index: bool,
+    },
+}
+
+/// Execution mode for `Op::RegExpMethod` (`Exec`), refined by `hoist::optimize_regexp_exec`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegExpExecMode {
+    /// Ordinary `re.exec(s)` returning a real JS match Array or `null`.
+    Normal,
+    /// Escape-free boolean-only `re.exec(s)` (only nullness/truthiness observed):
+    /// returns `Value::TRUE` on match or `Value::NULL` on miss without allocating.
+    BoolOnly,
+    /// Escape-free span-cached `re.exec(s)`: stores capture spans in `Vm::exec_spans`
+    /// and returns `Value::TRUE` on match / `Value::NULL` on miss; consumers read spans
+    /// via `Op::RegExpSpan*` and cold bails materialize the real Array/groups on demand.
+    Spans {
+        req_len_mask: u16,
+        req_num_mask: u16,
+        allow_named: bool,
     },
 }
 
@@ -944,6 +967,7 @@ pub(crate) enum Op {
     /// `RegExpMethod`: direct helper lane then `jit_call_with_this_ic`.
     RegExpMethod {
         op: crate::bytecode::RegExpMethod,
+        exec_mode: RegExpExecMode,
         callee: u16,
         callee_v: V,
         this_v: u16,
@@ -953,6 +977,29 @@ pub(crate) enum Op {
         argc: u16,
         ip: u32,
         packed: u64,
+    },
+    /// Unary `+src` (`ToNumber`): inline Number pass-through, else pure
+    /// `jit_to_num_slow` (declining objects/Symbol/BigInt to plain bail).
+    ToNum { src: V, ip: u32 },
+    /// Zero-alloc `m[k].length` from `Vm::exec_spans` (`Rep::I32` or `Rep::Tagged`).
+    RegExpSpanLen { exec_v: V, k: u8 },
+    /// Zero-alloc `m.index` from `Vm::exec_spans` (`Rep::Tagged`).
+    RegExpSpanIndex { exec_v: V },
+    /// Zero-alloc `+m[k]` from `Vm::exec_spans` via `jit_exec_span_to_num` (`Rep::Tagged`).
+    RegExpSpanNum { exec_v: V, k: u8 },
+    /// Virtual `m.groups` token backed by `Vm::exec_spans` (`Rep::Tagged`).
+    RegExpSpanGroups { exec_v: V },
+    /// Zero-alloc `m.groups.<prop>.length` via `jit_exec_span_group_len`.
+    RegExpSpanGroupLen {
+        groups_v: V,
+        packed: u64,
+        by_shape: bool,
+    },
+    /// Zero-alloc `+m.groups.<prop>` via `jit_exec_span_group_num`.
+    RegExpSpanGroupNum {
+        groups_v: V,
+        packed: u64,
+        by_shape: bool,
     },
     /// `RegExpLitTest`: direct `jit_regexp_lit_test` then `jit_regexp_lit_test_ic`.
     RegExpLitTest {
@@ -1054,6 +1101,10 @@ impl Op {
                 | Op::ForInLive { .. }
                 | Op::RegExpLitProbe { .. }
                 | Op::RegExpMethod { .. }
+                | Op::ToNum { .. }
+                | Op::RegExpSpanNum { .. }
+                | Op::RegExpSpanGroupLen { .. }
+                | Op::RegExpSpanGroupNum { .. }
                 | Op::RegExpLitTest { .. }
                 | Op::IterProbe
                 | Op::IterToArray { .. }
@@ -1159,8 +1210,14 @@ impl Op {
                 | Op::CellSet { checked: true, .. }
                 | Op::MakeCell { .. }
                 | Op::MakeClosure { .. }
+                | Op::MakeFunc { .. }
                 | Op::HasProp { .. }
                 | Op::RegExpLitProbe { .. }
+                | Op::RegExpMethod { .. }
+                | Op::ToNum { .. }
+                | Op::RegExpSpanNum { .. }
+                | Op::RegExpSpanGroupLen { .. }
+                | Op::RegExpSpanGroupNum { .. }
                 | Op::IterToArray { .. }
                 | Op::ReturnFinally { .. }
         )
@@ -1328,7 +1385,14 @@ impl Op {
             | Op::GuardConstObj { obj: a, .. }
             | Op::GuardClass { obj: a, .. }
             | Op::IsClassPoly { obj: a, .. }
-            | Op::NewEmptyColl { callee: a, .. } => f(a),
+            | Op::NewEmptyColl { callee: a, .. }
+            | Op::ToNum { src: a, .. }
+            | Op::RegExpSpanLen { exec_v: a, .. }
+            | Op::RegExpSpanIndex { exec_v: a }
+            | Op::RegExpSpanNum { exec_v: a, .. }
+            | Op::RegExpSpanGroups { exec_v: a }
+            | Op::RegExpSpanGroupLen { groups_v: a, .. }
+            | Op::RegExpSpanGroupNum { groups_v: a, .. } => f(a),
             Op::CallOut {
                 lane: CallLane::SetProp { obj_v: a, val_v: b, .. },
                 ..
@@ -1554,7 +1618,14 @@ impl Op {
             | Op::GuardConstObj { obj: a, .. }
             | Op::GuardClass { obj: a, .. }
             | Op::IsClassPoly { obj: a, .. }
-            | Op::NewEmptyColl { callee: a, .. } => {
+            | Op::NewEmptyColl { callee: a, .. }
+            | Op::ToNum { src: a, .. }
+            | Op::RegExpSpanLen { exec_v: a, .. }
+            | Op::RegExpSpanIndex { exec_v: a }
+            | Op::RegExpSpanNum { exec_v: a, .. }
+            | Op::RegExpSpanGroups { exec_v: a }
+            | Op::RegExpSpanGroupLen { groups_v: a, .. }
+            | Op::RegExpSpanGroupNum { groups_v: a, .. } => {
                 *a = f(*a);
             }
             Op::CallOut {
@@ -1780,6 +1851,8 @@ pub(crate) struct Func {
     pub(crate) inlined_callees: Vec<u32>,
     /// Statically proven plain closure plans (`ReadyClosures`), keyed by `ip`.
     pub(crate) plain_closures: FxHashMap<u32, super::super::PlainClosurePlan>,
+    /// Statically proven plain function plans (`ReadyFuncs`), keyed by `ip`.
+    pub(crate) plain_makefunc: FxHashMap<u32, u32>,
     /// Function header metadata for D3 direct register-call emission and inline upvals.
     pub(crate) param_count: u16,
     pub(crate) upval_count: u16,
@@ -1987,6 +2060,19 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             (u, Some(value_dst))
         }
         Instr::NewArray { dst, arg_base, argc } if top => ((arg_base..arg_base + argc).collect(), Some(dst)),
+        Instr::ArrayCtor {
+            dst,
+            callee,
+            arg_base,
+            argc,
+            ..
+        } if top => {
+            let mut u: Vec<u16> = (arg_base..arg_base + argc).collect();
+            if let Some(c) = callee {
+                u.push(c);
+            }
+            (u, Some(dst))
+        }
         Instr::NewObject { dst, .. } | Instr::NewPlannedObject { dst, .. } if top => (vec![], Some(dst)),
         Instr::AppendDataProp { obj, val, .. } if top => (vec![obj, val], None),
         Instr::InitDataProp { obj, val, name } if top && name <= 0xFF_FFFF => (vec![obj, val], Some(obj)),
@@ -2024,6 +2110,7 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         Instr::StrConcatChain { dst, a: x, b: y } if top => (vec![x, y], Some(dst)),
         Instr::StrAppendInPlace { dst, a: x, b: y } if top => (vec![x, y], Some(dst)),
         Instr::ToStr { dst, a: x } if top => (vec![x], Some(dst)),
+        Instr::ToNum { dst, a: x } if top => (vec![x], Some(dst)),
         Instr::CheckCoercible { src } => (vec![src], None),
         Instr::TailCall {
             callee,
@@ -2373,6 +2460,7 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         | Instr::LoadClassValue { .. }
         | Instr::GetIndex { .. }
         | Instr::NewArray { .. }
+        | Instr::ArrayCtor { .. }
         | Instr::NewObject { .. }
         | Instr::NewPlannedObject { .. }
         | Instr::InitDataProp { .. }
@@ -2465,6 +2553,11 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         // A getter inlined returns its body's.
         Instr::GetProp { .. } => call,
         Instr::Move { src, .. } => reps[src as usize],
+        Instr::ToNum { a, .. } => match reps[a as usize] {
+            Rep::I32 => Rep::I32,
+            Rep::F64 => Rep::F64,
+            _ => Rep::Tagged,
+        },
         // Two i32s add and subtract as an i32 behind an overflow guard
         // (`AddI`); a site that overflowed before is given `F64` (`over`).
         Instr::Add { a, b, .. } | Instr::Sub { a, b, .. } if reps[a as usize] == Rep::I32 && reps[b as usize] == Rep::I32 => {
@@ -2976,6 +3069,7 @@ fn dst_of(i: &Instr) -> Option<u16> {
         | Instr::StrConcatChain { dst, .. }
         | Instr::StrAppendInPlace { dst, .. }
         | Instr::ToStr { dst, .. }
+        | Instr::ToNum { dst, .. }
         | Instr::GetProp { dst, .. }
         | Instr::Call { dst, .. }
         | Instr::CallMethod { dst, .. }
@@ -2997,6 +3091,7 @@ fn dst_of(i: &Instr) -> Option<u16> {
         | Instr::MathOp { dst, .. }
         | Instr::GetIndex { dst, .. }
         | Instr::NewArray { dst, .. }
+        | Instr::ArrayCtor { dst, .. }
         | Instr::NewObject { dst, .. }
         | Instr::NewPlannedObject { dst, .. }
         | Instr::InitDataProp { obj: dst, .. }
@@ -4186,6 +4281,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                 | Instr::IterNext { .. }
                 | Instr::NewObject { .. }
                 | Instr::NewArray { .. }
+                | Instr::ArrayCtor { .. }
                 | Instr::FinalizeObject { .. }
                 | Instr::MakeClosure { .. }
                 | Instr::MakeArrow { .. }
@@ -4549,6 +4645,11 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         .iter()
         .map(|(&ip, p)| (ip as u32, p.clone()))
         .collect();
+    let plain_makefunc = inputs
+        .plain_makefunc
+        .iter()
+        .map(|(&ip, &child)| (ip as u32, child))
+        .collect();
     let d3_proto_ok = !top.handlers
         && func_id < 0x0100_0000
         && !p.is_generator
@@ -4579,6 +4680,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         readonly_param,
         inlined_callees: b.inlined_callees,
         plain_closures,
+        plain_makefunc,
         param_count: p.param_count,
         upval_count: p.upvalues.len() as u16,
         upval_vals: p.upvalues_are_vals(),
@@ -4747,6 +4849,12 @@ fn translate(
                     None => {
                         let obj_v = defs[obj as usize];
                         let val_v = defs[val as usize];
+                        let is_last_index = f
+                            .p
+                            .string_constants
+                            .get(name as usize)
+                            .map(String::as_str)
+                            == Some("lastIndex");
                         b.push_out(
                             Op::CallOut {
                                 helper: helper(crate::vm::jit_set_prop_slow as *const ()),
@@ -4759,6 +4867,7 @@ fn translate(
                                     val,
                                     val_v,
                                     name,
+                                    is_last_index,
                                 },
                             },
                             Rep::Void,
@@ -5292,6 +5401,8 @@ fn translate(
                 let prop_name = f.p.string_constants.get(name as usize).map(String::as_str);
                 let is_call = prop_name == Some("call");
                 let is_apply = prop_name == Some("apply");
+                let is_last_index = prop_name == Some("lastIndex");
+                let is_groups = prop_name == Some("groups");
                 let str_char_code_at = prop_name == Some("charCodeAt");
                 let str_slot_ptr = prop_name
                     .filter(|_| !str_char_code_at && f.heap.str_proto_ver != u32::MAX)
@@ -5330,6 +5441,8 @@ fn translate(
                         name,
                         is_call,
                         is_apply,
+                        is_last_index,
+                        is_groups,
                         str_char_code_at,
                         str_slot_ptr,
                         arr_slot_ptr,
@@ -5421,10 +5534,19 @@ fn translate(
                 .filter(|_| !f.poly.is_some_and(|m| m.contains_key(&ip)))
             {
                 let o = b.tagged(defs[obj as usize]);
-                if (!f.is_top && b.has_shape_memo(o, shape))
-                    || (f.is_top
-                        && !f.generic(ip)
-                        && (f.multi_prop.get(ip).copied().unwrap_or(false) || b.has_shape_memo(o, shape)))
+                let is_regexp_groups = matches!(
+                    b.insts[o as usize].op,
+                    Op::CallOut {
+                        lane: CallLane::Prop { is_groups: true, .. },
+                        ..
+                    }
+                );
+                if !is_regexp_groups
+                    && ((!f.is_top && b.has_shape_memo(o, shape))
+                        || (f.is_top
+                            && !f.generic(ip)
+                            && (f.multi_prop.get(ip).copied().unwrap_or(false)
+                                || b.has_shape_memo(o, shape))))
                 {
                     let vals = b.shape_vals(o, shape, s);
                     b.emit(Op::LoadSlot { vals, slot }, Rep::Tagged)
@@ -6542,6 +6664,24 @@ fn translate(
                 Some(s),
             );
         }
+        Instr::ToNum { dst, a } => {
+            let v = defs[a as usize];
+            defs[dst as usize] = match b.insts[v as usize].rep {
+                Rep::I32 | Rep::F64 => v,
+                _ => {
+                    let src = b.tagged(v);
+                    let s = fs.id(b, defs);
+                    b.push_out(
+                        Op::ToNum {
+                            src,
+                            ip: ip as u32,
+                        },
+                        Rep::Tagged,
+                        Some(s),
+                    )
+                }
+            };
+        }
         Instr::StaticFn { dst, .. } => {
             let s = fs.id(b, defs);
             defs[dst as usize] = b.push_out(
@@ -6580,6 +6720,68 @@ fn translate(
             } else {
                 b.truthy(defs[arg_base as usize], fs, defs)
             };
+        }
+        Instr::GlobalFn {
+            dst,
+            op: crate::bytecode::GlobalFn::Number,
+            callee,
+            arg_base,
+            argc,
+        } if argc <= 1 && f.heap.number_fn_bits != 0 => {
+            let s = fs.id(b, defs);
+            let cv = b.tagged(defs[callee as usize]);
+            b.push_out(
+                Op::GuardBits {
+                    v: cv,
+                    bits: f.heap.number_fn_bits,
+                    ip: ip as u32,
+                    inlined: !f.is_top,
+                },
+                Rep::Void,
+                Some(s),
+            );
+            defs[dst as usize] = if argc == 0 {
+                b.konst(Op::ConstTagged(Value::int(0).bits()), Rep::Tagged)
+            } else {
+                let v = defs[arg_base as usize];
+                match b.insts[v as usize].rep {
+                    Rep::I32 | Rep::F64 => b.tagged(v),
+                    _ => {
+                        let src = b.tagged(v);
+                        b.push_out(
+                            Op::ToNum {
+                                src,
+                                ip: ip as u32,
+                            },
+                            Rep::Tagged,
+                            Some(s),
+                        )
+                    }
+                }
+            };
+        }
+        Instr::ArrayCtor {
+            dst,
+            callee,
+            arg_base,
+            argc,
+            is_construct,
+        } => {
+            let s = fs.id(b, defs);
+            let packed = (callee.unwrap_or(0xFFFF) as u64)
+                | ((arg_base as u64) << 16)
+                | ((is_construct as u64) << 32);
+            defs[dst as usize] = b.push_out(
+                Op::CallOut {
+                    helper: helper(crate::vm::jit_array_ctor_ic as *const ()),
+                    ip: ip as u32,
+                    packed,
+                    argc,
+                    lane: CallLane::None,
+                },
+                Rep::Tagged,
+                Some(s),
+            );
         }
         Instr::GlobalFn {
             dst,
@@ -6785,12 +6987,16 @@ fn translate(
             defs[dst as usize] = b.push_out(
                 Op::RegExpMethod {
                     op,
+                    exec_mode: RegExpExecMode::Normal,
                     callee,
                     callee_v: defs[callee as usize],
                     this_v,
                     this_ssa: defs[this_v as usize],
                     arg_base,
-                    arg0_v: (op == crate::bytecode::RegExpMethod::Test && argc == 1)
+                    arg0_v: (matches!(
+                        op,
+                        crate::bytecode::RegExpMethod::Test | crate::bytecode::RegExpMethod::Exec
+                    ) && argc == 1)
                         .then(|| defs[arg_base as usize]),
                     argc,
                     ip: ip as u32,

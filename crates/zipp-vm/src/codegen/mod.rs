@@ -2183,6 +2183,8 @@ pub struct HeapHelperAddrs {
     /// `Boolean(x)` whose captured callee is still that one is ToBoolean of
     /// `x`, which the emitted code does itself (`GlobalFn::Boolean`).
     pub boolean_fn_bits: u64,
+    /// Value bits of the boot `Number` global function (0 = unavailable).
+    pub number_fn_bits: u64,
     /// Boot bits of Map/Set/WeakMap/WeakSet methods (0 = unavailable),
     /// and the helpers a captured callee of one of them calls directly
     /// (`jit_coll_lookup_direct`, `jit_coll_mutate_direct`; see
@@ -2405,6 +2407,7 @@ impl HeapHelperAddrs {
             kind_proto_vers: self.kind_proto_vers,
             kind_proto_slot_ptrs: self.kind_proto_slot_ptrs,
             boolean_fn_bits: self.boolean_fn_bits,
+            number_fn_bits: self.number_fn_bits,
             coll_boot_bits: self.coll_boot_bits,
             coll_lookup_direct: self.coll_lookup_direct,
             coll_mutate_direct: self.coll_mutate_direct,

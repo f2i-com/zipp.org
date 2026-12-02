@@ -937,6 +937,7 @@ impl<'p> Vm<'p> {
         };
         #[cfg(feature = "instrument")]
         let reserved = self.private_fields_reserved(idx);
+        self.heap.clear_leaf(idx);
         let es = self.private_fields.entry(idx).or_insert_with(|| Vec::with_capacity(cap));
         if !es.iter().any(|e| e.0 == brand && e.1 == BRAND_ENTRY) {
             es.push((brand, BRAND_ENTRY, Value::UNDEFINED));
@@ -1306,6 +1307,7 @@ impl<'p> Vm<'p> {
             None
         };
         let m = if add {
+            self.heap.clear_leaf(inst.heap_index());
             self.private_fields.entry(inst.heap_index()).or_default()
         } else {
             match self.private_fields.get_mut(&inst.heap_index()) {

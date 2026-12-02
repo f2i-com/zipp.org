@@ -15,7 +15,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::build::{Block, CallLane, Cmp, FrameState, Func, Inst, Op, Rep, Term, B, V};
+use super::build::{Block, CallLane, Cmp, FrameState, Func, Inst, Op, PropSlow, RegExpExecMode, Rep, Term, B, V};
 use crate::value::Value;
 
 /// Run trivial-phi elimination, short-circuit threading, dominance-based GVN
@@ -2606,6 +2606,660 @@ fn fold_branch_bool_uses(f: &mut Func) {
                 for (_, u) in &mut f.states[sidx].regs {
                     *u = map_val(*u);
                 }
+            }
+        }
+    }
+}
+
+/// Escape-free `RegExp.prototype.exec` specialization:
+/// - **Level 1 (`BoolOnly`)**: when an `exec` result is only tested for nullness/truthiness
+///   and never appears in a `FrameState` or `Phi`, pass `op = 2` to `jit_regexp_call_direct`
+///   to avoid allocating the match Array and capture strings.
+/// - **Level 2 (`Spans`)**: when an `exec` result does not escape and all non-nullness uses
+///   are `m.index`, `m[k].length`, `+m[k]` (`0 <= k <= 8`), or `m.groups.<prop>.length` /
+///   `+m.groups.<prop>` with no interfering ops along any CFG path between `exec` and any
+///   live observation point (use or `FrameState`), route `exec` through `jit_regexp_exec_spans`
+///   and rewrite the consumers to zero-alloc `Op::RegExpSpan*` ops.
+pub(crate) fn optimize_regexp_exec(
+    f: &mut Func,
+    proto: &crate::bytecode::FuncProto,
+    generic: Option<&FxHashSet<u32>>,
+) {
+    use crate::bytecode::RegExpMethod as R;
+    if f.blocks.is_empty() || f.insts.len() < 2 {
+        return;
+    }
+    let has_exec = f.blocks.iter().any(|b| {
+        b.insts.iter().any(|&v| {
+            matches!(
+                f.insts[v as usize].op,
+                Op::RegExpMethod {
+                    op: R::Exec,
+                    exec_mode: RegExpExecMode::Normal,
+                    ..
+                }
+            )
+        })
+    });
+    if !has_exec {
+        return;
+    }
+    simplify_phis(f);
+    let is_generic = |ip: u32| generic.is_some_and(|g| g.contains(&ip));
+    let all_generic = is_generic(super::build::ALL_SITES);
+
+    let candidates: Vec<V> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter().copied())
+        .filter(|&v| {
+            matches!(
+                f.insts[v as usize].op,
+                Op::RegExpMethod {
+                    op: R::Exec,
+                    exec_mode: RegExpExecMode::Normal,
+                    ..
+                }
+            )
+        })
+        .collect();
+
+    #[inline]
+    fn is_nullish_use(op: &Op, target: V) -> bool {
+        match op {
+            Op::StrictEqBits(_, u, bits) => {
+                *u == target && (*bits == Value::NULL.bits() || *bits == Value::UNDEFINED.bits())
+            }
+            Op::IsNullish { a, .. } => *a == target,
+            Op::TaggedTruthy(u) => *u == target,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn is_mutating_between(op: &Op) -> bool {
+        op.may_reshape()
+            || matches!(
+                op,
+                Op::StoreGlobal(..)
+                    | Op::UpvalSet(..)
+                    | Op::CellSet { .. }
+                    | Op::StoreSlot { .. }
+                    | Op::CalleeUpvalSet { .. }
+                    | Op::Handler { .. }
+                    | Op::EndFinally { .. }
+                    | Op::IterCloseFin { .. }
+                    | Op::JumpFinally { .. }
+                    | Op::Throw { .. }
+                    | Op::ReturnFinally { .. }
+                    | Op::RegExpMethod { .. }
+                    | Op::RegExpLitTest { .. }
+                    | Op::RegExpLitProbe { .. }
+            )
+    }
+
+    #[inline]
+    fn is_interfering(op: &Op, exec_this: V) -> bool {
+        // Reading `.lastIndex` on the exact RegExp receiver of `exec` is a
+        // non-configurable own data slot (never runs user JS, never allocates,
+        // never mutates `vm.exec_spans`).
+        if matches!(
+            op,
+            Op::CallOut {
+                lane: CallLane::Prop {
+                    obj_v,
+                    is_last_index: true,
+                    ..
+                },
+                ..
+            } if *obj_v == exec_this
+        ) {
+            return false;
+        }
+        op.may_reshape()
+            || matches!(
+                op,
+                Op::CallOut { .. }
+                    | Op::RegExpMethod { .. }
+                    | Op::RegExpLitTest { .. }
+                    | Op::RegExpLitProbe { .. }
+                    | Op::CellSet { checked: true, .. }
+                    | Op::AllocOut { .. }
+                    | Op::NewArrayLit { .. }
+                    | Op::NewEmptyColl { .. }
+                    | Op::NewObject { .. }
+                    | Op::NewPlannedObject { .. }
+                    | Op::NewLane { .. }
+                    | Op::NewClass { .. }
+                    | Op::Literal { .. }
+                    | Op::MakeCell { .. }
+                    | Op::MakeClosure { .. }
+                    | Op::MakeFunc { .. }
+                    | Op::ConcatChain { .. }
+                    | Op::AddT(..)
+                    | Op::StrAppend(..)
+                    | Op::TypeOf(..)
+                    | Op::ForInKeys { .. }
+                    | Op::ForInLive { .. }
+                    | Op::IterStep { .. }
+                    | Op::IterToArray { .. }
+                    | Op::ObjectKeys { .. }
+            )
+    }
+
+    enum SpanRewrite {
+        CapLen { dst: V, k: u8, new_fs: u32 },
+        CapNum { dst: V, k: u8, new_fs: u32 },
+        GroupLen { dst: V, groups_v: V, packed: u64, by_shape: bool, new_fs: u32 },
+        GroupNum { dst: V, groups_v: V, packed: u64, by_shape: bool, new_fs: u32 },
+    }
+
+    let mut any_spans = false;
+
+    for ev in candidates {
+        let (argc, arg0_v, callee_v, this_ssa, ev_ip) = match f.insts[ev as usize].op {
+            Op::RegExpMethod {
+                op: R::Exec,
+                exec_mode: RegExpExecMode::Normal,
+                argc,
+                arg0_v,
+                callee_v,
+                this_ssa,
+                ip,
+                ..
+            } => (argc, arg0_v, callee_v, this_ssa, ip),
+            _ => continue,
+        };
+
+        let nv = f.insts.len();
+        let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; nv];
+        let mut inst_uses: Vec<Vec<V>> = vec![Vec::new(); nv];
+        let mut in_phi = vec![false; nv];
+        let mut in_bad_term = vec![false; nv];
+        let mut in_branch_term = vec![false; nv];
+        let mut in_entry_state = vec![false; nv];
+        let mut fs_users: Vec<Vec<V>> = vec![Vec::new(); nv];
+
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            for (pos, &v) in blk.insts.iter().enumerate() {
+                def_loc[v as usize] = Some((bi, pos));
+                let inst = &f.insts[v as usize];
+                match &inst.op {
+                    Op::Phi(ins) => {
+                        for &u in ins {
+                            in_phi[u as usize] = true;
+                        }
+                    }
+                    op => {
+                        op.for_each_operand(|u| {
+                            let list = &mut inst_uses[u as usize];
+                            if list.last() != Some(&v) {
+                                list.push(v);
+                            }
+                        });
+                    }
+                }
+                if let Some(sid) = inst.fs {
+                    for &(_, u) in &f.states[sid as usize].regs {
+                        let list = &mut fs_users[u as usize];
+                        if list.last() != Some(&v) {
+                            list.push(v);
+                        }
+                    }
+                }
+            }
+            match blk.term {
+                Term::Branch { cond, .. } => {
+                    in_branch_term[cond as usize] = true;
+                }
+                Term::Switch { val, .. } | Term::Return(val) => {
+                    in_bad_term[val as usize] = true;
+                }
+                Term::Jump(_) | Term::Exit => {}
+            }
+            if let Some((_, regs)) = &blk.entry_state {
+                for &(_, u) in regs {
+                    in_entry_state[u as usize] = true;
+                }
+            }
+        }
+
+        if def_loc[ev as usize].is_none()
+            || in_phi[ev as usize]
+            || in_bad_term[ev as usize]
+            || in_entry_state[ev as usize]
+        {
+            continue;
+        }
+
+        let bool_only_ok = fs_users[ev as usize].is_empty()
+            && inst_uses[ev as usize]
+                .iter()
+                .all(|&u| is_nullish_use(&f.insts[u as usize].op, ev));
+
+        // Try Level 2 (`Spans`) first: zero window spills + direct ASCII fast path.
+        // If `Spans` is ineligible (e.g. generic site after non-ASCII deopt, argc != 1,
+        // or interfering ops), fall back to Level 1 (`BoolOnly`) when eligible.
+        let try_bool_only = |f: &mut Func| {
+            if bool_only_ok {
+                if let Op::RegExpMethod { exec_mode, .. } = &mut f.insts[ev as usize].op {
+                    *exec_mode = RegExpExecMode::BoolOnly;
+                }
+            }
+        };
+
+        if all_generic || is_generic(ev_ip) || argc != 1 {
+            try_bool_only(f);
+            continue;
+        }
+        let Some(a0) = arg0_v else {
+            try_bool_only(f);
+            continue;
+        };
+        if f.insts[this_ssa as usize].rep != Rep::Tagged
+            || f.insts[callee_v as usize].rep != Rep::Tagged
+            || f.insts[a0 as usize].rep != Rep::Tagged
+        {
+            try_bool_only(f);
+            continue;
+        }
+
+        let mut index_uses: Vec<V> = Vec::new();
+        let mut groups_uses: Vec<V> = Vec::new();
+        let mut cap_uses: Vec<(V, u8)> = Vec::new();
+        let mut ok = true;
+
+        for &u in &inst_uses[ev as usize] {
+            let op = &f.insts[u as usize].op;
+            if is_nullish_use(op, ev) {
+                continue;
+            }
+            match *op {
+                Op::CallOut {
+                    ip: prop_ip,
+                    lane:
+                        CallLane::Prop {
+                            obj_v,
+                            name,
+                            is_groups,
+                            ..
+                        },
+                    ..
+                } if obj_v == ev && !is_generic(prop_ip) => {
+                    if is_groups {
+                        groups_uses.push(u);
+                    } else if proto
+                        .string_constants
+                        .get(name as usize)
+                        .map(String::as_str)
+                        == Some("index")
+                    {
+                        index_uses.push(u);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Op::GetIndex {
+                    obj,
+                    key,
+                    ip: gi_ip,
+                    inlined: false,
+                    ..
+                } if obj == ev && !is_generic(gi_ip) => {
+                    let k = match f.insts[key as usize].op {
+                        Op::ConstI32(n) if (0..=8).contains(&n) => Some(n as u8),
+                        Op::ConstTagged(bits) if Value::from_bits(bits).is_int() => {
+                            let n = Value::from_bits(bits).as_int();
+                            (0..=8).contains(&n).then_some(n as u8)
+                        }
+                        _ => None,
+                    };
+                    if let Some(k) = k {
+                        cap_uses.push((u, k));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        let mut rewrites: Vec<SpanRewrite> = Vec::new();
+        let mut deleted: FxHashSet<V> = FxHashSet::default();
+        let mut replaced_consumers: FxHashSet<V> = FxHashSet::default();
+        let mut req_len_mask: u16 = 0;
+        let mut req_num_mask: u16 = 0;
+        let mut allow_named = false;
+
+        // Validate intermediate value `mid_v` (`m[k]` or `g.prop`) whose consumers must all
+        // be `Op::Length` or `Op::ToNum` in the same block with no mutating ops in between
+        // and no external FrameState uses.
+        let check_mid = |mid_v: V| -> Option<(u32, Vec<(V, bool)>)> {
+            let mid_fs = f.insts[mid_v as usize].fs?;
+            let (mblk, mpos) = def_loc[mid_v as usize]?;
+            if in_phi[mid_v as usize]
+                || in_bad_term[mid_v as usize]
+                || in_branch_term[mid_v as usize]
+                || in_entry_state[mid_v as usize]
+            {
+                return None;
+            }
+            let uses = &inst_uses[mid_v as usize];
+            if uses.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(uses.len());
+            for &cu in uses {
+                let (cblk, cpos) = def_loc[cu as usize]?;
+                if cblk != mblk || cpos <= mpos {
+                    return None;
+                }
+                for &between in &f.blocks[mblk].insts[mpos + 1..cpos] {
+                    if is_mutating_between(&f.insts[between as usize].op) {
+                        return None;
+                    }
+                }
+                match f.insts[cu as usize].op {
+                    Op::Length { obj, .. } if obj == mid_v => out.push((cu, true)),
+                    Op::ToNum { src, .. } if src == mid_v => out.push((cu, false)),
+                    _ => return None,
+                }
+            }
+            // Ensure `mid_v` only appears in FrameStates of its own `Length`/`ToNum` consumers
+            // (and never in any other live instruction's FrameState).
+            for &fsu in &fs_users[mid_v as usize] {
+                if !out.iter().any(|&(cu, _)| cu == fsu) {
+                    return None;
+                }
+            }
+            Some((mid_fs, out))
+        };
+
+        for &(cap_v, k) in &cap_uses {
+            let Some((cap_fs, consumers)) = check_mid(cap_v) else {
+                ok = false;
+                break;
+            };
+            deleted.insert(cap_v);
+            for (cu, is_len) in consumers {
+                replaced_consumers.insert(cu);
+                if is_len {
+                    req_len_mask |= 1u16 << k;
+                    rewrites.push(SpanRewrite::CapLen {
+                        dst: cu,
+                        k,
+                        new_fs: cap_fs,
+                    });
+                } else {
+                    req_num_mask |= 1u16 << k;
+                    rewrites.push(SpanRewrite::CapNum {
+                        dst: cu,
+                        k,
+                        new_fs: cap_fs,
+                    });
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        for &g_v in &groups_uses {
+            if f.insts[g_v as usize].fs.is_none()
+                || in_phi[g_v as usize]
+                || in_bad_term[g_v as usize]
+                || in_entry_state[g_v as usize]
+            {
+                ok = false;
+                break;
+            }
+            allow_named = true;
+            for &gu in &inst_uses[g_v as usize] {
+                let op = &f.insts[gu as usize].op;
+                if is_nullish_use(op, g_v) {
+                    continue;
+                }
+                let prop_info = match *op {
+                    Op::GetPropShape {
+                        obj,
+                        shape,
+                        slot,
+                        slow: PropSlow::Top { ip: gp_ip, .. },
+                    } if obj == g_v && !is_generic(gp_ip) => {
+                        Some((((shape as u64) << 32) | (slot as u64), true))
+                    }
+                    Op::CallOut {
+                        ip: gp_ip,
+                        lane: CallLane::Prop { obj_v, name, .. },
+                        ..
+                    } if obj_v == g_v && !is_generic(gp_ip) => {
+                        Some((((f.func_id as u64) << 32) | (name as u64), false))
+                    }
+                    _ => None,
+                };
+                let Some((packed, by_shape)) = prop_info else {
+                    ok = false;
+                    break;
+                };
+                let Some((p_fs, consumers)) = check_mid(gu) else {
+                    ok = false;
+                    break;
+                };
+                deleted.insert(gu);
+                for (pu, is_len) in consumers {
+                    replaced_consumers.insert(pu);
+                    if is_len {
+                        rewrites.push(SpanRewrite::GroupLen {
+                            dst: pu,
+                            groups_v: g_v,
+                            packed,
+                            by_shape,
+                            new_fs: p_fs,
+                        });
+                    } else {
+                        rewrites.push(SpanRewrite::GroupNum {
+                            dst: pu,
+                            groups_v: g_v,
+                            packed,
+                            by_shape,
+                            new_fs: p_fs,
+                        });
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        // Non-interference check via backward CFG walk from every observation point of
+        // `ev` and any `g_v` back to `ev`'s definition.
+        let mut own_ops: FxHashSet<V> = FxHashSet::default();
+        own_ops.insert(ev);
+        own_ops.extend(index_uses.iter().copied());
+        own_ops.extend(groups_uses.iter().copied());
+        own_ops.extend(deleted.iter().copied());
+        own_ops.extend(replaced_consumers.iter().copied());
+
+        let mut watch_vals: Vec<V> = Vec::with_capacity(1 + groups_uses.len());
+        watch_vals.push(ev);
+        watch_vals.extend(groups_uses.iter().copied());
+
+        let mut obs: Vec<(usize, usize)> = Vec::new();
+        for &w in &watch_vals {
+            for &u in &inst_uses[w as usize] {
+                if let Some(loc) = def_loc[u as usize] {
+                    obs.push(loc);
+                }
+            }
+            for &u in &fs_users[w as usize] {
+                if !deleted.contains(&u) {
+                    if let Some(loc) = def_loc[u as usize] {
+                        obs.push(loc);
+                    }
+                }
+            }
+        }
+        for &cu in &replaced_consumers {
+            if let Some(loc) = def_loc[cu as usize] {
+                obs.push(loc);
+            }
+        }
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if let Term::Branch { cond, .. } = blk.term {
+                if watch_vals.contains(&cond) {
+                    obs.push((bi, blk.insts.len()));
+                }
+            }
+        }
+
+        let mut visited_full = vec![false; f.blocks.len()];
+        let mut work: Vec<usize> = Vec::new();
+        'interf: for (bi, pos) in obs {
+            let mut hit_ev = false;
+            for &iv in f.blocks[bi].insts[..pos].iter().rev() {
+                if iv == ev {
+                    hit_ev = true;
+                    break;
+                }
+                if !own_ops.contains(&iv) && is_interfering(&f.insts[iv as usize].op, this_ssa) {
+                    ok = false;
+                    break 'interf;
+                }
+            }
+            if hit_ev {
+                continue;
+            }
+            if f.blocks[bi].preds.is_empty() {
+                ok = false;
+                break 'interf;
+            }
+            for &p in &f.blocks[bi].preds {
+                let pi = p as usize;
+                if !visited_full[pi] {
+                    visited_full[pi] = true;
+                    work.push(pi);
+                }
+            }
+            while let Some(pi) = work.pop() {
+                let mut hit_in_p = false;
+                for &iv in f.blocks[pi].insts.iter().rev() {
+                    if iv == ev {
+                        hit_in_p = true;
+                        break;
+                    }
+                    if !own_ops.contains(&iv) && is_interfering(&f.insts[iv as usize].op, this_ssa)
+                    {
+                        ok = false;
+                        break 'interf;
+                    }
+                }
+                if hit_in_p {
+                    continue;
+                }
+                if f.blocks[pi].preds.is_empty() {
+                    ok = false;
+                    break 'interf;
+                }
+                for &pp in &f.blocks[pi].preds {
+                    let ppi = pp as usize;
+                    if !visited_full[ppi] {
+                        visited_full[ppi] = true;
+                        work.push(ppi);
+                    }
+                }
+            }
+        }
+        if !ok {
+            try_bool_only(f);
+            continue;
+        }
+
+        // Commit rewrite.
+        if let Op::RegExpMethod { exec_mode, .. } = &mut f.insts[ev as usize].op {
+            *exec_mode = RegExpExecMode::Spans {
+                req_len_mask,
+                req_num_mask,
+                allow_named,
+            };
+        }
+        for u in index_uses {
+            f.insts[u as usize].op = Op::RegExpSpanIndex { exec_v: ev };
+        }
+        for g_v in groups_uses {
+            f.insts[g_v as usize].op = Op::RegExpSpanGroups { exec_v: ev };
+        }
+        for rw in rewrites {
+            match rw {
+                SpanRewrite::CapLen { dst, k, new_fs } => {
+                    f.insts[dst as usize].op = Op::RegExpSpanLen { exec_v: ev, k };
+                    f.insts[dst as usize].fs = Some(new_fs);
+                }
+                SpanRewrite::CapNum { dst, k, new_fs } => {
+                    f.insts[dst as usize].op = Op::RegExpSpanNum { exec_v: ev, k };
+                    f.insts[dst as usize].fs = Some(new_fs);
+                }
+                SpanRewrite::GroupLen {
+                    dst,
+                    groups_v,
+                    packed,
+                    by_shape,
+                    new_fs,
+                } => {
+                    f.insts[dst as usize].op = Op::RegExpSpanGroupLen {
+                        groups_v,
+                        packed,
+                        by_shape,
+                    };
+                    f.insts[dst as usize].fs = Some(new_fs);
+                }
+                SpanRewrite::GroupNum {
+                    dst,
+                    groups_v,
+                    packed,
+                    by_shape,
+                    new_fs,
+                } => {
+                    f.insts[dst as usize].op = Op::RegExpSpanGroupNum {
+                        groups_v,
+                        packed,
+                        by_shape,
+                    };
+                    f.insts[dst as usize].fs = Some(new_fs);
+                }
+            }
+        }
+        if !deleted.is_empty() {
+            for blk in &mut f.blocks {
+                blk.insts.retain(|v| !deleted.contains(v));
+            }
+        }
+        any_spans = true;
+    }
+
+    if any_spans {
+        let mut fs_live = vec![false; f.states.len()];
+        for blk in &f.blocks {
+            for &v in &blk.insts {
+                if let Some(sid) = f.insts[v as usize].fs {
+                    fs_live[sid as usize] = true;
+                }
+            }
+        }
+        for (sid, st) in f.states.iter_mut().enumerate() {
+            if !fs_live[sid] {
+                st.regs.clear();
             }
         }
     }

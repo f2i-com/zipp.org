@@ -405,11 +405,15 @@ impl<'p> Vm<'p> {
         }
         if !matches!(
             self.heap.get(re),
-            HeapObj::RegExp(re) if re.flags.contains('g')
+            HeapObj::RegExp(re) if (re.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0
         ) {
             return None;
         }
-        Some(self.call_native(native::REGEXP_SYM_MATCHALL, arg0, &[recv]))
+        if self.realm_global_objs.is_empty() {
+            Some(self.native_regexp_sym_matchall(arg0, recv))
+        } else {
+            Some(self.call_native(native::REGEXP_SYM_MATCHALL, arg0, &[recv]))
+        }
     }
 
     /// Pristine `String.prototype.{match,replace,split,search}(re, ...)` shortcut:

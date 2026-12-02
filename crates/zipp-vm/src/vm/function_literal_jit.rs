@@ -99,8 +99,9 @@ pub(crate) extern "win64" fn jit_make_func(vm: *mut core::ffi::c_void, packed_fi
         vm.maybe_gc();
         // B257: the mirror (`{DICT, fid, 0}`) is settled directly; the heap
         // falls back to the re-reading `alloc` when the thin fold is off.
-        let idx = vm.heap.alloc_func_settled(plan.child);
+        let idx = vm.heap.alloc_func_ready(plan.child);
         if let Some(scope) = plan.eval_scope {
+            vm.heap.clear_leaf(idx);
             vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, scope);
         }
         if plan.realm != 0 {
@@ -141,7 +142,7 @@ pub(crate) extern "win64" fn jit_make_func_plain(vm: *mut core::ffi::c_void, chi
         // Every live Value is in the native frame's window or an explicit
         // root; the child id is immutable bytecode metadata.
         vm.maybe_gc();
-        let idx = vm.heap.alloc_func_settled(child);
+        let idx = vm.heap.alloc_func_ready(child);
         vm.heap.note_makefunc_plain();
         Value::heap(idx).bits()
     })
@@ -217,6 +218,7 @@ mod tests {
         let scope = vm
             .heap
             .alloc(HeapObj::EvalScope(std::collections::HashMap::new()));
+        vm.heap.clear_leaf(active);
         vm.closure_eval_scope.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, active, scope);
         vm.obj_realm.insert(&mut vm.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, active, 7);
         vm.jit_tierc_activation = TiercActivationState::new(true, true, NO_CLOSURE, active, 0);

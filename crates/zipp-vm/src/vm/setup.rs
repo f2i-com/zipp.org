@@ -164,6 +164,7 @@ impl<'p> Vm<'p> {
             map.mark_class_proto();
         }
         let p = self.setup_object(map);
+        self.heap.clear_leaf(idx);
         self.prototypes.insert(idx, p);
         self.prototypes_fresh.push(p);
         if is_class {
@@ -395,6 +396,7 @@ impl<'p> Vm<'p> {
 
     #[inline(never)]
     fn setup_link_proto(&mut self, obj: u32, proto: u32) {
+        self.heap.clear_leaf(obj);
         self.proto_of.insert(obj, Value::heap(proto));
     }
 
@@ -919,6 +921,7 @@ impl<'p> Vm<'p> {
             .filter(|f| f.is_heap())
         {
             let nv = self.setup_str("[Symbol.asyncIterator]");
+            self.heap.clear_leaf(f.heap_index());
             self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
             self.fn_props
                 .entry(f.heap_index())

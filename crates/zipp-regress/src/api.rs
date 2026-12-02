@@ -954,6 +954,7 @@ impl Regex {
                 return af.find_first(bytes, start, sticky);
             }
         }
+        #[allow(unused_mut)]
         let mut search_start = start;
         if sticky {
             if !self.cr.start_pred.matches_at(bytes, start) {
@@ -978,6 +979,47 @@ impl Regex {
                 *dst = src;
             }
             return Some(m.range);
+        }
+
+        #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+        if let Some(plan) = self.cr.suffix_start.as_ref() {
+            if crate::rxjit::session_enabled() && !crate::classicalbacktrack::rxstats::enabled() {
+                if let Some(code) = self.cr.rxjit.acquire_if_compiled() {
+                    let dst = &mut caps[..ngroups];
+                    let res = crate::rxjit::with_session(code, bytes, |sess| {
+                        let mut cur = start;
+                        loop {
+                            match plan.next_candidate(bytes, cur) {
+                                crate::suffix_start::ByteSuffixSearch::Found {
+                                    candidate,
+                                    fail_resume,
+                                } => match sess.attempt(candidate, |g, s, e| {
+                                    dst[g] = (s != u64::MAX && e != u64::MAX)
+                                        .then_some(s as usize..e as usize);
+                                }) {
+                                    crate::rxjit::Outcome::Match { end, .. } => {
+                                        return Ok(Some(candidate..end));
+                                    }
+                                    crate::rxjit::Outcome::NoMatch { .. } => {
+                                        cur = fail_resume;
+                                    }
+                                    crate::rxjit::Outcome::Bail => return Err(candidate),
+                                },
+                                crate::suffix_start::ByteSuffixSearch::Exhausted => {
+                                    return Ok(None);
+                                }
+                                crate::suffix_start::ByteSuffixSearch::Fallback => {
+                                    return Err(cur);
+                                }
+                            }
+                        }
+                    });
+                    match res {
+                        Ok(found) => return found,
+                        Err(cand) => search_start = cand,
+                    }
+                }
+            }
         }
 
         match &self.cr.start_pred {
@@ -1068,53 +1110,6 @@ impl Regex {
                     }
                 }
             }
-            StartPredicate::ByteSeq(finder) if self.cr.suffix_start.is_none() => {
-                let rel = finder.find(&bytes[start..])?;
-                search_start = start + rel;
-                #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
-                if crate::rxjit::session_enabled()
-                    && !crate::classicalbacktrack::rxstats::enabled()
-                {
-                    if let Some(code) = self.cr.rxjit.acquire(&self.cr) {
-                        let dst = &mut caps[..ngroups];
-                        let res = crate::rxjit::with_session(code, bytes, |sess| {
-                            let mut cur = search_start;
-                            loop {
-                                match sess.attempt(cur, |g, s, e| {
-                                    dst[g] = (s != u64::MAX && e != u64::MAX)
-                                        .then_some(s as usize..e as usize);
-                                }) {
-                                    crate::rxjit::Outcome::Match { end, .. } => {
-                                        return Ok(Some(cur..end));
-                                    }
-                                    crate::rxjit::Outcome::NoMatch { skip_hint } => {
-                                        let next_min = cur + 1;
-                                        let next = if skip_hint != u64::MAX
-                                            && (skip_hint as usize) > next_min
-                                        {
-                                            skip_hint as usize
-                                        } else {
-                                            next_min
-                                        };
-                                        if next > bytes.len() {
-                                            return Ok(None);
-                                        }
-                                        let Some(r2) = finder.find(&bytes[next..]) else {
-                                            return Ok(None);
-                                        };
-                                        cur = next + r2;
-                                    }
-                                    crate::rxjit::Outcome::Bail => return Err(cur),
-                                }
-                            }
-                        });
-                        match res {
-                            Ok(found) => return found,
-                            Err(cand) => search_start = cand,
-                        }
-                    }
-                }
-            }
             pred if self.cr.suffix_start.is_none() => {
                 #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
                 if crate::rxjit::session_enabled()
@@ -1188,45 +1183,107 @@ impl Regex {
         Some(m.range)
     }
 
-    /// Zero-allocation multi-match ASCII scanner (`global == true` visits all
-    /// non-overlapping matches; `global == false` visits at most the first)
-    /// reusing ONE `rxjit::with_session` across all matches in `text`.
-    /// Stops early if `on_match` returns `false`.
+    /// Zero-allocation multi-match ASCII scanner starting at byte offset `start`,
+    /// emitting at most `cap` matches while reusing ONE `rxjit::with_session` across
+    /// all matches in `text`. Returns `true` if the subject was exhausted (no more
+    /// matches remain), or `false` if stopped by `cap` or `on_match` returning `false`.
     #[cfg(not(feature = "bounded-backtracking"))]
-    pub fn for_each_ascii_caps(
+    pub fn for_each_ascii_caps_from(
         &self,
         text: &str,
-        global: bool,
+        start: usize,
+        cap: usize,
         caps: &mut [Option<Range>],
         mut on_match: impl FnMut(Range, &[Option<Range>]) -> bool,
-    ) {
+    ) -> bool {
         #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
         use crate::bytesearch::ByteSearcher;
         #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
         use crate::insn::StartPredicate;
         let ngroups = self.cr.groups as usize;
         debug_assert!(ngroups <= caps.len());
-        let bytes = text.as_bytes();
-        if !global {
-            if let Some(r) = self.find_first_ascii_caps(text, 0, false, &mut caps[..ngroups]) {
-                let _ = on_match(r, &caps[..ngroups]);
-            }
-            return;
+        if cap == 0 {
+            return false;
         }
+        let bytes = text.as_bytes();
+        if start > bytes.len() {
+            return true;
+        }
+        let mut emitted = 0usize;
         if ngroups == 0 {
             if let Some(af) = &self.cr.ascii_fast {
-                let mut pos = 0usize;
+                let mut pos = start;
                 while pos <= bytes.len() {
                     let Some(r) = af.find_first(bytes, pos, false) else {
-                        break;
+                        return true;
                     };
                     let next_pos = if r.end > r.start { r.end } else { r.end + 1 };
-                    if !on_match(r, &[]) {
-                        break;
+                    let keep = on_match(r, &[]);
+                    emitted += 1;
+                    if !keep || emitted >= cap {
+                        return false;
                     }
                     pos = next_pos;
                 }
-                return;
+                return true;
+            }
+        }
+        #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+        if let Some(plan) = self.cr.suffix_start.as_ref() {
+            if crate::rxjit::session_enabled() && !crate::classicalbacktrack::rxstats::enabled() {
+                if let Some(code) = self.cr.rxjit.acquire_if_compiled() {
+                    let dst = &mut caps[..ngroups];
+                    let res: Result<bool, usize> = crate::rxjit::with_session(code, bytes, |sess| {
+                        let mut cur = start;
+                        while cur <= bytes.len() {
+                            match plan.next_candidate(bytes, cur) {
+                                crate::suffix_start::ByteSuffixSearch::Found {
+                                    candidate,
+                                    fail_resume,
+                                } => match sess.attempt(candidate, |g, s, e| {
+                                    dst[g] = (s != u64::MAX && e != u64::MAX)
+                                        .then_some(s as usize..e as usize);
+                                }) {
+                                    crate::rxjit::Outcome::Match { end, .. } => {
+                                        let next_pos =
+                                            if end > candidate { end } else { end + 1 };
+                                        let keep = on_match(candidate..end, dst);
+                                        emitted += 1;
+                                        if !keep || emitted >= cap {
+                                            return Ok(false);
+                                        }
+                                        cur = next_pos;
+                                    }
+                                    crate::rxjit::Outcome::NoMatch { .. } => {
+                                        cur = fail_resume;
+                                    }
+                                    crate::rxjit::Outcome::Bail => return Err(candidate),
+                                },
+                                crate::suffix_start::ByteSuffixSearch::Exhausted => return Ok(true),
+                                crate::suffix_start::ByteSuffixSearch::Fallback => {
+                                    return Err(cur);
+                                }
+                            }
+                        }
+                        Ok(true)
+                    });
+                    match res {
+                        Ok(exhausted) => return exhausted,
+                        Err(resume_at) => {
+                            for m in self.find_from_ascii(text, resume_at) {
+                                for (d, s) in caps[..ngroups].iter_mut().zip(m.captures) {
+                                    *d = s;
+                                }
+                                let keep = on_match(m.range, &caps[..ngroups]);
+                                emitted += 1;
+                                if !keep || emitted >= cap {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
             }
         }
         #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
@@ -1236,6 +1293,9 @@ impl Regex {
         {
             match &self.cr.start_pred {
                 StartPredicate::StartAnchored => {
+                    if start != 0 {
+                        return true;
+                    }
                     if let Some(code) = self.cr.rxjit.acquire(&self.cr) {
                         let dst = &mut caps[..ngroups];
                         match crate::rxjit::run_attempt(code, bytes, 0, |g, s, e| {
@@ -1243,18 +1303,19 @@ impl Regex {
                                 (s != u64::MAX && e != u64::MAX).then_some(s as usize..e as usize);
                         }) {
                             crate::rxjit::Outcome::Match { end, .. } => {
-                                let _ = on_match(0..end, dst);
-                                return;
+                                let keep = on_match(0..end, dst);
+                                emitted += 1;
+                                return keep && emitted < cap;
                             }
-                            crate::rxjit::Outcome::NoMatch { .. } => return,
+                            crate::rxjit::Outcome::NoMatch { .. } => return true,
                             crate::rxjit::Outcome::Bail => {}
                         }
                     }
                 }
                 #[cfg(not(feature = "compact-utf16"))]
                 StartPredicate::StartAnchoredMultiLit(dfa) => {
-                    if !dfa.matches_at(bytes, 0) {
-                        return;
+                    if start != 0 || !dfa.matches_at(bytes, 0) {
+                        return true;
                     }
                     if let Some(code) = self.cr.rxjit.acquire(&self.cr) {
                         let dst = &mut caps[..ngroups];
@@ -1263,10 +1324,11 @@ impl Regex {
                                 (s != u64::MAX && e != u64::MAX).then_some(s as usize..e as usize);
                         }) {
                             crate::rxjit::Outcome::Match { end, .. } => {
-                                let _ = on_match(0..end, dst);
-                                return;
+                                let keep = on_match(0..end, dst);
+                                emitted += 1;
+                                return keep && emitted < cap;
                             }
-                            crate::rxjit::Outcome::NoMatch { .. } => return,
+                            crate::rxjit::Outcome::NoMatch { .. } => return true,
                             crate::rxjit::Outcome::Bail => {}
                         }
                     }
@@ -1274,15 +1336,15 @@ impl Regex {
                 pred => {
                     if let Some(code) = self.cr.rxjit.acquire_if_compiled() {
                         let first_pos = if code.has_scan_entry() {
-                            0
+                            start
                         } else {
-                            match pred.find_in(bytes) {
-                                Some(rel) => rel,
-                                None => return,
+                            match pred.find_in(&bytes[start..]) {
+                                Some(rel) => start + rel,
+                                None => return true,
                             }
                         };
                         let dst = &mut caps[..ngroups];
-                        let bail_pos: Option<usize> =
+                        let res: Result<bool, usize> =
                             crate::rxjit::with_session(code, bytes, |sess| {
                                 let mut pos = first_pos;
                                 if code.has_scan_entry() {
@@ -1293,18 +1355,20 @@ impl Regex {
                                         }) {
                                             crate::rxjit::ScanOutcome::Match { start: s, end: e } => {
                                                 let next_pos = if e > s { e } else { e + 1 };
-                                                if !on_match(s..e, dst) {
-                                                    return None;
+                                                let keep = on_match(s..e, dst);
+                                                emitted += 1;
+                                                if !keep || emitted >= cap {
+                                                    return Ok(false);
                                                 }
                                                 pos = next_pos;
                                             }
-                                            crate::rxjit::ScanOutcome::NoMatch => return None,
+                                            crate::rxjit::ScanOutcome::NoMatch => return Ok(true),
                                             crate::rxjit::ScanOutcome::BailAt(cand) => {
-                                                return Some(cand);
+                                                return Err(cand);
                                             }
                                         }
                                     }
-                                    return None;
+                                    return Ok(true);
                                 }
                                 let mut cur = pos;
                                 loop {
@@ -1315,8 +1379,10 @@ impl Regex {
                                         }) {
                                             crate::rxjit::Outcome::Match { end, .. } => {
                                                 let next_pos = if end > cur { end } else { end + 1 };
-                                                if !on_match(cur..end, dst) {
-                                                    return None;
+                                                let keep = on_match(cur..end, dst);
+                                                emitted += 1;
+                                                if !keep || emitted >= cap {
+                                                    return Ok(false);
                                                 }
                                                 pos = next_pos;
                                                 break;
@@ -1331,49 +1397,80 @@ impl Regex {
                                                     next_min
                                                 };
                                                 if next > bytes.len() {
-                                                    return None;
+                                                    return Ok(true);
                                                 }
                                                 let Some(r2) = pred.find_in(&bytes[next..]) else {
-                                                    return None;
+                                                    return Ok(true);
                                                 };
                                                 cur = next + r2;
                                             }
-                                            crate::rxjit::Outcome::Bail => return Some(cur),
+                                            crate::rxjit::Outcome::Bail => return Err(cur),
                                         }
                                     }
                                     if pos > bytes.len() {
-                                        return None;
+                                        return Ok(true);
                                     }
                                     let Some(rel) = pred.find_in(&bytes[pos..]) else {
-                                        return None;
+                                        return Ok(true);
                                     };
                                     cur = pos + rel;
                                 }
                             });
-                        let Some(resume_at) = bail_pos else {
-                            return;
-                        };
-                        for m in self.find_from_ascii(text, resume_at) {
-                            for (d, s) in caps[..ngroups].iter_mut().zip(m.captures) {
-                                *d = s;
-                            }
-                            if !on_match(m.range, &caps[..ngroups]) {
-                                break;
+                        match res {
+                            Ok(exhausted) => return exhausted,
+                            Err(resume_at) => {
+                                for m in self.find_from_ascii(text, resume_at) {
+                                    for (d, s) in caps[..ngroups].iter_mut().zip(m.captures) {
+                                        *d = s;
+                                    }
+                                    let keep = on_match(m.range, &caps[..ngroups]);
+                                    emitted += 1;
+                                    if !keep || emitted >= cap {
+                                        return false;
+                                    }
+                                }
+                                return true;
                             }
                         }
-                        return;
                     }
                 }
             }
         }
-        for m in self.find_from_ascii(text, 0) {
+        for m in self.find_from_ascii(text, start) {
             for (d, s) in caps[..ngroups].iter_mut().zip(m.captures) {
                 *d = s;
             }
-            if !on_match(m.range, &caps[..ngroups]) {
-                break;
+            let keep = on_match(m.range, &caps[..ngroups]);
+            emitted += 1;
+            if !keep || emitted >= cap {
+                return false;
             }
         }
+        true
+    }
+
+    /// Zero-allocation multi-match ASCII scanner (`global == true` visits all
+    /// non-overlapping matches; `global == false` visits at most the first)
+    /// reusing ONE `rxjit::with_session` across all matches in `text`.
+    /// Stops early if `on_match` returns `false`.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[inline]
+    pub fn for_each_ascii_caps(
+        &self,
+        text: &str,
+        global: bool,
+        caps: &mut [Option<Range>],
+        mut on_match: impl FnMut(Range, &[Option<Range>]) -> bool,
+    ) {
+        if !global {
+            let ngroups = self.cr.groups as usize;
+            debug_assert!(ngroups <= caps.len());
+            if let Some(r) = self.find_first_ascii_caps(text, 0, false, &mut caps[..ngroups]) {
+                let _ = on_match(r, &caps[..ngroups]);
+            }
+            return;
+        }
+        let _ = self.for_each_ascii_caps_from(text, 0, usize::MAX, caps, on_match);
     }
 
     /// Zero-allocation first-match span for ASCII subjects when the caller does
@@ -1458,6 +1555,27 @@ impl Regex {
         cap: usize,
         sink: &mut ScanSink<'_>,
     ) -> bool {
+        #[cfg(not(feature = "bounded-backtracking"))]
+        {
+            #[cfg(feature = "std")]
+            let stats_on = crate::classicalbacktrack::rxstats::enabled();
+            #[cfg(not(feature = "std"))]
+            let stats_on = false;
+            if !stats_on && (self.cr.groups as usize) <= 8 {
+                let mut caps: [Option<Range>; 8] = [const { None }; 8];
+                let ngroups = self.cr.groups as usize;
+                return self.for_each_ascii_caps_from(
+                    text,
+                    start,
+                    cap,
+                    &mut caps[..ngroups],
+                    |mr, c| {
+                        sink(mr, c);
+                        true
+                    },
+                );
+            }
+        }
         crate::classicalbacktrack::scan_ascii_drain(&self.cr, text, start, cap, sink)
     }
 
@@ -1499,6 +1617,209 @@ impl Regex {
     #[inline]
     pub fn capture_count(&self) -> usize {
         self.cr.groups as usize
+    }
+
+    /// Check if this non-unicode regex can ONLY match pure ASCII bytes (`< 0x80`).
+    ///
+    /// By ES262 §22.2.2.8.2, in non-unicode mode (`!u && !v`), ASCII code units
+    /// and non-ASCII code units never case-fold into each other. On a well-formed
+    /// UTF-8 subject, every ASCII unit is a single byte `< 0x80` and every
+    /// non-ASCII code point consists solely of bytes `>= 0x80`. Therefore, when
+    /// every consuming instruction rejects all bytes `>= 0x80`, executing the
+    /// byte-optimized ASCII twin directly on the UTF-8 byte slice yields the
+    /// exact same matches (and ASCII slices) without decoding to UTF-16.
+    ///
+    /// Returns:
+    /// - `None` if the regex can match non-ASCII characters (or uses `/u`/`/v`
+    ///   or multiline anchors/lookarounds).
+    /// - `Some(false)` if unconditionally ASCII-only on any well-formed UTF-8 subject.
+    /// - `Some(true)` if ASCII-only provided the subject contains no non-ASCII
+    ///   ECMAScript whitespace (`\u00A0`, `\u1680`, `\u2000..=\u200A`, `\u2028`,
+    ///   `\u2029`, `\u202F`, `\u205F`, `\u3000`, `\uFEFF`).
+    pub fn ascii_only_non_unicode(&self) -> Option<bool> {
+        use crate::insn::Insn;
+        if self.cr.flags.unicode_mode() {
+            return None;
+        }
+        let is_non_ascii_es_ws = |cp: u32| {
+            matches!(
+                cp,
+                0x00A0
+                    | 0x1680
+                    | 0x2000..=0x200A
+                    | 0x2028
+                    | 0x2029
+                    | 0x202F
+                    | 0x205F
+                    | 0x3000
+                    | 0xFEFF
+            )
+        };
+        let mut needs_no_nonascii_ws = false;
+        for insn in &self.cr.insns {
+            match insn {
+                Insn::Goal
+                | Insn::JustFail
+                | Insn::Jump { .. }
+                | Insn::Alt { .. }
+                | Insn::BeginCaptureGroup(_)
+                | Insn::EndCaptureGroup(_)
+                | Insn::ResetCaptureGroup(_)
+                | Insn::Loop1CharBody { .. }
+                | Insn::EnterLoop(_)
+                | Insn::LoopAgain { .. }
+                | Insn::BackRef { .. }
+                | Insn::BackRefMulti { .. }
+                | Insn::WordBoundary { .. }
+                | Insn::AsciiBracket(_) => {}
+                Insn::StartOfLine { multiline: false }
+                | Insn::EndOfLine { multiline: false } => {}
+                &Insn::Char(c) | &Insn::CharICase(c) => {
+                    if c >= 0x80 {
+                        return None;
+                    }
+                }
+                Insn::CharSet(chars) => {
+                    if chars.iter().any(|&c| c >= 0x80) {
+                        return None;
+                    }
+                }
+                Insn::ByteSeq(seq) => {
+                    if !seq.bytes().is_ascii() {
+                        return None;
+                    }
+                }
+                Insn::ByteSet2(set) => {
+                    if !set.0.is_ascii() {
+                        return None;
+                    }
+                }
+                Insn::ByteSet3(set) => {
+                    if !set.0.is_ascii() {
+                        return None;
+                    }
+                }
+                Insn::ByteSet4(set) => {
+                    if !set.0.is_ascii() {
+                        return None;
+                    }
+                }
+                &Insn::Bracket(idx) => {
+                    let bc = &self.cr.brackets[idx];
+                    if bc.invert {
+                        return None;
+                    }
+                    for iv in bc.cps.intervals() {
+                        if iv.last >= 0x80 {
+                            let start = iv.first.max(0x80);
+                            if iv.last - start > 16 {
+                                return None;
+                            }
+                            for cp in start..=iv.last {
+                                if !is_non_ascii_es_ws(cp) {
+                                    return None;
+                                }
+                            }
+                            needs_no_nonascii_ws = true;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        // Reject patterns that can match the empty string (e.g. `/a*/`, `/\b/`),
+        // because an empty match on UTF-8 bytes could fire at a multi-byte UTF-8
+        // continuation byte (0x80..0xBF) that has no UTF-16 boundary equivalent.
+        let insns = &self.cr.insns;
+        let n = insns.len();
+        if n == 0 || n > 512 {
+            return None;
+        }
+        let mut visited = [false; 512];
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        visited[0] = true;
+        while sp > 0 {
+            sp -= 1;
+            let pc = stack[sp];
+            let Some(insn) = insns.get(pc) else {
+                return None;
+            };
+            let mut push = |target: usize| -> bool {
+                if target >= n {
+                    return false;
+                }
+                if !visited[target] {
+                    if sp >= stack.len() {
+                        return false;
+                    }
+                    visited[target] = true;
+                    stack[sp] = target;
+                    sp += 1;
+                }
+                true
+            };
+            match insn {
+                Insn::Goal => return None,
+                Insn::JustFail
+                | Insn::Char(_)
+                | Insn::CharICase(_)
+                | Insn::CharSet(_)
+                | Insn::ByteSeq(_)
+                | Insn::ByteSet2(_)
+                | Insn::ByteSet3(_)
+                | Insn::ByteSet4(_)
+                | Insn::Bracket(_)
+                | Insn::AsciiBracket(_) => {}
+                Insn::Loop1CharBody { min_iters, .. } => {
+                    if *min_iters == 0 && !push(pc + 2) {
+                        return None;
+                    }
+                }
+                Insn::EnterLoop(lf) => {
+                    if !push(pc + 1) {
+                        return None;
+                    }
+                    if lf.min_iters == 0 && !push(lf.exit as usize) {
+                        return None;
+                    }
+                }
+                Insn::LoopAgain { begin } => {
+                    if let Some(Insn::EnterLoop(lf)) = insns.get(*begin as usize) {
+                        if !push(lf.exit as usize) {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                Insn::Jump { target } => {
+                    if !push(*target as usize) {
+                        return None;
+                    }
+                }
+                Insn::Alt { secondary } => {
+                    if !push(pc + 1) || !push(*secondary as usize) {
+                        return None;
+                    }
+                }
+                Insn::BeginCaptureGroup(_)
+                | Insn::EndCaptureGroup(_)
+                | Insn::ResetCaptureGroup(_)
+                | Insn::WordBoundary { .. }
+                | Insn::StartOfLine { .. }
+                | Insn::EndOfLine { .. }
+                | Insn::BackRef { .. }
+                | Insn::BackRefMulti { .. } => {
+                    if !push(pc + 1) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(needs_no_nonascii_ws)
     }
 
     /// If this compiled regex matches one fixed, case-sensitive, surrogate-free

@@ -603,6 +603,9 @@ impl Vm<'_> {
             self.heap.note_gc_done(n);
             return;
         }
+        if nursery_verify::enabled() {
+            self.verify_leaf_invariants();
+        }
         // Minor or major? `Heap::minor_due` holds the whole policy. The minor
         // is its own routine (young-only trace, young-only sweep) so the
         // major body below stays exactly the historical collector.
@@ -1248,6 +1251,12 @@ impl Vm<'_> {
         if let Some(pending) = &self.regexp_scalar_exec_pending {
             root_val!(pending.subject);
         }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if self.exec_spans.valid != 0 {
+            root_val!(self.exec_spans.subject);
+            root_idx!(self.exec_spans.re_idx);
+            root_val!(self.exec_spans.materialized);
+        }
         // The legacy RegExp statics' last-match record (input/match/capture
         // strings) is live until the next match replaces it.
         for v in &self.regexp_last {
@@ -1761,6 +1770,45 @@ impl Vm<'_> {
                      the full mark but the minor trace missed it — an old→young \
                      store site is not barriered",
                     std::mem::discriminant(self.heap.get(y))
+                );
+            }
+        }
+    }
+
+    /// Verify that no live `GEN_LEAF` slot carries an entry in any side table
+    /// traced by `trace_edges` (catches any missing `clear_leaf` immediately
+    /// under `ZIPP_NURSERY_VERIFY=1` or debug builds).
+    fn verify_leaf_invariants(&self) {
+        let n = self.heap.len();
+        for i in 0..n {
+            if !self.heap.is_leaf_slot(i) {
+                continue;
+            }
+            let k = i as u32;
+            let hit = if !self.fn_props.is_empty() && self.fn_props.has(k) {
+                Some("fn_props")
+            } else if !self.prototypes.is_empty() && self.prototypes.has(k) {
+                Some("prototypes")
+            } else if !self.closure_eval_scope.is_empty()
+                && self.closure_eval_scope.get(&k).is_some()
+            {
+                Some("closure_eval_scope")
+            } else if !self.proto_of.is_empty() && self.proto_of.get(&k).is_some() {
+                Some("proto_of")
+            } else if !self.private_fields.is_empty() && self.private_fields.has(k) {
+                Some("private_fields")
+            } else if !self.closure_home.is_empty() && self.closure_home.get(&k).is_some() {
+                Some("closure_home")
+            } else if !self.closure_new_target.is_empty() && self.closure_new_target.has(k) {
+                Some("closure_new_target")
+            } else {
+                None
+            };
+            if let Some(table) = hit {
+                panic!(
+                    "GC leaf invariant violated: slot {k} ({:?}) is marked GEN_LEAF \
+                     but has an entry in {table}",
+                    std::mem::discriminant(self.heap.get(k))
                 );
             }
         }
