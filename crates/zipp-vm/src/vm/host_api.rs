@@ -353,12 +353,20 @@ pub(crate) const JIT_ACT_UPVALS_OFFSET: usize =
 pub(crate) const JIT_EXEC_SPANS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, exec_spans);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_EXEC_SPANS_NGROUPS_OFF: usize =
+    core::mem::offset_of!(crate::vm::ExecSpansCache, ngroups);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_EXEC_SPANS_VALID_OFF: usize =
     core::mem::offset_of!(crate::vm::ExecSpansCache, valid);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_EXEC_SPANS_INDEX_OFF: usize =
+    core::mem::offset_of!(crate::vm::ExecSpansCache, match_index_u16);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 const _: () = {
     assert!(core::mem::offset_of!(crate::vm::ExecSpansCache, spans) == 0);
+    assert!(JIT_EXEC_SPANS_NGROUPS_OFF == 72);
     assert!(JIT_EXEC_SPANS_VALID_OFF == 84);
+    assert!(JIT_EXEC_SPANS_INDEX_OFF == 92);
 };
 
 /// B189b: base of the whole Tier-C activation state (24 repr(C) bytes the

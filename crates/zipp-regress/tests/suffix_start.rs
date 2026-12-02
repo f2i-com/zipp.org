@@ -218,7 +218,8 @@ fn unsupported_empty_backref_and_structural_cases_fall_back() {
         r"([ab]+)=(?=x)",
         r"([ab]+)=x$",
         r"((?:a|b)+)=x",
-        r"([ab]*)=x",
+        r"([a]*)=x",
+        r"([ab]*)[ax]=x",
     ] {
         let re = byteopt(pattern, "");
         assert_eq!(
@@ -228,6 +229,11 @@ fn unsupported_empty_backref_and_structural_cases_fall_back() {
         );
         compare(pattern, "", "ab=x abab=y aa=aa x", 0);
     }
+    // `RunSet` intentionally plans zero-or-more multi-char ASCII class runs
+    // followed by a disjoint 1..=3-byte delimiter.
+    let run_set_re = byteopt(r"([ab]*)=x", "");
+    assert_eq!(run_set_re.__rx_suffix_start_kind(), Some("run-set"));
+    compare(r"([ab]*)=x", "", "ab=x abab=y aa=aa x =x", 0);
 }
 
 fn spawn_exact(test: &str, marker: &str, envs: &[(&str, &str)]) {

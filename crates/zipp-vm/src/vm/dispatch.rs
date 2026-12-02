@@ -4389,10 +4389,16 @@ impl<'p> Vm<'p> {
                         self.jit.tierc_osr_off(func_id);
                         return decline(self);
                     }
+                    let was_waiting = self.jit.get(func_id).is_none()
+                        && self.jit.runtime_fn_wait_pending(func_id);
                     if self.jit.get(func_id).is_none() {
                         self.jit_compile_on_entry(func_id, base);
                     }
                     if !has_head(self) {
+                        if was_waiting && self.jit.get(func_id).is_none() {
+                            self.jit.tierc_osr_reset_count(func_id);
+                            return None;
+                        }
                         self.jit.tierc_osr_settle(func_id, false);
                         return decline(self);
                     }

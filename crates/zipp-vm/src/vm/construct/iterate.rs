@@ -1562,6 +1562,27 @@ impl<'p> Vm<'p> {
         ok
     }
 
+    /// Prototype-level check that a fresh plain `Array` (default prototype,
+    /// no own `arr_props`) has unmodified `Array.prototype[Symbol.iterator]`
+    /// and `%ArrayIteratorPrototype%.next` (`builtin_iter_fast(..., true)`).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn builtin_array_iter_pristine(&self) -> bool {
+        if !self.realm_global_objs.is_empty() {
+            return false;
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if self.array_iter_witness_holds() {
+            return true;
+        }
+        let ok = self.iter_holder_pristine(0, self.arr_proto, self.default_array_iter, true);
+        #[cfg(not(feature = "safe-sandbox"))]
+        if ok {
+            self.record_array_iter_witness();
+        }
+        ok
+    }
+
     /// The prototype-level half of [`Self::builtin_iter_fast`]: `holder`'s own
     /// `@@iterator` is the default data method (memoized by its version) and
     /// the kind's iterator prototype is pristine.

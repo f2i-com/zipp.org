@@ -64,6 +64,14 @@ pub const JIT_THRESHOLD: u32 = 8;
 /// stays hot still compiles within its first few hundred iterations.
 pub const RUNTIME_OSR_THRESHOLD: u32 = 256;
 
+/// [`OSR_THRESHOLD`] for a hot loop inside a `RUNTIME_MANY_LOOPS` function
+/// (`eval` / `new Function` / CJS body with more than [`MAX_LOOPS_FOR_REGIONS`]
+/// loops): short cold loops stay interpreted while genuinely hot inner loops
+/// compile individually without compiling the entire multi-thousand-op function.
+pub const RUNTIME_MANY_LOOPS_OSR_THRESHOLD: u32 = 512;
+/// Maximum individually compiled loop regions in one `RUNTIME_MANY_LOOPS` function.
+const RUNTIME_MANY_LOOPS_MAX_REGIONS: usize = 8;
+
 /// The most loops an `eval` or `new Function` function may have for its
 /// loops to compile as regions. A generated function of hundreds of short
 /// loops reached eight back-edges in each over a few hundred calls, compiled
@@ -4798,6 +4806,22 @@ impl Jit {
         true
     }
 
+    /// Reset `func_id`'s Tier-C OSR back-edge counter without spending a compile
+    /// attempt (used when `runtime_fn_wait` deferred the whole-function compile).
+    pub(crate) fn tierc_osr_reset_count(&mut self, func_id: u32) {
+        if let Some(s) = self.osr_state.get_mut(func_id as usize) {
+            if *s < OSR_READY {
+                *s = 0;
+            }
+        }
+    }
+
+    /// True iff `func_id` still has remaining `runtime_fn_wait` deferral calls.
+    #[inline]
+    pub(crate) fn runtime_fn_wait_pending(&self, func_id: u32) -> bool {
+        self.threshold_override == 0 && self.region_counts.contains_key(&(func_id, RUNTIME_WAIT_IP))
+    }
+
     /// `func_id`'s loops stay interpreted.
     pub(crate) fn tierc_osr_off(&mut self, func_id: u32) {
         let i = func_id as usize;
@@ -6740,12 +6764,16 @@ impl Jit {
         } else {
             self.interp_only.get(func_id as usize).copied().unwrap_or(0)
         };
-        if runtime & RUNTIME_MANY_LOOPS != 0 {
-            self.region_blacklist.insert(key);
-            self.set_region_dead(func_id, entry_ip);
-            return false;
-        }
-        let threshold = if runtime & RUNTIME_CODE != 0 {
+        let threshold = if runtime & RUNTIME_MANY_LOOPS != 0 {
+            if self.regions.keys().filter(|&&(f, _)| f == func_id).count()
+                >= RUNTIME_MANY_LOOPS_MAX_REGIONS
+            {
+                self.region_blacklist.insert(key);
+                self.set_region_dead(func_id, entry_ip);
+                return false;
+            }
+            RUNTIME_MANY_LOOPS_OSR_THRESHOLD
+        } else if runtime & RUNTIME_CODE != 0 {
             RUNTIME_OSR_THRESHOLD
         } else {
             self.loop_threshold()

@@ -3500,6 +3500,30 @@ pub(crate) extern "win64" fn jit_truthy(vm: *mut core::ffi::c_void, bits: u64) -
 /// prototype chain, or `SELF_CALL_DEOPT` if an own/inherited property or Proxy
 /// requires interpreter resolution (allocates nothing, runs no user code).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn global_proto_chain_clean_for(vm: &Vm, name: &str) -> bool {
+    let mut cur = vm.global_this;
+    for _ in 0..16 {
+        let next = match vm.proto_of.get_copied(cur) {
+            Some(p) if p.is_heap() => p.heap_index(),
+            Some(_) => return true,
+            None if vm.obj_proto == 0 || cur == vm.obj_proto => return true,
+            None => vm.obj_proto,
+        };
+        match vm.heap.get(next) {
+            HeapObj::Object(pm) if !pm.is_ctor && pm.class.is_none() => {
+                if pm.pos(name).is_some() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        cur = next;
+    }
+    false
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_load_global_or_undef(
     vm: *mut core::ffi::c_void,
     idx: u32,
@@ -3510,11 +3534,25 @@ pub(crate) extern "win64" fn jit_load_global_or_undef(
     };
     if !v.is_uninitialized() {
         if vm.global_route_epoch != 0 && vm.global_real_own_route(idx) {
+            if let Some(name) = vm.global_slot_name_ref(idx) {
+                if vm.global_name_is_lexical(name) {
+                    return v.bits();
+                }
+                if vm.global_this != 0 {
+                    if let HeapObj::Object(gm) = vm.heap.get(vm.global_this) {
+                        if let Some(pos) = gm.pos(name) {
+                            if !gm.is_accessor_at(pos) {
+                                return gm.val_at(pos).bits();
+                            }
+                        }
+                    }
+                }
+            }
             return crate::codegen::SELF_CALL_DEOPT;
         }
         return v.bits();
     }
-    let Some(name) = vm.global_slot_name(idx) else {
+    let Some(name) = vm.global_slot_name_ref(idx) else {
         return Value::UNDEFINED.bits();
     };
     if vm.global_this == 0 {
@@ -3523,34 +3561,24 @@ pub(crate) extern "win64" fn jit_load_global_or_undef(
     let HeapObj::Object(gm) = vm.heap.get(vm.global_this) else {
         return crate::codegen::SELF_CALL_DEOPT;
     };
-    if gm.pos(&name).is_some() {
+    if let Some(pos) = gm.pos(name) {
+        if !vm.global_name_is_lexical(name) && !gm.is_accessor_at(pos) {
+            return gm.val_at(pos).bits();
+        }
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    let mut cur = vm.global_this;
-    for _ in 0..16 {
-        let next = match vm.proto_of.get_copied(cur) {
-            Some(p) if p.is_heap() => p.heap_index(),
-            Some(_) => return Value::UNDEFINED.bits(),
-            None if vm.obj_proto == 0 || cur == vm.obj_proto => return Value::UNDEFINED.bits(),
-            None => vm.obj_proto,
-        };
-        match vm.heap.get(next) {
-            HeapObj::Object(pm) if !pm.is_ctor && pm.class.is_none() => {
-                if pm.pos(&name).is_some() {
-                    return crate::codegen::SELF_CALL_DEOPT;
-                }
-            }
-            _ => return crate::codegen::SELF_CALL_DEOPT,
-        }
-        cur = next;
+    if global_proto_chain_clean_for(vm, name) {
+        return Value::UNDEFINED.bits();
     }
     crate::codegen::SELF_CALL_DEOPT
 }
 
-/// Read-only Win64 helper for a non-directly-routable `LoadGlobal` (e.g. the
-/// untaken `&& defaultView === window` branch beside `typeof window !== 'undefined'`).
-/// Returns the live slot if now directly live, else `SELF_CALL_DEOPT` so the
-/// interpreter runs own-prop resolution or throws `ReferenceError`.
+/// Read-only Win64 helper for a non-directly-routable `LoadGlobal` (e.g. a
+/// `globalThis.X` own data property, a virtual global like `undefined`/`NaN`,
+/// or the untaken `&& defaultView === window` branch beside `typeof window !== 'undefined'`).
+/// Returns the resolved value without bailing when pure/read-only, else
+/// `SELF_CALL_DEOPT` so the interpreter runs getters, Proxy traps, or throws
+/// `ReferenceError`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_load_global_slow(
     vm: *mut core::ffi::c_void,
@@ -3560,8 +3588,48 @@ pub(crate) extern "win64" fn jit_load_global_slow(
     let Some(&v) = vm.globals.get(idx as usize) else {
         return crate::codegen::SELF_CALL_DEOPT;
     };
-    if !v.is_uninitialized() && (vm.global_route_epoch == 0 || !vm.global_real_own_route(idx)) {
-        return v.bits();
+    if !v.is_uninitialized() {
+        if vm.global_route_epoch == 0 || !vm.global_real_own_route(idx) {
+            return v.bits();
+        }
+        if let Some(name) = vm.global_slot_name_ref(idx) {
+            if vm.global_name_is_lexical(name) {
+                return v.bits();
+            }
+            if vm.global_this != 0 {
+                if let HeapObj::Object(gm) = vm.heap.get(vm.global_this) {
+                    if let Some(pos) = gm.pos(name) {
+                        if !gm.is_accessor_at(pos) {
+                            return gm.val_at(pos).bits();
+                        }
+                    }
+                }
+            }
+        }
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let Some(name) = vm.global_slot_name_ref(idx) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    if vm.global_name_is_lexical(name) {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    if vm.global_this != 0 {
+        let HeapObj::Object(gm) = vm.heap.get(vm.global_this) else {
+            return crate::codegen::SELF_CALL_DEOPT;
+        };
+        if let Some(pos) = gm.pos(name) {
+            if !gm.is_accessor_at(pos) {
+                return gm.val_at(pos).bits();
+            }
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+        if !global_proto_chain_clean_for(vm, name) {
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+    }
+    if let Some(val) = vm.global_by_name(name) {
+        return val.bits();
     }
     crate::codegen::SELF_CALL_DEOPT
 }
@@ -6571,16 +6639,134 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
     }
     let idx = recv.heap_index();
     let str_memo = (packed & 0xff) as u8;
+    let argc = ((packed >> 8) & 0xff) as u8;
     let arr_memo = ((packed >> 16) & 0xff) as u8;
     match vm.heap.get(idx) {
         HeapObj::Str(_) => {
-            if !arg0.is_heap() {
-                return crate::codegen::SELF_CALL_DEOPT;
-            }
             let Some(name) = str_lane_name(str_memo) else {
                 return crate::codegen::SELF_CALL_DEOPT;
             };
             if !vm.string_memo_is_intrinsic(str_memo as usize, name) {
+                return crate::codegen::SELF_CALL_DEOPT;
+            }
+            if argc == 0 && matches!(str_memo, 6 | 16 | 17 | 19 | 20) {
+                if vm.heap.gc_requested || vm.gc_stress {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                }
+                let HeapObj::Str(hay) = vm.heap.get(idx) else {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                };
+                if !hay.is_ascii() {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                }
+                let bytes = hay.as_bytes();
+                match str_memo {
+                    6 | 16 | 17 => {
+                        let is_ws = |b: u8| b == b' ' || (0x09..=0x0D).contains(&b);
+                        let mut st = 0usize;
+                        let mut en = bytes.len();
+                        if str_memo != 17 {
+                            while st < en && is_ws(bytes[st]) {
+                                st += 1;
+                            }
+                        }
+                        if str_memo != 16 {
+                            while en > st && is_ws(bytes[en - 1]) {
+                                en -= 1;
+                            }
+                        }
+                        if st == 0 && en == bytes.len() {
+                            return recv_bits;
+                        }
+                        let len = en - st;
+                        if len == 0 {
+                            return Value::heap(crate::heap::INTERN_EMPTY).bits();
+                        }
+                        if len == 1 {
+                            return Value::heap(bytes[st] as u32).bits();
+                        }
+                        if len <= crate::heap::STR_INLINE_CAP {
+                            let js = crate::heap::JsStr::from_ascii_slice(&bytes[st..en]);
+                            return Value::heap(vm.heap.alloc_str_settled(js)).bits();
+                        }
+                        let mut buf = vm.heap.take_byte_buf(len);
+                        let HeapObj::Str(hay) = vm.heap.get(idx) else {
+                            return crate::codegen::SELF_CALL_DEOPT;
+                        };
+                        buf.extend_from_slice(&hay.as_bytes()[st..en]);
+                        return Value::heap(
+                            vm.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(buf)),
+                        )
+                        .bits();
+                    }
+                    19 | 20 => {
+                        let to_upper = str_memo == 19;
+                        let unchanged = if to_upper {
+                            bytes.iter().all(|b| !b.is_ascii_lowercase())
+                        } else {
+                            bytes.iter().all(|b| !b.is_ascii_uppercase())
+                        };
+                        if unchanged {
+                            return recv_bits;
+                        }
+                        let len = bytes.len();
+                        if len == 1 {
+                            let ch = if to_upper {
+                                bytes[0].to_ascii_uppercase()
+                            } else {
+                                bytes[0].to_ascii_lowercase()
+                            };
+                            return Value::heap(ch as u32).bits();
+                        }
+                        if len <= crate::heap::STR_INLINE_CAP {
+                            let mut tmp = [0u8; crate::heap::STR_INLINE_CAP];
+                            for (dst, &src) in tmp[..len].iter_mut().zip(bytes.iter()) {
+                                *dst = if to_upper {
+                                    src.to_ascii_uppercase()
+                                } else {
+                                    src.to_ascii_lowercase()
+                                };
+                            }
+                            let js = crate::heap::JsStr::from_ascii_slice(&tmp[..len]);
+                            return Value::heap(vm.heap.alloc_str_settled(js)).bits();
+                        }
+                        let mut buf = vm.heap.take_byte_buf(len);
+                        let HeapObj::Str(hay) = vm.heap.get(idx) else {
+                            return crate::codegen::SELF_CALL_DEOPT;
+                        };
+                        buf.extend_from_slice(hay.as_bytes());
+                        if to_upper {
+                            buf.make_ascii_uppercase();
+                        } else {
+                            buf.make_ascii_lowercase();
+                        }
+                        return Value::heap(
+                            vm.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(buf)),
+                        )
+                        .bits();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if str_memo == 13 && argc == 1 {
+                if !arg0.is_int() {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                }
+                let HeapObj::Str(hay) = vm.heap.get(idx) else {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                };
+                if !hay.is_ascii() {
+                    return crate::codegen::SELF_CALL_DEOPT;
+                }
+                let i = arg0.as_int();
+                let b = hay.as_bytes();
+                return if i >= 0 && (i as usize) < b.len() {
+                    Value::int(b[i as usize] as i32).bits()
+                } else {
+                    Value::UNDEFINED.bits()
+                };
+            }
+            if !arg0.is_heap() {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
             let (HeapObj::Str(hay), HeapObj::Str(needle)) =
@@ -6605,7 +6791,7 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
                 _ => crate::codegen::SELF_CALL_DEOPT,
             }
         }
-        HeapObj::Array(_) if matches!(arr_memo, 3 | 4) => {
+        HeapObj::Array(_) if matches!(arr_memo, 2 | 3 | 4 | 20 | 27) => {
             let Some(name) = arr_lane_name(arr_memo) else {
                 return crate::codegen::SELF_CALL_DEOPT;
             };
@@ -6618,8 +6804,183 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
             {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
-            vm.array_search_dense(idx, arr_memo == 4, &[arg0])
-                .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits)
+            match arr_memo {
+                3 | 4 => vm
+                    .array_search_dense(idx, arr_memo == 4, &[arg0])
+                    .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits),
+                27 if argc == 1 && arg0.is_int() => {
+                    let HeapObj::Array(items) = vm.heap.get(idx) else {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    };
+                    let len = items.len() as i64;
+                    let mut k = arg0.as_int() as i64;
+                    if k < 0 {
+                        k += len;
+                    }
+                    if k < 0 || k >= len {
+                        return Value::UNDEFINED.bits();
+                    }
+                    let elem = items[k as usize];
+                    if elem.is_hole() {
+                        crate::codegen::SELF_CALL_DEOPT
+                    } else {
+                        elem.bits()
+                    }
+                }
+                20 if argc == 1 => {
+                    let HeapObj::Array(items) = vm.heap.get(idx) else {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    };
+                    if items.iter().any(|v| v.is_hole()) {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    }
+                    let arg_str = arg0.is_heap().then(|| arg0.heap_index()).filter(|&si| {
+                        matches!(vm.heap.get(si), HeapObj::Str(_))
+                    });
+                    if arg0.is_number() && !arg0.is_int() {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    }
+                    for i in (0..items.len()).rev() {
+                        let elem = items[i];
+                        if elem.bits() == arg0.bits() {
+                            return Value::int(i as i32).bits();
+                        }
+                        if elem.is_number() && arg0.is_number() {
+                            let ef = if elem.is_int() { elem.as_int() as f64 } else { elem.as_f64() };
+                            let af = arg0.as_int() as f64;
+                            if ef == af {
+                                return Value::int(i as i32).bits();
+                            }
+                        } else if let Some(asi) = arg_str {
+                            if elem.is_heap() {
+                                if let (HeapObj::Str(a), HeapObj::Str(b)) =
+                                    (vm.heap.get(elem.heap_index()), vm.heap.get(asi))
+                                {
+                                    if a.as_bytes() == b.as_bytes() {
+                                        return Value::int(i as i32).bits();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Value::int(-1).bits()
+                }
+                2 => {
+                    if vm.heap.gc_requested || vm.gc_stress {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    }
+                    let sep_idx: Option<u32> = if argc == 0 || arg0.is_undefined() {
+                        None
+                    } else if arg0.is_heap() {
+                        match vm.heap.get(arg0.heap_index()) {
+                            HeapObj::Str(s) if s.is_ascii() => Some(arg0.heap_index()),
+                            _ => return crate::codegen::SELF_CALL_DEOPT,
+                        }
+                    } else {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    };
+                    let sep_len = match sep_idx {
+                        None => 1usize,
+                        Some(si) => match vm.heap.get(si) {
+                            HeapObj::Str(s) => s.as_bytes().len(),
+                            _ => unreachable!(),
+                        },
+                    };
+                    let HeapObj::Array(items) = vm.heap.get(idx) else {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    };
+                    let n = items.len();
+                    if n == 0 {
+                        return Value::heap(crate::heap::INTERN_EMPTY).bits();
+                    }
+                    if n == 1 {
+                        let e0 = items[0];
+                        if e0.is_undefined() || e0.is_null() {
+                            return Value::heap(crate::heap::INTERN_EMPTY).bits();
+                        }
+                        if e0.is_heap() && matches!(vm.heap.get(e0.heap_index()), HeapObj::Str(_)) {
+                            return e0.bits();
+                        }
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    }
+                    let mut total = sep_len.saturating_mul(n - 1);
+                    for &e in items {
+                        if e.is_undefined() || e.is_null() {
+                            continue;
+                        }
+                        if e.is_heap() {
+                            if let HeapObj::Str(s) = vm.heap.get(e.heap_index()) {
+                                if s.is_ascii() {
+                                    total = total.saturating_add(s.as_bytes().len());
+                                    continue;
+                                }
+                            }
+                        }
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    }
+                    if total == 0 {
+                        return Value::heap(crate::heap::INTERN_EMPTY).bits();
+                    }
+                    if total > crate::vm::MAX_STRING_BYTES {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    }
+                    let mut buf = if total <= crate::heap::STR_INLINE_CAP {
+                        Vec::new()
+                    } else {
+                        vm.heap.take_byte_buf(total)
+                    };
+                    let mut inline_tmp = [0u8; crate::heap::STR_INLINE_CAP];
+                    let mut inline_pos = 0usize;
+                    let sep_bytes: &[u8] = match sep_idx {
+                        None => b",",
+                        Some(si) => match vm.heap.get(si) {
+                            HeapObj::Str(s) => s.as_bytes(),
+                            _ => unreachable!(),
+                        },
+                    };
+                    let HeapObj::Array(items) = vm.heap.get(idx) else {
+                        return crate::codegen::SELF_CALL_DEOPT;
+                    };
+                    if total <= crate::heap::STR_INLINE_CAP {
+                        for (k, &e) in items.iter().enumerate() {
+                            if k > 0 && !sep_bytes.is_empty() {
+                                inline_tmp[inline_pos..inline_pos + sep_bytes.len()]
+                                    .copy_from_slice(sep_bytes);
+                                inline_pos += sep_bytes.len();
+                            }
+                            if e.is_heap() {
+                                if let HeapObj::Str(s) = vm.heap.get(e.heap_index()) {
+                                    let sb = s.as_bytes();
+                                    inline_tmp[inline_pos..inline_pos + sb.len()]
+                                        .copy_from_slice(sb);
+                                    inline_pos += sb.len();
+                                }
+                            }
+                        }
+                        if inline_pos == 1 {
+                            return Value::heap(inline_tmp[0] as u32).bits();
+                        }
+                        let js = crate::heap::JsStr::from_ascii_slice(&inline_tmp[..inline_pos]);
+                        Value::heap(vm.heap.alloc_str_settled(js)).bits()
+                    } else {
+                        for (k, &e) in items.iter().enumerate() {
+                            if k > 0 && !sep_bytes.is_empty() {
+                                buf.extend_from_slice(sep_bytes);
+                            }
+                            if e.is_heap() {
+                                if let HeapObj::Str(s) = vm.heap.get(e.heap_index()) {
+                                    buf.extend_from_slice(s.as_bytes());
+                                }
+                            }
+                        }
+                        Value::heap(
+                            vm.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(buf)),
+                        )
+                        .bits()
+                    }
+                }
+                _ => crate::codegen::SELF_CALL_DEOPT,
+            }
         }
         _ => crate::codegen::SELF_CALL_DEOPT,
     }
@@ -6632,39 +6993,7 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
 /// non-strings, or overridden `test`/`exec`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline]
-fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bits: Option<u64>) -> u64 {
-    if !regexp_call_direct_enabled() {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    let recv = Value::from_bits(recv_bits);
-    let input = Value::from_bits(input_bits);
-    if !recv.is_heap() || !input.is_heap() {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    let re_idx = recv.heap_index();
-    let Some(fbits) = (match vm.heap.get(re_idx) {
-        HeapObj::RegExp(re)
-            if (re.core.flag_bits
-                & (crate::vm::proxy_regexp::ITFB_GLOBAL | crate::vm::proxy_regexp::ITFB_STICKY))
-                == 0
-                && re.last_index.is_int() =>
-        {
-            Some(re.core.flag_bits)
-        }
-        _ => None,
-    }) else {
-        return crate::codegen::SELF_CALL_DEOPT;
-    };
-    if !matches!(vm.heap.get(input.heap_index()), HeapObj::Str(_)) {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
-    let test_ok = match callee_bits {
-        Some(cb) => vm.captured_regexp_method_is_intrinsic(crate::bytecode::RegExpMethod::Test, Value::from_bits(cb)),
-        None => vm.regexp_method_is_intrinsic(re_idx, "test", crate::vm::native::REGEXP_TEST),
-    };
-    if !test_ok || !vm.regexp_exec_fast_ok(re_idx) {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
+fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_bits: u64) -> u64 {
     #[cfg(not(feature = "safe-sandbox"))]
     {
         let s_idx = input.heap_index();
@@ -6706,7 +7035,7 @@ fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bit
                     vm.regexp_record_statics_literal(input, s_idx, st, en, len, true);
                     Value::TRUE.bits()
                 }
-                None => Value::FALSE.bits(),
+                None => miss_bits,
             };
         }
         // Zero-GC direct ASCII `find_first_ascii_caps` path for 0..=8 captures
@@ -6751,14 +7080,62 @@ fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bit
                     );
                     Value::TRUE.bits()
                 }
-                None => Value::FALSE.bits(),
+                None => miss_bits,
             };
         }
     }
     match vm.regexp_exec_impl_prebits(re_idx, input, false, Some(fbits)) {
-        Ok(r) => Value::bool(r != Value::NULL).bits(),
+        Ok(r) => {
+            if r != Value::NULL {
+                Value::TRUE.bits()
+            } else {
+                miss_bits
+            }
+        }
         Err(_) => crate::codegen::SELF_CALL_DEOPT,
     }
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bits: Option<u64>) -> u64 {
+    if !regexp_call_direct_enabled() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let recv = Value::from_bits(recv_bits);
+    let input = Value::from_bits(input_bits);
+    if !recv.is_heap() || !input.is_heap() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let re_idx = recv.heap_index();
+    let Some(fbits) = (match vm.heap.get(re_idx) {
+        HeapObj::RegExp(re)
+            if (re.core.flag_bits
+                & (crate::vm::proxy_regexp::ITFB_GLOBAL | crate::vm::proxy_regexp::ITFB_STICKY))
+                == 0
+                && re.last_index.is_int() =>
+        {
+            Some(re.core.flag_bits)
+        }
+        _ => None,
+    }) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    #[cfg(not(feature = "safe-sandbox"))]
+    if matches!(vm.heap.get(input.heap_index()), HeapObj::Cons { .. }) {
+        vm.heap.flatten(input.heap_index());
+    }
+    if !matches!(vm.heap.get(input.heap_index()), HeapObj::Str(_)) {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let test_ok = match callee_bits {
+        Some(cb) => vm.captured_regexp_method_is_intrinsic(crate::bytecode::RegExpMethod::Test, Value::from_bits(cb)),
+        None => vm.regexp_method_is_intrinsic(re_idx, "test", crate::vm::native::REGEXP_TEST),
+    };
+    if !test_ok || !vm.regexp_exec_fast_ok(re_idx) {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    d3_regexp_bool_core(vm, re_idx, input, fbits, Value::FALSE.bits())
 }
 
 /// Fast zero-GC getter for `re.lastIndex` after inline `FID_MIRROR_REGEXP` check.
@@ -6859,41 +7236,161 @@ fn ascii_bytes_to_val_fast(bytes: &[u8]) -> Value {
 /// `req_masks`:
 /// - bits 0..16: `req_len_mask` (capture indices `k` read via `m[k].length`)
 /// - bits 16..32: `req_num_mask` (capture indices `k` read via `+m[k]`)
-/// - bit 32: `allow_named` (1 if named-group `.groups` consumers exist)
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cold]
+#[inline(never)]
+fn exec_spans_non_ascii(
+    vm: &mut Vm,
+    re_idx: u32,
+    s_idx: u32,
+    input: Value,
+    fbits: u8,
+    li_v: Value,
+    ngroups: usize,
+    has_named: bool,
+    req_len_mask: u16,
+    req_num_mask: u16,
+    allow_named: bool,
+    sticky: bool,
+    stateful: bool,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    use crate::vm::proxy_regexp::ITFB_UNICODE;
+    // Non-ASCII strings store exact UTF-16 code-unit spans (`valid = 2`)
+    // in O(1) without rescanning from byte 0; slices materialize in
+    // O(match_len) via the cached UTF-16 subject buffer.
+    if req_num_mask != 0 || allow_named {
+        return SELF_CALL_DEOPT;
+    }
+    let u16s = vm.regex_subject_units_take(input);
+    let u16_len = u16s.len();
+    if u16_len > i32::MAX as usize {
+        vm.regex_subject_units_put(input, u16s);
+        return SELF_CALL_DEOPT;
+    }
+    let start = if stateful {
+        li_v.as_int().max(0) as usize
+    } else {
+        0
+    };
+    if start > u16_len {
+        vm.regex_subject_units_put(input, u16s);
+        if stateful {
+            if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                re.last_index = Value::int(0);
+            }
+        }
+        vm.exec_spans.valid = 0;
+        return Value::NULL.bits();
+    }
+    let unicode = (fbits & ITFB_UNICODE) != 0;
+    let found = match vm.heap.get(re_idx) {
+        HeapObj::RegExp(re) => match (unicode, sticky) {
+            (true, true) => re.regex.match_at_utf16(&u16s, start),
+            (false, true) => re.regex.match_at_ucs2(&u16s, start),
+            (true, false) => re.regex.find_from_utf16(&u16s, start).next(),
+            (false, false) => re.regex.find_from_ucs2(&u16s, start).next(),
+        },
+        _ => None,
+    };
+    vm.regex_subject_units_put(input, u16s);
+    match found {
+        None => {
+            if stateful {
+                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                    re.last_index = Value::int(0);
+                }
+            }
+            vm.exec_spans.valid = 0;
+            Value::NULL.bits()
+        }
+        Some(m) => {
+            if req_len_mask != 0 {
+                for g in 0..ngroups {
+                    if (req_len_mask & (1u16 << (g + 1))) != 0
+                        && m.captures.get(g).and_then(|c| c.as_ref()).is_none()
+                    {
+                        return SELF_CALL_DEOPT;
+                    }
+                }
+            }
+            if stateful {
+                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                    re.last_index = Value::int(m.range.end as i32);
+                }
+            }
+            vm.regexp_record_statics_caps(
+                input,
+                s_idx,
+                m.range.start,
+                m.range.end,
+                &m.captures[..ngroups.min(m.captures.len())],
+                u16_len,
+                false,
+            );
+            vm.exec_spans.spans[0] = m.range.start as u32;
+            vm.exec_spans.spans[1] = m.range.end as u32;
+            for g in 0..ngroups {
+                match m.captures.get(g).and_then(|c| c.as_ref()) {
+                    Some(cr) => {
+                        vm.exec_spans.spans[2 + 2 * g] = cr.start as u32;
+                        vm.exec_spans.spans[3 + 2 * g] = cr.end as u32;
+                    }
+                    None => {
+                        vm.exec_spans.spans[2 + 2 * g] = u32::MAX;
+                        vm.exec_spans.spans[3 + 2 * g] = u32::MAX;
+                    }
+                }
+            }
+            vm.exec_spans.ngroups = ngroups as u32;
+            vm.exec_spans.s_idx = s_idx;
+            vm.exec_spans.re_idx = re_idx;
+            vm.exec_spans.has_named = u32::from(has_named);
+            vm.exec_spans.match_index_u16 = m.range.start as u32;
+            vm.exec_spans.subject = input;
+            vm.exec_spans.materialized = Value::UNDEFINED;
+            vm.exec_spans.valid = 2;
+            Value::TRUE.bits()
+        }
+    }
+}
+
+/// Shared zero-array span matcher for `jit_regexp_exec_spans` (`re.exec(s)`)
+/// and `jit_str_match_spans` (non-global `s.match(re)`).
+///
+/// `req_masks` bit layout:
+/// - bits 0..16: `req_len_mask` (captures whose `.length` is read; works for both ASCII and UTF-16)
+/// - bits 16..32: `req_num_mask` (captures converted via `+m[k]`; requires ASCII)
+/// - bits 32..48: `req_str_mask` (captures extracted as strings via `Op::RegExpSpanStr`)
+/// - bit 48: `allow_named` (1 if named-group `.groups` consumers exist; requires ASCII)
+/// - bit 49: `require_arr_iter` (1 if array destructuring `IterToArray` consumes the match)
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-pub(crate) extern "win64" fn jit_regexp_exec_spans(
-    vm: *mut core::ffi::c_void,
-    recv_bits: u64,
-    input_bits: u64,
-    callee_bits: u64,
+#[inline]
+fn exec_spans_core(
+    vm: &mut Vm,
+    re_idx: u32,
+    s_idx: u32,
+    input: Value,
     req_masks: u64,
+    require_non_global: bool,
 ) -> u64 {
     use crate::codegen::SELF_CALL_DEOPT;
     use crate::vm::proxy_regexp::{ITFB_GLOBAL, ITFB_INDICES, ITFB_STICKY};
-    if !regexp_call_direct_enabled() {
-        return SELF_CALL_DEOPT;
-    }
-    let recv = Value::from_bits(recv_bits);
-    let input = Value::from_bits(input_bits);
-    if !recv.is_heap() || !input.is_heap() {
-        return SELF_CALL_DEOPT;
-    }
-    let vm = unsafe { &mut *(vm as *mut Vm) };
-    if !vm.captured_regexp_method_is_intrinsic(
-        crate::bytecode::RegExpMethod::Exec,
-        Value::from_bits(callee_bits),
-    ) {
-        return SELF_CALL_DEOPT;
-    }
-    let re_idx = recv.heap_index();
-    let s_idx = input.heap_index();
     let req_len_mask = (req_masks & 0xFFFF) as u16;
     let req_num_mask = ((req_masks >> 16) & 0xFFFF) as u16;
-    let allow_named = ((req_masks >> 32) & 1) != 0;
+    let req_str_mask = ((req_masks >> 32) & 0xFFFF) as u16;
+    let allow_named = ((req_masks >> 48) & 1) != 0;
+    let require_arr_iter = ((req_masks >> 49) & 1) != 0;
+    if require_arr_iter && !vm.builtin_array_iter_pristine() {
+        return SELF_CALL_DEOPT;
+    }
     let (fbits, li_v, ngroups, has_named) = match vm.heap.get(re_idx) {
         HeapObj::RegExp(re) => {
             let fb = re.core.flag_bits;
-            if (fb & ITFB_INDICES) != 0 || !re.last_index.is_int() {
+            if (fb & ITFB_INDICES) != 0
+                || (require_non_global && (fb & ITFB_GLOBAL) != 0)
+                || !re.last_index.is_int()
+            {
                 return SELF_CALL_DEOPT;
             }
             let ng = re.regex.capture_count();
@@ -6908,7 +7405,7 @@ pub(crate) extern "win64" fn jit_regexp_exec_spans(
         }
         _ => return SELF_CALL_DEOPT,
     };
-    let req_all = req_len_mask | req_num_mask;
+    let req_all = req_len_mask | req_num_mask | req_str_mask;
     if req_all != 0 {
         let max_k = 15u32 - req_all.leading_zeros();
         if max_k as usize > ngroups {
@@ -6920,28 +7417,73 @@ pub(crate) extern "win64" fn jit_regexp_exec_spans(
     if stateful && !vm.arr_props.is_empty() && vm.arr_props.has(re_idx) {
         return SELF_CALL_DEOPT;
     }
-    let subj_len = match vm.heap.get(s_idx) {
-        HeapObj::Str(js) if js.is_ascii() && js.as_bytes().len() <= i32::MAX as usize => {
-            js.as_bytes().len()
-        }
-        _ => return SELF_CALL_DEOPT,
-    };
-    let start = if stateful {
-        li_v.as_int().max(0) as usize
-    } else {
-        0
-    };
-    if start > subj_len {
-        if stateful {
-            if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                re.last_index = Value::int(0);
-            }
-        }
-        vm.exec_spans.valid = 0;
-        return Value::NULL.bits();
-    }
     #[cfg(not(feature = "safe-sandbox"))]
     {
+        let subj_len = match vm.heap.get(s_idx) {
+            HeapObj::Str(js) if js.is_ascii() && js.as_bytes().len() <= i32::MAX as usize => {
+                js.as_bytes().len()
+            }
+            HeapObj::Str(js) if js.as_bytes().len() <= i32::MAX as usize => {
+                return exec_spans_non_ascii(
+                    vm,
+                    re_idx,
+                    s_idx,
+                    input,
+                    fbits,
+                    li_v,
+                    ngroups,
+                    has_named,
+                    req_len_mask,
+                    req_num_mask,
+                    allow_named,
+                    sticky,
+                    stateful,
+                );
+            }
+            HeapObj::Cons { .. } => {
+                vm.heap.flatten(s_idx);
+                match vm.heap.get(s_idx) {
+                    HeapObj::Str(js)
+                        if js.is_ascii() && js.as_bytes().len() <= i32::MAX as usize =>
+                    {
+                        js.as_bytes().len()
+                    }
+                    HeapObj::Str(js) if js.as_bytes().len() <= i32::MAX as usize => {
+                        return exec_spans_non_ascii(
+                            vm,
+                            re_idx,
+                            s_idx,
+                            input,
+                            fbits,
+                            li_v,
+                            ngroups,
+                            has_named,
+                            req_len_mask,
+                            req_num_mask,
+                            allow_named,
+                            sticky,
+                            stateful,
+                        );
+                    }
+                    _ => return SELF_CALL_DEOPT,
+                }
+            }
+            _ => return SELF_CALL_DEOPT,
+        };
+        let start = if stateful {
+            li_v.as_int().max(0) as usize
+        } else {
+            0
+        };
+        if start > subj_len {
+            if stateful {
+                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                    re.last_index = Value::int(0);
+                }
+            }
+            vm.exec_spans.valid = 0;
+            return Value::NULL.bits();
+        }
         // Fast dispatch (`PureLiteral` / `AsciiPlan` / `Prefilter`) first.
         let fast = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
             (HeapObj::RegExp(re), HeapObj::Str(js)) => {
@@ -7000,6 +7542,7 @@ pub(crate) extern "win64" fn jit_regexp_exec_spans(
                     vm.exec_spans.s_idx = s_idx;
                     vm.exec_spans.re_idx = re_idx;
                     vm.exec_spans.has_named = 0;
+                    vm.exec_spans.match_index_u16 = st as u32;
                     vm.exec_spans.subject = input;
                     vm.exec_spans.materialized = Value::UNDEFINED;
                     vm.exec_spans.valid = 1;
@@ -7076,6 +7619,7 @@ pub(crate) extern "win64" fn jit_regexp_exec_spans(
                 vm.exec_spans.s_idx = s_idx;
                 vm.exec_spans.re_idx = re_idx;
                 vm.exec_spans.has_named = u32::from(has_named);
+                vm.exec_spans.match_index_u16 = r.start as u32;
                 vm.exec_spans.subject = input;
                 vm.exec_spans.materialized = Value::UNDEFINED;
                 vm.exec_spans.valid = 1;
@@ -7085,9 +7629,513 @@ pub(crate) extern "win64" fn jit_regexp_exec_spans(
     }
     #[cfg(feature = "safe-sandbox")]
     {
-        let _ = (start, subj_len, stateful, sticky, has_named, ngroups);
+        let _ = (s_idx, input, li_v, sticky, stateful, has_named, ngroups);
         SELF_CALL_DEOPT
     }
+}
+
+/// - bit 48: `allow_named` (1 if named-group `.groups` consumers exist)
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_regexp_exec_spans(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    input_bits: u64,
+    callee_bits: u64,
+    req_masks: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    if !regexp_call_direct_enabled() {
+        return SELF_CALL_DEOPT;
+    }
+    let recv = Value::from_bits(recv_bits);
+    let input = Value::from_bits(input_bits);
+    if !recv.is_heap() || !input.is_heap() {
+        return SELF_CALL_DEOPT;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if !vm.captured_regexp_method_is_intrinsic(
+        crate::bytecode::RegExpMethod::Exec,
+        Value::from_bits(callee_bits),
+    ) {
+        return SELF_CALL_DEOPT;
+    }
+    exec_spans_core(vm, recv.heap_index(), input.heap_index(), input, req_masks, false)
+}
+
+/// Escape-free span-cached `str.match(re)` (non-global): skips match Array,
+/// `RegexpResultProps` / `SlotTable`, unused capture allocations, and window spills.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_str_match_spans(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    re_bits: u64,
+    callee_bits: u64,
+    req_masks: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    #[cfg(feature = "safe-sandbox")]
+    {
+        let _ = (vm, recv_bits, re_bits, callee_bits, req_masks);
+        SELF_CALL_DEOPT
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        if !string_regexp_call_direct_enabled() || !super::proxy_regexp::regexp_match_fast_on()
+        {
+            return SELF_CALL_DEOPT;
+        }
+        let recv = Value::from_bits(recv_bits);
+        let re_val = Value::from_bits(re_bits);
+        if !recv.is_heap() || !re_val.is_heap() {
+            return SELF_CALL_DEOPT;
+        }
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        if !vm.captured_regexp_method_is_intrinsic(
+            crate::bytecode::RegExpMethod::Match,
+            Value::from_bits(callee_bits),
+        ) {
+            return SELF_CALL_DEOPT;
+        }
+        let re_idx = re_val.heap_index();
+        if !vm.regexp_match_proto_ok(re_idx) {
+            return SELF_CALL_DEOPT;
+        }
+        let r = exec_spans_core(vm, re_idx, recv.heap_index(), recv, req_masks, true);
+        if r != SELF_CALL_DEOPT {
+            super::builtins::builtin_stats_count(vm, recv, "match");
+            super::proxy_regexp::rxstats::count_string_call_direct_hit(false, true);
+        }
+        r
+    }
+}
+
+/// Materialize capture `k` (`0..=8`) from `vm.exec_spans` directly as a JS
+/// string (or `undefined` if unmatched), avoiding match Array / `RegexpResultProps`
+/// and unused capture allocations. Never invokes GC or user JS.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_exec_span_str(vm: *mut core::ffi::c_void, k: u32) -> u64 {
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let idx = (k as usize) * 2;
+    let st = vm.exec_spans.spans[idx];
+    if st == u32::MAX {
+        return Value::UNDEFINED.bits();
+    }
+    let en = vm.exec_spans.spans[idx + 1];
+    if vm.exec_spans.valid == 1 {
+        vm.ascii_slice_value(vm.exec_spans.s_idx, st as usize..en as usize)
+            .bits()
+    } else {
+        vm.exec_span_u16_value(st as usize, en as usize).bits()
+    }
+}
+
+/// Zero-`write_state`, zero-alloc `re.exec(str)` when only nullness/truthiness
+/// is observed (`RegExpExecMode::BoolOnly`). Returns `TRUE`/`NULL` or `SELF_CALL_DEOPT`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_regexp_exec_bool_reg(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    input_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    use crate::vm::proxy_regexp::{ITFB_GLOBAL, ITFB_STICKY};
+    if !regexp_call_direct_enabled() {
+        return SELF_CALL_DEOPT;
+    }
+    let recv = Value::from_bits(recv_bits);
+    let input = Value::from_bits(input_bits);
+    if !recv.is_heap() || !input.is_heap() {
+        return SELF_CALL_DEOPT;
+    }
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let re_idx = recv.heap_index();
+    let (fbits, li_v) = match vm.heap.get(re_idx) {
+        HeapObj::RegExp(re) if re.last_index.is_int() => (re.core.flag_bits, re.last_index),
+        _ => return SELF_CALL_DEOPT,
+    };
+    #[cfg(not(feature = "safe-sandbox"))]
+    if matches!(vm.heap.get(input.heap_index()), HeapObj::Cons { .. }) {
+        vm.heap.flatten(input.heap_index());
+    }
+    if !matches!(vm.heap.get(input.heap_index()), HeapObj::Str(_)) {
+        return SELF_CALL_DEOPT;
+    }
+    if !vm.captured_regexp_method_is_intrinsic(
+        crate::bytecode::RegExpMethod::Exec,
+        Value::from_bits(callee_bits),
+    ) || !vm.regexp_exec_fast_ok(re_idx)
+    {
+        return SELF_CALL_DEOPT;
+    }
+    let stateful = (fbits & (ITFB_GLOBAL | ITFB_STICKY)) != 0;
+    if !stateful {
+        let r = d3_regexp_bool_core(vm, re_idx, input, fbits, Value::NULL.bits());
+        if r != SELF_CALL_DEOPT {
+            super::builtins::builtin_stats_count(vm, recv, "exec");
+            super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
+        }
+        return r;
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        if !vm.arr_props.is_empty() && vm.arr_props.has(re_idx) {
+            return SELF_CALL_DEOPT;
+        }
+        let s_idx = input.heap_index();
+        let subj_len = match vm.heap.get(s_idx) {
+            HeapObj::Str(js) if js.is_ascii() && js.as_bytes().len() <= i32::MAX as usize => {
+                js.as_bytes().len()
+            }
+            _ => return SELF_CALL_DEOPT,
+        };
+        let sticky = (fbits & ITFB_STICKY) != 0;
+        let start = li_v.as_int().max(0) as usize;
+        if start > subj_len {
+            if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                re.last_index = Value::int(0);
+            }
+            super::builtins::builtin_stats_count(vm, recv, "exec");
+            super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
+            return Value::NULL.bits();
+        }
+        let fast = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
+            (HeapObj::RegExp(re), HeapObj::Str(js)) => {
+                let hay = js.as_bytes();
+                match re.core.ascii_dispatch_cached() {
+                    crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                        let hit = if sticky {
+                            hay[start..]
+                                .starts_with(lit.finder.needle())
+                                .then_some(start)
+                        } else {
+                            lit.finder.find(&hay[start..]).map(|rel| start + rel)
+                        };
+                        Some(hit.map(|p| (p, p + lit.utf16_len)))
+                    }
+                    crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => {
+                        match plan.find_next_checked(hay, start, sticky) {
+                            crate::heap::AsciiPlanMatch::Found(st, en) => Some(Some((st, en))),
+                            crate::heap::AsciiPlanMatch::Miss => Some(None),
+                            crate::heap::AsciiPlanMatch::Fallback => None,
+                        }
+                    }
+                    crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                        (!pf.may_match(hay, start, sticky)).then_some(None)
+                    }
+                    crate::heap::RegExpAsciiDispatch::None => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(hit) = fast {
+            super::builtins::builtin_stats_count(vm, recv, "exec");
+            super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
+            return match hit {
+                None => {
+                    if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                        re.last_index = Value::int(0);
+                    }
+                    Value::NULL.bits()
+                }
+                Some((st, en)) => {
+                    if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                        re.last_index = Value::int(en as i32);
+                    }
+                    vm.regexp_record_statics_literal(input, s_idx, st, en, subj_len, true);
+                    Value::TRUE.bits()
+                }
+            };
+        }
+        let ngroups = match vm.heap.get(re_idx) {
+            HeapObj::RegExp(re) if re.regex.capture_count() <= 8 => re.regex.capture_count(),
+            _ => return SELF_CALL_DEOPT,
+        };
+        vm.ensure_regexp_ascii_twin_deferred(re_idx, subj_len);
+        let mut caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+        let found = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
+            (HeapObj::RegExp(re), HeapObj::Str(js)) => {
+                let subj = js.as_str_wf();
+                match re.ascii_twin.get() {
+                    Some(Some(twin)) => {
+                        twin.find_first_ascii_caps(subj, start, sticky, &mut caps[..ngroups])
+                    }
+                    _ => re
+                        .regex
+                        .find_first_ascii_caps(subj, start, sticky, &mut caps[..ngroups]),
+                }
+            }
+            _ => None,
+        };
+        super::builtins::builtin_stats_count(vm, recv, "exec");
+        super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
+        return match found {
+            None => {
+                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                    re.last_index = Value::int(0);
+                }
+                Value::NULL.bits()
+            }
+            Some(r) => {
+                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                    re.last_index = Value::int(r.end as i32);
+                }
+                vm.regexp_record_statics_caps(
+                    input,
+                    s_idx,
+                    r.start,
+                    r.end,
+                    &caps[..ngroups],
+                    subj_len,
+                    true,
+                );
+                Value::TRUE.bits()
+            }
+        };
+    }
+    #[cfg(feature = "safe-sandbox")]
+    {
+        let _ = li_v;
+        SELF_CALL_DEOPT
+    }
+}
+
+/// Zero-`write_state`, zero-alloc `str.match(re)` when only nullness/truthiness
+/// is observed (`RegExpExecMode::BoolOnly`). Returns `TRUE`/`NULL` or `SELF_CALL_DEOPT`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_str_match_bool_reg(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    re_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    #[cfg(feature = "safe-sandbox")]
+    {
+        let _ = (vm, recv_bits, re_bits, callee_bits);
+        SELF_CALL_DEOPT
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        use crate::vm::proxy_regexp::{ITFB_GLOBAL, ITFB_STICKY};
+        if !string_regexp_call_direct_enabled() || !super::proxy_regexp::regexp_match_fast_on()
+        {
+            return SELF_CALL_DEOPT;
+        }
+        let recv = Value::from_bits(recv_bits);
+        let re_val = Value::from_bits(re_bits);
+        if !recv.is_heap() || !re_val.is_heap() {
+            return SELF_CALL_DEOPT;
+        }
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let s_idx = recv.heap_index();
+        if matches!(vm.heap.get(s_idx), HeapObj::Cons { .. }) {
+            vm.heap.flatten(s_idx);
+        }
+        if !matches!(vm.heap.get(s_idx), HeapObj::Str(_)) {
+            return SELF_CALL_DEOPT;
+        }
+        if !vm.captured_regexp_method_is_intrinsic(
+            crate::bytecode::RegExpMethod::Match,
+            Value::from_bits(callee_bits),
+        ) {
+            return SELF_CALL_DEOPT;
+        }
+        let re_idx = re_val.heap_index();
+        let (fbits, li_is_int) = match vm.heap.get(re_idx) {
+            HeapObj::RegExp(re) => (re.core.flag_bits, re.last_index.is_int()),
+            _ => return SELF_CALL_DEOPT,
+        };
+        if !li_is_int || !vm.regexp_match_proto_ok(re_idx) {
+            return SELF_CALL_DEOPT;
+        }
+        if (fbits & (ITFB_GLOBAL | ITFB_STICKY)) == 0 {
+            let r = d3_regexp_bool_core(vm, re_idx, recv, fbits, Value::NULL.bits());
+            if r != SELF_CALL_DEOPT {
+                super::builtins::builtin_stats_count(vm, recv, "match");
+                super::proxy_regexp::rxstats::count_string_call_direct_hit(false, true);
+            }
+            return r;
+        }
+        // Global non-sticky `if (str.match(/.../g))`: fast zero-alloc no-match skip
+        // (resets `lastIndex = 0`, leaves Annex-B statics untouched).
+        if (fbits & ITFB_GLOBAL) != 0 && (fbits & ITFB_STICKY) == 0 {
+            let no_match = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
+                (HeapObj::RegExp(re), HeapObj::Str(js)) if js.is_ascii() => {
+                    let hay = js.as_bytes();
+                    match re.core.ascii_dispatch_cached() {
+                        crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                            lit.finder.find(hay).is_none()
+                        }
+                        crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
+                            plan.find_next_checked(hay, 0, false),
+                            crate::heap::AsciiPlanMatch::Miss
+                        ),
+                        crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                            !pf.may_match(hay, 0, false)
+                        }
+                        crate::heap::RegExpAsciiDispatch::None => false,
+                    }
+                }
+                _ => false,
+            };
+            if no_match {
+                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                    re.last_index = Value::int(0);
+                }
+                super::builtins::builtin_stats_count(vm, recv, "match");
+                super::proxy_regexp::rxstats::count_string_call_direct_hit(false, true);
+                return Value::NULL.bits();
+            }
+        }
+        SELF_CALL_DEOPT
+    }
+}
+
+/// Register-arg zero-`write_state` fast path for escaping `str.match(re)` (`argc == 1`):
+/// runs `regexp_match_pristine_direct` (never runs JS, never polls GC).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_str_match_direct_reg(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    re_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    #[cfg(feature = "safe-sandbox")]
+    {
+        let _ = (vm, recv_bits, re_bits, callee_bits);
+        SELF_CALL_DEOPT
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        if !string_regexp_call_direct_enabled() {
+            return SELF_CALL_DEOPT;
+        }
+        catch_effectful_jit_u64(|| unsafe {
+            let vm = &mut *(vm as *mut Vm);
+            let recv = Value::from_bits(recv_bits);
+            let re_val = Value::from_bits(re_bits);
+            if !recv.is_heap()
+                || !matches!(
+                    vm.heap.get(recv.heap_index()),
+                    HeapObj::Str(_) | HeapObj::Cons { .. }
+                )
+            {
+                return SELF_CALL_DEOPT;
+            }
+            if !vm.captured_regexp_method_is_intrinsic(
+                crate::bytecode::RegExpMethod::Match,
+                Value::from_bits(callee_bits),
+            ) {
+                return SELF_CALL_DEOPT;
+            }
+            let Some(re) = vm.as_regexp(re_val) else {
+                return SELF_CALL_DEOPT;
+            };
+            if let Some(res) = vm.regexp_match_pristine_direct(re, recv) {
+                super::builtins::builtin_stats_count(vm, recv, "match");
+                super::proxy_regexp::rxstats::count_string_call_direct_hit(false, true);
+                return match res {
+                    Ok(v) => v.bits(),
+                    Err(t) => vm.jit_thrown_to_sentinel(t),
+                };
+            }
+            SELF_CALL_DEOPT
+        })
+    }
+}
+
+/// Register-arg zero-`write_state` fast path for `str.replace(re, repl)` (`argc == 2`):
+/// handles primitive string replacements (never runs JS, never polls GC) and
+/// callable replacers with proven 0-match on ASCII subjects; declines matching
+/// callable replacers or non-pristine objects to `SELF_CALL_DEOPT`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_str_replace_direct_reg(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    if !string_regexp_call_direct_enabled() {
+        return SELF_CALL_DEOPT;
+    }
+    catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm as *mut Vm);
+        let recv = Value::from_bits(recv_bits);
+        let arg0 = Value::from_bits(arg0_bits);
+        let repl = Value::from_bits(arg1_bits);
+        let s_idx = if recv.is_heap()
+            && matches!(
+                vm.heap.get(recv.heap_index()),
+                HeapObj::Str(_) | HeapObj::Cons { .. }
+            ) {
+            recv.heap_index()
+        } else {
+            return SELF_CALL_DEOPT;
+        };
+        if !vm.captured_regexp_method_is_intrinsic(
+            crate::bytecode::RegExpMethod::Replace,
+            Value::from_bits(callee_bits),
+        ) {
+            return SELF_CALL_DEOPT;
+        }
+        let Some(re) = vm.as_regexp(arg0) else {
+            return SELF_CALL_DEOPT;
+        };
+        if (!vm.arr_props.is_empty() && vm.arr_props.has(re)) || !vm.regexp_replace_fast_ok(re) {
+            return SELF_CALL_DEOPT;
+        }
+        let primitive_string = repl.is_heap()
+            && matches!(
+                vm.heap.get(repl.heap_index()),
+                HeapObj::Str(_) | HeapObj::Cons { .. }
+            );
+        if primitive_string {
+            let global = matches!(
+                vm.heap.get(re),
+                HeapObj::RegExp(r) if (r.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0
+            );
+            super::builtins::builtin_stats_count(vm, recv, "replace");
+            super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+            return match vm.regex_replace(s_idx, re, repl, global) {
+                Ok(v) => v.bits(),
+                Err(t) => vm.jit_thrown_to_sentinel(t),
+            };
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if vm.is_callable(repl) {
+            vm.heap.flatten(s_idx);
+            let no_match = match (vm.heap.get(s_idx), vm.heap.get(re)) {
+                (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
+                    let subj_b = sj.as_bytes();
+                    if let Some(lit) = r.core.pure_literal_finder() {
+                        lit.finder.find(subj_b).is_none()
+                    } else if r.regex.capture_count() == 0 {
+                        if let Some(plan) = r.core.ascii_plan_cached() {
+                            matches!(
+                                plan.find_next_checked(subj_b, 0, false),
+                                crate::heap::AsciiPlanMatch::Miss
+                            )
+                        } else {
+                            !r.core.ascii_prefilter_cached().may_match(subj_b, 0, false)
+                        }
+                    } else {
+                        !r.core.ascii_prefilter_cached().may_match(subj_b, 0, false)
+                    }
+                }
+                _ => false,
+            };
+            if no_match {
+                super::builtins::builtin_stats_count(vm, recv, "replace");
+                super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+                return Value::heap(s_idx).bits();
+            }
+        }
+        SELF_CALL_DEOPT
+    })
 }
 
 /// Pure zero-GC numeric conversion of cached capture `k` (`0..=8`) from
@@ -7118,7 +8166,7 @@ fn resolve_exec_span_group(
     packed: u64,
     by_shape: u32,
 ) -> Option<Option<(u32, u32)>> {
-    if vm.exec_spans.valid == 0 || vm.exec_spans.has_named == 0 {
+    if vm.exec_spans.valid != 1 || vm.exec_spans.has_named == 0 {
         return None;
     }
     let HeapObj::RegExp(re) = vm.heap.get(vm.exec_spans.re_idx) else {

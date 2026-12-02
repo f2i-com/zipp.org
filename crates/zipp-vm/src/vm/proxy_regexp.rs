@@ -1119,6 +1119,12 @@ env_off_switch!(
     fn regexp_match_fast_enabled() = "ZIPP_NO_REGEXP_MATCH_FAST"
 );
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[inline]
+pub(crate) fn regexp_match_fast_on() -> bool {
+    regexp_match_fast_enabled()
+}
+
 /// Short-subject ASCII execs a RegExp runs on its base program before its
 /// byte-optimized twin is built (`Vm::ensure_regexp_ascii_twin_deferred`).
 const TWIN_DEFER_EXECS: u8 = 3;
@@ -2822,24 +2828,23 @@ impl<'p> Vm<'p> {
     /// verifies `re`'s prototype is `%RegExp.prototype%`, `re` has no own
     /// `arr_props` (so no own shadows and `lastIndex` is writable), and
     /// `%RegExp.prototype%`'s `@@match`, `exec`, `flags`, and 8 flag accessors
-    /// are all still intrinsic.
+    /// Verify `re` has pristine `RegExp.prototype` with unmodified `@@match`
+    /// and `exec` intrinsics and no own `arr_props` (shared by `str.match(re)`
+    /// direct, `BoolOnly`, and `Spans` lanes).
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
-    pub(crate) fn regexp_match_pristine_direct(&mut self, re: u32, recv: Value) -> Option<Result<Value, Thrown>> {
-        if !regexp_match_fast_enabled() {
-            return None;
-        }
+    pub(crate) fn regexp_match_proto_ok(&self, re: u32) -> bool {
         let pbits = self.proto_of.raw_bits(re);
         if pbits != 0 {
             let p = Value::from_bits(pbits);
             if !p.is_heap() || p.heap_index() != self.regexp_proto {
-                return None;
+                return false;
             }
         }
         if !self.arr_props.is_empty() && self.arr_props.has(re) {
-            return None;
+            return false;
         }
-        let proto_ok = match self.heap.get(self.regexp_proto) {
+        match self.heap.get(self.regexp_proto) {
             HeapObj::Object(m) => {
                 if let Some(c) = self.regexp_proto_fast_slots_get(m) {
                     let vals = m.vals_slice();
@@ -2853,8 +2858,14 @@ impl<'p> Vm<'p> {
                 }
             }
             _ => false,
-        };
-        if !proto_ok {
+        }
+    }
+
+    /// are all still intrinsic.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn regexp_match_pristine_direct(&mut self, re: u32, recv: Value) -> Option<Result<Value, Thrown>> {
+        if !regexp_match_fast_enabled() || !self.regexp_match_proto_ok(re) {
             return None;
         }
         let (fbits, li_is_int) = match self.heap.get(re) {
@@ -6084,14 +6095,42 @@ impl<'p> Vm<'p> {
         Ok(Some(r))
     }
 
+    /// Slice `[st..en)` from `self.exec_spans.subject` when `exec_spans.valid == 2`
+    /// (UTF-16 code-unit spans on a non-ASCII subject). Uses the cached UTF-16 buffer
+    /// in `O(en - st)` time without rescanning from the start of the string.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn exec_span_u16_value(&mut self, st: usize, en: usize) -> Value {
+        if st == en {
+            return Value::heap(crate::heap::INTERN_EMPTY);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let input = self.exec_spans.subject;
+            let u16s = self.regex_subject_units_take(input);
+            let out = if st == 0 && en == u16s.len() {
+                input
+            } else {
+                self.units_value(&u16s[st..en])
+            };
+            self.regex_subject_units_put(input, u16s);
+            out
+        }
+        #[cfg(feature = "safe-sandbox")]
+        {
+            let _ = (st, en);
+            Value::UNDEFINED
+        }
+    }
+
     /// Cold deopt/bail materializer for Tier O's `ExecSpansCache`: turns the
-    /// cached raw byte spans into the exact JS match Array + `RegexpResultProps`
+    /// cached raw byte/UTF-16 spans into the exact JS match Array + `RegexpResultProps`
     /// (+ `.groups` when `has_named != 0`). Idempotent via `exec_spans.materialized`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn materialize_exec_spans(&mut self) -> Value {
-        if self.exec_spans.valid == 0 {
+        let valid = self.exec_spans.valid;
+        if valid == 0 {
             return Value::NULL;
         }
         if self.exec_spans.materialized != Value::UNDEFINED {
@@ -6106,20 +6145,56 @@ impl<'p> Vm<'p> {
         let spans = self.exec_spans.spans;
         let mstart = spans[0] as usize;
         let mend = spans[1] as usize;
-        let whole = self.ascii_slice_value(s_idx, mstart..mend);
         let mut elems = self.heap.take_arr_buf(1 + ngroups);
-        elems.push(whole);
-        for g in 0..ngroups {
-            let cs = spans[2 + 2 * g];
-            let ce = spans[3 + 2 * g];
-            let v = if cs == u32::MAX {
-                Value::UNDEFINED
-            } else if cs as usize == mstart && ce as usize == mend {
-                whole
-            } else {
-                self.ascii_slice_value(s_idx, cs as usize..ce as usize)
-            };
-            elems.push(v);
+        if valid == 1 {
+            let whole = self.ascii_slice_value(s_idx, mstart..mend);
+            elems.push(whole);
+            for g in 0..ngroups {
+                let cs = spans[2 + 2 * g];
+                let ce = spans[3 + 2 * g];
+                let v = if cs == u32::MAX {
+                    Value::UNDEFINED
+                } else if cs as usize == mstart && ce as usize == mend {
+                    whole
+                } else {
+                    self.ascii_slice_value(s_idx, cs as usize..ce as usize)
+                };
+                elems.push(v);
+            }
+        } else {
+            #[cfg(not(feature = "safe-sandbox"))]
+            {
+                let u16s = self.regex_subject_units_take(input_val);
+                let u16_len = u16s.len();
+                let slice_u16 = |vm: &mut Vm, st: usize, en: usize| -> Value {
+                    if st == en {
+                        Value::heap(crate::heap::INTERN_EMPTY)
+                    } else if st == 0 && en == u16_len {
+                        input_val
+                    } else {
+                        vm.units_value(&u16s[st..en])
+                    }
+                };
+                let whole = slice_u16(self, mstart, mend);
+                elems.push(whole);
+                for g in 0..ngroups {
+                    let cs = spans[2 + 2 * g];
+                    let ce = spans[3 + 2 * g];
+                    let v = if cs == u32::MAX {
+                        Value::UNDEFINED
+                    } else if cs as usize == mstart && ce as usize == mend {
+                        whole
+                    } else {
+                        slice_u16(self, cs as usize, ce as usize)
+                    };
+                    elems.push(v);
+                }
+                self.regex_subject_units_put(input_val, u16s);
+            }
+            #[cfg(feature = "safe-sandbox")]
+            {
+                unreachable!("valid == 2 is never populated under safe-sandbox");
+            }
         }
         let groups = if has_named {
             let re_core = match self.heap.get(re_idx) {
@@ -6157,7 +6232,7 @@ impl<'p> Vm<'p> {
             arr_idx,
             RegexpResultProps {
                 values: [
-                    Value::num(mstart as f64),
+                    Value::num(self.exec_spans.match_index_u16 as f64),
                     input_val,
                     groups,
                     Value::UNDEFINED,
@@ -6532,7 +6607,7 @@ impl<'p> Vm<'p> {
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
-    pub(super) fn regex_subject_units_take(&mut self, subject: Value) -> Vec<u16> {
+    pub(crate) fn regex_subject_units_take(&mut self, subject: Value) -> Vec<u16> {
         if subject.is_heap() {
             let idx = subject.heap_index();
             self.heap.flatten(idx);
@@ -6592,6 +6667,14 @@ impl<'p> Vm<'p> {
         // An ASCII slice of a non-ASCII subject (most tokens of mixed text):
         // its bytes are its units, with no WTF-8 encoding or rescan.
         if units.iter().all(|&u| u < 0x80) {
+            if units.len() <= crate::heap::STR_INLINE_CAP {
+                let mut stack = [0u8; crate::heap::STR_INLINE_CAP];
+                for (dst, &u) in stack.iter_mut().zip(units.iter()) {
+                    *dst = u as u8;
+                }
+                let js = crate::heap::JsStr::from_ascii_slice(&stack[..units.len()]);
+                return Value::heap(self.heap.alloc_str_settled_packed_ascii(js));
+            }
             let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
             return Value::heap(self.heap.alloc_js(crate::heap::JsStr::from_ascii(bytes)));
         }
@@ -9622,9 +9705,14 @@ impl<'p> Vm<'p> {
                 _ => 0,
             };
             #[cfg(not(feature = "safe-sandbox"))]
-            let mut out: Vec<u8> = self
-                .heap
-                .try_take_byte_buf_pooled(subj_len.saturating_add(16));
+            let mut out: Vec<u8> = if subj_len > crate::heap::STR_INLINE_CAP
+                || repl_tmpl.len() > crate::heap::STR_INLINE_CAP
+            {
+                self.heap.take_byte_buf(subj_len.saturating_add(16))
+            } else {
+                self.heap
+                    .try_take_byte_buf_pooled(subj_len.saturating_add(16))
+            };
             #[cfg(feature = "safe-sandbox")]
             let mut out: Vec<u8> = Vec::with_capacity(subj_len.saturating_add(16));
             let subject: &str = match self.heap.get(s_idx) {

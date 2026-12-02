@@ -5334,14 +5334,17 @@ mod helpers_json;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[repr(C)]
 pub(crate) struct ExecSpansCache {
-    /// `[start_0, end_0, ..., start_8, end_8]` in bytes (`u32::MAX` = unmatched).
+    /// `[start_0, end_0, ..., start_8, end_8]` (`u32::MAX` = unmatched).
+    /// Byte offsets when `valid == 1` (ASCII), UTF-16 code-unit offsets when `valid == 2`.
     pub(crate) spans: [u32; 18],
     pub(crate) ngroups: u32,
     pub(crate) s_idx: u32,
     pub(crate) re_idx: u32,
+    /// `0` = invalid, `1` = ASCII byte spans, `2` = UTF-16 code-unit spans.
     pub(crate) valid: u32,
     pub(crate) has_named: u32,
-    pub(crate) _pad: u32,
+    /// UTF-16 code-unit `m.index` (equals `spans[0]` for ASCII; exact UTF-16 offset for non-ASCII).
+    pub(crate) match_index_u16: u32,
     pub(crate) subject: Value,
     pub(crate) materialized: Value,
 }
@@ -5355,7 +5358,7 @@ impl ExecSpansCache {
         re_idx: 0,
         valid: 0,
         has_named: 0,
-        _pad: 0,
+        match_index_u16: 0,
         subject: Value::UNDEFINED,
         materialized: Value::UNDEFINED,
     };

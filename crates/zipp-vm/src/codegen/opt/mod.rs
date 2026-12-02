@@ -578,7 +578,7 @@ pub(crate) fn compile(
             }
         }
     }
-    let alloc = alloc::allocate(&func, false);
+    let alloc = alloc::allocate(&func, None);
     let (f, d3_entry) = emit::emit(&func, &alloc, env.prop_key_ids, &env.shared_stubs)?;
     // The reads built knowing nothing of their receivers: the ones a replan
     // may build better (`Jit::opt_slow_read_due`).

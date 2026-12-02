@@ -300,21 +300,23 @@ pub(crate) enum CallLane {
     },
 }
 
-/// Execution mode for `Op::RegExpMethod` (`Exec`), refined by `hoist::optimize_regexp_exec`.
+/// Execution mode for `Op::RegExpMethod` (`Exec` / `Match`), refined by `hoist::optimize_regexp_exec`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegExpExecMode {
-    /// Ordinary `re.exec(s)` returning a real JS match Array or `null`.
+    /// Ordinary `re.exec(s)` / `s.match(re)` returning a real JS match Array or `null`.
     Normal,
-    /// Escape-free boolean-only `re.exec(s)` (only nullness/truthiness observed):
+    /// Escape-free boolean-only `re.exec(s)` / `s.match(re)` (only nullness/truthiness observed):
     /// returns `Value::TRUE` on match or `Value::NULL` on miss without allocating.
     BoolOnly,
-    /// Escape-free span-cached `re.exec(s)`: stores capture spans in `Vm::exec_spans`
-    /// and returns `Value::TRUE` on match / `Value::NULL` on miss; consumers read spans
-    /// via `Op::RegExpSpan*` and cold bails materialize the real Array/groups on demand.
+    /// Escape-free span-cached `re.exec(s)` / non-global `s.match(re)`: stores capture spans
+    /// in `Vm::exec_spans` and returns `Value::TRUE` on match / `Value::NULL` on miss; consumers
+    /// read spans via `Op::RegExpSpan*` and cold bails materialize the real Array/groups on demand.
     Spans {
         req_len_mask: u16,
         req_num_mask: u16,
+        req_str_mask: u16,
         allow_named: bool,
+        require_arr_iter: bool,
     },
 }
 
@@ -354,8 +356,8 @@ pub(crate) enum MethodIntr {
 
 impl MethodIntr {
     /// True when the helper never allocates, triggers GC, throws, or runs JS,
-    /// so only `obj` and `arg0` need to be flushed to the window before calling
-    /// it and full `write_state` can be deferred until decline.
+    /// so only `obj` and `args[0..argc]` need to be flushed to the window
+    /// before calling it and full `write_state` can be deferred until decline.
     #[inline]
     pub(crate) fn is_pure_no_gc(self) -> bool {
         matches!(
@@ -603,6 +605,7 @@ pub(crate) enum Op {
         packed: u64,
         ta: Option<u8>,
         inlined: bool,
+        f64_ok: bool,
         keyed: Option<super::KeyedGetPlan>,
     },
     /// `obj[key] = val`, as `GetIndex`: a present element overwritten, else
@@ -974,6 +977,7 @@ pub(crate) enum Op {
         this_ssa: V,
         arg_base: u16,
         arg0_v: Option<V>,
+        arg1_v: Option<V>,
         argc: u16,
         ip: u32,
         packed: u64,
@@ -983,10 +987,17 @@ pub(crate) enum Op {
     ToNum { src: V, ip: u32 },
     /// Zero-alloc `m[k].length` from `Vm::exec_spans` (`Rep::I32` or `Rep::Tagged`).
     RegExpSpanLen { exec_v: V, k: u8 },
+    /// Zero-alloc `m.length` (`ngroups + 1`) from `Vm::exec_spans` (`Rep::I32` or `Rep::Tagged`).
+    RegExpSpanArrLen { exec_v: V },
     /// Zero-alloc `m.index` from `Vm::exec_spans` (`Rep::Tagged`).
     RegExpSpanIndex { exec_v: V },
     /// Zero-alloc `+m[k]` from `Vm::exec_spans` via `jit_exec_span_to_num` (`Rep::Tagged`).
     RegExpSpanNum { exec_v: V, k: u8 },
+    /// Direct string capture `m[k]` from `Vm::exec_spans` via `jit_exec_span_str` (`Rep::Tagged`).
+    RegExpSpanStr { exec_v: V, k: u8 },
+    /// Virtual `IterToArray` pass-through for destructuring (`const [a, b] = m`)
+    /// backed by `Vm::exec_spans` (`Rep::Tagged`; materializes `m` on cold bail).
+    RegExpSpanIter { exec_v: V },
     /// Virtual `m.groups` token backed by `Vm::exec_spans` (`Rep::Tagged`).
     RegExpSpanGroups { exec_v: V },
     /// Zero-alloc `m.groups.<prop>.length` via `jit_exec_span_group_len`.
@@ -1103,6 +1114,7 @@ impl Op {
                 | Op::RegExpMethod { .. }
                 | Op::ToNum { .. }
                 | Op::RegExpSpanNum { .. }
+                | Op::RegExpSpanStr { .. }
                 | Op::RegExpSpanGroupLen { .. }
                 | Op::RegExpSpanGroupNum { .. }
                 | Op::RegExpLitTest { .. }
@@ -1216,6 +1228,7 @@ impl Op {
                 | Op::RegExpMethod { .. }
                 | Op::ToNum { .. }
                 | Op::RegExpSpanNum { .. }
+                | Op::RegExpSpanStr { .. }
                 | Op::RegExpSpanGroupLen { .. }
                 | Op::RegExpSpanGroupNum { .. }
                 | Op::IterToArray { .. }
@@ -1308,12 +1321,16 @@ impl Op {
                 callee_v,
                 this_ssa,
                 arg0_v,
+                arg1_v,
                 ..
             } => {
                 f(callee_v);
                 f(this_ssa);
                 if let Some(a0) = arg0_v {
                     f(a0);
+                }
+                if let Some(a1) = arg1_v {
+                    f(a1);
                 }
             }
             Op::MakeCell { init, .. } => {
@@ -1388,8 +1405,11 @@ impl Op {
             | Op::NewEmptyColl { callee: a, .. }
             | Op::ToNum { src: a, .. }
             | Op::RegExpSpanLen { exec_v: a, .. }
+            | Op::RegExpSpanArrLen { exec_v: a }
             | Op::RegExpSpanIndex { exec_v: a }
             | Op::RegExpSpanNum { exec_v: a, .. }
+            | Op::RegExpSpanStr { exec_v: a, .. }
+            | Op::RegExpSpanIter { exec_v: a }
             | Op::RegExpSpanGroups { exec_v: a }
             | Op::RegExpSpanGroupLen { groups_v: a, .. }
             | Op::RegExpSpanGroupNum { groups_v: a, .. } => f(a),
@@ -1541,12 +1561,16 @@ impl Op {
                 callee_v,
                 this_ssa,
                 arg0_v,
+                arg1_v,
                 ..
             } => {
                 *callee_v = f(*callee_v);
                 *this_ssa = f(*this_ssa);
                 if let Some(a0) = arg0_v {
                     *a0 = f(*a0);
+                }
+                if let Some(a1) = arg1_v {
+                    *a1 = f(*a1);
                 }
             }
             Op::MakeCell { init, .. } => {
@@ -1621,8 +1645,11 @@ impl Op {
             | Op::NewEmptyColl { callee: a, .. }
             | Op::ToNum { src: a, .. }
             | Op::RegExpSpanLen { exec_v: a, .. }
+            | Op::RegExpSpanArrLen { exec_v: a }
             | Op::RegExpSpanIndex { exec_v: a }
             | Op::RegExpSpanNum { exec_v: a, .. }
+            | Op::RegExpSpanStr { exec_v: a, .. }
+            | Op::RegExpSpanIter { exec_v: a }
             | Op::RegExpSpanGroups { exec_v: a }
             | Op::RegExpSpanGroupLen { groups_v: a, .. }
             | Op::RegExpSpanGroupNum { groups_v: a, .. } => {
@@ -2716,33 +2743,30 @@ fn inlinable_ops(
         if !is_inline_str_case
             && matches!(*i, Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::CallMethod { .. })
         {
-            let Some(&sub_site) = callee.sites.get(&ip) else {
+            let nested_ops = callee
+                .sites
+                .get(&ip)
+                .and_then(|sub_site| {
+                    let sub_fid = sub_site.single_fid()?;
+                    let sub_callee = callees.get(&sub_fid)?;
+                    inlinable_ops(
+                        sub_callee,
+                        sub_fid,
+                        sub_site.method(),
+                        true,
+                        math,
+                        has_bool_fn,
+                        callees,
+                        depth + 1,
+                        stack,
+                    )
+                });
+            if let Some(sub_ops) = nested_ops {
+                total_ops += sub_ops;
+            } else {
                 ok = false;
                 break;
-            };
-            let Some(sub_fid) = sub_site.single_fid() else {
-                ok = false;
-                break;
-            };
-            let Some(sub_callee) = callees.get(&sub_fid) else {
-                ok = false;
-                break;
-            };
-            let Some(sub_ops) = inlinable_ops(
-                sub_callee,
-                sub_fid,
-                sub_site.method(),
-                true,
-                math,
-                has_bool_fn,
-                callees,
-                depth + 1,
-                stack,
-            ) else {
-                ok = false;
-                break;
-            };
-            total_ops += sub_ops;
+            }
             if total_ops > MAX_INLINE_OPS * 2 {
                 ok = false;
                 break;
@@ -4650,7 +4674,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         .iter()
         .map(|(&ip, &child)| (ip as u32, child))
         .collect();
-    let d3_proto_ok = !top.handlers
+    let d3_proto_ok = (!top.handlers || lazy_ff)
         && func_id < 0x0100_0000
         && !p.is_generator
         && !p.is_async
@@ -5178,6 +5202,7 @@ fn translate(
                     packed: obj as u64 | (key as u64) << 16,
                     ta,
                     inlined: !f.is_top,
+                    f64_ok: f.is_top && !f.generic(ip),
                     keyed: f.keyed_get.and_then(|m| m.get(&ip)).cloned(),
                 },
                 Rep::Tagged,
@@ -5187,7 +5212,13 @@ fn translate(
         Instr::SetIndex { obj, key, val } => {
             let o = b.tagged(defs[obj as usize]);
             let k = b.index_key(defs[key as usize]);
-            let x = b.tagged(defs[val as usize]);
+            let ta = f.ta_regs.iter().position(|&r| r == obj).map(|k| k as u8);
+            let keyed = f.keyed_set.and_then(|m| m.get(&ip)).cloned();
+            let x = if ta.is_some() && keyed.is_none() && b.rep(defs[val as usize]) == Rep::F64 {
+                defs[val as usize]
+            } else {
+                b.tagged(defs[val as usize])
+            };
             let s = fs.id(b, defs);
             b.push_out(
                 Op::SetIndex {
@@ -5196,8 +5227,8 @@ fn translate(
                     val: x,
                     ip: ip as u32,
                     packed: obj as u64 | (key as u64) << 16 | (val as u64) << 32 | 1 << 56,
-                    ta: f.ta_regs.iter().position(|&r| r == obj).map(|k| k as u8),
-                    keyed: f.keyed_set.and_then(|m| m.get(&ip)).cloned(),
+                    ta,
+                    keyed,
                 },
                 Rep::Void,
                 Some(s),
@@ -6983,7 +7014,11 @@ fn translate(
             arg_base,
             argc,
         } => {
+            use crate::bytecode::RegExpMethod as R;
             let s = fs.id(b, defs);
+            let want_a0 = (matches!(op, R::Test | R::Exec | R::Match) && argc == 1)
+                || (op == R::Replace && argc == 2);
+            let want_a1 = op == R::Replace && argc == 2;
             defs[dst as usize] = b.push_out(
                 Op::RegExpMethod {
                     op,
@@ -6993,11 +7028,8 @@ fn translate(
                     this_v,
                     this_ssa: defs[this_v as usize],
                     arg_base,
-                    arg0_v: (matches!(
-                        op,
-                        crate::bytecode::RegExpMethod::Test | crate::bytecode::RegExpMethod::Exec
-                    ) && argc == 1)
-                        .then(|| defs[arg_base as usize]),
+                    arg0_v: want_a0.then(|| defs[arg_base as usize]),
+                    arg1_v: want_a1.then(|| defs[(arg_base + 1) as usize]),
                     argc,
                     ip: ip as u32,
                     packed: ((this_v as u64) << 32) | ((callee as u64) << 16) | arg_base as u64,

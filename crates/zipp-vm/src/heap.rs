@@ -14067,6 +14067,151 @@ impl Heap {
         }
     }
 
+    /// Append `(key, val)` onto a `HeapObj::Map` or `HeapObj::WeakMap` slot,
+    /// growing `keys` and `vals` from `arr_pool` when within `ARR_POOL_MAX_CAP`
+    /// and returning replaced buffers to `arr_pool`. Returns the pushed index.
+    #[inline]
+    pub(crate) fn map_push_kv(&mut self, idx: u32, key: Value, val: Value) -> Option<usize> {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let grow = match &self.objs[idx as usize] {
+                HeapObj::Map { keys, vals } | HeapObj::WeakMap { keys, vals } => {
+                    let k_cap = keys.capacity();
+                    let v_cap = vals.capacity();
+                    let k_grow = keys.len() == k_cap && k_cap < ARR_POOL_MAX_CAP;
+                    let v_grow = vals.len() == v_cap && v_cap < ARR_POOL_MAX_CAP;
+                    if k_grow || v_grow {
+                        Some((k_grow, k_cap, v_grow, v_cap))
+                    } else {
+                        None
+                    }
+                }
+                _ => return None,
+            };
+            if let Some((k_grow, k_cap, v_grow, v_cap)) = grow {
+                let new_k = k_grow.then(|| {
+                    let want = if k_cap == 0 {
+                        ARR_POOL_CAPS[0]
+                    } else {
+                        (k_cap * 2).min(ARR_POOL_MAX_CAP)
+                    };
+                    self.take_arr_buf(want)
+                });
+                let new_v = v_grow.then(|| {
+                    let want = if v_cap == 0 {
+                        ARR_POOL_CAPS[0]
+                    } else {
+                        (v_cap * 2).min(ARR_POOL_MAX_CAP)
+                    };
+                    self.take_arr_buf(want)
+                });
+                let mut old_k: Option<Vec<Value>> = None;
+                let mut old_v: Option<Vec<Value>> = None;
+                let pos = match self.get_mut(idx) {
+                    HeapObj::Map { keys, vals } | HeapObj::WeakMap { keys, vals } => {
+                        let p = keys.len();
+                        if let Some(mut fk) = new_k {
+                            if !keys.is_empty() {
+                                fk.extend_from_slice(keys);
+                            }
+                            fk.push(key);
+                            old_k = Some(std::mem::replace(keys, fk));
+                        } else {
+                            keys.push(key);
+                        }
+                        if let Some(mut fv) = new_v {
+                            if !vals.is_empty() {
+                                fv.extend_from_slice(vals);
+                            }
+                            fv.push(val);
+                            old_v = Some(std::mem::replace(vals, fv));
+                        } else {
+                            vals.push(val);
+                        }
+                        p
+                    }
+                    _ => return None,
+                };
+                let pool_ok = obj_pool_enabled();
+                if let Some(old) = old_k {
+                    let oc = old.capacity();
+                    if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&oc) {
+                        self.arr_pool[arr_pool_push_class(oc)].push(old);
+                    }
+                }
+                if let Some(old) = old_v {
+                    let oc = old.capacity();
+                    if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&oc) {
+                        self.arr_pool[arr_pool_push_class(oc)].push(old);
+                    }
+                }
+                return Some(pos);
+            }
+        }
+        match self.get_mut(idx) {
+            HeapObj::Map { keys, vals } | HeapObj::WeakMap { keys, vals } => {
+                let p = keys.len();
+                keys.push(key);
+                vals.push(val);
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+
+    /// Append `val` onto a `HeapObj::Set` or `HeapObj::WeakSet` slot, growing
+    /// from `arr_pool` when within `ARR_POOL_MAX_CAP` and returning the old
+    /// buffer to `arr_pool`. Returns the pushed index.
+    #[inline]
+    pub(crate) fn set_push_val(&mut self, idx: u32, val: Value) -> Option<usize> {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let cap_grow = match &self.objs[idx as usize] {
+                HeapObj::Set(items) | HeapObj::WeakSet(items) => {
+                    let cap = items.capacity();
+                    if items.len() == cap && cap < ARR_POOL_MAX_CAP {
+                        Some(cap)
+                    } else {
+                        None
+                    }
+                }
+                _ => return None,
+            };
+            if let Some(cap) = cap_grow {
+                let want = if cap == 0 {
+                    ARR_POOL_CAPS[0]
+                } else {
+                    (cap * 2).min(ARR_POOL_MAX_CAP)
+                };
+                let mut fresh = self.take_arr_buf(want);
+                let (pos, old) = match self.get_mut(idx) {
+                    HeapObj::Set(items) | HeapObj::WeakSet(items) => {
+                        let p = items.len();
+                        if !items.is_empty() {
+                            fresh.extend_from_slice(items);
+                        }
+                        fresh.push(val);
+                        (p, std::mem::replace(items, fresh))
+                    }
+                    _ => return None,
+                };
+                let old_cap = old.capacity();
+                if (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&old_cap) && obj_pool_enabled() {
+                    self.arr_pool[arr_pool_push_class(old_cap)].push(old);
+                }
+                return Some(pos);
+            }
+        }
+        match self.get_mut(idx) {
+            HeapObj::Set(items) | HeapObj::WeakSet(items) => {
+                let p = items.len();
+                items.push(val);
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+
     /// Push a slice of elements onto dense array `idx`, recycling from `arr_pool`
     /// when growth stays within `ARR_POOL_MAX_CAP`.
     #[inline]
@@ -18870,6 +19015,38 @@ impl Heap {
             self.clear_payload_charge(idx);
         }
         let dead = std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN));
+        #[cfg(not(feature = "safe-sandbox"))]
+        let dead = match dead {
+            HeapObj::Map { keys, vals } | HeapObj::WeakMap { keys, vals } => {
+                let pool_ok = self.obj_pool_refill && obj_pool_enabled();
+                let kcap = keys.capacity();
+                if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&kcap) {
+                    self.arr_pool[arr_pool_push_class(kcap)].push(keys);
+                } else if kcap > 0 {
+                    self.drop_or_ship_arr_buf(keys);
+                }
+                let vcap = vals.capacity();
+                if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&vcap) {
+                    self.arr_pool[arr_pool_push_class(vcap)].push(vals);
+                } else if vcap > 0 {
+                    self.drop_or_ship_arr_buf(vals);
+                }
+                self.free_slot_tail(idx);
+                return false;
+            }
+            HeapObj::Set(v) | HeapObj::WeakSet(v) => {
+                let pool_ok = self.obj_pool_refill && obj_pool_enabled();
+                let cap = v.capacity();
+                if pool_ok && (ARR_POOL_CAPS[0]..=ARR_POOL_MAX_CAP).contains(&cap) {
+                    self.arr_pool[arr_pool_push_class(cap)].push(v);
+                } else if cap > 0 {
+                    self.drop_or_ship_arr_buf(v);
+                }
+                self.free_slot_tail(idx);
+                return false;
+            }
+            other => other,
+        };
         let is_class = matches!(&dead, HeapObj::Class(_));
         match &dead {
             HeapObj::Str(_) => {

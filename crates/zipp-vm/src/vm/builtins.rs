@@ -5363,14 +5363,9 @@ impl<'p> Vm<'p> {
                         return Ok(Some(vals[i]));
                     }
                 }
-                let mut pushed = None;
                 // Nursery barrier for the VALUE (see the `set` arm).
                 self.heap.write_barrier_val(idx, val);
-                if let HeapObj::Map { keys, vals } = self.heap.get_mut(idx) {
-                    pushed = Some(keys.len());
-                    keys.push(key);
-                    vals.push(val);
-                }
+                let pushed = self.heap.map_push_kv(idx, key, val);
                 self.heap.version_step(idx);
                 if let Some(p) = pushed {
                     self.coll_index_insert(idx, key, p);
@@ -5397,14 +5392,14 @@ impl<'p> Vm<'p> {
                 let mut pushed = None;
                 // Nursery barrier for the VALUE (see the `set` arm).
                 self.heap.write_barrier_val(idx, val);
-                if let HeapObj::Map { keys, vals } = self.heap.get_mut(idx) {
-                    match pos {
-                        Some(i) => vals[i] = val,
-                        None => {
-                            pushed = Some(keys.len());
-                            keys.push(key);
-                            vals.push(val);
+                match pos {
+                    Some(i) => {
+                        if let HeapObj::Map { vals, .. } = self.heap.get_mut(idx) {
+                            vals[i] = val;
                         }
+                    }
+                    None => {
+                        pushed = self.heap.map_push_kv(idx, key, val);
                     }
                 }
                 self.heap.version_step(idx);
@@ -5551,7 +5546,6 @@ impl<'p> Vm<'p> {
                 if !self.heap.is_weak_key(a0.heap_index()) {
                     self.heap.set_weak_key(a0.heap_index());
                     let mut compacted = false;
-                    let mut pushed_pos = None;
                     let unindexed = !self.collection_index.contains_key(&idx);
                     if let HeapObj::WeakMap { keys, vals } = self.heap.get_mut(idx) {
                         if unindexed && keys.len() == keys.capacity() && keys.len() >= 64 {
@@ -5571,11 +5565,8 @@ impl<'p> Vm<'p> {
                                 compacted = true;
                             }
                         }
-                        let p = keys.len();
-                        keys.push(a0);
-                        vals.push(val);
-                        pushed_pos = Some(p);
                     }
+                    let pushed_pos = self.heap.map_push_kv(idx, a0, val);
                     if compacted {
                         self.weak_young_entries.push((idx, usize::MAX));
                     } else if let Some(p) = pushed_pos {
@@ -5586,18 +5577,17 @@ impl<'p> Vm<'p> {
                 let pos = self.coll_find_weak(idx, a0);
                 let mut pushed = None;
                 let mut touched_pos = None;
-                if let HeapObj::WeakMap { keys, vals } = self.heap.get_mut(idx) {
-                    match pos {
-                        Some(i) => {
+                match pos {
+                    Some(i) => {
+                        if let HeapObj::WeakMap { vals, .. } = self.heap.get_mut(idx) {
                             vals[i] = val;
                             touched_pos = Some(i);
                         }
-                        None => {
-                            let p = keys.len();
+                    }
+                    None => {
+                        if let Some(p) = self.heap.map_push_kv(idx, a0, val) {
                             pushed = Some(p);
                             touched_pos = Some(p);
-                            keys.push(a0);
-                            vals.push(val);
                         }
                     }
                 }
@@ -5698,7 +5688,6 @@ impl<'p> Vm<'p> {
                 if !self.heap.is_weak_key(a0.heap_index()) {
                     self.heap.set_weak_key(a0.heap_index());
                     let mut compacted = false;
-                    let mut pushed_pos = None;
                     let unindexed = !self.collection_index.contains_key(&idx);
                     if let HeapObj::WeakSet(items) = self.heap.get_mut(idx) {
                         if unindexed && items.len() == items.capacity() && items.len() >= 64 {
@@ -5708,9 +5697,8 @@ impl<'p> Vm<'p> {
                                 compacted = true;
                             }
                         }
-                        pushed_pos = Some(items.len());
-                        items.push(a0);
                     }
+                    let pushed_pos = self.heap.set_push_val(idx, a0);
                     if compacted {
                         self.weak_young_entries.push((idx, usize::MAX));
                     } else if let Some(p) = pushed_pos {
@@ -5719,12 +5707,7 @@ impl<'p> Vm<'p> {
                     return Ok(this);
                 }
                 if self.coll_find_weak(idx, a0).is_none() {
-                    let mut pushed = None;
-                    if let HeapObj::WeakSet(items) = self.heap.get_mut(idx) {
-                        pushed = Some(items.len());
-                        items.push(a0);
-                    }
-                    if let Some(p) = pushed {
+                    if let Some(p) = self.heap.set_push_val(idx, a0) {
                         self.heap.set_weak_key(a0.heap_index());
                         self.weak_young_entries.push((idx, p));
                         self.weak_coll_index_insert(idx, a0, p);

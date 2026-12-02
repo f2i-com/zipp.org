@@ -39,7 +39,9 @@ pub(crate) fn optimize(f: &mut Func) {
     simplify_phis(f);
     fold_branch_bool_uses(f);
     simplify_phis(f);
+    fuse_get_index_f64(f);
     dce_pure(f);
+    hoist_commit_tail_guards(f);
 }
 
 #[inline]
@@ -2611,15 +2613,16 @@ fn fold_branch_bool_uses(f: &mut Func) {
     }
 }
 
-/// Escape-free `RegExp.prototype.exec` specialization:
-/// - **Level 1 (`BoolOnly`)**: when an `exec` result is only tested for nullness/truthiness
-///   and never appears in a `FrameState` or `Phi`, pass `op = 2` to `jit_regexp_call_direct`
-///   to avoid allocating the match Array and capture strings.
-/// - **Level 2 (`Spans`)**: when an `exec` result does not escape and all non-nullness uses
-///   are `m.index`, `m[k].length`, `+m[k]` (`0 <= k <= 8`), or `m.groups.<prop>.length` /
-///   `+m.groups.<prop>` with no interfering ops along any CFG path between `exec` and any
-///   live observation point (use or `FrameState`), route `exec` through `jit_regexp_exec_spans`
-///   and rewrite the consumers to zero-alloc `Op::RegExpSpan*` ops.
+/// Escape-free `RegExp.prototype.exec` & `String.prototype.match` specialization:
+/// - **Level 1 (`BoolOnly`)**: when an `exec`/`match` result is only tested for nullness/truthiness
+///   and never appears in a `FrameState` or `Phi`, route through the zero-alloc, zero-`write_state`
+///   boolean helper (`jit_regexp_exec_bool_reg` / `jit_str_match_bool_reg`).
+/// - **Level 2 (`Spans`)**: when an `exec`/`match` result does not escape and all non-nullness uses
+///   are `m.index`, `m.length`, `m[k]` (`0 <= k <= 8`), `m[k].length`, `+m[k]`, or
+///   `m.groups.<prop>.length` / `+m.groups.<prop>` with no interfering ops along any CFG path
+///   between the match and any live observation point (use or `FrameState`), route through
+///   `jit_regexp_exec_spans` / `jit_str_match_spans` and rewrite consumers to `Op::RegExpSpan*`
+///   ops (avoiding match Array, `RegexpResultProps` / `SlotTable`, unused captures, and window spills).
 pub(crate) fn optimize_regexp_exec(
     f: &mut Func,
     proto: &crate::bytecode::FuncProto,
@@ -2634,7 +2637,7 @@ pub(crate) fn optimize_regexp_exec(
             matches!(
                 f.insts[v as usize].op,
                 Op::RegExpMethod {
-                    op: R::Exec,
+                    op: R::Exec | R::Match,
                     exec_mode: RegExpExecMode::Normal,
                     ..
                 }
@@ -2656,7 +2659,7 @@ pub(crate) fn optimize_regexp_exec(
             matches!(
                 f.insts[v as usize].op,
                 Op::RegExpMethod {
-                    op: R::Exec,
+                    op: R::Exec | R::Match,
                     exec_mode: RegExpExecMode::Normal,
                     ..
                 }
@@ -2748,8 +2751,9 @@ pub(crate) fn optimize_regexp_exec(
     }
 
     enum SpanRewrite {
-        CapLen { dst: V, k: u8, new_fs: u32 },
-        CapNum { dst: V, k: u8, new_fs: u32 },
+        CapLen { dst: V, src_v: V, k: u8, new_fs: u32 },
+        CapNum { dst: V, src_v: V, k: u8, new_fs: u32 },
+        CapStr { dst: V, src_v: V, k: u8 },
         GroupLen { dst: V, groups_v: V, packed: u64, by_shape: bool, new_fs: u32 },
         GroupNum { dst: V, groups_v: V, packed: u64, by_shape: bool, new_fs: u32 },
     }
@@ -2757,9 +2761,9 @@ pub(crate) fn optimize_regexp_exec(
     let mut any_spans = false;
 
     for ev in candidates {
-        let (argc, arg0_v, callee_v, this_ssa, ev_ip) = match f.insts[ev as usize].op {
+        let (ev_op, argc, arg0_v, callee_v, this_ssa, ev_ip) = match f.insts[ev as usize].op {
             Op::RegExpMethod {
-                op: R::Exec,
+                op: ev_op @ (R::Exec | R::Match),
                 exec_mode: RegExpExecMode::Normal,
                 argc,
                 arg0_v,
@@ -2767,7 +2771,7 @@ pub(crate) fn optimize_regexp_exec(
                 this_ssa,
                 ip,
                 ..
-            } => (argc, arg0_v, callee_v, this_ssa, ip),
+            } => (ev_op, argc, arg0_v, callee_v, this_ssa, ip),
             _ => continue,
         };
 
@@ -2832,97 +2836,152 @@ pub(crate) fn optimize_regexp_exec(
             continue;
         }
 
+        let match_re_kind = if ev_op == R::Match {
+            let flags_idx = match arg0_v.map(|v| &f.insts[v as usize].op) {
+                Some(Op::RegExpLitProbe { flags, .. }) => Some(*flags as usize),
+                Some(Op::CallOut { helper, packed, .. })
+                    if *helper == crate::vm::jit_new_regexp_ic as *const () as u64 =>
+                {
+                    Some(((*packed >> 16) & 0xFFFF) as usize)
+                }
+                _ => None,
+            };
+            match flags_idx.and_then(|fi| proto.string_constants.get(fi)) {
+                Some(fs) if fs.contains('g') => 2u8, // known global: never BoolOnly/Spans
+                Some(_) => 0u8,                      // known non-global
+                None => 1u8,                         // unknown flags (may be /g)
+            }
+        } else {
+            0u8
+        };
+        if match_re_kind == 2 {
+            continue;
+        }
+
         let bool_only_ok = fs_users[ev as usize].is_empty()
             && inst_uses[ev as usize]
                 .iter()
                 .all(|&u| is_nullish_use(&f.insts[u as usize].op, ev));
 
-        // Try Level 2 (`Spans`) first: zero window spills + direct ASCII fast path.
-        // If `Spans` is ineligible (e.g. generic site after non-ASCII deopt, argc != 1,
-        // or interfering ops), fall back to Level 1 (`BoolOnly`) when eligible.
-        let try_bool_only = |f: &mut Func| {
-            if bool_only_ok {
+        // Level 1 (`BoolOnly`): when only nullness/truthiness is observed and no
+        // FrameState keeps `ev` live, use the zero-alloc, zero-`write_state` bool
+        // helper (works for ASCII + non-ASCII, >8 captures, and even across interfering ops).
+        // Skip for `String.prototype.match` with unknown flags since matching `/g` deopts.
+        if bool_only_ok {
+            if match_re_kind == 0 {
                 if let Op::RegExpMethod { exec_mode, .. } = &mut f.insts[ev as usize].op {
                     *exec_mode = RegExpExecMode::BoolOnly;
                 }
             }
-        };
+            continue;
+        }
 
         if all_generic || is_generic(ev_ip) || argc != 1 {
-            try_bool_only(f);
             continue;
         }
         let Some(a0) = arg0_v else {
-            try_bool_only(f);
             continue;
         };
         if f.insts[this_ssa as usize].rep != Rep::Tagged
             || f.insts[callee_v as usize].rep != Rep::Tagged
             || f.insts[a0 as usize].rep != Rep::Tagged
         {
-            try_bool_only(f);
             continue;
         }
 
-        let mut index_uses: Vec<V> = Vec::new();
-        let mut groups_uses: Vec<V> = Vec::new();
-        let mut cap_uses: Vec<(V, u8)> = Vec::new();
+        let re_ssa = if ev_op == R::Match { a0 } else { this_ssa };
+        let mut index_uses: Vec<(V, V)> = Vec::new();
+        let mut arr_len_uses: Vec<(V, V)> = Vec::new();
+        let mut groups_uses: Vec<(V, V)> = Vec::new();
+        let mut iter_uses: Vec<V> = Vec::new();
+        let mut cap_uses: Vec<(V, V, u8)> = Vec::new();
         let mut ok = true;
 
-        for &u in &inst_uses[ev as usize] {
-            let op = &f.insts[u as usize].op;
-            if is_nullish_use(op, ev) {
-                continue;
-            }
-            match *op {
-                Op::CallOut {
-                    ip: prop_ip,
-                    lane:
-                        CallLane::Prop {
-                            obj_v,
-                            name,
-                            is_groups,
-                            ..
-                        },
-                    ..
-                } if obj_v == ev && !is_generic(prop_ip) => {
-                    if is_groups {
-                        groups_uses.push(u);
-                    } else if proto
-                        .string_constants
-                        .get(name as usize)
-                        .map(String::as_str)
-                        == Some("index")
+        let mut scan_uses = |src_v: V, iters: Option<&mut Vec<V>>| -> bool {
+            let mut iters = iters;
+            for &u in &inst_uses[src_v as usize] {
+                let op = &f.insts[u as usize].op;
+                if is_nullish_use(op, src_v) {
+                    continue;
+                }
+                match *op {
+                    Op::IterToArray { src, ip: it_ip, .. }
+                        if iters.is_some() && src == src_v && !is_generic(it_ip) =>
                     {
-                        index_uses.push(u);
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                Op::GetIndex {
-                    obj,
-                    key,
-                    ip: gi_ip,
-                    inlined: false,
-                    ..
-                } if obj == ev && !is_generic(gi_ip) => {
-                    let k = match f.insts[key as usize].op {
-                        Op::ConstI32(n) if (0..=8).contains(&n) => Some(n as u8),
-                        Op::ConstTagged(bits) if Value::from_bits(bits).is_int() => {
-                            let n = Value::from_bits(bits).as_int();
-                            (0..=8).contains(&n).then_some(n as u8)
+                        if !in_phi[u as usize]
+                            && !in_bad_term[u as usize]
+                            && !in_entry_state[u as usize]
+                            && f.insts[u as usize].fs.is_some()
+                        {
+                            if let Some(ref mut v) = iters {
+                                v.push(u);
+                            }
+                        } else {
+                            return false;
                         }
-                        _ => None,
-                    };
-                    if let Some(k) = k {
-                        cap_uses.push((u, k));
-                    } else {
-                        ok = false;
-                        break;
                     }
+                    Op::Length { obj, ip: len_ip, .. } if obj == src_v && !is_generic(len_ip) => {
+                        if f.insts[u as usize].fs.is_some() {
+                            arr_len_uses.push((u, src_v));
+                        } else {
+                            return false;
+                        }
+                    }
+                    Op::CallOut {
+                        ip: prop_ip,
+                        lane:
+                            CallLane::Prop {
+                                obj_v,
+                                name,
+                                is_groups,
+                                ..
+                            },
+                        ..
+                    } if obj_v == src_v && !is_generic(prop_ip) => {
+                        if is_groups {
+                            groups_uses.push((u, src_v));
+                        } else if proto
+                            .string_constants
+                            .get(name as usize)
+                            .map(String::as_str)
+                            == Some("index")
+                        {
+                            index_uses.push((u, src_v));
+                        } else {
+                            return false;
+                        }
+                    }
+                    Op::GetIndex {
+                        obj,
+                        key,
+                        ip: gi_ip,
+                        inlined: false,
+                        ..
+                    } if obj == src_v && !is_generic(gi_ip) => {
+                        let k = match f.insts[key as usize].op {
+                            Op::ConstI32(n) if (0..=8).contains(&n) => Some(n as u8),
+                            Op::ConstTagged(bits) if Value::from_bits(bits).is_int() => {
+                                let n = Value::from_bits(bits).as_int();
+                                (0..=8).contains(&n).then_some(n as u8)
+                            }
+                            _ => None,
+                        };
+                        if let Some(k) = k {
+                            cap_uses.push((u, src_v, k));
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => return false,
                 }
-                _ => {
+            }
+            true
+        };
+        if !scan_uses(ev, Some(&mut iter_uses)) {
+            ok = false;
+        } else {
+            for &it in &iter_uses {
+                if !scan_uses(it, None) {
                     ok = false;
                     break;
                 }
@@ -2931,13 +2990,27 @@ pub(crate) fn optimize_regexp_exec(
         if !ok {
             continue;
         }
+        // For `str.match(re)` with unknown flags, a `.length`-only consumer is
+        // the standard global match-count idiom (`str.match(/.../g).length`);
+        // leave it on `RegExpExecMode::Normal` so it never deopts Tier O.
+        if match_re_kind != 0
+            && index_uses.is_empty()
+            && groups_uses.is_empty()
+            && cap_uses.is_empty()
+            && iter_uses.is_empty()
+        {
+            continue;
+        }
 
         let mut rewrites: Vec<SpanRewrite> = Vec::new();
         let mut deleted: FxHashSet<V> = FxHashSet::default();
         let mut replaced_consumers: FxHashSet<V> = FxHashSet::default();
+        let mut str_caps: Vec<V> = Vec::new();
         let mut req_len_mask: u16 = 0;
         let mut req_num_mask: u16 = 0;
+        let mut req_str_mask: u16 = 0;
         let mut allow_named = false;
+        let require_arr_iter = !iter_uses.is_empty();
 
         // Validate intermediate value `mid_v` (`m[k]` or `g.prop`) whose consumers must all
         // be `Op::Length` or `Op::ToNum` in the same block with no mutating ops in between
@@ -2983,36 +3056,45 @@ pub(crate) fn optimize_regexp_exec(
             Some((mid_fs, out))
         };
 
-        for &(cap_v, k) in &cap_uses {
-            let Some((cap_fs, consumers)) = check_mid(cap_v) else {
+        for &(cap_v, src_v, k) in &cap_uses {
+            if let Some((cap_fs, consumers)) = check_mid(cap_v) {
+                deleted.insert(cap_v);
+                for (cu, is_len) in consumers {
+                    replaced_consumers.insert(cu);
+                    if is_len {
+                        req_len_mask |= 1u16 << k;
+                        rewrites.push(SpanRewrite::CapLen {
+                            dst: cu,
+                            src_v,
+                            k,
+                            new_fs: cap_fs,
+                        });
+                    } else {
+                        req_num_mask |= 1u16 << k;
+                        rewrites.push(SpanRewrite::CapNum {
+                            dst: cu,
+                            src_v,
+                            k,
+                            new_fs: cap_fs,
+                        });
+                    }
+                }
+            } else if f.insts[cap_v as usize].rep == Rep::Tagged
+                && f.insts[cap_v as usize].fs.is_some()
+            {
+                req_str_mask |= 1u16 << k;
+                str_caps.push(cap_v);
+                rewrites.push(SpanRewrite::CapStr { dst: cap_v, src_v, k });
+            } else {
                 ok = false;
                 break;
-            };
-            deleted.insert(cap_v);
-            for (cu, is_len) in consumers {
-                replaced_consumers.insert(cu);
-                if is_len {
-                    req_len_mask |= 1u16 << k;
-                    rewrites.push(SpanRewrite::CapLen {
-                        dst: cu,
-                        k,
-                        new_fs: cap_fs,
-                    });
-                } else {
-                    req_num_mask |= 1u16 << k;
-                    rewrites.push(SpanRewrite::CapNum {
-                        dst: cu,
-                        k,
-                        new_fs: cap_fs,
-                    });
-                }
             }
         }
         if !ok {
             continue;
         }
 
-        for &g_v in &groups_uses {
+        for &(g_v, _) in &groups_uses {
             if f.insts[g_v as usize].fs.is_none()
                 || in_phi[g_v as usize]
                 || in_bad_term[g_v as usize]
@@ -3084,17 +3166,22 @@ pub(crate) fn optimize_regexp_exec(
         }
 
         // Non-interference check via backward CFG walk from every observation point of
-        // `ev` and any `g_v` back to `ev`'s definition.
+        // `ev`, any `it`, and any `g_v` back to `ev`'s definition.
         let mut own_ops: FxHashSet<V> = FxHashSet::default();
         own_ops.insert(ev);
-        own_ops.extend(index_uses.iter().copied());
-        own_ops.extend(groups_uses.iter().copied());
+        own_ops.extend(index_uses.iter().map(|&(u, _)| u));
+        own_ops.extend(arr_len_uses.iter().map(|&(u, _)| u));
+        own_ops.extend(groups_uses.iter().map(|&(u, _)| u));
+        own_ops.extend(iter_uses.iter().copied());
+        own_ops.extend(str_caps.iter().copied());
         own_ops.extend(deleted.iter().copied());
         own_ops.extend(replaced_consumers.iter().copied());
 
-        let mut watch_vals: Vec<V> = Vec::with_capacity(1 + groups_uses.len());
+        let mut watch_vals: Vec<V> =
+            Vec::with_capacity(1 + iter_uses.len() + groups_uses.len());
         watch_vals.push(ev);
-        watch_vals.extend(groups_uses.iter().copied());
+        watch_vals.extend(iter_uses.iter().copied());
+        watch_vals.extend(groups_uses.iter().map(|&(u, _)| u));
 
         let mut obs: Vec<(usize, usize)> = Vec::new();
         for &w in &watch_vals {
@@ -3133,7 +3220,7 @@ pub(crate) fn optimize_regexp_exec(
                     hit_ev = true;
                     break;
                 }
-                if !own_ops.contains(&iv) && is_interfering(&f.insts[iv as usize].op, this_ssa) {
+                if !own_ops.contains(&iv) && is_interfering(&f.insts[iv as usize].op, re_ssa) {
                     ok = false;
                     break 'interf;
                 }
@@ -3159,7 +3246,7 @@ pub(crate) fn optimize_regexp_exec(
                         hit_in_p = true;
                         break;
                     }
-                    if !own_ops.contains(&iv) && is_interfering(&f.insts[iv as usize].op, this_ssa)
+                    if !own_ops.contains(&iv) && is_interfering(&f.insts[iv as usize].op, re_ssa)
                     {
                         ok = false;
                         break 'interf;
@@ -3182,7 +3269,6 @@ pub(crate) fn optimize_regexp_exec(
             }
         }
         if !ok {
-            try_bool_only(f);
             continue;
         }
 
@@ -3191,24 +3277,45 @@ pub(crate) fn optimize_regexp_exec(
             *exec_mode = RegExpExecMode::Spans {
                 req_len_mask,
                 req_num_mask,
+                req_str_mask,
                 allow_named,
+                require_arr_iter,
             };
         }
-        for u in index_uses {
-            f.insts[u as usize].op = Op::RegExpSpanIndex { exec_v: ev };
+        for it in iter_uses {
+            f.insts[it as usize].op = Op::RegExpSpanIter { exec_v: ev };
         }
-        for g_v in groups_uses {
-            f.insts[g_v as usize].op = Op::RegExpSpanGroups { exec_v: ev };
+        for (u, src_v) in index_uses {
+            f.insts[u as usize].op = Op::RegExpSpanIndex { exec_v: src_v };
+        }
+        for (u, src_v) in arr_len_uses {
+            f.insts[u as usize].op = Op::RegExpSpanArrLen { exec_v: src_v };
+        }
+        for (g_v, src_v) in groups_uses {
+            f.insts[g_v as usize].op = Op::RegExpSpanGroups { exec_v: src_v };
         }
         for rw in rewrites {
             match rw {
-                SpanRewrite::CapLen { dst, k, new_fs } => {
-                    f.insts[dst as usize].op = Op::RegExpSpanLen { exec_v: ev, k };
+                SpanRewrite::CapLen {
+                    dst,
+                    src_v,
+                    k,
+                    new_fs,
+                } => {
+                    f.insts[dst as usize].op = Op::RegExpSpanLen { exec_v: src_v, k };
                     f.insts[dst as usize].fs = Some(new_fs);
                 }
-                SpanRewrite::CapNum { dst, k, new_fs } => {
-                    f.insts[dst as usize].op = Op::RegExpSpanNum { exec_v: ev, k };
+                SpanRewrite::CapNum {
+                    dst,
+                    src_v,
+                    k,
+                    new_fs,
+                } => {
+                    f.insts[dst as usize].op = Op::RegExpSpanNum { exec_v: src_v, k };
                     f.insts[dst as usize].fs = Some(new_fs);
+                }
+                SpanRewrite::CapStr { dst, src_v, k } => {
+                    f.insts[dst as usize].op = Op::RegExpSpanStr { exec_v: src_v, k };
                 }
                 SpanRewrite::GroupLen {
                     dst,
@@ -3262,5 +3369,394 @@ pub(crate) fn optimize_regexp_exec(
                 st.regs.clear();
             }
         }
+    }
+}
+
+/// Fuse single-use `Op::TaggedToF64(Op::GetIndex { ta: Some(_), keyed: None,
+/// inlined: false, f64_ok: true })` into an unboxed `Rep::F64` `Op::GetIndex`
+/// so `Float32Array` / `Float64Array` / `Int32Array` / numeric dense-Array
+/// loops read straight into `xmm` without `<stub:ta_read>`, NaN-boxing, or
+/// re-unboxing.
+fn fuse_get_index_f64(f: &mut Func) {
+    let nv = f.insts.len();
+    let mut uses = vec![0u32; nv];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let op = &f.insts[v as usize].op;
+            op.for_each_operand(|u| uses[u as usize] = uses[u as usize].saturating_add(1));
+            if let Op::Phi(ins) = op {
+                for &u in ins {
+                    uses[u as usize] = uses[u as usize].saturating_add(1);
+                }
+            }
+        }
+        match blk.term {
+            Term::Branch { cond, .. } => uses[cond as usize] = uses[cond as usize].saturating_add(1),
+            Term::Switch { val, .. } => uses[val as usize] = uses[val as usize].saturating_add(1),
+            Term::Return(v) => uses[v as usize] = uses[v as usize].saturating_add(1),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &blk.entry_state {
+            for &(_, u) in regs {
+                uses[u as usize] = uses[u as usize].saturating_add(1);
+            }
+        }
+    }
+    for st in &f.states {
+        for &(_, u) in &st.regs {
+            uses[u as usize] = uses[u as usize].saturating_add(1);
+        }
+    }
+
+    let mut subst: Vec<V> = (0..nv as V).collect();
+    let mut deleted: Vec<bool> = vec![false; nv];
+    let mut any = false;
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for &u in &blk.insts {
+            let Op::TaggedToF64(gi) = f.insts[u as usize].op else {
+                continue;
+            };
+            if uses[gi as usize] != 1 || f.insts[gi as usize].rep != Rep::Tagged {
+                continue;
+            }
+            if f.insts[gi as usize].block != bi as B {
+                continue;
+            }
+            if matches!(
+                f.insts[gi as usize].op,
+                Op::GetIndex {
+                    ta: Some(_),
+                    inlined: false,
+                    f64_ok: true,
+                    keyed: None,
+                    ..
+                }
+            ) {
+                f.insts[gi as usize].rep = Rep::F64;
+                subst[u as usize] = gi;
+                deleted[u as usize] = true;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    for blk in &mut f.blocks {
+        blk.insts.retain(|&v| !deleted[v as usize]);
+        for &v in &blk.insts {
+            let op = &mut f.insts[v as usize].op;
+            match op {
+                Op::Phi(ins) => {
+                    for u in ins.iter_mut() {
+                        *u = subst[*u as usize];
+                    }
+                }
+                _ => op.map_operands(|u| subst[u as usize]),
+            }
+        }
+        match &mut blk.term {
+            Term::Branch { cond, .. } => *cond = subst[*cond as usize],
+            Term::Switch { val, .. } => *val = subst[*val as usize],
+            Term::Return(v) => *v = subst[*v as usize],
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &mut blk.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = subst[*u as usize];
+            }
+        }
+    }
+    for st in &mut f.states {
+        for (_, u) in st.regs.iter_mut() {
+            *u = subst[*u as usize];
+        }
+    }
+}
+
+/// For functions whose only barrier to `D3Kind::CommitTailMut` is a guard or
+/// second `SetPropShape` appearing after an earlier `StoreSlot`/`SetPropShape`
+/// in a commit block (e.g. `prev.next = next; next.prev = prev;`), hoist pure
+/// pre-store guards and split trailing `SetPropShape`s into hoisted `ShapeVals`
+/// + tail `StoreSlot`s sharing the pre-first-store `FrameState`.
+///
+/// Sound because `StoreSlot` only overwrites an existing own-data slot (never
+/// alters any object's shape, `vals` pointer, class, or tags), and if any
+/// hoisted guard fails before the first store runs, deopting to `s0` replays
+/// every store in exact JS order with zero prior mutations.
+fn hoist_commit_tail_guards(f: &mut Func) {
+    if !super::emit::d3_ops_eligible_for_commit_tail(f) {
+        return;
+    }
+    let nb = f.blocks.len();
+    // Compute which blocks have any successor that can deopt (conservative).
+    let block_has_deopt: Vec<bool> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts.iter().any(|&v| {
+                let inst = &f.insts[v as usize];
+                inst.fs.is_some() || !super::emit::d3_op_never_deopts_pub(&inst.op)
+            })
+        })
+        .collect();
+    let mut can_deopt = block_has_deopt;
+    let succ_deopts = |term: &Term, cd: &[bool]| -> bool {
+        match term {
+            Term::Jump(t) => cd[*t as usize],
+            Term::Branch { t, f, .. } => cd[*t as usize] || cd[*f as usize],
+            Term::Switch { targets, default, .. } => {
+                cd[*default as usize] || targets.iter().flatten().any(|&t| cd[t as usize])
+            }
+            Term::Return(_) | Term::Exit => false,
+        }
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..nb).rev() {
+            if !can_deopt[b] && succ_deopts(&f.blocks[b].term, &can_deopt) {
+                can_deopt[b] = true;
+                changed = true;
+            }
+        }
+    }
+
+    for bi in 0..nb {
+        if succ_deopts(&f.blocks[bi].term, &can_deopt) {
+            continue;
+        }
+        let first_mut = f.blocks[bi].insts.iter().position(|&v| {
+            matches!(
+                f.insts[v as usize].op,
+                Op::StoreSlot { .. } | Op::SetPropShape { .. }
+            )
+        });
+        let Some(first_mut) = first_mut else {
+            continue;
+        };
+        // Only rewrite if there is a deopting op AFTER `first_mut`.
+        let has_post_deopt = f.blocks[bi].insts[first_mut + 1..].iter().any(|&v| {
+            let inst = &f.insts[v as usize];
+            inst.fs.is_some() || !super::emit::d3_op_never_deopts_pub(&inst.op)
+        });
+        if !has_post_deopt {
+            continue;
+        }
+        // Recover the exact pre-first-store FrameState `s0`.
+        let v_first = f.blocks[bi].insts[first_mut];
+        let pre_fs: Option<u32> = match f.insts[v_first as usize].op {
+            Op::SetPropShape { .. } => f.insts[v_first as usize].fs,
+            Op::StoreSlot { vals, .. } => {
+                let mut found = None;
+                let mut clean = true;
+                for &pv in f.blocks[bi].insts[..first_mut].iter().rev() {
+                    if pv == vals {
+                        if matches!(f.insts[pv as usize].op, Op::ShapeVals { .. }) {
+                            found = f.insts[pv as usize].fs;
+                        }
+                        break;
+                    }
+                    let pop = &f.insts[pv as usize].op;
+                    if pop.may_reshape()
+                        || matches!(
+                            pop,
+                            Op::StoreSlot { .. }
+                                | Op::StoreGlobal { .. }
+                                | Op::CellSet { .. }
+                                | Op::UpvalSet(..)
+                                | Op::CalleeUpvalSet { .. }
+                        )
+                    {
+                        clean = false;
+                        break;
+                    }
+                }
+                if clean { found } else { None }
+            }
+            _ => None,
+        };
+        let Some(s0) = pre_fs else {
+            continue;
+        };
+
+        let suffix: Vec<V> = f.blocks[bi].insts[first_mut..].to_vec();
+        let mut post_defs: FxHashSet<V> = FxHashSet::default();
+        for &v in &suffix {
+            post_defs.insert(v);
+        }
+        let mut hoisted_avail: FxHashSet<V> = FxHashSet::default();
+        let is_avail = |u: V, post: &FxHashSet<V>, havail: &FxHashSet<V>| -> bool {
+            !post.contains(&u) || havail.contains(&u)
+        };
+
+        enum HoistAction {
+            KeepHoisted(V, bool),
+            SplitSetProp {
+                store_v: V,
+                obj: V,
+                val: V,
+                shape: u32,
+                slot: u32,
+            },
+            KeepStore(V),
+        }
+
+        let mut actions: Vec<HoistAction> = Vec::with_capacity(suffix.len());
+        let mut stored_slots: Vec<u32> = Vec::new();
+        let mut ok = true;
+        for &v in &suffix {
+            let inst = &f.insts[v as usize];
+            match inst.op {
+                Op::StoreSlot { vals, obj, val, slot } => {
+                    if !is_avail(vals, &post_defs, &hoisted_avail)
+                        || !is_avail(obj, &post_defs, &hoisted_avail)
+                        || !is_avail(val, &post_defs, &hoisted_avail)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    stored_slots.push(slot);
+                    actions.push(HoistAction::KeepStore(v));
+                }
+                Op::SetPropShape {
+                    obj,
+                    val,
+                    shape,
+                    slot,
+                    ..
+                } => {
+                    if !is_avail(obj, &post_defs, &hoisted_avail)
+                        || !is_avail(val, &post_defs, &hoisted_avail)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    stored_slots.push(slot);
+                    actions.push(HoistAction::SplitSetProp {
+                        store_v: v,
+                        obj,
+                        val,
+                        shape,
+                        slot,
+                    });
+                }
+                Op::ShapeVals { .. }
+                | Op::TryShapeVals { .. }
+                | Op::HotVals(_)
+                | Op::GuardClass { .. }
+                | Op::GuardConstObj { .. }
+                | Op::GuardBits { .. }
+                | Op::GuardFid { .. }
+                | Op::ConstI32(_)
+                | Op::ConstF64(_)
+                | Op::ConstBool(_)
+                | Op::ConstTagged(_)
+                | Op::I32ToF64(_)
+                | Op::F64ToI32(_)
+                | Op::TaggedToI32(_)
+                | Op::TaggedToI32Exact(_)
+                | Op::TaggedToF64(_)
+                | Op::Box(_)
+                | Op::AddF(..)
+                | Op::SubF(..)
+                | Op::MulF(..)
+                | Op::DivF(..)
+                | Op::NegF(_)
+                | Op::AddI(..)
+                | Op::SubI(..)
+                | Op::AddIK(..)
+                | Op::Bit(..)
+                | Op::BitNotI(_)
+                | Op::ImulI(..)
+                | Op::UshrI(..)
+                | Op::UshrF(..)
+                | Op::CmpF(..)
+                | Op::CmpI(..)
+                | Op::CmpB(..)
+                | Op::NotB(_)
+                | Op::StrictEqT(..)
+                | Op::StrictEqBits(..)
+                | Op::IsNullish { .. }
+                | Op::F64Truthy(_)
+                | Op::I32Truthy(_)
+                | Op::ClassConst { .. } => {
+                    let mut ops_ok = true;
+                    inst.op.for_each_operand(|u| {
+                        if !is_avail(u, &post_defs, &hoisted_avail) {
+                            ops_ok = false;
+                        }
+                    });
+                    if !ops_ok {
+                        ok = false;
+                        break;
+                    }
+                    hoisted_avail.insert(v);
+                    actions.push(HoistAction::KeepHoisted(v, inst.fs.is_some()));
+                }
+                Op::UpvalGet(_) if f.upval_vals => {
+                    hoisted_avail.insert(v);
+                    actions.push(HoistAction::KeepHoisted(v, inst.fs.is_some()));
+                }
+                Op::LoadSlot { vals, slot } if !stored_slots.contains(&slot) => {
+                    if !is_avail(vals, &post_defs, &hoisted_avail) {
+                        ok = false;
+                        break;
+                    }
+                    hoisted_avail.insert(v);
+                    actions.push(HoistAction::KeepHoisted(v, inst.fs.is_some()));
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        let mut hoisted_insts: Vec<V> = Vec::new();
+        let mut tail_insts: Vec<V> = Vec::new();
+        for act in actions {
+            match act {
+                HoistAction::KeepHoisted(v, rewrite_fs) => {
+                    if rewrite_fs {
+                        f.insts[v as usize].fs = Some(s0);
+                    }
+                    hoisted_insts.push(v);
+                }
+                HoistAction::SplitSetProp {
+                    store_v,
+                    obj,
+                    val,
+                    shape,
+                    slot,
+                } => {
+                    let vals_v = f.insts.len() as V;
+                    f.insts.push(Inst {
+                        op: Op::ShapeVals { obj, shape },
+                        rep: Rep::Raw,
+                        fs: Some(s0),
+                        block: bi as B,
+                    });
+                    f.insts[store_v as usize].op = Op::StoreSlot {
+                        vals: vals_v,
+                        obj,
+                        val,
+                        slot,
+                    };
+                    f.insts[store_v as usize].fs = None;
+                    hoisted_insts.push(vals_v);
+                    tail_insts.push(store_v);
+                }
+                HoistAction::KeepStore(v) => {
+                    tail_insts.push(v);
+                }
+            }
+        }
+        f.blocks[bi].insts.truncate(first_mut);
+        f.blocks[bi].insts.extend(hoisted_insts);
+        f.blocks[bi].insts.extend(tail_insts);
     }
 }

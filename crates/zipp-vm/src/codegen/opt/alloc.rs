@@ -45,15 +45,25 @@ fn is_xmm(r: Rep) -> bool {
     r == Rep::F64
 }
 
-pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
+pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
+    let d3_mode = d3_can_ret.is_some();
+    let kept = |bi: usize| d3_can_ret.is_none_or(|c| c[bi]);
     let nv = f.insts.len();
-    // ── positions ──
+    // ── positions ── only instructions still present in live CFG blocks get
+    // intervals; values eliminated by `hoist.rs` (`dce_pure`, `dom_gvn`,
+    // `simplify_phis`) stay `in_cfg = false` so they never occupy registers,
+    // spill slots, or callee-saved saves.
     let mut pos = vec![0u32; nv];
-    let mut block_pos = Vec::with_capacity(f.blocks.len());
+    let mut in_cfg = vec![false; nv];
+    let mut block_pos = vec![(0u32, 0u32); f.blocks.len()];
     let mut p = 0u32;
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept(bi) {
+            continue;
+        }
         let start = p;
         for &v in &b.insts {
+            in_cfg[v as usize] = true;
             pos[v as usize] = if matches!(f.insts[v as usize].op, Op::Phi(_)) {
                 start
             } else {
@@ -62,7 +72,7 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
             };
         }
         p += 2;
-        block_pos.push((start, p));
+        block_pos[bi] = (start, p);
         p += 2;
     }
     // ── SSA liveness ── flat bitsets + precomputed block summaries so the
@@ -77,6 +87,9 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
     let set = |s: &mut [u64], v: V| s[v as usize / 64] |= 1 << (v % 64);
     let clr = |s: &mut [u64], v: V| s[v as usize / 64] &= !(1 << (v % 64));
     for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept(bi) {
+            continue;
+        }
         let base = bi * words;
         let use_b = &mut block_use[base..base + words];
         let def_b = &mut block_def[base..base + words];
@@ -103,6 +116,9 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
         }
         let phi_b = &mut succ_phi_use[base..base + words];
         for s in b.term.succs() {
+            if !kept(s as usize) {
+                continue;
+            }
             let sb = &f.blocks[s as usize];
             let k = sb
                 .preds
@@ -123,9 +139,15 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
     while changed {
         changed = false;
         for bi in (0..nb).rev() {
+            if !kept(bi) {
+                continue;
+            }
             let base = bi * words;
             live.copy_from_slice(&succ_phi_use[base..base + words]);
             for s in f.blocks[bi].term.succs() {
+                if !kept(s as usize) {
+                    continue;
+                }
                 let sbase = s as usize * words;
                 for wi in 0..words {
                     live[wi] |= live_in[sbase + wi];
@@ -170,6 +192,9 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
         }
     }
     for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept(bi) {
+            continue;
+        }
         let (bs, be) = block_pos[bi];
         let base = bi * words;
         extend_bitset(&live_in[base..base + words], bs, &mut start, &mut end);
@@ -201,7 +226,7 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
     // strictly inside its interval) takes a callee-saved register, which
     // the native callee preserves, or a slot.
     let mut calls: Vec<u32> = (0..nv)
-        .filter(|&v| f.insts[v].op.calls())
+        .filter(|&v| in_cfg[v] && f.insts[v].op.calls())
         .map(|v| pos[v])
         .collect();
     calls.sort_unstable();
@@ -222,9 +247,12 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
     let mut in_loop = vec![false; nb];
     let mut work: Vec<usize> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept(bi) {
+            continue;
+        }
         for s in b.term.succs() {
             let h = s as usize;
-            if h <= bi {
+            if h <= bi && kept(h) {
                 in_loop.fill(false);
                 in_loop[h] = true;
                 if bi != h {
@@ -233,7 +261,7 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
                     while let Some(u) = work.pop() {
                         for &p in &f.blocks[u].preds {
                             let pi = p as usize;
-                            if pi >= h && !in_loop[pi] {
+                            if pi >= h && kept(pi) && !in_loop[pi] {
                                 in_loop[pi] = true;
                                 work.push(pi);
                             }
@@ -251,14 +279,20 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
     let blk_weight = |bi: usize| -> u32 { 10u32.pow(u32::from(loop_depth[bi].min(4))) };
     let mut weight = vec![0u32; nv];
     for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept(bi) {
+            continue;
+        }
         let w = blk_weight(bi);
         for &v in &b.insts {
             let i = &f.insts[v as usize];
             weight[v as usize] = weight[v as usize].saturating_add(w);
             if let Op::Phi(ins) = &i.op {
                 for (pi, &u) in ins.iter().enumerate() {
-                    let pw = blk_weight(b.preds[pi] as usize);
-                    weight[u as usize] = weight[u as usize].saturating_add(pw);
+                    let pred = b.preds[pi] as usize;
+                    if kept(pred) {
+                        let pw = blk_weight(pred);
+                        weight[u as usize] = weight[u as usize].saturating_add(pw);
+                    }
                 }
             } else {
                 i.op.for_each_operand(|u| {
@@ -281,12 +315,17 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
     }
     let mut d3_param_used = vec![false; nv];
     if d3_mode {
-        for b in &f.blocks {
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !kept(bi) {
+                continue;
+            }
             for &v in &b.insts {
                 let i = &f.insts[v as usize];
                 if let Op::Phi(ins) = &i.op {
-                    for &u in ins {
-                        d3_param_used[u as usize] = true;
+                    for (pi, &u) in ins.iter().enumerate() {
+                        if b.preds.get(pi).is_some_and(|&p| kept(p as usize)) {
+                            d3_param_used[u as usize] = true;
+                        }
                     }
                 } else {
                     i.op.for_each_operand(|u| d3_param_used[u as usize] = true);
@@ -302,7 +341,8 @@ pub(crate) fn allocate(f: &Func, d3_mode: bool) -> Alloc {
     }
     let mut order: Vec<usize> = (0..nv)
         .filter(|&v| {
-            f.insts[v].rep != Rep::Void
+            in_cfg[v]
+                && f.insts[v].rep != Rep::Void
                 && !f.insts[v].op.is_imm()
                 && !(d3_mode && matches!(f.insts[v].op, Op::Param(_)) && !d3_param_used[v])
         })

@@ -1243,7 +1243,7 @@ impl<'p> Vm<'p> {
             if !heap.is_weak_key(kidx) {
                 heap.set_weak_key(kidx);
                 let mut compacted = false;
-                let pos = if let HeapObj::WeakMap { keys, vals } = heap.get_mut(idx) {
+                if let HeapObj::WeakMap { keys, vals } = heap.get_mut(idx) {
                     if keys.len() == keys.capacity()
                         && keys.len() >= 64
                         && !collection_index.contains_key(&idx)
@@ -1264,11 +1264,8 @@ impl<'p> Vm<'p> {
                             compacted = true;
                         }
                     }
-                    let p = keys.len();
-                    keys.push(key);
-                    vals.push(val);
-                    p
-                } else {
+                }
+                let Some(pos) = heap.map_push_kv(idx, key, val) else {
                     return this.bits();
                 };
                 if compacted {
@@ -1319,12 +1316,7 @@ impl<'p> Vm<'p> {
                         }
                     }
                     Err(insert_slot) => {
-                        let pos = if let HeapObj::WeakMap { keys, vals } = heap.get_mut(idx) {
-                            let p = keys.len();
-                            keys.push(key);
-                            vals.push(val);
-                            p
-                        } else {
+                        let Some(pos) = heap.map_push_kv(idx, key, val) else {
                             return this.bits();
                         };
                         let was_empty = ix.table[insert_slot].1 == META_EMPTY;
@@ -1347,19 +1339,25 @@ impl<'p> Vm<'p> {
                 return this.bits();
             }
             // Small unindexed WeakMap (`keys.len() < INDEX_THRESHOLD`): scan,
-            // mutate, and lazily build the identity index in a single borrow.
+            // mutate, and lazily build the identity index.
             let bits = key.bits();
             let mut touched_pos = None;
             let mut build_ix = None;
-            if let HeapObj::WeakMap { keys, vals } = heap.get_mut(idx) {
+            let existing = if let HeapObj::WeakMap { keys, vals } = heap.get_mut(idx) {
                 if let Some(pos) = keys.iter().position(|&k| k.bits() == bits) {
                     vals[pos] = val;
-                    touched_pos = Some(pos);
+                    Some(pos)
                 } else {
-                    let pos = keys.len();
-                    keys.push(key);
-                    vals.push(val);
-                    touched_pos = Some(pos);
+                    None
+                }
+            } else {
+                return this.bits();
+            };
+            if let Some(pos) = existing {
+                touched_pos = Some(pos);
+            } else if let Some(pos) = heap.map_push_kv(idx, key, val) {
+                touched_pos = Some(pos);
+                if let HeapObj::WeakMap { keys, .. } = heap.get(idx) {
                     if keys.len() >= INDEX_THRESHOLD {
                         build_ix = Some(CollIndex::build_identity(keys));
                     }
@@ -1561,14 +1559,10 @@ impl<'p> Vm<'p> {
                         Some(false)
                     }
                     Err(insert_slot) => {
-                        let pos = if let HeapObj::Map { keys, vals } = heap.get_mut(idx) {
-                            let p = keys.len();
-                            keys.push(key);
-                            vals.push(val);
-                            p as u32
-                        } else {
+                        let Some(p) = heap.map_push_kv(idx, key, val) else {
                             return;
                         };
+                        let pos = p as u32;
                         let was_empty = ix.table[insert_slot].1 == META_EMPTY;
                         if was_empty && (ix.used + 1) * 2 >= ix.table.len() {
                             ix.grow();
@@ -1598,14 +1592,14 @@ impl<'p> Vm<'p> {
         // Small / not-yet-indexed Map: standard path (builds index once threshold crossed).
         let pos = self.coll_find(idx, key);
         let mut pushed = None;
-        if let HeapObj::Map { keys, vals } = self.heap.get_mut(idx) {
-            match pos {
-                Some(i) => vals[i] = val,
-                None => {
-                    pushed = Some(keys.len());
-                    keys.push(key);
-                    vals.push(val);
+        match pos {
+            Some(i) => {
+                if let HeapObj::Map { vals, .. } = self.heap.get_mut(idx) {
+                    vals[i] = val;
                 }
+            }
+            None => {
+                pushed = self.heap.map_push_kv(idx, key, val);
             }
         }
         self.heap.version_step(idx);
@@ -1668,13 +1662,10 @@ impl<'p> Vm<'p> {
                 match found_or_slot {
                     Ok(_) => Some(false),
                     Err(insert_slot) => {
-                        let pos = if let HeapObj::Set(items) = heap.get_mut(idx) {
-                            let p = items.len();
-                            items.push(val);
-                            p as u32
-                        } else {
+                        let Some(p) = heap.set_push_val(idx, val) else {
                             return;
                         };
+                        let pos = p as u32;
                         let was_empty = ix.table[insert_slot].1 == META_EMPTY;
                         if was_empty && (ix.used + 1) * 2 >= ix.table.len() {
                             ix.grow();
@@ -1701,12 +1692,7 @@ impl<'p> Vm<'p> {
             return;
         }
         if self.coll_find(idx, val).is_none() {
-            let mut pushed = None;
-            if let HeapObj::Set(items) = self.heap.get_mut(idx) {
-                pushed = Some(items.len());
-                items.push(val);
-            }
-            if let Some(p) = pushed {
+            if let Some(p) = self.heap.set_push_val(idx, val) {
                 self.coll_index_insert(idx, val, p);
             }
         }
