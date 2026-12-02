@@ -2271,7 +2271,14 @@ impl<'p> Vm<'p> {
                     Instr::MarkCellConst { reg } => {
                         // The cell is already live (MakeCell / MakeCellTdz) and
                         // initialized; record it so a closure's write throws.
-                        let cell = self.get(base, reg).heap_index();
+                        let cell_v = self.get(base, reg);
+                        #[cfg(feature = "safe-sandbox")]
+                        if !cell_v.is_heap()
+                            || !matches!(self.heap.get(cell_v.heap_index()), HeapObj::Cell)
+                        {
+                            return Err(Thrown::from_static("InternalError: invalid cell register"));
+                        }
+                        let cell = cell_v.heap_index();
                         self.const_cells.insert(cell);
                         self.const_cells_nonempty = 1;
                         ip += 1;
@@ -2284,7 +2291,14 @@ impl<'p> Vm<'p> {
                         ip += 1;
                     }
                     Instr::CellGet { dst, cell } => {
-                        let cell_idx = self.get(base, cell).heap_index();
+                        let cell_v = self.get(base, cell);
+                        #[cfg(feature = "safe-sandbox")]
+                        if !cell_v.is_heap()
+                            || !matches!(self.heap.get(cell_v.heap_index()), HeapObj::Cell)
+                        {
+                            return Err(Thrown::from_static("InternalError: invalid cell register"));
+                        }
+                        let cell_idx = cell_v.heap_index();
                         let v = self.heap.cell_get(cell_idx);
                         if v.is_uninitialized() {
                             return Err(Thrown(
@@ -2296,7 +2310,14 @@ impl<'p> Vm<'p> {
                         ip += 1;
                     }
                     Instr::CellSet { cell, src } => {
-                        let cell_idx = self.get(base, cell).heap_index();
+                        let cell_v = self.get(base, cell);
+                        #[cfg(feature = "safe-sandbox")]
+                        if !cell_v.is_heap()
+                            || !matches!(self.heap.get(cell_v.heap_index()), HeapObj::Cell)
+                        {
+                            return Err(Thrown::from_static("InternalError: invalid cell register"));
+                        }
+                        let cell_idx = cell_v.heap_index();
                         let v = self.get(base, src);
                         self.heap.cell_set(cell_idx, v);
                         ip += 1;
@@ -2305,7 +2326,14 @@ impl<'p> Vm<'p> {
                         // An ASSIGNMENT to a lexical cell that may still be in
                         // its TDZ (`{ x = 1; …; let x; }`): writing before the
                         // declaration initializes it is a ReferenceError.
-                        let cell_idx = self.get(base, cell).heap_index();
+                        let cell_v = self.get(base, cell);
+                        #[cfg(feature = "safe-sandbox")]
+                        if !cell_v.is_heap()
+                            || !matches!(self.heap.get(cell_v.heap_index()), HeapObj::Cell)
+                        {
+                            return Err(Thrown::from_static("InternalError: invalid cell register"));
+                        }
+                        let cell_idx = cell_v.heap_index();
                         if self.heap.cell_get(cell_idx).is_uninitialized() {
                             return Err(Thrown(
                                 "ReferenceError: cannot access a lexical binding before initialization"

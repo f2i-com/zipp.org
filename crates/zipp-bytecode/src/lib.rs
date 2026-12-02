@@ -1,10 +1,14 @@
+#![cfg_attr(feature = "safe-sandbox", forbid(unsafe_code))]
+
 //! Shared register bytecode IR (`Instr`, `FuncProto`, `Program`), NaN-boxed
-//! `Value`, and `ZBC` binary wire codec shared by `zipp-vm` and zero-duplication
-//! dynamic language plugins (`zipp-lang-rust`, `zipp-lang-php`, `zipp-lang-python`).
+//! `Value`, structural validator, and `ZBC` binary wire codec shared by
+//! `zipp-vm` and zero-duplication dynamic language plugins (`zipp-lang-rust`,
+//! `zipp-lang-php`, `zipp-lang-python`).
 
 pub mod bytecode;
-#[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+#[cfg(any(feature = "zbc-codec", not(any(target_arch = "wasm32", feature = "wasm-lite"))))]
 pub mod codec;
+pub mod validate;
 pub mod value;
 
 /// High-bit tag in `FuncProto::constants` marking an index into `string_constants`.

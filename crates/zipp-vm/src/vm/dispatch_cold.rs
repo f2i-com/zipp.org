@@ -479,20 +479,35 @@ impl<'p> Vm<'p> {
                 ip = self.int_switch(running, base, ip, ldst, a, dst, n);
             }
             Instr::LoadSpill { dst, vec, idx } => {
-                let holder = self.get(base, vec).heap_index();
+                let holder_v = self.get(base, vec);
+                if !holder_v.is_heap() {
+                    return Err(Thrown::from_static("InternalError: invalid spill vector"));
+                }
+                let holder = holder_v.heap_index();
                 let v = match self.heap.get(holder) {
-                    HeapObj::Array(slots) => slots[idx as usize],
-                    _ => unreachable!("a spill register holds its spill vector"),
+                    HeapObj::Array(slots) => *slots
+                        .get(idx as usize)
+                        .ok_or_else(|| Thrown::from_static("InternalError: spill slot out of bounds"))?,
+                    _ => return Err(Thrown::from_static("InternalError: invalid spill vector")),
                 };
                 self.set(base, dst, v);
                 ip += 1;
             }
             Instr::StoreSpill { vec, idx, src } => {
-                let holder = self.get(base, vec).heap_index();
+                let holder_v = self.get(base, vec);
+                if !holder_v.is_heap() {
+                    return Err(Thrown::from_static("InternalError: invalid spill vector"));
+                }
+                let holder = holder_v.heap_index();
                 let v = self.get(base, src);
                 match self.heap.get_mut(holder) {
-                    HeapObj::Array(slots) => slots[idx as usize] = v,
-                    _ => unreachable!("a spill register holds its spill vector"),
+                    HeapObj::Array(slots) => {
+                        let slot = slots.get_mut(idx as usize).ok_or_else(|| {
+                            Thrown::from_static("InternalError: spill slot out of bounds")
+                        })?;
+                        *slot = v;
+                    }
+                    _ => return Err(Thrown::from_static("InternalError: invalid spill vector")),
                 }
                 // An old vector holding a young value: the next minor must see it.
                 self.heap.write_barrier_val(holder, v);
@@ -1999,6 +2014,11 @@ impl<'p> Vm<'p> {
                 if !is_intrinsic_eval {
                     let argv: Vec<Value> = if args_array {
                         let args_v = self.get(base, arg_base);
+                        if !args_v.is_heap() {
+                            return Err(Thrown::from_static(
+                                "InternalError: DirectEval ARGS_ARRAY operand is not an array",
+                            ));
+                        }
                         self.array_snapshot(args_v.heap_index())
                     } else {
                         (0..argc).map(|i| self.get(base, arg_base + i)).collect()
@@ -2054,6 +2074,11 @@ impl<'p> Vm<'p> {
                 // have already been evaluated into the register window.
                 let a0 = if args_array {
                     let args_v = self.get(base, arg_base);
+                    if !args_v.is_heap() {
+                        return Err(Thrown::from_static(
+                            "InternalError: DirectEval ARGS_ARRAY operand is not an array",
+                        ));
+                    }
                     let spread_argv = self.array_snapshot(args_v.heap_index());
                     spread_argv.first().copied().unwrap_or(Value::UNDEFINED)
                 } else if argc == 0 {
@@ -2948,6 +2973,9 @@ impl<'p> Vm<'p> {
                 class_id: _,
             } => {
                 let cv = self.get(base, class);
+                if !cv.is_heap() {
+                    return Err(Thrown::from_static("InternalError: DecKey target is not a class"));
+                }
                 let kraw = self.get(base, key);
                 // ToPropertyKey HERE and write the result back, so the
                 // member/field op that consumes the same register sees an
@@ -2992,6 +3020,11 @@ impl<'p> Vm<'p> {
             }
             Instr::PushFieldKey { class, key } => {
                 let cv = self.get(base, class);
+                if !cv.is_heap() || !matches!(self.heap.get(cv.heap_index()), HeapObj::Class(_)) {
+                    return Err(Thrown::from_static(
+                        "InternalError: PushFieldKey target is not a class",
+                    ));
+                }
                 let kv = self.get(base, key);
                 // ToPropertyKey at class-DEFINITION time (spec: a ClassElement-
                 // Name is evaluated once when the class is defined). Running the
@@ -6324,6 +6357,12 @@ impl<'p> Vm<'p> {
                     Some(target) => target as usize,
                     None => jump_target as usize,
                 };
+                let cur_func = self.frames[self.frames.len() - 1].func as usize;
+                if next_ip >= self.func(cur_func).code.len() {
+                    return Err(Thrown::from_static(
+                        "InternalError: invalid finally jump target",
+                    ));
+                }
                 if next_ip < from {
                     self.maybe_gc();
                 }

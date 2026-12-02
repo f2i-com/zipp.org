@@ -363,7 +363,39 @@ pub fn compile_script_with_preamble(
     compile_with_origin(Some(preamble), source, options, &ScriptOrigin::default())
 }
 
+/// Linear-time structural bytecode validator for externally constructed
+/// [`Program`]s (re-exported from `zipp_bytecode::validate`).
+pub use zipp_bytecode::validate::validate_program;
+
 impl ScriptState {
+    /// Validate and boot a persistent VM over an externally constructed ZIPP
+    /// [`Program`].
+    ///
+    /// Runs [`validate_program`] in linear time before creating the VM so
+    /// out-of-bounds registers, jump targets, constant/string/global/class/
+    /// upvalue indices, forged heap constants, and internal-only VM
+    /// superinstructions are rejected cleanly instead of panicking or
+    /// violating `safe-sandbox` invariants.
+    ///
+    /// Call [`ScriptState::set_limits`], [`ScriptState::set_heap_limit`],
+    /// [`ScriptState::set_host_call`], etc. on the returned state before
+    /// invoking [`ScriptState::run_init`] and [`ScriptState::call_global`].
+    pub fn from_validated_program(program: Program) -> Result<ScriptState, String> {
+        validate_program(&program)?;
+        Ok(Self::from_program(program))
+    }
+
+    /// Decode a binary `ZBC` payload, validate the resulting [`Program`], and
+    /// boot a persistent VM over it.
+    ///
+    /// Available on native non-`wasm-lite` builds by default, or on `wasm32` /
+    /// `wasm-lite` when opted in via the `zbc-codec` Cargo feature.
+    #[cfg(any(feature = "zbc-codec", not(any(target_arch = "wasm32", feature = "wasm-lite"))))]
+    pub fn from_zbc_bytes(bytes: &[u8]) -> Result<ScriptState, String> {
+        let program = crate::bytecode_codec::decode(bytes, None)?;
+        Self::from_validated_program(program)
+    }
+
     /// Take ownership of a compiled program and boot a VM over it.
     pub(crate) fn from_program(program: Program) -> ScriptState {
         let owner = Box::new(VmOwner {

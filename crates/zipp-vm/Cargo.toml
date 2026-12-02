@@ -138,6 +138,11 @@ python-native-gpu = ["python"]
 default = ["jit", "plugin-host", "node"]
 # C-ABI dynamic plugin host bridge (`vm/plugin_host.rs`).
 plugin-host = ["dep:zipp-plugin-api", "zipp-bytecode/plugin-host"]
+# Opt-in binary ZBC wire codec (`zipp_vm::zbc`, `ScriptState::from_zbc_bytes`,
+# and `zipp_vm::bytecode_ir::codec`). Automatically enabled on native
+# non-`wasm-lite` builds; off by default on `wasm32` / `wasm-lite` so
+# `zipp-wasm` pays zero size cost unless an embedder opts in.
+zbc-codec = ["zipp-bytecode/zbc-codec"]
 # Keep all ~340 historical B001-B279 same-binary A/B `ZIPP_NO_*` switches
 # runtime-readable. Off by default in production builds so LLVM dead-code-
 # eliminates legacy fallback paths and removes atomic loads from hot paths.

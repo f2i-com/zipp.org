@@ -84,6 +84,12 @@ pub const KEY_WRITEBACK: u8 = 0x80;
 /// wherever `IterToArray` does; a real pattern never has that many elements
 /// (one that did is destructured stepwise).
 pub const ITER_PROBE: u32 = 0x8000;
+
+/// Stack slots a `FinalizeObject` build stages its values in — the baked
+/// JIT helper, the interpreter arm, the bytecode validator, and the compiler's
+/// admission cap (`OBJECT_FINALIZE_MAX_FIELDS` is defined from this) share one
+/// number, so no valid program can exceed the staging buffer.
+pub const FINALIZE_STAGE_SLOTS: usize = 16;
 #[cfg_attr(feature = "wasm-lite", repr(u16))]
 /// One bytecode instruction. Kept as a fieldful enum (not packed bytes) for v1:
 /// the dispatch cost of a wide enum is negligible next to correctness clarity,

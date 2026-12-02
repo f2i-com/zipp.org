@@ -236,7 +236,7 @@ macro_rules! env_on_switch {
 }
 
 mod bytecode;
-#[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+#[cfg(any(feature = "zbc-codec", not(any(target_arch = "wasm32", feature = "wasm-lite"))))]
 mod bytecode_codec;
 mod capture;
 #[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
@@ -287,8 +287,14 @@ pub mod lang;
 #[cfg(feature = "plugin-host")]
 pub use crate::vm::plugin_host;
 
-/// Public ZIPP Bytecode (ZBC) binary codec and execution helpers for modular plugins.
-#[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+/// Re-exported register bytecode IR (`Program`, `FuncProto`, `Instr`, `Value`,
+/// structural validator, and optional ZBC codec) so external frontends and
+/// embedders share the exact `zipp-bytecode` types compiled into this VM.
+pub use zipp_bytecode as bytecode_ir;
+
+/// Public ZIPP Bytecode (ZBC) binary codec and execution helpers for modular plugins
+/// and external embedders.
+#[cfg(any(feature = "zbc-codec", not(any(target_arch = "wasm32", feature = "wasm-lite"))))]
 pub mod zbc {
     pub fn encode_js_source(src: &str, is_module: bool) -> Result<Vec<u8>, String> {
         let prog = crate::compile_only(src, is_module)?;
@@ -297,8 +303,7 @@ pub mod zbc {
     }
 
     pub fn run_zbc_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
-        let prog = crate::bytecode_codec::decode(bytes, None)?;
-        let mut state = crate::embed::ScriptState::from_program(prog);
+        let mut state = crate::embed::ScriptState::from_zbc_bytes(bytes)?;
         state.run_init()?;
         Ok(state.take_output())
     }

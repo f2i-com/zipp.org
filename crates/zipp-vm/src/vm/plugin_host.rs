@@ -660,7 +660,10 @@ extern "C" fn host_compile_js_to_zbc(
     out_zbc: *mut ZippOwnedBuf,
     out_err: *mut ZippOwnedBuf,
 ) -> i32 {
-    #[cfg(any(target_arch = "wasm32", feature = "wasm-lite"))]
+    #[cfg(not(any(
+        feature = "zbc-codec",
+        not(any(target_arch = "wasm32", feature = "wasm-lite"))
+    )))]
     {
         let _ = (src_ptr, src_len, is_module, out_zbc);
         if !out_err.is_null() {
@@ -668,7 +671,10 @@ extern "C" fn host_compile_js_to_zbc(
         }
         return ZippStatus::NotSupported as i32;
     }
-    #[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+    #[cfg(any(
+        feature = "zbc-codec",
+        not(any(target_arch = "wasm32", feature = "wasm-lite"))
+    ))]
     {
         let src = if src_ptr.is_null() || src_len == 0 {
             ""
@@ -719,7 +725,10 @@ extern "C" fn host_run_zbc_program(
     out_stdout: *mut ZippOwnedBuf,
     out_err: *mut ZippOwnedBuf,
 ) -> i32 {
-    #[cfg(any(target_arch = "wasm32", feature = "wasm-lite"))]
+    #[cfg(not(any(
+        feature = "zbc-codec",
+        not(any(target_arch = "wasm32", feature = "wasm-lite"))
+    )))]
     {
         let _ = (zbc_ptr, zbc_len, natives, natives_len, stream_stdout, out_stdout);
         if !out_err.is_null() {
@@ -727,7 +736,10 @@ extern "C" fn host_run_zbc_program(
         }
         return ZippStatus::NotSupported as i32;
     }
-    #[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+    #[cfg(any(
+        feature = "zbc-codec",
+        not(any(target_arch = "wasm32", feature = "wasm-lite"))
+    ))]
     {
         let bytes = if zbc_ptr.is_null() || zbc_len == 0 {
             &[]
@@ -743,6 +755,14 @@ extern "C" fn host_run_zbc_program(
                 return ZippStatus::CompileError as i32;
             }
         };
+        if let Err(e) = zipp_bytecode::validate::validate_program(&program) {
+            if !out_err.is_null() {
+                unsafe {
+                    *out_err = ZippOwnedBuf::from_string(format!("ZBC validation error: {e}"))
+                };
+            }
+            return ZippStatus::CompileError as i32;
+        }
         let arena = crate::vm::eval_arena::EvalArena::default();
         let mut vm = Vm::new_with_arena(&program, &arena);
         vm.host_262 = false;
@@ -831,12 +851,18 @@ extern "C" fn host_vm_eval_zbc_funcs(
     zbc_len: usize,
     out_val: *mut ZippVal,
 ) -> i32 {
-    #[cfg(any(target_arch = "wasm32", feature = "wasm-lite"))]
+    #[cfg(not(any(
+        feature = "zbc-codec",
+        not(any(target_arch = "wasm32", feature = "wasm-lite"))
+    )))]
     {
         let _ = (vm, zbc_ptr, zbc_len, out_val);
         return ZippStatus::NotSupported as i32;
     }
-    #[cfg(not(any(target_arch = "wasm32", feature = "wasm-lite")))]
+    #[cfg(any(
+        feature = "zbc-codec",
+        not(any(target_arch = "wasm32", feature = "wasm-lite"))
+    ))]
     {
         let vm = unsafe { vm_mut(vm) };
         let bytes = if zbc_ptr.is_null() || zbc_len == 0 {

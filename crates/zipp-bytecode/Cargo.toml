@@ -18,3 +18,7 @@ plugin-host = []
 python = []
 php = []
 rust = []
+# Opt-in binary ZBC wire codec (`zipp_bytecode::codec`). Automatically enabled
+# on native non-`wasm-lite` builds; off by default on `wasm32` / `wasm-lite`
+# so `zipp-wasm` pays zero size cost unless an embedder opts in.
+zbc-codec = []
