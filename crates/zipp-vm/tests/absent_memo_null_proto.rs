@@ -92,6 +92,22 @@ for (let i = 0; i < 400; i++) {
 console.log(txSum + " " + stateHits + " " + missCount);
 "#;
 
+const CLASS_HAS_EMPTY_SHAPE_THEN_KEYED_WRITE: &str = r#"
+class C { foo() {} }
+const k = "foo";
+k in new C();
+const o = {};
+o[k] = 1;
+let s = o.foo;
+for (let i = 0; i < 4000; i++) {
+  if (!(k in new C())) throw new Error("missing");
+  const obj = {};
+  obj[k] = i;
+  s += obj[k];
+}
+console.log(o.foo + " " + (k in o) + " " + s);
+"#;
+
 #[test]
 fn absent_memo_keeps_inherited_keys_of_ordinary_objects() {
     assert_eq!(
@@ -105,6 +121,10 @@ fn absent_memo_keeps_class_has_entries_out_of_keyed_slot_reads_and_writes() {
     assert_eq!(
         run_ok(CLASS_HAS_THEN_KEYED_ACCESS),
         ["119800 400 400"]
+    );
+    assert_eq!(
+        run_ok(CLASS_HAS_EMPTY_SHAPE_THEN_KEYED_WRITE),
+        ["1 true 7998001"]
     );
 }
 
