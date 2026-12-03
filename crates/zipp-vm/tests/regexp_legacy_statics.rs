@@ -100,6 +100,12 @@ fn last_paren_is_the_last_participating_group_and_empty_when_none() {
         console.log("nogroups " + dump());
         /(a)|(b)/.exec("--b--");
         console.log("altskip " + dump());
+        /(a)|(b)|(c)/.exec("--a--");
+        console.log("lastskip " + dump());
+        /(a)(b)?/.test("a");
+        console.log("optskip " + [RegExp.lastParen, RegExp["$+"], RegExp.$1, RegExp.$2].map(q).join(" "));
+        "x-c".replace(/(a)|(b)|(c)/, "_");
+        console.log("replace " + [RegExp.lastParen, RegExp.$1, RegExp.$3].map(q).join(" "));
         "#
     ));
     // No capture groups at all -> lastParen "".
@@ -108,8 +114,14 @@ fn last_paren_is_the_last_participating_group_and_empty_when_none() {
         r#"nogroups "abc 999 def" "999" "" "abc " " def" "" "" """#
     );
     // The first alternative did not participate: $1 is "", $2 is "b", and
-    // lastParen is the LAST participating group.
+    // lastParen is the pattern's last group, which did.
     assert_eq!(out[1], r#"altskip "--b--" "b" "b" "--" "--" "" "b" """#);
+    // lastParen is the LAST GROUP, not the last group that took part: empty
+    // when that group matched nothing, as in V8, SpiderMonkey and
+    // JavaScriptCore. (It was "a" here until December 2026.)
+    assert_eq!(out[2], r#"lastskip "--a--" "a" "" "--" "--" "a" "" """#);
+    assert_eq!(out[3], r#"optskip "" "" "a" """#);
+    assert_eq!(out[4], r#"replace "c" "" "c""#);
 }
 
 #[test]
@@ -121,7 +133,7 @@ fn only_nine_dollar_groups_are_exposed() {
         "#,
     );
     // $9 is "i"; the 10th/11th groups are not addressable, but lastParen is the
-    // last PARTICIPATING group, which is "k".
+    // last group, which is "k".
     assert_eq!(out[0], "a,h,i,k");
 }
 

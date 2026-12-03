@@ -989,9 +989,8 @@ fn regexp_statics_materialization_bytes(
         .saturating_add(
             matched
                 .captures
-                .iter()
-                .rev()
-                .find_map(|capture| capture.clone())
+                .last()
+                .and_then(|capture| capture.clone())
                 .map_or(0, &slice_bytes),
         )
         .saturating_add(slice_bytes(0..mstart))
@@ -4903,11 +4902,15 @@ impl<'p> Vm<'p> {
                 lazy.ranges[2] = Some((0, mstart as u32));
                 lazy.ranges[3] = Some((mend as u32, subj_units as u32));
                 if has_caps {
+                    // `lastParen` is the pattern's LAST group, empty when
+                    // that group took no part (`/(a)|(b)/` on "a"): what
+                    // V8, SpiderMonkey and JavaScriptCore all report. It
+                    // was the last group that took part here until
+                    // December 2026.
                     lazy.ranges[1] = m
                         .captures
-                        .iter()
-                        .rev()
-                        .find_map(|c| c.clone())
+                        .last()
+                        .and_then(|c| c.clone())
                         .map(|r| (r.start as u32, r.end as u32));
                     let n = m.captures.len().min(9);
                     for i in 0..n {
@@ -4932,9 +4935,8 @@ impl<'p> Vm<'p> {
                 if has_caps {
                     ranges[1] = m
                         .captures
-                        .iter()
-                        .rev()
-                        .find_map(|c| c.clone())
+                        .last()
+                        .and_then(|c| c.clone())
                         .map(|r| (r.start as u32, r.end as u32));
                     for i in 0..m.captures.len().min(9) {
                         ranges[4 + i] = m.captures[i]
@@ -4964,7 +4966,7 @@ impl<'p> Vm<'p> {
                 self.regexp_last.fill(empty);
                 self.regexp_last[0] = input_val;
                 self.regexp_last[1] = mk(self, mstart..mend);
-                self.regexp_last[2] = match m.captures.iter().rev().find_map(|c| c.clone()) {
+                self.regexp_last[2] = match m.captures.last().and_then(|c| c.clone()) {
                     Some(r) => mk(self, r),
                     None => empty,
                 };
@@ -4984,7 +4986,7 @@ impl<'p> Vm<'p> {
                 rec.push(input_val);
                 let whole_units = mk(self, mstart..mend);
                 rec.push(whole_units);
-                rec.push(match m.captures.iter().rev().find_map(|c| c.clone()) {
+                rec.push(match m.captures.last().and_then(|c| c.clone()) {
                     Some(r) => mk(self, r),
                     None => empty,
                 });
@@ -5109,10 +5111,11 @@ impl<'p> Vm<'p> {
             self.regexp_last.push(input_val);
             self.regexp_last.resize(14, Value::UNDEFINED);
         }
+        // The last group, whether or not it took part (see
+        // `regexp_record_statics`).
         let last_paren = caps
-            .iter()
-            .rev()
-            .find_map(|c| c.as_ref())
+            .last()
+            .and_then(|c| c.as_ref())
             .map(|r| (r.start as u32, r.end as u32));
         let n = caps.len().min(9);
         if let Some(lazy) = &mut self.regexp_last_lazy {
@@ -7731,7 +7734,10 @@ impl<'p> Vm<'p> {
         let (mstart, mend) = (spans[0], spans[1]);
         let n = ngroups.min(8);
         let pair = |g: usize| (spans[2 + 2 * g] != u32::MAX).then(|| (spans[2 + 2 * g], spans[3 + 2 * g]));
-        let last_paren = (0..n).rev().find_map(pair);
+        // The last group, whether or not it took part; every caller's
+        // pattern has at most eight, so it is among the spans.
+        debug_assert!(ngroups <= 8);
+        let last_paren = n.checked_sub(1).and_then(pair);
         let had_caps = regexp_last_lazy.as_ref().is_some_and(|l| l.has_caps);
         let lazy = regexp_last_lazy.get_or_insert(RegexpLastLazy {
             subj: input_val,
