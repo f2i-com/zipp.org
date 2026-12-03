@@ -2025,7 +2025,9 @@ impl<'p> Vm<'p> {
                 {
                     return Ok(None);
                 }
-                if !self.collection_method_is_intrinsic(idx, name, 3) {
+                if !self.collection_method_is_intrinsic(idx, name, 3)
+                    && !self.collection_sub_method_is_intrinsic(idx, name, 3)
+                {
                     return Ok(None);
                 }
                 builtin_stats_count(self, recv, name);
@@ -2069,7 +2071,9 @@ impl<'p> Vm<'p> {
         {
             return Ok(None);
         }
-        if !self.collection_method_is_intrinsic(idx, name, 4) {
+        if !self.collection_method_is_intrinsic(idx, name, 4)
+            && !self.collection_sub_method_is_intrinsic(idx, name, 4)
+        {
             return Ok(None);
         }
         builtin_stats_count(self, recv, name);
@@ -2574,6 +2578,30 @@ impl<'p> Vm<'p> {
                 true
             }
             None => false,
+        }
+    }
+
+    /// [`Vm::collection_method_is_intrinsic`]'s question for a Map or Set
+    /// whose [[Prototype]] is not its kind's default (an instance of a class
+    /// that extends it): whether `recv.name` finds, with nothing run, a
+    /// native that is the intrinsic of that name for the kind. The other
+    /// proof declines every such receiver; this one asks the chain
+    /// (`subclass_chain_hit`), so a subclass that defines its own `has`, or a
+    /// prototype whose method was replaced, answers `false`.
+    pub(crate) fn collection_sub_method_is_intrinsic(&self, idx: u32, name: &str, kind: u8) -> bool {
+        if !matches!(
+            (self.heap.get(idx), kind),
+            (HeapObj::Set(_), 3) | (HeapObj::Map { .. }, 4)
+        ) {
+            return false;
+        }
+        match self.subclass_chain_hit(idx, name) {
+            Some(crate::vm::props::ChainHit::Data(f)) if f.is_heap() => {
+                matches!(self.heap.get(f.heap_index()),
+                    HeapObj::Native(id) if native::proto_method(*id)
+                        .is_some_and(|(method, actual_kind, _)| method == name && actual_kind == kind))
+            }
+            _ => false,
         }
     }
 
@@ -3237,7 +3265,9 @@ impl<'p> Vm<'p> {
             _ => None,
         };
         if let Some(kind) = coll_kind {
-            if self.collection_method_is_intrinsic(idx, name, kind) {
+            if self.collection_method_is_intrinsic(idx, name, kind)
+                || self.collection_sub_method_is_intrinsic(idx, name, kind)
+            {
                 return if kind == 4 {
                     self.map_method(idx, name, args)
                 } else {

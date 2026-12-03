@@ -17,4 +17,6 @@ mod proxy_ops;
 
 pub(crate) use enumerate::{KeyValueFront, KEY_VALUE_FRONT_SLOTS};
 pub(crate) use proxy_ops::{TrapFront, TRAP_FRONT_SLOTS};
-pub(crate) use member::{ClassLookup, ClassMemberSlot, CLASS_MEMBER_CACHE_SLOTS};
+pub(crate) use member::{
+    ChainHit, ChainSlot, ClassLookup, ClassMemberSlot, CHAIN_CACHE_SLOTS, CLASS_MEMBER_CACHE_SLOTS,
+};

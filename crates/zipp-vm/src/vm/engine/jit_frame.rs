@@ -359,6 +359,42 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
+            // An instance of a class that extends a built-in (`tokens.size`,
+            // `tokens.value`, `nodes.length` on a subclass's own getter): the
+            // chain's remembered answer names the getter, which is called
+            // here. The site cache below never holds such a receiver, so the
+            // read went on to the member walk: its preamble of receiver
+            // kinds, the chain from the top, and a generic call.
+            if recv.is_heap() {
+                use crate::vm::props::ChainHit;
+                match self.subclass_chain_hit(recv.heap_index(), key) {
+                    Some(ChainHit::Data(v)) => return v.bits(),
+                    Some(ChainHit::Absent) => return Value::UNDEFINED.bits(),
+                    Some(ChainHit::Getter(g)) if g == Value::UNDEFINED => {
+                        return Value::UNDEFINED.bits();
+                    }
+                    Some(ChainHit::Getter(g)) => {
+                        if let Some((fid, closure)) = self.ic_plain_fn(g) {
+                            if !self.func(fid as usize).lexical_this {
+                                return self.jit_accessor_call(fid, closure, recv, base, 0, 0, ip, g);
+                            }
+                        } else if g.is_heap()
+                            && matches!(self.heap.get(g.heap_index()), HeapObj::Native(_))
+                            && !self.jit_complete_declines()
+                        {
+                            return match self.call_value(g, recv, &[]) {
+                                Ok(v) => v.bits(),
+                                Err(Thrown(msg)) => {
+                                    let f = self.func(func_id as usize);
+                                    let name: &str = if f.name.is_empty() { "<anonymous>" } else { &f.name };
+                                    self.jit_thrown_to_sentinel(Thrown(format!("{msg} (in {name})")))
+                                }
+                            };
+                        }
+                    }
+                    None => {}
+                }
+            }
             match self.ic_get_prop(func_id, ip, recv, key) {
                 GetAct::Value(v) => v.bits(),
                 GetAct::Accessor {

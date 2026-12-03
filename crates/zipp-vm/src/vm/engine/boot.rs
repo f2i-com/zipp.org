@@ -402,6 +402,9 @@ impl<'p> Vm<'p> {
             class_member_cache: (0..crate::vm::props::CLASS_MEMBER_CACHE_SLOTS)
                 .map(|_| std::cell::Cell::new(crate::vm::props::ClassMemberSlot::EMPTY))
                 .collect(),
+            chain_cache: (0..crate::vm::props::CHAIN_CACHE_SLOTS)
+                .map(|_| std::cell::Cell::new(crate::vm::props::ChainSlot::EMPTY))
+                .collect(),
             global_own_bits_gver: std::cell::Cell::new(0),
             global_own_bits_epoch: std::cell::Cell::new(u32::MAX),
             global_own_bits: (0..crate::vm::engine::GLOBAL_OWN_INLINE_WORDS)

@@ -828,19 +828,25 @@ pub(crate) extern "win64" fn jit_coll_lookup(
             return vm.weak_lookup_proven_fast(idx, key, 2);
         }
         (crate::heap::HeapObj::Map { .. }, 0) => {
-            if !vm.collection_method_is_intrinsic_id(idx, 0, "get", 4) {
+            if !vm.collection_method_is_intrinsic_id(idx, 0, "get", 4)
+                && !vm.collection_sub_method_is_intrinsic(idx, "get", 4)
+            {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
             return coll_lookup_proven(vm, idx, key_bits, 0);
         }
         (crate::heap::HeapObj::Map { .. }, 1 | 3) => {
-            if !vm.collection_method_is_intrinsic_id(idx, 2, "has", 4) {
+            if !vm.collection_method_is_intrinsic_id(idx, 2, "has", 4)
+                && !vm.collection_sub_method_is_intrinsic(idx, "has", 4)
+            {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
             return coll_lookup_proven(vm, idx, key_bits, 1);
         }
         (crate::heap::HeapObj::Set(_), 2 | 3) => {
-            if !vm.collection_method_is_intrinsic_id(idx, 2, "has", 3) {
+            if !vm.collection_method_is_intrinsic_id(idx, 2, "has", 3)
+                && !vm.collection_sub_method_is_intrinsic(idx, "has", 3)
+            {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
             return coll_lookup_proven(vm, idx, key_bits, 2);
@@ -1048,7 +1054,9 @@ pub(crate) extern "win64" fn jit_coll_mutate(
         3 | 4 => 4,  // delete
         _ => return crate::codegen::SELF_CALL_DEOPT,
     };
-    if !vm.collection_method_is_intrinsic_id(idx, nid, name, kind) {
+    if !vm.collection_method_is_intrinsic_id(idx, nid, name, kind)
+        && !vm.collection_sub_method_is_intrinsic(idx, name, kind)
+    {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     coll_mutate_proven(vm, idx, key_bits, val_bits, op)
@@ -12390,6 +12398,17 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
         // `Class` statics, `Map`/`Set` `.size`/methods, `Promise.then`): answer
         // directly without falling through `PROP_VIA_IC` -> `ic_get_prop`.
         _ => {
+            // An instance of a class that extends a built-in: the member
+            // walk's answer from its prototype, remembered (`chain_cached`).
+            // It reached the arms far below, which walked the chain and
+            // hashed the key at each level on every read; a getter still
+            // goes to the slow helper, which calls it, without that walk.
+            match vm.subclass_chain_hit(idx, key) {
+                Some(crate::vm::props::ChainHit::Data(v)) => return v.bits(),
+                Some(crate::vm::props::ChainHit::Absent) => return Value::UNDEFINED.bits(),
+                Some(crate::vm::props::ChainHit::Getter(_)) => return crate::codegen::PROP_VIA_IC,
+                None => {}
+            }
             if let Some(v) = vm.shapeless_read(obj, key) {
                 return v.bits();
             }

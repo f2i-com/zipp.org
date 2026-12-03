@@ -2734,6 +2734,10 @@ pub struct Vm<'p> {
     /// Direct-mapped cache over `Vm::class_member_lookup` for clean class chains
     /// and public/private keys <= 32 bytes, keyed by `(class, proto_epoch, gc_epoch, key)`.
     pub(crate) class_member_cache: Box<[std::cell::Cell<props::ClassMemberSlot>]>,
+    /// Direct-mapped cache of prototype-chain walks (`Vm::chain_cached`),
+    /// keyed by the chain's first object and the key, each entry guarded by
+    /// the versions of the objects its walk read.
+    pub(crate) chain_cache: Box<[std::cell::Cell<props::ChainSlot>]>,
     /// Compact bitset cache over `Vm::global_real_own_route(idx)` for global slots
     /// `0..4096` (512 bytes vs the previous 16 KB direct-mapped table), validated by
     /// `(global_own_bits_gver, global_own_bits_epoch)`.

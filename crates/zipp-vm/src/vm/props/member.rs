@@ -152,6 +152,57 @@ pub(crate) enum ClassLookup {
     Miss,
 }
 
+/// Ways of [`Vm::chain_cached`]'s table.
+pub(crate) const CHAIN_CACHE_SLOTS: usize = 512;
+
+/// The longest chain an entry of [`Vm::chain_cached`] records. A class that
+/// extends a built-in twice over has four levels down to
+/// `%Object.prototype%`; a deeper chain is walked on every read, as before.
+const CHAIN_CACHE_HOPS: usize = 4;
+
+/// What a chain of ordinary prototype objects answers for a key, where the
+/// answer is found without running code ([`Vm::chain_cached`]).
+#[derive(Clone, Copy)]
+pub(crate) enum ChainHit {
+    /// The value of the data property at the first level that has the key.
+    Data(Value),
+    /// That level holds an accessor: its getter, or UNDEFINED for a
+    /// setter-only one (which reads as `undefined`).
+    Getter(Value),
+    /// No level has the key.
+    Absent,
+}
+
+/// One answer of [`Vm::chain_cached`]: the levels the walk read, each with
+/// the version it had, and the slot of the last one that holds the key. The
+/// value is not kept: a store to a data property leaves its object's version
+/// alone, so every hit reads the slot again.
+#[derive(Clone, Copy)]
+pub(crate) struct ChainSlot {
+    start: u32,
+    slot: u32,
+    /// The key's length, the entry's kind (`CHAIN_*`) in bits 8..16 and its
+    /// hop count in bits 16..24: one compare for the first two.
+    tag: u32,
+    w: (u64, u64, u64),
+    hops: [(u32, u32); CHAIN_CACHE_HOPS],
+}
+
+const CHAIN_DATA: u32 = 1 << 8;
+const CHAIN_ACCESSOR: u32 = 2 << 8;
+const CHAIN_ABSENT: u32 = 3 << 8;
+
+impl ChainSlot {
+    /// No key has a tag of zero (a kind is never 0).
+    pub(crate) const EMPTY: Self = Self {
+        start: 0,
+        slot: 0,
+        tag: 0,
+        w: (0, 0, 0),
+        hops: [(0, 0); CHAIN_CACHE_HOPS],
+    };
+}
+
 impl<'p> Vm<'p> {
     /// Walk a RegExp instance's PROTOTYPE CHAIN for one of %RegExp.prototype%'s
     /// accessor names, reporting whether the intrinsic getter is still what a
@@ -191,6 +242,187 @@ impl<'p> Vm<'p> {
         RegExpAccessor::Absent
     }
 
+    /// `key` along the chain of ordinary prototype objects that starts AT
+    /// `start`: the walk [`Self::proto_member_get`] makes, remembered.
+    ///
+    /// An instance of a class that extends a built-in (`class DOMTokenList
+    /// extends Set`, `class NodeList extends Array`) is the built-in's own
+    /// kind of heap object with its prototype recorded aside, so it has no
+    /// shape and no property cache holds it. Every read and every method call
+    /// on one walked this chain from the top, hashing the key at each level:
+    /// 50 to 200 ns for `list.has(x)`, `list.size`, `nodes.item(i)`.
+    ///
+    /// An entry is keyed by the first level and the key's bytes, and holds
+    /// each level the walk read with its version. A level's version moves
+    /// when a key is added to it, removed from it or redefined, when its
+    /// [[Prototype]] is replaced, and when its slot is freed or reused: every
+    /// change that could alter where the key is found, or whether it is. A
+    /// hit compares those versions and reads the slot where it lies.
+    ///
+    /// `None` leaves the read to the uncached walk: a key over 24 bytes, a
+    /// chain deeper than an entry holds, and any level that is not an
+    /// ordinary object with ordinary storage (a Proxy, an Array, a class
+    /// instance, a constructor, the global object, a module namespace, an
+    /// explicit `null` link, an uninitialised slot).
+    #[inline]
+    pub(crate) fn chain_cached(&self, start: u32, key: &str) -> Option<ChainHit> {
+        let b = key.as_bytes();
+        if b.len() > 24 || start == 0 {
+            return None;
+        }
+        // The key as words by overlapping loads, and the entry compared
+        // where it lies: copying either one out (a `memcpy` of the key into
+        // a zeroed buffer, the entry onto the stack) stalled on reading the
+        // copy back, and was most of a hit.
+        let w = crate::vm::ic::key_words3(b);
+        let h = (start.wrapping_mul(0x9E37_79B1) ^ (b.len() as u32))
+            .wrapping_add((w.0 as u32).wrapping_mul(0x85EB_CA77))
+            .wrapping_add(((w.0 >> 32) as u32).wrapping_mul(0xC2B2_AE35))
+            .wrapping_add(((w.1 ^ w.2.rotate_left(29)) as u32).wrapping_mul(0x27D4_EB2D));
+        let cell = &self.chain_cache[((h ^ (h >> 15)) as usize) & (CHAIN_CACHE_SLOTS - 1)];
+        // SAFETY: the table is the VM's own and this thread's; the entry is
+        // only read here and is not written until this borrow has ended.
+        #[cfg(not(feature = "safe-sandbox"))]
+        let e = unsafe { &*cell.as_ptr() };
+        // The hardened profile has no `unsafe`: a copy of the entry.
+        #[cfg(feature = "safe-sandbox")]
+        let e = &cell.get();
+        let len = b.len() as u32;
+        if e.start == start && e.tag & 0xff == len && e.tag >> 8 != 0 && e.w == w {
+            let n = (e.tag >> 16) as usize;
+            if e.hops[..n].iter().all(|&(i, v)| self.heap.version_of(i) == v) {
+                let kind = e.tag & 0xff00;
+                if kind == CHAIN_ABSENT {
+                    return Some(ChainHit::Absent);
+                }
+                let holder = e.hops[n - 1].0;
+                let HeapObj::Object(m) = self.heap.get(holder) else {
+                    return None;
+                };
+                let s = e.slot as usize;
+                debug_assert!(
+                    m.key_get(s) == Some(key) && m.attr_at(s).accessor == (kind == CHAIN_ACCESSOR)
+                );
+                let v = m.val_at(s);
+                return if kind == CHAIN_ACCESSOR {
+                    Some(ChainHit::Getter(v))
+                } else {
+                    (!v.is_uninitialized()).then_some(ChainHit::Data(v))
+                };
+            }
+        }
+        self.chain_cache_fill(cell, start, key, w)
+    }
+
+    /// [`Self::chain_cached`]'s walk, on a miss of its table.
+    #[inline(never)]
+    fn chain_cache_fill(
+        &self,
+        cell: &std::cell::Cell<ChainSlot>,
+        start: u32,
+        key: &str,
+        w: (u64, u64, u64),
+    ) -> Option<ChainHit> {
+        let b = key.as_bytes();
+        let mut hops = [(0u32, 0u32); CHAIN_CACHE_HOPS];
+        let mut n = 0usize;
+        let mut cur = start;
+        loop {
+            if n == CHAIN_CACHE_HOPS
+                || (cur == self.global_this && self.global_this != 0)
+                || (!self.module_namespaces.is_empty() && self.module_namespaces.contains_key(&cur))
+                || (!self.realm_global_objs.is_empty() && self.realm_global_objs.contains_key(&cur))
+            {
+                return None;
+            }
+            let HeapObj::Object(m) = self.heap.get(cur) else {
+                return None;
+            };
+            if m.class.is_some() || m.is_ctor {
+                return None;
+            }
+            hops[n] = (cur, self.heap.version_of(cur));
+            n += 1;
+            let entry = |kind: u32, slot: u32| ChainSlot {
+                start,
+                slot,
+                tag: b.len() as u32 | kind | (n as u32) << 16,
+                w,
+                hops,
+            };
+            if let Some(i) = self.own_pos(m, key) {
+                let v = m.val_at(i);
+                if m.attr_at(i).accessor {
+                    cell.set(entry(CHAIN_ACCESSOR, i as u32));
+                    return Some(ChainHit::Getter(v));
+                }
+                if v.is_uninitialized() {
+                    return None;
+                }
+                cell.set(entry(CHAIN_DATA, i as u32));
+                return Some(ChainHit::Data(v));
+            }
+            cur = match self.proto_of.get_copied(cur) {
+                Some(p) if p.is_heap() => p.heap_index(),
+                // `proto_member_get` still asks %Object.prototype% past an
+                // explicit `null`: left to it.
+                Some(_) => return None,
+                None if self.obj_proto != 0 && cur != self.obj_proto => self.obj_proto,
+                None => {
+                    cell.set(entry(CHAIN_ABSENT, 0));
+                    return Some(ChainHit::Absent);
+                }
+            };
+        }
+    }
+
+    /// `recv.key` for an instance of a class that extends Array, Map, Set,
+    /// WeakMap, WeakSet, Date or Promise (the built-in's heap object with a
+    /// [[Prototype]] of its own in `proto_of`), as the member walk answers it
+    /// once the receiver itself has nothing for the key: `chain_cached` from
+    /// that prototype. `None` when the walk has more to consult first: an own
+    /// property of the name in the side table, an Array's `length`, index
+    /// keys and template `raw`, an arguments object, a match result's named
+    /// fields, a `null` or default [[Prototype]], a private name, and while a
+    /// realm or a deferred namespace exists.
+    pub(crate) fn subclass_chain_hit(&self, idx: u32, key: &str) -> Option<ChainHit> {
+        let first = match self.proto_of.get_copied(idx) {
+            Some(p) if p.is_heap() => p.heap_index(),
+            _ => return None,
+        };
+        if self.active_realm.is_some()
+            || !self.realm_global_objs.is_empty()
+            || !self.deferred_ns_state.is_empty()
+            || key.as_bytes().first() == Some(&b'#')
+        {
+            return None;
+        }
+        match self.heap.get(idx) {
+            HeapObj::Array(_) => {
+                if matches!(key, "length" | "raw")
+                    || canonical_index_str(key).is_some()
+                    || self.arguments_objs.contains_key(&idx)
+                    || self.regexp_result_prop(idx, key).is_some()
+                {
+                    return None;
+                }
+            }
+            HeapObj::Map { .. }
+            | HeapObj::Set(_)
+            | HeapObj::WeakMap { .. }
+            | HeapObj::WeakSet(_)
+            | HeapObj::Date(_)
+            | HeapObj::Promise { .. } => {}
+            _ => return None,
+        }
+        if !self.arr_props.is_empty()
+            && self.arr_props.get(&idx).is_some_and(|m| m.pos(key).is_some())
+        {
+            return None;
+        }
+        self.chain_cached(first, key)
+    }
+
     /// Like `proto_member`, but ACCESSOR-AWARE: when the property found on the
     /// chain is a getter (e.g. a user `Object.defineProperty(TA.prototype,
     /// "constructor", {get})`), it is invoked with `receiver`. Used by the
@@ -203,6 +435,20 @@ impl<'p> Vm<'p> {
         key: &str,
         receiver: Value,
     ) -> Result<Value, Thrown> {
+        // A chain of ordinary objects, remembered: the loop below reaches the
+        // same level and reads the same slot.
+        match self.chain_cached(proto, key) {
+            Some(ChainHit::Data(v)) => return Ok(v),
+            Some(ChainHit::Getter(g)) => {
+                return if g == Value::UNDEFINED {
+                    Ok(Value::UNDEFINED)
+                } else {
+                    self.call_value(g, receiver, &[])
+                };
+            }
+            Some(ChainHit::Absent) => return Ok(Value::UNDEFINED),
+            None => {}
+        }
         let mut cur = proto;
         let mut guard = 0u32;
         while cur != 0 && guard < 64 {

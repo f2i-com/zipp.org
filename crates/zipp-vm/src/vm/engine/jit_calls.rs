@@ -3716,6 +3716,40 @@ impl<'p> Vm<'p> {
                                 }
                             }
                         }
+                        // 3. An instance of a class that extends a built-in
+                        //    (`tokens.contains(t)`, `nodes.item(i)`,
+                        //    `tokens.clear()`): no call cache holds it (it has
+                        //    no shape), so it took the builtin fallback, which
+                        //    asked each receiver kind's lane in turn, then
+                        //    walked the chain and called through `call_value`.
+                        //    The walk's remembered answer names the method: a
+                        //    function of the program is called as a resolved
+                        //    method, a native as `call_value` calls it.
+                        HeapObj::Array(_)
+                        | HeapObj::Map { .. }
+                        | HeapObj::Set(_)
+                        | HeapObj::WeakMap { .. }
+                        | HeapObj::WeakSet(_)
+                        | HeapObj::Date(_)
+                        | HeapObj::Promise { .. } => {
+                            if let Some(crate::vm::props::ChainHit::Data(f)) =
+                                self.subclass_chain_hit(recv.heap_index(), key)
+                            {
+                                if let Some((fid, closure)) = self.plain_fn_entry(f) {
+                                    callable_method = Some((fid, closure, f));
+                                } else if f.is_heap()
+                                    && matches!(self.heap.get(f.heap_index()), HeapObj::Native(_))
+                                {
+                                    let called = self.with_argv(base, arg_base, argc, |vm, argv| {
+                                        vm.call_value(f, recv, argv)
+                                    });
+                                    return match called {
+                                        Ok(v) => v.bits(),
+                                        Err(t) => self.jit_thrown_to_sentinel(t),
+                                    };
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
