@@ -928,6 +928,51 @@ impl Regex {
         .match_at(start)
     }
 
+    /// Only offset 0 can start a match: the pattern opens with a
+    /// start-of-input assertion that no flag turns into a line start.
+    #[inline]
+    pub fn start_anchored(&self) -> bool {
+        matches!(self.cr.start_pred, crate::insn::StartPredicate::StartAnchored)
+    }
+
+    /// ONE attempt of the compiled program at byte `start` of an all-ASCII
+    /// subject, for a caller that knows one attempt decides its search: a
+    /// sticky match, or offset 0 of a [`Regex::start_anchored`] pattern.
+    /// Returns the match end, [`Regex::ATTEMPT_MISS`], or
+    /// [`Regex::ATTEMPT_DECLINED`] with `spans` as it was: no native program
+    /// serves this regex here (not compiled yet, another engine's to run,
+    /// the backtrack cap), and [`Regex::find_first_ascii_caps`] decides. On a
+    /// match capture `g` is `spans[2g..2g + 2]`, `u32::MAX` twice for a
+    /// group that took no part; the subject is shorter than `u32::MAX`.
+    ///
+    /// What it leaves out of that entry is the road to the program, not any
+    /// of its answer: the start predicate, the `Option<Range>` per group,
+    /// and three calls that each returned a struct through memory.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[inline]
+    pub fn attempt_ascii_spans(&self, bytes: &[u8], start: usize, spans: &mut [u32]) -> u64 {
+        let ngroups = self.cr.groups as usize;
+        if start > bytes.len()
+            || spans.len() < 2 * ngroups
+            || bytes.len() >= u32::MAX as usize
+            || (ngroups == 0 && self.cr.ascii_fast.is_some())
+        {
+            return Self::ATTEMPT_DECLINED;
+        }
+        #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+        if !crate::classicalbacktrack::rxstats::enabled() {
+            if let Some(code) = self.cr.rxjit.acquire(&self.cr) {
+                return crate::rxjit::attempt_spans(code, bytes, start, spans);
+            }
+        }
+        Self::ATTEMPT_DECLINED
+    }
+
+    /// [`Regex::attempt_ascii_spans`]: the attempt found no match.
+    pub const ATTEMPT_MISS: u64 = u64::MAX;
+    /// [`Regex::attempt_ascii_spans`]: not served; ask the general entry.
+    pub const ATTEMPT_DECLINED: u64 = u64::MAX - 1;
+
     /// Zero-allocation first-match span + capture group ranges for ASCII subjects
     /// (`capture_count() <= caps.len()`). Runs `AsciiFast` (0-capture) or compiled
     /// `rxjit` directly into `caps` with zero `BacktrackExecutor`, `Vec<GroupData>`,

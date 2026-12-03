@@ -6027,8 +6027,27 @@ impl<'p> Vm<'p> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn regexp_exec_fast_ok(&self, re: u32) -> bool {
+        // The usual instance (no [[Prototype]] override, nothing own) on
+        // the warm slot memo is answered here; the rest is `_slow`'s.
+        if self.proto_of.raw_bits(re) == 0 && (self.arr_props.is_empty() || !self.arr_props.has(re)) {
+            if let HeapObj::Object(m) = self.heap.get(self.regexp_proto) {
+                if let Some(c) = self.regexp_proto_fast_slots_warm(m) {
+                    if m.vals_slice()
+                        .get(c.exec_slot as usize)
+                        .is_some_and(|v| v.bits() == c.exec_bits)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.regexp_exec_fast_ok_slow(re)
+    }
+
+    #[inline(never)]
+    fn regexp_exec_fast_ok_slow(&self, re: u32) -> bool {
         let pbits = self.proto_of.raw_bits(re);
         if pbits != 0 {
             let p = Value::from_bits(pbits);
@@ -6056,6 +6075,17 @@ impl<'p> Vm<'p> {
             }
             _ => false,
         }
+    }
+
+    /// [`Self::regexp_proto_fast_slots_get`]'s answer while the memo is
+    /// warm, and `None` (not a refill) when it is not.
+    #[inline(always)]
+    fn regexp_proto_fast_slots_warm(&self, m: &ObjMap) -> Option<RegexpProtoFastSlots> {
+        let c = self.regexp_proto_fast_slots.get()?;
+        (c.proto_shape == m.shape()
+            && c.proto_shape != crate::shape::DICT
+            && c.proto_version == self.heap.version_of(self.regexp_proto))
+        .then_some(c)
     }
 
     /// Serve a captured `RegExpMethod` call for `test` (`is_test = true`) or

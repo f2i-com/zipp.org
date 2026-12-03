@@ -470,25 +470,34 @@ thread_local! {
 /// attempt reruns in the interpreter (whose stack is a plain growable Vec).
 const MAX_BT_U64S: usize = 1 << 22;
 
+/// `f` has ONE call site here, outside the thread-local accessor's closure:
+/// inlined, its result reaches the caller in registers. Inside the accessor
+/// it was a function of its own whose `Outcome` came back through memory,
+/// written as two words and copied out as one 16-byte load, a store the
+/// load cannot be forwarded from: 4 ns of every attempt on a short subject.
 #[inline(always)]
 fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
-    SCRATCH.with(|cell| {
-        if !cell.in_use.get() {
-            cell.in_use.set(true);
-            let _guard = ScratchGuard(&cell.in_use);
-            // SAFETY: `in_use` guarantees exclusive mutable access on this thread
-            // for the duration of `f` (even across unwind via `_guard`).
-            let s = unsafe { &mut *cell.inner.get() };
-            f(s)
-        } else {
-            let mut fallback = Scratch {
-                groups: Vec::new(),
-                loops: Vec::new(),
-                bt: vec![0u64; 4096],
-            };
-            f(&mut fallback)
-        }
-    })
+    // SAFETY: the cell is this thread's and outlives the call (it is
+    // dropped at thread exit, and nothing here runs then).
+    let cell = unsafe { &*SCRATCH.with(|cell| cell as *const ScratchCell) };
+    let mut fallback: Option<Scratch> = None;
+    let mut guard: Option<ScratchGuard<'_>> = None;
+    let s = if !cell.in_use.get() {
+        cell.in_use.set(true);
+        guard = Some(ScratchGuard(&cell.in_use));
+        // SAFETY: `in_use` guarantees exclusive mutable access on this thread
+        // for the duration of `f` (even across unwind via `guard`).
+        unsafe { &mut *cell.inner.get() }
+    } else {
+        fallback.insert(Scratch {
+            groups: Vec::new(),
+            loops: Vec::new(),
+            bt: vec![0u64; 4096],
+        })
+    };
+    let r = f(s);
+    drop(guard);
+    r
 }
 
 /// Run one native attempt at byte offset `start`. On a match, `set_group` is
@@ -561,6 +570,64 @@ pub(crate) fn run_attempt(
                     end: end as usize,
                     skip_hint: ctx.skip_hint,
                 };
+            }
+        }
+    })
+}
+
+/// [`run_attempt`] for `Regex::attempt_ascii_spans`: the groups go straight
+/// into `spans` as `u32` pairs, and the answer comes back in a register.
+#[inline]
+pub(crate) fn attempt_spans(code: &JitCode, bytes: &[u8], start: usize, spans: &mut [u32]) -> u64 {
+    with_scratch(|s| loop {
+        let need = code.groups * 2;
+        if s.groups.len() < need {
+            s.groups.resize(need, u64::MAX);
+        } else if !code.resets_groups && need > 0 {
+            s.groups[..need].fill(u64::MAX);
+        }
+        let need_loops = code.loops * 2;
+        if s.loops.len() < need_loops {
+            s.loops.resize(need_loops, 0);
+        } else if !code.resets_loops && need_loops > 0 {
+            s.loops[..need_loops].fill(0);
+        }
+        let mut ctx = JitCtx {
+            input: bytes.as_ptr(),
+            len: bytes.len() as u64,
+            start: start as u64,
+            groups: s.groups.as_mut_ptr(),
+            bt_base: s.bt.as_mut_ptr(),
+            // Entries are 4 u64s; the last allowed entry starts 4 short.
+            bt_limit: unsafe { s.bt.as_mut_ptr().add(s.bt.len() - 4) },
+            skip_hint: u64::MAX,
+            loops: s.loops.as_mut_ptr(),
+            scan_mode: 0,
+        };
+        // SAFETY: as in `run_attempt`.
+        let r = unsafe { (code.entry)(&mut ctx) };
+        match r {
+            -2 => {
+                let grown = s.bt.len() * 2;
+                if grown > MAX_BT_U64S {
+                    BAILS.fetch_add(1, Ordering::Relaxed);
+                    return crate::api::Regex::ATTEMPT_DECLINED;
+                }
+                s.bt.resize(grown, 0);
+            }
+            -1 => return crate::api::Regex::ATTEMPT_MISS,
+            end => {
+                for (g, pair) in spans.chunks_exact_mut(2).take(code.groups).enumerate() {
+                    let (a, b) = (s.groups[g * 2], s.groups[g * 2 + 1]);
+                    if a == u64::MAX || b == u64::MAX {
+                        pair[0] = u32::MAX;
+                        pair[1] = u32::MAX;
+                    } else {
+                        pair[0] = a as u32;
+                        pair[1] = b as u32;
+                    }
+                }
+                return end as u64;
             }
         }
     })

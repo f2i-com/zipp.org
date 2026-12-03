@@ -6992,8 +6992,11 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
 /// `SELF_CALL_DEOPT` on stateful regexes, non-int `lastIndex`, ropes,
 /// non-strings, or overridden `test`/`exec`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-#[inline]
+#[inline(always)]
 fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_bits: u64) -> u64 {
+    // The capture-less plans answer in the caller's frame: on a short
+    // subject the match is a few nanoseconds, and each call on the way to
+    // it was costing as much again.
     #[cfg(not(feature = "safe-sandbox"))]
     {
         let s_idx = input.heap_index();
@@ -7038,6 +7041,18 @@ fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_b
                 None => miss_bits,
             };
         }
+    }
+    d3_regexp_bool_rest(vm, re_idx, input, fbits, miss_bits)
+}
+
+/// [`d3_regexp_bool_core`] past the capture-less plans: the compiled program,
+/// then the general executor.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(never)]
+fn d3_regexp_bool_rest(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_bits: u64) -> u64 {
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        let s_idx = input.heap_index();
         // Zero-GC direct ASCII `find_first_ascii_caps` path for 0..=8 captures
         // (avoids `regexp_exec_impl_prebits` / `gc_lock_guard` / `to_str_value`).
         let small_info = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
@@ -7056,13 +7071,27 @@ fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_b
             let found = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
                 (HeapObj::RegExp(re), HeapObj::Str(js)) => {
                     let subj = js.as_str_wf();
-                    match re.ascii_twin.get() {
-                        Some(Some(twin)) => {
-                            twin.find_first_ascii_caps(subj, 0, false, &mut caps[..ngroups])
+                    let rx: &regress::Regex = match re.ascii_twin.get() {
+                        Some(Some(twin)) => twin,
+                        _ => &re.regex,
+                    };
+                    // A pattern anchored at the start is decided by one
+                    // attempt at 0 (`Regex::attempt_ascii_spans`).
+                    let mut sp = [0u32; 16];
+                    let end = if rx.start_anchored() {
+                        rx.attempt_ascii_spans(subj.as_bytes(), 0, &mut sp[..2 * ngroups])
+                    } else {
+                        regress::Regex::ATTEMPT_DECLINED
+                    };
+                    if end == regress::Regex::ATTEMPT_DECLINED {
+                        rx.find_first_ascii_caps(subj, 0, false, &mut caps[..ngroups])
+                    } else if end == regress::Regex::ATTEMPT_MISS {
+                        None
+                    } else {
+                        for g in 0..ngroups {
+                            caps[g] = (sp[2 * g] != u32::MAX).then(|| sp[2 * g] as usize..sp[2 * g + 1] as usize);
                         }
-                        _ => re
-                            .regex
-                            .find_first_ascii_caps(subj, 0, false, &mut caps[..ngroups]),
+                        Some(0..end as usize)
                     }
                 }
                 _ => None,
@@ -7353,6 +7382,120 @@ fn exec_spans_non_ascii(
             Value::TRUE.bits()
         }
     }
+}
+
+/// [`exec_spans_core`] for the calls that need none of its general search,
+/// on a flat ASCII subject and a regex without named groups: one a
+/// capture-less plan answers (`RegExpAsciiDispatch`), and one a single
+/// attempt of the compiled program decides (a sticky regex at its
+/// `lastIndex`, a pattern anchored at the start). Every guard, effect and
+/// answer is that function's, in its order; what is skipped is the road to
+/// the match (`Regex::attempt_ascii_spans` says how much of a short call
+/// that was). `None` has changed nothing: the general entry decides.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[inline]
+fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value, req_masks: u64) -> Option<u64> {
+    use crate::vm::proxy_regexp::{ITFB_GLOBAL, ITFB_INDICES, ITFB_STICKY};
+    // Named groups and iterated results stay with the general entry.
+    if (req_masks >> 48) & 3 != 0 {
+        return None;
+    }
+    let (HeapObj::RegExp(re), HeapObj::Str(js)) = (vm.heap.get(re_idx), vm.heap.get(s_idx)) else {
+        return None;
+    };
+    let fb = re.core.flag_bits;
+    if fb & ITFB_INDICES != 0 || !re.last_index.is_int() || !js.is_ascii() {
+        return None;
+    }
+    let ngroups = re.regex.capture_count();
+    if ngroups > 8 || re.regex.has_named_groups() {
+        return None;
+    }
+    let sticky = fb & ITFB_STICKY != 0;
+    let stateful = fb & (ITFB_GLOBAL | ITFB_STICKY) != 0;
+    let hay = js.as_bytes();
+    let subj_len = hay.len();
+    let start = if stateful { re.last_index.as_int().max(0) as usize } else { 0 };
+    let req_len_mask = (req_masks & 0xFFFF) as u16;
+    let req_all = req_len_mask | ((req_masks >> 16) & 0xFFFF) as u16 | ((req_masks >> 32) & 0xFFFF) as u16;
+    if start > subj_len
+        || subj_len > i32::MAX as usize
+        || (req_all != 0 && (15 - req_all.leading_zeros()) as usize > ngroups)
+        || (stateful && !vm.arr_props.is_empty() && vm.arr_props.has(re_idx))
+    {
+        return None;
+    }
+    let mut sp = [0u32; 16];
+    // `Some((start, end, by a plan))`, or `None` for no match.
+    let hit: Option<(usize, usize, bool)> = match re.core.ascii_dispatch_cached() {
+        crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+            let at = if sticky {
+                hay[start..].starts_with(lit.finder.needle()).then_some(start)
+            } else {
+                lit.finder.find(&hay[start..]).map(|rel| start + rel)
+            };
+            at.map(|p| (p, p + lit.utf16_len, true))
+        }
+        crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => match plan.find_next_checked(hay, start, sticky) {
+            crate::heap::AsciiPlanMatch::Found(st, en) => Some((st, en, true)),
+            crate::heap::AsciiPlanMatch::Miss => None,
+            crate::heap::AsciiPlanMatch::Fallback => return None,
+        },
+        crate::heap::RegExpAsciiDispatch::Prefilter(_) | crate::heap::RegExpAsciiDispatch::None => {
+            // The twin is settled (built, or known not to exist): building
+            // it is the general entry's, with its count of the calls before.
+            let rx: &regress::Regex = match re.ascii_twin.get()? {
+                Some(twin) => twin,
+                None => &re.regex,
+            };
+            if !(sticky || (start == 0 && rx.start_anchored())) {
+                return None;
+            }
+            let end = rx.attempt_ascii_spans(hay, start, &mut sp[..2 * ngroups]);
+            if end == regress::Regex::ATTEMPT_DECLINED {
+                return None;
+            }
+            (end != regress::Regex::ATTEMPT_MISS).then_some((start, end as usize, false))
+        }
+    };
+    let Some((mstart, mend, by_plan)) = hit else {
+        if stateful {
+            if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+                re.last_index = Value::int(0);
+            }
+        }
+        vm.exec_spans.valid = 0;
+        return Some(Value::NULL.bits());
+    };
+    // A plan's regex has no groups; the general entry writes none for it.
+    let ngroups = if by_plan { 0 } else { ngroups };
+    // A `.length` read of a group that took no part throws: the
+    // interpreter's to do, before `lastIndex` or the statics move.
+    if req_len_mask != 0 && (0..ngroups).any(|g| req_len_mask & (1 << (g + 1)) != 0 && sp[2 * g] == u32::MAX) {
+        return Some(crate::codegen::SELF_CALL_DEOPT);
+    }
+    if stateful {
+        if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
+            re.last_index = Value::int(mend as i32);
+        }
+    }
+    vm.exec_spans.spans[0] = mstart as u32;
+    vm.exec_spans.spans[1] = mend as u32;
+    if by_plan {
+        vm.regexp_record_statics_literal(input, s_idx, mstart, mend, subj_len, true);
+    } else {
+        vm.exec_spans.spans[2..2 + 2 * ngroups].copy_from_slice(&sp[..2 * ngroups]);
+        vm.regexp_record_statics_spans(input, s_idx, ngroups, subj_len as u32);
+    }
+    vm.exec_spans.ngroups = ngroups as u32;
+    vm.exec_spans.s_idx = s_idx;
+    vm.exec_spans.re_idx = re_idx;
+    vm.exec_spans.has_named = 0;
+    vm.exec_spans.match_index_u16 = mstart as u32;
+    vm.exec_spans.subject = input;
+    vm.exec_spans.materialized = Value::UNDEFINED;
+    vm.exec_spans.valid = 1;
+    Some(Value::TRUE.bits())
 }
 
 /// Shared zero-array span matcher for `jit_regexp_exec_spans` (`re.exec(s)`)
@@ -7658,6 +7801,10 @@ pub(crate) extern "win64" fn jit_regexp_exec_spans(
         Value::from_bits(callee_bits),
     ) {
         return SELF_CALL_DEOPT;
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    if let Some(r) = exec_spans_single_attempt(vm, recv.heap_index(), input.heap_index(), input, req_masks) {
+        return r;
     }
     exec_spans_core(vm, recv.heap_index(), input.heap_index(), input, req_masks, false)
 }

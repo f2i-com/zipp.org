@@ -9014,11 +9014,71 @@ impl RegExpAsciiPlan {
                     AsciiPlanMatch::Miss
                 }
             }
+            // One attempt at a known offset: `det_seq_at` alone, without
+            // `find_next`'s frame (every plan's arm lives in that function,
+            // and its prologue saves the registers of the widest).
+            RegExpAsciiPlan::DetSeq {
+                anchor_start,
+                anchor_end,
+                steps,
+                first_lut,
+                ..
+            } if *anchor_start || sticky => {
+                let st = if *anchor_start { 0 } else { pos };
+                if (*anchor_start && pos != 0) || st >= len || !Self::lut_has(*first_lut, hay[st]) {
+                    return AsciiPlanMatch::Miss;
+                }
+                match Self::det_seq_at(steps, hay, st, *anchor_end) {
+                    Some(en) => AsciiPlanMatch::Found(st, en),
+                    None => AsciiPlanMatch::Miss,
+                }
+            }
             _ => match self.find_next(hay, pos, sticky) {
                 Some((st, en)) => AsciiPlanMatch::Found(st, en),
                 None => AsciiPlanMatch::Miss,
             },
         }
+    }
+
+    /// One attempt of a `DetSeq` plan at `st`: the end of the match.
+    #[inline(never)]
+    fn det_seq_at(steps: &[DetStep], hay: &[u8], st: usize, anchor_end: bool) -> Option<usize> {
+        let len = hay.len();
+        let mut i = st;
+        for step in steps.iter() {
+            match *step {
+                DetStep::Class { lut, min, max } => {
+                    let lim = i.saturating_add(max as usize).min(len);
+                    let start_i = i;
+                    while i < lim && Self::lut_has(lut, hay[i]) {
+                        i += 1;
+                    }
+                    if i - start_i < min as usize {
+                        return None;
+                    }
+                }
+                DetStep::OptSepClass { sep_lut, lut, min, max } => {
+                    if i < len && Self::lut_has(sep_lut, hay[i]) {
+                        let min_u = min as usize;
+                        let after_sep = i + 1;
+                        if after_sep + min_u <= len {
+                            let lim = after_sep.saturating_add(max as usize).min(len);
+                            let mut j = after_sep;
+                            while j < lim && Self::lut_has(lut, hay[j]) {
+                                j += 1;
+                            }
+                            if j - after_sep >= min_u {
+                                i = j;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if anchor_end && i != len {
+            return None;
+        }
+        Some(i)
     }
 
     /// Find the leftmost match `(start, end)` at or after `pos` (`sticky`: only
@@ -9261,41 +9321,7 @@ impl RegExpAsciiPlan {
                 single_first,
             } => {
                 let try_at = |st: usize| -> Option<(usize, usize)> {
-                    let mut i = st;
-                    for step in steps.iter() {
-                        match *step {
-                            DetStep::Class { lut, min, max } => {
-                                let lim = i.saturating_add(max as usize).min(len);
-                                let start_i = i;
-                                while i < lim && Self::lut_has(lut, hay[i]) {
-                                    i += 1;
-                                }
-                                if i - start_i < min as usize {
-                                    return None;
-                                }
-                            }
-                            DetStep::OptSepClass { sep_lut, lut, min, max } => {
-                                if i < len && Self::lut_has(sep_lut, hay[i]) {
-                                    let min_u = min as usize;
-                                    let after_sep = i + 1;
-                                    if after_sep + min_u <= len {
-                                        let lim = after_sep.saturating_add(max as usize).min(len);
-                                        let mut j = after_sep;
-                                        while j < lim && Self::lut_has(lut, hay[j]) {
-                                            j += 1;
-                                        }
-                                        if j - after_sep >= min_u {
-                                            i = j;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if *anchor_end && i != len {
-                        return None;
-                    }
-                    Some((st, i))
+                    Self::det_seq_at(steps, hay, st, *anchor_end).map(|en| (st, en))
                 };
                 if *anchor_start {
                     if pos != 0 || len == 0 || !Self::lut_has(*first_lut, hay[0]) {
