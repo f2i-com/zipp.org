@@ -948,9 +948,30 @@ impl Regex {
     /// What it leaves out of that entry is the road to the program, not any
     /// of its answer: the start predicate, the `Option<Range>` per group,
     /// and three calls that each returned a struct through memory.
+    ///
+    /// A start-anchored pattern whose matches all begin with one of a known
+    /// set of characters is decided here, in the caller, when the subject's
+    /// byte at `start` is not one of them: half the calls of a validator
+    /// like `/^-?[0-9]+$/` over mixed tokens, which each entered the program
+    /// to fail on its first instruction.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[inline(always)]
+    pub fn attempt_ascii_spans(&self, bytes: &[u8], start: usize, spans: &mut [u32]) -> u64 {
+        if let Some(first) = &self.cr.anchored_first {
+            if let Some(&b) = bytes.get(start) {
+                let word = if b < 64 { first[0] } else { first[1] };
+                if b < 128 && (word >> (b & 63)) & 1 == 0 {
+                    return Self::ATTEMPT_MISS;
+                }
+            }
+        }
+        self.attempt_ascii_spans_run(bytes, start, spans)
+    }
+
+    /// [`Regex::attempt_ascii_spans`] past the first-character test.
     #[cfg(not(feature = "bounded-backtracking"))]
     #[inline]
-    pub fn attempt_ascii_spans(&self, bytes: &[u8], start: usize, spans: &mut [u32]) -> u64 {
+    fn attempt_ascii_spans_run(&self, bytes: &[u8], start: usize, spans: &mut [u32]) -> u64 {
         let ngroups = self.cr.groups as usize;
         if start > bytes.len()
             || spans.len() < 2 * ngroups

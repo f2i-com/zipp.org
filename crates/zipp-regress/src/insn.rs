@@ -599,6 +599,12 @@ pub struct CompiledRegex {
     #[cfg(feature = "utf16")]
     pub(crate) unit_start: Option<Box<crate::startpredicate::UnitFilter>>,
 
+    // PATCH (see startpredicate.rs `anchored_first_ascii`): the ASCII
+    // characters a match of a start-anchored pattern can begin with. Read
+    // by the single-attempt entry, which the bounded profile does not have.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    pub(crate) anchored_first: Option<[u64; 2]>,
+
     // Number of loops, used to populate loop data.
     pub loops: u32,
 

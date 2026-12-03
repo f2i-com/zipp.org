@@ -780,6 +780,34 @@ pub fn unit_filter_for_re(re: &ir::Regex) -> Option<Box<UnitFilter>> {
     }
 }
 
+/// The ASCII characters a match of a start-anchored regex can begin with,
+/// one bit each, when every match begins with a character of a known set
+/// (`/^([a-z_]+)=(.*)$/`: a letter or `_`; `/^-?[0-9]+$/`: `-` or a digit).
+///
+/// A start-anchored pattern has no search to speed up, so it carries no
+/// first-byte predicate: every call ran the program to learn what the
+/// subject's first byte already said. `None` when the pattern is not
+/// anchored to the start of input, when a match may be empty or begin with
+/// anything, and when every ASCII character can begin one.
+#[cfg(all(feature = "utf16", not(feature = "bounded-backtracking")))]
+pub fn anchored_first_ascii(re: &ir::Regex) -> Option<[u64; 2]> {
+    if !is_start_anchored(&re.node) || re.flags.multiline {
+        return None;
+    }
+    let First::Set(set) = first_elements(&re.node, re.flags.unicode_mode()) else {
+        return None;
+    };
+    let mut bits = [0u64; 2];
+    for iv in set.intervals() {
+        let mut c = iv.first;
+        while c <= iv.last && c < 128 {
+            bits[(c >> 6) as usize] |= 1 << (c & 63);
+            c += 1;
+        }
+    }
+    (bits != [u64::MAX; 2]).then_some(bits)
+}
+
 /// \return the start predicate for a Regex.
 pub fn predicate_for_re(re: &ir::Regex) -> StartPredicate {
     let unicode_mode = re.flags.unicode_mode();
