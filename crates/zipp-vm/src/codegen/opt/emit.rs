@@ -6416,7 +6416,19 @@ impl Em<'_> {
                         ; and rax, r10
                         ; mov r10, QWORD 0x8080_8080_8080_8080u64 as i64
                         ; test rax, r10
-                        ; jnz => slow
+                        ; jz => unchanged
+                        // A letter to convert. The 128 one-character ASCII
+                        // strings are the heap's first 128 slots, each at
+                        // its own code, so the other case of one of them is
+                        // the slot 0x20 away: no call for `c.toUpperCase()`
+                        // on the character a scan or a replace handed over.
+                        ; cmp ecx, 128
+                        ; jae => slow
+                        ; xor ecx, 0x20
+                        ; mov rax, QWORD (0x7FFDu64 << 48) as i64
+                        ; or rax, rcx
+                        ; mov Rq(d), rax
+                        ; jmp => done
                         ; => unchanged
                         ; mov Rq(d), Rq(ro)
                         ; => done
