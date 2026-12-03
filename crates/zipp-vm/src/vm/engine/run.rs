@@ -2449,7 +2449,7 @@ impl<'p> Vm<'p> {
     /// a builtin makes paid a `Frame` push and pop and `try_run_jit`'s
     /// frame-backed entry around a body that needs none of it.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn call_compiled_windowed(
         &mut self,
         callee: Value,
@@ -2464,6 +2464,12 @@ impl<'p> Vm<'p> {
         // the caller re-read with one 16-byte load over the callee's two
         // 8-byte stores, which the CPU cannot forward: a stall on every
         // compiled call a builtin or getter made (6% of class-features).
+        //
+        // Which holds only while this wrapper is part of its caller and the
+        // run is not part of it: left to the inliner, the run (one caller)
+        // was folded in here, the whole became too large for the callers,
+        // and the `Option<Result>` was back in memory between the two (3% of
+        // a `replace` with a function: 52 of 1,684 samples on that load).
         let (kind, bits) = self.call_compiled_windowed_raw(callee, this, args, fid, closure);
         match kind {
             WINDOWED_DONE => Some(Ok(Value::from_bits(bits))),
@@ -2505,6 +2511,7 @@ impl<'p> Vm<'p> {
     /// `bail << 32 | window` for `WINDOWED_BAILED`, nothing for
     /// `WINDOWED_NOT_RUN` (nothing done).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(never)]
     fn call_compiled_windowed_raw(
         &mut self,
         callee: Value,
