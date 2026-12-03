@@ -3646,6 +3646,19 @@ impl<'p> Vm<'p> {
         {
             return self.array_like_iterate(Value::heap(idx), name, args);
         }
+        // The find family reads every index with Get, and an element that
+        // `defineProperty` gave a getter or attributes of its own is kept in
+        // the side table while its dense slot still holds what was there
+        // before. The dense arms read that slot: `[1, 2, 0, 4].find(x => x > 2)`
+        // answered 4 with a getter returning 3 at index 2, which was never
+        // called, and likewise for a read-only or hidden value. The narrow
+        // test is enough here (no species, so an own `constructor` or another
+        // named property changes nothing).
+        if matches!(name, "find" | "findIndex" | "findLast" | "findLastIndex")
+            && self.array_elements_overlaid(idx)
+        {
+            return self.array_like_iterate(Value::heap(idx), name, args);
+        }
         // Likewise route the SEARCH methods off the dense fast path when the array
         // carries a side table (a defineProperty'd index accessor must have its getter
         // invoked) or a virtual (sparse) length. A REPLACED prototype also routes
