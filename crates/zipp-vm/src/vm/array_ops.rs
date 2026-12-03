@@ -4015,13 +4015,16 @@ impl<'p> Vm<'p> {
                 .get(&idx)
                 .map_or((false, false), |m| (m.frozen, m.sealed || !m.extensible));
             let length_fixed = self.array_length_nonwritable.contains(&idx);
-            if frozen || (length_fixed && matches!(name, "push" | "unshift")) {
+            if frozen || (length_fixed && name == "push") {
                 return Err(Thrown::from_static(
                     "TypeError: Cannot assign to read only property 'length' of object '[object Array]'",
                 ));
             }
-            // `pop`, `shift` and `splice` on a merely fixed `length` delete or
-            // move elements before the final Set of `length` throws.
+            // `pop`, `shift`, `unshift` and `splice` on a merely fixed
+            // `length` delete or move elements before the final Set of
+            // `length` throws: `unshift` moves every element that still fits
+            // below the length and writes its arguments, and threw before
+            // moving any.
             if constrained || length_fixed {
                 return self.array_like_mutate(Value::heap(idx), name, args);
             }
