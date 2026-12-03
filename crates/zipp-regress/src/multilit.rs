@@ -68,6 +68,295 @@ impl StartFilter {
     }
 }
 
+/// A candidate filter over the first two or three bytes of every stored
+/// prefix, sixteen or thirty-two positions at a time.
+///
+/// The automaton below answers exactly, but it reads one byte per step and
+/// every step waits for the last one's table load: about a nanosecond a byte
+/// whatever the text holds. This asks a cheaper question of a whole block at
+/// once: at which positions do the next `n` bytes open SOME stored prefix?
+/// Each prefix belongs to one of eight buckets, and for byte `j` of a prefix
+/// the bucket's bit is set in `lo[j]` at that byte's low nibble and in `hi[j]`
+/// at its high nibble. A position survives when one bucket's bit survives
+/// all `n` bytes. That is a superset of the true starts (two prefixes of a
+/// bucket can lend each other nibbles), never a subset: every caller checks
+/// its candidates.
+#[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+#[derive(Debug, Clone)]
+struct Fingerprint {
+    /// Offset of the third byte read: 2, or 1 when the shortest prefix has
+    /// two bytes (table 2 then repeats table 1).
+    d2: u8,
+    lo: [[u8; 16]; 3],
+    hi: [[u8; 16]; 3],
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+impl Fingerprint {
+    /// `minimal` is sorted, every prefix ASCII and at least two bytes long,
+    /// lowercase when `icase`.
+    fn build(minimal: &[Vec<u8>], icase: bool) -> Self {
+        let n = minimal.iter().map(|l| l.len()).min().unwrap_or(2).min(3);
+        let mut lo = [[0u8; 16]; 3];
+        let mut hi = [[0u8; 16]; 3];
+        let count = minimal.len();
+        for (rank, lit) in minimal.iter().enumerate() {
+            // Sorted order keeps the prefixes of a bucket alike, which is
+            // what keeps the nibbles they lend each other few.
+            let bit = 1u8 << (rank * 8 / count);
+            for j in 0..n {
+                let b = lit[j];
+                let mut set = |v: u8| {
+                    lo[j][(v & 0x0F) as usize] |= bit;
+                    hi[j][(v >> 4) as usize] |= bit;
+                };
+                set(b);
+                if icase && b.is_ascii_lowercase() {
+                    set(b.to_ascii_uppercase());
+                }
+            }
+        }
+        if n == 2 {
+            lo[2] = lo[1];
+            hi[2] = hi[1];
+        }
+        Fingerprint {
+            d2: (n - 1) as u8,
+            lo,
+            hi,
+        }
+    }
+
+    /// The first candidate in `bytes`, or `Err(off)`: none starts before
+    /// `off`, and the bytes from `off` on are too few to fill a block.
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scan_ssse3(&self, bytes: &[u8]) -> Result<usize, usize> {
+        use core::arch::x86_64::*;
+        unsafe {
+            let d2 = self.d2 as usize;
+            let len = bytes.len();
+            let ptr = bytes.as_ptr();
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let zero = _mm_setzero_si128();
+            let lo0 = _mm_loadu_si128(self.lo[0].as_ptr() as *const __m128i);
+            let hi0 = _mm_loadu_si128(self.hi[0].as_ptr() as *const __m128i);
+            let lo1 = _mm_loadu_si128(self.lo[1].as_ptr() as *const __m128i);
+            let hi1 = _mm_loadu_si128(self.hi[1].as_ptr() as *const __m128i);
+            let lo2 = _mm_loadu_si128(self.lo[2].as_ptr() as *const __m128i);
+            let hi2 = _mm_loadu_si128(self.hi[2].as_ptr() as *const __m128i);
+            let mut off = 0usize;
+            while off + 16 + d2 <= len {
+                let v0 = _mm_loadu_si128(ptr.add(off) as *const __m128i);
+                let v1 = _mm_loadu_si128(ptr.add(off + 1) as *const __m128i);
+                let v2 = _mm_loadu_si128(ptr.add(off + d2) as *const __m128i);
+                let c0 = _mm_and_si128(
+                    _mm_shuffle_epi8(lo0, _mm_and_si128(v0, mask_0f)),
+                    _mm_shuffle_epi8(hi0, _mm_and_si128(_mm_srli_epi16(v0, 4), mask_0f)),
+                );
+                let c1 = _mm_and_si128(
+                    _mm_shuffle_epi8(lo1, _mm_and_si128(v1, mask_0f)),
+                    _mm_shuffle_epi8(hi1, _mm_and_si128(_mm_srli_epi16(v1, 4), mask_0f)),
+                );
+                let c2 = _mm_and_si128(
+                    _mm_shuffle_epi8(lo2, _mm_and_si128(v2, mask_0f)),
+                    _mm_shuffle_epi8(hi2, _mm_and_si128(_mm_srli_epi16(v2, 4), mask_0f)),
+                );
+                let c = _mm_and_si128(_mm_and_si128(c0, c1), c2);
+                let m = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(c, zero)) as u32)) & 0xFFFF;
+                if m != 0 {
+                    return Ok(off + m.trailing_zeros() as usize);
+                }
+                off += 16;
+            }
+            Err(off)
+        }
+    }
+
+    /// [`Self::scan_ssse3`], thirty-two positions at a time.
+    #[target_feature(enable = "avx2")]
+    unsafe fn scan_avx2(&self, bytes: &[u8]) -> Result<usize, usize> {
+        use core::arch::x86_64::*;
+        unsafe {
+            let d2 = self.d2 as usize;
+            let len = bytes.len();
+            let ptr = bytes.as_ptr();
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let zero = _mm256_setzero_si256();
+            let tbl = |t: &[u8; 16]| _mm256_broadcastsi128_si256(_mm_loadu_si128(t.as_ptr() as *const __m128i));
+            let (lo0, hi0) = (tbl(&self.lo[0]), tbl(&self.hi[0]));
+            let (lo1, hi1) = (tbl(&self.lo[1]), tbl(&self.hi[1]));
+            let (lo2, hi2) = (tbl(&self.lo[2]), tbl(&self.hi[2]));
+            let mut off = 0usize;
+            while off + 32 + d2 <= len {
+                let v0 = _mm256_loadu_si256(ptr.add(off) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add(off + 1) as *const __m256i);
+                let v2 = _mm256_loadu_si256(ptr.add(off + d2) as *const __m256i);
+                let c0 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo0, _mm256_and_si256(v0, mask_0f)),
+                    _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask_0f)),
+                );
+                let c1 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo1, _mm256_and_si256(v1, mask_0f)),
+                    _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), mask_0f)),
+                );
+                let c2 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo2, _mm256_and_si256(v2, mask_0f)),
+                    _mm256_shuffle_epi8(hi2, _mm256_and_si256(_mm256_srli_epi16(v2, 4), mask_0f)),
+                );
+                let c = _mm256_and_si256(_mm256_and_si256(c0, c1), c2);
+                let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(c, zero)) as u32);
+                if m != 0 {
+                    return Ok(off + m.trailing_zeros() as usize);
+                }
+                off += 32;
+            }
+            Err(off)
+        }
+    }
+
+    /// `check` on every candidate at or after `start`, in order, for as long
+    /// as blocks last. `check(p)` answers where the walk resumes (past `p`),
+    /// or `None` to end it. Returns where the blocks stopped, for the
+    /// caller's tail; `None` when `check` ended the walk.
+    ///
+    /// One call serves a whole search: the tables are loaded once and a
+    /// block's candidates are taken from one mask, where a search that asks
+    /// for the next candidate from scratch each time reloads both and scans
+    /// the block again.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn walk_ssse3<F: FnMut(usize) -> Option<usize>>(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        check: &mut F,
+    ) -> Option<usize> {
+        use core::arch::x86_64::*;
+        unsafe {
+            let d2 = self.d2 as usize;
+            let len = bytes.len();
+            let ptr = bytes.as_ptr();
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let zero = _mm_setzero_si128();
+            let lo0 = _mm_loadu_si128(self.lo[0].as_ptr() as *const __m128i);
+            let hi0 = _mm_loadu_si128(self.hi[0].as_ptr() as *const __m128i);
+            let lo1 = _mm_loadu_si128(self.lo[1].as_ptr() as *const __m128i);
+            let hi1 = _mm_loadu_si128(self.hi[1].as_ptr() as *const __m128i);
+            let lo2 = _mm_loadu_si128(self.lo[2].as_ptr() as *const __m128i);
+            let hi2 = _mm_loadu_si128(self.hi[2].as_ptr() as *const __m128i);
+            let mut off = start;
+            'blocks: while off + 16 + d2 <= len {
+                let v0 = _mm_loadu_si128(ptr.add(off) as *const __m128i);
+                let v1 = _mm_loadu_si128(ptr.add(off + 1) as *const __m128i);
+                let v2 = _mm_loadu_si128(ptr.add(off + d2) as *const __m128i);
+                let c0 = _mm_and_si128(
+                    _mm_shuffle_epi8(lo0, _mm_and_si128(v0, mask_0f)),
+                    _mm_shuffle_epi8(hi0, _mm_and_si128(_mm_srli_epi16(v0, 4), mask_0f)),
+                );
+                let c1 = _mm_and_si128(
+                    _mm_shuffle_epi8(lo1, _mm_and_si128(v1, mask_0f)),
+                    _mm_shuffle_epi8(hi1, _mm_and_si128(_mm_srli_epi16(v1, 4), mask_0f)),
+                );
+                let c2 = _mm_and_si128(
+                    _mm_shuffle_epi8(lo2, _mm_and_si128(v2, mask_0f)),
+                    _mm_shuffle_epi8(hi2, _mm_and_si128(_mm_srli_epi16(v2, 4), mask_0f)),
+                );
+                let c = _mm_and_si128(_mm_and_si128(c0, c1), c2);
+                let mut m = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(c, zero)) as u32)) & 0xFFFF;
+                while m != 0 {
+                    let resume = check(off + m.trailing_zeros() as usize)?;
+                    if resume >= off + 16 {
+                        off = resume;
+                        continue 'blocks;
+                    }
+                    m &= u32::MAX << (resume - off);
+                }
+                off += 16;
+            }
+            Some(off)
+        }
+    }
+
+    /// [`Self::walk_ssse3`], thirty-two positions at a time.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn walk_avx2<F: FnMut(usize) -> Option<usize>>(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        check: &mut F,
+    ) -> Option<usize> {
+        use core::arch::x86_64::*;
+        unsafe {
+            let d2 = self.d2 as usize;
+            let len = bytes.len();
+            let ptr = bytes.as_ptr();
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let zero = _mm256_setzero_si256();
+            let tbl = |t: &[u8; 16]| _mm256_broadcastsi128_si256(_mm_loadu_si128(t.as_ptr() as *const __m128i));
+            let (lo0, hi0) = (tbl(&self.lo[0]), tbl(&self.hi[0]));
+            let (lo1, hi1) = (tbl(&self.lo[1]), tbl(&self.hi[1]));
+            let (lo2, hi2) = (tbl(&self.lo[2]), tbl(&self.hi[2]));
+            let mut off = start;
+            'blocks: while off + 32 + d2 <= len {
+                let v0 = _mm256_loadu_si256(ptr.add(off) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add(off + 1) as *const __m256i);
+                let v2 = _mm256_loadu_si256(ptr.add(off + d2) as *const __m256i);
+                let c0 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo0, _mm256_and_si256(v0, mask_0f)),
+                    _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask_0f)),
+                );
+                let c1 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo1, _mm256_and_si256(v1, mask_0f)),
+                    _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), mask_0f)),
+                );
+                let c2 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo2, _mm256_and_si256(v2, mask_0f)),
+                    _mm256_shuffle_epi8(hi2, _mm256_and_si256(_mm256_srli_epi16(v2, 4), mask_0f)),
+                );
+                let c = _mm256_and_si256(_mm256_and_si256(c0, c1), c2);
+                let mut m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(c, zero)) as u32);
+                while m != 0 {
+                    let resume = check(off + m.trailing_zeros() as usize)?;
+                    if resume >= off + 32 {
+                        off = resume;
+                        continue 'blocks;
+                    }
+                    m &= u32::MAX << (resume - off);
+                }
+                off += 32;
+            }
+            Some(off)
+        }
+    }
+
+    /// The first candidate in `bytes` (`Ok`), or how far the blocks reached
+    /// without one (`Err`); `None` when this machine or this length has no
+    /// block scan and the automaton answers alone.
+    #[inline]
+    fn scan(&self, bytes: &[u8]) -> Option<Result<usize, usize>> {
+        let len = bytes.len();
+        let d2 = self.d2 as usize;
+        if len < 16 + d2 {
+            return None;
+        }
+        match crate::bytesearch::bitmap_simd_level() {
+            // SAFETY: the level says the feature is present.
+            3 if len >= 32 + d2 => Some(match unsafe { self.scan_avx2(bytes) } {
+                Ok(p) => Ok(p),
+                // The blocks of thirty-two stopped short of a tail that
+                // still fills blocks of sixteen.
+                Err(off) => match unsafe { self.scan_ssse3(&bytes[off..]) } {
+                    Ok(p) => Ok(off + p),
+                    Err(o2) => Err(off + o2),
+                },
+            }),
+            2 | 3 => Some(unsafe { self.scan_ssse3(bytes) }),
+            _ => None,
+        }
+    }
+}
+
 /// Maximum alternation arms inspected before bailing out (keeps pathological
 /// 20,000-arm keyword lists from spending compile time building a DFA).
 const MAX_ARMS: usize = 1024;
@@ -100,6 +389,9 @@ pub struct MultiLitDfa {
     max_lit_len: u16,
     /// Optional SIMD first-byte prefilter when in root state `0`.
     start_filter: StartFilter,
+    /// The block filter over the prefixes' first bytes ([`Fingerprint`]).
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+    fingerprint: Fingerprint,
 }
 
 impl MultiLitDfa {
@@ -331,6 +623,8 @@ impl MultiLitDfa {
         }
 
         let start_filter = StartFilter::from_literals(&minimal, icase);
+        #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+        let fingerprint = Fingerprint::build(&minimal, icase);
 
         Some(Self {
             byte_to_class,
@@ -341,6 +635,8 @@ impl MultiLitDfa {
             num_classes: nc_u16,
             max_lit_len: max_lit_len as u16,
             start_filter,
+            #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+            fingerprint,
         })
     }
 
@@ -387,6 +683,92 @@ impl MultiLitDfa {
     /// literal prefix begins, or `None` if no prefix occurs anywhere in `bytes`.
     #[inline]
     pub(crate) fn find_first_start(&self, bytes: &[u8]) -> Option<usize> {
+        #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+        {
+            // Candidates from the block filter, each checked by the
+            // automaton from that offset; the tail too short for a block is
+            // the automaton's alone.
+            let mut from = 0usize;
+            while let Some(found) = self.fingerprint.scan(&bytes[from..]) {
+                match found {
+                    Ok(rel) => {
+                        if self.matches_at(bytes, from + rel) {
+                            return Some(from + rel);
+                        }
+                        from += rel + 1;
+                    }
+                    Err(rel) => {
+                        from += rel;
+                        break;
+                    }
+                }
+            }
+            return self.find_first_start_scalar(&bytes[from..]).map(|p| from + p);
+        }
+        #[cfg(not(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe"))))]
+        self.find_first_start_scalar(bytes)
+    }
+
+    /// A position no later than the first start of a stored prefix in
+    /// `bytes`, and itself a start or a block-filter candidate: for the
+    /// caller that checks the whole literal anyway, and so needs no second
+    /// opinion from the automaton. `None` means no prefix starts anywhere
+    /// in `bytes`; a candidate promises nothing.
+    #[inline]
+    pub(crate) fn find_candidate(&self, bytes: &[u8]) -> Option<usize> {
+        #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+        if let Some(found) = self.fingerprint.scan(bytes) {
+            return match found {
+                Ok(p) => Some(p),
+                Err(off) => self.find_first_start_scalar(&bytes[off..]).map(|p| off + p),
+            };
+        }
+        self.find_first_start_scalar(bytes)
+    }
+
+    /// `check` on a superset of the positions at or after `start` where a
+    /// stored prefix begins, in increasing order: [`Self::find_candidate`]
+    /// again and again, as one walk. `check(p)` answers where the search
+    /// resumes (past `p`), or `None` to end it. Returns whether the walk
+    /// reached the end of `bytes`.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[inline]
+    pub(crate) fn for_each_candidate(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        mut check: impl FnMut(usize) -> Option<usize>,
+    ) -> bool {
+        let len = bytes.len();
+        let mut from = start;
+        #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
+        if from <= len && len - from >= 16 + self.fingerprint.d2 as usize {
+            // SAFETY: the level says the feature is present.
+            let stopped = match crate::bytesearch::bitmap_simd_level() {
+                3 => unsafe { self.fingerprint.walk_avx2(bytes, from, &mut check) },
+                2 => unsafe { self.fingerprint.walk_ssse3(bytes, from, &mut check) },
+                _ => Some(from),
+            };
+            match stopped {
+                Some(off) => from = off,
+                None => return false,
+            }
+        }
+        while from < len {
+            let Some(rel) = self.find_candidate(&bytes[from..]) else {
+                return true;
+            };
+            match check(from + rel) {
+                Some(resume) => from = resume,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// [`Self::find_first_start`] by the automaton alone.
+    #[inline]
+    fn find_first_start_scalar(&self, bytes: &[u8]) -> Option<usize> {
         let len = bytes.len();
         if len == 0 {
             return None;
@@ -930,6 +1312,127 @@ mod tests {
         assert_eq!(dfa.find_first_start(b"zzabcdef"), Some(2));
         assert_eq!(dfa.find_first_start(b"zzcd"), Some(2));
         assert_eq!(dfa.find_first_start(b"zzabce"), None);
+    }
+
+    /// The block filter may only add candidates: with it, the first start is
+    /// the one a search by hand finds, at every length around the block
+    /// sizes and wherever in the block the literal falls.
+    #[test]
+    fn multilit_block_filter_agrees_with_a_search_by_hand() {
+        let sets: &[(&[&str], bool)] = &[
+            (&["error", "warning", "fatal", "panic", "timeout"], false),
+            (&["cache hit", "cache miss", "user request", "user retry"], false),
+            (&["ab", "abc", "bcd", "zz"], false),
+            (&["hello", "world", "he"], true),
+            (&["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "ka", "kb", "lz"], false),
+            (&["xy"], true),
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (lits, icase) in sets {
+            let raw: Vec<Vec<u8>> = lits.iter().map(|l| l.as_bytes().to_vec()).collect();
+            let dfa = MultiLitDfa::build(&raw, *icase).unwrap();
+            let by_hand = |hay: &[u8]| -> Option<usize> {
+                (0..hay.len()).find(|&i| {
+                    raw.iter().any(|l| {
+                        hay.len() - i >= l.len()
+                            && if *icase {
+                                hay[i..i + l.len()].eq_ignore_ascii_case(l)
+                            } else {
+                                &hay[i..i + l.len()] == &l[..]
+                            }
+                    })
+                })
+            };
+            // The alphabet is the literals' own bytes and a few strangers,
+            // so near misses are common.
+            let mut alphabet: Vec<u8> = raw.iter().flatten().copied().collect();
+            alphabet.extend_from_slice(b" .E\xc3\xa9");
+            for len in (0..90).chain([127, 128, 129, 300]) {
+                for round in 0..40 {
+                    let mut hay: Vec<u8> =
+                        (0..len).map(|_| alphabet[(rnd() % alphabet.len() as u64) as usize]).collect();
+                    if round % 2 == 0 && len > 0 {
+                        let lit = &raw[(rnd() % raw.len() as u64) as usize];
+                        let at = (rnd() % len as u64) as usize;
+                        for (k, &b) in lit.iter().enumerate() {
+                            if at + k < len {
+                                hay[at + k] = if *icase && round % 4 == 0 { b.to_ascii_uppercase() } else { b };
+                            }
+                        }
+                    }
+                    let want = by_hand(&hay);
+                    assert_eq!(dfa.find_first_start(&hay), want, "{lits:?} over {hay:?}");
+                    assert_eq!(dfa.find_first_start_scalar(&hay), want, "{lits:?} over {hay:?}");
+                    match (dfa.find_candidate(&hay), want) {
+                        (Some(c), Some(w)) => assert!(c <= w, "{lits:?}: candidate {c} past {w}"),
+                        (None, Some(w)) => panic!("{lits:?}: no candidate, start {w} over {hay:?}"),
+                        (_, None) => {}
+                    }
+                    // The walk: increasing, and no start left out, whether
+                    // it resumes one past each candidate or skips ahead.
+                    #[cfg(not(feature = "bounded-backtracking"))]
+                    walk_agrees(&dfa, &lits, &hay, want, &by_hand);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "bounded-backtracking"))]
+    fn walk_agrees(
+        dfa: &MultiLitDfa,
+        lits: &[&str],
+        hay: &[u8],
+        want: Option<usize>,
+        by_hand: &dyn Fn(&[u8]) -> Option<usize>,
+    ) {
+        {
+            {
+                {
+                    let starts: Vec<usize> = (0..hay.len())
+                        .filter(|&i| by_hand(&hay[i..]) == Some(0))
+                        .collect();
+                    for skip in [1usize, 3, 17, 40] {
+                        let mut seen: Vec<usize> = Vec::new();
+                        let mut floor = 0usize;
+                        let done = dfa.for_each_candidate(&hay, 0, |p| {
+                            assert!(p >= floor && p < hay.len(), "{lits:?}: candidate {p} below {floor}");
+                            seen.push(p);
+                            floor = p + skip;
+                            Some(floor)
+                        });
+                        assert!(done);
+                        let mut floor = 0usize;
+                        for &s in &starts {
+                            if s >= floor {
+                                // Every start at or past the resume point is
+                                // either a candidate or lies under an
+                                // earlier candidate's skip.
+                                let covered = seen.iter().any(|&c| c == s || (c < s && s < c + skip));
+                                assert!(covered, "{lits:?}: start {s} missed (skip {skip}) over {hay:?}");
+                                floor = s + 1;
+                            }
+                        }
+                    }
+                    let mut first = None;
+                    let done = dfa.for_each_candidate(&hay, 0, |p| {
+                        if by_hand(&hay[p..]) == Some(0) {
+                            first = Some(p);
+                            None
+                        } else {
+                            Some(p + 1)
+                        }
+                    });
+                    assert_eq!(first, want, "{lits:?} over {hay:?}");
+                    assert_eq!(done, want.is_none());
+                }
+            }
+        }
     }
 
     #[test]

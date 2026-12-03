@@ -962,6 +962,11 @@ impl Regex {
         #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
         if !crate::classicalbacktrack::rxstats::enabled() {
             if let Some(code) = self.cr.rxjit.acquire(&self.cr) {
+                // The start predicate is a necessary condition at any
+                // offset: the attempt it rules out is not made.
+                if !self.cr.start_pred.matches_at(bytes, start) {
+                    return Self::ATTEMPT_MISS;
+                }
                 return crate::rxjit::attempt_spans(code, bytes, start, spans);
             }
         }
@@ -1109,7 +1114,8 @@ impl Regex {
             }
             #[cfg(not(feature = "compact-utf16"))]
             StartPredicate::MultiLiteral(dfa) if self.cr.suffix_start.is_none() => {
-                let rel = dfa.find_first_start(&bytes[start..])?;
+                // Candidates, not proven starts: each gets an attempt.
+                let rel = dfa.find_candidate(&bytes[start..])?;
                 search_start = start + rel;
                 #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
                 if crate::rxjit::session_enabled()
@@ -1139,7 +1145,7 @@ impl Regex {
                                         if next > bytes.len() {
                                             return Ok(None);
                                         }
-                                        let Some(r2) = dfa.find_first_start(&bytes[next..]) else {
+                                        let Some(r2) = dfa.find_candidate(&bytes[next..]) else {
                                             return Ok(None);
                                         };
                                         cur = next + r2;
@@ -1257,20 +1263,11 @@ impl Regex {
         let mut emitted = 0usize;
         if ngroups == 0 {
             if let Some(af) = &self.cr.ascii_fast {
-                let mut pos = start;
-                while pos <= bytes.len() {
-                    let Some(r) = af.find_first(bytes, pos, false) else {
-                        return true;
-                    };
-                    let next_pos = if r.end > r.start { r.end } else { r.end + 1 };
+                return af.for_each(bytes, start, |r| {
                     let keep = on_match(r, &[]);
                     emitted += 1;
-                    if !keep || emitted >= cap {
-                        return false;
-                    }
-                    pos = next_pos;
-                }
-                return true;
+                    keep && emitted < cap
+                });
             }
         }
         #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]

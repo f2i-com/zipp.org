@@ -310,8 +310,11 @@ impl ByteSearcher for StartPredicate {
             StartPredicate::ByteSet3(set) => set.find_in(bytes),
             StartPredicate::ByteSeq(finder) => finder.find_in(bytes),
             StartPredicate::ByteBracket(bitmap) => bitmap.find_in(bytes),
+            // A candidate is enough: an attempt follows wherever this
+            // points, and decides. (Every byte of a stored prefix is ASCII,
+            // so a candidate is a character boundary in UTF-8 as well.)
             #[cfg(not(feature = "compact-utf16"))]
-            StartPredicate::MultiLiteral(dfa) => dfa.find_in(bytes),
+            StartPredicate::MultiLiteral(dfa) => dfa.find_candidate(bytes),
             // An anchored search makes one attempt and never searches.
             StartPredicate::StartAnchored => Some(0),
             #[cfg(not(feature = "compact-utf16"))]
@@ -352,8 +355,92 @@ pub enum AsciiFast {
     },
 }
 
+/// The end of the `MultiLit` match that starts at `st`: the first literal,
+/// in pattern order, found there with the word boundaries the pattern asks.
+#[cfg(not(any(feature = "bounded-backtracking", feature = "compact-utf16")))]
+#[inline(always)]
+fn multilit_match_at(
+    bytes: &[u8],
+    st: usize,
+    lits: &[Box<[u8]>],
+    word_start: bool,
+    word_end: bool,
+    icase: bool,
+) -> Option<usize> {
+    #[inline(always)]
+    fn is_word(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+    if word_start && is_word(bytes[st]) == (st > 0 && is_word(bytes[st - 1])) {
+        return None;
+    }
+    let tail = &bytes[st..];
+    // Bytes equal up to ASCII case are equal with bit 5 set: the first byte
+    // settles most literals without a call to compare the rest.
+    let b0 = tail[0] | 0x20;
+    for lit in lits.iter() {
+        let l = lit.len();
+        if l <= tail.len() && lit[0] | 0x20 == b0 {
+            let matched = if icase {
+                tail[..l].eq_ignore_ascii_case(lit)
+            } else {
+                &tail[..l] == &**lit
+            };
+            if matched {
+                let en = st + l;
+                if !word_end || (is_word(bytes[en - 1]) != (en < bytes.len() && is_word(bytes[en]))) {
+                    return Some(en);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(not(feature = "bounded-backtracking"))]
 impl AsciiFast {
+    /// Every match a global search from `start` finds, in order, until
+    /// `on_match` answers `false`: [`Self::find_first`] again and again,
+    /// resuming at each match's end (one past it after an empty match).
+    /// Returns whether the search reached the end of `bytes`.
+    #[inline]
+    pub(crate) fn for_each(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        mut on_match: impl FnMut(core::ops::Range<usize>) -> bool,
+    ) -> bool {
+        #[cfg(not(feature = "compact-utf16"))]
+        if let AsciiFast::MultiLit {
+            dfa,
+            lits,
+            word_start,
+            word_end,
+            icase,
+        } = self
+        {
+            // One walk over the candidates, each checked where it stands.
+            return dfa.for_each_candidate(bytes, start, |st| {
+                match multilit_match_at(bytes, st, lits, *word_start, *word_end, *icase) {
+                    Some(en) => on_match(st..en).then_some(en),
+                    None => Some(st + 1),
+                }
+            });
+        }
+        let mut pos = start;
+        while pos <= bytes.len() {
+            let Some(r) = self.find_first(bytes, pos, false) else {
+                return true;
+            };
+            let next_pos = if r.end > r.start { r.end } else { r.end + 1 };
+            if !on_match(r) {
+                return false;
+            }
+            pos = next_pos;
+        }
+        true
+    }
+
     #[cfg(not(feature = "bounded-backtracking"))]
     #[inline]
     pub(crate) fn find_first(
@@ -441,13 +528,6 @@ impl AsciiFast {
                 word_end,
                 icase,
             } => {
-                #[inline(always)]
-                fn is_word(b: u8) -> bool {
-                    b.is_ascii_alphanumeric() || b == b'_'
-                }
-                let word_start = *word_start;
-                let word_end = *word_end;
-                let icase = *icase;
                 let mut cur = start;
                 while cur < bytes.len() {
                     let st = if sticky {
@@ -456,34 +536,15 @@ impl AsciiFast {
                         }
                         cur
                     } else {
-                        let Some(rel) = dfa.find_first_start(&bytes[cur..]) else {
+                        // A candidate is enough: the literals are compared
+                        // whole whatever the search says.
+                        let Some(rel) = dfa.find_candidate(&bytes[cur..]) else {
                             return None;
                         };
                         cur + rel
                     };
-                    let start_ok = !word_start
-                        || (is_word(bytes[st]) != (st > 0 && is_word(bytes[st - 1])));
-                    if start_ok {
-                        let tail = &bytes[st..];
-                        for lit in lits.iter() {
-                            let l = lit.len();
-                            if l <= tail.len() {
-                                let matched = if icase {
-                                    tail[..l].eq_ignore_ascii_case(lit)
-                                } else {
-                                    &tail[..l] == &**lit
-                                };
-                                if matched {
-                                    let en = st + l;
-                                    if !word_end
-                                        || (is_word(bytes[en - 1])
-                                            != (en < bytes.len() && is_word(bytes[en])))
-                                    {
-                                        return Some(st..en);
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(en) = multilit_match_at(bytes, st, lits, *word_start, *word_end, *icase) {
+                        return Some(st..en);
                     }
                     if sticky {
                         return None;

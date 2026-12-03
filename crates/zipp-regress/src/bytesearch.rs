@@ -470,7 +470,7 @@ impl ByteBitmap {
 
 #[cfg(all(feature = "std", target_arch = "x86_64", not(feature = "prohibit-unsafe")))]
 #[inline(always)]
-fn bitmap_simd_level() -> u8 {
+pub(crate) fn bitmap_simd_level() -> u8 {
     use core::sync::atomic::{AtomicU8, Ordering};
     // 0 = uninit, 1 = scalar, 2 = ssse3, 3 = avx2
     static LEVEL: AtomicU8 = AtomicU8::new(0);
