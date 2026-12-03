@@ -237,6 +237,8 @@ fn logged_child(test: &str, extra: &[(&str, &str)]) -> String {
         // The register-allocation regime decides whether this shape exists at
         // all (07b400dc, 2026-09-02): cleared here, re-set by `extra`.
         .env_remove("ZIPP_NO_REG_CLASSES")
+        // And so does constant folding (a04713dd, 2026-11-04): likewise.
+        .env_remove("ZIPP_NO_CONST_FOLD")
         .env_remove("ZIPP_JIT_THRESHOLD")
         .env_remove("ZIPP_GC_STRESS")
         .env_remove("ZIPP_NOJIT");
@@ -325,7 +327,17 @@ fn assert_split_recv_mechanism(test: &str, extra: &[(&str, &str)]) {
 /// `splitwt_mechanism_dv_oob_int_gpr` stays on DEFAULT settings, because the
 /// DataView route still recycles its receiver and still carries two live B94
 /// splits — this mechanism is superseded for plain global receivers, not dead.
-const LEGACY_ALLOC: &[(&str, &str)] = &[("ZIPP_NO_REG_CLASSES", "1")];
+///
+/// ── a04713dd (2026-11-04), "The compiler folds numeric constant expressions"
+/// ── took the other lever. The `pre` nest is load-bearing because evaluating
+/// it walks the temporaries up to the register number the receiver is later
+/// given; folded, it is one `LoadInt` that allocates nothing, the loop temp
+/// is no longer read outside its region, and the split receiver stops being a
+/// B97 candidate: with folding on the two pins fail, saying exactly that.
+/// `ZIPP_NO_CONST_FOLD=1` compiles the nest as written and is the second half
+/// of the latch; the mode sweep runs the route with it as well.
+const LEGACY_ALLOC: &[(&str, &str)] =
+    &[("ZIPP_NO_REG_CLASSES", "1"), ("ZIPP_NO_CONST_FOLD", "1")];
 
 #[test]
 fn splitwt_mechanism_array_elem_deopt() {
@@ -456,7 +468,7 @@ fn splitwt_mechanism_dv_oob_int_gpr() {
 #[test]
 fn all_modes_answer_identically() {
     let exe = std::env::current_exe().expect("test exe path");
-    let modes: [&[(&str, &str)]; 11] = [
+    let modes: [&[(&str, &str)]; 13] = [
         &[("ZIPP_NO_GLOB_RANGE", "1")],
         &[("ZIPP_NO_GPR_HOMES", "1")],
         &[("ZIPP_NO_DV_GPR", "1")],
@@ -472,6 +484,14 @@ fn all_modes_answer_identically() {
         // the mode that isolates the vector.
         &[("ZIPP_NO_REG_CLASSES", "1")],
         &[("ZIPP_NO_REG_CLASSES", "1"), ("ZIPP_NO_WT_SHARE", "1")],
+        // The whole latch of the mechanism pins (`LEGACY_ALLOC`): since
+        // a04713dd the shape needs the constant nest compiled as written.
+        &[("ZIPP_NO_REG_CLASSES", "1"), ("ZIPP_NO_CONST_FOLD", "1")],
+        &[
+            ("ZIPP_NO_REG_CLASSES", "1"),
+            ("ZIPP_NO_CONST_FOLD", "1"),
+            ("ZIPP_NO_WT_SHARE", "1"),
+        ],
     ];
     for mode in modes {
         let mut cmd = std::process::Command::new(&exe);

@@ -670,33 +670,39 @@ fn msplit_mechanism_budget_declines_past_four() {
 /// recycled receivers and one clean pin.
 ///
 /// Under `ZIPP_NO_REG_CLASSES=1` (07b400dc, 2026-09-02 — see `jitlog_env`);
-/// r16 and the `[1,48]` span are that regime's layout. Under the default the
-/// same span carries five clean pins and no split, pinned above.
+/// r16 is that regime's numbering. Under the default the same span carries
+/// five clean pins and no split, pinned above.
+///
+/// The span itself is read back from the log (`fn1_span`), as the other
+/// fixtures do: it is the kernel's bytecode length. It was written here as
+/// `[1,48]`, and when the kernel became one instruction shorter the pin
+/// failed with every mechanism it asks for still in the log.
 #[test]
 fn msplit_mechanism_xmm_emitter_carries_three_splits_and_a_clean_pin() {
     let log = jitlog_of(
         "msplit_parity_four_receivers_with_a_string",
         &[("ZIPP_INT_SPLIT", "1"), ("ZIPP_NO_GPR_HOMES", "1")],
     );
+    let span = fn1_span(&log);
     let fn1_xmm_splits = log
         .lines()
-        .filter(|line| line.contains("INT region [1,48] B94 split receiver"))
+        .filter(|line| line.contains(&format!("INT region [{span}] B94 split receiver")))
         .count();
     assert_eq!(
         fn1_xmm_splits, 3,
         "expected exactly three fn1 B94 splits on the XMM emitter:\n{log}"
     );
     assert!(
-        log.contains("INT region [1,48] pinned receiver r16")
-            && log.contains("INT region [1,48] guard-hoist pins=4/4"),
+        log.contains(&format!("INT region [{span}] pinned receiver r16"))
+            && log.contains(&format!("INT region [{span}] guard-hoist pins=4/4")),
         "the fourth fn1 receiver must remain a clean, hoisted pin:\n{log}"
     );
     assert!(
-        !log.contains("INT-GPR region [1,48]"),
+        !log.contains(&format!("INT-GPR region [{span}]")),
         "the mechanism pin must execute the XMM emitter, not a GPR retry:\n{log}"
     );
     assert!(
-        log.contains("INT region fn1 [1,48] compiled"),
+        log.contains(&format!("INT region fn1 [{span}] compiled")),
         "the four-receiver fn1 kernel is not on the XMM integer tier:\n{log}"
     );
 }
