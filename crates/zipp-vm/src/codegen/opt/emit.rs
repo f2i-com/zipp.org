@@ -6701,6 +6701,14 @@ impl Em<'_> {
                 let done = self.ops.new_dynamic_label();
                 let dst_reg = (i.rep != Rep::Void).then(|| self.dst_gpr(v));
                 self.write_state_full(s);
+                // The helper declines an operand it cannot append without
+                // running code (an object, a Symbol), and the slow path then
+                // reads both operands again: one whose last use is this
+                // append may sit in r8 or r9, which the call does not keep.
+                // `out += list.pop()` appended "\0" for every object popped,
+                // its `toString` never called: the operand read after the
+                // call was whatever the helper left in the register.
+                self.save_vol();
                 let ra = self.gpr(a, RDX);
                 dynasm!(self.ops ; mov rax, Rq(ra));
                 let rb = self.gpr(b, R11);
@@ -6710,6 +6718,9 @@ impl Em<'_> {
                     ; mov rcx, rdi
                     ; mov rax, QWORD heap.str_append as i64
                     ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
                     ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
                     ; cmp rax, r10
                     ; je => miss
