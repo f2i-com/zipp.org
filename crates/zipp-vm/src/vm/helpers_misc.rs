@@ -2307,6 +2307,12 @@ pub(crate) extern "win64" fn jit_init_data_prop_dyn(
     0
 }
 
+/// The most keys an object may hold for `jit_set_index` to add one more from
+/// its next shape's shared plan. A larger object is on its way to being a
+/// dictionary, whose shapes would each want a plan of all their keys.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+const PLAIN_ADD_PLAN_KEYS: usize = 8;
+
 /// Entries of `KeyedLiterals::made` (a power of two).
 const KEYED_LITERAL_SLOTS: usize = 256;
 
@@ -4715,6 +4721,14 @@ pub(crate) extern "win64" fn jit_set_index(
             }
             let mut new_key = NewKey::None;
             let mut sym_proof: Option<(u32, u32, usize, [(u32, u32); ADD_WAY_HOPS])> = None;
+            // The shape before and the key's hash, for a string key added to
+            // a small plain object (`attribs[name] = value`).
+            #[cfg(not(feature = "safe-sandbox"))]
+            let mut plain_before: Option<(u32, u64)> = None;
+            // The next shape, when the memo already holds this step: its plan
+            // spells the key, so the key is not copied off the heap.
+            #[cfg(not(feature = "safe-sandbox"))]
+            let mut plain_cached: Option<u32> = None;
             let key_info: Option<(&str, bool, u64)> = match vm.heap.get(key.heap_index()) {
                 HeapObj::Symbol { prop_key, .. } => Some((prop_key.as_str(), true, 0)),
                 HeapObj::Str(js) if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") => {
@@ -4788,7 +4802,38 @@ pub(crate) extern "win64" fn jit_set_index(
                                         }
                                     }
                                 } else if vm.plain_string_key_add_clear(oidx, k) {
-                                    new_key = copy_key(k, false);
+                                    #[cfg(not(feature = "safe-sandbox"))]
+                                    if m.shape() != crate::shape::DICT
+                                        && m.slot_len() < PLAIN_ADD_PLAN_KEYS
+                                        && !m.may_deviate_attrs()
+                                    {
+                                        let before = m.shape();
+                                        let n = m.slot_len();
+                                        let (cb, ca) =
+                                            vm.init_prop_cache[init_prop_cache_slot_hashed(before, khash)];
+                                        if cb == before
+                                            && ca != 0
+                                            && vm
+                                                .shape_key_plans
+                                                .get(ca as usize)
+                                                .and_then(Option::as_ref)
+                                                .is_some_and(|p| {
+                                                    p.len() == n + 1 && p.keys()[n].as_str() == k
+                                                })
+                                        {
+                                            plain_cached = Some(ca);
+                                        } else {
+                                            plain_before = Some((before, khash));
+                                        }
+                                    }
+                                    #[cfg(not(feature = "safe-sandbox"))]
+                                    if plain_cached.is_none() {
+                                        new_key = copy_key(k, false);
+                                    }
+                                    #[cfg(feature = "safe-sandbox")]
+                                    {
+                                        new_key = copy_key(k, false);
+                                    }
                                 }
                             } else if let Some(class) = m.class {
                                 if !m.is_ctor
@@ -4821,6 +4866,37 @@ pub(crate) extern "win64" fn jit_set_index(
                     return 0;
                 }
             }
+            #[cfg(not(feature = "safe-sandbox"))]
+            if let Some(after) = plain_cached {
+                let mut added = None;
+                if let Some(plan) = vm.shape_key_plans.get(after as usize).and_then(Option::as_ref) {
+                    let n = plan.len() - 1;
+                    vm.heap.ensure_slab_room_for_push(oidx);
+                    if let HeapObj::Object(m) = vm.heap.get_mut(oidx) {
+                        if m.slot_len() == n {
+                            let borrow = crate::bytecode::plan_borrow_enabled();
+                            // SAFETY: VM's shape plans outlive the heap's maps.
+                            unsafe {
+                                m.append_data_planned(
+                                    plan.keys()[n].as_str(),
+                                    Value::from_bits(val_bits),
+                                    after,
+                                    plan,
+                                    borrow,
+                                );
+                            }
+                            added = Some(n);
+                        }
+                    }
+                }
+                if let Some(s) = added {
+                    vm.heap.bump_version(oidx); // a key add reallocs `vals`
+                    vm.heap.refresh_mirror(oidx);
+                    vm.keyed_memo_put(oidx, key.heap_index(), s);
+                    return 0;
+                }
+                return crate::codegen::SELF_CALL_DEOPT;
+            }
             if !matches!(new_key, NewKey::None) {
                 let (k_ref, is_symbol): (&str, bool) = match &new_key {
                     NewKey::Stack(buf, len, sym) => {
@@ -4838,6 +4914,25 @@ pub(crate) extern "win64" fn jit_set_index(
                         crate::shape::attr_bits(true, true, true, false),
                     );
                     shape_key_plan(vm, after).map(|p| (after, p))
+                } else if let Some((before, khash)) = plain_before {
+                    // The next shape and its plan, which holds the key for
+                    // every object of that shape: the object borrows it and
+                    // owns no copy (the interpreter's append copies the key
+                    // into a list of the object's own, a malloc and a free an
+                    // object). `init_prop_cache` is the literals' memo of
+                    // the same step (`init_data_prop_dyn_object`).
+                    let slot = init_prop_cache_slot_hashed(before, khash);
+                    let n = crate::shape::len(before) as usize;
+                    let after = crate::shape::add(
+                        before,
+                        k_ref,
+                        crate::shape::attr_bits(true, true, true, false),
+                    );
+                    let plan = shape_key_plan(vm, after).filter(|p| p.len() == n + 1);
+                    if plan.is_some() {
+                        vm.init_prop_cache[slot] = (before, after);
+                    }
+                    plan.map(|p| (after, p))
                 } else {
                     None
                 };
