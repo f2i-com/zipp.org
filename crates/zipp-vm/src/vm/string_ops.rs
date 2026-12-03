@@ -393,10 +393,12 @@ impl<'p> Vm<'p> {
         }
         let proto_ok = match self.heap.get(self.regexp_proto) {
             HeapObj::Object(m) => {
-                let data_native =
-                    |k: &str, id: u16| self.regexp_proto_slot_is_intrinsic(m, k, false, id);
-                data_native("@@match", native::REGEXP_SYM_MATCH)
-                    && data_native("@@matchAll", native::REGEXP_SYM_MATCHALL)
+                self.regexp_proto_match_slots_pinned(m) || {
+                    let data_native =
+                        |k: &str, id: u16| self.regexp_proto_slot_is_intrinsic(m, k, false, id);
+                    data_native("@@match", native::REGEXP_SYM_MATCH)
+                        && data_native("@@matchAll", native::REGEXP_SYM_MATCHALL)
+                }
             }
             _ => false,
         };

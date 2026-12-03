@@ -4542,6 +4542,15 @@ pub struct Vm<'p> {
     /// pristine (and whenever last proven NOT pristine); validated per call
     /// by version compares, re-resolved by the full gate on any mismatch.
     matchall_fast_slots: Option<proxy_regexp::MatchallFastSlots>,
+    /// Collections run so far, minor and major: what `RegexpIterRec::born`
+    /// and `MatchallSpares` are stamped with.
+    pub(crate) gc_runs: u64,
+    /// See [`proxy_regexp::MatchallSpares`].
+    matchall_spares: proxy_regexp::MatchallSpares,
+    /// The pristine for-of protocol of a %RegExpStringIterator%, as slots
+    /// (`Vm::regexp_iter_protocol_memo`; a `Cell` for the `&self` proofs).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    regexp_iter_protocol: std::cell::Cell<Option<proxy_regexp::RegexpIterProtocolMemo>>,
     /// Cached `%RegExp.prototype%` intrinsic slot guards for `replace`/`exec`/
     /// `split`/`flags` fast paths (`Cell` so `&self` predicates can populate it).
     regexp_proto_fast_slots: std::cell::Cell<Option<proxy_regexp::RegexpProtoFastSlots>>,

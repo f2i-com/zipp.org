@@ -968,6 +968,33 @@ fn regexp_result_materialization_bytes(
     bytes
 }
 
+/// [`Vm::regexp_iter_protocol_memo`]'s proof: the three prototypes' versions
+/// at fill, and the slots of the two writable data methods with the values
+/// they held.
+/// Finished `matchAll` iterators (with their matchers) that nothing can
+/// reach any more, kept for the next `matchAll` call on the same program:
+/// `Vm::matchall_spare_put` says when one qualifies. The list is only good
+/// for the collection count it was filled under (`epoch`): the entries are
+/// not roots, so a collection frees them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MatchallSpares {
+    epoch: u64,
+    len: u8,
+    its: [u32; 4],
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+pub(crate) struct RegexpIterProtocolMemo {
+    rsi_version: u32,
+    root_version: u32,
+    obj_version: u32,
+    next_slot: u32,
+    pub(crate) next_bits: u64,
+    iter_slot: u32,
+    iter_bits: u64,
+}
+
 /// The prototype/constructor half of `regexp_matchall_fast_ok`, resolved to
 /// SLOT INDICES (B68 item 2). The full gate re-found `flags`/`exec`/
 /// `constructor`/`@@match` on the ~20-key %RegExp.prototype% plus `@@species`
@@ -1313,6 +1340,14 @@ pub(crate) struct RegexpIterRec {
     /// Done latch: set by a null result or the single match of a non-global
     /// regex; every later step answers `(undefined, true)`.
     pub done: bool,
+    /// `Vm::gc_runs` when the iterator and its matcher were allocated. While
+    /// it is still the current count neither object has been through a
+    /// collection: both are young, and no table a collection prunes names them.
+    #[cfg_attr(
+        not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))),
+        allow(dead_code)
+    )]
+    pub born: u64,
     /// Range-only result held strictly inside an active exact scalar region.
     /// Every native exit/re-entry materialises and clears it.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -1586,6 +1621,19 @@ impl<'p> Vm<'p> {
     pub(crate) fn regexp_last_index_writable(&self, idx: u32) -> bool {
         self.arr_props.get(&idx).map_or(true, |m| {
             !m.frozen && m.pos("lastIndex").map_or(true, |i| m.attr_at(i).writable)
+        })
+    }
+
+    /// `@@match` and `@@matchAll` of %RegExp.prototype% (`m`) still hold the
+    /// values the warm slot memo pinned as the intrinsics: what the two
+    /// lookups by name of `matchall_pristine_dispatch` prove, from two slot
+    /// reads. `false` is "not known", never "replaced".
+    #[inline]
+    pub(crate) fn regexp_proto_match_slots_pinned(&self, m: &ObjMap) -> bool {
+        self.regexp_proto_fast_slots_get(m).is_some_and(|c| {
+            let vals = m.vals_slice();
+            vals.get(c.match_slot as usize).is_some_and(|v| v.bits() == c.match_bits)
+                && vals.get(c.matchall_slot as usize).is_some_and(|v| v.bits() == c.matchall_bits)
         })
     }
 
@@ -6770,6 +6818,108 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Whether `it` is a %RegExpStringIterator% as `matchAll` made it: its
+    /// record, its embedded prototype, and no own property over either.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn regexp_string_iter_plain(&self, it: Value) -> bool {
+        if !it.is_heap() {
+            return false;
+        }
+        let it_idx = it.heap_index();
+        self.regexp_string_iters.contains_key(&it_idx)
+            && (self.arr_props.is_empty() || !self.arr_props.contains_key(&it_idx))
+            && matches!(self.heap.get(it_idx), HeapObj::Iterator { proto, .. } if *proto == self.regexp_string_iter_proto)
+    }
+
+    /// The for-of protocol of a plain %RegExpStringIterator%, proven
+    /// intrinsic and kept as slots: `next` on its prototype, `@@iterator` on
+    /// %Iterator.prototype%, and no `return` on either or on
+    /// %Object.prototype%. Warm, the proof is three version compares (every
+    /// added, deleted or reconfigured key moves one) and the two writable
+    /// slots' values read live, as [`MatchallFastSlots`] does it. `None` is
+    /// "not proven": the callers' full proofs decide.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn regexp_iter_protocol_memo(&self) -> Option<RegexpIterProtocolMemo> {
+        let (rsi, root, obj) = (self.regexp_string_iter_proto, self.iterator_proto_root, self.obj_proto);
+        let slot_is = |holder: u32, slot: u32, bits: u64| {
+            matches!(self.heap.get(holder), HeapObj::Object(m)
+                if m.vals_slice().get(slot as usize).is_some_and(|v| v.bits() == bits))
+        };
+        if let Some(c) = self.regexp_iter_protocol.get() {
+            if self.heap.version_of(rsi) == c.rsi_version
+                && self.heap.version_of(root) == c.root_version
+                && self.heap.version_of(obj) == c.obj_version
+                && self.regexp_iter_protocol_links()
+                && slot_is(rsi, c.next_slot, c.next_bits)
+                && slot_is(root, c.iter_slot, c.iter_bits)
+            {
+                return Some(c);
+            }
+        }
+        let c = self.regexp_iter_protocol_resolve();
+        self.regexp_iter_protocol.set(c);
+        c
+    }
+
+    /// %RegExpStringIteratorPrototype% -> %Iterator.prototype% ->
+    /// %Object.prototype% -> null, as the realm set them up.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn regexp_iter_protocol_links(&self) -> bool {
+        let (rsi, root, obj) = (self.regexp_string_iter_proto, self.iterator_proto_root, self.obj_proto);
+        matches!(self.proto_of.get_copied(rsi), Some(v) if v.is_heap() && v.heap_index() == root)
+            && match self.proto_of.get_copied(root) {
+                None => true,
+                Some(v) => v.is_heap() && v.heap_index() == obj,
+            }
+            && match self.proto_of.get_copied(obj) {
+                None => true,
+                Some(v) => v == Value::NULL,
+            }
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cold]
+    fn regexp_iter_protocol_resolve(&self) -> Option<RegexpIterProtocolMemo> {
+        let (rsi, root, obj) = (self.regexp_string_iter_proto, self.iterator_proto_root, self.obj_proto);
+        if !self.regexp_iter_protocol_links() {
+            return None;
+        }
+        let map = |idx: u32| match self.heap.get(idx) {
+            HeapObj::Object(m) => Some(m),
+            _ => None,
+        };
+        let pin = |m: &ObjMap, key: &str, native: u16| {
+            let i = m.pos(key)?;
+            let v = m.val_at(i);
+            (!m.attr_at(i).accessor
+                && v.is_heap()
+                && matches!(self.heap.get(v.heap_index()), HeapObj::Native(n) if *n == native))
+            .then_some((i as u32, v.bits()))
+        };
+        let (mr, mroot, mobj) = (map(rsi)?, map(root)?, map(obj)?);
+        if mr.pos("@@iterator").is_some()
+            || mr.pos("return").is_some()
+            || mroot.pos("return").is_some()
+            || mobj.pos("return").is_some()
+        {
+            return None;
+        }
+        let (next_slot, next_bits) = pin(mr, "next", crate::vm::native::ITER_NEXT)?;
+        let (iter_slot, iter_bits) = pin(mroot, "@@iterator", crate::vm::native::ITER_SELF)?;
+        Some(RegexpIterProtocolMemo {
+            rsi_version: self.heap.version_of(rsi),
+            root_version: self.heap.version_of(root),
+            obj_version: self.heap.version_of(obj),
+            next_slot,
+            next_bits,
+            iter_slot,
+            iter_bits,
+        })
+    }
+
     /// Pure proof for Tier-C `jit_get_iterator` over a `RegExpStringIterator`:
     /// verifies `@@iterator` is pristine `ITER_SELF` and that no `"return"`
     /// property exists anywhere on its prototype chain (so `jit_iter_close_finally`
@@ -6778,6 +6928,9 @@ impl<'p> Vm<'p> {
     pub(crate) fn regexp_string_iter_jit_fast_ok(&self, it: Value) -> bool {
         if self.regexp_string_iters.is_empty() {
             return false;
+        }
+        if self.regexp_string_iter_plain(it) && self.regexp_iter_protocol_memo().is_some() {
+            return true;
         }
         if self
             .regexp_string_iter_intrinsic_method(it, "@@iterator", crate::vm::native::ITER_SELF)
@@ -7032,6 +7185,252 @@ impl<'p> Vm<'p> {
                 return RegexpScalarStep::Decline;
             }
         }
+    }
+
+    /// A spare iterator whose matcher runs the program of `re_idx`, taken
+    /// off the list: the caller re-arms its record and its matcher's
+    /// `lastIndex`. The same program only, so that whatever is cached per
+    /// RegExp object stays true of the matcher (a user's regex is matched
+    /// against one subject after another in the same way).
+    pub(crate) fn matchall_spare_take(&mut self, re_idx: u32) -> Option<(u32, u32)> {
+        if self.matchall_spares.len == 0 {
+            return None;
+        }
+        if self.matchall_spares.epoch != self.gc_runs {
+            self.matchall_spares.len = 0;
+            return None;
+        }
+        let core = match self.heap.get(re_idx) {
+            HeapObj::RegExp(re) => std::sync::Arc::as_ptr(&re.core),
+            _ => return None,
+        };
+        let n = self.matchall_spares.len as usize;
+        for i in (0..n).rev() {
+            let it = self.matchall_spares.its[i];
+            let Some(matcher) = self.regexp_string_iters.get(&it).map(|r| r.matcher) else {
+                continue;
+            };
+            if matches!(self.heap.get(matcher), HeapObj::RegExp(m) if std::sync::Arc::as_ptr(&m.core) == core) {
+                self.matchall_spares.its[i] = self.matchall_spares.its[n - 1];
+                self.matchall_spares.len -= 1;
+                return Some((it, matcher));
+            }
+        }
+        None
+    }
+
+    /// Keep the finished iterator `it_idx` for the next `matchAll` call. The
+    /// caller vouches that no value anywhere still names the iterator (the
+    /// compiled loop that made it is its only holder, and has just seen it
+    /// finish); its matcher was never anyone else's. What is checked here is
+    /// that the pair is as `native_regexp_sym_matchall`'s clone path makes
+    /// one — nothing own on either object, the intrinsic prototypes, the
+    /// main realm — and that no collection has run since it was allocated.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn matchall_spare_put(&mut self, it_idx: u32) {
+        let (matcher, born) = match self.regexp_string_iters.get(&it_idx) {
+            Some(r) if r.done => (r.matcher, r.born),
+            _ => return,
+        };
+        if born != self.gc_runs
+            || !self.realm_global_objs.is_empty()
+            || !self.regexp_string_iter_plain(Value::heap(it_idx))
+            || !matches!(self.heap.get(matcher), HeapObj::RegExp(_))
+            || self.proto_of.get_copied(matcher).is_some()
+            || self.arr_props.get(&matcher).is_some()
+            || (!self.regexp_exact_source.is_empty() && self.regexp_exact_source.get(&matcher).is_some())
+        {
+            return;
+        }
+        if self.matchall_spares.epoch != self.gc_runs {
+            self.matchall_spares.epoch = self.gc_runs;
+            self.matchall_spares.len = 0;
+        }
+        let n = self.matchall_spares.len as usize;
+        if n == self.matchall_spares.its.len() || self.matchall_spares.its[..n].contains(&it_idx) {
+            return;
+        }
+        if let Some(r) = self.regexp_string_iters.get_mut(&it_idx) {
+            r.subject = Value::UNDEFINED;
+        }
+        self.matchall_spares.its[n] = it_idx;
+        self.matchall_spares.len += 1;
+    }
+
+    /// One step of a pristine `s.matchAll(re)` iterator for a compiled
+    /// `for (m of s.matchAll(re))` loop whose body reads `m` only through
+    /// `vm.exec_spans` (`hoist::optimize_regexp_exec`'s span consumers): the
+    /// batched step without the result array, its strings and its side-table
+    /// record. Everything observable is published as the batched step
+    /// publishes it, in its order: the matcher's `lastIndex`, the Annex-B
+    /// statics, then the match (here the span cache), then the advance past
+    /// an empty match. `req_masks` is `jit_regexp_exec_spans`' layout.
+    ///
+    /// `Decline` has changed nothing a later step could see (a refill only
+    /// installs the pure scan memo), so the caller replays the bytecode.
+    ///
+    /// Bit 50 of `req_masks` is the compiler's word that the loop is the
+    /// iterator's only holder, which lets the step that finishes it hand it
+    /// to `matchall_spare_put`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn regexp_string_iter_step_spans(&mut self, it_idx: u32, req_masks: u64) -> RegexpScalarStep {
+        if !matchall_step_enabled() || !slim_exec_enabled() || !matchall_batch_enabled() {
+            return RegexpScalarStep::Decline;
+        }
+        let (regexp, string, subj_units, fbits) = match self.regexp_string_iters.get(&it_idx) {
+            Some(r) if !r.done && r.scalar_pending.is_none() => (r.matcher, r.subject, r.subj_units, r.fbits),
+            _ => return RegexpScalarStep::Decline,
+        };
+        if fbits & (ITFB_GLOBAL | ITFB_FUSED) != (ITFB_GLOBAL | ITFB_FUSED)
+            || fbits & (ITFB_STICKY | ITFB_INDICES) != 0
+            || subj_units >= i32::MAX as usize
+            || !string.is_heap()
+            || !self.matchall_fast_from_slots()
+        {
+            return RegexpScalarStep::Decline;
+        }
+        let req_len_mask = (req_masks & 0xFFFF) as u16;
+        let req_all = req_len_mask | ((req_masks >> 16) & 0xFFFF) as u16 | ((req_masks >> 32) & 0xFFFF) as u16;
+        // Named groups: the scan memo does not carry them (`matchall_batch_refill`).
+        if (req_masks >> 48) & 1 != 0 || ((req_masks >> 49) & 1 != 0 && !self.builtin_array_iter_pristine()) {
+            return RegexpScalarStep::Decline;
+        }
+        let (li_v, ngroups) = match self.heap.get(regexp) {
+            HeapObj::RegExp(re) if re.last_index.is_number() => (re.last_index, re.regex.capture_count()),
+            _ => return RegexpScalarStep::Decline,
+        };
+        if ngroups > 8 || (req_all != 0 && (15 - req_all.leading_zeros()) as usize > ngroups) {
+            return RegexpScalarStep::Decline;
+        }
+        let li = if li_v.is_int() {
+            li_v.as_int().max(0) as usize
+        } else {
+            let d = li_v.as_f64().trunc();
+            let d = if d.is_nan() { 0.0 } else { d };
+            d.max(0.0).min(((1u64 << 53) - 1) as f64) as usize
+        };
+        if li > u32::MAX as usize {
+            return RegexpScalarStep::Decline;
+        }
+        let s_idx = string.heap_index();
+        loop {
+            let mut hit = false;
+            let mut exhausted = false;
+            if let Some(b) = self.matchall_batches.get_mut(&it_idx) {
+                if b.expected_li as usize == li {
+                    let ncaps = b.ncaps as usize;
+                    let stride = 2 + 2 * ncaps;
+                    let next = b.next as usize;
+                    if next < b.flat.len() / stride {
+                        if ncaps != ngroups {
+                            return RegexpScalarStep::Decline;
+                        }
+                        let row = &b.flat[next * stride..(next + 1) * stride];
+                        // A `.length` read of a group that did not take part
+                        // throws: the interpreter's to do, before any effect.
+                        if req_len_mask != 0
+                            && (0..ncaps).any(|g| req_len_mask & (1 << (g + 1)) != 0 && row[2 + 2 * g] == u32::MAX)
+                        {
+                            return RegexpScalarStep::Decline;
+                        }
+                        self.exec_spans.spans[..stride].copy_from_slice(row);
+                        let (mstart, mend) = (row[0], row[1]);
+                        b.next += 1;
+                        b.expected_li = mend + (mstart == mend) as u32;
+                        hit = true;
+                    } else if b.exhausted {
+                        exhausted = true;
+                    }
+                }
+            }
+            if hit {
+                let (mstart, mend) = (self.exec_spans.spans[0], self.exec_spans.spans[1]);
+                debug_assert!(self.arr_props.get(&regexp).is_none());
+                // An int: the subject is shorter than `i32::MAX` units.
+                if let HeapObj::RegExp(re) = self.heap.get_mut(regexp) {
+                    re.last_index = Value::int(mend as i32);
+                }
+                self.regexp_record_statics_spans(string, s_idx, ngroups, subj_units as u32);
+                self.exec_spans.ngroups = ngroups as u32;
+                self.exec_spans.s_idx = s_idx;
+                self.exec_spans.re_idx = regexp;
+                self.exec_spans.has_named = 0;
+                self.exec_spans.match_index_u16 = mstart;
+                self.exec_spans.subject = string;
+                self.exec_spans.materialized = Value::UNDEFINED;
+                self.exec_spans.valid = 1;
+                if mstart == mend {
+                    self.set_regexp_last_index(regexp, mend as u64 + 1);
+                }
+                rxstats::count_step_fused();
+                return RegexpScalarStep::Success;
+            }
+            if exhausted {
+                if let Some(dead) = self.matchall_batches.remove(&it_idx) {
+                    let mut flat = dead.flat;
+                    flat.clear();
+                    self.matchall_flat_scratch = flat;
+                }
+                debug_assert!(self.arr_props.get(&regexp).is_none());
+                if let HeapObj::RegExp(re) = self.heap.get_mut(regexp) {
+                    re.last_index = Value::int(0);
+                }
+                if let Some(r) = self.regexp_string_iters.get_mut(&it_idx) {
+                    r.done = true;
+                }
+                if (req_masks >> 50) & 1 != 0 {
+                    self.matchall_spare_put(it_idx);
+                }
+                rxstats::count_step_fused();
+                return RegexpScalarStep::Done;
+            }
+            self.matchall_batches.remove(&it_idx);
+            if !self.matchall_batch_refill(it_idx, regexp, s_idx, subj_units, li) {
+                return RegexpScalarStep::Decline;
+            }
+        }
+    }
+
+    /// [`Vm::regexp_record_statics_caps`] for the match `vm.exec_spans.spans`
+    /// holds (`ngroups` groups, an ASCII subject of `subj_units` bytes): the
+    /// deferred Annex-B record written from the span cache as it lies.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn regexp_record_statics_spans(&mut self, input_val: Value, s_idx: u32, ngroups: usize, subj_units: u32) {
+        if self.regexp_last.len() == 14 {
+            self.regexp_last[0] = input_val;
+        } else {
+            self.regexp_last.clear();
+            self.regexp_last.push(input_val);
+            self.regexp_last.resize(14, Value::UNDEFINED);
+        }
+        let spans = &self.exec_spans.spans;
+        let (mstart, mend) = (spans[0], spans[1]);
+        let n = ngroups.min(9);
+        let pair = |g: usize| (spans[2 + 2 * g] != u32::MAX).then(|| (spans[2 + 2 * g], spans[3 + 2 * g]));
+        let last_paren = (0..ngroups).rev().find_map(pair);
+        let had_caps = self.regexp_last_lazy.as_ref().is_some_and(|l| l.has_caps);
+        let lazy = self.regexp_last_lazy.get_or_insert(RegexpLastLazy {
+            subj: input_val,
+            subj_idx: s_idx,
+            ranges: [None; 13],
+            ascii: true,
+            has_caps: false,
+        });
+        lazy.subj = input_val;
+        lazy.subj_idx = s_idx;
+        lazy.ascii = true;
+        lazy.ranges[0] = Some((mstart, mend));
+        lazy.ranges[1] = last_paren;
+        lazy.ranges[2] = Some((0, mstart));
+        lazy.ranges[3] = Some((mend, subj_units));
+        for g in 0..n {
+            lazy.ranges[4 + g] = pair(g);
+        }
+        if had_caps && n < 9 {
+            lazy.ranges[4 + n..13].fill(None);
+        }
+        lazy.has_caps = ngroups != 0;
     }
 
     /// Apply the exact unary-`+` consumer to capture `capture` (1-based)

@@ -8252,6 +8252,72 @@ pub(crate) extern "win64" fn jit_materialize_exec_spans_groups(vm: *mut core::ff
     vm.materialize_exec_spans_groups().bits()
 }
 
+/// `IterNext` over `s.matchAll(re)` for a Tier O loop whose body reads the
+/// match through `vm.exec_spans` (`hoist::optimize_regexp_exec`): `packed` is
+/// `jit_iter_next`'s, `req_masks` `jit_regexp_exec_spans`'. A match leaves
+/// the virtual result (`true`, which `store_state_reg` turns into the Array
+/// when a frame state names it) in the value register and `false` in the
+/// done register; the end writes `true` to the done register alone, as the
+/// interpreter's step does. `SELF_CALL_DEOPT` before any effect for anything
+/// else: the interpreter runs the step.
+///
+/// # Safety
+/// As [`jit_iter_next`]; the iterator and `next` registers are written.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_matchall_step_spans(
+    vm: *mut core::ffi::c_void,
+    regs: *mut u64,
+    packed: u64,
+    req_masks: u64,
+) -> u64 {
+    #[cfg(feature = "safe-sandbox")]
+    {
+        let _ = (vm, regs, packed, req_masks);
+        crate::codegen::SELF_CALL_DEOPT
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        use super::proxy_regexp::RegexpScalarStep;
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let iter_reg = ((packed >> 48) & 0xFFFF) as usize;
+        let next_reg = ((packed >> 32) & 0xFFFF) as usize;
+        let value_dst = ((packed >> 16) & 0xFFFF) as usize;
+        let done_dst = (packed & 0xFFFF) as usize;
+        if next_reg == u16::MAX as usize {
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+        let it = Value::from_bits(unsafe { *regs.add(iter_reg) });
+        let next_v = Value::from_bits(unsafe { *regs.add(next_reg) });
+        if !it.is_heap()
+            || !next_v.is_heap()
+            || !matches!(
+                vm.heap.get(next_v.heap_index()),
+                HeapObj::Native(crate::vm::native::ITER_NEXT)
+            )
+        {
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+        match vm.regexp_string_iter_step_spans(it.heap_index(), req_masks) {
+            RegexpScalarStep::Success => {
+                unsafe {
+                    *regs.add(value_dst) = Value::TRUE.bits();
+                    *regs.add(done_dst) = Value::bool(false).bits();
+                }
+                iterstats::native_step();
+                0
+            }
+            RegexpScalarStep::Done => {
+                unsafe {
+                    *regs.add(done_dst) = Value::bool(true).bits();
+                }
+                iterstats::native_step();
+                0
+            }
+            RegexpScalarStep::Decline => crate::codegen::SELF_CALL_DEOPT,
+        }
+    }
+}
+
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_d3_regexp_test(
     vm: *mut core::ffi::c_void,

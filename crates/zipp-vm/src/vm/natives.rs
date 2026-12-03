@@ -6242,8 +6242,10 @@ impl<'p> Vm<'p> {
                 HeapObj::RegExp(re) if re.last_index.is_number()
             );
             if li_number && self.regexp_matchall_fast_ok_cached(re_idx) {
-                let (core, li_raw) = match self.heap.get(re_idx) {
-                    HeapObj::RegExp(re) => (re.core.clone(), re.last_index),
+                let (cb, twin_missing, li_raw) = match self.heap.get(re_idx) {
+                    HeapObj::RegExp(re) => {
+                        (re.core.flag_bits, re.core.ascii_twin.get().is_none(), re.last_index)
+                    }
                     _ => unreachable!("as_regexp checked the tag"),
                 };
                 let li = if li_raw.is_int() {
@@ -6257,7 +6259,6 @@ impl<'p> Vm<'p> {
                     RegexpIterRec, ITFB_FUSED, ITFB_GLOBAL, ITFB_INDICES, ITFB_STICKY,
                     ITFB_UNICODE,
                 };
-                let cb = core.flag_bits;
                 let global = cb & ITFB_GLOBAL != 0;
                 let full_unicode = cb & ITFB_UNICODE != 0;
                 let mut extra_bits = 0u8;
@@ -6279,11 +6280,40 @@ impl<'p> Vm<'p> {
                     }
                 }
                 if extra_bits & ITFB_FUSED != 0
-                    && core.ascii_twin.get().is_none()
+                    && twin_missing
                     && crate::vm::proxy_regexp::twin_at_create_enabled()
                 {
                     self.ensure_regexp_ascii_twin(re_idx);
                 }
+                let fbits = (global as u8) | ((full_unicode as u8) << 1) | extra_bits;
+                let main_proto = self.regexp_string_iter_proto;
+                let proto = self.native_home(main_proto);
+                // A finished pair nothing names any more is as good as a new
+                // one: the same two objects, re-armed.
+                let exact_source = !self.regexp_exact_source.is_empty()
+                    && self.regexp_exact_source.get(&re_idx).is_some();
+                if proto == main_proto && !exact_source {
+                    if let Some((it, matcher_idx)) = self.matchall_spare_take(re_idx) {
+                        if let HeapObj::RegExp(m) = self.heap.get_mut(matcher_idx) {
+                            m.last_index = Value::num(li as f64);
+                        }
+                        if let Some(r) = self.regexp_string_iters.get_mut(&it) {
+                            r.subject = s_val;
+                            r.subj_units = subj_units;
+                            r.fbits = fbits;
+                            r.done = false;
+                            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                            {
+                                r.scalar_pending = None;
+                            }
+                        }
+                        return Ok(Value::heap(it));
+                    }
+                }
+                let core = match self.heap.get(re_idx) {
+                    HeapObj::RegExp(re) => re.core.clone(),
+                    _ => unreachable!("as_regexp checked the tag"),
+                };
                 let matcher_idx = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
                     core,
                     last_index: Value::num(li as f64),
@@ -6293,8 +6323,6 @@ impl<'p> Vm<'p> {
                         self.regexp_exact_source.insert(matcher_idx, b);
                     }
                 }
-                let main_proto = self.regexp_string_iter_proto;
-                let proto = self.native_home(main_proto);
                 let it = self.heap.alloc(HeapObj::Iterator {
                     items: Vec::new(),
                     index: 0,
@@ -6306,7 +6334,6 @@ impl<'p> Vm<'p> {
                         self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, it, r);
                     }
                 }
-                let fbits = (global as u8) | ((full_unicode as u8) << 1) | extra_bits;
                 self.regexp_string_iters.insert(
                     it,
                     RegexpIterRec {
@@ -6315,6 +6342,7 @@ impl<'p> Vm<'p> {
                         subj_units,
                         fbits,
                         done: false,
+                        born: self.gc_runs,
                         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                         scalar_pending: None,
                     },
@@ -6381,6 +6409,7 @@ impl<'p> Vm<'p> {
                 subj_units,
                 fbits,
                 done: false,
+                born: self.gc_runs,
                 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                 scalar_pending: None,
             },

@@ -2623,6 +2623,11 @@ fn fold_branch_bool_uses(f: &mut Func) {
 ///   between the match and any live observation point (use or `FrameState`), route through
 ///   `jit_regexp_exec_spans` / `jit_str_match_spans` and rewrite consumers to `Op::RegExpSpan*`
 ///   ops (avoiding match Array, `RegexpResultProps` / `SlotTable`, unused captures, and window spills).
+/// - **`for (m of s.matchAll(re))`**: the value a step of that iterator writes is a match result
+///   too. When the body's uses of it meet Level 2's conditions, and nothing observes it once
+///   the iterator is done (the step leaves the register as it was), the step becomes
+///   `jit_matchall_step_spans` (`Func::iter_spans`) and its value the virtual result
+///   (`Func::span_vals`), read by the same `Op::RegExpSpan*` ops.
 pub(crate) fn optimize_regexp_exec(
     f: &mut Func,
     proto: &crate::bytecode::FuncProto,
@@ -2637,7 +2642,7 @@ pub(crate) fn optimize_regexp_exec(
             matches!(
                 f.insts[v as usize].op,
                 Op::RegExpMethod {
-                    op: R::Exec | R::Match,
+                    op: R::Exec | R::Match | R::MatchAll,
                     exec_mode: RegExpExecMode::Normal,
                     ..
                 }
@@ -2666,6 +2671,54 @@ pub(crate) fn optimize_regexp_exec(
             )
         })
         .collect();
+
+    // The steps of an iterator this body took from a `matchAll` call: the
+    // value register's load, with the step and the done register's load.
+    let mut steps: FxHashMap<V, (V, V)> = FxHashMap::default();
+    let mut candidates = candidates;
+    if !all_generic {
+        let get_iter = crate::vm::jit_get_iterator as *const () as usize as u64;
+        for blk in &f.blocks {
+            for (pos, &sv) in blk.insts.iter().enumerate() {
+                let Op::IterStep {
+                    ip,
+                    value_dst,
+                    done_dst,
+                    iter,
+                    ..
+                } = f.insts[sv as usize].op
+                else {
+                    continue;
+                };
+                let Some(sid) = f.insts[sv as usize].fs else {
+                    continue;
+                };
+                let it_v = f.states[sid as usize].regs.iter().find(|&&(r, _)| r == iter).map(|&(_, v)| v);
+                let from_match_all = it_v.is_some_and(|it_v| match f.insts[it_v as usize].op {
+                    Op::IterPure { helper, src } if helper == get_iter => {
+                        matches!(f.insts[src as usize].op, Op::RegExpMethod { op: R::MatchAll, .. })
+                    }
+                    _ => false,
+                });
+                if is_generic(ip) || !from_match_all {
+                    continue;
+                }
+                let (mut val, mut done) = (None, None);
+                for &lv in &blk.insts[pos + 1..] {
+                    match f.insts[lv as usize].op {
+                        Op::WindowLoad(r) if r == value_dst && val.is_none() => val = Some(lv),
+                        Op::WindowLoad(r) if r == done_dst && done.is_none() => done = Some(lv),
+                        Op::WindowLoad(_) => {}
+                        _ => break,
+                    }
+                }
+                if let (Some(val), Some(done)) = (val, done) {
+                    steps.insert(val, (sv, done));
+                    candidates.push(val);
+                }
+            }
+        }
+    }
 
     #[inline]
     fn is_nullish_use(op: &Op, target: V) -> bool {
@@ -2761,6 +2814,7 @@ pub(crate) fn optimize_regexp_exec(
     let mut any_spans = false;
 
     for ev in candidates {
+        let step = steps.get(&ev).copied();
         let (ev_op, argc, arg0_v, callee_v, this_ssa, ev_ip) = match f.insts[ev as usize].op {
             Op::RegExpMethod {
                 op: ev_op @ (R::Exec | R::Match),
@@ -2772,6 +2826,7 @@ pub(crate) fn optimize_regexp_exec(
                 ip,
                 ..
             } => (ev_op, argc, arg0_v, callee_v, this_ssa, ip),
+            Op::WindowLoad(_) if step.is_some() => (R::Exec, 1, None, ev, ev, 0),
             _ => continue,
         };
 
@@ -2867,7 +2922,7 @@ pub(crate) fn optimize_regexp_exec(
         // FrameState keeps `ev` live, use the zero-alloc, zero-`write_state` bool
         // helper (works for ASCII + non-ASCII, >8 captures, and even across interfering ops).
         // Skip for `String.prototype.match` with unknown flags since matching `/g` deopts.
-        if bool_only_ok {
+        if bool_only_ok && step.is_none() {
             if match_re_kind == 0 {
                 if let Op::RegExpMethod { exec_mode, .. } = &mut f.insts[ev as usize].op {
                     *exec_mode = RegExpExecMode::BoolOnly;
@@ -2876,20 +2931,29 @@ pub(crate) fn optimize_regexp_exec(
             continue;
         }
 
-        if all_generic || is_generic(ev_ip) || argc != 1 {
-            continue;
-        }
-        let Some(a0) = arg0_v else {
-            continue;
+        // The receiver whose `lastIndex` read does not interfere: a step's
+        // matcher is the iterator's own, which the body cannot name.
+        let re_ssa = if step.is_some() {
+            V::MAX
+        } else {
+            if all_generic || is_generic(ev_ip) || argc != 1 {
+                continue;
+            }
+            let Some(a0) = arg0_v else {
+                continue;
+            };
+            if f.insts[this_ssa as usize].rep != Rep::Tagged
+                || f.insts[callee_v as usize].rep != Rep::Tagged
+                || f.insts[a0 as usize].rep != Rep::Tagged
+            {
+                continue;
+            }
+            if ev_op == R::Match {
+                a0
+            } else {
+                this_ssa
+            }
         };
-        if f.insts[this_ssa as usize].rep != Rep::Tagged
-            || f.insts[callee_v as usize].rep != Rep::Tagged
-            || f.insts[a0 as usize].rep != Rep::Tagged
-        {
-            continue;
-        }
-
-        let re_ssa = if ev_op == R::Match { a0 } else { this_ssa };
         let mut index_uses: Vec<(V, V)> = Vec::new();
         let mut arr_len_uses: Vec<(V, V)> = Vec::new();
         let mut groups_uses: Vec<(V, V)> = Vec::new();
@@ -3015,7 +3079,7 @@ pub(crate) fn optimize_regexp_exec(
         // Validate intermediate value `mid_v` (`m[k]` or `g.prop`) whose consumers must all
         // be `Op::Length` or `Op::ToNum` in the same block with no mutating ops in between
         // and no external FrameState uses.
-        let check_mid = |mid_v: V| -> Option<(u32, Vec<(V, bool)>)> {
+        let check_mid = |mid_v: V| -> Option<(u32, Vec<(V, bool)>, Vec<V>)> {
             let mid_fs = f.insts[mid_v as usize].fs?;
             let (mblk, mpos) = def_loc[mid_v as usize]?;
             if in_phi[mid_v as usize]
@@ -3047,17 +3111,35 @@ pub(crate) fn optimize_regexp_exec(
                 }
             }
             // Ensure `mid_v` only appears in FrameStates of its own `Length`/`ToNum` consumers
-            // (and never in any other live instruction's FrameState).
+            // (and never in any other live instruction's FrameState). An identity guard
+            // between the read and its consumer (`Number(m[k])` checks the callee after
+            // the argument is read) is the exception: it leaves the body before the read
+            // instead, which nothing between the two can tell from leaving after it.
+            let last = out.iter().filter_map(|&(cu, _)| def_loc[cu as usize]).map(|(_, p)| p).max()?;
+            let mut guards = Vec::new();
             for &fsu in &fs_users[mid_v as usize] {
-                if !out.iter().any(|&(cu, _)| cu == fsu) {
-                    return None;
+                if out.iter().any(|&(cu, _)| cu == fsu) {
+                    continue;
+                }
+                match def_loc[fsu as usize] {
+                    Some((gblk, gpos))
+                        if gblk == mblk
+                            && gpos > mpos
+                            && gpos < last
+                            && matches!(f.insts[fsu as usize].op, Op::GuardBits { .. }) =>
+                    {
+                        guards.push(fsu)
+                    }
+                    _ => return None,
                 }
             }
-            Some((mid_fs, out))
+            Some((mid_fs, out, guards))
         };
 
+        let mut moved_guards: Vec<(V, u32)> = Vec::new();
         for &(cap_v, src_v, k) in &cap_uses {
-            if let Some((cap_fs, consumers)) = check_mid(cap_v) {
+            if let Some((cap_fs, consumers, guards)) = check_mid(cap_v) {
+                moved_guards.extend(guards.into_iter().map(|g| (g, cap_fs)));
                 deleted.insert(cap_v);
                 for (cu, is_len) in consumers {
                     replaced_consumers.insert(cu);
@@ -3131,10 +3213,11 @@ pub(crate) fn optimize_regexp_exec(
                     ok = false;
                     break;
                 };
-                let Some((p_fs, consumers)) = check_mid(gu) else {
+                let Some((p_fs, consumers, guards)) = check_mid(gu) else {
                     ok = false;
                     break;
                 };
+                moved_guards.extend(guards.into_iter().map(|g| (g, p_fs)));
                 deleted.insert(gu);
                 for (pu, is_len) in consumers {
                     replaced_consumers.insert(pu);
@@ -3211,6 +3294,51 @@ pub(crate) fn optimize_regexp_exec(
             }
         }
 
+        // A step that finds the iterator done leaves the value register as
+        // it was: nothing may observe the load on a path from the done
+        // branch (`t` of the branch on the done load's truthiness) before
+        // the step runs again.
+        if let Some((_, done_v)) = step {
+            if allow_named {
+                continue;
+            }
+            let truthy = match inst_uses[done_v as usize][..] {
+                [c] if matches!(f.insts[c as usize].op, Op::TaggedTruthy(d) if d == done_v) => c,
+                _ => continue,
+            };
+            if in_phi[truthy as usize] || !inst_uses[truthy as usize].is_empty() {
+                continue;
+            }
+            let mut exits = f.blocks.iter().filter_map(|blk| match blk.term {
+                Term::Branch { cond, t, .. } if cond == truthy => Some(t as usize),
+                _ => None,
+            });
+            let (Some(exit), None) = (exits.next(), exits.next()) else {
+                continue;
+            };
+            let (step_blk, step_pos) = def_loc[ev as usize].expect("checked above");
+            let mut seen = vec![false; f.blocks.len()];
+            let mut todo = vec![exit];
+            seen[exit] = true;
+            let mut stale = false;
+            while let Some(bi) = todo.pop() {
+                if bi == step_blk {
+                    stale |= obs.iter().any(|&(ob, op)| ob == bi && op < step_pos);
+                    continue;
+                }
+                stale |= obs.iter().any(|&(ob, _)| ob == bi);
+                for s in f.blocks[bi].term.succs() {
+                    if !seen[s as usize] {
+                        seen[s as usize] = true;
+                        todo.push(s as usize);
+                    }
+                }
+            }
+            if stale {
+                continue;
+            }
+        }
+
         let mut visited_full = vec![false; f.blocks.len()];
         let mut work: Vec<usize> = Vec::new();
         'interf: for (bi, pos) in obs {
@@ -3273,7 +3401,85 @@ pub(crate) fn optimize_regexp_exec(
         }
 
         // Commit rewrite.
-        if let Op::RegExpMethod { exec_mode, .. } = &mut f.insts[ev as usize].op {
+        if let Some((step_v, _)) = step {
+            // Is this loop the iterator's only holder? Then the step that
+            // finishes it may hand the iterator back for the next call
+            // (`Vm::matchall_spare_put`). The `matchAll` call sits in the
+            // block of the `GetIterator` that is its one reader, so each
+            // loop entry has an iterator of its own; no frame state past
+            // that reader names the call's result, so no register outside
+            // the loop's hidden one holds it; and the hidden register's
+            // value goes nowhere but to the read of `next`. (The steps and
+            // the closes take it from the frame: the primed `next` is the
+            // native one or the step declines, and a close is not a finish.)
+            // The header of an enclosing loop merges the hidden register
+            // with the next entry's, and frame states name the merge (a
+            // register some handler reads counts as live everywhere): no
+            // instruction may read one. What a frame state hands the
+            // interpreter is a register the bytecode writes before it
+            // reads, the statement's close handler being armed only
+            // between a step that found a value and the next step.
+            let prime = crate::vm::jit_iter_prime as *const () as usize as u64;
+            let sole_holder = (|| {
+                let Op::IterStep { iter, .. } = f.insts[step_v as usize].op else {
+                    return false;
+                };
+                let sid = f.insts[step_v as usize].fs.expect("a step has a frame state");
+                let Some(it_v) = f.states[sid as usize].regs.iter().find(|&&(r, _)| r == iter).map(|&(_, v)| v)
+                else {
+                    return false;
+                };
+                let Op::IterPure { src: mv, .. } = f.insts[it_v as usize].op else {
+                    return false;
+                };
+                let same_block = matches!(
+                    (def_loc[mv as usize], def_loc[it_v as usize]),
+                    (Some((a, _)), Some((b, _))) if a == b
+                );
+                let mut merged: Vec<V> = vec![it_v];
+                let mut k = 0;
+                while in_phi[it_v as usize] && k < merged.len() {
+                    let x = merged[k];
+                    k += 1;
+                    for blk in &f.blocks {
+                        for &pv in &blk.insts {
+                            let Op::Phi(ins) = &f.insts[pv as usize].op else {
+                                continue;
+                            };
+                            if !ins.contains(&x) || merged.contains(&pv) {
+                                continue;
+                            }
+                            if !inst_uses[pv as usize].is_empty()
+                                || in_bad_term[pv as usize]
+                                || in_branch_term[pv as usize]
+                            {
+                                return false;
+                            }
+                            merged.push(pv);
+                        }
+                    }
+                }
+                same_block
+                    && inst_uses[mv as usize][..] == [it_v]
+                    && fs_users[mv as usize].iter().all(|&u| u == it_v)
+                    && !in_phi[mv as usize]
+                    && !in_entry_state[mv as usize]
+                    && !in_bad_term[mv as usize]
+                    && !in_bad_term[it_v as usize]
+                    && inst_uses[it_v as usize].iter().all(|&u| {
+                        matches!(f.insts[u as usize].op, Op::IterPure { helper, src } if helper == prime && src == it_v)
+                    })
+            })();
+            f.iter_spans.insert(
+                step_v,
+                (req_len_mask as u64)
+                    | ((req_num_mask as u64) << 16)
+                    | ((req_str_mask as u64) << 32)
+                    | (u64::from(require_arr_iter) << 49)
+                    | (u64::from(sole_holder) << 50),
+            );
+            f.span_vals.insert(ev);
+        } else if let Op::RegExpMethod { exec_mode, .. } = &mut f.insts[ev as usize].op {
             *exec_mode = RegExpExecMode::Spans {
                 req_len_mask,
                 req_num_mask,
@@ -3281,6 +3487,9 @@ pub(crate) fn optimize_regexp_exec(
                 allow_named,
                 require_arr_iter,
             };
+        }
+        for (g, fs) in moved_guards {
+            f.insts[g as usize].fs = Some(fs);
         }
         for it in iter_uses {
             f.insts[it as usize].op = Op::RegExpSpanIter { exec_v: ev };

@@ -98,6 +98,11 @@ pub(crate) extern "win64" fn jit_iter_prime(vm: *mut core::ffi::c_void, it_bits:
             }
             match vm.heap.get(it.heap_index()) {
                 HeapObj::Iterator { .. } => {
+                    if vm.regexp_string_iter_plain(it) {
+                        if let Some(c) = vm.regexp_iter_protocol_memo() {
+                            return c.next_bits;
+                        }
+                    }
                     if let Some(next_v) = vm.regexp_string_iter_intrinsic_method(
                         it,
                         "next",

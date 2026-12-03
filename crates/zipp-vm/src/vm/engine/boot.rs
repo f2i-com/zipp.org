@@ -885,6 +885,10 @@ impl<'p> Vm<'p> {
             promise_resolve_memo: (0, 0),
             array_then_memo: (0, 0),
             matchall_fast_slots: None,
+            gc_runs: 0,
+            matchall_spares: Default::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            regexp_iter_protocol: std::cell::Cell::new(None),
             regexp_proto_fast_slots: std::cell::Cell::new(None),
             fn_proto_clean: std::cell::Cell::new(None),
             realms: vec![rustc_hash::FxHashMap::default()], // realm 0 = main

@@ -1896,6 +1896,14 @@ pub(crate) struct Func {
     pub(crate) harvest_poly: bool,
     /// Verified `func_id`s for folded immutable module functions (`Value bits -> fid`).
     pub(crate) const_global_fids: FxHashMap<u64, u32>,
+    /// The `IterStep`s of a `for (m of s.matchAll(re))` whose body reads `m`
+    /// through `vm.exec_spans` (`hoist::optimize_regexp_exec`), with the
+    /// `req_masks` their step (`jit_matchall_step_spans`) takes.
+    pub(crate) iter_spans: FxHashMap<V, u64>,
+    /// The `WindowLoad`s of such a step's value register: `true` there is the
+    /// match in `vm.exec_spans`, and a frame state naming one writes the
+    /// Array it stands for (`store_state_reg`).
+    pub(crate) span_vals: rustc_hash::FxHashSet<V>,
 }
 
 /// The typed-array records a body keeps, as Tier C's `ta_cache_regs`.
@@ -4716,6 +4724,8 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         lazy_ff,
         harvest_poly: inputs.harvest_poly,
         const_global_fids: inputs.const_global_fids.clone(),
+        iter_spans: FxHashMap::default(),
+        span_vals: rustc_hash::FxHashSet::default(),
     })
 }
 

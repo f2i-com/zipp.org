@@ -1694,12 +1694,19 @@ impl Em<'_> {
         }
         match self.rep(v) {
             Rep::Tagged => {
-                match self.f.insts[v as usize].op {
+                // A virtual match result (`true`: the match is in
+                // `vm.exec_spans`) is written as the Array it stands for.
+                let virt = match self.f.insts[v as usize].op {
                     Op::RegExpMethod {
                         exec_mode: RegExpExecMode::Spans { .. },
                         ..
                     }
-                    | Op::RegExpSpanIter { .. } => {
+                    | Op::RegExpSpanIter { .. } => true,
+                    Op::WindowLoad(_) => self.f.span_vals.contains(&v),
+                    _ => false,
+                };
+                match self.f.insts[v as usize].op {
+                    _ if virt => {
                         let rv = self.gpr(v, RAX);
                         let not_virt = self.ops.new_dynamic_label();
                         dynasm!(self.ops
@@ -4736,6 +4743,31 @@ impl Em<'_> {
                 idx,
             } => {
                 let s = i.fs.expect("a step has a frame state");
+                if let Some(&req_masks) = f.iter_spans.get(&v) {
+                    // The step of a matchAll loop that reads its match
+                    // through `vm.exec_spans`: the iterator and its primed
+                    // `next` in the window, nothing else written. A decline
+                    // has done nothing, and the interpreter runs the step.
+                    self.stress_check(s);
+                    let deopt = self.use_stub(Some(s));
+                    let next = ((packed >> 32) & 0xFFFF) as u16;
+                    self.ensure_window_state_regs(s, &[iter, next]);
+                    dynasm!(self.ops
+                        ; mov rcx, rdi
+                        ; mov rdx, rbx
+                        ; mov r8, QWORD packed as i64
+                        ; mov r9, QWORD req_masks as i64
+                        ; mov rax, QWORD crate::vm::jit_matchall_step_spans as *const () as i64
+                        ; call rax
+                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                        ; cmp rax, r10
+                        ; je => deopt
+                    );
+                    self.invalidate_window_reg(value_dst);
+                    self.invalidate_window_reg(done_dst);
+                    self.invalidate_window_reg(idx);
+                    return;
+                }
                 let heap = f.heap.expect("Tier O bodies have their helpers");
                 let stepped = self.ops.new_dynamic_label();
                 if crate::codegen::iter_mirror_step_enabled() {

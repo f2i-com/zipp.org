@@ -1326,6 +1326,7 @@ impl Vm<'_> {
         stats: bool,
         t_start: Option<std::time::Instant>,
     ) {
+        self.gc_runs += 1;
         self.bump_ab_detach_epoch();
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         self.jit.d3_tainted.0.fill(0);
@@ -1591,6 +1592,7 @@ impl Vm<'_> {
     /// trace work simply stops happening at minors.
     #[inline(never)]
     fn gc_minor(&mut self, n: usize) {
+        self.gc_runs += 1;
         self.bump_ab_detach_epoch();
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         self.jit.d3_tainted.0.fill(0);
