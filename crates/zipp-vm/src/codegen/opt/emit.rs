@@ -1193,14 +1193,22 @@ impl Em<'_> {
             }
             MethodIntr::Get | MethodIntr::Has => {
                 // 0 = Map/WeakMap.get, 3 = unified Map/WeakMap/Set/WeakSet.has.
-                let op: i32 = if matches!(m, MethodIntr::Get) { 0 } else { 3 };
+                let is_get = matches!(m, MethodIntr::Get);
+                let op: i32 = if is_get { 0 } else { 3 };
                 super::super::proto_mem::emit_guard_hot_mirror_clear(&mut self.ops, o, decline);
+                let general = self.ops.new_dynamic_label();
+                let answered = self.ops.new_dynamic_label();
+                dynasm!(self.ops ; mov r8, [rbx + a0]);
+                if super::super::inline::emit_coll_lookup_proved(&mut self.ops, &heap, is_get, general) {
+                    dynasm!(self.ops ; jmp => answered);
+                }
                 dynasm!(self.ops
+                    ; => general
                     ; mov rcx, rdi
-                    ; mov r8, [rbx + a0]
                     ; mov r9d, op
                     ; mov rax, QWORD heap.coll_lookup as i64
                     ; call rax
+                    ; => answered
                 );
                 answer(self);
             }
@@ -3441,12 +3449,23 @@ impl Em<'_> {
                                                 );
                                             }
                                             _ => {
-                                                let op: i32 = if matches!(m, MethodIntr::Get) { 0 } else { 3 };
+                                                let is_get = matches!(m, MethodIntr::Get);
+                                                let op: i32 = if is_get { 0 } else { 3 };
+                                                // A pristine Map or Set is proved here and looked
+                                                // up with no proof in Rust; anything else asks
+                                                // the helper that proves.
+                                                let general = self.ops.new_dynamic_label();
+                                                let answered = self.ops.new_dynamic_label();
+                                                if super::super::inline::emit_coll_lookup_proved(&mut self.ops, &heap, is_get, general) {
+                                                    dynasm!(self.ops ; jmp => answered);
+                                                }
                                                 dynasm!(self.ops
+                                                    ; => general
                                                     ; mov rcx, rdi
                                                     ; mov r9d, op
                                                     ; mov rax, QWORD heap.coll_lookup as i64
                                                     ; call rax
+                                                    ; => answered
                                                 );
                                             }
                                         }

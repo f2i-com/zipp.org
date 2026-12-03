@@ -132,6 +132,108 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_COLL_SITE_PROOF=1`: a compiled `m.get(k)` / `c.has(k)` asks
+    /// `jit_coll_lookup` for its proof on every call, as before
+    /// [`emit_coll_lookup_proved`].
+    fn coll_site_proof_enabled() = "ZIPP_NO_COLL_SITE_PROOF"
+}
+
+/// A compiled `m.get(k)` / `c.has(k)` of a pristine Map or Set, proved
+/// inline: no second realm exists, the receiver's `HotMirror::fid` is its
+/// kind's tag (the kind, and no own property), it has no [[Prototype]] of its
+/// own, its prototype's layout version is the compile's and the method's
+/// slot there still holds the boot intrinsic's bits. Those are the facts
+/// `emit_inline_kind_proto_prop` loads the method on and
+/// [`emit_captured_method_lane`] then calls `jit_coll_lookup_direct` on, when
+/// a call's callee was loaded before its arguments; a call written
+/// `c.has(k)` with a plain argument has no loaded callee, and asked
+/// `jit_coll_lookup` for the same proof in Rust on every call (a third of
+/// such a lookup).
+///
+/// In: rdx = the receiver (a heap value), r8 = the key. Any fact that fails
+/// jumps to `general` with both intact and nothing done. Otherwise the code
+/// falls through after the call with the helper's answer in rax
+/// (`SELF_CALL_DEOPT` is not one: the tag is the brand it checks).
+/// `false`: nothing was emitted (no helper, a prototype that had no such
+/// data slot at compile time, a switch).
+pub(crate) fn emit_coll_lookup_proved(
+    ops: &mut crate::codegen::X64Asm,
+    heap: &HeapHelpers,
+    is_get: bool,
+    general: dynasmrt::DynamicLabel,
+) -> bool {
+    use crate::heap::{FID_MIRROR_MAP, FID_MIRROR_SET};
+    use crate::vm::host_api::{
+        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_MAP_PROTO_IDX_OFFSET, JIT_PROTO_LEN_OFFSET,
+        JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SET_PROTO_IDX_OFFSET,
+        JIT_VERSIONS_RAW_OFFSET,
+    };
+    // (the kind's mirror tag, where the VM keeps its prototype's index, its
+    // row and the method's column in the compile's slot table, the boot
+    // intrinsic's bits, `jit_coll_lookup_direct`'s op)
+    type Arm = (u32, usize, usize, usize, u64, i32);
+    const NONE: Arm = (0, 0, 0, 0, 0, 0);
+    let arms: [Arm; 2] = if is_get {
+        [(FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, 0, heap.coll_boot_bits[0], 0), NONE]
+    } else {
+        [
+            (FID_MIRROR_SET, JIT_SET_PROTO_IDX_OFFSET, 1, 1, heap.coll_boot_bits[2], 2),
+            (FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, 1, heap.coll_boot_bits[1], 1),
+        ]
+    };
+    let live = |a: &Arm| a.4 != 0 && heap.kind_proto_vers[a.2] != u32::MAX && heap.kind_proto_slot_ptrs[a.2][a.3] != 0;
+    if !coll_site_proof_enabled()
+        || !coll_direct_lane_enabled()
+        || heap.coll_lookup_direct == 0
+        || !arms.iter().any(live)
+    {
+        return false;
+    }
+    let proto_ok = ops.new_dynamic_label();
+    let call = ops.new_dynamic_label();
+    dynasm!(ops
+        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+        ; jne => general
+        ; mov ecx, edx
+        ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r10, [r10 + rcx * 8]
+        ; mov eax, DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32]
+        ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+        ; jae => proto_ok
+        ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+        ; cmp QWORD [r10 + rcx * 8], 0
+        ; jne => general
+        ; => proto_ok
+    );
+    for &(fid, proto_off, kind, name, bits, direct_op) in arms.iter().filter(|a| live(a)) {
+        let next = ops.new_dynamic_label();
+        dynasm!(ops
+            ; cmp eax, fid as i32
+            ; jne => next
+            ; mov r11d, DWORD [rdi + proto_off as i32]
+            ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; cmp DWORD [r10 + r11 * 4], heap.kind_proto_vers[kind] as i32
+            ; jne => general
+            ; mov r10, QWORD heap.kind_proto_slot_ptrs[kind][name] as i64
+            ; mov r11, QWORD bits as i64
+            ; cmp [r10], r11
+            ; jne => general
+            ; mov r9d, direct_op
+            ; jmp => call
+            ; => next
+        );
+    }
+    dynasm!(ops
+        ; jmp => general
+        ; => call
+        ; mov rcx, rdi
+        ; mov rax, QWORD heap.coll_lookup_direct as i64
+        ; call rax
+    );
+    true
+}
+
+env_off_switch! {
     /// `ZIPP_NO_CAPTURED_METHOD_LANE=1` removes the proved captured-method
     /// lane (`jit_captured_method`), so a split Map / Set / string /
     /// `hasOwn.call` member call takes the generic captured-callee helper

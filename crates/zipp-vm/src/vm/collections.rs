@@ -639,6 +639,48 @@ impl CollIndex {
         }
     }
 
+    /// [`Self::find`] for a key known to be the flat string `s` (`key` is
+    /// its Value). Its repr is the string's kept hash, and a tag hit is
+    /// confirmed as `svz_position` confirms a string: the same bits, the
+    /// bytes of a flat string entry, `str_eq` for a rope entry; an entry of
+    /// any other kind is not equal to a string. `find` asked `svz_repr`
+    /// which kind the key was (a call, three tests and a mirror read before
+    /// the hash) and `svz_eq`, then `strict_eq`, the same of every tag hit,
+    /// behind a frame that saves four float registers for its number keys.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    fn find_flat_str(&self, heap: &Heap, keys: &[Value], key: Value, s: &crate::heap::JsStr) -> Option<usize> {
+        let mask = self.mask;
+        let table = self.table.get(..=mask)?;
+        let tag = CollIndex::tag(s.seeded_hash());
+        let want = s.as_bytes();
+        let mut i = tag as usize & mask;
+        loop {
+            let (st, sm) = table[i];
+            if sm == META_EMPTY {
+                return None;
+            }
+            if st == tag && sm != META_TOMB {
+                let k = keys[sm as usize];
+                if k.bits() == key.bits() {
+                    return Some(sm as usize);
+                }
+                if k.is_heap() {
+                    let ki = k.heap_index();
+                    let same = match heap.get(ki) {
+                        HeapObj::Str(t) => t.as_bytes() == want,
+                        HeapObj::Cons { .. } => heap.str_eq(ki, key.heap_index()),
+                        _ => false,
+                    };
+                    if same {
+                        return Some(sm as usize);
+                    }
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
     /// Fast identity-only lookup for WeakMap / WeakSet keys (which are always
     /// heap objects or non-registered symbols, so `table[i].0 == key.heap_index()`
     /// confirms an exact match without dereferencing `keys[slot]`).
@@ -1431,17 +1473,28 @@ impl<'p> Vm<'p> {
             HeapObj::Set(items) => (items.as_slice(), None),
             _ => return if op == 0 { Value::UNDEFINED.bits() } else { Value::FALSE.bits() },
         };
-        let found = if keys.len() <= 8 {
-            svz_position(heap, keys, key)
-        } else if let Some(ix) = self.collection_index.get(&idx) {
-            ix.find(heap, keys, key)
-        } else if keys.len() < INDEX_THRESHOLD {
-            svz_position(heap, keys, key)
-        } else {
-            let ix = CollIndex::build(heap, keys);
-            let f = ix.find(heap, keys, key);
-            self.collection_index.insert(idx, ix);
-            f
+        let found = 'found: {
+            // A flat string asked of a collection that has its index (a tag
+            // name of a parser's table of elements): `find`'s probe with the
+            // key's kind known.
+            #[cfg(not(feature = "safe-sandbox"))]
+            if keys.len() > 8 && key.is_heap() {
+                if let (HeapObj::Str(s), Some(ix)) = (heap.get(key.heap_index()), self.collection_index.get(&idx)) {
+                    break 'found ix.find_flat_str(heap, keys, key, s);
+                }
+            }
+            if keys.len() <= 8 {
+                svz_position(heap, keys, key)
+            } else if let Some(ix) = self.collection_index.get(&idx) {
+                ix.find(heap, keys, key)
+            } else if keys.len() < INDEX_THRESHOLD {
+                svz_position(heap, keys, key)
+            } else {
+                let ix = CollIndex::build(heap, keys);
+                let f = ix.find(heap, keys, key);
+                self.collection_index.insert(idx, ix);
+                f
+            }
         };
         match op {
             0 => match (found, vals) {
