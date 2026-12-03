@@ -4682,6 +4682,7 @@ impl<'p> Vm<'p> {
                     &mut prop_shape,
                     &cross_plan,
                     &class_read,
+                    &const_strs,
                 );
                 if !self.jit.metered() {
                     let direct_on = crate::codegen::direct_ic_miss_enabled();
@@ -6372,6 +6373,7 @@ impl<'p> Vm<'p> {
         prop_shape: &mut crate::codegen::PropShapePlan,
         cross_plan: &crate::codegen::CrossCallPlan,
         class_read: &crate::codegen::ClassReadPlan,
+        const_strs: &rustc_hash::FxHashMap<u32, u64>,
     ) -> crate::codegen::OptCallees<'p> {
         let mut opt_callees = crate::codegen::OptCallees::default();
         if self.jit.opt_compiles_now(func_id) {
@@ -6717,6 +6719,52 @@ impl<'p> Vm<'p> {
                 record_consts(&callee.proto.code);
             }
         }
+        if self.jit.opt_compiles_now(func_id) && crate::codegen::const_key_literal_enabled() {
+            self.plan_const_key_literals(func_id, const_strs, &mut opt_callees);
+        }
         opt_callees
+    }
+
+    /// What Tier O needs to make a literal of constant computed keys whole
+    /// (`OptCallees::keyed_lits`, `const_key_texts`): the shapes each
+    /// `FinalizeObjectKeyed` of `func_id` has made, and the key each
+    /// constant the function can name already is (a module constant folded
+    /// to its value, a string constant).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn plan_const_key_literals(
+        &mut self,
+        func_id: u32,
+        const_strs: &rustc_hash::FxHashMap<u32, u64>,
+        opt_callees: &mut crate::codegen::OptCallees<'p>,
+    ) {
+        let mut sites: Vec<(usize, u16)> = Vec::new();
+        let mut converts = false;
+        for (ip, ins) in self.func(func_id as usize).code.iter().enumerate() {
+            match *ins {
+                Instr::FinalizeObjectKeyed { count, .. } => sites.push((ip, count)),
+                Instr::ToPropKey { .. } => converts = true,
+                _ => {}
+            }
+        }
+        if sites.is_empty() && !converts {
+            return;
+        }
+        for (ip, count) in sites {
+            let plans = self.keyed_literal_plans(func_id, ip as u32, count);
+            if !plans.is_empty() {
+                opt_callees.keyed_lits.insert(ip, plans);
+            }
+        }
+        let named: Vec<u64> = opt_callees
+            .const_globals
+            .values()
+            .chain(const_strs.values())
+            .copied()
+            .collect();
+        for bits in named {
+            if let Some(text) = self.const_key_text(bits) {
+                opt_callees.const_key_texts.insert(bits, text);
+            }
+        }
     }
 }

@@ -115,6 +115,16 @@ pub(crate) struct OptCallees<'a> {
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures
     /// (`Value bits -> fid`), allowing zero-instruction `GuardFid` and direct D3 dispatch.
     pub(crate) const_global_fids: FxHashMap<u64, u32>,
+    /// The property key a constant already is (`Value bits -> key text`): a
+    /// symbol's own key, a flat string's text (`Vm::const_key_text`). For
+    /// the `const_globals` and the string constants the top-level function
+    /// names; a value held here is rooted for the VM's life and its text
+    /// never changes.
+    pub(crate) const_key_texts: FxHashMap<u64, Box<str>>,
+    /// The shapes each `FinalizeObjectKeyed` site of the top-level function
+    /// has made, each with the address of a plan kept for the VM's life
+    /// (`ip -> [(shape, plan)]`, `Vm::keyed_literal_plans`).
+    pub(crate) keyed_lits: FxHashMap<usize, Vec<(u32, u64)>>,
 }
 
 /// The call sites with one or more plain user-function callees: a `CallMethod`
@@ -538,6 +548,8 @@ pub(crate) fn compile(
         opt_non_d3: env.opt_non_d3,
         const_globals: &callees.const_globals,
         const_global_fids: &callees.const_global_fids,
+        const_key_texts: &callees.const_key_texts,
+        keyed_lits: &callees.keyed_lits,
     };
     let mut func = build::build(proto, func_id, &inputs)?;
     func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();

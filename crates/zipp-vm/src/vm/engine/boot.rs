@@ -530,6 +530,8 @@ impl<'p> Vm<'p> {
             class_set_memo: Vec::new(),
             keyed_literals: None,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            keyed_literal_pins: Default::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             sym_add_memo_raw: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             derived_ctor_chain_cache:

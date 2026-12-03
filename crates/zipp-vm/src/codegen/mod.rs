@@ -1022,6 +1022,15 @@ env_off_switch!(
 );
 
 env_off_switch!(
+    /// Tier O's treatment of a literal whose computed keys are constants of
+    /// a module (`{ [NEXT]: null, [PREV]: this }`): the key conversion of
+    /// such a constant makes no op, and the literal is the static literal's
+    /// inline allocation. Off, each conversion and the literal are helper
+    /// calls again.
+    fn const_key_literal_enabled() = "ZIPP_NO_CONST_KEY_LITERAL"
+);
+
+env_off_switch!(
     /// Default-on kill switch for the BAKED `FinalizeObject` form (B182):
     /// a site whose plan resolves at compile time calls a slim helper with
     /// the plan address and the emit-time shape fold baked in, skipping the

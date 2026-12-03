@@ -536,7 +536,7 @@ impl<'p> Vm<'p> {
             let mut prop_shape = self.build_prop_shape_plan(fid);
             let class_read = self.build_class_read_plan(fid);
             let opt_callees =
-                self.build_opt_callees_for_compile(fid, &mut prop_shape, &cross_plan, &class_read);
+                self.build_opt_callees_for_compile(fid, &mut prop_shape, &cross_plan, &class_read, &const_strs);
             if !self.jit.metered() {
                 let direct_on = crate::codegen::direct_ic_miss_enabled();
                 for (ip, instr) in proto_ref.code.iter().enumerate() {

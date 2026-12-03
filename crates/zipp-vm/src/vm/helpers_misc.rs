@@ -2740,6 +2740,44 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// [`Vm::literal_key_text`] of a constant, for Tier O
+    /// (`OptCallees::const_key_texts`).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn const_key_text(&self, bits: u64) -> Option<Box<str>> {
+        self.literal_key_text(Value::from_bits(bits)).map(Into::into)
+    }
+
+    /// The shapes the `FinalizeObjectKeyed` at `ip` of `func_id` has made
+    /// with `count` keys, each with the address of its plan, for Tier O to
+    /// make the literal whole when its keys are constants
+    /// (`OptCallees::keyed_lits`). The address is of a copy boxed in
+    /// `keyed_literal_pins` and never dropped: compiled code keeps it, and
+    /// an entry of `shape_key_plans` moves when the table grows. The copy
+    /// shares the plan's key list, so what borrows from either borrows the
+    /// same allocation.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn keyed_literal_plans(&mut self, func_id: u32, ip: u32, count: u16) -> Vec<(u32, u64)> {
+        let site = (((func_id as u64) << 32) | ip as u64).wrapping_add(1);
+        let mut out: Vec<(u32, u64)> = Vec::new();
+        let Some(lit) = self.keyed_literals.as_deref() else {
+            return out;
+        };
+        for e in lit.made.iter() {
+            if e.site != site || e.count != count as u32 || out.iter().any(|&(s, _)| s == e.shape) {
+                continue;
+            }
+            let Some(plan) = self.shape_key_plans.get(e.shape as usize).and_then(Option::as_ref) else {
+                continue;
+            };
+            if plan.len() != count as usize {
+                continue;
+            }
+            let pin = self.keyed_literal_pins.entry(e.shape).or_insert_with(|| Box::new(plan.clone()));
+            out.push((e.shape, &**pin as *const crate::bytecode::StaticKeyPlan as u64));
+        }
+        out
+    }
+
     /// What tells one first key of a literal from another for the memo's
     /// place (`keyed_literal_slot`): a string's content hash, a symbol's
     /// heap index. `None` for a key `literal_key_text` has no text for.

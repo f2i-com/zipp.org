@@ -233,6 +233,9 @@ pub(crate) struct Inputs<'a> {
     pub(crate) const_globals: &'a FxHashMap<u32, u64>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
     pub(crate) const_global_fids: &'a FxHashMap<u64, u32>,
+    /// `OptCallees::const_key_texts` and `keyed_lits`.
+    pub(crate) const_key_texts: &'a FxHashMap<u64, Box<str>>,
+    pub(crate) keyed_lits: &'a FxHashMap<usize, Vec<(u32, u64)>>,
 }
 
 /// The registers of a call Tier C's emitted cross-call lanes make ahead of
@@ -3315,6 +3318,9 @@ struct Fn<'a> {
     const_globals: &'a FxHashMap<u32, u64>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
     const_global_fids: &'a FxHashMap<u64, u32>,
+    /// `Inputs::const_key_texts` and `keyed_lits` (none in a callee).
+    const_key_texts: Option<&'a FxHashMap<u64, Box<str>>>,
+    keyed_lits: Option<&'a FxHashMap<usize, Vec<(u32, u64)>>>,
     /// Exact-int32 speculation blame key (`caller_ip | SPEC_I32_BIT`) propagated
     /// into inlined callees (`None` at top level or once `SPEC_I32_BIT` fired).
     i32_spec_blame: Option<u32>,
@@ -4401,6 +4407,8 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         opt_non_d3: Some(inputs.opt_non_d3),
         const_globals: inputs.const_globals,
         const_global_fids: inputs.const_global_fids,
+        const_key_texts: Some(inputs.const_key_texts),
+        keyed_lits: Some(inputs.keyed_lits),
         i32_spec_blame: None,
     };
     // A loop may jump back to bytecode ip 0. In that case the bytecode
@@ -4747,6 +4755,69 @@ enum InlinePlan<'a> {
         ways: Vec<(u32, u32, u32)>,
         is_getter: bool,
     },
+}
+
+/// Whether `v` is a constant that is already a property key: a primitive
+/// (`ToPropertyKey` of it is asked for where it is used, as for any key), or
+/// a symbol or flat string the VM vouched for (`Inputs::const_key_texts`).
+fn const_is_prop_key(b: &Builder, f: &Fn, v: V) -> bool {
+    if !f.is_top || !super::super::const_key_literal_enabled() {
+        return false;
+    }
+    match b.insts[v as usize].op {
+        Op::ConstI32(_) | Op::ConstF64(_) | Op::ConstBool(_) => true,
+        Op::ConstTagged(bits) => {
+            !Value::from_bits(bits).is_heap() || f.const_key_texts.is_some_and(|t| t.contains_key(&bits))
+        }
+        _ => false,
+    }
+}
+
+/// The plan and shape of the `FinalizeObjectKeyed` at `ip` when the literal
+/// can be made whole: each staged key is a constant whose text is the key a
+/// shape the site has made holds at that place, and the static literal's
+/// conditions hold (`Instr::FinalizeObject`'s baked form). The shape is made
+/// again from the keys here and must be the one the site recorded.
+fn keyed_literal_baked(b: &Builder, f: &Fn, ip: usize, defs: &[V], key_base: u16, count: u16) -> Option<(u64, u32)> {
+    let n = count as usize;
+    if !f.is_top
+        || !super::super::const_key_literal_enabled()
+        || !super::super::finalize_baked_enabled()
+        || !crate::heap::thin_alloc_enabled()
+        || n == 0
+        || n >= crate::heap::PROP_INDEX_THRESHOLD
+        || n > crate::bytecode::FINALIZE_STAGE_SLOTS
+        || key_base as usize + 2 * n > f.p.reg_count as usize
+    {
+        return None;
+    }
+    let texts = f.const_key_texts?;
+    let mut keys: Vec<&str> = Vec::with_capacity(n);
+    for k in 0..count {
+        match b.insts[defs[(key_base + k) as usize] as usize].op {
+            Op::ConstTagged(bits) => keys.push(texts.get(&bits)?),
+            _ => return None,
+        }
+    }
+    let data = crate::shape::attr_bits(true, true, true, false);
+    for &(shape, plan_ptr) in f.keyed_lits?.get(&ip)? {
+        // SAFETY: a plan the VM boxed for its own life (`Vm::keyed_literal_plans`).
+        let plan = unsafe { &*(plan_ptr as *const crate::bytecode::StaticKeyPlan) };
+        if !plan.runtime_valid() || plan.len() != n || plan.has_element_key() || shape == crate::shape::DICT {
+            continue;
+        }
+        if !plan.keys().iter().zip(&keys).all(|(have, want)| have.as_str() == *want) {
+            continue;
+        }
+        let mut made = crate::shape::EMPTY;
+        for key in plan.keys() {
+            made = crate::shape::add(made, key, data);
+        }
+        if made == shape {
+            return Some((plan_ptr, shape));
+        }
+    }
+    None
 }
 
 /// One op of `f` at `ip` into the current block. `inline`: the call site's
@@ -6647,6 +6718,28 @@ fn translate(
             // Tier C's call (`jit_obj_init_ic` op 2): the frame state puts
             // the staged block in the window the helper reads.
             let s = fs.id(b, defs);
+            if let Some((plan_ptr, shape)) = keyed_literal_baked(b, f, ip, defs, key_base, count) {
+                // Every key is a constant that spells the key a shape this
+                // site made has at its place: the defines would make that
+                // shape again (`Vm::finalize_object_keyed` compares the same
+                // texts at each run), so this is the static literal of that
+                // shape's plan, its values the block's second half.
+                let val_base = key_base + count;
+                let vals: Vec<V> = (0..count).map(|k| defs[(val_base + k) as usize]).collect();
+                defs[dst as usize] = b.push_out(
+                    Op::Literal {
+                        plan_ptr,
+                        shape,
+                        val_base,
+                        count,
+                        ip: ip as u32,
+                        vals,
+                    },
+                    Rep::Tagged,
+                    Some(s),
+                );
+                return Some(Flow::Next);
+            }
             defs[dst as usize] = b.push_out(
                 Op::CallOut {
                     helper: helper(crate::vm::jit_obj_init_ic as *const ()),
@@ -7154,6 +7247,18 @@ fn translate(
             );
         }
         Instr::ToPropKey { dst, obj, src } => {
+            // A literal's computed key (`{ [NEXT]: v }`): the base is the
+            // literal's placeholder, a number, so only the key is looked at,
+            // and a key that is a symbol, a flat string or a primitive is
+            // its own conversion (`Vm::coerce_index_key`). When it is a
+            // constant, that is known here. The op's inline path knows a
+            // string by its mirror word and sent every symbol to the helper.
+            if matches!(b.insts[defs[obj as usize] as usize].op, Op::ConstI32(_) | Op::ConstF64(_))
+                && const_is_prop_key(b, f, defs[src as usize])
+            {
+                defs[dst as usize] = defs[src as usize];
+                return Some(Flow::Next);
+            }
             let o = b.tagged(defs[obj as usize]);
             let x = b.tagged(defs[src as usize]);
             let s = fs.id(b, defs);
@@ -7740,6 +7845,8 @@ impl Builder<'_> {
             new_empty_colls: None,
             super_ctors: None,
             add_sets: None,
+            const_key_texts: None,
+            keyed_lits: None,
             slow_global_loads: None,
             callee_sites: (depth == 1).then_some(&callee_info.sites),
             callee_v,
@@ -7885,6 +7992,8 @@ impl Builder<'_> {
             new_empty_colls: None,
             super_ctors: None,
             add_sets: None,
+            const_key_texts: None,
+            keyed_lits: None,
             slow_global_loads: None,
             callee_sites: (depth == 1).then_some(&callee_info.sites),
             callee_v,

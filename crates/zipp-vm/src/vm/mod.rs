@@ -3201,6 +3201,12 @@ pub struct Vm<'p> {
     /// Pure memo: every hit compares the keys it is given with the shape's
     /// own.
     keyed_literals: Option<Box<helpers_misc::KeyedLiterals>>,
+    /// The shape plans compiled code names by address for a
+    /// `FinalizeObjectKeyed` site whose keys are constants
+    /// (`Vm::keyed_literal_plans`), by shape: each boxed once and kept for
+    /// the VM's life, since `shape_key_plans` may move its own.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    keyed_literal_pins: rustc_hash::FxHashMap<u32, Box<crate::bytecode::StaticKeyPlan>>,
     /// Raw pointer mirror of `sym_add_memo` for zero-FFI inline Symbol appends
     /// in `emit_keyed_memo_set_stub` (0 until `sym_add_memo` is allocated).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
