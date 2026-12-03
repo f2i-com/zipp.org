@@ -961,13 +961,60 @@ impl Regex {
         }
         #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
         if !crate::classicalbacktrack::rxstats::enabled() {
-            if let Some(code) = self.cr.rxjit.acquire(&self.cr) {
+            // Compiled already, most calls: one load, where `acquire` is a
+            // call that goes on to count towards the compile.
+            let code = match self.cr.rxjit.acquire_if_compiled() {
+                Some(code) => Some(code),
+                None => self.cr.rxjit.acquire(&self.cr),
+            };
+            if let Some(code) = code {
                 // The start predicate is a necessary condition at any
                 // offset: the attempt it rules out is not made.
                 if !self.cr.start_pred.matches_at(bytes, start) {
                     return Self::ATTEMPT_MISS;
                 }
                 return crate::rxjit::attempt_spans(code, bytes, start, spans);
+            }
+        }
+        Self::ATTEMPT_DECLINED
+    }
+
+    /// The first match at or after byte `start` of an all-ASCII subject,
+    /// by the compiled program's own scan loop: `start << 32 | end` of the
+    /// match with capture `g` in `spans[2g..2g + 2]` as
+    /// [`Regex::attempt_ascii_spans`] leaves it, [`Regex::ATTEMPT_MISS`], or
+    /// [`Regex::ATTEMPT_DECLINED`] for every search that is not exactly
+    /// that loop's (no native program yet, a start plan or a literal set
+    /// that names the candidates, an anchored pattern, the backtrack cap):
+    /// [`Regex::find_first_ascii_caps`] decides those, and answers the same
+    /// for the ones served here.
+    #[cfg(not(feature = "bounded-backtracking"))]
+    #[inline]
+    pub fn scan_ascii_spans(&self, bytes: &[u8], start: usize, spans: &mut [u32]) -> u64 {
+        let ngroups = self.cr.groups as usize;
+        if start > bytes.len()
+            || spans.len() < 2 * ngroups
+            || bytes.len() >= u32::MAX as usize
+            || (ngroups == 0 && self.cr.ascii_fast.is_some())
+            || self.cr.suffix_start.is_some()
+        {
+            return Self::ATTEMPT_DECLINED;
+        }
+        #[cfg(all(feature = "rx-jit", target_arch = "x86_64"))]
+        {
+            use crate::insn::StartPredicate;
+            let scans = match &self.cr.start_pred {
+                StartPredicate::StartAnchored => false,
+                #[cfg(not(feature = "compact-utf16"))]
+                StartPredicate::StartAnchoredMultiLit(_) | StartPredicate::MultiLiteral(_) => false,
+                _ => true,
+            };
+            if scans && crate::rxjit::session_enabled() && !crate::classicalbacktrack::rxstats::enabled() {
+                if let Some(code) = self.cr.rxjit.acquire_if_compiled() {
+                    if let Some(found) = crate::rxjit::scan_spans(code, bytes, start, spans) {
+                        return found;
+                    }
+                }
             }
         }
         Self::ATTEMPT_DECLINED

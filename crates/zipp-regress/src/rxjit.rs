@@ -575,11 +575,33 @@ pub(crate) fn run_attempt(
     })
 }
 
+/// The thread's scratch for one call of a span entry ([`attempt_spans`],
+/// [`scan_spans`]), or `None` when it is lent out already. [`with_scratch`]
+/// answers that case with buffers of its own, which costs every call an
+/// `Option<Scratch>` to drop and a closure that is a function of its own; a
+/// span entry has a decline to give instead, and its caller a general entry
+/// that takes it.
+#[inline(always)]
+fn borrow_scratch() -> Option<(&'static mut Scratch, ScratchGuard<'static>)> {
+    // SAFETY: the cell is this thread's and outlives the call (it is
+    // dropped at thread exit, and nothing here runs then).
+    let cell: &'static ScratchCell = unsafe { &*SCRATCH.with(|cell| cell as *const ScratchCell) };
+    if cell.in_use.get() {
+        return None;
+    }
+    cell.in_use.set(true);
+    // SAFETY: `in_use` gives this call the scratch until the guard drops.
+    Some((unsafe { &mut *cell.inner.get() }, ScratchGuard(&cell.in_use)))
+}
+
 /// [`run_attempt`] for `Regex::attempt_ascii_spans`: the groups go straight
 /// into `spans` as `u32` pairs, and the answer comes back in a register.
 #[inline]
 pub(crate) fn attempt_spans(code: &JitCode, bytes: &[u8], start: usize, spans: &mut [u32]) -> u64 {
-    with_scratch(|s| loop {
+    let Some((s, _lent)) = borrow_scratch() else {
+        return crate::api::Regex::ATTEMPT_DECLINED;
+    };
+    loop {
         let need = code.groups * 2;
         if s.groups.len() < need {
             s.groups.resize(need, u64::MAX);
@@ -628,6 +650,78 @@ pub(crate) fn attempt_spans(code: &JitCode, bytes: &[u8], start: usize, spans: &
                     }
                 }
                 return end as u64;
+            }
+        }
+    }
+}
+
+/// [`Session::scan_first`] for `Regex::scan_ascii_spans`: one search by the
+/// program's own scan loop, the groups written into `spans` as `u32` pairs
+/// and the match returned as `start << 32 | end`. `None` when this program
+/// has no scan loop. A search that runs out of backtrack room is declined
+/// whole: the caller's general entry repeats it, and that entry knows how to
+/// hand the rest to the interpreter.
+#[inline]
+pub(crate) fn scan_spans(code: &JitCode, bytes: &[u8], start: usize, spans: &mut [u32]) -> Option<u64> {
+    let scan_fn = code.scan_entry?;
+    let Some((s, _lent)) = borrow_scratch() else {
+        return Some(crate::api::Regex::ATTEMPT_DECLINED);
+    };
+    Some({
+        let need = code.groups * 2;
+        if s.groups.len() < need {
+            s.groups.resize(need, u64::MAX);
+        } else if !code.resets_groups && need > 0 {
+            s.groups[..need].fill(u64::MAX);
+        }
+        let need_loops = code.loops * 2;
+        if s.loops.len() < need_loops {
+            s.loops.resize(need_loops, 0);
+        } else if !code.resets_loops && need_loops > 0 {
+            s.loops[..need_loops].fill(0);
+        }
+        let mut ctx = JitCtx {
+            input: bytes.as_ptr(),
+            len: bytes.len() as u64,
+            start: start as u64,
+            groups: s.groups.as_mut_ptr(),
+            bt_base: s.bt.as_mut_ptr(),
+            // Entries are 4 u64s; the last allowed entry starts 4 short.
+            bt_limit: unsafe { s.bt.as_mut_ptr().add(s.bt.len() - 4) },
+            skip_hint: u64::MAX,
+            loops: s.loops.as_mut_ptr(),
+            scan_mode: 1,
+        };
+        loop {
+            // SAFETY: as in `Session::scan_first`.
+            let r = unsafe { scan_fn(&mut ctx) };
+            match r {
+                -2 => {
+                    let grown = s.bt.len() * 2;
+                    if grown > MAX_BT_U64S {
+                        BAILS.fetch_add(1, Ordering::Relaxed);
+                        break crate::api::Regex::ATTEMPT_DECLINED;
+                    }
+                    s.bt.resize(grown, 0);
+                    ctx.bt_base = s.bt.as_mut_ptr();
+                    ctx.bt_limit = unsafe { s.bt.as_mut_ptr().add(s.bt.len() - 4) };
+                    // `ctx.start` holds the candidate that overflowed.
+                    ctx.skip_hint = u64::MAX;
+                }
+                -1 => break crate::api::Regex::ATTEMPT_MISS,
+                end => {
+                    for (g, pair) in spans.chunks_exact_mut(2).take(code.groups).enumerate() {
+                        let (a, b) = (s.groups[g * 2], s.groups[g * 2 + 1]);
+                        if a == u64::MAX || b == u64::MAX {
+                            pair[0] = u32::MAX;
+                            pair[1] = u32::MAX;
+                        } else {
+                            pair[0] = a as u32;
+                            pair[1] = b as u32;
+                        }
+                    }
+                    break (ctx.start << 32) | end as u64;
+                }
             }
         }
     })
@@ -1344,6 +1438,68 @@ fn lazy_follow_byte(nodes: &[Node], tables: &[[u8; 256]], ip: usize) -> Option<u
     }
 }
 
+/// A second byte of the literal that follows a lazy one-character loop, for
+/// the block scan to test together with the first: `(offset, byte)` within
+/// the literal. `.*?word3` stopped at every `w` to push a choice, compare
+/// five bytes and come back through the handler: a stop every word of the
+/// text, where only the positions that also hold `3` four bytes on are
+/// worth an attempt. The byte chosen is the one least likely to turn up by
+/// chance in text: not a lower-case letter or a space where there is a
+/// choice.
+fn lazy_follow_pair(nodes: &[Node], ip: usize) -> Option<(u8, u8)> {
+    fn rank(b: u8) -> u8 {
+        match b {
+            b' ' => 6,
+            b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 5,
+            b'a'..=b'z' => 4,
+            b'A'..=b'Z' => 2,
+            b'0'..=b'9' => 1,
+            _ => 0,
+        }
+    }
+    let mut k = ip + 2;
+    while matches!(nodes.get(k), Some(Node::End(_))) {
+        k += 1;
+    }
+    let Some(Node::Seq(bytes)) = nodes.get(k) else {
+        return None;
+    };
+    let mut best: Option<(u8, u8)> = None;
+    for (off, &b) in bytes.iter().enumerate().take(48).skip(1) {
+        if best.is_none_or(|(_, cur)| rank(b) < rank(cur)) {
+            best = Some((off as u8, b));
+        }
+    }
+    best
+}
+
+/// The candidates of a lazy loop's block scan, in `xmm5`: the positions of
+/// the sixteen bytes at `rax` that hold `lfb`, and with a `pair` only those
+/// that also hold its byte `off` further on. The block itself is left in
+/// `xmm4` for the stop tests; `xmm0` is scratch (`xmm1`..`xmm3` belong to
+/// the scan entry).
+fn emit_lazy_candidates(
+    ops: &mut dynasmrt::x64::Assembler,
+    lfb: DynamicLabel,
+    pair: Option<(i32, DynamicLabel)>,
+) {
+    match pair {
+        Some((off, lp)) => dynasm!(ops
+            ; movdqu xmm5, [r12 + rax + off]
+            ; pcmpeqb xmm5, [=>lp]
+            ; movdqu xmm4, [r12 + rax]
+            ; movdqa xmm0, xmm4
+            ; pcmpeqb xmm0, [=>lfb]
+            ; pand xmm5, xmm0
+        ),
+        None => dynasm!(ops
+            ; movdqu xmm4, [r12 + rax]
+            ; movdqa xmm5, xmm4
+            ; pcmpeqb xmm5, [=>lfb]
+        ),
+    }
+}
+
 /// Forward dataflow over `nodes`: `has_choice_before[ip]` is true iff some
 /// backtrack choice point (`Alt`, non-possessive `Loop`, or `EnterLoop`) can
 /// execute on a path reaching `ip`. When false, `Begin(g)` / `Reset(g)` need
@@ -1619,7 +1775,7 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
         /// the body's byte table.
         Lazy(DynamicLabel, DynamicLabel, usize),
         /// A lazy one-character loop fast-forwarding directly to follow byte `fb`.
-        LazySkip(DynamicLabel, DynamicLabel, usize, u8, TableStops),
+        LazySkip(DynamicLabel, DynamicLabel, usize, u8, TableStops, Option<(u8, u8)>),
         /// A non-greedy general loop's entry: handler, loop body label, loop byte offset.
         EnterNonGreedy(DynamicLabel, DynamicLabel, i32),
     }
@@ -1906,6 +2062,12 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                     if let Some(fb) = lazy_follow_byte(nodes, &plan.tables, ip) {
                         let stops = classify_table_stops(&plan.tables[t]);
                         let lfb = intern_splat(&mut splats, &mut ops, fb);
+                        // The second byte is read `off` past each block, so
+                        // only where the loop may run to the end of the
+                        // input (`r8` is then its length).
+                        let pair = if max >= i32::MAX as u64 { lazy_follow_pair(nodes, ip) } else { None };
+                        let pair_lbl = pair.map(|(off, b)| (off as i32, intern_splat(&mut splats, &mut ops, b)));
+                        let need = 16 + pair.map_or(0, |(off, _)| off as i32);
                         dynasm!(ops ; mov rax, rdx);
                         match stops {
                             TableStops::None => {
@@ -1913,11 +2075,12 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                                     ; lsimd0:
                                     ; mov rcx, r8
                                     ; sub rcx, rax
-                                    ; cmp rcx, 16
+                                    ; cmp rcx, need
                                     ; jb >ltail
-                                    ; movdqu xmm4, [r12 + rax]
-                                    ; pcmpeqb xmm4, [=>lfb]
-                                    ; pmovmskb ecx, xmm4
+                                );
+                                emit_lazy_candidates(&mut ops, lfb, pair_lbl);
+                                dynasm!(ops
+                                    ; pmovmskb ecx, xmm5
                                     ; test ecx, ecx
                                     ; jnz >lhit0
                                     ; add rax, 16
@@ -1934,14 +2097,14 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                                     ; lsimd1:
                                     ; mov rcx, r8
                                     ; sub rcx, rax
-                                    ; cmp rcx, 16
+                                    ; cmp rcx, need
                                     ; jb >ltail
-                                    ; movdqu xmm4, [r12 + rax]
-                                    ; movdqa xmm5, xmm4
-                                    ; pcmpeqb xmm4, [=>lfb]
-                                    ; pcmpeqb xmm5, [=>ls0]
-                                    ; por xmm4, xmm5
-                                    ; pmovmskb ecx, xmm4
+                                );
+                                emit_lazy_candidates(&mut ops, lfb, pair_lbl);
+                                dynasm!(ops
+                                    ; pcmpeqb xmm4, [=>ls0]
+                                    ; por xmm5, xmm4
+                                    ; pmovmskb ecx, xmm5
                                     ; test ecx, ecx
                                     ; jnz >lhit1
                                     ; add rax, 16
@@ -1961,11 +2124,11 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                                     ; lsimd2:
                                     ; mov rcx, r8
                                     ; sub rcx, rax
-                                    ; cmp rcx, 16
+                                    ; cmp rcx, need
                                     ; jb >ltail
-                                    ; movdqu xmm4, [r12 + rax]
-                                    ; movdqa xmm5, xmm4
-                                    ; pcmpeqb xmm5, [=>lfb]
+                                );
+                                emit_lazy_candidates(&mut ops, lfb, pair_lbl);
+                                dynasm!(ops
                                     ; movdqa xmm0, xmm4
                                     ; pcmpeqb xmm0, [=>ls0]
                                     ; por xmm5, xmm0
@@ -2006,7 +2169,7 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                         );
                         if plan.tables[t][fb as usize] != 0 {
                             let h = ops.new_dynamic_label();
-                            handlers.push(Handler::LazySkip(h, labels[ip + 2], t, fb, stops));
+                            handlers.push(Handler::LazySkip(h, labels[ip + 2], t, fb, stops, pair));
                             dynasm!(ops
                                 ; cmp rax, r8
                                 ; jae >nolazy
@@ -2813,8 +2976,10 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
             }
             // NonGreedyLoop1Char with follow-byte fast-forward: consume the
             // failed `fb` byte and jump straight to the next `fb` candidate.
-            Handler::LazySkip(h, cont, t, fb, stops) => {
+            Handler::LazySkip(h, cont, t, fb, stops, pair) => {
                 let lfb = intern_splat(&mut splats, &mut ops, fb);
+                let pair_lbl = pair.map(|(off, b)| (off as i32, intern_splat(&mut splats, &mut ops, b)));
+                let need = 16 + pair.map_or(0, |(off, _)| off as i32);
                 dynasm!(ops
                     ; =>h
                     ; mov rax, [r14 - 24]
@@ -2828,11 +2993,12 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                             ; hsimd0:
                             ; mov rcx, r8
                             ; sub rcx, rax
-                            ; cmp rcx, 16
+                            ; cmp rcx, need
                             ; jb >htail
-                            ; movdqu xmm4, [r12 + rax]
-                            ; pcmpeqb xmm4, [=>lfb]
-                            ; pmovmskb ecx, xmm4
+                        );
+                        emit_lazy_candidates(&mut ops, lfb, pair_lbl);
+                        dynasm!(ops
+                            ; pmovmskb ecx, xmm5
                             ; test ecx, ecx
                             ; jnz >hhit0
                             ; add rax, 16
@@ -2849,14 +3015,14 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                             ; hsimd1:
                             ; mov rcx, r8
                             ; sub rcx, rax
-                            ; cmp rcx, 16
+                            ; cmp rcx, need
                             ; jb >htail
-                            ; movdqu xmm4, [r12 + rax]
-                            ; movdqa xmm5, xmm4
-                            ; pcmpeqb xmm4, [=>lfb]
-                            ; pcmpeqb xmm5, [=>ls0]
-                            ; por xmm4, xmm5
-                            ; pmovmskb ecx, xmm4
+                        );
+                        emit_lazy_candidates(&mut ops, lfb, pair_lbl);
+                        dynasm!(ops
+                            ; pcmpeqb xmm4, [=>ls0]
+                            ; por xmm5, xmm4
+                            ; pmovmskb ecx, xmm5
                             ; test ecx, ecx
                             ; jnz >hhit1
                             ; add rax, 16
@@ -2876,11 +3042,11 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                             ; hsimd2:
                             ; mov rcx, r8
                             ; sub rcx, rax
-                            ; cmp rcx, 16
+                            ; cmp rcx, need
                             ; jb >htail
-                            ; movdqu xmm4, [r12 + rax]
-                            ; movdqa xmm5, xmm4
-                            ; pcmpeqb xmm5, [=>lfb]
+                        );
+                        emit_lazy_candidates(&mut ops, lfb, pair_lbl);
+                        dynasm!(ops
                             ; movdqa xmm0, xmm4
                             ; pcmpeqb xmm0, [=>ls0]
                             ; por xmm5, xmm0

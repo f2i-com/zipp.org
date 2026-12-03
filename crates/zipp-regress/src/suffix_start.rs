@@ -110,6 +110,13 @@ pub(crate) enum Plan {
         min: usize,
         icase: bool,
     },
+
+    /// The pattern opens with a positive lookbehind for an ASCII literal
+    /// (`/(?<=\$)\d+/`): a match begins only where that literal has just
+    /// ended, so its occurrences name the candidates. The first-byte
+    /// predicate of such a pattern is whatever follows the assertion (every
+    /// digit, above), which is seldom as rare as the literal.
+    LookbehindLiteral { literal: Literal },
 }
 
 #[inline(always)]
@@ -156,12 +163,15 @@ impl Plan {
             Self::RunLiteral { .. } => "run-literal",
             Self::RunSet { .. } => "run-set",
             Self::WordBoundedRunLiteral { .. } => "wb-run-literal",
+            Self::LookbehindLiteral { .. } => "lookbehind-literal",
         }
     }
 
     pub(crate) fn resident_bytes(&self) -> usize {
         match self {
-            Self::RequiredPrefix { literal } | Self::RunLiteral { literal, .. } => {
+            Self::RequiredPrefix { literal }
+            | Self::RunLiteral { literal, .. }
+            | Self::LookbehindLiteral { literal } => {
                 literal.resident_bytes()
             }
             Self::RunSet { .. } => 0,
@@ -178,6 +188,23 @@ impl Plan {
             return ByteSuffixSearch::Exhausted;
         }
         match self {
+            Self::LookbehindLiteral { literal } => {
+                // The literal may end at `start` itself, having begun before
+                // it: the assertion looks behind the search's start. A failed
+                // attempt resumes one byte on, where the search steps back by
+                // the literal's length again and so takes up just past the
+                // occurrence it found here.
+                let len = literal.finder().needle().len();
+                let from = start.saturating_sub(len);
+                let Some(rel) = literal.finder().find(&bytes[from..]) else {
+                    return ByteSuffixSearch::Exhausted;
+                };
+                let candidate = from + rel + len;
+                ByteSuffixSearch::Found {
+                    candidate,
+                    fail_resume: candidate + 1,
+                }
+            }
             Self::RequiredPrefix { literal } => {
                 let Some(rel) = literal.finder().find(&bytes[start..]) else {
                     return ByteSuffixSearch::Exhausted;
@@ -762,6 +789,42 @@ fn word_bounded_run_literal(nodes: &[Node], icase: bool) -> Option<Plan> {
     })
 }
 
+/// `(?<=lit)` at the head of the pattern, `lit` a case-sensitive ASCII
+/// literal. Nothing else about the pattern matters: whatever follows, a match
+/// starts where the assertion holds.
+fn lookbehind_literal(nodes: &[Node]) -> Option<Plan> {
+    let Node::LookaroundAssertion {
+        negate: false,
+        backwards: true,
+        contents,
+        ..
+    } = nodes.first()?
+    else {
+        return None;
+    };
+    let mut literal = Vec::new();
+    match contents.as_ref() {
+        // The parser has turned a lookbehind's sequence around
+        // (`Node::reverse_cats`); read it back to front for the text.
+        Node::Cat(parts) => {
+            for part in parts.iter().rev() {
+                if !matches!(part, Node::Char { .. }) || !append_literal(part, &mut literal) {
+                    return None;
+                }
+            }
+        }
+        node @ Node::Char { .. } => {
+            if !append_literal(node, &mut literal) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(Plan::LookbehindLiteral {
+        literal: Literal::new(literal)?,
+    })
+}
+
 /// Derive a plan for the byte-optimized ASCII twin.  Callers must not attach
 /// this result to the ordinary Unicode program.
 pub(crate) fn derive(re: &Regex) -> Option<Plan> {
@@ -774,6 +837,9 @@ pub(crate) fn derive(re: &Regex) -> Option<Plan> {
             return word_bounded_run_literal(nodes, true);
         }
         return None;
+    }
+    if let Some(plan) = lookbehind_literal(nodes) {
+        return Some(plan);
     }
     if !suffix_required_prefix_disabled() {
         if let Some(plan) = required_prefix(nodes) {
@@ -888,5 +954,64 @@ mod tests {
         assert_eq!(&*lit_bytes, b"ing");
         assert_eq!(min, 1);
         assert!(icase);
+    }
+
+    #[test]
+    fn derives_a_leading_lookbehind_literal_in_source_order() {
+        for (pattern, want) in [(r"(?<=\$)\d+(?:\.\d\d)?", "$"), (r"(?<=ab)c", "ab"), (r"(?<=key: )\w*", "key: ")] {
+            let Plan::LookbehindLiteral { literal } = plan(pattern, "").unwrap() else {
+                panic!("wrong plan for {pattern}");
+            };
+            assert_eq!(literal.bytes(), want.as_bytes(), "{pattern}");
+        }
+        for pattern in [
+            r"(?<!ab)c",     // negative
+            r"(?=ab)c",      // ahead
+            r"(?<=a|b)c",    // not one literal
+            r"(?<=a.)c",     // not a literal
+            r"(?<=(a))c",    // a capture inside
+            r"(?<=é)c",      // non-ASCII
+            r"x(?<=ab)c",    // not at the head
+            r"(?<=ab)c|d",   // one branch only
+        ] {
+            assert!(
+                !matches!(plan(pattern, ""), Some(Plan::LookbehindLiteral { .. })),
+                "unexpected plan for {pattern}"
+            );
+        }
+        assert!(plan(r"(?<=ab)c", "i").is_none());
+        assert!(plan(r"(?<=ab)c", "u").is_none());
+    }
+
+    #[test]
+    fn lookbehind_candidates_follow_every_occurrence() {
+        let p = plan(r"(?<=ab)c", "").unwrap();
+        let hay = b"abab_abc_ab";
+        // Occurrences of "ab" end at 2, 4, 7 and 11.
+        let mut got = Vec::new();
+        let mut cur = 0usize;
+        loop {
+            match p.next_candidate(hay, cur) {
+                ByteSuffixSearch::Found { candidate, fail_resume } => {
+                    assert!(candidate >= cur);
+                    got.push(candidate);
+                    cur = fail_resume;
+                }
+                ByteSuffixSearch::Exhausted => break,
+                ByteSuffixSearch::Fallback => panic!("no fallback in this plan"),
+            }
+        }
+        assert_eq!(got, [2, 4, 7, 11]);
+        // A search that starts where an occurrence ends still sees it, and
+        // one that starts inside it does not.
+        assert_eq!(
+            p.next_candidate(hay, 7),
+            ByteSuffixSearch::Found { candidate: 7, fail_resume: 8 }
+        );
+        assert_eq!(
+            p.next_candidate(hay, 8),
+            ByteSuffixSearch::Found { candidate: 11, fail_resume: 12 }
+        );
+        assert_eq!(p.next_candidate(hay, 12), ByteSuffixSearch::Exhausted);
     }
 }
