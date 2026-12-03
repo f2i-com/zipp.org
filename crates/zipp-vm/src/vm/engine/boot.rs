@@ -587,6 +587,7 @@ impl<'p> Vm<'p> {
             regex_compile_cache: rustc_hash::FxHashMap::default(),
             regex_core_cache: Vec::new(),
             gc_mark_stack: Vec::new(),
+            gc_ephemerons: Default::default(),
             regexp_literal_sites: rustc_hash::FxHashMap::default(),
             regexp_literal_cores: rustc_hash::FxHashMap::default(),
             regexp_vehicle: 0,
@@ -1503,7 +1504,8 @@ impl<'p> Vm<'p> {
                 self.gc_mark_stack
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u32>()),
-            );
+            )
+            .saturating_add(self.gc_ephemerons.resident_bytes());
         n = self.eval_global_map.keys().fold(
             n.saturating_add(Self::hash_map_resident_bytes(&self.eval_global_map)),
             |n, key| n.saturating_add(key.capacity()),

@@ -219,6 +219,16 @@ impl Upvals {
         }
     }
 
+    /// [`Self::empty`] as a constant. Assigning it writes the destination
+    /// from an image; the function's result was built on the stack with
+    /// narrow stores and then moved with wide loads that had to wait for
+    /// them (half a percent of webforai, in the sweep's reset of a closure).
+    #[allow(dead_code)]
+    pub(crate) const EMPTY: Upvals = Upvals::Inline {
+        len: 0,
+        slots: [0; INLINE_UPVALS_CAP],
+    };
+
     #[allow(dead_code)]
     #[inline]
     pub(crate) const fn empty() -> Self {
@@ -315,7 +325,7 @@ impl Upvals {
     pub(crate) fn clear_inline(&mut self) {
         match self {
             Self::Inline { len, .. } => *len = 0,
-            _ => *self = Self::empty(),
+            _ => *self = Self::EMPTY,
         }
     }
 
@@ -12580,6 +12590,15 @@ impl HeapObj {
     #[cfg(not(feature = "safe-sandbox"))]
     #[allow(clippy::declare_interior_mutable_const)]
     const BLANK_STR: HeapObj = HeapObj::Str(JsStr::BLANK);
+    /// A closure with nothing captured and no function yet, as the ready
+    /// pool installs them: an image for the same reason.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[allow(clippy::declare_interior_mutable_const)]
+    const READY_CLOSURE: HeapObj = HeapObj::Closure {
+        func: 0,
+        upvalues: Upvals::EMPTY,
+        this_val: Value::UNDEFINED,
+    };
     /// [`HeapObj::resident_payload_bytes`] for an object about to be
     /// allocated, inline for the variants a program allocates by the million
     /// and the call for the rest. Every allocation sized its payload through
@@ -14473,14 +14492,7 @@ impl Heap {
         if self.thin_alloc && !self.payload_accounting.get() {
             if let Some(idx) = self.pop_free() {
                 self.reuse_slot_begin();
-                self.reuse_slot_write(
-                    idx,
-                    HeapObj::Closure {
-                        func: 0,
-                        upvalues: Upvals::empty(),
-                        this_val: Value::UNDEFINED,
-                    },
-                );
+                self.reuse_slot_write(idx, HeapObj::READY_CLOSURE);
                 #[cfg(feature = "jit")]
                 {
                     self.hot_mirror[idx as usize] = HotMirror::CLEAR;
@@ -14492,11 +14504,7 @@ impl Heap {
             }
         }
         let idx = self.alloc_settled(
-            HeapObj::Closure {
-                func: 0,
-                upvalues: Upvals::empty(),
-                this_val: Value::UNDEFINED,
-            },
+            HeapObj::READY_CLOSURE,
             #[cfg(feature = "jit")]
             Some(HotMirror::CLEAR),
             #[cfg(not(feature = "jit"))]
@@ -16071,10 +16079,29 @@ impl Heap {
 
     /// Pop a pooled shell (if any) and acquire an empty `ValStore::Slab` cell
     /// for slab class `sc`, reusing the shell's attached cell when it matches.
+    ///
+    /// The pair comes back as a pointer and a cell address, in registers,
+    /// and the store is put together here in the caller: as one result
+    /// through memory it was written a word at a time and read back with a
+    /// sixteen-byte load that waited for the stores (0.4% of webforai on
+    /// that load).
     #[cfg(not(feature = "safe-sandbox"))]
-    #[inline]
+    #[inline(always)]
     fn take_shell_and_empty_slab(&mut self, sc: u8) -> (Option<Box<ObjMap>>, ValStore) {
         let owner_addr = std::ptr::from_mut(&mut self.val_slab[sc as usize]).expose_provenance();
+        let (shell, base) = self.take_shell_and_slab_cell(sc, owner_addr);
+        let vals = ValStore::Slab {
+            base,
+            owner_and_len: owner_addr,
+        };
+        (shell, vals)
+    }
+
+    /// [`Heap::take_shell_and_empty_slab`]'s shell and the address of its
+    /// cell.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(never)]
+    fn take_shell_and_slab_cell(&mut self, sc: u8, owner_addr: usize) -> (Option<Box<ObjMap>>, usize) {
         let mut shell = self.pop_obj_shell_for_class(Some(sc));
         let mut reuse_base = None;
         if let Some(b) = shell.as_deref_mut() {
@@ -16100,11 +16127,7 @@ impl Heap {
             Some(base) => base,
             None => self.val_slab[sc as usize].alloc_cell(val_slab_class_cap(sc)),
         };
-        let vals = ValStore::Slab {
-            base,
-            owner_and_len: owner_addr,
-        };
-        (shell, vals)
+        (shell, base)
     }
 
     /// [`Heap::alloc_ctor_object`] with no ready object to take.

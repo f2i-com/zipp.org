@@ -3396,6 +3396,9 @@ pub struct Vm<'p> {
     /// Reusable mark-worklist buffer shared across `gc_minor` and `gc_major`
     /// so collections avoid allocating and freeing a 4 KiB stack per cycle.
     gc_mark_stack: Vec<u32>,
+    /// A minor collection's table of ephemeron edges waiting for their key,
+    /// empty between collections and kept for its room (`gc_minor`).
+    gc_ephemerons: gc::PendingEphemerons,
     /// A regex literal's site (`func_id << 32 | ip` of its `NewRegExp`) and
     /// what each evaluation's new object shares (`Vm::new_regexp_literal`).
     pub(crate) regexp_literal_sites: rustc_hash::FxHashMap<u64, RegExpLiteralSite>,

@@ -87,6 +87,85 @@ env_off_switch! {
 /// across `?` early returns). Held by native built-ins that keep an un-rooted
 /// `Vec<Value>` of freshly-allocated objects while re-entering the interpreter
 /// (a callback), where a safe point could otherwise free that working set.
+/// Ephemeron edges waiting for their key: the values of `WeakMap` entries
+/// whose key was not marked when the entry was seen, to be marked if the key
+/// ever is.
+///
+/// One table of keys and one vector of edges chained by index. It was a
+/// `HashMap<u32, Vec<Value>>` built from nothing in every collection: a
+/// vector allocated, grown and freed per waiting key, which in a program
+/// that keeps its nodes' data in weak maps is one per node that died young
+/// (2.6% of linkedom's time outside compiled code went to growing them).
+/// A minor keeps this one between runs ([`Vm::gc_ephemerons`]).
+#[derive(Default)]
+pub(crate) struct PendingEphemerons {
+    /// Key slot -> index + 1 in `edges` of the newest edge waiting on it.
+    head: rustc_hash::FxHashMap<u32, u32>,
+    /// `(value, index + 1 of the same key's previous edge, or 0)`.
+    edges: Vec<(Value, u32)>,
+    /// The weak maps whose entries this collection has queued whole.
+    scanned_maps: rustc_hash::FxHashSet<u32>,
+}
+
+impl PendingEphemerons {
+    /// The most edges a kept table may have room for; a larger one is
+    /// dropped after the collection that needed it.
+    const KEEP: usize = 1 << 14;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.head.is_empty()
+    }
+
+    #[inline]
+    fn waits_on(&self, key: u32) -> bool {
+        self.head.contains_key(&key)
+    }
+
+    #[inline]
+    fn push(&mut self, key: u32, value: Value) {
+        let newest = self.head.entry(key).or_insert(0);
+        self.edges.push((value, *newest));
+        *newest = self.edges.len() as u32;
+    }
+
+    /// Stop waiting on `key`: the index + 1 of its newest edge, or 0.
+    #[inline]
+    fn take(&mut self, key: u32) -> u32 {
+        self.head.remove(&key).unwrap_or(0)
+    }
+
+    /// The edge at `at` (an index + 1) and the one before it for its key.
+    #[inline]
+    fn edge(&self, at: u32) -> (Value, u32) {
+        self.edges[at as usize - 1]
+    }
+
+    /// Empty for the next collection, keeping the room unless it is large.
+    fn reset(&mut self) {
+        if self.edges.capacity() > Self::KEEP
+            || self.head.capacity() > Self::KEEP
+            || self.scanned_maps.capacity() > Self::KEEP
+        {
+            *self = Self::default();
+        } else {
+            self.head.clear();
+            self.edges.clear();
+            self.scanned_maps.clear();
+        }
+    }
+
+    /// What the kept table holds, for the heap audit (hash tables counted
+    /// at twice their entries, as `Vm::hash_map_resident_bytes` counts them).
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.head
+            .capacity()
+            .saturating_mul(2 * std::mem::size_of::<(u32, u32)>())
+            .saturating_add(self.edges.capacity().saturating_mul(std::mem::size_of::<(Value, u32)>()))
+            .saturating_add(self.scanned_maps.capacity().saturating_mul(2 * std::mem::size_of::<u32>()))
+    }
+}
+
 pub(crate) struct GcGuard {
     #[cfg(not(feature = "safe-sandbox"))]
     lock: *mut u32,
@@ -1655,7 +1734,12 @@ impl Vm<'_> {
             }
         }
         self.drain_mark_stack(&mut marks, &mut stack, n);
-        self.trace_ephemeron_fixpoint_minor(&mut marks, &mut stack, n);
+        // The table of waiting edges is kept between minors, as the mark
+        // stack is: see `PendingEphemerons`.
+        let mut ephemerons = std::mem::take(&mut self.gc_ephemerons);
+        self.trace_ephemeron_fixpoint_minor(&mut marks, &mut stack, n, &mut ephemerons);
+        ephemerons.reset();
+        self.gc_ephemerons = ephemerons;
         stack.clear();
         self.gc_mark_stack = stack;
         let t_trace = gcstats::now(stats);
@@ -2016,10 +2100,7 @@ impl Vm<'_> {
         stack: &mut Vec<u32>,
         n: usize,
     ) {
-        let mut pending: rustc_hash::FxHashMap<u32, Vec<Value>> =
-            rustc_hash::FxHashMap::default();
-        let mut scanned_maps: rustc_hash::FxHashSet<u32> =
-            rustc_hash::FxHashSet::default();
+        let mut pending = PendingEphemerons::default();
 
         // Ordinary tracing has already drained `stack`, so every map marked at
         // entry has had its strong edges visited and can seed the ephemeron
@@ -2030,7 +2111,7 @@ impl Vm<'_> {
                 && marks[idx]
                 && matches!(self.heap.get(map), HeapObj::WeakMap { .. })
             {
-                scanned_maps.insert(map);
+                pending.scanned_maps.insert(map);
                 self.queue_weak_map_edges_fx(map, marks, stack, n, &mut pending);
             }
         }
@@ -2039,22 +2120,37 @@ impl Vm<'_> {
             // `idx` has just transitioned to marked. Activate every reachable
             // map entry waiting on it before tracing the object's ordinary
             // outgoing edges.
-            if !pending.is_empty() {
-                if let Some(values) = pending.remove(&idx) {
-                    for value in values {
-                        self.mark_weak_value(value, marks, stack, n, &pending);
-                    }
-                }
-            }
+            self.mark_values_waiting_on(idx, marks, stack, n, &mut pending);
             self.trace_edges(idx, marks, stack, n);
 
             // A WeakMap can itself become reachable as an ephemeron value.
             // Check the cheap HeapObj tag BEFORE scanning `weak_containers`.
             if matches!(self.heap.get(idx), HeapObj::WeakMap { .. })
-                && scanned_maps.insert(idx)
+                && pending.scanned_maps.insert(idx)
             {
                 self.queue_weak_map_edges_fx(idx, marks, stack, n, &mut pending);
             }
+        }
+    }
+
+    /// `key` has just been marked: mark every value that waited on it.
+    #[inline]
+    fn mark_values_waiting_on(
+        &self,
+        key: u32,
+        marks: &mut [bool],
+        stack: &mut Vec<u32>,
+        n: usize,
+        pending: &mut PendingEphemerons,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut at = pending.take(key);
+        while at != 0 {
+            let (value, before) = pending.edge(at);
+            self.mark_weak_value(value, marks, stack, n, pending);
+            at = before;
         }
     }
 
@@ -2065,16 +2161,14 @@ impl Vm<'_> {
         marks: &mut [bool],
         stack: &mut Vec<u32>,
         n: usize,
-        pending: &rustc_hash::FxHashMap<u32, Vec<Value>>,
+        pending: &PendingEphemerons,
     ) {
         if value.is_heap() {
             let raw = value.heap_index();
             let idx = raw as usize;
             if idx < n && !marks[idx] {
                 marks[idx] = true;
-                if !self.heap.is_leaf_slot(idx)
-                    || (!pending.is_empty() && pending.contains_key(&raw))
-                {
+                if !self.heap.is_leaf_slot(idx) || (!pending.is_empty() && pending.waits_on(raw)) {
                     stack.push(raw);
                 }
             }
@@ -2227,13 +2321,11 @@ impl Vm<'_> {
         marks: &mut [bool],
         stack: &mut Vec<u32>,
         n: usize,
+        pending: &mut PendingEphemerons,
     ) {
         if self.weak_young_entries.is_empty() {
             return;
         }
-        let mut pending: rustc_hash::FxHashMap<u32, Vec<Value>> =
-            rustc_hash::FxHashMap::default();
-        let mut scanned_maps: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
 
         for &(map, pos) in &self.weak_young_entries {
             let idx = map as usize;
@@ -2241,10 +2333,10 @@ impl Vm<'_> {
                 continue;
             }
             if pos == usize::MAX {
-                if scanned_maps.insert(map) {
-                    self.queue_weak_map_edges_fx(map, marks, stack, n, &mut pending);
+                if pending.scanned_maps.insert(map) {
+                    self.queue_weak_map_edges_fx(map, marks, stack, n, pending);
                 }
-            } else if !scanned_maps.contains(&map) {
+            } else if !pending.scanned_maps.contains(&map) {
                 if let HeapObj::WeakMap { keys, vals } = self.heap.get(map) {
                     if pos < keys.len() {
                         let key = keys[pos];
@@ -2253,12 +2345,12 @@ impl Vm<'_> {
                             let key_idx = key.heap_index() as usize;
                             if key_idx < n {
                                 if marks[key_idx] {
-                                    self.mark_weak_value(value, marks, stack, n, &pending);
+                                    self.mark_weak_value(value, marks, stack, n, pending);
                                 } else if value.is_heap()
                                     && (value.heap_index() as usize) < n
                                     && !marks[value.heap_index() as usize]
                                 {
-                                    pending.entry(key.heap_index()).or_default().push(value);
+                                    pending.push(key.heap_index(), value);
                                 }
                             }
                         }
@@ -2268,18 +2360,12 @@ impl Vm<'_> {
         }
 
         while let Some(idx) = stack.pop() {
-            if !pending.is_empty() {
-                if let Some(values) = pending.remove(&idx) {
-                    for value in values {
-                        self.mark_weak_value(value, marks, stack, n, &pending);
-                    }
-                }
-            }
+            self.mark_values_waiting_on(idx, marks, stack, n, pending);
             self.trace_edges(idx, marks, stack, n);
             if matches!(self.heap.get(idx), HeapObj::WeakMap { .. })
-                && scanned_maps.insert(idx)
+                && pending.scanned_maps.insert(idx)
             {
-                self.queue_weak_map_edges_fx(idx, marks, stack, n, &mut pending);
+                self.queue_weak_map_edges_fx(idx, marks, stack, n, pending);
             }
         }
     }
@@ -2290,7 +2376,7 @@ impl Vm<'_> {
         marks: &mut [bool],
         stack: &mut Vec<u32>,
         n: usize,
-        pending: &mut rustc_hash::FxHashMap<u32, Vec<Value>>,
+        pending: &mut PendingEphemerons,
     ) {
         let HeapObj::WeakMap { keys, vals } = self.heap.get(map) else {
             return;
@@ -2309,7 +2395,7 @@ impl Vm<'_> {
                 && (value.heap_index() as usize) < n
                 && !marks[value.heap_index() as usize]
             {
-                pending.entry(key.heap_index()).or_default().push(value);
+                pending.push(key.heap_index(), value);
             }
         }
     }
