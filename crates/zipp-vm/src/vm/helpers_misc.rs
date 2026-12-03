@@ -5167,7 +5167,7 @@ pub(crate) extern "win64" fn jit_set_index(
                                 class_ver,
                                 epoch,
                                 chain_epoch,
-                                n != 0,
+                                &hops[..n],
                                 planned,
                             );
                         }
@@ -14529,8 +14529,36 @@ pub(crate) struct SymAddMemoEntry {
     pub(crate) chain_epoch: u32,
     pub(crate) plan_bits: u64,
     pub(crate) slot: u32,
-    pub(crate) flags: u8, // bit 0: has_chain, bit 1: planned
-    pub(crate) _pad: [u8; 19],
+    /// Bit 0: the proof walked objects past the classes; bit 1: planned;
+    /// bits 2-3: how many of those objects `hops` holds.
+    pub(crate) flags: u8,
+    pub(crate) _pad: [u8; 3],
+    /// Those objects and their versions, for a build with no chain stamps
+    /// (`heap::CHAIN_STAMPS`), where `chain_epoch` never moves.
+    pub(crate) hops: [[u32; 2]; SYM_ADD_HOPS],
+}
+
+/// The objects past the classes an entry of `Vm::sym_add_memo` keeps: the
+/// end of a class chain is `Object.prototype`, sometimes with one object
+/// before it. A longer chain is not remembered where chains are not stamped.
+const SYM_ADD_HOPS: usize = 2;
+
+const _: () = assert!(core::mem::size_of::<SymAddMemoEntry>() == 64);
+
+/// Whether the chain past the classes is as `e` recorded it: one compare of
+/// the chain epoch where the build stamps chain objects, each object's
+/// version where it does not. There the epoch never moves, and an entry
+/// that trusted it kept appending after `Object.prototype`, or an object
+/// under the classes, was given a setter or a read-only property of the key.
+#[inline(always)]
+fn sym_add_chain_stands(vm: &Vm, e: &SymAddMemoEntry) -> bool {
+    if crate::heap::CHAIN_STAMPS {
+        return vm.heap.chain_epoch == e.chain_epoch;
+    }
+    let n = (e.flags >> 2) as usize & 3;
+    e.hops[..n.min(SYM_ADD_HOPS)]
+        .iter()
+        .all(|&[h, v]| vm.heap.version_of(h) == v)
 }
 
 #[inline(always)]
@@ -14553,11 +14581,20 @@ fn sym_add_memo_put(
     class_ver: u32,
     epoch: u32,
     chain_epoch: u32,
-    has_chain: bool,
+    chain: &[(u32, u32)],
     planned: bool,
 ) {
     if before == crate::shape::DICT || after == crate::shape::DICT {
         return;
+    }
+    if !crate::heap::CHAIN_STAMPS && chain.len() > SYM_ADD_HOPS {
+        return;
+    }
+    let has_chain = !chain.is_empty();
+    let kept = chain.len().min(SYM_ADD_HOPS);
+    let mut hops = [[0u32; 2]; SYM_ADD_HOPS];
+    for (to, &(h, v)) in hops.iter_mut().zip(chain) {
+        *to = [h, v];
     }
     if vm.sym_add_memo.is_empty() {
         vm.sym_add_memo = vec![SymAddMemoEntry::default(); SYM_ADD_MEMO_SLOTS];
@@ -14582,8 +14619,9 @@ fn sym_add_memo_put(
         chain_epoch,
         plan_bits,
         slot,
-        flags: (has_chain as u8) | ((planned as u8) << 1),
-        _pad: [0; 19],
+        flags: (has_chain as u8) | ((planned as u8) << 1) | ((kept as u8) << 2),
+        _pad: [0; 3],
+        hops,
     };
 }
 
@@ -14624,7 +14662,7 @@ pub(crate) fn sym_add_memo_hit(vm: &mut Vm, oidx: u32, kidx: u32, val_bits: u64)
         || e.after == crate::shape::DICT
         || vm.heap.version_of(class) != e.class_ver
         || vm.class_proto_epoch != e.epoch
-        || ((e.flags & 1 != 0) && vm.heap.chain_epoch != e.chain_epoch)
+        || ((e.flags & 1 != 0) && !sym_add_chain_stands(vm, &e))
     {
         return false;
     }
@@ -14799,7 +14837,7 @@ impl Vm<'_> {
                         class_ver,
                         epoch,
                         chain_epoch,
-                        n != 0,
+                        &hops[..n],
                         planned,
                     );
                 }
@@ -19207,5 +19245,103 @@ mod chain_fast_tests {
         println!(
             "CHAINSTATS row fast_int={fi} fast_str={fs} suffix_attempt={sa} suffix_hit={sh} fallback={fb} reseat={rs} trim={tr}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sym_add_chain_tests {
+    /// `this[SYM] = v` in a class constructor is an append the interpreter
+    /// remembers for the class, the shape and the symbol
+    /// (`Vm::sym_add_memo`). What it remembers holds while no object past
+    /// the classes (`Object.prototype`, or an ordinary object put under the
+    /// base class) gains a setter or a read-only property of that symbol.
+    /// Where chain objects are stamped that is one compare of the chain
+    /// epoch; a build with no JIT, or the safe-sandbox build, has no stamps,
+    /// its epoch never moves, and the entry went on appending. Node 24's
+    /// answers.
+    #[test]
+    fn a_symbol_append_sees_what_objects_past_the_classes_gain_later() {
+        const SRC: &str = r##"
+const SA = Symbol('sa'), SB = Symbol('sb');
+const keysOf = o => Reflect.ownKeys(o).map(k => typeof k === 'symbol' ? '@' + k.description : k).join(',');
+const round = (C, n) => { let o = null, threw = 0; for (let i = 0; i < n; i++) { try { o = new C(i); } catch (e) { threw++; } } return (o ? keysOf(o) : 'none') + '/' + threw; };
+// One object past the classes: Object.prototype.
+{
+  class A0 {}
+  class A1 extends A0 { constructor(i) { super(); this[SA] = i; this[SB] = i + 1; } }
+  let hits = 0; const got = [round(A1, 40)];
+  Object.defineProperty(Object.prototype, SA, { set(v) { hits++; }, configurable: true });
+  got.push(round(A1, 40));
+  delete Object.prototype[SA];
+  got.push(round(A1, 40));
+  Object.defineProperty(Object.prototype, SB, { value: 1, writable: false, configurable: true });
+  got.push(round(A1, 40));
+  delete Object.prototype[SB];
+  got.push(round(A1, 40));
+  console.log('object prototype:', hits, got.join(' '));
+}
+// Two: an ordinary object under the classes, then Object.prototype.
+{
+  class B0 {}
+  class B1 extends B0 { constructor(i) { super(); this[SA] = i; this[SB] = i + 1; } }
+  const mid = { marker: 1 };
+  Object.setPrototypeOf(B0.prototype, mid);
+  let hits = 0; const got = [round(B1, 40)];
+  Object.defineProperty(mid, SB, { set(v) { hits++; }, configurable: true });
+  got.push(round(B1, 40));
+  delete mid[SB];
+  got.push(round(B1, 40));
+  Object.defineProperty(Object.prototype, SA, { set(v) { hits += 100; }, configurable: true });
+  got.push(round(B1, 40));
+  delete Object.prototype[SA];
+  got.push(round(B1, 40));
+  const withSetter = Object.create(null, { [SA]: { set(v) { hits += 10000; }, configurable: true } });
+  Object.setPrototypeOf(mid, withSetter);
+  got.push(round(B1, 40));
+  Object.setPrototypeOf(mid, Object.prototype);
+  got.push(round(B1, 40));
+  console.log('one object under:', hits, got.join(' '));
+}
+// Four: more than an entry keeps where the chain is not stamped.
+{
+  class C0 {}
+  class C1 extends C0 { constructor(i) { super(); this[SA] = i; this[SB] = i + 1; } }
+  const m3 = { c: 3 }, m2 = Object.create(m3), m1 = Object.create(m2);
+  Object.setPrototypeOf(C0.prototype, m1);
+  let hits = 0; const got = [round(C1, 40)];
+  Object.defineProperty(m3, SA, { set(v) { hits++; }, configurable: true });
+  got.push(round(C1, 40));
+  delete m3[SA];
+  got.push(round(C1, 40));
+  Object.defineProperty(m2, SB, { value: 0, writable: false, configurable: true });
+  got.push(round(C1, 40));
+  delete m2[SB];
+  Object.defineProperty(Object.prototype, SB, { set(v) { hits += 100; }, configurable: true });
+  got.push(round(C1, 40));
+  delete Object.prototype[SB];
+  got.push(round(C1, 40));
+  console.log('three objects under:', hits, got.join(' '));
+}
+// The class's own chain, for comparison: this was right.
+{
+  class D0 {}
+  class D1 extends D0 { constructor(i) { super(); this[SA] = i; this[SB] = i + 1; } }
+  let hits = 0; const got = [round(D1, 40)];
+  Object.defineProperty(D0.prototype, SA, { set(v) { hits++; }, configurable: true });
+  got.push(round(D1, 40));
+  delete D0.prototype[SA];
+  got.push(round(D1, 40));
+  console.log('class prototype:', hits, got.join(' '));
+}
+"##;
+        let want: &[&str] = &[
+            r##"object prototype: 40 @sa,@sb/0 @sb/0 @sa,@sb/0 none/40 @sa,@sb/0"##,
+            r##"one object under: 404040 @sa,@sb/0 @sa/0 @sa,@sb/0 @sb/0 @sa,@sb/0 @sb/0 @sa,@sb/0"##,
+            r##"three objects under: 4040 @sa,@sb/0 @sb/0 @sa,@sb/0 none/40 @sa/0 @sa,@sb/0"##,
+            r##"class prototype: 40 @sa,@sb/0 @sb/0 @sa,@sb/0"##,
+        ];
+        let out = crate::run(SRC).expect("the script compiles");
+        assert!(out.error.is_none(), "unexpected throw: {:?}", out.error);
+        assert_eq!(out.output, want);
     }
 }

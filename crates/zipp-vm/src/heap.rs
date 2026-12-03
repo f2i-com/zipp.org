@@ -121,8 +121,10 @@ pub(crate) const VERSION_GUARD: u32 = 1 << 31;
 
 /// Whether this build has the stamped chain entries that read
 /// `Heap::chain_epoch` (`vm::ic::SiteIc`). Without them no object is ever
-/// marked and the version steps carry no epoch test.
-const CHAIN_STAMPS: bool = cfg!(all(feature = "jit", not(feature = "safe-sandbox")));
+/// marked and the version steps carry no epoch test: `chain_epoch` never
+/// moves there, so a cache such a build uses must compare its chain
+/// objects' versions itself (`vm::helpers_misc::sym_add_chain_stands`).
+pub(crate) const CHAIN_STAMPS: bool = cfg!(all(feature = "jit", not(feature = "safe-sandbox")));
 
 /// [`Heap`]'s fid-mirror sentinel for "not a plain callable": no real
 /// FuncProto id reaches `u32::MAX` (function tables are bounds-checked far
