@@ -29,6 +29,13 @@ env_off_switch! {
     fn array_cb_lane_enabled() = "ZIPP_NO_ARRAY_CB_LANE"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_ARR_MUTATE_DIRECT=1`: `Vm::array_mutate_fast` sends `shift`
+    /// and `unshift` through `array_method`, and a captured call of either
+    /// goes there too, as before.
+    fn arr_mutate_direct_enabled() = "ZIPP_NO_ARR_MUTATE_DIRECT"
+}
+
 /// A callback method `Vm::array_cb_lane` sends straight to its driver.
 #[derive(Clone, Copy)]
 pub(crate) enum CbLane {
@@ -853,11 +860,62 @@ impl<'p> Vm<'p> {
             {
                 return None;
             }
-            return self.array_splice_dense(idx, args);
+            let removed = self.array_splice_dense(idx, args);
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if removed.is_some() {
+                self.heap.repair_arr_mirror(idx);
+            }
+            return removed;
         }
         // `fill(value, start, end)`: the positions' ToIntegerOrInfinity.
         if op == 4 && !args.iter().skip(1).all(|a| a.is_number() || *a == Value::UNDEFINED) {
             return None;
+        }
+        // `shift` and `unshift` are `array_method`'s dense arms, written out:
+        // every question it asks of the name before them (a non-Array or
+        // virtual receiver, a frozen, sealed or non-extensible one, a fixed
+        // length, a first-slot hole, a side table, an indexed or replaced
+        // prototype) is declined above. A parser's tag stack is unshifted and
+        // shifted once an element.
+        //
+        // The store was changed through `get_mut`, which drops the array's
+        // mirror entry, and compiled code reads elements, the length and the
+        // prototype's methods of an array through that entry: with it gone
+        // the next `stack[0]` or `stack.unshift` after every shift went to
+        // its slow path to settle it again. The declines above are the
+        // conditions an entry is settled under (`settle_arr_mirror_after_store`),
+        // so it is settled here.
+        if op == 0 && arr_mutate_direct_enabled() {
+            let value = match self.heap.get_mut(idx) {
+                HeapObj::Array(items) if !items.is_empty() => items.remove(0),
+                _ => Value::UNDEFINED,
+            };
+            // Shifting can remove the old last index (and move holes).
+            self.heap.bump_version(idx);
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            self.heap.repair_arr_mirror(idx);
+            return Some(value);
+        }
+        if op == 1 && arr_mutate_direct_enabled() {
+            // Nursery barrier (see `push`).
+            for &a in args {
+                self.heap.write_barrier_val(idx, a);
+            }
+            let len = match self.heap.get_mut(idx) {
+                HeapObj::Array(items) => {
+                    if let [one] = args {
+                        items.insert(0, *one);
+                    } else {
+                        items.splice(0..0, args.iter().copied());
+                    }
+                    items.len()
+                }
+                _ => return None,
+            };
+            self.heap.bump_version(idx);
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            self.heap.repair_arr_mirror(idx);
+            return Some(len_value(len));
         }
         match self.array_method(idx, name, args) {
             Ok(Some(v)) => Some(v),

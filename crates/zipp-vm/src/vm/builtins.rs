@@ -2387,6 +2387,16 @@ impl<'p> Vm<'p> {
                     if let Some(lane) = self.array_cb_lane(idx, own) {
                         return self.array_cb_run(idx, lane, args);
                     }
+                    // `stack.unshift(names[i])`: the dense mutators a plain
+                    // call reaches through `jit_array_mutate`.
+                    #[cfg(not(feature = "meter-only"))]
+                    if let Some(op @ (0 | 1)) = super::helpers_misc::arr_mutate_op(own, argc) {
+                        if super::array_ops::arr_mutate_direct_enabled() {
+                            if let Some(v) = self.array_mutate_fast(recv, op, args) {
+                                return Ok(Some(v));
+                            }
+                        }
+                    }
                     self.array_method(idx, own, args)
                 } else {
                     self.string_method(idx, own, args)
