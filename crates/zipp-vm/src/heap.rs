@@ -8682,12 +8682,14 @@ pub enum AsciiPlanMatch {
 /// Single deterministic step inside [`RegExpAsciiPlan::DetSeq`].
 #[cfg(not(feature = "safe-sandbox"))]
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub enum DetStep {
-    /// Greedy `min..=max` of 128-bit ASCII `lut`.
-    Class { lut: [u64; 2], min: u32, max: u32 },
+    /// Greedy `min..=max` of 128-bit ASCII `lut` (`tbl`: the same class as
+    /// `lut_nibble_tbl` writes it, for the block scan).
+    Class { lut: [u64; 2], tbl: [u8; 16], min: u32, max: u32 },
     /// Optional non-capturing group `(?: sep_lut class{min,max} )?` (`min >= 1`),
     /// taken iff `sep_lut` matches and is followed by `>= min` bytes of `lut`.
-    OptSepClass { sep_lut: [u64; 2], lut: [u64; 2], min: u32, max: u32 },
+    OptSepClass { sep_lut: [u64; 2], lut: [u64; 2], tbl: [u8; 16], min: u32, max: u32 },
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
@@ -8811,6 +8813,22 @@ impl RegExpAsciiPlan {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn has_avx2() -> bool {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static CACHE: AtomicU8 = AtomicU8::new(0);
+        match CACHE.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let on = std::arch::is_x86_feature_detected!("avx2");
+                CACHE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+                on
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "ssse3")]
     unsafe fn find_lut_ssse3(tbl: &[u8; 16], hay: &[u8], start: usize) -> Option<usize> {
         use std::arch::x86_64::*;
@@ -8920,6 +8938,64 @@ impl RegExpAsciiPlan {
         matches!(self, RegExpAsciiPlan::FullClass { min: 0, .. })
     }
 
+    /// [`Self::find_next_checked`] with a `DetSeq` plan's search called from
+    /// the caller's frame: for the caller that runs once per `exec` or
+    /// `test`, where the dispatch over every plan was a call of its own.
+    /// `hay` is ASCII, as for every search of a plan.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub fn find_next_checked_direct(&self, hay: &[u8], pos: usize, sticky: bool) -> AsciiPlanMatch {
+        if let RegExpAsciiPlan::DetSeq {
+            anchor_start,
+            anchor_end,
+            steps,
+            first_lut,
+            first_tbl,
+            single_first,
+        } = self
+        {
+            let len = hay.len();
+            if pos > len {
+                return AsciiPlanMatch::Miss;
+            }
+            if *anchor_start || sticky {
+                let st = if *anchor_start { 0 } else { pos };
+                if (*anchor_start && pos != 0) || st >= len || !Self::lut_has(*first_lut, hay[st]) {
+                    return AsciiPlanMatch::Miss;
+                }
+                return match Self::det_seq_at(steps, hay, st, *anchor_end) {
+                    Some(en) => AsciiPlanMatch::Found(st, en),
+                    None => AsciiPlanMatch::Miss,
+                };
+            }
+            return match Self::det_seq_find(steps, *anchor_end, *first_lut, first_tbl, *single_first, hay, pos) {
+                Some((st, en)) => AsciiPlanMatch::Found(st, en),
+                None => AsciiPlanMatch::Miss,
+            };
+        }
+        // A sticky attempt whose first byte no match of the plan can start
+        // with: a tokenizer tries its rules in turn at one offset, and most
+        // of those tries end here instead of two calls further on.
+        if sticky {
+            let first = match self {
+                RegExpAsciiPlan::CharClass { lut, .. } => Some(*lut),
+                RegExpAsciiPlan::DisjointAlt { union_lut, .. } => Some(*union_lut),
+                RegExpAsciiPlan::EscapedDelim { open, .. } if *open < 128 => {
+                    let mut lut = [0u64; 2];
+                    lut[(*open >> 6) as usize] = 1u64 << (*open & 63);
+                    Some(lut)
+                }
+                _ => None,
+            };
+            if let Some(lut) = first {
+                if pos >= hay.len() || !Self::lut_has(lut, hay[pos]) {
+                    return AsciiPlanMatch::Miss;
+                }
+            }
+        }
+        self.find_next_checked(hay, pos, sticky)
+    }
+
     /// Find the leftmost match at or after `pos` (`sticky`: only at `pos`) on an all-ASCII `hay`.
     #[inline]
     pub fn find_next_checked(&self, hay: &[u8], pos: usize, sticky: bool) -> AsciiPlanMatch {
@@ -9014,22 +9090,29 @@ impl RegExpAsciiPlan {
                     AsciiPlanMatch::Miss
                 }
             }
-            // One attempt at a known offset: `det_seq_at` alone, without
-            // `find_next`'s frame (every plan's arm lives in that function,
-            // and its prologue saves the registers of the widest).
+            // `det_seq_find` alone, without `find_next`'s frame (every
+            // plan's arm lives in that function, and its prologue saves the
+            // registers of the widest).
             RegExpAsciiPlan::DetSeq {
                 anchor_start,
                 anchor_end,
                 steps,
                 first_lut,
-                ..
-            } if *anchor_start || sticky => {
-                let st = if *anchor_start { 0 } else { pos };
-                if (*anchor_start && pos != 0) || st >= len || !Self::lut_has(*first_lut, hay[st]) {
-                    return AsciiPlanMatch::Miss;
+                first_tbl,
+                single_first,
+            } => {
+                if *anchor_start || sticky {
+                    let st = if *anchor_start { 0 } else { pos };
+                    if (*anchor_start && pos != 0) || st >= len || !Self::lut_has(*first_lut, hay[st]) {
+                        return AsciiPlanMatch::Miss;
+                    }
+                    return match Self::det_seq_at(steps, hay, st, *anchor_end) {
+                        Some(en) => AsciiPlanMatch::Found(st, en),
+                        None => AsciiPlanMatch::Miss,
+                    };
                 }
-                match Self::det_seq_at(steps, hay, st, *anchor_end) {
-                    Some(en) => AsciiPlanMatch::Found(st, en),
+                match Self::det_seq_find(steps, *anchor_end, *first_lut, first_tbl, *single_first, hay, pos) {
+                    Some((st, en)) => AsciiPlanMatch::Found(st, en),
                     None => AsciiPlanMatch::Miss,
                 }
             }
@@ -9040,14 +9123,385 @@ impl RegExpAsciiPlan {
         }
     }
 
+    /// Every match a global search of all-ASCII `hay` finds, in order:
+    /// `f(start, end)` for each, the search resuming at `end` (one past
+    /// `start` after an empty match). `false` when the plan declined
+    /// (`AsciiPlanMatch::Fallback`); `f` may have run before that.
+    ///
+    /// The search is [`Self::find_next_checked`] called again and again. A
+    /// `DetSeq` plan gets its loop written out here instead: an identifier
+    /// or a number is a few bytes long, and three calls a match on the way
+    /// to those bytes cost several times what reading them does.
+    #[inline]
+    pub fn for_each_match(&self, hay: &[u8], mut f: impl FnMut(usize, usize)) -> bool {
+        let len = hay.len();
+        if let RegExpAsciiPlan::DetSeq {
+            anchor_start: false,
+            anchor_end,
+            steps,
+            first_lut,
+            first_tbl,
+            single_first,
+        } = self
+        {
+            #[cfg(target_arch = "x86_64")]
+            if Self::has_ssse3() {
+                // SAFETY: SSSE3 checked above.
+                unsafe {
+                    Self::det_seq_each_ssse3(steps, *anchor_end, *first_lut, first_tbl, *single_first, hay, &mut f)
+                };
+                return true;
+            }
+            let mut cur = 0usize;
+            while cur < len {
+                let st = if let Some(b0) = *single_first {
+                    match memchr::memchr(b0, &hay[cur..]) {
+                        Some(rel) => cur + rel,
+                        None => break,
+                    }
+                } else {
+                    match Self::find_first_in_lut(*first_lut, first_tbl, hay, cur) {
+                        Some(st) => st,
+                        None => break,
+                    }
+                };
+                match Self::det_seq_at_inl(steps, hay, st, *anchor_end) {
+                    Some(en) => {
+                        f(st, en);
+                        cur = if en == st { st + 1 } else { en };
+                    }
+                    None => cur = st + 1,
+                }
+            }
+            return true;
+        }
+        let allow_empty = self.can_match_empty();
+        let mut pos = 0usize;
+        while if allow_empty { pos <= len } else { pos < len } {
+            match self.find_next_checked(hay, pos, false) {
+                AsciiPlanMatch::Found(st, en) => {
+                    f(st, en);
+                    pos = if en == st { st + 1 } else { en };
+                }
+                AsciiPlanMatch::Miss => break,
+                AsciiPlanMatch::Fallback => return false,
+            }
+        }
+        true
+    }
+
     /// One attempt of a `DetSeq` plan at `st`: the end of the match.
     #[inline(never)]
     fn det_seq_at(steps: &[DetStep], hay: &[u8], st: usize, anchor_end: bool) -> Option<usize> {
+        Self::det_seq_at_inl(steps, hay, st, anchor_end)
+    }
+
+    /// Where the run of `tbl`'s class that starts at `i` ends, `lim` at most.
+    ///
+    /// Sixteen bytes are classified at once and the run's end is the first
+    /// bit of the mask: a token of any length under sixteen costs the same,
+    /// where a byte loop mispredicts its exit on most tokens.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    #[inline]
+    unsafe fn run_end_ssse3(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], mut i: usize, lim: usize) -> usize {
+        use std::arch::x86_64::*;
+        const BIT_LO: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        let len = hay.len();
+        // SAFETY: every load is of sixteen bytes that end at or before `len`.
+        unsafe {
+            let tbl_v = _mm_loadu_si128(tbl.as_ptr() as *const __m128i);
+            let bit_v = _mm_loadu_si128(BIT_LO.as_ptr() as *const __m128i);
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let zero = _mm_setzero_si128();
+            let ptr = hay.as_ptr();
+            while i < lim && i + 16 <= len {
+                let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                let lo = _mm_and_si128(v, mask_0f);
+                let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+                let hit = _mm_and_si128(_mm_shuffle_epi8(tbl_v, lo), _mm_shuffle_epi8(bit_v, hi));
+                let out = (_mm_movemask_epi8(_mm_cmpeq_epi8(hit, zero)) as u32) & 0xFFFF;
+                if out != 0 {
+                    return (i + out.trailing_zeros() as usize).min(lim);
+                }
+                i += 16;
+            }
+        }
+        while i < lim && Self::lut_has(lut, hay[i]) {
+            i += 1;
+        }
+        i.min(lim)
+    }
+
+    /// The first byte of `tbl`'s class at or after `i`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    #[inline]
+    unsafe fn first_in_class_ssse3(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], mut i: usize) -> Option<usize> {
+        use std::arch::x86_64::*;
+        const BIT_LO: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        let len = hay.len();
+        // SAFETY: every load is of sixteen bytes that end at or before `len`.
+        unsafe {
+            let tbl_v = _mm_loadu_si128(tbl.as_ptr() as *const __m128i);
+            let bit_v = _mm_loadu_si128(BIT_LO.as_ptr() as *const __m128i);
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let zero = _mm_setzero_si128();
+            let ptr = hay.as_ptr();
+            while i + 16 <= len {
+                let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                let lo = _mm_and_si128(v, mask_0f);
+                let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+                let hit = _mm_and_si128(_mm_shuffle_epi8(tbl_v, lo), _mm_shuffle_epi8(bit_v, hi));
+                let m = (!(_mm_movemask_epi8(_mm_cmpeq_epi8(hit, zero)) as u32)) & 0xFFFF;
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+        }
+        while i < len {
+            if Self::lut_has(lut, hay[i]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// [`Self::first_in_class_ssse3`], thirty-two bytes at a time while they
+    /// last: the gap between two numbers in source text is longer than
+    /// sixteen bytes about as often as not, and each extra trip round the
+    /// block loop is a branch the predictor cannot learn.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn first_in_class_avx2(tbl: &[u8; 16], lut: [u64; 2], hay: &[u8], mut i: usize) -> Option<usize> {
+        use std::arch::x86_64::*;
+        const BIT_LO: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+        let len = hay.len();
+        // SAFETY: every load is of thirty-two bytes that end at or before `len`.
+        unsafe {
+            let tbl_v = _mm256_broadcastsi128_si256(_mm_loadu_si128(tbl.as_ptr() as *const __m128i));
+            let bit_v = _mm256_broadcastsi128_si256(_mm_loadu_si128(BIT_LO.as_ptr() as *const __m128i));
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let zero = _mm256_setzero_si256();
+            let ptr = hay.as_ptr();
+            while i + 32 <= len {
+                let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+                let lo = _mm256_and_si256(v, mask_0f);
+                let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
+                let hit = _mm256_and_si256(_mm256_shuffle_epi8(tbl_v, lo), _mm256_shuffle_epi8(bit_v, hi));
+                let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(hit, zero)) as u32);
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 32;
+            }
+            Self::first_in_class_ssse3(tbl, lut, hay, i)
+        }
+    }
+
+    /// [`Self::det_seq_find_ssse3`] with the wider first-byte search.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn det_seq_find_avx2(
+        steps: &[DetStep],
+        anchor_end: bool,
+        first_lut: [u64; 2],
+        first_tbl: &[u8; 16],
+        single_first: Option<u8>,
+        hay: &[u8],
+        pos: usize,
+    ) -> Option<(usize, usize)> {
+        let len = hay.len();
+        let mut cur = pos;
+        while cur < len {
+            let st = if let Some(b0) = single_first {
+                cur + memchr::memchr(b0, &hay[cur..])?
+            } else {
+                // SAFETY: the caller's feature check covers these calls.
+                unsafe { Self::first_in_class_avx2(first_tbl, first_lut, hay, cur)? }
+            };
+            if let Some(en) = unsafe { Self::det_seq_at_ssse3(steps, hay, st, anchor_end) } {
+                return Some((st, en));
+            }
+            cur = st + 1;
+        }
+        None
+    }
+
+    /// [`Self::det_seq_at_inl`] with its runs measured a block at a time.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    #[inline]
+    unsafe fn det_seq_at_ssse3(steps: &[DetStep], hay: &[u8], st: usize, anchor_end: bool) -> Option<usize> {
+        let len = hay.len();
+        let mut i = st;
+        for step in steps.iter() {
+            match step {
+                DetStep::Class { lut, tbl, min, max } => {
+                    let lim = i.saturating_add(*max as usize).min(len);
+                    // SAFETY: the caller's feature check covers this call.
+                    let end = unsafe { Self::run_end_ssse3(tbl, *lut, hay, i, lim) };
+                    if end - i < *min as usize {
+                        return None;
+                    }
+                    i = end;
+                }
+                DetStep::OptSepClass { sep_lut, lut, tbl, min, max } => {
+                    if i < len && Self::lut_has(*sep_lut, hay[i]) {
+                        let min_u = *min as usize;
+                        let after_sep = i + 1;
+                        if after_sep + min_u <= len {
+                            let lim = after_sep.saturating_add(*max as usize).min(len);
+                            // SAFETY: as above.
+                            let j = unsafe { Self::run_end_ssse3(tbl, *lut, hay, after_sep, lim) };
+                            if j - after_sep >= min_u {
+                                i = j;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if anchor_end && i != len {
+            return None;
+        }
+        Some(i)
+    }
+
+    /// [`Self::det_seq_find`] a block at a time.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn det_seq_find_ssse3(
+        steps: &[DetStep],
+        anchor_end: bool,
+        first_lut: [u64; 2],
+        first_tbl: &[u8; 16],
+        single_first: Option<u8>,
+        hay: &[u8],
+        pos: usize,
+    ) -> Option<(usize, usize)> {
+        let len = hay.len();
+        let mut cur = pos;
+        while cur < len {
+            let st = if let Some(b0) = single_first {
+                cur + memchr::memchr(b0, &hay[cur..])?
+            } else {
+                // SAFETY: the caller's feature check covers these calls.
+                unsafe { Self::first_in_class_ssse3(first_tbl, first_lut, hay, cur)? }
+            };
+            if let Some(en) = unsafe { Self::det_seq_at_ssse3(steps, hay, st, anchor_end) } {
+                return Some((st, en));
+            }
+            cur = st + 1;
+        }
+        None
+    }
+
+    /// The `DetSeq` loop of [`Self::for_each_match`] a block at a time.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn det_seq_each_ssse3<F: FnMut(usize, usize)>(
+        steps: &[DetStep],
+        anchor_end: bool,
+        first_lut: [u64; 2],
+        first_tbl: &[u8; 16],
+        single_first: Option<u8>,
+        hay: &[u8],
+        f: &mut F,
+    ) {
+        let len = hay.len();
+        let mut cur = 0usize;
+        while cur < len {
+            let st = if let Some(b0) = single_first {
+                match memchr::memchr(b0, &hay[cur..]) {
+                    Some(rel) => cur + rel,
+                    None => return,
+                }
+            } else {
+                // SAFETY: the caller's feature check covers these calls.
+                match unsafe { Self::first_in_class_ssse3(first_tbl, first_lut, hay, cur) } {
+                    Some(st) => st,
+                    None => return,
+                }
+            };
+            match unsafe { Self::det_seq_at_ssse3(steps, hay, st, anchor_end) } {
+                Some(en) => {
+                    f(st, en);
+                    cur = if en == st { st + 1 } else { en };
+                }
+                None => cur = st + 1,
+            }
+        }
+    }
+
+    /// The leftmost match of an unanchored `DetSeq` plan at or after `pos`:
+    /// the widest block search this machine has, called from the caller's
+    /// frame.
+    #[inline(always)]
+    fn det_seq_find(
+        steps: &[DetStep],
+        anchor_end: bool,
+        first_lut: [u64; 2],
+        first_tbl: &[u8; 16],
+        single_first: Option<u8>,
+        hay: &[u8],
+        pos: usize,
+    ) -> Option<(usize, usize)> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: each call follows its feature check.
+            if Self::has_avx2() {
+                return unsafe {
+                    Self::det_seq_find_avx2(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
+                };
+            }
+            if Self::has_ssse3() {
+                return unsafe {
+                    Self::det_seq_find_ssse3(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
+                };
+            }
+        }
+        Self::det_seq_find_scalar(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
+    }
+
+    /// [`Self::det_seq_find`] a byte at a time.
+    #[inline(never)]
+    fn det_seq_find_scalar(
+        steps: &[DetStep],
+        anchor_end: bool,
+        first_lut: [u64; 2],
+        first_tbl: &[u8; 16],
+        single_first: Option<u8>,
+        hay: &[u8],
+        pos: usize,
+    ) -> Option<(usize, usize)> {
+        let len = hay.len();
+        let mut cur = pos;
+        while cur < len {
+            let st = if let Some(b0) = single_first {
+                cur + memchr::memchr(b0, &hay[cur..])?
+            } else {
+                Self::find_first_in_lut(first_lut, first_tbl, hay, cur)?
+            };
+            if let Some(en) = Self::det_seq_at_inl(steps, hay, st, anchor_end) {
+                return Some((st, en));
+            }
+            cur = st + 1;
+        }
+        None
+    }
+
+    /// [`Self::det_seq_at`] in the caller's frame, for a search loop.
+    #[inline(always)]
+    fn det_seq_at_inl(steps: &[DetStep], hay: &[u8], st: usize, anchor_end: bool) -> Option<usize> {
         let len = hay.len();
         let mut i = st;
         for step in steps.iter() {
             match *step {
-                DetStep::Class { lut, min, max } => {
+                DetStep::Class { lut, min, max, .. } => {
                     let lim = i.saturating_add(max as usize).min(len);
                     let start_i = i;
                     while i < lim && Self::lut_has(lut, hay[i]) {
@@ -9057,7 +9511,7 @@ impl RegExpAsciiPlan {
                         return None;
                     }
                 }
-                DetStep::OptSepClass { sep_lut, lut, min, max } => {
+                DetStep::OptSepClass { sep_lut, lut, min, max, .. } => {
                     if i < len && Self::lut_has(sep_lut, hay[i]) {
                         let min_u = min as usize;
                         let after_sep = i + 1;
@@ -9321,7 +9775,7 @@ impl RegExpAsciiPlan {
                 single_first,
             } => {
                 let try_at = |st: usize| -> Option<(usize, usize)> {
-                    Self::det_seq_at(steps, hay, st, *anchor_end).map(|en| (st, en))
+                    Self::det_seq_at_inl(steps, hay, st, *anchor_end).map(|en| (st, en))
                 };
                 if *anchor_start {
                     if pos != 0 || len == 0 || !Self::lut_has(*first_lut, hay[0]) {
@@ -9335,19 +9789,7 @@ impl RegExpAsciiPlan {
                     }
                     return try_at(pos);
                 }
-                let mut cur = pos;
-                while cur < len {
-                    let st = if let Some(b0) = *single_first {
-                        cur + memchr::memchr(b0, &hay[cur..])?
-                    } else {
-                        Self::find_first_in_lut(*first_lut, first_tbl, hay, cur)?
-                    };
-                    if let Some(m) = try_at(st) {
-                        return Some(m);
-                    }
-                    cur = st + 1;
-                }
-                None
+                Self::det_seq_find(steps, *anchor_end, *first_lut, first_tbl, *single_first, hay, pos)
             }
             RegExpAsciiPlan::EscapedDelim {
                 open,
@@ -9976,7 +10418,7 @@ impl RegExpAsciiPlan {
                 if lut == [0, 0] {
                     return None;
                 }
-                steps.push(DetStep::OptSepClass { sep_lut, lut, min, max });
+                steps.push(DetStep::OptSepClass { sep_lut, lut, tbl: Self::lut_nibble_tbl(lut), min, max });
                 i = qi + 2;
             } else {
                 let (piece, ni) = Self::parse_single_atom(body, i, ci, dot_all, unicode)?;
@@ -9985,7 +10427,7 @@ impl RegExpAsciiPlan {
                 if lut == [0, 0] || max == 0 {
                     return None;
                 }
-                steps.push(DetStep::Class { lut, min, max });
+                steps.push(DetStep::Class { lut, tbl: Self::lut_nibble_tbl(lut), min, max });
                 i = qi;
             }
         }
@@ -10001,7 +10443,7 @@ impl RegExpAsciiPlan {
         let mut follow = [0u64; 2];
         for step in steps.iter().rev() {
             match *step {
-                DetStep::Class { lut, min, max } => {
+                DetStep::Class { lut, min, max, .. } => {
                     if min != max && ((lut[0] & follow[0]) != 0 || (lut[1] & follow[1]) != 0) {
                         return None;
                     }
@@ -10012,7 +10454,7 @@ impl RegExpAsciiPlan {
                         follow[1] |= lut[1];
                     }
                 }
-                DetStep::OptSepClass { sep_lut, lut, min, max } => {
+                DetStep::OptSepClass { sep_lut, lut, min, max, .. } => {
                     if (sep_lut[0] & follow[0]) != 0 || (sep_lut[1] & follow[1]) != 0 {
                         return None;
                     }
@@ -20010,6 +20452,27 @@ impl Heap {
     #[inline]
     pub(crate) fn alloc_str_settled_packed_ascii(&mut self, js: JsStr) -> u32 {
         self.alloc_str_settled(js)
+    }
+
+    /// The live string [`Self::alloc_str_settled_packed_ascii`] would hand
+    /// back for these one to eight ASCII bytes, if its table still holds
+    /// one: the same answer, without building the `JsStr` to ask with.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn packed_ascii_hit(&self, bytes: &[u8]) -> Option<u32> {
+        let len = bytes.len();
+        debug_assert!((1..=8).contains(&len) && bytes.is_ascii());
+        let mut packed = STR_MIRROR_INLINE_BIT;
+        for (k, &b) in bytes.iter().enumerate() {
+            packed |= u64::from(b) << (k * 8);
+        }
+        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+        let idx = self.packed_ascii_slots[slot];
+        let i = idx as usize;
+        (self.upvals_mirror[i] == packed
+            && self.this_mirror[i] == len as u64
+            && self.hot_mirror[i].fid == FID_MIRROR_STR)
+            .then_some(idx)
     }
 
     /// `alloc_str` for an already-built `JsStr` (the WTF-8 creation sites):

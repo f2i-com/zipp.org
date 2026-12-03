@@ -59,11 +59,117 @@ const fn regexp_protocol_intrinsic_index(native_id: u16) -> Option<usize> {
 #[cfg(not(feature = "safe-sandbox"))]
 #[inline]
 fn utf16_len_of_utf8(bytes: &[u8]) -> usize {
+    // A unit for every byte that is not a continuation byte, and one more
+    // for every lead byte of a four-byte sequence (a surrogate pair).
     let mut units = 0usize;
-    for &b in bytes {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut rest = bytes;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Sixteen bytes at a time, each block's two masks subtracted into
+        // byte counters that are summed before they can wrap. The loop
+        // below, left to the compiler, widened every byte to a 64-bit lane
+        // and ran at a third of a nanosecond a byte: a pass over the whole
+        // subject for a global match that needed one offset from it.
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of x86-64; every load is of sixteen bytes
+        // inside `rest`.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let cont_below = _mm_set1_epi8(-0x40);
+            let lead4 = _mm_set1_epi8(0xF0u8 as i8);
+            while rest.len() >= 16 {
+                let blocks = (rest.len() / 16).min(255);
+                let mut cont = zero;
+                let mut four = zero;
+                for k in 0..blocks {
+                    let v = _mm_loadu_si128(rest.as_ptr().add(k * 16) as *const __m128i);
+                    // 0xFF where the byte is 0x80..=0xBF, and where it is
+                    // 0xF0 or above.
+                    cont = _mm_sub_epi8(cont, _mm_cmplt_epi8(v, cont_below));
+                    four = _mm_sub_epi8(four, _mm_cmpeq_epi8(_mm_max_epu8(v, lead4), v));
+                }
+                let sum = |x: __m128i| {
+                    let s = _mm_sad_epu8(x, zero);
+                    (_mm_cvtsi128_si64(s) as u64 + _mm_cvtsi128_si64(_mm_unpackhi_epi64(s, s)) as u64) as usize
+                };
+                units += blocks * 16 - sum(cont) + sum(four);
+                rest = &rest[blocks * 16..];
+            }
+        }
+    }
+    for &b in rest {
         units += ((b as i8) >= -0x40) as usize + (b >= 0xF0) as usize;
     }
     units
+}
+
+/// The strings a global match has already made for this call, by where in
+/// the subject their text lies: a scan's matches repeat (a keyword, a phrase,
+/// a name), and a match equal to an earlier one can be the same string.
+/// Eight entries, one per slot of a hash of the text's length and its ends;
+/// the text itself is compared before an entry is used.
+///
+/// The values are not roots: the memo lives inside one call that holds the
+/// collector's lock. A string handed out a second time is frozen
+/// (`JsStr::freeze_shared`), as every string the engine shares by handle is:
+/// no in-place grower may take it for its own.
+#[cfg(not(feature = "safe-sandbox"))]
+struct MatchSliceMemo {
+    /// `(start, end, string, shared)`; `end == 0` is an empty slot.
+    ent: [(u32, u32, Value, bool); 8],
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl MatchSliceMemo {
+    /// Shorter text than this is not kept: `ascii_slice_value` finds one to
+    /// eight ASCII bytes in the heap's own table, and a string that short
+    /// costs little to make again.
+    const MIN_LEN: usize = 5;
+
+    #[inline(always)]
+    fn new() -> Self {
+        MatchSliceMemo {
+            ent: [(0, 0, Value::UNDEFINED, false); 8],
+        }
+    }
+
+    #[inline(always)]
+    fn slot<T: Copy + Into<u32>>(text: &[T]) -> usize {
+        let first: u32 = text[0].into();
+        let last: u32 = text[text.len() - 1].into();
+        ((text.len() as u32) ^ first.wrapping_mul(7) ^ last.wrapping_mul(31)) as usize & 7
+    }
+
+    /// The string made earlier for text equal to `subject[r]`, and whether
+    /// this is the first time it is handed out again (the caller freezes it).
+    #[inline(always)]
+    fn get<T: Copy + Into<u32> + PartialEq>(
+        &mut self,
+        subject: &[T],
+        r: &std::ops::Range<usize>,
+    ) -> Option<(Value, bool)> {
+        let text = &subject[r.clone()];
+        if text.len() < Self::MIN_LEN {
+            return None;
+        }
+        let e = &mut self.ent[Self::slot(text)];
+        let (ps, pe) = (e.0 as usize, e.1 as usize);
+        if pe - ps == text.len() && subject[ps..pe] == *text {
+            let first = !e.3;
+            e.3 = true;
+            return Some((e.2, first));
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn put<T: Copy + Into<u32>>(&mut self, subject: &[T], r: &std::ops::Range<usize>, v: Value) {
+        let text = &subject[r.clone()];
+        if text.len() >= Self::MIN_LEN && r.end <= u32::MAX as usize {
+            self.ent[Self::slot(text)] = (r.start as u32, r.end as u32, v, false);
+        }
+    }
 }
 
 /// True if valid UTF-8 `bytes` contains either byte `0xA0` (covering U+00A0 and
@@ -75,38 +181,58 @@ fn utf16_len_of_utf8(bytes: &[u8]) -> usize {
 #[inline]
 fn has_non_ascii_es_ws_or_a0(bytes: &[u8]) -> bool {
     let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        while i + 8 <= len {
-            let chunk = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-            if (chunk & 0x8080_8080_8080_8080) != 0 {
-                break;
-            }
-            i += 8;
-        }
-        if i >= len {
-            break;
-        }
-        let b = bytes[i];
-        if b < 0x80 {
-            i += 1;
-            continue;
-        }
-        match b {
-            0xA0 => return true,
-            0xE1 if i + 2 < len && bytes[i + 1] == 0x9A && bytes[i + 2] == 0x80 => return true,
+    // Whether the byte at `i` is 0xA0 or opens one of the sequences.
+    let at = |i: usize| -> bool {
+        match bytes[i] {
+            0xA0 => true,
+            0xE1 => i + 2 < len && bytes[i + 1] == 0x9A && bytes[i + 2] == 0x80,
             0xE2 if i + 2 < len => {
                 let b1 = bytes[i + 1];
                 let b2 = bytes[i + 2];
-                if (b1 == 0x80 && (matches!(b2, 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF)))
-                    || (b1 == 0x81 && b2 == 0x9F)
-                {
-                    return true;
-                }
+                (b1 == 0x80 && (matches!(b2, 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF))) || (b1 == 0x81 && b2 == 0x9F)
             }
-            0xE3 if i + 2 < len && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x80 => return true,
-            0xEF if i + 2 < len && bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF => return true,
-            _ => {}
+            0xE3 => i + 2 < len && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x80,
+            0xEF => i + 2 < len && bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF,
+            _ => false,
+        }
+    };
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Every sequence `at` answers for begins with one of five bytes:
+        // 0xA0, or a lead 0xE1, 0xE2, 0xE3 or 0xEF. Sixteen bytes at a time,
+        // only those positions are looked at. Text in a script that uses
+        // none of the five (Latin with accents, Greek, Cyrillic) is a pass
+        // of compares, where a byte loop stopped at every non-ASCII
+        // character: a walk over the whole subject before each search of it.
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of x86-64; every load is of sixteen bytes
+        // inside `bytes`.
+        unsafe {
+            let a0 = _mm_set1_epi8(0xA0u8 as i8);
+            let ef = _mm_set1_epi8(0xEFu8 as i8);
+            let e1 = _mm_set1_epi8(0xE1u8 as i8);
+            let two = _mm_set1_epi8(2);
+            while i + 16 <= len {
+                let v = _mm_loadu_si128(bytes.as_ptr().add(i) as *const __m128i);
+                // 0xE1..=0xE3: the byte less 0xE1 is at most 2, unsigned.
+                let d = _mm_sub_epi8(v, e1);
+                let e123 = _mm_cmpeq_epi8(_mm_min_epu8(d, two), d);
+                let hit = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, a0), _mm_cmpeq_epi8(v, ef)), e123);
+                let mut m = _mm_movemask_epi8(hit) as u32;
+                while m != 0 {
+                    if at(i + m.trailing_zeros() as usize) {
+                        return true;
+                    }
+                    m &= m - 1;
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < len {
+        if bytes[i] >= 0x80 && at(i) {
+            return true;
         }
         i += 1;
     }
@@ -3069,36 +3195,18 @@ impl<'p> Vm<'p> {
                         let hay = js.as_bytes();
                         if r.regex.capture_count() == 0 {
                             if let Some(plan) = r.core.ascii_plan_cached() {
-                                let mut pos = 0usize;
-                                let mut ok = true;
-                                let allow_empty = plan.can_match_empty();
-                                while if allow_empty {
-                                    pos <= hay.len()
-                                } else {
-                                    pos < hay.len()
-                                } {
-                                    match plan.find_next_checked(hay, pos, false) {
-                                        crate::heap::AsciiPlanMatch::Found(st, en) => {
-                                            if heap_spans.is_empty() && stack_len < stack_spans.len() {
-                                                stack_spans[stack_len] = (st, en);
-                                                stack_len += 1;
-                                            } else {
-                                                if heap_spans.is_empty() {
-                                                    heap_spans.reserve(stack_spans.len() * 2);
-                                                    heap_spans.extend_from_slice(&stack_spans[..stack_len]);
-                                                }
-                                                heap_spans.push((st, en));
-                                            }
-                                            pos = if en == st { st + 1 } else { en };
+                                plan_matched = plan.for_each_match(hay, |st, en| {
+                                    if heap_spans.is_empty() && stack_len < stack_spans.len() {
+                                        stack_spans[stack_len] = (st, en);
+                                        stack_len += 1;
+                                    } else {
+                                        if heap_spans.is_empty() {
+                                            heap_spans.reserve(stack_spans.len() * 2);
+                                            heap_spans.extend_from_slice(&stack_spans[..stack_len]);
                                         }
-                                        crate::heap::AsciiPlanMatch::Miss => break,
-                                        crate::heap::AsciiPlanMatch::Fallback => {
-                                            ok = false;
-                                            break;
-                                        }
+                                        heap_spans.push((st, en));
                                     }
-                                }
-                                plan_matched = ok;
+                                });
                             } else if !r.core.ascii_prefilter_cached().may_match(hay, 0, false) {
                                 prefilter_miss = true;
                             }
@@ -3132,8 +3240,9 @@ impl<'p> Vm<'p> {
                         })?;
                         v
                     };
+                    let mut memo = MatchSliceMemo::new();
                     for &(st, en) in spans {
-                        elems.push(self.ascii_slice_value(s_idx, st..en));
+                        elems.push(self.ascii_slice_value_memo(s_idx, st..en, &mut memo));
                     }
                     self.regexp_record_statics_literal(
                         input,
@@ -3224,8 +3333,9 @@ impl<'p> Vm<'p> {
                     v
                 };
                 if is_ascii {
+                    let mut memo = MatchSliceMemo::new();
                     for &(st, en) in spans {
-                        elems.push(self.ascii_slice_value(s_idx, st..en));
+                        elems.push(self.ascii_slice_value_memo(s_idx, st..en, &mut memo));
                     }
                     self.regexp_record_statics_caps(
                         input,
@@ -3328,8 +3438,13 @@ impl<'p> Vm<'p> {
                     })?;
                     v
                 };
+                let mut memo = MatchSliceMemo::new();
                 for r in ranges {
-                    elems.push(mk(self, r));
+                    elems.push(if is_ascii {
+                        self.ascii_slice_value_memo(s_idx, r, &mut memo)
+                    } else {
+                        self.units_value_memo(&u16s, r, &mut memo)
+                    });
                 }
                 let defer = subj_units <= u32::MAX as usize;
                 self.regexp_record_statics(
@@ -5695,6 +5810,48 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
+    /// [`Self::ascii_slice_value`] for one match of a global match, through
+    /// the call's [`MatchSliceMemo`].
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn ascii_slice_value_memo(&mut self, s_idx: u32, r: std::ops::Range<usize>, memo: &mut MatchSliceMemo) -> Value {
+        // Eight bytes or fewer are the heap table's (`packed_ascii_hit`).
+        if r.end - r.start > 8 {
+            let hit = match self.heap.get(s_idx) {
+                HeapObj::Str(js) => memo.get(js.as_bytes(), &r),
+                _ => None,
+            };
+            if let Some((v, first)) = hit {
+                if first {
+                    self.heap.freeze_shared_str(v.heap_index());
+                }
+                return v;
+            }
+            let v = self.ascii_slice_value(s_idx, r.clone());
+            if let HeapObj::Str(js) = self.heap.get(s_idx) {
+                memo.put(js.as_bytes(), &r, v);
+            }
+            return v;
+        }
+        self.ascii_slice_value(s_idx, r)
+    }
+
+    /// [`Self::units_value`] for one match of a global match, through the
+    /// call's [`MatchSliceMemo`].
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn units_value_memo(&mut self, units: &[u16], r: std::ops::Range<usize>, memo: &mut MatchSliceMemo) -> Value {
+        if let Some((v, first)) = memo.get(units, &r) {
+            if first {
+                self.heap.freeze_shared_str(v.heap_index());
+            }
+            return v;
+        }
+        let v = self.units_value(&units[r.clone()]);
+        memo.put(units, &r, v);
+        v
+    }
+
     pub(crate) fn ascii_slice_value(&mut self, s_idx: u32, r: std::ops::Range<usize>) -> Value {
         // W11 (B124): a slice of a KNOWN-ASCII subject is ascii by
         // construction — `from_ascii` skips `from_wtf8`'s linear rescan
@@ -5737,7 +5894,16 @@ impl<'p> Vm<'p> {
                 } else {
                     None
                 };
-                (whole, intern, js.is_ascii() && ascii_slice_fast(), sl.len())
+                let subject_ascii = js.is_ascii() && ascii_slice_fast();
+                // A short slice the heap already holds a copy of (a scan's
+                // matches repeat: keywords, identifiers, small numbers).
+                #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                if !whole && intern.is_none() && subject_ascii && sl.len() <= 8 && self.jit_enabled {
+                    if let Some(idx) = self.heap.packed_ascii_hit(sl) {
+                        return Value::heap(idx);
+                    }
+                }
+                (whole, intern, subject_ascii, sl.len())
             }
             _ => return Value::heap(crate::heap::INTERN_EMPTY),
         };

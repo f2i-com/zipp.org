@@ -7014,7 +7014,7 @@ fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_b
                         }
                     }
                     crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => {
-                        match plan.find_next_checked(hay, 0, false) {
+                        match plan.find_next_checked_direct(hay, 0, false) {
                             crate::heap::AsciiPlanMatch::Found(st, en) => Some(Some((st, en, len))),
                             crate::heap::AsciiPlanMatch::Miss => Some(None),
                             crate::heap::AsciiPlanMatch::Fallback => None,
@@ -7436,7 +7436,7 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
             };
             at.map(|p| (p, p + lit.utf16_len, true))
         }
-        crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => match plan.find_next_checked(hay, start, sticky) {
+        crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => match plan.find_next_checked_direct(hay, start, sticky) {
             crate::heap::AsciiPlanMatch::Found(st, en) => Some((st, en, true)),
             crate::heap::AsciiPlanMatch::Miss => None,
             crate::heap::AsciiPlanMatch::Fallback => return None,
