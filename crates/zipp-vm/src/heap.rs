@@ -6979,7 +6979,9 @@ impl JsStr {
         marks: std::cell::OnceCell::new(),
     };
 
-    #[cfg(not(feature = "safe-sandbox"))]
+    /// [`Self::BLANK`] by value, for [`Heap::alloc_ascii_piece_settled`],
+    /// the one caller: it exists where that does.
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
     #[inline(always)]
     fn blank() -> JsStr {
         Self::BLANK
