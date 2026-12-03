@@ -93,7 +93,7 @@ pub(super) const STR_MEMO_TO_UPPER: usize = 19;
 pub(super) const STR_MEMO_TO_LOWER: usize = 20;
 
 /// B191 memo indices for the hot string names (see `STR_MEMO_NAMES`).
-fn str_memo_id(name: &str) -> Option<usize> {
+pub(crate) fn str_memo_id(name: &str) -> Option<usize> {
     Some(match name {
         "charCodeAt" => STR_MEMO_CHAR_CODE_AT,
         "charAt" => STR_MEMO_CHAR_AT,
@@ -2581,6 +2581,36 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// `dispatch_builtin_method_inner`'s arm for an Array receiver `idx` that
+    /// has no own property `name` (its caller's check): `array_method`, only
+    /// while `name` is still the boot intrinsic and the receiver inherits
+    /// from %Array.prototype%. `Ok(None)` is the caller's Get and call.
+    pub(crate) fn array_arm_method(
+        &mut self,
+        idx: u32,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, Thrown> {
+        if matches!(name, "slice" | "concat") && !self.array_copy_method_is_intrinsic(idx, name) {
+            return Ok(None);
+        }
+        // B191: as for strings — serve only the boot intrinsic.
+        // B289: and only for a receiver that inherits from
+        // %Array.prototype% — a subclass instance, a replaced or null
+        // [[Prototype]] resolves `name` elsewhere (the own-shadow
+        // half is the caller's, as for the collection proof).
+        if !self.array_method_is_intrinsic(name)
+            || (!self.proto_of.is_empty()
+                && self
+                    .proto_of
+                    .get(&idx)
+                    .is_some_and(|&actual| actual != Value::heap(self.arr_proto)))
+        {
+            return Ok(None);
+        }
+        self.array_method(idx, name, args)
+    }
+
     /// Whether a Get of `name` on the receiver `idx`, once `idx` itself has
     /// nothing of that name, finds the native that is the intrinsic `name`
     /// of receiver kind `kind` (`native::proto_method`) as a data property,
@@ -3329,29 +3359,7 @@ impl<'p> Vm<'p> {
             }
         }
         match self.heap.get(idx) {
-            HeapObj::Array(_)
-                if matches!(name, "slice" | "concat")
-                    && !self.array_copy_method_is_intrinsic(idx, name) =>
-            {
-                Ok(None)
-            }
-            HeapObj::Array(_) => {
-                // B191: as for strings above — serve only the boot intrinsic.
-                // B289: and only for a receiver that inherits from
-                // %Array.prototype% — a subclass instance, a replaced or null
-                // [[Prototype]] resolves `name` elsewhere (the own-shadow
-                // half was excluded above, as the collection proof does).
-                if !self.array_method_is_intrinsic(name)
-                    || (!self.proto_of.is_empty()
-                        && self
-                            .proto_of
-                            .get(&idx)
-                            .is_some_and(|&actual| actual != Value::heap(self.arr_proto)))
-                {
-                    return Ok(None);
-                }
-                self.array_method(idx, name, args)
-            }
+            HeapObj::Array(_) => self.array_arm_method(idx, name, args),
             HeapObj::Str(_) | HeapObj::Cons { .. } => self.string_method(idx, name, args),
             // Only while the method resolves to the intrinsic: an own one, a
             // replaced one on the function's `prototype` object or on

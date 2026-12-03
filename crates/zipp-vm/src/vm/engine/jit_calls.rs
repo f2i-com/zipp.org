@@ -3620,8 +3620,64 @@ impl<'p> Vm<'p> {
                 //    `it.next.bind(it)` without touching `try_builtin_method`).
                 // 2. Class static methods & function own methods (`NodePath.get(...)`).
                 let mut callable_method: Option<(u32, u32, Value)> = None;
+                // A metered run keeps the route it is charged for.
+                #[cfg(feature = "instrument")]
+                let array_direct = !self.jit.metered();
+                #[cfg(not(feature = "instrument"))]
+                let array_direct = true;
                 if recv.is_heap() {
                     match self.heap.get(recv.heap_index()) {
+                        // 0. An Array method on a plain array, at a site that
+                        //    has no lane of its own for it (a body compiled
+                        //    before the receiver's kind was known, a receiver
+                        //    read from a property: `this.stack.indexOf(name)`,
+                        //    `rules.some(f)`, `parts.reduce(f, 0)`). No call
+                        //    cache holds a native, so each such call missed
+                        //    the method cache, asked the megamorphic memo,
+                        //    the iterator and DataView lanes and the whole
+                        //    dispatcher preamble of other receiver kinds
+                        //    before it reached the Array arm: about 100 ns
+                        //    around `stack.indexOf(x)` on six elements. The
+                        //    arm is called here, on its own conditions: no
+                        //    second realm, no own property of the name, the
+                        //    default prototype (a subclass instance takes arm
+                        //    3), and the arm's own proof that the name is
+                        //    still the intrinsic. `Ok(None)` goes on below.
+                        HeapObj::Array(_)
+                            if array_direct
+                                && self.realm_global_objs.is_empty()
+                                && !self.proto_of.has(recv.heap_index())
+                                && crate::vm::builtins::arr_memo_id(key).is_some_and(|m| m != 31) =>
+                        {
+                            let idx = recv.heap_index();
+                            if self.arr_props.is_empty()
+                                || !self.arr_props.get(&idx).is_some_and(|m| m.pos(key).is_some())
+                            {
+                                let called = self.with_argv(base, arg_base, argc, |vm, argv| {
+                                    crate::vm::builtins::builtin_stats_count(vm, recv, key);
+                                    vm.array_arm_method(idx, key, argv)
+                                });
+                                match called {
+                                    Ok(Some(v)) => return v.bits(),
+                                    Ok(None) => {}
+                                    Err(t) => return self.jit_thrown_to_sentinel(t),
+                                }
+                            }
+                        }
+                        // 0b. A String method on a primitive string, likewise
+                        //     (`line.split(sep)`, `text.isWellFormed()`): the
+                        //     interpreter's direct lane, which answers exactly
+                        //     when the dispatcher's string arm would and has
+                        //     done nothing observable when it declines.
+                        HeapObj::Str(_) | HeapObj::Cons { .. }
+                            if array_direct && crate::vm::builtins::str_memo_id(key).is_some() =>
+                        {
+                            match self.interp_string_method_fast(recv.heap_index(), key, base, arg_base, argc) {
+                                Ok(Some(v)) => return v.bits(),
+                                Ok(None) => {}
+                                Err(t) => return self.jit_thrown_to_sentinel(t),
+                            }
+                        }
                         HeapObj::Func(_)
                         | HeapObj::Closure { .. }
                         | HeapObj::Native(_)
