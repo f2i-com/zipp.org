@@ -22,6 +22,83 @@ env_off_switch! {
     fn scan_kernel_enabled() = "ZIPP_NO_SCAN_KERNEL"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_ARRAY_CB_LANE=1`: a callback method of a plain Array is found
+    /// through `Vm::array_method`'s routing and dispatch, as before
+    /// `Vm::array_cb_lane`.
+    fn array_cb_lane_enabled() = "ZIPP_NO_ARRAY_CB_LANE"
+}
+
+/// A callback method `Vm::array_cb_lane` sends straight to its driver.
+#[derive(Clone, Copy)]
+pub(crate) enum CbLane {
+    /// `find` / `findIndex` / `some` / `every`: `Vm::array_scan`.
+    Scan(ScanKind),
+    /// `map` / `filter` / `forEach`: `Vm::array_each`.
+    Each(EachMode),
+}
+
+/// Which predicate search `Vm::array_scan` runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanKind {
+    /// `find`
+    Find,
+    /// `findIndex`
+    Index,
+    /// `some`
+    Any,
+    /// `every`
+    All,
+}
+
+impl ScanKind {
+    /// The search a method name asks for.
+    #[inline]
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "find" => Self::Find,
+            "findIndex" => Self::Index,
+            "some" => Self::Any,
+            "every" => Self::All,
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    fn name(self) -> &'static str {
+        match self {
+            Self::Find => "find",
+            Self::Index => "findIndex",
+            Self::Any => "some",
+            Self::All => "every",
+        }
+    }
+
+    /// The answer that ends the search at element `v` of index `i`, whose
+    /// predicate result was truthy (`t`) or not.
+    #[inline]
+    fn hit(self, t: bool, v: Value, i: usize) -> Option<Value> {
+        match self {
+            Self::Find if t => Some(v),
+            Self::Index if t => Some(Value::int(i as i32)),
+            Self::Any if t => Some(Value::bool(true)),
+            Self::All if !t => Some(Value::bool(false)),
+            _ => None,
+        }
+    }
+
+    /// The answer when no element ended it.
+    #[inline]
+    fn rest(self) -> Value {
+        match self {
+            Self::Find => Value::UNDEFINED,
+            Self::Index => Value::int(-1),
+            Self::Any => Value::bool(false),
+            Self::All => Value::bool(true),
+        }
+    }
+}
+
 /// Arrays nested in one join in the ordinary engine. The hardened profile
 /// allows 4 by default and lets the host move it
 /// (`SandboxCaps::array_stringify_depth`).
@@ -3182,6 +3259,224 @@ impl<'p> Vm<'p> {
         Ok(Some(Value::heap(idx)))
     }
 
+    /// `find` / `findIndex` / `some` / `every` (`kind`) of Array `idx`, once
+    /// `array_method`'s routing (or `array_cb_lane`'s) found its elements
+    /// readable where they are. It holds the collector's lock itself, as
+    /// `array_each` does, and each predicate call releases it.
+    #[inline(never)]
+    pub(crate) fn array_scan(&mut self, idx: u32, kind: ScanKind, args: &[Value]) -> Result<Option<Value>, Thrown> {
+        let _gc = self.gc_lock_guard();
+        let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+        // IsCallable(callback) is checked before any iteration, so an empty
+        // array with a non-callable predicate still throws (spec step 3/4).
+        if !self.is_callable(cb) {
+            return Err(Thrown::join3("TypeError: ", kind.name(), " predicate is not a function"));
+        }
+        let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        let receiver = Value::heap(idx);
+        // `len` is captured once; each element is read LIVE (a callback may
+        // mutate it or shorten the array). For an index now past the live
+        // length: `find`/`findIndex` still visit it with `undefined` (they do
+        // not HasProperty-skip), while `some`/`every` skip it.
+        let len = match self.heap.get(idx) {
+            HeapObj::Array(items) => items.len(),
+            _ => 0,
+        };
+        // Pure-Rust fast lane for intrinsic `Boolean` predicates
+        // (e.g. `arr.find(Boolean)`, `arr.some(Boolean)`): `Boolean`
+        // ignores `thisArg`, never allocates, and cannot mutate `arr`.
+        if self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
+            && (matches!(kind, ScanKind::Any | ScanKind::All)
+                || (!self.arr_props.contains_key(&idx)
+                    && !self.array_js_len.contains_key(&idx)
+                    && !self.proto_of.contains_key(&idx)
+                    && !(self.array_proto_has_index && self.array_has_holes(idx))))
+        {
+            let mut hit: Option<Value> = None;
+            if let HeapObj::Array(items) = self.heap.get(idx) {
+                let n = len.min(items.len());
+                for (i, &v) in items[..n].iter().enumerate() {
+                    if v.is_hole() {
+                        continue;
+                    }
+                    let t = self.truthy(v);
+                    hit = kind.hit(t, v, i);
+                    if hit.is_some() {
+                        break;
+                    }
+                }
+            }
+            return Ok(Some(hit.unwrap_or_else(|| kind.rest())));
+        }
+        // A kernel-eligible predicate (`compile_scan_kernel`) over a
+        // dense Array with no index overlay runs the leading elements
+        // natively; the loop below goes on where it stopped short
+        // (a hole, a non-number, a non-Bool result).
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let start = match self.scan_kernel_run(kind.name(), idx, cb, this_arg, len) {
+            ScanRun::Answer(v) => return Ok(Some(v)),
+            ScanRun::From(i) => i,
+        };
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let start = if start < len && len <= i32::MAX as usize {
+            if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                let this_bits = this_arg.bits();
+                let recv_bits = receiver.bits();
+                let mut i = start;
+                while i < len {
+                    if self.heap.gc_requested {
+                        break;
+                    }
+                    let v = match self.heap.get(idx) {
+                        HeapObj::Array(items) => match items.get(i) {
+                            Some(&elem) if !elem.is_hole() => elem,
+                            _ => break,
+                        },
+                        _ => break,
+                    };
+                    let r_bits = bridge(
+                        d3_entry,
+                        vm_ptr,
+                        this_bits,
+                        cb_idx,
+                        v.bits(),
+                        Value::int(i as i32).bits(),
+                        recv_bits,
+                    );
+                    if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                        break;
+                    }
+                    let t = self.truthy(Value::from_bits(r_bits));
+                    if let Some(answer) = kind.hit(t, v, i) {
+                        return Ok(Some(answer));
+                    }
+                    i += 1;
+                }
+                if i == len {
+                    return Ok(Some(kind.rest()));
+                }
+                i
+            } else {
+                start
+            }
+        } else {
+            start
+        };
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        let start = 0usize;
+        // Nothing is left to ask the predicate about (an empty array,
+        // or the kernel ran to the end): no window is opened for it.
+        if start >= len {
+            return Ok(Some(kind.rest()));
+        }
+        // A compiled predicate runs over one reused window, as the
+        // all-elements driver's callback does; every exit releases it.
+        let (native, win) = self.open_cb_window(cb, this_arg);
+        let mut found: Result<Option<Value>, Thrown> = Ok(None);
+        // Each predicate call runs with this method's lock released
+        // (`Vm::gc_unlock`): the predicate, its `this`, the receiver
+        // and the element it is asked about (`find` answers with it)
+        // are rooted across it.
+        let callback_roots = self.host_result_roots.len();
+        if let Err(e) = self.reserve_host_roots(4) {
+            found = Err(e);
+        } else {
+            for held in [cb, this_arg, receiver] {
+                self.push_host_root(held);
+            }
+        }
+        let element_root = self.host_result_roots.len();
+        for i in start..len {
+            if found.is_err() {
+                break;
+            }
+            let v = match self.array_dense_or_proto_get(idx, i) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    if matches!(kind, ScanKind::Any | ScanKind::All) {
+                        continue;
+                    }
+                    Value::UNDEFINED
+                }
+                Err(e) => {
+                    found = Err(e);
+                    break;
+                }
+            };
+            let args = [v, Value::int(i as i32), receiver];
+            self.host_result_roots.truncate(element_root);
+            self.push_host_root(v);
+            let called = {
+                let _open = self.gc_unlock(1);
+                self.run_cb_elem(&native, win, cb, &args, this_arg)
+            };
+            let r = match called {
+                Ok(r) => r,
+                Err(e) => {
+                    found = Err(e);
+                    break;
+                }
+            };
+            let t = self.truthy(r);
+            let hit = kind.hit(t, v, i);
+            if hit.is_some() {
+                found = Ok(hit);
+                break;
+            }
+        }
+        self.regs.truncate(win);
+        self.host_result_roots.truncate(callback_roots);
+        Ok(Some(found?.unwrap_or_else(|| kind.rest())))
+    }
+
+    /// The driver of a callback method of a plain Array, for a caller that
+    /// goes straight to it (`array_cb_run`). `name` is the intrinsic of that
+    /// name (the caller's proof), and the receiver is one `array_method`
+    /// would send to that driver after all its routing: an Array with no side
+    /// table, no virtual length and no hole. `None`: not one of those, and
+    /// `array_method` answers.
+    ///
+    /// `array_method` asks a dozen routing questions of the name before its
+    /// arms, and hands its result back through one more frame; the answer
+    /// is three words written in memory, read again wide by each frame that
+    /// passes it on, which waits for the narrower writes to land. A `some`
+    /// over an empty class list spent 47 ns there and in the window it opened
+    /// for a predicate it never called.
+    #[inline]
+    pub(crate) fn array_cb_lane(&self, idx: u32, name: &str) -> Option<CbLane> {
+        let lane = match name {
+            "map" => CbLane::Each(EachMode::Map),
+            "filter" => CbLane::Each(EachMode::Filter),
+            "forEach" => CbLane::Each(EachMode::ForEach),
+            _ => CbLane::Scan(ScanKind::of(name)?),
+        };
+        if !array_cb_lane_enabled()
+            || !matches!(self.heap.get(idx), HeapObj::Array(_))
+            || self.arr_props.contains_key(&idx)
+            || self.array_is_virtual(idx)
+            || self.array_has_holes(idx)
+        {
+            return None;
+        }
+        Some(lane)
+    }
+
+    /// `array_cb_lane`'s driver, called last by the function that asked: its
+    /// result is written where that function's caller reads it.
+    #[inline(always)]
+    pub(crate) fn array_cb_run(&mut self, idx: u32, lane: CbLane, args: &[Value]) -> Result<Option<Value>, Thrown> {
+        match lane {
+            CbLane::Scan(kind) => self.array_scan(idx, kind, args),
+            CbLane::Each(mode) => self.array_each(
+                idx,
+                args.first().copied().unwrap_or(Value::UNDEFINED),
+                mode,
+                args.get(1).copied().unwrap_or(Value::UNDEFINED),
+            ),
+        }
+    }
+
     pub(crate) fn array_method(
         &mut self,
         idx: u32,
@@ -4536,209 +4831,10 @@ impl<'p> Vm<'p> {
             // they use call_value directly (the all-elements array_each driver
             // doesn't fit); the callback receives (element, index).
             "find" | "findIndex" | "some" | "every" => {
-                let cb = arg0;
-                // IsCallable(callback) is checked before any iteration, so an empty
-                // array with a non-callable predicate still throws (spec step 3/4).
-                if !self.is_callable(cb) {
-                    return Err(Thrown::join3("TypeError: ", &*name, " predicate is not a function"));
-                }
-                let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                let receiver = Value::heap(idx);
-                // `len` is captured once; each element is read LIVE (a callback may
-                // mutate it or shorten the array). For an index now past the live
-                // length: `find`/`findIndex` still visit it with `undefined` (they do
-                // not HasProperty-skip), while `some`/`every` skip it.
-                let len = match self.heap.get(idx) {
-                    HeapObj::Array(items) => items.len(),
-                    _ => 0,
-                };
-                // Pure-Rust fast lane for intrinsic `Boolean` predicates
-                // (e.g. `arr.find(Boolean)`, `arr.some(Boolean)`): `Boolean`
-                // ignores `thisArg`, never allocates, and cannot mutate `arr`.
-                if self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
-                    && (matches!(name, "some" | "every")
-                        || (!self.arr_props.contains_key(&idx)
-                            && !self.array_js_len.contains_key(&idx)
-                            && !self.proto_of.contains_key(&idx)
-                            && !(self.array_proto_has_index && self.array_has_holes(idx))))
-                {
-                    let mut hit: Option<Value> = None;
-                    if let HeapObj::Array(items) = self.heap.get(idx) {
-                        let n = len.min(items.len());
-                        for (i, &v) in items[..n].iter().enumerate() {
-                            if v.is_hole() {
-                                continue;
-                            }
-                            let t = self.truthy(v);
-                            match name {
-                                "find" if t => {
-                                    hit = Some(v);
-                                    break;
-                                }
-                                "findIndex" if t => {
-                                    hit = Some(Value::int(i as i32));
-                                    break;
-                                }
-                                "some" if t => {
-                                    hit = Some(Value::bool(true));
-                                    break;
-                                }
-                                "every" if !t => {
-                                    hit = Some(Value::bool(false));
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    return Ok(Some(match hit {
-                        Some(v) => v,
-                        None => match name {
-                            "find" => Value::UNDEFINED,
-                            "findIndex" => Value::int(-1),
-                            "some" => Value::bool(false),
-                            _ => Value::bool(true),
-                        },
-                    }));
-                }
-                // A kernel-eligible predicate (`compile_scan_kernel`) over a
-                // dense Array with no index overlay runs the leading elements
-                // natively; the loop below goes on where it stopped short
-                // (a hole, a non-number, a non-Bool result).
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                let start = match self.scan_kernel_run(name, idx, cb, this_arg, len) {
-                    ScanRun::Answer(v) => return Ok(Some(v)),
-                    ScanRun::From(i) => i,
-                };
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                let start = if start < len && len <= i32::MAX as usize {
-                    if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
-                        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
-                        let this_bits = this_arg.bits();
-                        let recv_bits = receiver.bits();
-                        let mut i = start;
-                        while i < len {
-                            if self.heap.gc_requested {
-                                break;
-                            }
-                            let v = match self.heap.get(idx) {
-                                HeapObj::Array(items) => match items.get(i) {
-                                    Some(&elem) if !elem.is_hole() => elem,
-                                    _ => break,
-                                },
-                                _ => break,
-                            };
-                            let r_bits = bridge(
-                                d3_entry,
-                                vm_ptr,
-                                this_bits,
-                                cb_idx,
-                                v.bits(),
-                                Value::int(i as i32).bits(),
-                                recv_bits,
-                            );
-                            if r_bits == crate::codegen::SELF_CALL_DEOPT {
-                                break;
-                            }
-                            let t = self.truthy(Value::from_bits(r_bits));
-                            match name {
-                                "find" if t => return Ok(Some(v)),
-                                "findIndex" if t => return Ok(Some(Value::int(i as i32))),
-                                "some" if t => return Ok(Some(Value::bool(true))),
-                                "every" if !t => return Ok(Some(Value::bool(false))),
-                                _ => {}
-                            }
-                            i += 1;
-                        }
-                        if i == len {
-                            return Ok(Some(match name {
-                                "find" => Value::UNDEFINED,
-                                "findIndex" => Value::int(-1),
-                                "some" => Value::bool(false),
-                                _ => Value::bool(true),
-                            }));
-                        }
-                        i
-                    } else {
-                        start
-                    }
-                } else {
-                    start
-                };
-                #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-                let start = 0usize;
-                // A compiled predicate runs over one reused window, as the
-                // all-elements driver's callback does; every exit releases it.
-                let (native, win) = self.open_cb_window(cb, this_arg);
-                let mut found: Result<Option<Value>, Thrown> = Ok(None);
-                // Each predicate call runs with this method's lock released
-                // (`Vm::gc_unlock`): the predicate, its `this`, the receiver
-                // and the element it is asked about (`find` answers with it)
-                // are rooted across it.
-                let callback_roots = self.host_result_roots.len();
-                if let Err(e) = self.reserve_host_roots(4) {
-                    found = Err(e);
-                } else {
-                    for held in [cb, this_arg, receiver] {
-                        self.push_host_root(held);
-                    }
-                }
-                let element_root = self.host_result_roots.len();
-                for i in start..len {
-                    if found.is_err() {
-                        break;
-                    }
-                    let v = match self.array_dense_or_proto_get(idx, i) {
-                        Ok(Some(v)) => v,
-                        Ok(None) => {
-                            if name == "some" || name == "every" {
-                                continue;
-                            }
-                            Value::UNDEFINED
-                        }
-                        Err(e) => {
-                            found = Err(e);
-                            break;
-                        }
-                    };
-                    let args = [v, Value::int(i as i32), receiver];
-                    self.host_result_roots.truncate(element_root);
-                    self.push_host_root(v);
-                    let called = {
-                        let _open = self.gc_unlock(1);
-                        self.run_cb_elem(&native, win, cb, &args, this_arg)
-                    };
-                    let r = match called {
-                        Ok(r) => r,
-                        Err(e) => {
-                            found = Err(e);
-                            break;
-                        }
-                    };
-                    let t = self.truthy(r);
-                    let hit = match name {
-                        "find" if t => Some(v),
-                        "findIndex" if t => Some(Value::int(i as i32)),
-                        "some" if t => Some(Value::bool(true)),
-                        "every" if !t => Some(Value::bool(false)),
-                        _ => None,
-                    };
-                    if hit.is_some() {
-                        found = Ok(hit);
-                        break;
-                    }
-                }
-                self.regs.truncate(win);
-                self.host_result_roots.truncate(callback_roots);
-                Ok(Some(match found? {
-                    Some(v) => v,
-                    None => match name {
-                        "find" => Value::UNDEFINED,
-                        "findIndex" => Value::int(-1),
-                        "some" => Value::bool(false),
-                        _ => Value::bool(true), // every: all matched (or empty)
-                    },
-                }))
+                // The driver holds its own lock, released around each callback.
+                drop(gc);
+                let kind = ScanKind::of(name).expect("a predicate search");
+                self.array_scan(idx, kind, args)
             }
             "reduce" => {
                 let cb = arg0;

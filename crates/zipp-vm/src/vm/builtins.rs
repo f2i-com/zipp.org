@@ -2384,6 +2384,9 @@ impl<'p> Vm<'p> {
                     &heapbuf
                 };
                 return if is_arr {
+                    if let Some(lane) = self.array_cb_lane(idx, own) {
+                        return self.array_cb_run(idx, lane, args);
+                    }
                     self.array_method(idx, own, args)
                 } else {
                     self.string_method(idx, own, args)
@@ -2607,6 +2610,9 @@ impl<'p> Vm<'p> {
                     .is_some_and(|&actual| actual != Value::heap(self.arr_proto)))
         {
             return Ok(None);
+        }
+        if let Some(lane) = self.array_cb_lane(idx, name) {
+            return self.array_cb_run(idx, lane, args);
         }
         self.array_method(idx, name, args)
     }
