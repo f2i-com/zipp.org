@@ -2581,6 +2581,38 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Whether a Get of `name` on the receiver `idx`, once `idx` itself has
+    /// nothing of that name, finds the native that is the intrinsic `name`
+    /// of receiver kind `kind` (`native::proto_method`) as a data property,
+    /// with nothing run: from the [[Prototype]] recorded for `idx`, else
+    /// from `default`, along a chain of ordinary objects
+    /// (`Vm::chain_cached`). A subclass's own method of that name, a replaced
+    /// or deleted intrinsic, an accessor, a `null` [[Prototype]] and a chain
+    /// the cache does not read all answer `false`, which leaves the call to
+    /// the ordinary Get and call.
+    ///
+    /// Three receiver kinds were dispatched on the method's name alone:
+    /// `class Stamp extends Date { getTime() { … } }` ran the intrinsic
+    /// `getTime`, as did a Date after `Date.prototype.getTime = f` in a
+    /// script's top-level code, a number after `Number.prototype.toFixed = f`
+    /// and a `new String(…)` or `new Number(…)` of a subclass that overrides
+    /// the method.
+    pub(crate) fn kind_method_is_intrinsic(&self, idx: Option<u32>, default: u32, name: &str, kind: u8) -> bool {
+        let first = match idx.and_then(|i| self.proto_of.get_copied(i)) {
+            Some(p) if p.is_heap() => p.heap_index(),
+            Some(_) => return false,
+            None => default,
+        };
+        match self.chain_cached(first, name) {
+            Some(crate::vm::props::ChainHit::Data(f)) if f.is_heap() => {
+                matches!(self.heap.get(f.heap_index()),
+                    HeapObj::Native(id) if native::proto_method(*id)
+                        .is_some_and(|(method, actual_kind, _)| method == name && actual_kind == kind))
+            }
+            _ => false,
+        }
+    }
+
     /// [`Vm::collection_method_is_intrinsic`]'s question for a Map or Set
     /// whose [[Prototype]] is not its kind's default (an instance of a class
     /// that extends it): whether `recv.name` finds, with nothing run, a
@@ -2973,8 +3005,15 @@ impl<'p> Vm<'p> {
         {
             return Ok(None);
         }
-        // Number receivers (Int or double) support a small method set.
+        // Number receivers (Int or double) support a small method set, each
+        // only while the name is still the intrinsic on %Number.prototype%
+        // (`kind_method_is_intrinsic`). With a second realm the prototype a
+        // number reads is the running realm's: as before.
+        let one_realm = self.active_realm.is_none() && self.realm_global_objs.is_empty();
         if recv.is_number() {
+            if one_realm && !self.kind_method_is_intrinsic(None, self.num_proto, name, 2) {
+                return Ok(None);
+            }
             return self.number_method(recv, name, args);
         }
         if !recv.is_heap() {
@@ -3148,6 +3187,20 @@ impl<'p> Vm<'p> {
         // must precede the generic Object.prototype valueOf/toString below.
         if let HeapObj::Boxed { kind, value } = self.heap.get(idx) {
             let (k, v) = (*kind, *value);
+            // A wrapped string or number takes its primitive's method only
+            // while the wrapper's own chain still reaches that intrinsic: a
+            // subclass (`class Money extends Number { toFixed() { … } }`) or
+            // a replaced prototype method is the caller's Get and call.
+            if one_realm {
+                let (default, method_kind) = match k {
+                    0 => (self.str_proto, 1u8),
+                    1 => (self.num_proto, 2),
+                    _ => (0, 0),
+                };
+                if default != 0 && !self.kind_method_is_intrinsic(Some(idx), default, name, method_kind) {
+                    return Ok(None);
+                }
+            }
             // The new direct lane deliberately accepts primitive Str/Cons
             // receivers only.  Keep boxed strings on generic property
             // resolution for these two names as well: an own shadow, a custom
@@ -3399,7 +3452,14 @@ impl<'p> Vm<'p> {
                     Ok(None)
                 }
             }
-            HeapObj::Date(_) => self.date_method(idx, name, args),
+            // Only while the name is still the intrinsic on the Date's own
+            // chain (`kind_method_is_intrinsic`).
+            HeapObj::Date(_) => {
+                if one_realm && !self.kind_method_is_intrinsic(Some(idx), self.date_proto, name, 6) {
+                    return Ok(None);
+                }
+                self.date_method(idx, name, args)
+            }
             // Receiver-kind dispatch must not hide an own/prototype override:
             // a subclass's `indexOf` (Node's Buffer has one) is the method.
             HeapObj::TypedArray { .. } if self.ta_method_is_intrinsic(idx, name) => {
