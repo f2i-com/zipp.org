@@ -10408,6 +10408,11 @@ impl Em<'_> {
                     self.restore_vol();
                     self.write_state_full(s);
                     self.call_written(crate::vm::jit_set_prop_slow as *const () as u64, ip, packed, 0);
+                    // The store op is not one of `Op::calls()`: a value that
+                    // lives across it may sit in r8/r9/xmm4/xmm5, which the
+                    // general store (a setter, any user code) does not keep.
+                    // The slot `save_vol` filled above still holds them.
+                    self.restore_vol();
                     dynasm!(self.ops
                         ; jmp => done
                         ; => mega_ok
@@ -10423,8 +10428,10 @@ impl Em<'_> {
                     }
                     dynasm!(self.ops ; jmp => done);
                 } else {
+                    self.save_vol();
                     self.write_state_full(s);
                     self.call_written(crate::vm::jit_set_prop_slow as *const () as u64, ip, packed, 0);
+                    self.restore_vol();
                     dynasm!(self.ops ; jmp => done);
                 }
             }
