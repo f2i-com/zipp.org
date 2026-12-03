@@ -71,7 +71,7 @@ def dump_mappings(toolchain):
 
 def property_ranges(name):
     text = open(UNICODE_TABLES, encoding='utf-8').read()
-    m = re.search(r'const %s: PackedIntervals = packed_intervals!\[(.*?)\];' % name, text, re.S)
+    m = re.search(r'(?:const|static) %s: PackedIntervals = packed_intervals!\[(.*?)\];' % name, text, re.S)
     assert m, name
     ivs = [(int(a), int(b)) for a, b in re.findall(r'Interval::new\((\d+), (\d+)\)', m.group(1))]
     assert ivs == sorted(ivs)
@@ -244,6 +244,11 @@ def main():
 
     out = [BEGIN, '// Default case mappings of Rust %s (Unicode %s), and the `Cased` and' % (a.toolchain.lstrip('+'), version),
            '// `Case_Ignorable` properties of the regex crate\'s tables (see the generator).',
+           '/// The Unicode version of the mappings below: that of the standard library they',
+           '/// were read from. The tests hold them to the standard library of a toolchain',
+           '/// that still carries it.',
+           '#[cfg(test)]',
+           'const CASE_TABLES_UNICODE: (u8, u8, u8) = (%s);' % ', '.join(version.split('.')),
            '#[rustfmt::skip]',
            'static CASE_LOWER: [(u32, i32); %d] = [' % len(lower),
            fmt_list(['(0x%X, %d),' % e for e in lower], 6), '];',
