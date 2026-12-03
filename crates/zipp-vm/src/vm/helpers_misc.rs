@@ -4144,6 +4144,81 @@ fn jit_default_array_proto_index(vm: &Vm<'_>, i: usize) -> Option<Value> {
 }
 
 env_off_switch! {
+    /// Same-binary switch: `ZIPP_NO_CLASS_SET_MEMO=1` makes a compiled store
+    /// of a name the receiver's class declares run the miss helper's whole
+    /// walk before the general path, as before the memo.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn class_set_memo_enabled() = "ZIPP_NO_CLASS_SET_MEMO"
+}
+
+/// Ways of `Vm::class_set_memo`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const CLASS_SET_MEMO_SLOTS: usize = 512;
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+fn class_set_memo_slot(shape: u32, class: u32, key_id: u32) -> usize {
+    let h = shape.wrapping_mul(0x9E37_79B1) ^ class.wrapping_mul(0x85EB_CA77) ^ key_id.wrapping_mul(0xC2B2_AE35);
+    (h.wrapping_mul(0x27D4_EB2F) >> 21) as usize & (CLASS_SET_MEMO_SLOTS - 1)
+}
+
+/// Whether `obj.key = v` on the class instance `idx` is known to be a store
+/// its class chain answers: `el.className = v` where a class up the chain
+/// declares `set className`, `attr.value = v`, an instance field that shadows
+/// a method. Such a store is `set_prop`'s (it runs the setter, or adds the
+/// shadowing property), and the miss helper found that out last, after the
+/// site's add way, two shape memos, the own-key lookup and a walk of every
+/// class level's member table (`class_add_proof`, a fifth of a trivial
+/// setter's call and more for a class five levels deep).
+///
+/// The memo holds what that walk concluded, for an instance of this shape
+/// (so: these own keys, `key` not among them) and this class, stamped with
+/// the class's version and the epoch every change to a class prototype
+/// advances. It is a hint in the safe direction: a hit only returns
+/// `PROP_VIA_IC` sooner, which is always a correct answer for a store.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn class_set_memo_hit(vm: &Vm, idx: u32, key_id: u32) -> bool {
+    if vm.class_set_memo.is_empty() || key_id == 0 {
+        return false;
+    }
+    let HeapObj::Object(m) = vm.heap.get(idx) else {
+        return false;
+    };
+    let Some(class) = m.class else {
+        return false;
+    };
+    let shape = m.shape();
+    if shape == crate::shape::DICT || m.class_proto {
+        return false;
+    }
+    let e = vm.class_set_memo[class_set_memo_slot(shape, class, key_id)];
+    e[0] == shape
+        && e[1] == class
+        && e[2] == key_id
+        && e[3] == vm.heap.version_of(class)
+        && e[4] == vm.class_proto_epoch
+}
+
+/// Record for [`class_set_memo_hit`] that the class chain of `class`
+/// declares the key of id `key_id`, for instances of `shape`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cold]
+#[inline(never)]
+fn class_set_memo_put(vm: &mut Vm, shape: u32, class: u32, key_id: u32) {
+    if key_id == 0 || shape == crate::shape::DICT {
+        return;
+    }
+    if vm.class_set_memo.is_empty() {
+        vm.class_set_memo = vec![[0u32; 5]; CLASS_SET_MEMO_SLOTS];
+    }
+    let class_ver = vm.heap.version_of(class);
+    let epoch = vm.class_proto_epoch;
+    vm.class_set_memo[class_set_memo_slot(shape, class, key_id)] = [shape, class, key_id, class_ver, epoch];
+}
+
+env_off_switch! {
     /// Same-binary switch: `ZIPP_NO_JIT_STRKEY_LANE=1` makes compiled `o[k]`
     /// with a string key leave the region again on an own miss, on a key that is
     /// new, and on a key that is still a rope.
@@ -14988,6 +15063,15 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
     if jit_add_way_hit(vm, site_idx, func_id, name_idx, idx, val_bits) {
         return 0;
     }
+    // A store the receiver's class chain is known to answer (a setter, a
+    // method the instance shadows): `set_prop`'s, with nothing more asked
+    // here. After the add way, so a constructor's adds are not asked this.
+    if class_set_memo_enabled() && !vm.class_set_memo.is_empty() {
+        let key_id = vm.prop_key_id(func_id, name_idx);
+        if class_set_memo_hit(vm, idx, key_id) {
+            return crate::codegen::PROP_VIA_IC;
+        }
+    }
     // Keys with exotic write interception (the inherited `__proto__` setter,
     // restricted names, private names, canonical-index-ish keys) and exotic
     // receivers: the same exclusions as the interpreter's SetProp IC.
@@ -15145,6 +15229,31 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
         ..AddWay::default()
     };
     let mut add_way_ok = idx != vm.obj_proto;
+    // A class instance with no own `key` whose class chain declares it: the
+    // walk below ends in `PROP_VIA_IC` (`class_add_proof` declines a declared
+    // member). Remembered, so the next such store asks nothing first.
+    if class_set_memo_enabled() {
+        let declared = match vm.heap.get(idx) {
+            HeapObj::Object(map) if !map.class_proto && map.shape() != crate::shape::DICT => match map.class {
+                Some(class)
+                    if crate::vm::ic::own_pos_in(&vm.own_slot_cache, map, key).is_none()
+                        && matches!(
+                            vm.class_member_lookup(idx, class, key),
+                            crate::vm::props::ClassLookup::Method(_)
+                                | crate::vm::props::ClassLookup::Accessor { .. }
+                        ) =>
+                {
+                    Some((map.shape(), class))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((shape, class)) = declared {
+            class_set_memo_put(vm, shape, class, key_id);
+            return crate::codegen::PROP_VIA_IC;
+        }
+    }
     // Pre-checks against a shared borrow (the write below re-borrows mutably).
     let own = match vm.heap.get(idx) {
         // A class's prototype object: every write must reach `set_prop`, which

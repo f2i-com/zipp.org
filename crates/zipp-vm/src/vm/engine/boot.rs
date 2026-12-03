@@ -526,6 +526,8 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             opt_harvest_budget_raw: 0,
             sym_add_memo: Vec::new(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            class_set_memo: Vec::new(),
             keyed_literals: None,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             sym_add_memo_raw: 0,

@@ -3189,6 +3189,13 @@ pub struct Vm<'p> {
     /// Direct-mapped Symbol-keyed class-instance property-append memo for
     /// `jit_set_index` and interpreter `set_index` (`this[NEXT] = ...` in LinkeDOM).
     sym_add_memo: Vec<SymAddMemoEntry>,
+    /// `(shape, class, key id, class version, class epoch)` of a class
+    /// instance's named store that its class chain answers (a setter, a
+    /// method to shadow): `helpers_misc::class_set_memo_hit`. Empty until
+    /// the first such store. A hint: a hit only sends the store to the
+    /// general path sooner.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    class_set_memo: Vec<[u32; 5]>,
     /// The shapes the keys of `FinalizeObjectKeyed` sites made
     /// (`helpers_misc::KeyedLiterals`); none until the first such literal.
     /// Pure memo: every hit compares the keys it is given with the shape's
