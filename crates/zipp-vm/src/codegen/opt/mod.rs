@@ -125,6 +125,9 @@ pub(crate) struct OptCallees<'a> {
     /// has made, each with the address of a plan kept for the VM's life
     /// (`ip -> [(shape, plan)]`, `Vm::keyed_literal_plans`).
     pub(crate) keyed_lits: FxHashMap<usize, Vec<(u32, u64)>>,
+    /// The `const_globals` that are symbols (`Value bits`): the keys a
+    /// fused run of appends may name (`Op::AddRun`).
+    pub(crate) const_syms: rustc_hash::FxHashSet<u64>,
 }
 
 /// The call sites with one or more plain user-function callees: a `CallMethod`
@@ -550,6 +553,7 @@ pub(crate) fn compile(
         const_global_fids: &callees.const_global_fids,
         const_key_texts: &callees.const_key_texts,
         keyed_lits: &callees.keyed_lits,
+        const_syms: &callees.const_syms,
     };
     let mut func = build::build(proto, func_id, &inputs)?;
     func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();

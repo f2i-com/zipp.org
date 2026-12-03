@@ -655,6 +655,9 @@ pub(crate) const JIT_OPT_HARVEST_RAW_OFFSET: usize =
 pub(crate) const JIT_SYM_ADD_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, sym_add_memo_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ADD_RUN_MEMO_RAW_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, add_run_memo_raw);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[allow(dead_code)]
 pub(crate) const JIT_DEFERRED_NS_NONEMPTY_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, deferred_ns_nonempty);

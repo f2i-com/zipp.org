@@ -3211,6 +3211,14 @@ pub struct Vm<'p> {
     /// in `emit_keyed_memo_set_stub` (0 until `sym_add_memo` is allocated).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) sym_add_memo_raw: usize,
+    /// The proofs of Tier O's fused constructor stores (`Op::AddRun`), in
+    /// sets of two by site, shape and class (`helpers_misc::AddRunEntry`,
+    /// `jit_add_run_prove`). Empty until the first proof is asked for.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    add_run_memo: Vec<helpers_misc::AddRunEntry>,
+    /// The address of `add_run_memo`'s first entry (0 while it is empty).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) add_run_memo_raw: usize,
     /// 64-entry direct-mapped cache for `resolve_ctor_chain_cached`: resolves
     /// ctor-less derived class chains + `ctor_fn` + `(fid, closure)` in O(1),
     /// guarded by `versions[start_ci]` and `heap.chain_epoch`.
@@ -5462,6 +5470,8 @@ pub(crate) use helpers_misc::jit_super_ctor_ic;
 pub(crate) use helpers_misc::jit_math_bare_is_intrinsic;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use helpers_misc::jit_shape_set_barrier;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) use helpers_misc::{add_run_salt, jit_add_run_prove};
 pub(crate) use proxy_regexp::{ITFB_GLOBAL, ITFB_INDICES, ITFB_STICKY, ITFB_UNICODE};
 pub(crate) use proxy_regexp::regexp_call_direct_enabled;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

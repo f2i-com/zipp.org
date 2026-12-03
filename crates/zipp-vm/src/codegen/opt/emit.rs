@@ -401,6 +401,15 @@ enum ColdTask {
         packed: u64,
         ip: u32,
     },
+    /// `Op::AddRun` with no proof at hand, or a stale one: back to
+    /// `checked` with `r11` the proof, or to `lf`.
+    AddRunProve {
+        prove: DynamicLabel,
+        checked: DynamicLabel,
+        lf: DynamicLabel,
+        obj: V,
+        site: u64,
+    },
     NewLaneSlow {
         lbl: DynamicLabel,
         join: DynamicLabel,
@@ -2509,6 +2518,22 @@ impl Em<'_> {
                     ; cmp DWORD [rdi + epoch_off], epoch as i32
                     ; jne => stub
                 );
+            }
+            Op::AddRun { obj, vals, site } => {
+                let lt = self.ops.new_dynamic_label();
+                let lf = self.ops.new_dynamic_label();
+                let done = self.ops.new_dynamic_label();
+                self.emit_add_run(obj, &vals, site, lt, lf);
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops
+                    ; => lt
+                    ; mov Rd(d), 1
+                    ; jmp => done
+                    ; => lf
+                    ; xor Rd(d), Rd(d)
+                    ; => done
+                );
+                self.done_gpr(d, st);
             }
             Op::IsClassPoly {
                 obj,
@@ -11375,6 +11400,33 @@ impl Em<'_> {
                 self.leave_on_sentinel(ip);
                 dynasm!(self.ops ; jmp => done);
             }
+            ColdTask::AddRunProve {
+                prove,
+                checked,
+                lf,
+                obj,
+                site,
+            } => {
+                dynasm!(self.ops ; => prove);
+                self.save_vol();
+                let ro = self.gpr(obj, RDX);
+                if ro != RDX {
+                    dynasm!(self.ops ; mov rdx, Rq(ro));
+                }
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov r8, QWORD site as i64
+                    ; mov rax, QWORD crate::vm::jit_add_run_prove as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; test rax, rax
+                    ; jz => lf
+                    ; mov r11, rax
+                    ; jmp => checked
+                );
+            }
             ColdTask::LiteralSlow {
                 lbl,
                 join,
@@ -12868,6 +12920,220 @@ impl Em<'_> {
         dynasm!(self.ops ; jmp => tail_epilogue);
     }
 
+    /// `Op::AddRun`: to `lt` with the run's values appended to `obj`, to
+    /// `lf` with nothing changed.
+    ///
+    /// The checks are those each store's own stub makes before it appends
+    /// (`emit_mega_set_prop_stub`'s add way, `emit_keyed_memo_set_stub`'s),
+    /// made once: an instance of a class, with a shape, no [[Prototype]] of
+    /// its own and none of the realm's special objects; the proof the VM
+    /// holds for the site, the shape and the class (`Vm::add_run_memo`),
+    /// with the class and the chain as they were when it was made, asked
+    /// for when there is none (`jit_add_run_prove`); the map
+    /// in the representation an inline append needs, extensible, with the
+    /// length the proof expects and room in its slab for every value; and
+    /// young, so that no store needs a barrier. After the first value is
+    /// stored nothing can fail. Uses `rax`, `rcx`, `rdx`, `r10`, `r11`.
+    fn emit_add_run(&mut self, obj: V, vals: &[V], site: u64, lt: DynamicLabel, lf: DynamicLabel) {
+        debug_assert!(self.d3_deopt.is_none(), "AddRun is not a D3 op");
+        #[cfg(feature = "safe-sandbox")]
+        {
+            let _ = (obj, vals, site, lt);
+            dynasm!(self.ops ; jmp => lf);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            use crate::vm::host_api::{
+                JIT_ADD_RUN_MEMO_RAW_OFFSET, JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
+                JIT_GEN_RAW_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET,
+                JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
+                JIT_SLOW_FLAGS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+            };
+            if !self.f.gen_lane || vals.is_empty() {
+                dynasm!(self.ops ; jmp => lf);
+                return;
+            }
+            let rl = crate::heap::ready_layout();
+            let n = vals.len() as i32;
+            let salt = crate::vm::add_run_salt(site) as i32;
+            let slow_mask = (crate::heap::JIT_SLOW_DEFERRED_NS | crate::heap::JIT_SLOW_REALM_GLOBALS) as i8;
+            let prove = self.ops.new_dynamic_label();
+            let checked = self.ops.new_dynamic_label();
+            let way1 = self.ops.new_dynamic_label();
+            let found = self.ops.new_dynamic_label();
+            let proto_ok = self.ops.new_dynamic_label();
+            let chain_ok = self.ops.new_dynamic_label();
+            let ro = self.gpr(obj, RDX);
+            dynasm!(self.ops
+                ; mov rax, QWORD site as i64
+                ; cmp DWORD [rax], 0
+                ; jne => lf
+                ; mov rax, Rq(ro)
+                ; shr rax, 48
+                ; cmp eax, 0x7FFD
+                ; jne => lf
+                ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], slow_mask
+                ; jnz => lf
+                ; mov edx, Rd(ro)
+                ; cmp edx, DWORD [rdi + JIT_GLOBAL_THIS_IDX_OFFSET as i32]
+                ; je => lf
+                ; cmp edx, DWORD [rdi + JIT_OBJ_PROTO_IDX_OFFSET as i32]
+                ; je => lf
+                ; cmp rdx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+                ; jae => proto_ok
+                ; mov r11, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+                ; cmp QWORD [r11 + rdx * 8], 0
+                ; jne => lf
+                ; => proto_ok
+                // The mirror word: the shape, and above it the fid word,
+                // which names the class of a class's instance.
+                ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                ; lea r10, [r10 + rdx * 8]
+                ; mov rcx, [r10 + rdx * 8]
+                ; test ecx, ecx
+                ; jz => lf
+                ; mov rax, rcx
+                ; shr rax, 32
+                ; test eax, eax
+                ; jns => lf
+                ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
+                ; je => lf
+                // The proof's set (`helpers_misc::add_run_set`).
+                ; imul eax, eax, 0x85EB_CA77u32 as i32
+                ; imul r11d, ecx, 0x9E37_79B1u32 as i32
+                ; xor eax, r11d
+                ; xor eax, salt
+                ; imul eax, eax, 0x27D4_EB2Fu32 as i32
+                ; shr eax, 21
+                ; shl rax, 7
+                ; mov r11, [rdi + JIT_ADD_RUN_MEMO_RAW_OFFSET as i32]
+                ; test r11, r11
+                ; jz => prove
+                ; add r11, rax
+                ; mov rax, QWORD site as i64
+                ; cmp [r11], rax
+                ; jne => way1
+                ; cmp [r11 + 8], rcx
+                ; je => found
+                ; => way1
+                ; add r11, 64
+                ; cmp [r11], rax
+                ; jne => prove
+                ; cmp [r11 + 8], rcx
+                ; jne => prove
+                ; => found
+                // The class and the chain as they were when it was made.
+                ; mov eax, DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32]
+                ; cmp DWORD [r11 + 24], eax
+                ; jne => prove
+                ; shr rcx, 32
+                ; and ecx, 0x7FFF_FFFF
+                ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                ; mov eax, DWORD [r10 + rcx * 4]
+                ; cmp DWORD [r11 + 20], eax
+                ; jne => prove
+                ; test BYTE [r11 + 44], 1
+                ; jz => chain_ok
+                ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
+                ; cmp DWORD [r11 + 28], eax
+                ; jne => prove
+                ; => chain_ok
+                // The note that the run is not one for this class and shape.
+                ; cmp QWORD [r11 + 32], 0
+                ; je => lf
+                // From here `r11` is the proof and nothing else is carried.
+                ; => checked
+            );
+            let ro = self.gpr(obj, RDX);
+            dynasm!(self.ops
+                ; mov edx, Rd(ro)
+                ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                ; cmp DWORD [r10 + rdx * 4], 0x7FFF_FFFF - n
+                ; ja => lf
+                ; mov rax, rdx
+            );
+            if rl.obj_stride > 0 && (rl.obj_stride as u32).is_power_of_two() {
+                let sh = rl.obj_stride.trailing_zeros() as i8;
+                dynasm!(self.ops ; shl rax, sh);
+            } else {
+                dynasm!(self.ops ; imul rax, rax, rl.obj_stride);
+            }
+            dynasm!(self.ops
+                ; add rax, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                ; mov r10, [rax + rl.obj_box_off]
+                ; test BYTE [r10 + rl.extra_flags], crate::heap::OBJ_FLAG_INLINE_ADD as i8
+                ; jz => lf
+                ; mov eax, DWORD [r11 + 8]
+                ; cmp DWORD [r10 + rl.shape], eax
+                ; jne => lf
+                ; cmp BYTE [r10 + rl.extensible], 0
+                ; je => lf
+                ; cmp BYTE [r10 + rl.is_ctor], 0
+                ; jne => lf
+                ; cmp BYTE [r10 + rl.class_proto], 0
+                ; jne => lf
+                ; mov rax, [r10 + rl.vals_owner_len]
+                ; mov ecx, eax
+                ; and ecx, crate::heap::VAL_SLAB_OWNER_LEN_MASK as i32
+                ; cmp ecx, DWORD [r11 + 40]
+                ; jne => lf
+                ; and rax, !(crate::heap::VAL_SLAB_OWNER_LEN_MASK as i32)
+                ; lea edx, [rcx + n]
+                ; cmp rdx, [rax + rl.val_slab_cap_off]
+                ; ja => lf
+            );
+            // A young object's stores need no barrier; a constant that is
+            // no heap value needs none anywhere.
+            let may_heap = vals.iter().any(|&u| match self.imm_boxed_bits(u) {
+                Some(bits) => Value::from_bits(bits).is_heap(),
+                None => true,
+            });
+            if may_heap {
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops
+                    ; mov edx, Rd(ro)
+                    ; mov rax, [rdi + JIT_GEN_RAW_OFFSET as i32]
+                    ; test BYTE [rax + rdx], crate::heap::JIT_GEN_STATE_MASK as i8
+                    ; jnz => lf
+                );
+            }
+            dynasm!(self.ops
+                ; mov rax, [r10 + rl.vals_base]
+                ; lea rax, [rax + rcx * 8]
+            );
+            for (k, &u) in vals.iter().enumerate() {
+                let rv = self.gpr(u, RDX);
+                dynasm!(self.ops ; mov [rax + (k as i32) * 8], Rq(rv));
+            }
+            let ro = self.gpr(obj, RDX);
+            dynasm!(self.ops
+                ; add QWORD [r10 + rl.vals_owner_len], n
+                ; mov rax, [r11 + 32]
+                ; mov [r10 + rl.keys_all], rax
+                ; add ecx, n
+                ; mov [r10 + rl.keys_len], rcx
+                ; mov DWORD [r10 + rl.attrs_len], ecx
+                ; mov eax, DWORD [r11 + 16]
+                ; mov DWORD [r10 + rl.shape], eax
+                ; mov ecx, Rd(ro)
+                ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                ; mov rdx, rcx
+                ; shl rdx, 4
+                ; mov DWORD [r10 + rdx], eax
+                ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                ; add DWORD [r10 + rcx * 4], n
+                ; jmp => lt
+            );
+            self.deferred_cold.push(ColdTask::AddRunProve {
+                prove,
+                checked,
+                lf,
+                obj,
+                site,
+            });
+        }
+    }
+
     fn emit_is_class_poly(
         &mut self,
         obj: V,
@@ -12939,6 +13205,7 @@ impl Em<'_> {
                         | Op::TypeOfIs { .. }
                         | Op::IsFid { .. }
                         | Op::IsClassPoly { .. }
+                        | Op::AddRun { .. }
                 ))
             .then_some(cond)
         };
@@ -13260,6 +13527,10 @@ impl Em<'_> {
                     }
                     Op::IsClassPoly { obj, ways, epoch } => {
                         self.emit_is_class_poly(*obj, ways, *epoch, lt, lf);
+                        explicit_both = true;
+                    }
+                    Op::AddRun { obj, vals, site } => {
+                        self.emit_add_run(*obj, vals, *site, lt, lf);
                         explicit_both = true;
                     }
                     _ => unreachable!("only a compare fuses"),

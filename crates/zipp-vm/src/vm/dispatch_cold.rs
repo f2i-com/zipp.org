@@ -6702,6 +6702,10 @@ impl<'p> Vm<'p> {
                                         let fid = match self.heap.get(v.heap_index()) {
                                             HeapObj::Func(id) => Some(*id),
                                             HeapObj::Closure { func, .. } => Some(*func),
+                                            HeapObj::Symbol { .. } => {
+                                                opt_callees.const_syms.insert(bits);
+                                                None
+                                            }
                                             _ => None,
                                         };
                                         if let Some(fid) = fid.filter(|&id| id < crate::heap::FID_MIRROR_FUNC_MAX) {

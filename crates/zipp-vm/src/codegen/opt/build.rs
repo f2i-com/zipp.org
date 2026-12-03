@@ -236,6 +236,8 @@ pub(crate) struct Inputs<'a> {
     /// `OptCallees::const_key_texts` and `keyed_lits`.
     pub(crate) const_key_texts: &'a FxHashMap<u64, Box<str>>,
     pub(crate) keyed_lits: &'a FxHashMap<usize, Vec<(u32, u64)>>,
+    /// `OptCallees::const_syms`.
+    pub(crate) const_syms: &'a rustc_hash::FxHashSet<u64>,
 }
 
 /// The registers of a call Tier C's emitted cross-call lanes make ahead of
@@ -842,6 +844,20 @@ pub(crate) enum Op {
         ip: u32,
         packed: u64,
     },
+    /// A run of appends to `obj` committed at once (`this.a = x; this.b =
+    /// y; this[SYM] = z` in a constructor), true when it did. `obj` must be
+    /// an ordinary young instance of a class whose shape and class the VM
+    /// has proved the run for (`Vm::add_run_memo`, `jit_add_run_prove`: the
+    /// proof each store's own slow path makes, chained): then `vals` are stored in
+    /// order and the shape, key list, lengths, mirror and version are set
+    /// once, as the stores' stubs would have left them. False with nothing
+    /// changed otherwise; the stores themselves follow on that edge
+    /// (`Builder::fuse_add_runs`). `site` is the run's `AddRunSite`.
+    AddRun {
+        obj: V,
+        vals: Vec<V>,
+        site: u64,
+    },
     /// The running closure's captured variable; one in its TDZ, or no
     /// activation to read it from, fails.
     UpvalGet(u16),
@@ -1141,6 +1157,7 @@ impl Op {
                 | Op::StoreSlotOrSlow { .. }
                 | Op::SetPropPoly { .. }
                 | Op::SetPropAdd { .. }
+                | Op::AddRun { .. }
                 | Op::AddT(..)
                 | Op::StrAppend(..)
                 | Op::UpvalSet(..)
@@ -1285,6 +1302,12 @@ impl Op {
             | Op::UpvalGet(_)
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => {
+                for &u in vals {
+                    f(u);
+                }
+            }
+            Op::AddRun { obj, ref vals, .. } => {
+                f(obj);
                 for &u in vals {
                     f(u);
                 }
@@ -1520,6 +1543,12 @@ impl Op {
             | Op::UpvalGet(_)
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } => {
+                for u in vals.iter_mut() {
+                    *u = f(*u);
+                }
+            }
+            Op::AddRun { obj, vals, .. } => {
+                *obj = f(*obj);
                 for u in vals.iter_mut() {
                     *u = f(*u);
                 }
@@ -4491,6 +4520,9 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
             entry_state: None,
         });
     }
+    let fuse_runs = cfg!(not(feature = "safe-sandbox"))
+        && super::super::add_run_enabled()
+        && crate::bytecode::plan_borrow_enabled();
     for (original_k, &bb) in order.iter().enumerate() {
         let entry_id = b.blocks.len() as B;
         bb_entry[bb] = entry_id;
@@ -4588,6 +4620,9 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                 }
                 Flow::Exit => term = Some(TopTerm::Exit),
             }
+        }
+        if fuse_runs {
+            b.fuse_add_runs(&top.p.string_constants, inputs.const_syms);
         }
         let top_term = term.unwrap_or_else(|| TopTerm::Jump(block_of_ip(end_of(bb))));
         let exit_id = b.cur_block;
@@ -7186,9 +7221,16 @@ fn translate(
             );
         }
         Instr::ThisCheck { src } => {
-            let x = b.tagged(defs[src as usize]);
-            let s = fs.id(b, defs);
-            defs[src as usize] = b.push_out(Op::ThisCheck { src: x, ip: ip as u32 }, Rep::Tagged, Some(s));
+            // A register that holds a checked `this` holds one still: an
+            // initialized `this` is never uninitialized again, and what
+            // `super()` returned in its place has been put there.
+            let checked = super::super::this_check_elide_enabled()
+                && matches!(b.insts[defs[src as usize] as usize].op, Op::ThisCheck { .. });
+            if !checked {
+                let x = b.tagged(defs[src as usize]);
+                let s = fs.id(b, defs);
+                defs[src as usize] = b.push_out(Op::ThisCheck { src: x, ip: ip as u32 }, Rep::Tagged, Some(s));
+            }
         }
         Instr::SuperCtorFetch { dst, home_class_id } => {
             let (baked, epoch) = match f.super_parents {
@@ -7494,6 +7536,158 @@ impl Builder<'_> {
         let v = self.push_out(Op::ShapeVals { obj, shape }, Rep::Raw, Some(fs));
         self.shape_memo.push((obj, shape, v));
         v
+    }
+
+    /// What `v` appends, if it is a store a fused run may hold: the object,
+    /// the value and the key. A named store the VM has seen append
+    /// (`Op::SetPropAdd`), or a keyed store whose key is a constant symbol;
+    /// to `this` only (the receiver itself, or a checked `this` after
+    /// `super()`): the stores a constructor makes.
+    fn add_run_store(
+        &self,
+        v: V,
+        names: &[String],
+        const_syms: &rustc_hash::FxHashSet<u64>,
+    ) -> Option<(V, V, super::super::AddRunKey)> {
+        use super::super::AddRunKey;
+        let (obj, val, key) = match self.insts[v as usize].op {
+            // Built for the body's own stores only, so the name is one of
+            // the body's own (`names`).
+            Op::SetPropAdd { obj, val, packed, .. } => {
+                let name = names.get((packed >> 32) as usize)?;
+                (obj, val, AddRunKey::Named(name.as_str().into()))
+            }
+            // `ta` is where the emitter looks for a typed array's record
+            // and `keyed` what the site has overwritten: neither says what
+            // the store means.
+            Op::SetIndex { obj, key, val, .. } => match self.insts[key as usize].op {
+                Op::ConstTagged(bits) if const_syms.contains(&bits) => {
+                    (obj, val, AddRunKey::Symbol(Value::from_bits(bits).heap_index()))
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let this = matches!(self.insts[obj as usize].op, Op::Param(0) | Op::ThisCheck { .. });
+        (this && self.rep(val) == Rep::Tagged && self.rep(obj) == Rep::Tagged).then_some((obj, val, key))
+    }
+
+    /// Fuses each run of two or more appends to `this` in the open block
+    /// (`add_run_store`s with nothing between them but conversions) into one
+    /// check and one commit. The block is cut in three:
+    ///
+    /// ```text
+    ///   check:  what came before, the conversions, `c = AddRun(obj, vals)`
+    ///           branch c -> rest, stores
+    ///   stores: the run's stores as they were built, each with its own
+    ///           frame state; jump rest
+    ///   rest:   what came after
+    /// ```
+    ///
+    /// `AddRun` either does what the stores would have done, all of it, or
+    /// changes nothing and the stores run. Nothing in it can fail half way
+    /// (no call, no allocation), so it needs no frame state; the stores keep
+    /// theirs. No value is made on either edge, so the rest needs no phi.
+    fn fuse_add_runs(&mut self, names: &[String], const_syms: &rustc_hash::FxHashSet<u64>) {
+        /// The longest run fused: the stores a constructor makes in a row.
+        const MAX_RUN: usize = 24;
+        let mut from = 0usize;
+        loop {
+            let n = self.out.len();
+            let Some(first) = (from..n).find(|&k| self.add_run_store(self.out[k], names, const_syms).is_some()) else {
+                return;
+            };
+            let (obj, _, key0) = self
+                .add_run_store(self.out[first], names, const_syms)
+                .expect("found above");
+            let mut keys = vec![key0];
+            let mut last = first;
+            let mut k = first + 1;
+            while k < n && keys.len() < MAX_RUN {
+                let v = self.out[k];
+                if let Some((o, _, key)) = self.add_run_store(v, names, const_syms) {
+                    if o != obj || keys.contains(&key) {
+                        break;
+                    }
+                    keys.push(key);
+                    last = k;
+                    k += 1;
+                    continue;
+                }
+                let inst = &self.insts[v as usize];
+                if inst.fs.is_none() && matches!(inst.op, Op::Box(_) | Op::I32ToF64(_)) {
+                    k += 1;
+                    continue;
+                }
+                break;
+            }
+            if keys.len() < 2 {
+                from = first + 1;
+                continue;
+            }
+            let rest = self.out.split_off(last + 1);
+            let run = self.out.split_off(first);
+            let mut stores: Vec<V> = Vec::with_capacity(keys.len());
+            let mut vals: Vec<V> = Vec::with_capacity(keys.len());
+            for v in run {
+                match self.add_run_store(v, names, const_syms) {
+                    Some((_, val, _)) => {
+                        stores.push(v);
+                        vals.push(val);
+                    }
+                    // A conversion: before the check, where both edges see it.
+                    None => self.out.push(v),
+                }
+            }
+            debug_assert_eq!(stores.len(), keys.len());
+            let site = Box::leak(Box::new(super::super::AddRunSite {
+                dead: core::sync::atomic::AtomicU32::new(0),
+                proved: core::sync::atomic::AtomicU32::new(0),
+                calls: core::sync::atomic::AtomicU32::new(0),
+                keys: keys.into_boxed_slice(),
+            })) as *const super::super::AddRunSite as u64;
+            let check_blk = self.cur_block;
+            debug_assert_eq!(check_blk as usize, self.blocks.len());
+            let stores_blk = check_blk + 1;
+            let rest_blk = check_blk + 2;
+            // Not through `push`: the facts the builder holds are those of
+            // the block's end, after the stores, and stay true.
+            let cond = self.insts.len() as V;
+            self.insts.push(Inst {
+                op: Op::AddRun { obj, vals, site },
+                rep: Rep::Bool,
+                fs: None,
+                block: check_blk,
+            });
+            self.out.push(cond);
+            self.blocks.push(Block {
+                insts: std::mem::take(&mut self.out),
+                term: Term::Branch {
+                    cond,
+                    t: rest_blk,
+                    f: stores_blk,
+                },
+                preds: std::mem::take(&mut self.cur_preds),
+                entry_state: None,
+            });
+            for &v in &stores {
+                self.insts[v as usize].block = stores_blk;
+            }
+            self.blocks.push(Block {
+                insts: stores,
+                term: Term::Jump(rest_blk),
+                preds: vec![check_blk],
+                entry_state: None,
+            });
+            for &v in &rest {
+                self.insts[v as usize].block = rest_blk;
+            }
+            self.cur_block = rest_blk;
+            self.cur_preds = vec![check_blk, stores_blk];
+            self.out = rest;
+            self.memo.clear();
+            from = 0;
+        }
     }
 
     fn push(&mut self, op: Op, rep: Rep, fs: Option<u32>) -> V {

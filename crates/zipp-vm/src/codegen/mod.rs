@@ -1022,6 +1022,20 @@ env_off_switch!(
 );
 
 env_off_switch!(
+    /// Tier O's fused constructor stores (`Op::AddRun`): a run of appends
+    /// to `this` (`this.a = x; this.b = y; this[SYM] = z`) is checked once
+    /// and committed together. Off, each store is its own stub call again.
+    fn add_run_enabled() = "ZIPP_NO_ADD_RUN"
+);
+
+env_off_switch!(
+    /// Tier O builds no second check of a `this` it has already checked in
+    /// the same register (`Instr::ThisCheck` after `super()` returned).
+    /// Off, every check is built.
+    fn this_check_elide_enabled() = "ZIPP_NO_THIS_CHECK_ELIDE"
+);
+
+env_off_switch!(
     /// Tier O's treatment of a literal whose computed keys are constants of
     /// a module (`{ [NEXT]: null, [PREV]: this }`): the key conversion of
     /// such a constant makes no op, and the literal is the static literal's
@@ -1346,6 +1360,36 @@ pub struct NewLanePlan {
     pub names: Vec<String>,
     pub vals: Vec<NewLaneVal>,
 }
+
+/// One store of a fused run of appends (`AddRunSite`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AddRunKey {
+    /// `this.name = v`.
+    Named(Box<str>),
+    /// `this[SYM] = v`: the symbol's heap index. The symbol is a constant
+    /// of a module, rooted for the VM's life.
+    Symbol(u32),
+}
+
+/// A run of appends to one object that Tier O checks once and commits
+/// together (`Op::AddRun`): its keys in order, and the counters that stop a
+/// site that never proves. Leaked with the body that names it, as the
+/// other plans a body bakes are.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[repr(C)]
+pub(crate) struct AddRunSite {
+    /// Nonzero once the site is given up: the emitted code reads it first.
+    pub(crate) dead: core::sync::atomic::AtomicU32,
+    /// Proofs recorded for the site.
+    pub(crate) proved: core::sync::atomic::AtomicU32,
+    /// Calls of the proof helper.
+    pub(crate) calls: core::sync::atomic::AtomicU32,
+    pub(crate) keys: Box<[AddRunKey]>,
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const _: () = assert!(core::mem::offset_of!(AddRunSite, dead) == 0);
 
 /// Baked native-to-native `super(...)` plan for a compiled derived constructor
 /// calling a known frame-free base or derived parent constructor through

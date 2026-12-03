@@ -14503,6 +14503,267 @@ fn jit_add_memo_put(vm: &mut Vm, key_id: u32, w: &AddWay) {
     };
 }
 
+/// Sets of `Vm::add_run_memo`, two entries each (the emitted probe shifts by
+/// these: `Emit::emit_add_run`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const ADD_RUN_SETS: usize = 2048;
+/// Proof calls a site may make with nothing proved before it is given up,
+/// and the calls it may make in all: what bounds a run that is never an
+/// append (an overwrite among its stores), a class whose every instance has
+/// a [[Prototype]] of its own, and a set whose entries evict each other.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const ADD_RUN_BARREN_CALLS: u32 = 32;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const ADD_RUN_MAX_CALLS: u32 = 8192;
+
+/// One proof of a fused run of appends (`Op::AddRun`), or the note that it
+/// was not proved (`plan_bits` 0), for a site and a receiver's hot-mirror
+/// word (its shape before the run and its class). 64 bytes: the emitted
+/// probe reads these offsets.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AddRunEntry {
+    /// The `AddRunSite`'s address; 0 in an empty entry.
+    pub(crate) site: u64,
+    /// The shape before the run, and the class's fid word above it.
+    pub(crate) mirror: u64,
+    /// The shape after the last store.
+    pub(crate) after: u32,
+    pub(crate) class_ver: u32,
+    pub(crate) epoch: u32,
+    pub(crate) chain_epoch: u32,
+    /// The borrowed handle of `after`'s key list.
+    pub(crate) plan_bits: u64,
+    /// The properties the receiver has before the run.
+    pub(crate) n0: u32,
+    /// Bit 0: some store's proof walked past the classes (`chain_epoch` is
+    /// checked). Set in a note, whose reason may lie anywhere.
+    pub(crate) flags: u8,
+    pub(crate) _pad: [u8; 19],
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const _: () = {
+    assert!(core::mem::size_of::<AddRunEntry>() == 64);
+    assert!(core::mem::offset_of!(AddRunEntry, site) == 0);
+    assert!(core::mem::offset_of!(AddRunEntry, mirror) == 8);
+    assert!(core::mem::offset_of!(AddRunEntry, after) == 16);
+    assert!(core::mem::offset_of!(AddRunEntry, class_ver) == 20);
+    assert!(core::mem::offset_of!(AddRunEntry, epoch) == 24);
+    assert!(core::mem::offset_of!(AddRunEntry, chain_epoch) == 28);
+    assert!(core::mem::offset_of!(AddRunEntry, plan_bits) == 32);
+    assert!(core::mem::offset_of!(AddRunEntry, n0) == 40);
+    assert!(core::mem::offset_of!(AddRunEntry, flags) == 44);
+    assert!(ADD_RUN_SETS == 1 << 11);
+};
+
+/// A site's share of its set's hash.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn add_run_salt(site: u64) -> u32 {
+    ((site >> 4) as u32).wrapping_mul(0xC2B2_AE35)
+}
+
+/// The set of a site and a mirror word, as the emitted probe computes it.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+fn add_run_set(site: u64, mirror: u64) -> usize {
+    let h = (mirror as u32).wrapping_mul(0x9E37_79B1)
+        ^ ((mirror >> 32) as u32).wrapping_mul(0x85EB_CA77)
+        ^ add_run_salt(site);
+    (h.wrapping_mul(0x27D4_EB2F) >> 21) as usize
+}
+
+/// What a fused run of appends to `idx`, an instance of `class` with shape
+/// `before`, leads to: the last shape, its key list's borrowed handle, and
+/// whether any store's proof walked past the classes. `None` when some
+/// store is not a plain append there.
+///
+/// Each store is proved as its own slow path proves it (`jit_set_prop_miss`
+/// for a name, `jit_set_index` for a symbol), for the shape the stores
+/// before it lead to: the key is one the path takes (not `__proto__`, an
+/// index, a private name), the instance does not hold it, no earlier store
+/// of the run adds it, no member table of the class chain declares it and
+/// the ordinary chain past the tables holds no setter and no read-only
+/// property of that name (`Vm::class_add_chain`, whose hops are put under
+/// the chain epoch's watch as the paths put them), and the shape after it
+/// has a key list an object may borrow, with the value's slot where the
+/// run puts it (`inline_add_plan_info`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+fn add_run_proof(
+    vm: &mut Vm,
+    idx: u32,
+    class: u32,
+    before: u32,
+    keys: &[crate::codegen::AddRunKey],
+) -> Option<(u32, u64, bool)> {
+    use crate::codegen::AddRunKey;
+    let n0 = crate::shape::len(before);
+    let data = crate::shape::attr_bits(true, true, true, false);
+    let mut shape = before;
+    let mut plan_bits = 0u64;
+    let mut chain = false;
+    let mut seen: Vec<String> = Vec::with_capacity(keys.len());
+    for (k, key) in keys.iter().enumerate() {
+        let text: String = match key {
+            AddRunKey::Named(name) => {
+                let first = *name.as_bytes().first()?;
+                if first.is_ascii_digit()
+                    || first == b'-'
+                    || first == b'#'
+                    || name.starts_with("@@")
+                    || matches!(&**name, "__proto__" | "caller" | "arguments")
+                {
+                    return None;
+                }
+                name.to_string()
+            }
+            AddRunKey::Symbol(kidx) => match vm.heap.get(*kidx) {
+                HeapObj::Symbol { prop_key, .. } => prop_key.clone(),
+                _ => return None,
+            },
+        };
+        let held = match vm.heap.get(idx) {
+            HeapObj::Object(m) => crate::vm::ic::own_pos_in(&vm.own_slot_cache, m, &text).is_some(),
+            _ => return None,
+        };
+        if held || seen.contains(&text) {
+            return None;
+        }
+        let mut hops = [(0u32, 0u32); ADD_WAY_HOPS];
+        let n = vm.class_add_chain(idx, class, &text, &mut hops)?;
+        for &(h, _) in &hops[..n] {
+            vm.heap.guard_version(h);
+        }
+        chain |= n != 0;
+        let after = crate::shape::add(shape, &text, data);
+        if after == crate::shape::DICT {
+            return None;
+        }
+        shape_key_plan(vm, after)?;
+        let (slot, bits) = inline_add_plan_info(vm, shape, after, true);
+        if bits == 0 || slot != n0 + k as u32 {
+            return None;
+        }
+        shape = after;
+        plan_bits = bits;
+        seen.push(text);
+    }
+    Some((shape, plan_bits, chain))
+}
+
+/// The proof of a fused run of appends for `obj` as it is now
+/// (`add_run_proof`), recorded in `Vm::add_run_memo`: the entry's address,
+/// or 0 when the run is not proved. When the reason is the class or the
+/// shape, not this one object, a note of that is left in the memo, so the
+/// emitted code does not ask again while the class and the epochs stand.
+///
+/// Reads the heap; writes the memo, the site's counters, shapes and their
+/// key lists, and the chain's watch marks: no allocation in the heap, no
+/// call into JS, nothing a collection could see.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm` with no conflicting borrow, and `site` the
+/// address of an `AddRunSite` (leaked by the body that passes it).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_add_run_prove(vm: *mut core::ffi::c_void, obj_bits: u64, site: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    // SAFETY: as documented.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    // SAFETY: as documented; the site is never freed.
+    let s = unsafe { &*(site as *const crate::codegen::AddRunSite) };
+    let calls = s.calls.load(Relaxed).saturating_add(1);
+    s.calls.store(calls, Relaxed);
+    if calls >= ADD_RUN_MAX_CALLS || (calls >= ADD_RUN_BARREN_CALLS && s.proved.load(Relaxed) == 0) {
+        s.dead.store(1, Relaxed);
+    }
+    let obj = Value::from_bits(obj_bits);
+    if !obj.is_heap() {
+        return 0;
+    }
+    let idx = obj.heap_index();
+    let (before, class) = match vm.heap.get(idx) {
+        HeapObj::Object(m) if m.extensible && !m.is_ctor && !m.class_proto => match m.class {
+            Some(c) if m.shape() != crate::shape::DICT => (m.shape(), c),
+            _ => return 0,
+        },
+        _ => return 0,
+    };
+    if idx == vm.obj_proto || !vm.deferred_ns_state.is_empty() || !vm.ic_obj_ok(idx) || vm.proto_of.has(idx) {
+        return 0;
+    }
+    let fid = crate::heap::class_mirror_fid(class);
+    let hot = vm.heap.hot_mirror_of(idx);
+    if fid == crate::heap::FID_MIRROR_NONE || hot.shape != before || hot.fid != fid {
+        return 0;
+    }
+    let mirror = u64::from(before) | (u64::from(fid) << 32);
+    let class_ver = vm.heap.version_of(class);
+    let epoch = vm.class_proto_epoch;
+    let chain_epoch = vm.heap.chain_epoch;
+    let n0 = crate::shape::len(before);
+    let proof = add_run_proof(vm, idx, class, before, &s.keys);
+    if vm.add_run_memo.is_empty() {
+        vm.add_run_memo = vec![AddRunEntry::default(); 2 * ADD_RUN_SETS];
+        vm.add_run_memo_raw = vm.add_run_memo.as_ptr() as usize;
+    }
+    let base = 2 * add_run_set(site, mirror);
+    let same = |e: &AddRunEntry| e.site == site && e.mirror == mirror;
+    match proof {
+        Some((after, plan_bits, chain)) => {
+            // Its own entry, else an empty one, else the first, with what
+            // was there kept in the second.
+            let at = if same(&vm.add_run_memo[base]) || vm.add_run_memo[base].site == 0 {
+                base
+            } else if same(&vm.add_run_memo[base + 1]) || vm.add_run_memo[base + 1].site == 0 {
+                base + 1
+            } else {
+                vm.add_run_memo[base + 1] = vm.add_run_memo[base];
+                base
+            };
+            vm.add_run_memo[at] = AddRunEntry {
+                site,
+                mirror,
+                after,
+                class_ver,
+                epoch,
+                chain_epoch,
+                plan_bits,
+                n0,
+                flags: u8::from(chain),
+                _pad: [0; 19],
+            };
+            s.proved.store(s.proved.load(Relaxed).saturating_add(1), Relaxed);
+            core::ptr::addr_of!(vm.add_run_memo[at]) as u64
+        }
+        None => {
+            // Not proved, for a reason the class and the shape give: the
+            // note of it, which the emitted code reads while the class and
+            // the epochs stand. In its own entry or an empty one, else the
+            // second, so a proof in the first is kept.
+            let at = if same(&vm.add_run_memo[base]) || vm.add_run_memo[base].site == 0 {
+                base
+            } else {
+                base + 1
+            };
+            vm.add_run_memo[at] = AddRunEntry {
+                site,
+                mirror,
+                after: 0,
+                class_ver,
+                epoch,
+                chain_epoch,
+                plan_bits: 0,
+                n0,
+                flags: 1,
+                _pad: [0; 19],
+            };
+            0
+        }
+    }
+}
+
 /// Direct-mapped Symbol-keyed class-instance property-append memo size (`Vm::sym_add_memo`).
 /// On x86-64, `emit_keyed_memo_set_stub` indexes 4096 × 64B slots inline; on
 /// non-x86-64 / WASM targets, 512 slots (32 KB) keeps footprint small while

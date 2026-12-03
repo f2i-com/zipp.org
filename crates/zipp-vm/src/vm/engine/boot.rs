@@ -534,6 +534,10 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             sym_add_memo_raw: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            add_run_memo: Vec::new(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            add_run_memo_raw: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             derived_ctor_chain_cache:
                 [super::DerivedCtorChainEntry::EMPTY; super::DERIVED_CTOR_CHAIN_SLOTS],
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
