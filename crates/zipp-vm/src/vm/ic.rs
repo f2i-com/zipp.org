@@ -1744,6 +1744,23 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// What [`Self::ic_call`] leaves at a `Call` site for a callee its cache
+    /// never holds (a native function, a built-in constructor called as a
+    /// function): one more miss, up to the limit that disables the site. The
+    /// count is read against that limit and by the region gate (a site with
+    /// no entry and four misses is a call the region cannot make itself),
+    /// so a site that only ever calls such a callee ends in the same state
+    /// without the scan of its ways on every call.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn ic_note_uncached_callee(&mut self, func_id: u32, ip: usize) {
+        if let Some(site) = self.ic_site_mut(func_id, ip) {
+            if site.misses < IC_MISS_LIMIT {
+                site.misses += 1;
+            }
+        }
+    }
+
     /// Whether a site past [`IC_MISS_LIMIT`] stays on the slow path for this
     /// visit; every [`IC_PROBATION`]th visit it may fill once more (and the
     /// fill's eviction, if the site is full, disables it again). The visits

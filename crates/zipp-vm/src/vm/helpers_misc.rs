@@ -1649,6 +1649,9 @@ pub(crate) extern "win64" fn jit_call_ic_cross(
         // call's leaf most often misses on a callback made anew per call of
         // its caller, which the recompiled body served worse without the
         // inline (sort-variants.js's `lowerBound(a, x, cmp)`, +0.6%).
+        if let Some(r) = vm.jit_plain_native_call(caller_base_ptr, packed_fip, packed_args, argc as u16) {
+            return r;
+        }
         if crate::codegen::call_cross_enabled() {
             let callee_reg = (packed_args >> 16) as u16 as usize;
             let arg_base = packed_args as u16 as usize;

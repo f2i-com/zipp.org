@@ -13,6 +13,14 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_NATIVE_PLAIN_LANE=1`: a compiled plain call of a native
+    /// function value takes the general call helper, as before
+    /// `Vm::jit_plain_native_call`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn native_plain_lane_enabled() = "ZIPP_NO_NATIVE_PLAIN_LANE"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_STATIC_CROSS=1`: a compiled `C.m()` on a class value declines
     /// to the generic method helper, as before `jit_class_static_callee`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -103,6 +111,111 @@ impl<'p> Vm<'p> {
             });
         }
         None
+    }
+
+    /// A compiled plain call `f(args)` whose callee is a native function or
+    /// a built-in constructor called as a function, completed here: what
+    /// `jit_region_call_impl` does for such a callee, in its order, without
+    /// the rest of that function around it. `None`, with nothing done, for
+    /// any other callee.
+    ///
+    /// A library keeps the built-ins it uses in bindings of its own
+    /// (`const {keys} = Object`, `const $String = String`, imported by every
+    /// module that needs them), so `keys(attributes)` and `String(data)` are
+    /// plain calls of a variable. Each such call first asked the
+    /// native-to-native route, which declines every native, and then entered
+    /// the general helper, whose frame serves method calls, explicit
+    /// receivers and the call cache: `String(data)` of a string cost about
+    /// 40 ns in linkedom's text and attribute constructors.
+    ///
+    /// The steps, as there: the depth cap, a safe point, the site's call
+    /// cache (which holds no native, so the visit is its miss count: the
+    /// region gate reads it), `String` / `Boolean` / `Number` answered
+    /// directly, a main-realm native through `call_native`, anything else
+    /// through `call_value` with `this` undefined.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn jit_plain_native_call(
+        &mut self,
+        caller_base_ptr: *const u64,
+        packed_fip: u64,
+        packed_args: u64,
+        argc: u16,
+    ) -> Option<u64> {
+        let callee_reg = ((packed_args >> 16) & 0xFFFF) as usize;
+        // SAFETY: the callee register is in the caller's window.
+        let cv = Value::from_bits(unsafe { *caller_base_ptr.add(callee_reg) });
+        if !cv.is_heap() {
+            return None;
+        }
+        let native = match self.heap.get(cv.heap_index()) {
+            HeapObj::Native(id) => Some(*id),
+            HeapObj::Object(m) if m.is_ctor && jit_ctor_call_enabled() => None,
+            _ => return None,
+        };
+        if !native_plain_lane_enabled() || !jit_poly_call_fallback_enabled() {
+            return None;
+        }
+        self.jit_plain_native_call_run(caller_base_ptr, packed_fip, packed_args, argc, cv, native)
+    }
+
+    /// [`Vm::jit_plain_native_call`] once the callee is known to be one it
+    /// completes.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(never)]
+    fn jit_plain_native_call_run(
+        &mut self,
+        caller_base_ptr: *const u64,
+        packed_fip: u64,
+        packed_args: u64,
+        argc: u16,
+        cv: Value,
+        native: Option<u16>,
+    ) -> Option<u64> {
+        if self.at_call_cap() {
+            self.osr_deopt_exempt = true;
+            return Some(crate::codegen::SELF_CALL_DEOPT);
+        }
+        self.maybe_gc();
+        let func_id = (packed_fip >> 32) as u32;
+        let ip = (packed_fip as u32) as usize;
+        let arg_base = (packed_args & 0xFFFF) as u16;
+        let regs_base = self.regs.as_ptr() as *const u64;
+        // SAFETY: caller_base_ptr lies within self.regs' pinned buffer.
+        let base = unsafe { caller_base_ptr.offset_from(regs_base) } as usize;
+        self.ic_note_uncached_callee(func_id, ip);
+        if jit_call_log() {
+            eprintln!("[call] CALL MISS fn{func_id}@{ip}");
+        }
+        if let Some(bits) = self.jit_builtin_ctor_call(cv, base, arg_base, argc) {
+            return Some(bits);
+        }
+        let main_realm = self.realm_global_objs.nonempty_raw == 0 && self.realm_fns.is_empty();
+        // `keys(o)` of an object or an array: the native's own steps for
+        // such an argument (it is its own ToObject), without the dispatcher.
+        if native == Some(crate::vm::native::OBJ_KEYS) && main_realm && argc >= 1 {
+            let o = self.get(base, arg_base);
+            if o.is_heap() && matches!(self.heap.get(o.heap_index()), HeapObj::Object(_) | HeapObj::Array(_)) {
+                return Some(match self.object_enum_own(o, crate::vm::EnumWhat::Keys) {
+                    Ok(v) => v.bits(),
+                    Err(t) => self.jit_thrown_to_sentinel(t),
+                });
+            }
+        }
+        let called = match native {
+            Some(id) if main_realm => {
+                self.with_argv(base, arg_base, argc, |vm, argv| {
+                    vm.call_native(id, Value::UNDEFINED, argv)
+                })
+            }
+            _ => self.with_argv(base, arg_base, argc, |vm, argv| {
+                vm.call_value(cv, Value::UNDEFINED, argv)
+            }),
+        };
+        Some(match called {
+            Ok(v) => v.bits(),
+            Err(t) => self.jit_thrown_to_sentinel(t),
+        })
     }
 
     /// The native self-recursive-call implementation behind the `jit_self_call`
