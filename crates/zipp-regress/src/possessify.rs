@@ -20,7 +20,11 @@
 //! why the run ended (class mismatch, end of input, or a bounded quantifier
 //! hitting max): possessification is sound for bounded loops like `\d{1,3}`
 //! too. If the follow is `Goal` the match has already succeeded and nothing
-//! after it can fail, so the entry is equally dead.
+//! after it can fail, so the entry is equally dead. So it is when the follow
+//! is a `$` that no flag turns into a line end: that holds only at the end of
+//! the input, and r, a position inside the run, still has a character after
+//! it, whatever the loop's class (`^[a-z]+$` over `abc1` retreated three
+//! times to ask `$` again).
 //!
 //! Phase 2 (`skip_hint_ip` on `CompiledRegex`): when the pattern's FIRST
 //! consuming atom (allowing one peeled single-char atom before it — the
@@ -211,6 +215,8 @@ pub(crate) fn apply(re: &mut CompiledRegex) {
         let dead_backtrack = match &re.insns[f] {
             // Nothing after a Goal can fail; the backtrack entry is dead.
             Insn::Goal => true,
+            // The end of the input is not inside the run.
+            Insn::EndOfLine { multiline: false } => true,
             follow => match first_set(re, follow) {
                 Some(follow_set) => disjoint(&body_set, &follow_set),
                 None => false,
@@ -325,6 +331,26 @@ mod tests {
         let re = compiled(r"([a-z]+)e");
         assert_eq!(possessive_loops(&re), [false]);
         assert_eq!(re.skip_hint_ip, None);
+    }
+
+    #[test]
+    fn end_of_input_follow_is_possessive() {
+        assert_eq!(possessive_loops(&compiled(r"^[a-z]+$")), [true]);
+        assert_eq!(possessive_loops(&compiled(r"^([a-z]+)$")), [true]);
+        // The loop before the group still has `.` to give back to.
+        assert_eq!(possessive_loops(&compiled(r"^[^@]+@[^@]+\.[^@]+$")), [true, false, true]);
+        assert!(compiled(r"a*$").skip_hint_ip.is_some());
+    }
+
+    #[test]
+    fn line_end_follow_is_not_possessive() {
+        let flags = crate::api::Flags {
+            multiline: true,
+            ..Default::default()
+        };
+        let mut ire = crate::parse::try_parse(r"^.+$".chars().map(u32::from), flags).unwrap();
+        crate::optimizer::optimize(&mut ire);
+        assert_eq!(possessive_loops(&crate::emit::emit(&ire)), [false]);
     }
 
     #[test]

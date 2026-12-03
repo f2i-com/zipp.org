@@ -177,6 +177,30 @@ fn env_flag_slow(cell: &AtomicU8, name: &str) -> bool {
     off
 }
 
+/// Whether a lazy loop's block scan ends with one block laid over bytes
+/// already scanned (`emit_lazy_last_block`). `ZIPP_NO_RX_LAZY_LAST_BLOCK=1`
+/// keeps the byte loop for every tail; it is read when a program is compiled.
+fn last_block_enabled() -> bool {
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => !env_flag_slow(&V, "ZIPP_NO_RX_LAZY_LAST_BLOCK"),
+    }
+}
+
+/// Whether a greedy loop gives back down to the next position its follow
+/// can begin at (`Handler::GreedyFollow`). `ZIPP_NO_RX_GREEDY_RETREAT=1`
+/// keeps one position a visit; it is read when a program is compiled.
+fn greedy_retreat_enabled() -> bool {
+    static V: AtomicU8 = AtomicU8::new(0);
+    match V.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => !env_flag_slow(&V, "ZIPP_NO_RX_GREEDY_RETREAT"),
+    }
+}
+
 /// Whether the advance loop may hoist the per-attempt wrapper into a session
 /// (`ZIPP_NO_RX_SCANSESSION=1` keeps the legacy `run_attempt` path).
 #[inline(always)]
@@ -1415,6 +1439,29 @@ fn classify_bitmap_range(bm: &crate::bytesearch::ByteBitmap) -> Option<(u8, u8)>
     (hi.wrapping_sub(lo) < 127).then_some((lo, hi))
 }
 
+/// What a greedy one-character loop's continuation begins with, when that
+/// is one byte test: a table, or the first byte of a literal.
+#[derive(Clone, Copy)]
+enum GreedyFollow {
+    Table(usize),
+    Byte(u8),
+}
+
+/// The test the continuation of the greedy loop at `ip` makes first, past
+/// the capture ends that close on the way (they store a position and decide
+/// nothing).
+fn greedy_follow(nodes: &[Node], ip: usize) -> Option<GreedyFollow> {
+    let mut k = ip + 2;
+    while matches!(nodes.get(k), Some(Node::End(_))) {
+        k += 1;
+    }
+    match nodes.get(k) {
+        Some(&Node::Test(ft)) => Some(GreedyFollow::Table(ft)),
+        Some(Node::Seq(bytes)) if !bytes.is_empty() => Some(GreedyFollow::Byte(bytes[0])),
+        _ => None,
+    }
+}
+
 fn lazy_follow_byte(nodes: &[Node], tables: &[[u8; 256]], ip: usize) -> Option<u8> {
     let mut k = ip + 2;
     while matches!(nodes.get(k), Some(Node::End(_))) {
@@ -1498,6 +1545,110 @@ fn emit_lazy_candidates(
             ; pcmpeqb xmm5, [=>lfb]
         ),
     }
+}
+
+/// The end of a lazy loop's block scan: fewer than `need` bytes lie between
+/// `rax` and the loop's limit `r8`, so no further block fits. They were
+/// scanned a byte at a time, up to seventeen of them with a pair, each with
+/// three branches: for `.*?end$` over a line that does not end in `end`,
+/// more time than the blocks before them took. One more block is tested
+/// instead, the last that fits (`r8 - need`), laid over bytes already
+/// scanned, and the positions before `rax` are shifted out of its mask.
+///
+/// What a hit means is what it means in the blocks before: the follow byte
+/// (`found`), or with stops a byte the loop cannot consume (`pop`, or `->bt`
+/// without one). With no hit and no pair every byte up to `r8` is the
+/// loop's, and `atlim` decides the byte at `r8` itself as the byte loop
+/// does. With a pair, `r8` is the input's length and the block leaves the
+/// last `off` positions untested, which is their answer: the literal is
+/// longer than `off` bytes, so it does not fit at any of them, and whatever
+/// the byte loop found there (the follow byte, a stop, the limit) ended in
+/// the same failure, through a candidate that could not match.
+///
+/// Falls through to the byte loop when the limit is nearer the start of the
+/// input than one block. Uses `rcx`, `rdx`, `r10`, `xmm0`, `xmm4`, `xmm5`.
+#[allow(clippy::too_many_arguments)]
+fn emit_lazy_last_block(
+    ops: &mut dynasmrt::x64::Assembler,
+    splats: &mut Vec<(u8, DynamicLabel)>,
+    lfb: DynamicLabel,
+    pair: Option<(i32, DynamicLabel)>,
+    stops: TableStops,
+    fb: u8,
+    need: i32,
+    found: DynamicLabel,
+    atlim: DynamicLabel,
+    pop: Option<DynamicLabel>,
+) {
+    let miss = ops.new_dynamic_label();
+    let short = ops.new_dynamic_label();
+    let fail = |ops: &mut dynasmrt::x64::Assembler| match pop {
+        Some(p) => dynasm!(ops ; jmp =>p),
+        None => dynasm!(ops ; jmp ->bt),
+    };
+    dynasm!(ops
+        ; cmp r8, need
+        ; jb =>short
+        ; mov r10, rax
+        ; mov rax, r8
+        ; sub rax, need
+    );
+    emit_lazy_candidates(ops, lfb, pair);
+    match stops {
+        TableStops::None | TableStops::General => {}
+        TableStops::One(s0) => {
+            let ls0 = intern_splat(splats, ops, s0);
+            dynasm!(ops
+                ; pcmpeqb xmm4, [=>ls0]
+                ; por xmm5, xmm4
+            );
+        }
+        TableStops::Two(s0, s1) => {
+            let ls0 = intern_splat(splats, ops, s0);
+            let ls1 = intern_splat(splats, ops, s1);
+            dynasm!(ops
+                ; movdqa xmm0, xmm4
+                ; pcmpeqb xmm0, [=>ls0]
+                ; por xmm5, xmm0
+                ; pcmpeqb xmm4, [=>ls1]
+                ; por xmm5, xmm4
+            );
+        }
+    }
+    // rcx = how many of the block's positions lie before `r10`, the position
+    // the scan had reached: at least one, and all sixteen when it had
+    // reached the positions the block does not test.
+    dynasm!(ops
+        ; pmovmskb edx, xmm5
+        ; mov rcx, r10
+        ; sub rcx, rax
+        ; cmp rcx, 16
+        ; jae =>miss
+        ; shr edx, cl
+        ; test edx, edx
+        ; jz =>miss
+        ; bsf edx, edx
+        ; lea rax, [r10 + rdx]
+    );
+    if matches!(stops, TableStops::None) {
+        dynasm!(ops ; jmp =>found);
+    } else {
+        dynasm!(ops
+            ; cmp BYTE [r12 + rax], fb as i8
+            ; je =>found
+        );
+        fail(ops);
+    }
+    dynasm!(ops ; =>miss);
+    if pair.is_some() {
+        fail(ops);
+    } else {
+        dynasm!(ops
+            ; mov rax, r8
+            ; jmp =>atlim
+        );
+    }
+    dynasm!(ops ; =>short);
 }
 
 /// Forward dataflow over `nodes`: `has_choice_before[ip]` is true iff some
@@ -1771,6 +1922,9 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
     enum Handler {
         Alt(DynamicLabel, DynamicLabel),
         Greedy(DynamicLabel, DynamicLabel),
+        /// A greedy one-character loop whose continuation begins with one
+        /// byte test: handler, continuation, the test.
+        GreedyFollow(DynamicLabel, DynamicLabel, GreedyFollow),
         /// A lazy one-character loop's entry: handler, continuation, and
         /// the body's byte table.
         Lazy(DynamicLabel, DynamicLabel, usize),
@@ -2149,22 +2303,40 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                             }
                             TableStops::General => {}
                         }
+                        let found = ops.new_dynamic_label();
+                        let atlim = ops.new_dynamic_label();
+                        dynasm!(ops ; ltail:);
+                        if !matches!(stops, TableStops::General) && last_block_enabled() {
+                            emit_lazy_last_block(
+                                &mut ops,
+                                &mut splats,
+                                lfb,
+                                pair_lbl,
+                                stops,
+                                fb,
+                                need,
+                                found,
+                                atlim,
+                                None,
+                            );
+                        }
                         dynasm!(ops
-                            ; ltail:
+                            ; lbytes:
                             ; cmp rax, r8
-                            ; jae >latlim
+                            ; jae =>atlim
                             ; movzx ecx, BYTE [r12 + rax]
                             ; cmp cl, fb as i8
                             ; je >found_fb
                             ; cmp BYTE [r9 + rcx], 0
                             ; je ->bt
                             ; add rax, 1
-                            ; jmp <ltail
-                            ; latlim:
+                            ; jmp <lbytes
+                            ; =>atlim
                             ; cmp rax, r13
                             ; jae ->bt
                             ; cmp BYTE [r12 + rax], fb as i8
                             ; jne ->bt
+                            ; =>found
                             ; found_fb:
                         );
                         if plan.tables[t][fb as usize] != 0 {
@@ -2214,7 +2386,10 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                 } else {
                     // rax/rdx are live (max_pos/min_pos): push via r8.
                     let h = ops.new_dynamic_label();
-                    handlers.push(Handler::Greedy(h, labels[ip + 2]));
+                    handlers.push(match greedy_follow(nodes, ip) {
+                        Some(f) if greedy_retreat_enabled() => Handler::GreedyFollow(h, labels[ip + 2], f),
+                        _ => Handler::Greedy(h, labels[ip + 2]),
+                    });
                     dynasm!(ops
                         ; cmp rdx, rax
                         ; je >nopush
@@ -2952,6 +3127,51 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                     ; jmp =>cont
                 );
             }
+            // GreedyLoop1Char whose continuation begins with a byte test:
+            // retreat to the next position where that test holds, or pop.
+            // `Greedy` gave back one byte and jumped to the continuation,
+            // whose test sent it straight back here through the stack while
+            // the byte was not the one: `[^@]+\.` over `host.org` came
+            // through four times to find its dot. The positions passed over
+            // are the ones that test fails at, and the capture ends between
+            // the loop and the test are stored again by the continuation.
+            // Every position read is one the loop consumed, below the end
+            // of the input.
+            Handler::GreedyFollow(h, cont, follow) => {
+                dynasm!(ops
+                    ; =>h
+                    ; mov rax, [r14 - 24]
+                    ; mov rcx, [r14 - 16]
+                );
+                if let GreedyFollow::Table(ft) = follow {
+                    dynasm!(ops ; lea r9, [=>tbl_labels[ft]]);
+                }
+                dynasm!(ops
+                    ; back:
+                    ; cmp rcx, rax
+                    ; je >pop
+                    ; sub rcx, 1
+                );
+                match follow {
+                    GreedyFollow::Table(_) => dynasm!(ops
+                        ; movzx edx, BYTE [r12 + rcx]
+                        ; cmp BYTE [r9 + rdx], 0
+                        ; je <back
+                    ),
+                    GreedyFollow::Byte(b) => dynasm!(ops
+                        ; cmp BYTE [r12 + rcx], b as i8
+                        ; jne <back
+                    ),
+                }
+                dynasm!(ops
+                    ; mov [r14 - 16], rcx
+                    ; mov rbx, rcx
+                    ; jmp =>cont
+                    ; pop:
+                    ; sub r14, 32
+                    ; jmp ->bt
+                );
+            }
             // NonGreedyLoop1Char: one more iteration at the position
             // reached, if it is below the limit and the byte matches the
             // body; otherwise pop.
@@ -3067,22 +3287,41 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                     }
                     TableStops::General => {}
                 }
+                let found = ops.new_dynamic_label();
+                let atlim = ops.new_dynamic_label();
+                let pop = ops.new_dynamic_label();
+                dynasm!(ops ; htail:);
+                if !matches!(stops, TableStops::General) && last_block_enabled() {
+                    emit_lazy_last_block(
+                        &mut ops,
+                        &mut splats,
+                        lfb,
+                        pair_lbl,
+                        stops,
+                        fb,
+                        need,
+                        found,
+                        atlim,
+                        Some(pop),
+                    );
+                }
                 dynasm!(ops
-                    ; htail:
+                    ; hbytes:
                     ; cmp rax, r8
-                    ; jae >hatlim
+                    ; jae =>atlim
                     ; movzx ecx, BYTE [r12 + rax]
                     ; cmp cl, fb as i8
                     ; je >hfound
                     ; cmp BYTE [r9 + rcx], 0
                     ; je >hpop
                     ; add rax, 1
-                    ; jmp <htail
-                    ; hatlim:
+                    ; jmp <hbytes
+                    ; =>atlim
                     ; cmp rax, r13
                     ; jae >hpop
                     ; cmp BYTE [r12 + rax], fb as i8
                     ; jne >hpop
+                    ; =>found
                     ; hfound:
                     ; cmp rax, r8
                     ; jae >hlast
@@ -3093,6 +3332,7 @@ fn compile(re: &CompiledRegex) -> Option<JitCode> {
                     ; sub r14, 32
                     ; mov rbx, rax
                     ; jmp =>cont
+                    ; =>pop
                     ; hpop:
                     ; sub r14, 32
                     ; jmp ->bt
