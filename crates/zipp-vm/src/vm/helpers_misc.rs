@@ -7000,6 +7000,11 @@ fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_b
     #[cfg(not(feature = "safe-sandbox"))]
     {
         let s_idx = input.heap_index();
+        // The compiled program's answer, where there is one to ask from
+        // here (below): the match as spans, whole then each group.
+        let mut sp = [u32::MAX; 18];
+        let mut compiled = regress::Regex::ATTEMPT_DECLINED;
+        let (mut ngroups, mut subj_len) = (0usize, 0usize);
         let fast = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
             (HeapObj::RegExp(re), HeapObj::Str(js))
                 if js.is_ascii() && js.as_bytes().len() <= u32::MAX as usize =>
@@ -7020,18 +7025,65 @@ fn d3_regexp_bool_core(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_b
                             crate::heap::AsciiPlanMatch::Fallback => None,
                         }
                     }
-                    crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
-                        if !pf.may_match(hay, 0, false) {
-                            Some(None)
-                        } else {
-                            None
+                    other => {
+                        // A search by the regex engine. Its compiled program
+                        // is called from this frame once the byte twin is
+                        // settled: one attempt at 0 for a pattern anchored
+                        // there, the program's own scan loop for the rest,
+                        // and the statics recorded from the spans it leaves.
+                        // Through `d3_regexp_bool_rest` the same answer came
+                        // by way of another frame, an `Option<Range>` per
+                        // group built from those spans, and the spans made
+                        // of them again: half of what an email validator
+                        // spent outside the program itself. Asked before
+                        // the prefilter, which looks for the pattern's first
+                        // atom as that scan loop does.
+                        if re.regex.capture_count() <= 8 {
+                            if let Some(twin) = re.ascii_twin.get() {
+                                let rx: &regress::Regex = match twin {
+                                    Some(twin) => twin,
+                                    None => &re.regex,
+                                };
+                                ngroups = re.regex.capture_count();
+                                subj_len = len;
+                                compiled = if rx.start_anchored() {
+                                    rx.attempt_ascii_spans(hay, 0, &mut sp[2..2 + 2 * ngroups])
+                                } else {
+                                    rx.scan_ascii_spans(hay, 0, &mut sp[2..2 + 2 * ngroups])
+                                };
+                            }
+                        }
+                        match other {
+                            crate::heap::RegExpAsciiDispatch::Prefilter(pf)
+                                if compiled == regress::Regex::ATTEMPT_DECLINED && !pf.may_match(hay, 0, false) =>
+                            {
+                                Some(None)
+                            }
+                            _ => None,
                         }
                     }
-                    crate::heap::RegExpAsciiDispatch::None => None,
                 }
             }
             _ => None,
         };
+        if compiled != regress::Regex::ATTEMPT_DECLINED {
+            if compiled == regress::Regex::ATTEMPT_MISS {
+                return miss_bits;
+            }
+            // An attempt reports its end, a scan `start << 32 | end`.
+            sp[0] = (compiled >> 32) as u32;
+            sp[1] = compiled as u32;
+            Vm::record_statics_from_spans(
+                &mut vm.regexp_last,
+                &mut vm.regexp_last_lazy,
+                &sp,
+                input,
+                s_idx,
+                ngroups,
+                subj_len as u32,
+            );
+            return Value::TRUE.bits();
+        }
         if let Some(hit) = fast {
             return match hit {
                 Some((st, en, len)) => {
@@ -7126,7 +7178,7 @@ fn d3_regexp_bool_rest(vm: &mut Vm, re_idx: u32, input: Value, fbits: u8, miss_b
 }
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-#[inline]
+#[inline(always)]
 fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bits: Option<u64>) -> u64 {
     if !regexp_call_direct_enabled() {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -7158,10 +7210,13 @@ fn d3_regexp_test_inner(vm: &mut Vm, recv_bits: u64, input_bits: u64, callee_bit
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let test_ok = match callee_bits {
-        Some(cb) => vm.captured_regexp_method_is_intrinsic(crate::bytecode::RegExpMethod::Test, Value::from_bits(cb)),
-        None => vm.regexp_method_is_intrinsic(re_idx, "test", crate::vm::native::REGEXP_TEST),
+        Some(cb) => {
+            vm.captured_regexp_method_is_intrinsic(crate::bytecode::RegExpMethod::Test, Value::from_bits(cb))
+                && vm.regexp_exec_fast_ok(re_idx)
+        }
+        None => vm.regexp_test_and_exec_intrinsic(re_idx),
     };
-    if !test_ok || !vm.regexp_exec_fast_ok(re_idx) {
+    if !test_ok {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     d3_regexp_bool_core(vm, re_idx, input, fbits, Value::FALSE.bits())
@@ -7198,18 +7253,29 @@ pub(crate) extern "win64" fn jit_regexp_set_last_index(
     }
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let idx = recv.heap_index();
+    let val = Value::from_bits(val_bits);
     if (!vm.arr_props.is_empty() && vm.arr_props.has(idx))
         || !matches!(vm.heap.get(idx), HeapObj::RegExp(_))
     {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    let val = Value::from_bits(val_bits);
+    // The store a scanning loop makes before every `exec` is a number:
+    // the barrier a heap value needs is a call, kept out of this frame so
+    // that the number's store saves no registers for it.
     if val.is_heap() {
-        vm.store_barrier(crate::heap::gcoracle::JIT_SET_PROP, idx, val);
+        return regexp_set_last_index_heap(vm, idx, val);
     }
-    if let HeapObj::RegExp(re) = vm.heap.get_mut(idx) {
-        re.last_index = val;
-    }
+    vm.heap.set_regexp_last_index(idx, val);
+    0
+}
+
+/// [`jit_regexp_set_last_index`] of a heap value, with its barrier.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cold]
+#[inline(never)]
+fn regexp_set_last_index_heap(vm: &mut Vm, idx: u32, val: Value) -> u64 {
+    vm.store_barrier(crate::heap::gcoracle::JIT_SET_PROP, idx, val);
+    vm.heap.set_regexp_last_index(idx, val);
     0
 }
 
@@ -7305,9 +7371,7 @@ fn exec_spans_non_ascii(
     if start > u16_len {
         vm.regex_subject_units_put(input, u16s);
         if stateful {
-            if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                re.last_index = Value::int(0);
-            }
+            vm.heap.set_regexp_last_index(re_idx, Value::int(0));
         }
         vm.exec_spans.valid = 0;
         return Value::NULL.bits();
@@ -7326,9 +7390,7 @@ fn exec_spans_non_ascii(
     match found {
         None => {
             if stateful {
-                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                    re.last_index = Value::int(0);
-                }
+                vm.heap.set_regexp_last_index(re_idx, Value::int(0));
             }
             vm.exec_spans.valid = 0;
             Value::NULL.bits()
@@ -7344,9 +7406,7 @@ fn exec_spans_non_ascii(
                 }
             }
             if stateful {
-                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                    re.last_index = Value::int(m.range.end as i32);
-                }
+                vm.heap.set_regexp_last_index(re_idx, Value::int(m.range.end as i32));
             }
             vm.regexp_record_statics_caps(
                 input,
@@ -7448,21 +7508,29 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
                 Some(twin) => twin,
                 None => &re.regex,
             };
-            if !(sticky || (start == 0 && rx.start_anchored())) {
-                return None;
+            if sticky || (start == 0 && rx.start_anchored()) {
+                let end = rx.attempt_ascii_spans(hay, start, &mut sp[..2 * ngroups]);
+                if end == regress::Regex::ATTEMPT_DECLINED {
+                    return None;
+                }
+                (end != regress::Regex::ATTEMPT_MISS).then_some((start, end as usize, false))
+            } else {
+                // A search: the compiled program's scan loop, when the
+                // search is that loop's alone (`scan_ascii_spans`). The
+                // prefilter is not asked first: it looks for the pattern's
+                // first atom, which is how that loop finds its candidates.
+                let found = rx.scan_ascii_spans(hay, start, &mut sp[..2 * ngroups]);
+                if found == regress::Regex::ATTEMPT_DECLINED {
+                    return None;
+                }
+                (found != regress::Regex::ATTEMPT_MISS)
+                    .then_some(((found >> 32) as usize, (found & 0xFFFF_FFFF) as usize, false))
             }
-            let end = rx.attempt_ascii_spans(hay, start, &mut sp[..2 * ngroups]);
-            if end == regress::Regex::ATTEMPT_DECLINED {
-                return None;
-            }
-            (end != regress::Regex::ATTEMPT_MISS).then_some((start, end as usize, false))
         }
     };
     let Some((mstart, mend, by_plan)) = hit else {
         if stateful {
-            if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                re.last_index = Value::int(0);
-            }
+            vm.heap.set_regexp_last_index(re_idx, Value::int(0));
         }
         vm.exec_spans.valid = 0;
         return Some(Value::NULL.bits());
@@ -7471,13 +7539,21 @@ fn exec_spans_single_attempt(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value,
     let ngroups = if by_plan { 0 } else { ngroups };
     // A `.length` read of a group that took no part throws: the
     // interpreter's to do, before `lastIndex` or the statics move.
-    if req_len_mask != 0 && (0..ngroups).any(|g| req_len_mask & (1 << (g + 1)) != 0 && sp[2 * g] == u32::MAX) {
-        return Some(crate::codegen::SELF_CALL_DEOPT);
+    // (Bit 0 is the whole match, which is there: a tokenizer's
+    // `m[0].length` asks about no group.)
+    let mut asked = (req_len_mask >> 1) as u32;
+    while asked != 0 {
+        let g = asked.trailing_zeros() as usize;
+        if g >= ngroups {
+            break;
+        }
+        if sp[2 * g] == u32::MAX {
+            return Some(crate::codegen::SELF_CALL_DEOPT);
+        }
+        asked &= asked - 1;
     }
     if stateful {
-        if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-            re.last_index = Value::int(mend as i32);
-        }
+        vm.heap.set_regexp_last_index(re_idx, Value::int(mend as i32));
     }
     vm.exec_spans.spans[0] = mstart as u32;
     vm.exec_spans.spans[1] = mend as u32;
@@ -7620,9 +7696,7 @@ fn exec_spans_core(
         };
         if start > subj_len {
             if stateful {
-                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                    re.last_index = Value::int(0);
-                }
+                vm.heap.set_regexp_last_index(re_idx, Value::int(0));
             }
             vm.exec_spans.valid = 0;
             return Value::NULL.bits();
@@ -7665,18 +7739,14 @@ fn exec_spans_core(
             return match hit {
                 None => {
                     if stateful {
-                        if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                            re.last_index = Value::int(0);
-                        }
+                        vm.heap.set_regexp_last_index(re_idx, Value::int(0));
                     }
                     vm.exec_spans.valid = 0;
                     Value::NULL.bits()
                 }
                 Some((st, en)) => {
                     if stateful {
-                        if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                            re.last_index = Value::int(en as i32);
-                        }
+                        vm.heap.set_regexp_last_index(re_idx, Value::int(en as i32));
                     }
                     vm.regexp_record_statics_literal(input, s_idx, st, en, subj_len, true);
                     vm.exec_spans.spans[0] = st as u32;
@@ -7712,9 +7782,7 @@ fn exec_spans_core(
         match found {
             None => {
                 if stateful {
-                    if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                        re.last_index = Value::int(0);
-                    }
+                    vm.heap.set_regexp_last_index(re_idx, Value::int(0));
                 }
                 vm.exec_spans.valid = 0;
                 Value::NULL.bits()
@@ -7731,9 +7799,7 @@ fn exec_spans_core(
                     }
                 }
                 if stateful {
-                    if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                        re.last_index = Value::int(r.end as i32);
-                    }
+                    vm.heap.set_regexp_last_index(re_idx, Value::int(r.end as i32));
                 }
                 vm.regexp_record_statics_caps(
                     input,
@@ -7806,7 +7872,17 @@ pub(crate) extern "win64" fn jit_regexp_exec_spans(
     if let Some(r) = exec_spans_single_attempt(vm, recv.heap_index(), input.heap_index(), input, req_masks) {
         return r;
     }
-    exec_spans_core(vm, recv.heap_index(), input.heap_index(), input, req_masks, false)
+    exec_spans_general(vm, recv.heap_index(), input.heap_index(), input, req_masks)
+}
+
+/// [`exec_spans_core`] out of [`jit_regexp_exec_spans`]'s frame: the calls
+/// the single-attempt lane answers (a tokenizer's sticky rules, a plan's
+/// search) were paying for the locals and saved registers of the general
+/// search they never reach.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(never)]
+fn exec_spans_general(vm: &mut Vm, re_idx: u32, s_idx: u32, input: Value, req_masks: u64) -> u64 {
+    exec_spans_core(vm, re_idx, s_idx, input, req_masks, false)
 }
 
 /// Escape-free span-cached `str.match(re)` (non-global): skips match Array,
@@ -7939,12 +8015,64 @@ pub(crate) extern "win64" fn jit_regexp_exec_bool_reg(
         let sticky = (fbits & ITFB_STICKY) != 0;
         let start = li_v.as_int().max(0) as usize;
         if start > subj_len {
-            if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                re.last_index = Value::int(0);
-            }
+            vm.heap.set_regexp_last_index(re_idx, Value::int(0));
             super::builtins::builtin_stats_count(vm, recv, "exec");
             super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
             return Value::NULL.bits();
+        }
+        // A search by the regex engine, and one its compiled program's scan
+        // loop does alone (`scan_ascii_spans`): asked before the prefilter
+        // below, which looks for the pattern's first atom, as that loop does
+        // to find its candidates. The groups come back as spans in a buffer
+        // of this call's: the span cache is not a null-checked exec's to
+        // write, an earlier result may still be read from it.
+        let scan_groups = match vm.heap.get(re_idx) {
+            HeapObj::RegExp(re)
+                if !sticky
+                    && re.regex.capture_count() <= 8
+                    && matches!(
+                        re.core.ascii_dispatch_cached(),
+                        crate::heap::RegExpAsciiDispatch::Prefilter(_) | crate::heap::RegExpAsciiDispatch::None
+                    ) =>
+            {
+                Some(re.regex.capture_count())
+            }
+            _ => None,
+        };
+        if let Some(ngroups) = scan_groups {
+            vm.ensure_regexp_ascii_twin_deferred(re_idx, subj_len);
+            let mut sp = [u32::MAX; 18];
+            let scanned = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
+                (HeapObj::RegExp(re), HeapObj::Str(js)) => {
+                    let rx: &regress::Regex = match re.ascii_twin.get() {
+                        Some(Some(twin)) => twin,
+                        _ => &re.regex,
+                    };
+                    rx.scan_ascii_spans(js.as_bytes(), start, &mut sp[2..2 + 2 * ngroups])
+                }
+                _ => regress::Regex::ATTEMPT_DECLINED,
+            };
+            if scanned != regress::Regex::ATTEMPT_DECLINED {
+                super::builtins::builtin_stats_count(vm, recv, "exec");
+                super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
+                if scanned == regress::Regex::ATTEMPT_MISS {
+                    vm.heap.set_regexp_last_index(re_idx, Value::int(0));
+                    return Value::NULL.bits();
+                }
+                sp[0] = (scanned >> 32) as u32;
+                sp[1] = scanned as u32;
+                vm.heap.set_regexp_last_index(re_idx, Value::int(sp[1] as i32));
+                Vm::record_statics_from_spans(
+                    &mut vm.regexp_last,
+                    &mut vm.regexp_last_lazy,
+                    &sp,
+                    input,
+                    s_idx,
+                    ngroups,
+                    subj_len as u32,
+                );
+                return Value::TRUE.bits();
+            }
         }
         let fast = match (vm.heap.get(re_idx), vm.heap.get(s_idx)) {
             (HeapObj::RegExp(re), HeapObj::Str(js)) => {
@@ -7980,15 +8108,11 @@ pub(crate) extern "win64" fn jit_regexp_exec_bool_reg(
             super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
             return match hit {
                 None => {
-                    if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                        re.last_index = Value::int(0);
-                    }
+                    vm.heap.set_regexp_last_index(re_idx, Value::int(0));
                     Value::NULL.bits()
                 }
                 Some((st, en)) => {
-                    if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                        re.last_index = Value::int(en as i32);
-                    }
+                    vm.heap.set_regexp_last_index(re_idx, Value::int(en as i32));
                     vm.regexp_record_statics_literal(input, s_idx, st, en, subj_len, true);
                     Value::TRUE.bits()
                 }
@@ -8018,15 +8142,11 @@ pub(crate) extern "win64" fn jit_regexp_exec_bool_reg(
         super::proxy_regexp::rxstats::count_call_direct_hit(false, true);
         return match found {
             None => {
-                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                    re.last_index = Value::int(0);
-                }
+                vm.heap.set_regexp_last_index(re_idx, Value::int(0));
                 Value::NULL.bits()
             }
             Some(r) => {
-                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                    re.last_index = Value::int(r.end as i32);
-                }
+                vm.heap.set_regexp_last_index(re_idx, Value::int(r.end as i32));
                 vm.regexp_record_statics_caps(
                     input,
                     s_idx,
@@ -8127,9 +8247,7 @@ pub(crate) extern "win64" fn jit_str_match_bool_reg(
                 _ => false,
             };
             if no_match {
-                if let HeapObj::RegExp(re) = vm.heap.get_mut(re_idx) {
-                    re.last_index = Value::int(0);
-                }
+                vm.heap.set_regexp_last_index(re_idx, Value::int(0));
                 super::builtins::builtin_stats_count(vm, recv, "match");
                 super::proxy_regexp::rxstats::count_string_call_direct_hit(false, true);
                 return Value::NULL.bits();
@@ -14395,9 +14513,7 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
         if val.is_heap() {
             vm.store_barrier(crate::heap::gcoracle::JIT_SET_PROP, idx, val);
         }
-        if let HeapObj::RegExp(re) = vm.heap.get_mut(idx) {
-            re.last_index = val;
-        }
+        vm.heap.set_regexp_last_index(idx, val);
         return 0;
     }
     vm.store_barrier(

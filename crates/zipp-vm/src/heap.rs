@@ -6056,6 +6056,9 @@ impl StrBytes {
         StrBytes(text.as_bytes().to_vec())
     }
 
+    /// No bytes, as a constant.
+    const EMPTY: StrBytes = StrBytes(Vec::new());
+
     #[inline]
     fn from_utf8(bytes: Vec<u8>) -> StrBytes {
         StrBytes(bytes)
@@ -6211,6 +6214,46 @@ impl StrBytes {
         }
     }
 
+    /// Make an EMPTY inline buffer hold `s` (`s.len() <= STR_INLINE_CAP`),
+    /// where it stands: two overlapping loads and stores of the widest word
+    /// that fits, in place of a call to `memcpy` for a handful of bytes. The
+    /// bytes past `s` stay the zeroes an empty buffer holds.
+    #[inline(always)]
+    fn set_inline(&mut self, s: &[u8]) {
+        let len = s.len();
+        debug_assert!(self.is_inline() && self.as_slice().is_empty() && len <= STR_INLINE_CAP);
+        if len > STR_INLINE_CAP {
+            return;
+        }
+        // SAFETY: the inline form is `STR_INLINE_CAP` bytes then the tag, and
+        // every pair below reads and writes within `[0, len)`: `s` on one
+        // side, the buffer (`len <= STR_INLINE_CAP`) on the other.
+        unsafe {
+            let src = s.as_ptr();
+            let dst = self.inline.buf.as_mut_ptr();
+            if len >= 16 {
+                let (a, b) = (src.cast::<u128>().read_unaligned(), src.add(len - 16).cast::<u128>().read_unaligned());
+                dst.cast::<u128>().write_unaligned(a);
+                dst.add(len - 16).cast::<u128>().write_unaligned(b);
+            } else if len >= 8 {
+                let (a, b) = (src.cast::<u64>().read_unaligned(), src.add(len - 8).cast::<u64>().read_unaligned());
+                dst.cast::<u64>().write_unaligned(a);
+                dst.add(len - 8).cast::<u64>().write_unaligned(b);
+            } else if len >= 4 {
+                let (a, b) = (src.cast::<u32>().read_unaligned(), src.add(len - 4).cast::<u32>().read_unaligned());
+                dst.cast::<u32>().write_unaligned(a);
+                dst.add(len - 4).cast::<u32>().write_unaligned(b);
+            } else if len >= 2 {
+                let (a, b) = (src.cast::<u16>().read_unaligned(), src.add(len - 2).cast::<u16>().read_unaligned());
+                dst.cast::<u16>().write_unaligned(a);
+                dst.add(len - 2).cast::<u16>().write_unaligned(b);
+            } else if len == 1 {
+                *dst = *src;
+            }
+            self.inline.tag = 0x80 | (len as u8);
+        }
+    }
+
     #[inline]
     fn from_slice(s: &[u8]) -> StrBytes {
         let len = s.len();
@@ -6286,6 +6329,14 @@ impl StrBytes {
     fn from_text_slice(text: &str) -> StrBytes {
         Self::from_slice(text.as_bytes())
     }
+
+    /// No bytes, as a constant: the inline form with a length of zero.
+    const EMPTY: StrBytes = StrBytes {
+        inline: InlineStr {
+            buf: [0u8; STR_INLINE_CAP],
+            tag: 0x80,
+        },
+    };
 
     #[inline]
     fn from_utf8(bytes: Vec<u8>) -> StrBytes {
@@ -6895,6 +6946,43 @@ impl JsStr {
             cursor: Cell::new(0),
             marks: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The empty string as a value to write over: it owns no allocation, so
+    /// the write needs no drop.
+    ///
+    /// A constant, so that the slot is filled from an image in the binary.
+    /// Built field by field at the call it was assembled on the stack and
+    /// copied into the slot with 16-byte loads laid over the narrower stores
+    /// that had just made it (the bytes of the union go as a block, padding
+    /// and all), which store-to-load forwarding cannot serve: a stall in
+    /// every string a match, a capture or a split produced.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[allow(clippy::declare_interior_mutable_const)]
+    const BLANK: JsStr = JsStr {
+        units: 0,
+        wellformed: true,
+        bytes: StrBytes::EMPTY,
+        ascii: true,
+        memo_state: 0,
+        cursor: Cell::new(0),
+        marks: std::cell::OnceCell::new(),
+    };
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    fn blank() -> JsStr {
+        Self::BLANK
+    }
+
+    /// Turn a [`Self::blank`] into the ASCII string `bytes`
+    /// (`bytes.len() <= STR_INLINE_CAP`), in place.
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    #[inline(always)]
+    fn fill_inline_ascii(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.is_ascii(), "fill_inline_ascii: caller's ascii proof failed");
+        self.bytes.set_inline(bytes);
+        self.units = bytes.len() as u32;
     }
 
     /// Construct from known-ASCII bytes without heap allocation when `bytes.len() <= STR_INLINE_CAP`.
@@ -8760,6 +8848,19 @@ pub enum RegExpAsciiPlan {
         first_tbl: [u8; 16],
         single_first: Option<u8>,
     },
+    /// `lead* seq`: an unbounded optional run of one class in front of a
+    /// [`Self::DetSeq`] sequence that begins with a byte the class does not
+    /// hold (`/\s*[,;]\s*/`, `/\s*=\s*/`: the separators `split` is given).
+    /// A match starts where the run before the sequence's first byte starts,
+    /// so the search is the sequence's own, a block of bytes at a time, and
+    /// a walk back over the run. Unanchored at both ends.
+    LeadRun {
+        lead_lut: [u64; 2],
+        steps: Box<[DetStep]>,
+        first_lut: [u64; 2],
+        first_tbl: [u8; 16],
+        single_first: Option<u8>,
+    },
     /// Escaped delimited literal `open (?: body | escape esc_body )* close`
     /// (e.g. `/"(?:[^"\\\n]|\\.)*"/`), where `body_lut` contains neither `close`
     /// nor `escape` (zero backtracking, O(n)).
@@ -8887,12 +8988,28 @@ impl RegExpAsciiPlan {
         None
     }
 
+    /// Whether the class `lut` holds the ASCII byte `b`.
+    ///
+    /// The word is picked by a select between the two, not by an index.
+    /// Indexed by `b >> 6` the array had to be in memory, so every loop that
+    /// tests a byte per trip copied the table to its own stack and read the
+    /// word back from the copy on each one: a store and a dependent load per
+    /// byte of a run. Selected, the two words stay in registers. A byte of
+    /// 128 or more is still the caller's mistake (plans search ASCII
+    /// subjects only) and still stops here, as the index out of bounds did.
     #[inline(always)]
     pub(crate) fn lut_has(lut: [u64; 2], b: u8) -> bool {
-        debug_assert!(b < 128);
-        let word = (b >> 6) as usize;
-        let bit = b & 63;
-        ((lut[word] >> bit) & 1) != 0
+        if b >= 128 {
+            Self::lut_non_ascii();
+        }
+        let word = if b < 64 { lut[0] } else { lut[1] };
+        ((word >> (b & 63)) & 1) != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lut_non_ascii() -> ! {
+        panic!("an ASCII plan was given a non-ASCII byte");
     }
 
     #[inline(always)]
@@ -8963,7 +9080,7 @@ impl RegExpAsciiPlan {
                 if (*anchor_start && pos != 0) || st >= len || !Self::lut_has(*first_lut, hay[st]) {
                     return AsciiPlanMatch::Miss;
                 }
-                return match Self::det_seq_at(steps, hay, st, *anchor_end) {
+                return match Self::det_seq_at_inl(steps, hay, st, *anchor_end) {
                     Some(en) => AsciiPlanMatch::Found(st, en),
                     None => AsciiPlanMatch::Miss,
                 };
@@ -8988,9 +9105,29 @@ impl RegExpAsciiPlan {
                 _ => None,
             };
             if let Some(lut) = first {
-                if pos >= hay.len() || !Self::lut_has(lut, hay[pos]) {
+                let len = hay.len();
+                if pos >= len || !Self::lut_has(lut, hay[pos]) {
                     return AsciiPlanMatch::Miss;
                 }
+                // The attempt itself. A class run is read here (its first
+                // byte is in the class, and `min >= 1`); the other two are
+                // `find_next`'s, called without `find_next_checked` between.
+                if let RegExpAsciiPlan::CharClass { lut, min, max } = self {
+                    let lim = pos.saturating_add(*max as usize).min(len);
+                    let mut i = pos + 1;
+                    while i < lim && Self::lut_has(*lut, hay[i]) {
+                        i += 1;
+                    }
+                    return if i - pos >= *min as usize {
+                        AsciiPlanMatch::Found(pos, i)
+                    } else {
+                        AsciiPlanMatch::Miss
+                    };
+                }
+                return match self.find_next(hay, pos, true) {
+                    Some((st, en)) => AsciiPlanMatch::Found(st, en),
+                    None => AsciiPlanMatch::Miss,
+                };
             }
         }
         self.find_next_checked(hay, pos, sticky)
@@ -9116,10 +9253,143 @@ impl RegExpAsciiPlan {
                     None => AsciiPlanMatch::Miss,
                 }
             }
+            // As for `DetSeq` above: outside `find_next`'s frame.
+            RegExpAsciiPlan::LeadRun {
+                lead_lut,
+                steps,
+                first_lut,
+                first_tbl,
+                single_first,
+            } => match Self::pair_span(Self::lead_run_find(
+                *lead_lut,
+                steps,
+                *first_lut,
+                first_tbl,
+                *single_first,
+                hay,
+                pos,
+                sticky,
+            )) {
+                Some((st, en)) => AsciiPlanMatch::Found(st, en),
+                None => AsciiPlanMatch::Miss,
+            },
             _ => match self.find_next(hay, pos, sticky) {
                 Some((st, en)) => AsciiPlanMatch::Found(st, en),
                 None => AsciiPlanMatch::Miss,
             },
+        }
+    }
+
+    /// The search of a [`Self::LeadRun`] plan: the leftmost match at or after
+    /// `pos`, or the one at `pos` (`sticky`).
+    ///
+    /// The sequence after the run starts with a byte outside the run's
+    /// class, so an attempt at `q` succeeds exactly when the sequence
+    /// matches where the run from `q` ends. The leftmost such `q` is
+    /// therefore the start of the run in front of the leftmost match of the
+    /// sequence (a start before that run would end its own run earlier, at a
+    /// match of the sequence further left than the leftmost one).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn lead_run_find(
+        lead_lut: [u64; 2],
+        steps: &[DetStep],
+        first_lut: [u64; 2],
+        first_tbl: &[u8; 16],
+        single_first: Option<u8>,
+        hay: &[u8],
+        pos: usize,
+        sticky: bool,
+    ) -> (usize, usize) {
+        let len = hay.len();
+        if sticky {
+            let mut at = pos;
+            while at < len && Self::lut_has(lead_lut, hay[at]) {
+                at += 1;
+            }
+            if at >= len || !Self::lut_has(first_lut, hay[at]) {
+                return Self::NO_SPAN;
+            }
+            return match Self::det_seq_at_inl(steps, hay, at, false) {
+                Some(en) => (pos, en),
+                None => Self::NO_SPAN,
+            };
+        }
+        match Self::lead_run_next(lead_lut, steps, first_lut, first_tbl, single_first, hay, pos) {
+            Some(span) => span,
+            None => Self::NO_SPAN,
+        }
+    }
+
+    /// The unanchored search of [`Self::lead_run_find`], for the loops that
+    /// run it once per match (`for_each_match` where there is no block
+    /// search to give the loop, and the single search above). A separator
+    /// is a byte or three, so each candidate is one inline attempt.
+    #[inline(always)]
+    fn lead_run_next(
+        lead_lut: [u64; 2],
+        steps: &[DetStep],
+        first_lut: [u64; 2],
+        first_tbl: &[u8; 16],
+        single_first: Option<u8>,
+        hay: &[u8],
+        pos: usize,
+    ) -> Option<(usize, usize)> {
+        let len = hay.len();
+        let mut cur = pos;
+        while cur < len {
+            let at = match single_first {
+                Some(b) => cur + memchr::memchr(b, &hay[cur..])?,
+                None => Self::find_first_in_lut(first_lut, first_tbl, hay, cur)?,
+            };
+            if let Some(en) = Self::det_seq_at_inl(steps, hay, at, false) {
+                let mut st = at;
+                while st > pos && Self::lut_has(lead_lut, hay[st - 1]) {
+                    st -= 1;
+                }
+                return Some((st, en));
+            }
+            cur = at + 1;
+        }
+        None
+    }
+
+    /// The `LeadRun` loop of [`Self::for_each_match`] with the sequence's
+    /// first byte looked for sixteen bytes at a time, in this frame. The
+    /// field between two separators is a dozen bytes: read one at a time
+    /// they were three cycles each (the class test and two branches), most
+    /// of what finding a separator cost. The attempt stays a byte at a
+    /// time, a separator being one to three of them.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn lead_run_each_ssse3<F: FnMut(usize, usize)>(
+        lead_lut: [u64; 2],
+        steps: &[DetStep],
+        first_lut: [u64; 2],
+        first_tbl: &[u8; 16],
+        hay: &[u8],
+        f: &mut F,
+    ) {
+        let len = hay.len();
+        // `floor`: where the match before ended, which a lead run stops at.
+        let (mut cur, mut floor) = (0usize, 0usize);
+        while cur < len {
+            // SAFETY: the caller's feature check covers this call.
+            let Some(at) = (unsafe { Self::first_in_class_ssse3(first_tbl, first_lut, hay, cur) }) else {
+                return;
+            };
+            match Self::det_seq_at_inl(steps, hay, at, false) {
+                Some(en) => {
+                    let mut st = at;
+                    while st > floor && Self::lut_has(lead_lut, hay[st - 1]) {
+                        st -= 1;
+                    }
+                    f(st, en);
+                    cur = en;
+                    floor = en;
+                }
+                None => cur = at + 1,
+            }
         }
     }
 
@@ -9172,6 +9442,33 @@ impl RegExpAsciiPlan {
                     }
                     None => cur = st + 1,
                 }
+            }
+            return true;
+        }
+        if let RegExpAsciiPlan::LeadRun {
+            lead_lut,
+            steps,
+            first_lut,
+            first_tbl,
+            single_first,
+        } = self
+        {
+            #[cfg(target_arch = "x86_64")]
+            if Self::has_ssse3() {
+                // SAFETY: SSSE3 checked above.
+                unsafe { Self::lead_run_each_ssse3(*lead_lut, steps, *first_lut, first_tbl, hay, &mut f) };
+                return true;
+            }
+            // A match is never empty: the sequence starts with a byte.
+            let mut cur = 0usize;
+            while cur < len {
+                let Some((st, en)) =
+                    Self::lead_run_next(*lead_lut, steps, *first_lut, first_tbl, *single_first, hay, cur)
+                else {
+                    break;
+                };
+                f(st, en);
+                cur = en;
             }
             return true;
         }
@@ -9313,22 +9610,25 @@ impl RegExpAsciiPlan {
         single_first: Option<u8>,
         hay: &[u8],
         pos: usize,
-    ) -> Option<(usize, usize)> {
+    ) -> (usize, usize) {
         let len = hay.len();
         let mut cur = pos;
         while cur < len {
-            let st = if let Some(b0) = single_first {
-                cur + memchr::memchr(b0, &hay[cur..])?
+            let first = if let Some(b0) = single_first {
+                memchr::memchr(b0, &hay[cur..]).map(|rel| cur + rel)
             } else {
                 // SAFETY: the caller's feature check covers these calls.
-                unsafe { Self::first_in_class_avx2(first_tbl, first_lut, hay, cur)? }
+                unsafe { Self::first_in_class_avx2(first_tbl, first_lut, hay, cur) }
+            };
+            let Some(st) = first else {
+                return Self::NO_SPAN;
             };
             if let Some(en) = unsafe { Self::det_seq_at_ssse3(steps, hay, st, anchor_end) } {
-                return Some((st, en));
+                return (st, en);
             }
             cur = st + 1;
         }
-        None
+        Self::NO_SPAN
     }
 
     /// [`Self::det_seq_at_inl`] with its runs measured a block at a time.
@@ -9382,22 +9682,25 @@ impl RegExpAsciiPlan {
         single_first: Option<u8>,
         hay: &[u8],
         pos: usize,
-    ) -> Option<(usize, usize)> {
+    ) -> (usize, usize) {
         let len = hay.len();
         let mut cur = pos;
         while cur < len {
-            let st = if let Some(b0) = single_first {
-                cur + memchr::memchr(b0, &hay[cur..])?
+            let first = if let Some(b0) = single_first {
+                memchr::memchr(b0, &hay[cur..]).map(|rel| cur + rel)
             } else {
                 // SAFETY: the caller's feature check covers these calls.
-                unsafe { Self::first_in_class_ssse3(first_tbl, first_lut, hay, cur)? }
+                unsafe { Self::first_in_class_ssse3(first_tbl, first_lut, hay, cur) }
+            };
+            let Some(st) = first else {
+                return Self::NO_SPAN;
             };
             if let Some(en) = unsafe { Self::det_seq_at_ssse3(steps, hay, st, anchor_end) } {
-                return Some((st, en));
+                return (st, en);
             }
             cur = st + 1;
         }
-        None
+        Self::NO_SPAN
     }
 
     /// The `DetSeq` loop of [`Self::for_each_match`] a block at a time.
@@ -9454,17 +9757,33 @@ impl RegExpAsciiPlan {
         {
             // SAFETY: each call follows its feature check.
             if Self::has_avx2() {
-                return unsafe {
+                return Self::pair_span(unsafe {
                     Self::det_seq_find_avx2(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
-                };
+                });
             }
             if Self::has_ssse3() {
-                return unsafe {
+                return Self::pair_span(unsafe {
                     Self::det_seq_find_ssse3(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
-                };
+                });
             }
         }
-        Self::det_seq_find_scalar(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos)
+        Self::pair_span(Self::det_seq_find_scalar(steps, anchor_end, first_lut, first_tbl, single_first, hay, pos))
+    }
+
+    /// "No match" from a search that reports its span in two registers.
+    ///
+    /// An `Option<(usize, usize)>` is three words and comes back through
+    /// memory: the search stored the two ends as words, and the caller, which
+    /// went on to copy them into its own result, read both back with one
+    /// 16-byte load that store-to-load forwarding cannot serve. A stall on
+    /// every match the searches below reported, where the pair they return
+    /// now never leaves the registers.
+    const NO_SPAN: (usize, usize) = (usize::MAX, 0);
+
+    /// A [`Self::NO_SPAN`]-coded span as the option the callers match on.
+    #[inline(always)]
+    fn pair_span(span: (usize, usize)) -> Option<(usize, usize)> {
+        (span.0 != usize::MAX).then_some(span)
     }
 
     /// [`Self::det_seq_find`] a byte at a time.
@@ -9477,21 +9796,24 @@ impl RegExpAsciiPlan {
         single_first: Option<u8>,
         hay: &[u8],
         pos: usize,
-    ) -> Option<(usize, usize)> {
+    ) -> (usize, usize) {
         let len = hay.len();
         let mut cur = pos;
         while cur < len {
-            let st = if let Some(b0) = single_first {
-                cur + memchr::memchr(b0, &hay[cur..])?
+            let first = if let Some(b0) = single_first {
+                memchr::memchr(b0, &hay[cur..]).map(|rel| cur + rel)
             } else {
-                Self::find_first_in_lut(first_lut, first_tbl, hay, cur)?
+                Self::find_first_in_lut(first_lut, first_tbl, hay, cur)
+            };
+            let Some(st) = first else {
+                return Self::NO_SPAN;
             };
             if let Some(en) = Self::det_seq_at_inl(steps, hay, st, anchor_end) {
-                return Some((st, en));
+                return (st, en);
             }
             cur = st + 1;
         }
-        None
+        Self::NO_SPAN
     }
 
     /// [`Self::det_seq_at`] in the caller's frame, for a search loop.
@@ -9538,8 +9860,23 @@ impl RegExpAsciiPlan {
     /// Find the leftmost match `(start, end)` at or after `pos` (`sticky`: only
     /// at `pos`) on an all-ASCII `hay`. Every returned match has `end > start`
     /// except `FullClass { min: 0 }` on empty input.
-    #[inline]
+    #[inline(always)]
     pub fn find_next(&self, hay: &[u8], pos: usize, sticky: bool) -> Option<(usize, usize)> {
+        Self::pair_span(self.find_next_pair(hay, pos, sticky))
+    }
+
+    /// [`Self::find_next`] with its span in two registers ([`Self::NO_SPAN`]
+    /// for none): the one copy of every plan's search.
+    #[inline(never)]
+    fn find_next_pair(&self, hay: &[u8], pos: usize, sticky: bool) -> (usize, usize) {
+        match self.find_next_body(hay, pos, sticky) {
+            Some(span) => span,
+            None => Self::NO_SPAN,
+        }
+    }
+
+    #[inline(always)]
+    fn find_next_body(&self, hay: &[u8], pos: usize, sticky: bool) -> Option<(usize, usize)> {
         let len = hay.len();
         if pos > len {
             return None;
@@ -9791,6 +10128,22 @@ impl RegExpAsciiPlan {
                 }
                 Self::det_seq_find(steps, *anchor_end, *first_lut, first_tbl, *single_first, hay, pos)
             }
+            RegExpAsciiPlan::LeadRun {
+                lead_lut,
+                steps,
+                first_lut,
+                first_tbl,
+                single_first,
+            } => Self::pair_span(Self::lead_run_find(
+                *lead_lut,
+                steps,
+                *first_lut,
+                first_tbl,
+                *single_first,
+                hay,
+                pos,
+                sticky,
+            )),
             RegExpAsciiPlan::EscapedDelim {
                 open,
                 escape,
@@ -10434,14 +10787,25 @@ impl RegExpAsciiPlan {
         if steps.len() < 2 || !steps.iter().any(|s| s.min_len() >= 1) {
             return None;
         }
-        // Require a mandatory leading step when unanchored so `first_lut` stays
-        // tight and leading-optional patterns (like `/\s*[,;]\s*/`) keep using
-        // `zipp-regress`'s `suffix_start` SIMD prefilter.
-        if !anchor_start && steps[0].min_len() == 0 {
+        // An unanchored sequence needs a mandatory first step for `first_lut`
+        // to name where a match can start. One shape without it is served: an
+        // unbounded optional run of a class, then a mandatory class
+        // (`LeadRun`, below); any other keeps to the regex engine.
+        let lead_run = !anchor_start && steps[0].min_len() == 0;
+        if lead_run
+            && (anchor_end
+                || !matches!(steps[0], DetStep::Class { min: 0, max: u32::MAX, .. })
+                || !matches!(steps[1], DetStep::Class { min: 1.., .. }))
+        {
             return None;
         }
         let mut follow = [0u64; 2];
-        for step in steps.iter().rev() {
+        // What the sequence after the first step can start with.
+        let mut rest_first = [0u64; 2];
+        for (k, step) in steps.iter().enumerate().rev() {
+            if k == 0 {
+                rest_first = follow;
+            }
             match *step {
                 DetStep::Class { lut, min, max, .. } => {
                     if min != max && ((lut[0] & follow[0]) != 0 || (lut[1] & follow[1]) != 0) {
@@ -10468,6 +10832,32 @@ impl RegExpAsciiPlan {
         }
         if follow == [0, 0] {
             return None;
+        }
+        if lead_run {
+            // The loop above proved the run's class and `rest_first` (the
+            // second step's class, that step being mandatory) disjoint.
+            let DetStep::Class { lut: lead_lut, .. } = steps[0] else {
+                return None;
+            };
+            let first_lut = rest_first;
+            if first_lut == [0, 0] || (lead_lut[0] & first_lut[0]) != 0 || (lead_lut[1] & first_lut[1]) != 0 {
+                return None;
+            }
+            let single_first = (first_lut[0].count_ones() + first_lut[1].count_ones() == 1).then(|| {
+                if first_lut[0] != 0 {
+                    first_lut[0].trailing_zeros() as u8
+                } else {
+                    64 + first_lut[1].trailing_zeros() as u8
+                }
+            });
+            steps.remove(0);
+            return Some(RegExpAsciiPlan::LeadRun {
+                lead_lut,
+                steps: steps.into_boxed_slice(),
+                first_lut,
+                first_tbl: Self::lut_nibble_tbl(first_lut),
+                single_first,
+            });
         }
         let single_first = if follow[0].count_ones() + follow[1].count_ones() == 1 {
             Some(if follow[0] != 0 {
@@ -12185,6 +12575,11 @@ pub enum HeapObj {
 }
 
 impl HeapObj {
+    /// [`JsStr::BLANK`] as a heap object, for the writes that install one
+    /// in a recycled slot before filling it in place.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[allow(clippy::declare_interior_mutable_const)]
+    const BLANK_STR: HeapObj = HeapObj::Str(JsStr::BLANK);
     /// [`HeapObj::resident_payload_bytes`] for an object about to be
     /// allocated, inline for the variants a program allocates by the million
     /// and the call for the rest. Every allocation sized its payload through
@@ -16212,6 +16607,23 @@ impl Heap {
         }
     }
 
+    /// [`Heap::reuse_slot_write`] of `HeapObj::Str(js)`, for the reason
+    /// [`Heap::reuse_slot_write_array`] gives: the enum was built on the
+    /// stack one byte off the string's own alignment and copied into the slot
+    /// with three 16-byte loads, each across two of the stores before it. The
+    /// string's words now go from where the caller made them into a blank
+    /// `Str` installed first.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn reuse_slot_write_str(&mut self, idx: u32, js: JsStr) {
+        self.reuse_slot_write(idx, HeapObj::BLANK_STR);
+        if let HeapObj::Str(dst) = &mut self.objs[idx as usize] {
+            // SAFETY: `dst` is the blank string just written, which owns
+            // nothing to leak.
+            unsafe { std::ptr::write(dst, js) };
+        }
+    }
+
     /// B257: the bookkeeping tail of a slot reuse — `alloc_settled`'s version
     /// bump, young-log entry and oracle stamp, unchanged.
     #[cfg(not(feature = "safe-sandbox"))]
@@ -20192,6 +20604,18 @@ impl Heap {
         &self.objs[idx as usize]
     }
 
+    /// `lastIndex` of the RegExp at `idx` (anything else there is left
+    /// alone), for the helpers compiled code calls once per `exec`:
+    /// [`Self::get_mut`] is a call in a size-first build, and looks first
+    /// for an array whose snapshots it must drop.
+    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn set_regexp_last_index(&mut self, idx: u32, v: Value) {
+        if let HeapObj::RegExp(re) = &mut self.objs[idx as usize] {
+            re.last_index = v;
+        }
+    }
+
     #[inline]
     pub fn get_mut(&mut self, idx: u32) -> &mut HeapObj {
         // The mutable borrow is the central write chokepoint. Bump before
@@ -20390,7 +20814,7 @@ impl Heap {
                     self.hot.jit_slow_flags |= JIT_SLOW_TRUTHY_HEAP;
                 }
                 self.reuse_slot_begin();
-                self.reuse_slot_write(idx, HeapObj::Str(js));
+                self.reuse_slot_write_str(idx, js);
                 #[cfg(feature = "jit")]
                 if non_empty {
                     self.hot_mirror[idx as usize] = HotMirror::STR;
@@ -20400,6 +20824,54 @@ impl Heap {
             }
         }
         self.alloc(HeapObj::Str(js))
+    }
+
+    /// [`Self::alloc_str_settled`] of bytes `r` of the flat string in slot
+    /// `src`, which the caller knows to be ASCII, non-empty and no more than
+    /// [`STR_INLINE_CAP`]: a match, a capture, a piece of a split. The string
+    /// is made in the slot it will live in, from the subject's own bytes; by
+    /// way of a `JsStr` on the caller's stack it was written three times
+    /// (there, into the enum, into the slot), each copy reading what the one
+    /// before had just stored in words of another size.
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    #[inline]
+    pub(crate) fn alloc_ascii_piece_settled(&mut self, src: u32, r: std::ops::Range<usize>) -> u32 {
+        debug_assert!(!r.is_empty() && r.len() <= STR_INLINE_CAP);
+        if self.thin_alloc && !self.payload_accounting.get() && ALLOCATOR_REPORTS.load(Ordering::Relaxed) {
+            if let Some(idx) = self.pop_free() {
+                #[cfg(feature = "jit")]
+                debug_assert_eq!(
+                    self.hot_mirror[idx as usize],
+                    HotMirror::CLEAR,
+                    "free_slot leaves a recycled slot's mirror cleared"
+                );
+                self.reuse_slot_begin();
+                self.reuse_slot_write(idx, HeapObj::BLANK_STR);
+                // Two slots: `idx` came off the free list, `src` is live.
+                let (from, to) = (src as usize, idx as usize);
+                let (subject, piece) = if from < to {
+                    let (lo, hi) = self.objs.split_at_mut(to);
+                    (&lo[from], &mut hi[0])
+                } else {
+                    let (lo, hi) = self.objs.split_at_mut(from);
+                    (&hi[0], &mut lo[to])
+                };
+                if let (HeapObj::Str(subject), HeapObj::Str(piece)) = (subject, piece) {
+                    piece.fill_inline_ascii(&subject.as_bytes()[r]);
+                }
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[idx as usize] = HotMirror::STR;
+                }
+                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                return idx;
+            }
+        }
+        let js = match self.get(src) {
+            HeapObj::Str(subject) => JsStr::from_ascii_slice(&subject.as_bytes()[r]),
+            _ => JsStr::blank(),
+        };
+        self.alloc_str_settled(js)
     }
 
     /// Allocate a `1..=8`-byte flat-ASCII string (e.g. from `slice`/`substring`)

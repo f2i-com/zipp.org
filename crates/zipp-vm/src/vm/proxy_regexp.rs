@@ -3569,6 +3569,27 @@ impl<'p> Vm<'p> {
                                 None
                             } else if ascii_units == 0 {
                                 Some(false)
+                            } else if lim == u32::MAX as u64 {
+                                // No limit to stop at: the plan's own loop
+                                // over the subject, whose matches (none of
+                                // them empty) are the splitter's.
+                                let served = plan.for_each_match(hay, |st, en| {
+                                    if heap_spans.is_empty() && stack_len < stack_spans.len() {
+                                        stack_spans[stack_len] = (st, en);
+                                        stack_len += 1;
+                                    } else {
+                                        if heap_spans.is_empty() {
+                                            heap_spans.reserve(stack_spans.len() * 2);
+                                            heap_spans.extend_from_slice(&stack_spans[..stack_len]);
+                                        }
+                                        heap_spans.push((st, en));
+                                    }
+                                });
+                                if !served {
+                                    stack_len = 0;
+                                    heap_spans.clear();
+                                }
+                                served.then_some(false)
                             } else {
                                 let mut p = 0usize;
                                 let mut hit_lim = false;
@@ -4983,9 +5004,42 @@ impl<'p> Vm<'p> {
 
     /// Deferred Annex B statics for a pure-literal match (0 capture groups,
     /// `subj_units <= u32::MAX`).
+    ///
+    /// The record of every match after a program's first is a handful of
+    /// stores over the one before it, made in the caller's frame: as a call
+    /// they were a fifteenth of a `test` on a short token.
     #[cfg(not(feature = "safe-sandbox"))]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn regexp_record_statics_literal(
+        &mut self,
+        input_val: Value,
+        s_idx: u32,
+        mstart: usize,
+        mend: usize,
+        subj_units: usize,
+        ascii: bool,
+    ) {
+        let recorded = self.regexp_last.len() == 14;
+        if let ([first, ..], Some(lazy)) = (self.regexp_last.as_mut_slice(), &mut self.regexp_last_lazy) {
+            if recorded && !lazy.has_caps {
+                *first = input_val;
+                lazy.subj = input_val;
+                lazy.subj_idx = s_idx;
+                lazy.ascii = ascii;
+                lazy.ranges[0] = Some((mstart as u32, mend as u32));
+                lazy.ranges[2] = Some((0, mstart as u32));
+                lazy.ranges[3] = Some((mend as u32, subj_units as u32));
+                return;
+            }
+        }
+        self.regexp_record_statics_literal_general(input_val, s_idx, mstart, mend, subj_units, ascii);
+    }
+
+    /// [`Self::regexp_record_statics_literal`] for the first match recorded,
+    /// and for the one after a match that had groups.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(never)]
+    fn regexp_record_statics_literal_general(
         &mut self,
         input_val: Value,
         s_idx: u32,
@@ -5852,6 +5906,23 @@ impl<'p> Vm<'p> {
         v
     }
 
+    /// Whether an ASCII slice of `len` bytes is the packed-string table's to
+    /// make (`Heap::alloc_str_settled_packed_ascii`: eight bytes or fewer,
+    /// under the JIT whose lanes read the table's mirrors).
+    #[allow(dead_code)]
+    #[inline(always)]
+    fn packed_slice_lane(&self, len: usize) -> bool {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            len <= 8 && self.jit_enabled
+        }
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        {
+            let _ = len;
+            false
+        }
+    }
+
     pub(crate) fn ascii_slice_value(&mut self, s_idx: u32, r: std::ops::Range<usize>) -> Value {
         // W11 (B124): a slice of a KNOWN-ASCII subject is ascii by
         // construction — `from_ascii` skips `from_wtf8`'s linear rescan
@@ -5914,6 +5985,10 @@ impl<'p> Vm<'p> {
             return Value::heap(id);
         }
         if subject_ascii && len <= crate::heap::STR_INLINE_CAP {
+            #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+            if !self.packed_slice_lane(len) {
+                return Value::heap(self.heap.alloc_ascii_piece_settled(s_idx, r));
+            }
             let js = match self.heap.get(s_idx) {
                 HeapObj::Str(js) => crate::heap::JsStr::from_ascii_slice(&js.as_bytes()[r]),
                 _ => return Value::heap(crate::heap::INTERN_EMPTY),
@@ -5982,6 +6057,10 @@ impl<'p> Vm<'p> {
             return Value::heap(id);
         }
         if len <= crate::heap::STR_INLINE_CAP {
+            #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+            if !self.packed_slice_lane(len) {
+                return Value::heap(self.heap.alloc_ascii_piece_settled(s_idx, r));
+            }
             let js = match self.heap.get(s_idx) {
                 HeapObj::Str(js) => crate::heap::JsStr::from_ascii_slice(&js.as_bytes()[r]),
                 _ => return Value::heap(crate::heap::INTERN_EMPTY),
@@ -6191,6 +6270,28 @@ impl<'p> Vm<'p> {
             }
             _ => false,
         }
+    }
+
+    /// [`Self::regexp_method_is_intrinsic`] for `test` and
+    /// [`Self::regexp_exec_fast_ok`], in one pass over what both read: the
+    /// usual instance (no [[Prototype]] override, nothing own) on the warm
+    /// slot memo. Anything else is the two checks themselves.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn regexp_test_and_exec_intrinsic(&self, re: u32) -> bool {
+        if self.proto_of.raw_bits(re) == 0 && (self.arr_props.is_empty() || !self.arr_props.has(re)) {
+            if let HeapObj::Object(m) = self.heap.get(self.regexp_proto) {
+                if let Some(c) = self.regexp_proto_fast_slots_warm(m) {
+                    let vals = m.vals_slice();
+                    if vals.get(c.exec_slot as usize).is_some_and(|v| v.bits() == c.exec_bits)
+                        && vals.get(c.test_slot as usize).is_some_and(|v| v.bits() == c.test_bits)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.regexp_method_is_intrinsic(re, "test", native::REGEXP_TEST) && self.regexp_exec_fast_ok_slow(re)
     }
 
     #[inline(always)]
@@ -7593,20 +7694,46 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
     #[inline]
     pub(crate) fn regexp_record_statics_spans(&mut self, input_val: Value, s_idx: u32, ngroups: usize, subj_units: u32) {
-        if self.regexp_last.len() == 14 {
-            self.regexp_last[0] = input_val;
+        Self::record_statics_from_spans(
+            &mut self.regexp_last,
+            &mut self.regexp_last_lazy,
+            &self.exec_spans.spans,
+            input_val,
+            s_idx,
+            ngroups,
+            subj_units,
+        );
+    }
+
+    /// [`Vm::regexp_record_statics_spans`] for a match held anywhere:
+    /// `spans` is the whole match then each group (`ngroups <= 8`), as the
+    /// span cache lays them out. A null-checked `exec` has a match to record
+    /// and no claim on the cache, which may hold an earlier result still
+    /// being read.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn record_statics_from_spans(
+        regexp_last: &mut Vec<Value>,
+        regexp_last_lazy: &mut Option<RegexpLastLazy>,
+        spans: &[u32; 18],
+        input_val: Value,
+        s_idx: u32,
+        ngroups: usize,
+        subj_units: u32,
+    ) {
+        if regexp_last.len() == 14 {
+            regexp_last[0] = input_val;
         } else {
-            self.regexp_last.clear();
-            self.regexp_last.push(input_val);
-            self.regexp_last.resize(14, Value::UNDEFINED);
+            regexp_last.clear();
+            regexp_last.push(input_val);
+            regexp_last.resize(14, Value::UNDEFINED);
         }
-        let spans = &self.exec_spans.spans;
         let (mstart, mend) = (spans[0], spans[1]);
-        let n = ngroups.min(9);
+        let n = ngroups.min(8);
         let pair = |g: usize| (spans[2 + 2 * g] != u32::MAX).then(|| (spans[2 + 2 * g], spans[3 + 2 * g]));
-        let last_paren = (0..ngroups).rev().find_map(pair);
-        let had_caps = self.regexp_last_lazy.as_ref().is_some_and(|l| l.has_caps);
-        let lazy = self.regexp_last_lazy.get_or_insert(RegexpLastLazy {
+        let last_paren = (0..n).rev().find_map(pair);
+        let had_caps = regexp_last_lazy.as_ref().is_some_and(|l| l.has_caps);
+        let lazy = regexp_last_lazy.get_or_insert(RegexpLastLazy {
             subj: input_val,
             subj_idx: s_idx,
             ranges: [None; 13],
@@ -9863,7 +9990,12 @@ impl<'p> Vm<'p> {
                 };
                 if let Some(ngroups) = small_unnamed {
                     let stride = 2 + 2 * ngroups;
-                    let mut flat: Vec<u32> = Vec::new();
+                    // The spans go in the scratch a `matchAll` drain uses
+                    // (taken empty, handed back cleared): grown from nothing
+                    // on every call, the vector was reallocated four or five
+                    // times for the eighteen matches of a line of text.
+                    let mut flat: Vec<u32> = std::mem::take(&mut self.matchall_flat_scratch);
+                    flat.clear();
                     let mut cur_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
                     let mut last_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
                     if let (HeapObj::Str(js), HeapObj::RegExp(r)) =
@@ -9899,6 +10031,7 @@ impl<'p> Vm<'p> {
                         );
                     }
                     if flat.is_empty() {
+                        self.matchall_flat_scratch = flat;
                         return Ok(Value::heap(s_idx));
                     }
                     let n_matches = flat.len() / stride;
@@ -9944,7 +10077,14 @@ impl<'p> Vm<'p> {
                                 self.ascii_slice_value(s_idx, cs as usize..ce as usize)
                             };
                         }
-                        stack_argv[1 + ngroups] = Value::num(st as f64);
+                        // A string index: an int (`st` came out of a `u32`
+                        // below `MAX_STRING_UNITS`), without the round trip
+                        // through a double that `Value::num` proves it by.
+                        stack_argv[1 + ngroups] = if st <= i32::MAX as usize {
+                            Value::int(st as i32)
+                        } else {
+                            Value::num(st as f64)
+                        };
                         stack_argv[2 + ngroups] = Value::heap(s_idx);
                         let r = match self.call_value(repl, Value::UNDEFINED, &stack_argv[..argv_len]) {
                             Ok(v) => v,
@@ -9978,6 +10118,12 @@ impl<'p> Vm<'p> {
                             }
                         }
                         last = en;
+                    }
+                    // Back to the scratch, unless a long subject grew it
+                    // past what is worth keeping for the next call.
+                    if flat.capacity() <= 4096 {
+                        flat.clear();
+                        self.matchall_flat_scratch = flat;
                     }
                     if let Some(e) = err {
                         self.heap.return_byte_buf(subject_buf);
@@ -11222,7 +11368,9 @@ pub(crate) mod rxstats {
     static SCALAR_EXEC_PIN_DECLINE: AtomicU64 = AtomicU64::new(0);
     static SCALAR_EXEC_SLOW_FLUSH: AtomicU64 = AtomicU64::new(0);
 
-    #[inline]
+    /// One load where it is asked: the helpers compiled code calls per
+    /// `exec` ask it, and as a function of its own it was a call each time.
+    #[inline(always)]
     pub(crate) fn enabled() -> bool {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
@@ -11232,12 +11380,17 @@ pub(crate) mod rxstats {
         match ON.load(Ordering::Relaxed) {
             0 => false,
             1 => true,
-            _ => {
-                let v = crate::env_var_os("ZIPP_RXSTATS").is_some() as u8;
-                ON.store(v, Ordering::Relaxed);
-                v == 1
-            }
+            _ => enabled_first(),
         }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cold]
+    #[inline(never)]
+    fn enabled_first() -> bool {
+        let v = crate::env_var_os("ZIPP_RXSTATS").is_some() as u8;
+        ON.store(v, Ordering::Relaxed);
+        v == 1
     }
 
     #[inline]
