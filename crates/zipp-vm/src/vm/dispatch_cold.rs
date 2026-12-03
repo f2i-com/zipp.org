@@ -3716,6 +3716,24 @@ impl<'p> Vm<'p> {
                 }
                 ip += 1;
             }
+            Instr::FinalizeObjectKeyed {
+                dst,
+                key_base,
+                count,
+                computed,
+            } => {
+                let v = self.finalize_object_keyed(func_id, ip as u32, base, key_base, count);
+                self.set(base, dst, v);
+                // The dispatch loop's tick charged one step: the rest of a
+                // step a computed key, as the defines charged.
+                #[cfg(feature = "instrument")]
+                if self.instr_rec.is_some() {
+                    self.charge_steps(computed as i64 - 1);
+                }
+                #[cfg(not(feature = "instrument"))]
+                let _ = computed;
+                ip += 1;
+            }
             Instr::InitDataPropDyn { obj, key, val } => {
                 // CreateDataProperty with a computed key: ordinary own
                 // data property — never the __proto__ setter.

@@ -1966,7 +1966,7 @@ impl<'p> Vm<'p> {
     }
 
     /// The implementation behind [`jit_obj_init_ic`]: the interpreter's
-    /// `ObjectSpread` and `InitDataProp` arms.
+    /// `ObjectSpread`, `InitDataProp` and `FinalizeObjectKeyed` arms.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) fn jit_region_obj_init_impl(
         &mut self,
@@ -1977,7 +1977,7 @@ impl<'p> Vm<'p> {
         use crate::codegen::SELF_CALL_DEOPT;
         let op = (packed_args >> 56) as u8;
         let func_id = (packed_fip >> 32) as usize;
-        if op > 1 || func_id >= self.main_func_count.saturating_add(self.eval_funcs.len()) {
+        if op > 2 || func_id >= self.main_func_count.saturating_add(self.eval_funcs.len()) {
             return SELF_CALL_DEOPT;
         }
         if self.at_call_cap() {
@@ -1989,6 +1989,23 @@ impl<'p> Vm<'p> {
         let base = unsafe { caller_base_ptr.offset_from(regs_base) } as usize;
         let a = (packed_args & 0xFFFF) as u16;
         let b = ((packed_args >> 16) & 0xFFFF) as u16;
+        if op == 2 {
+            // `a` is the block's first key and `b` the number of members.
+            // The block's registers are roots, so the safe point comes
+            // before they are read; nothing here runs code or throws.
+            if b == 0
+                || b as usize > crate::bytecode::FINALIZE_STAGE_SLOTS
+                || base + a as usize + 2 * b as usize > self.regs.len()
+            {
+                return SELF_CALL_DEOPT;
+            }
+            if self.heap.gc_requested() {
+                self.maybe_gc();
+            }
+            return self
+                .finalize_object_keyed(func_id as u32, packed_fip as u32, base, a, b)
+                .bits();
+        }
         if op == 0 {
             // The spread allocates its keys and values: the window's Values
             // are roots, so the safe point precedes the operand reads.

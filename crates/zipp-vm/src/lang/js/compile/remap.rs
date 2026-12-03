@@ -158,6 +158,7 @@ pub(crate) fn remap_regs(i: &mut Instr, m: &dyn Fn(Reg) -> Reg) {
         | Instr::SetLiteralProto { obj: r0, val: r1, .. }
         | Instr::AppendDataProp { obj: r0, val: r1, .. }
         | Instr::FinalizeObject { dst: r0, val_base: r1, .. }
+        | Instr::FinalizeObjectKeyed { dst: r0, key_base: r1, .. }
         | Instr::DeleteProp { dst: r0, obj: r1, .. }
         | Instr::TailCall { callee: r0, arg_base: r1, .. }
         | Instr::DefineField { obj: r0, val: r1, .. }

@@ -34,6 +34,59 @@ pub(crate) fn check_regex_literal(text: &str, flags: &str) -> R<()> {
 /// pressure; wider literals keep the per-field append sequence.
 const OBJECT_FINALIZE_MAX_FIELDS: usize = crate::bytecode::FINALIZE_STAGE_SLOTS;
 
+/// `ZIPP_NO_KEYED_FINALIZE=1`: a literal whose first key is computed
+/// (`{ [NEXT]: null, [PREV]: this, nodeType: -1 }`) makes its object first
+/// and defines every member on it again, instead of staging its keys and
+/// values for one `FinalizeObjectKeyed` step.
+fn keyed_finalize_enabled() -> bool {
+    if crate::WASM_STATIC_SWITCHES {
+        return true;
+    }
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: crate::EnvSwitchCell = crate::EnvSwitchCell::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = crate::env_var_os("ZIPP_NO_KEYED_FINALIZE").is_none();
+            STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Whether every member of a literal is a plain data property, the first of
+/// them with a computed key, and there are two or more: what
+/// `object_literal_keyed` lowers. A method or an accessor would need the
+/// object for its [[HomeObject]], a spread copies onto it, and `__proto__: v`
+/// sets its prototype; a literal that begins with static keys keeps their
+/// one-step run (`object_literal_finalized`). A literal of one computed
+/// member (`{ [name]: value }`) is most often made with a new name each
+/// time, which no memo of shapes serves, and compiled code makes that one
+/// with an inline allocation and one define: 58 ns against 65 through the
+/// block.
+fn keyed_finalize_literal(props: &[ast::ObjectMember]) -> bool {
+    props.len() >= 2
+        && props.len() <= OBJECT_FINALIZE_MAX_FIELDS
+        && matches!(
+            props[0],
+            ast::ObjectMember::Prop {
+                key: ast::PropKey::Computed(_),
+                ..
+            }
+        )
+        && props.iter().all(|p| match p {
+            ast::ObjectMember::Prop {
+                key: ast::PropKey::Computed(_),
+                ..
+            } => true,
+            ast::ObjectMember::Prop { key, shorthand, .. } => {
+                static_key_text(key).is_some_and(|k| k != "__proto__" || *shorthand)
+            }
+            _ => false,
+        })
+}
+
 /// `ZIPP_NO_PREFIX_FINALIZE=1`: a literal whose run of static keys ends before
 /// its last member (`{ id, name, ...extra }`) makes every member the general
 /// way again, instead of the run in one `FinalizeObject` step.
@@ -1663,6 +1716,9 @@ impl<'a> FnCompiler<'a> {
         if finalize && all_appendable {
             return self.object_literal_finalized(props, dst, static_keys);
         }
+        if prefix_end == 0 && keyed_finalize_enabled() && keyed_finalize_literal(props) {
+            return self.object_literal_keyed(props, dst);
+        }
         // A literal whose run of static keys ends in a spread, a computed key,
         // an accessor, … (`{ id, name, ...extra }`): the run is made in one
         // step as above, and the members after it are added to that object
@@ -1936,6 +1992,75 @@ impl<'a> FnCompiler<'a> {
         // discipline): the enclosing statement reclaims it. Immediate reuse
         // would let the next expression's temps redefine the staged slots,
         // which is what the SROA/materialization lanes prove never happens.
+        Ok(dst)
+    }
+
+    /// One-step lowering for a literal `keyed_finalize_literal` accepts: every
+    /// key and every value is staged in one register block, in the literal's
+    /// order of evaluation (a member's key, through `ToPropKey`, before its
+    /// value), and `FinalizeObjectKeyed` makes the object from the block.
+    /// Making the object after its members is unobservable for the reasons
+    /// `object_literal_finalized` gives; a define on a fresh ordinary object
+    /// runs no code and cannot fail, so the defines can come together at the
+    /// end. `ToPropKey` checks a receiver before it converts: `dst`, which
+    /// holds a number until the object is made (the lowering this replaces
+    /// put the empty object there first).
+    fn object_literal_keyed(&mut self, props: &[ast::ObjectMember], dst: Reg) -> R<Reg> {
+        let n = props.len();
+        self.ensure_reg_capacity(2 * n)?;
+        self.emit(Instr::LoadInt { dst, val: 0 });
+        let base = self.next_reg;
+        for _ in 0..2 * n {
+            self.alloc_reg();
+        }
+        let block_top = self.next_reg;
+        let mut computed = 0u16;
+        for (i, prop) in props.iter().enumerate() {
+            let ast::ObjectMember::Prop { key, value, .. } = prop else {
+                return Err("a member that is not a data property reached the keyed finalize path".into());
+            };
+            let kslot = base + i as Reg;
+            let vslot = base + (n + i) as Reg;
+            if let ast::PropKey::Computed(ke) = key {
+                computed += 1;
+                // ToPropertyKey runs before the value is evaluated.
+                let raw = self.expr(ke)?;
+                self.emit(Instr::ToPropKey {
+                    dst: kslot,
+                    obj: dst,
+                    src: raw,
+                });
+                let v = self.expr_into(value, vslot)?;
+                if v != vslot {
+                    self.emit(Instr::Move { dst: vslot, src: v });
+                }
+                // SetFunctionName: an anonymous function, arrow or class
+                // value takes the computed key as its name.
+                if is_anonymous_fn_def(value) {
+                    self.emit(Instr::SetFnNameFromKey {
+                        func: vslot,
+                        key: kslot,
+                        prefix: 0,
+                    });
+                }
+            } else {
+                let k = static_key_text(key).ok_or("unsupported object key in the zipp-vm subset")?;
+                let idx = self.add_string_const(&k);
+                self.emit(Instr::LoadConst { dst: kslot, idx });
+                let v = self.compile_named_init(vslot, value, &k)?;
+                if v != vslot {
+                    self.emit(Instr::Move { dst: vslot, src: v });
+                }
+            }
+            self.set_next_reg(block_top); // reclaim this member's scratch temps
+        }
+        self.emit(Instr::FinalizeObjectKeyed {
+            dst,
+            key_base: base,
+            count: n as u16,
+            computed,
+        });
+        // The block stays allocated, as `object_literal_finalized`'s does.
         Ok(dst)
     }
 

@@ -5654,6 +5654,10 @@ pub(crate) fn instr_uses_into(i: &Instr, out: &mut Vec<u16>) {
         Instr::FinalizeObject {
             val_base, count, ..
         } => win(out, &[], val_base, count),
+        // The keys, then the values: one block of twice the count.
+        Instr::FinalizeObjectKeyed {
+            key_base, count, ..
+        } => win(out, &[], key_base, count.saturating_mul(2)),
         Instr::GetIndex { obj, key, .. } => out.extend_from_slice(&[obj, key]),
         Instr::SetIndex { obj, key, val } => out.extend_from_slice(&[obj, key, val]),
         Instr::GetIndexConcat { obj, key, .. } => out.extend_from_slice(&[obj, key]),

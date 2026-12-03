@@ -1149,6 +1149,7 @@ pub(crate) fn mem_can_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64
             | Instr::ThisCheck { .. }
             | Instr::ToPropKey { .. }
             | Instr::InitDataPropDyn { .. }
+            | Instr::FinalizeObjectKeyed { .. }
             | Instr::ArrayRest { .. }
             | Instr::ToConcatKey { .. }
                 if !py => {}
@@ -2039,6 +2040,13 @@ fn cross_ud(i: &Instr) -> Option<(smallvec::Uses, Option<u16>)> {
                 count,
                 ..
             } => (Uses::range(val_base, count), Some(dst)),
+            // The keys, then the values: one block of twice the count.
+            Instr::FinalizeObjectKeyed {
+                dst,
+                key_base,
+                count,
+                ..
+            } => (Uses::range(key_base, count.saturating_mul(2)), Some(dst)),
             // Capture cells are read-modify-write on their register; closure
             // creation reads only named operands here (ParentLocal cell
             // sources were def'd by an earlier MakeCell* in the same body, so
@@ -3895,6 +3903,7 @@ pub(crate) fn compile_proto_mem(
             | Instr::ThisCheck { .. }
             | Instr::ToPropKey { .. }
             | Instr::InitDataPropDyn { .. }
+            | Instr::FinalizeObjectKeyed { .. }
             | Instr::ArrayRest { .. }
             | Instr::ToConcatKey { .. }
             | Instr::GetIndexConcat { .. }
@@ -10130,6 +10139,26 @@ pub(crate) fn compile_proto_mem(
                     target as u64 | (src as u64) << 16,
                     0,
                     target,
+                    refetch,
+                    None,
+                );
+            }
+            Instr::FinalizeObjectKeyed {
+                dst, key_base, count, ..
+            } => {
+                // A literal whose first key is computed, made from its
+                // staged block (`jit_obj_init_ic` op 2).
+                let packed_fip = ((func_id as u64) << 32) | ip as u64;
+                emit_region_call_ic(
+                    &mut ops,
+                    ip,
+                    bail,
+                    epilogue,
+                    crate::vm::jit_obj_init_ic as *const () as usize,
+                    packed_fip,
+                    key_base as u64 | (count as u64) << 16 | 2u64 << 56,
+                    0,
+                    dst,
                     refetch,
                     None,
                 );

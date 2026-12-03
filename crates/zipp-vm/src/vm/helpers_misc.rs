@@ -2307,6 +2307,45 @@ pub(crate) extern "win64" fn jit_init_data_prop_dyn(
     0
 }
 
+/// Entries of `KeyedLiterals::made` (a power of two).
+const KEYED_LITERAL_SLOTS: usize = 256;
+
+/// Entries of `KeyedLiterals::tried` (a power of two).
+const KEYED_LITERAL_SITES: usize = 64;
+
+/// Slow builds after which a `FinalizeObjectKeyed` site records no more of
+/// what it makes: its keys keep changing (`{ [name]: value }`).
+const KEYED_LITERAL_MISS_CAP: u32 = 32;
+
+/// One shape a `FinalizeObjectKeyed` site made: the site (function and ip,
+/// plus one, so zero is no site), the shape and the number of keys.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KeyedLiteralMade {
+    site: u64,
+    shape: u32,
+    count: u32,
+}
+
+/// What `FinalizeObjectKeyed` sites made (`Vm::keyed_literals`). `made` is
+/// asked by site and first key, at a place and its neighbour, so a site with
+/// a few sets of keys has one entry a set, and two sites that meet at a place
+/// both stay. `tried` counts each site's slow builds.
+pub(crate) struct KeyedLiterals {
+    made: [KeyedLiteralMade; KEYED_LITERAL_SLOTS],
+    tried: [(u64, u32); KEYED_LITERAL_SITES],
+}
+
+#[inline(always)]
+fn keyed_literal_slot(site: u64, first_key: u64) -> usize {
+    let h = (site ^ first_key.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 40) as usize & (KEYED_LITERAL_SLOTS - 1)
+}
+
+#[inline(always)]
+fn keyed_literal_site_slot(site: u64) -> usize {
+    (site.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 44) as usize & (KEYED_LITERAL_SITES - 1)
+}
+
 #[inline(always)]
 fn init_prop_cache_slot_hashed(before: u32, key_hash: u64) -> usize {
     let h = (before as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ key_hash;
@@ -2630,6 +2669,192 @@ impl<'p> Vm<'p> {
         if self.ic_obj_ok(oi) {
             self.heap.refresh_mirror(oi);
         }
+    }
+
+    /// The text of a literal's computed key that names the property as it
+    /// stands: a flat well-formed string that is no internal key's spelling,
+    /// or a symbol's own key. `init_data_prop_dyn_object` borrows exactly
+    /// these; any other key (a number, a rope, a string with a lone
+    /// surrogate) is converted first.
+    #[inline]
+    fn literal_key_text(&self, k: Value) -> Option<&str> {
+        if !k.is_heap() {
+            return None;
+        }
+        match self.heap.get(k.heap_index()) {
+            HeapObj::Str(js) if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") => {
+                Some(js.as_str_wf())
+            }
+            HeapObj::Symbol { prop_key, .. } => Some(prop_key.as_str()),
+            _ => None,
+        }
+    }
+
+    /// What tells one first key of a literal from another for the memo's
+    /// place (`keyed_literal_slot`): a string's content hash, a symbol's
+    /// heap index. `None` for a key `literal_key_text` has no text for.
+    #[inline]
+    fn literal_key_print(&self, k: Value) -> Option<u64> {
+        if !k.is_heap() {
+            return None;
+        }
+        match self.heap.get(k.heap_index()) {
+            HeapObj::Str(js) if js.is_wellformed() && !js.as_bytes().starts_with(b"@@") => {
+                Some(js.seeded_hash())
+            }
+            HeapObj::Symbol { .. } => Some(k.heap_index() as u64 | 1 << 63),
+            _ => None,
+        }
+    }
+
+    /// `FinalizeObjectKeyed`: the object of a literal's `count` staged keys
+    /// (registers `key_base..`) and values (`key_base + count..`), defined in
+    /// order as `InitDataPropDyn` defines each.
+    ///
+    /// A site's keys are most often the same every time, symbols and names a
+    /// module declares once, and then so is the shape they make. The site
+    /// remembers that shape. When each key it is given now spells the key
+    /// the shape has at that place, the defines would make that shape again
+    /// (they start from the empty shape, and the shape tree gives one answer
+    /// for one run of keys), so the object is made whole from the shape's
+    /// plan, as `FinalizeObject` makes a literal of static keys. The keys are
+    /// compared by their text, never by which heap object holds them: a
+    /// string a loop appends to keeps its place in the heap.
+    pub(crate) fn finalize_object_keyed(
+        &mut self,
+        func_id: u32,
+        ip: u32,
+        base: usize,
+        key_base: u16,
+        count: u16,
+    ) -> Value {
+        let n = count as usize;
+        let site = (((func_id as u64) << 32) | ip as u64).wrapping_add(1);
+        // A site that gave up (its keys keep changing) builds at once.
+        if let Some(lit) = self.keyed_literals.as_deref() {
+            let tried = lit.tried[keyed_literal_site_slot(site)];
+            if tried.0 == site && tried.1 >= KEYED_LITERAL_MISS_CAP {
+                return self.finalize_object_keyed_build(base, key_base, count).0;
+            }
+        }
+        let first = self.literal_key_print(self.get(base, key_base));
+        let slot = keyed_literal_slot(site, first.unwrap_or(0));
+        if n <= crate::bytecode::FINALIZE_STAGE_SLOTS && first.is_some() {
+            if let Some(lit) = self.keyed_literals.as_deref() {
+                for way in [slot, slot ^ 1] {
+                    let e = lit.made[way];
+                    if e.site != site || e.count != count as u32 {
+                        continue;
+                    }
+                    let Some(plan) = self.shape_key_plans.get(e.shape as usize).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let keys = plan.keys();
+                    if keys.len() != n
+                        || !(0..n).all(|i| {
+                            self.literal_key_text(self.get(base, key_base + i as u16))
+                                == Some(keys[i].as_str())
+                        })
+                    {
+                        continue;
+                    }
+                    let mut buf = [Value::UNDEFINED; crate::bytecode::FINALIZE_STAGE_SLOTS];
+                    for (i, v) in buf[..n].iter_mut().enumerate() {
+                        *v = self.get(base, key_base + count + i as u16);
+                    }
+                    // SAFETY: the VM's shape plans outlive the heap's maps,
+                    // as for `append_data_planned` below.
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let idx = unsafe { self.heap.alloc_finalized_borrowed(plan, &buf[..n], e.shape) };
+                    #[cfg(feature = "safe-sandbox")]
+                    let idx = self.heap.alloc_finalized(plan, &buf[..n], e.shape);
+                    self.realm_born(idx, self.obj_proto);
+                    return Value::heap(idx);
+                }
+            }
+        }
+        self.finalize_object_keyed_slow(site, slot, first.is_some(), base, key_base, count)
+    }
+
+    /// The object of a `FinalizeObjectKeyed` block one define at a time:
+    /// `NewObject`'s allocation, then `InitDataPropDyn`'s define a member.
+    #[inline]
+    fn finalize_object_keyed_build(&mut self, base: usize, key_base: u16, count: u16) -> (Value, u32) {
+        let oi = self.heap.alloc_ctor_object(count as usize, None);
+        // OrdinaryObjectCreate uses the current realm's %Object.prototype%.
+        self.realm_born(oi, self.obj_proto);
+        for i in 0..count {
+            let k = self.get(base, key_base + i);
+            let v = self.get(base, key_base + count + i);
+            self.init_data_prop_dyn_object(oi, k, v);
+        }
+        (Value::heap(oi), oi)
+    }
+
+    /// [`Vm::finalize_object_keyed`] one define at a time, and the site's
+    /// memo of the shape that made when the keys can be compared again: all
+    /// of them borrowed texts, no two the same, and a plan for the shape.
+    #[inline(never)]
+    fn finalize_object_keyed_slow(
+        &mut self,
+        site: u64,
+        slot: usize,
+        first_text: bool,
+        base: usize,
+        key_base: u16,
+        count: u16,
+    ) -> Value {
+        let n = count as usize;
+        let (obj, oi) = self.finalize_object_keyed_build(base, key_base, count);
+        let texts = first_text
+            && (0..count).all(|i| self.literal_key_text(self.get(base, key_base + i)).is_some());
+        // A site whose keys keep changing stops recording.
+        let lit = self.keyed_literals.get_or_insert_with(|| {
+            Box::new(KeyedLiterals {
+                made: [KeyedLiteralMade::default(); KEYED_LITERAL_SLOTS],
+                tried: [(0, 0); KEYED_LITERAL_SITES],
+            })
+        });
+        let tried = &mut lit.tried[keyed_literal_site_slot(site)];
+        if tried.0 != site {
+            *tried = (site, 0);
+        }
+        if tried.1 >= KEYED_LITERAL_MISS_CAP {
+            return obj;
+        }
+        tried.1 += 1;
+        // What can be compared again: every key a borrowed text, no two the
+        // same, default attributes, and a plan for the shape they made.
+        let shape = match self.heap.get(oi) {
+            HeapObj::Object(m)
+                if texts
+                    && n <= crate::bytecode::FINALIZE_STAGE_SLOTS
+                    && m.slot_len() == n
+                    && !m.may_deviate_attrs() =>
+            {
+                m.shape()
+            }
+            _ => return obj,
+        };
+        if shape == crate::shape::DICT || !shape_key_plan(self, shape).is_some_and(|p| p.len() == n) {
+            return obj;
+        }
+        if let Some(lit) = self.keyed_literals.as_deref_mut() {
+            // This place if it is free or this site's, else its neighbour
+            // on the same terms, else this place.
+            let free = |e: &KeyedLiteralMade| e.site == 0 || e.site == site;
+            let way = if free(&lit.made[slot]) || !free(&lit.made[slot ^ 1]) {
+                slot
+            } else {
+                slot ^ 1
+            };
+            lit.made[way] = KeyedLiteralMade {
+                site,
+                shape,
+                count: count as u32,
+            };
+        }
+        obj
     }
 
     /// Commit `InitDataProp` (`{ key: v }`) onto an ordinary `HeapObj::Object`
@@ -3104,13 +3329,16 @@ pub(crate) extern "win64" fn jit_new_regexp_ic(
     })
 }
 
-/// Win64 helper for two object-literal instructions in a compiled region:
-/// `ObjectSpread` (`{ ...src }`, op 0, `packed_args` = `target | src << 16`)
-/// and `InitDataProp` (a literal's named data property after a spread or a
-/// computed key, op 1, `obj | val << 16 | name << 32`), the op in bits
-/// 56..64. Each runs the interpreter's code; the spread's getters (and a
-/// Proxy's traps) are user code, so the call protocol applies. The
-/// literal's own bits come back, stored over its register unchanged.
+/// Win64 helper for three object-literal instructions in compiled code:
+/// `ObjectSpread` (`{ ...src }`, op 0, `packed_args` = `target | src << 16`),
+/// `InitDataProp` (a literal's named data property after a spread or a
+/// computed key, op 1, `obj | val << 16 | name << 32`) and
+/// `FinalizeObjectKeyed` (a literal whose first key is computed, op 2,
+/// `key_base | count << 16`), the op in bits 56..64. Each runs the
+/// interpreter's code; the spread's getters (and a Proxy's traps) are user
+/// code, so the call protocol applies. The literal's own bits come back,
+/// stored over its register: unchanged for the first two, the new object
+/// for the third.
 ///
 /// # Safety
 /// As [`jit_call_method_ic`].

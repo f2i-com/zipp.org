@@ -3189,6 +3189,11 @@ pub struct Vm<'p> {
     /// Direct-mapped Symbol-keyed class-instance property-append memo for
     /// `jit_set_index` and interpreter `set_index` (`this[NEXT] = ...` in LinkeDOM).
     sym_add_memo: Vec<SymAddMemoEntry>,
+    /// The shapes the keys of `FinalizeObjectKeyed` sites made
+    /// (`helpers_misc::KeyedLiterals`); none until the first such literal.
+    /// Pure memo: every hit compares the keys it is given with the shape's
+    /// own.
+    keyed_literals: Option<Box<helpers_misc::KeyedLiterals>>,
     /// Raw pointer mirror of `sym_add_memo` for zero-FFI inline Symbol appends
     /// in `emit_keyed_memo_set_stub` (0 until `sym_add_memo` is allocated).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]

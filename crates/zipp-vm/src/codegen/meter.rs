@@ -216,6 +216,8 @@ fn blocks_split(code: &[Instr], start: usize, end: usize, split: Option<&[bool]>
     // the interpreter's tick + `charge_steps` remainder counts for the same op.
     let weight = |ip: usize| match code[ip] {
         Instr::FinalizeObject { count, .. } => 1 + count as u32,
+        // What the interpreter's arm charges: a step a computed key.
+        Instr::FinalizeObjectKeyed { computed, .. } => (computed as u32).max(1),
         _ => 1,
     };
     let mut out = Vec::new();

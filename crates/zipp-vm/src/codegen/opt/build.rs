@@ -2124,6 +2124,9 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         Instr::FinalizeObject {
             dst, val_base, count, ..
         } if top => ((val_base..val_base + count).collect(), Some(dst)),
+        Instr::FinalizeObjectKeyed {
+            dst, key_base, count, ..
+        } if top => ((key_base..key_base + count.saturating_mul(2)).collect(), Some(dst)),
         Instr::SetIndex { obj, key, val } if top => (vec![obj, key, val], None),
         Instr::StoreGlobal { src, .. } | Instr::StoreGlobalStrict { src, .. } if top => (vec![src], None),
         Instr::SetProp { obj, val, name, .. } if top && (!is_private(p, name) || is_priv_hash(p, name)) => {
@@ -2504,6 +2507,7 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         | Instr::ArrayAppend { .. }
         | Instr::IterToArray { .. }
         | Instr::FinalizeObject { .. }
+        | Instr::FinalizeObjectKeyed { .. }
         | Instr::GetIterator { .. }
         | Instr::IterPrime { .. }
         | Instr::IterNext { .. }
@@ -3132,6 +3136,7 @@ fn dst_of(i: &Instr) -> Option<u16> {
         | Instr::ArrayAppend { arr: dst, .. }
         | Instr::IterToArray { dst, .. }
         | Instr::FinalizeObject { dst, .. }
+        | Instr::FinalizeObjectKeyed { dst, .. }
         | Instr::GetIterator { dst, .. }
         | Instr::IterPrime { dst, .. }
         | Instr::IterNext { value_dst: dst, .. }
@@ -4315,6 +4320,7 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                 | Instr::NewArray { .. }
                 | Instr::ArrayCtor { .. }
                 | Instr::FinalizeObject { .. }
+                | Instr::FinalizeObjectKeyed { .. }
                 | Instr::MakeClosure { .. }
                 | Instr::MakeArrow { .. }
                 | Instr::MakeFunc { .. }
@@ -6628,6 +6634,24 @@ fn translate(
                     helper: helper(crate::vm::jit_obj_init_ic as *const ()),
                     ip: ip as u32,
                     packed: target as u64 | (src as u64) << 16,
+                    argc: 0,
+                    lane: CallLane::None,
+                },
+                Rep::Tagged,
+                Some(s),
+            );
+        }
+        Instr::FinalizeObjectKeyed {
+            dst, key_base, count, ..
+        } => {
+            // Tier C's call (`jit_obj_init_ic` op 2): the frame state puts
+            // the staged block in the window the helper reads.
+            let s = fs.id(b, defs);
+            defs[dst as usize] = b.push_out(
+                Op::CallOut {
+                    helper: helper(crate::vm::jit_obj_init_ic as *const ()),
+                    ip: ip as u32,
+                    packed: key_base as u64 | (count as u64) << 16 | 2u64 << 56,
                     argc: 0,
                     lane: CallLane::None,
                 },

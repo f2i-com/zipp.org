@@ -391,7 +391,7 @@ pub(crate) fn writes_reg(i: &Instr) -> Option<u16> {
         Instr::HasProp { dst, brand: false, .. } => Some(dst),
         // The one-step literal DEFINES its dst. No register tier admits it, so
         // this is def-model exactness rather than an enabling change.
-        Instr::FinalizeObject { dst, .. } => Some(dst),
+        Instr::FinalizeObject { dst, .. } | Instr::FinalizeObjectKeyed { dst, .. } => Some(dst),
         _ => None,
     }
 }

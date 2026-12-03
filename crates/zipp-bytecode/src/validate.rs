@@ -1634,6 +1634,24 @@ fn validate_func_code(
                     ));
                 }
             }
+            Instr::FinalizeObjectKeyed {
+                dst,
+                key_base,
+                count,
+                computed,
+            } => {
+                reg(dst)?;
+                reg_pair_range(key_base, count)?;
+                if count == 0
+                    || count as usize > FINALIZE_STAGE_SLOTS
+                    || computed == 0
+                    || computed > count
+                {
+                    return Err(format!(
+                        "function {fn_idx} ip {ip}: FinalizeObjectKeyed with count {count}, computed {computed}"
+                    ));
+                }
+            }
             Instr::NewError {
                 dst,
                 kind,

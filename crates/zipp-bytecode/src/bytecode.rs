@@ -1741,6 +1741,27 @@ pub enum Instr {
         val_base: Reg,
         count: u16,
     },
+    /// Allocate AND populate an object literal whose first key is computed
+    /// and whose members are all plain data properties
+    /// (`{ [NEXT]: null, [PREV]: this, nodeType: -1 }`): `dst = { reg[key_base
+    /// + i]: reg[key_base + count + i] }` for `i` in `0..count`, defined in
+    /// that order as `InitDataPropDyn` defines one (a later equal key keeps
+    /// the first one's place and takes the later value). The compiler stages
+    /// every key (a computed one through `ToPropKey`, a static one as a
+    /// string constant) and every value in the block first, in the literal's
+    /// order of evaluation, so nothing of the object can be seen before it is
+    /// whole. The keys a site sees are most often the same ones each time
+    /// (symbols a module declares once), and then the object is made in one
+    /// step from the shape those keys make (`Vm::finalize_object_keyed`).
+    /// `computed` is how many of the keys are computed ones: metering charges
+    /// that many steps, which with the block's own loads is what `NewObject`
+    /// and a define a member charged.
+    FinalizeObjectKeyed {
+        dst: Reg,
+        key_base: Reg,
+        count: u16,
+        computed: u16,
+    },
     /// CreateDataProperty with a COMPUTED key (already ToPropertyKey'd via
     /// `ToPropKey`) on an object literal: an ordinary own data property even
     /// for "__proto__" — only the textual `__proto__:` colon form sets the
