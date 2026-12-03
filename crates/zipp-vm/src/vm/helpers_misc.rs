@@ -690,6 +690,35 @@ pub(crate) extern "win64" fn jit_str_substring(
     if !vm.string_method_is_intrinsic(b191_name) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
+    str_substring_proven(vm, recv_bits, packed_args, mode)
+}
+
+/// [`jit_str_substring`] for a call whose callee is already known to be the
+/// boot `String.prototype.slice` / `.substring`: a captured callee the
+/// emitted code compared with those bits (`emit_captured_method_lane`), or
+/// one `jit_captured_method` proved. Calling that function on the receiver is
+/// the call, whatever the prototype holds by now, so the proof by name is
+/// not asked again; a receiver that is not a flat ASCII string, or an
+/// argument that is not an integral Number, still declines with nothing done.
+///
+/// # Safety
+/// As [`jit_str_substring`].
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_str_substring_direct(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    packed_args: u64,
+    mode: u64,
+) -> u64 {
+    // SAFETY: generated code passes its exclusive live VM pointer.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    str_substring_proven(vm, recv_bits, packed_args, mode)
+}
+
+/// The body of [`jit_str_substring`] past its proof.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64) -> u64 {
     let r = Value::from_bits(recv_bits);
     if !r.is_heap() {
         return crate::codegen::SELF_CALL_DEOPT;
@@ -1394,7 +1423,9 @@ pub(crate) extern "win64" fn jit_captured_method(
         }
         Lane::Weak(id) => jit_weak_coll(vm, recv_bits, arg(0), if argc >= 2 { arg(1) } else { 0 }, id),
         Lane::IndexOf => jit_str_index_of(vm, recv_bits, arg(0)),
-        Lane::Substring(mode) => jit_str_substring(vm, recv_bits, args as u64, mode),
+        // The lane proved the captured callee is the intrinsic: its helper's
+        // own proof of the same method by name is not asked again.
+        Lane::Substring(mode) => jit_str_substring_direct(vm, recv_bits, args as u64, mode),
         Lane::HasOwnCall => {
             // SAFETY: as above. `fn_call_apply_bits` is `jit_has_own_call`'s
             // proof (the receiver is the native, has no own `call`, inherits
@@ -9079,6 +9110,35 @@ pub(crate) extern "win64" fn jit_d3_captured_str_slice(
     callee_bits: u64,
     mode: u32,
 ) -> u64 {
+    d3_str_slice(vm, recv_bits, arg0_bits, arg1_bits, Some(callee_bits), mode)
+}
+
+/// [`jit_d3_captured_str_slice`] for a callee the emitted code has compared
+/// with the boot method's bits (the fifth argument is passed and not read).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_d3_str_slice_direct(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    _callee_bits: u64,
+    mode: u32,
+) -> u64 {
+    d3_str_slice(vm, recv_bits, arg0_bits, arg1_bits, None, mode)
+}
+
+/// The two above: `callee` is the captured callee still to be proved the
+/// intrinsic, or `None` when the caller has.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+fn d3_str_slice(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    callee: Option<u64>,
+    mode: u32,
+) -> u64 {
     use crate::codegen::SELF_CALL_DEOPT;
     let r = Value::from_bits(recv_bits);
     if !r.is_heap() {
@@ -9093,9 +9153,11 @@ pub(crate) extern "win64" fn jit_d3_captured_str_slice(
     {
         return SELF_CALL_DEOPT;
     }
-    let name = if mode & 1 != 0 { "slice" } else { "substring" };
-    if vm.proto_intrinsic_bits(name, false) != Some(callee_bits) {
-        return SELF_CALL_DEOPT;
+    if let Some(callee_bits) = callee {
+        let name = if mode & 1 != 0 { "slice" } else { "substring" };
+        if vm.proto_intrinsic_bits(name, false) != Some(callee_bits) {
+            return SELF_CALL_DEOPT;
+        }
     }
     let as_i64 = |v: Value| -> Option<i64> {
         if v.is_int() {

@@ -2200,6 +2200,13 @@ pub struct HeapHelperAddrs {
     pub coll_boot_bits: [u64; 14],
     pub coll_lookup_direct: usize,
     pub coll_mutate_direct: usize,
+    /// Boot bits of `String.prototype.substring` and `.slice`, in that order
+    /// (0 = unavailable), and the helpers a captured callee that is one of
+    /// them calls with no proof in Rust (`jit_str_substring_direct` over the
+    /// window, `jit_d3_str_slice_direct` from registers).
+    pub str_slice_boot_bits: [u64; 2],
+    pub str_substring_direct: usize,
+    pub d3_str_slice_direct: usize,
     /// Helper for a `GetProp` the miss helper routed `PROP_VIA_IC` (accessor /
     /// class-instance receiver): interpreter-IC resolution + getter frame
     /// call. Returns the value bits / `SELF_CALL_DEOPT` / `CALL_THREW`.
@@ -2419,6 +2426,9 @@ impl HeapHelperAddrs {
             coll_boot_bits: self.coll_boot_bits,
             coll_lookup_direct: self.coll_lookup_direct,
             coll_mutate_direct: self.coll_mutate_direct,
+            str_slice_boot_bits: self.str_slice_boot_bits,
+            str_substring_direct: self.str_substring_direct,
+            d3_str_slice_direct: self.d3_str_slice_direct,
             get_prop_slow: self.get_prop_slow,
             set_prop_slow: self.set_prop_slow,
             get_prop_acc: self.get_prop_acc,

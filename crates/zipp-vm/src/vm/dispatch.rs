@@ -4150,6 +4150,10 @@ impl<'p> Vm<'p> {
             coll_boot_bits: self.coll_boot_bits(),
             coll_lookup_direct: crate::vm::helpers_misc::jit_coll_lookup_direct as *const () as usize,
             coll_mutate_direct: crate::vm::helpers_misc::jit_coll_mutate_direct as *const () as usize,
+            str_slice_boot_bits: ["substring", "slice"]
+                .map(|name| self.str_proto_baseline.get(name).copied().unwrap_or(0)),
+            str_substring_direct: crate::vm::helpers_misc::jit_str_substring_direct as *const () as usize,
+            d3_str_slice_direct: crate::vm::helpers_misc::jit_d3_str_slice_direct as *const () as usize,
             char_code_at_intrinsic_bits: self
                 .str_proto_baseline
                 .get("charCodeAt")

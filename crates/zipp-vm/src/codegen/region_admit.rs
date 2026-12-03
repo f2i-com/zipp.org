@@ -1949,6 +1949,10 @@ pub(crate) struct HeapHelpers {
     pub(crate) coll_boot_bits: [u64; 14],
     pub(crate) coll_lookup_direct: usize,
     pub(crate) coll_mutate_direct: usize,
+    /// See `HeapHelperAddrs::str_slice_boot_bits`.
+    pub(crate) str_slice_boot_bits: [u64; 2],
+    pub(crate) str_substring_direct: usize,
+    pub(crate) d3_str_slice_direct: usize,
     /// `PROP_VIA_IC` continuation for GetProp (accessor / class receiver).
     pub(crate) get_prop_slow: usize,
     /// `PROP_VIA_IC` continuation for SetProp.

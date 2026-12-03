@@ -132,6 +132,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_STR_SLICE_DIRECT=1`: a captured `s.slice(a, b)` /
+    /// `s.substring(a, b)` is proved by name in `jit_captured_method` /
+    /// `jit_d3_captured_str_slice` on every call, as before.
+    fn str_slice_direct_enabled() = "ZIPP_NO_STR_SLICE_DIRECT"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_COLL_SITE_PROOF=1`: a compiled `m.get(k)` / `c.has(k)` asks
     /// `jit_coll_lookup` for its proof on every call, as before
     /// [`emit_coll_lookup_proved`].
@@ -435,6 +442,46 @@ pub(crate) fn emit_captured_method_lane(
         dynasm!(ops
             ; jmp => done
             ; => proved
+        );
+    }
+    // `text.slice(start, end)` whose callee was loaded ahead of its
+    // arguments: a captured callee that IS the boot `String.prototype.slice`
+    // (`.substring`), called on the receiver, is that method's call whatever
+    // the prototype holds by now. The helper past the proofs by name
+    // (`jit_captured_method`'s, then `jit_str_substring`'s own) is called;
+    // it declines, nothing done, for a receiver that is not a flat ASCII
+    // string or an argument that is not an integral Number.
+    let str_direct: Option<(u64, i32)> = match (op, argc) {
+        (cop::SUBSTRING, 1 | 2) => Some((heap.str_slice_boot_bits[0], ((argc == 1) as i32) << 1)),
+        (cop::SLICE, 1 | 2) => Some((heap.str_slice_boot_bits[1], 1 | (((argc == 1) as i32) << 1))),
+        _ => None,
+    };
+    if let Some((bits, mode)) =
+        str_direct.filter(|&(bits, _)| bits != 0 && heap.str_substring_direct != 0 && str_slice_direct_enabled())
+    {
+        let general = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, [rbx + dreg(callee)]         // captured callee bits
+            ; mov r10, QWORD bits as i64
+            ; cmp rax, r10
+            ; jne => general
+            ; mov rcx, rdi                          // vm
+            ; mov rdx, [rbx + dreg(this_v)]         // captured receiver bits
+            ; lea r8, [rbx + dreg(arg_base)]        // &args[0..argc]
+            ; mov r9d, mode
+            ; mov rax, QWORD heap.str_substring_direct as i64
+            ; call rax
+            ; mov r10, QWORD SELF_CALL_DEOPT as i64
+            ; cmp rax, r10
+            ; je => general                         // declined -> the proved call
+            ; mov [rbx + dreg(dst)], rax
+        );
+        if let Some((vb, icb)) = refetch {
+            emit_refetch_pinned(ops, vb, Some(icb));
+        }
+        dynasm!(ops
+            ; jmp => done
+            ; => general
         );
     }
     dynasm!(ops

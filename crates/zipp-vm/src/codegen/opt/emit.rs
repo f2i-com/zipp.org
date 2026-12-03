@@ -3012,11 +3012,29 @@ impl Em<'_> {
                                                 dynasm!(self.ops
                                                     ; mov [rsp + 32], rdx
                                                     ; mov DWORD [rsp + 40], mode
+                                                    ; mov rax, QWORD crate::vm::jit_d3_captured_str_slice as *const () as i64
+                                                );
+                                                // A callee that is the boot method takes the
+                                                // helper that asks no proof of it by name.
+                                                let (boot_bits, direct) = self.f.heap.as_ref().map_or((0, 0), |h| {
+                                                    (h.str_slice_boot_bits[mode as usize], h.d3_str_slice_direct)
+                                                });
+                                                if boot_bits != 0
+                                                    && direct != 0
+                                                    && super::super::inline::str_slice_direct_enabled()
+                                                {
+                                                    dynasm!(self.ops
+                                                        ; mov r10, QWORD boot_bits as i64
+                                                        ; mov r11, QWORD direct as i64
+                                                        ; cmp rdx, r10
+                                                        ; cmove rax, r11
+                                                    );
+                                                }
+                                                dynasm!(self.ops
                                                     ; mov rdx, [rsp + 0]
                                                     ; mov r8, [rsp + 8]
                                                     ; mov r9, [rsp + 16]
                                                     ; mov rcx, rdi
-                                                    ; mov rax, QWORD crate::vm::jit_d3_captured_str_slice as *const () as i64
                                                     ; call rax
                                                 );
                                                 self.restore_vol();
