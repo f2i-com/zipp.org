@@ -12150,6 +12150,12 @@ impl Em<'_> {
         target_ip: u32,
         name: u32,
     ) {
+        // A receiver the body holds unboxed (a number's method read) has no
+        // shape to harvest, and no boxed value in a register to pass: an
+        // unboxed double lives in an xmm register, which `gpr` cannot name.
+        if self.rep(obj) != Rep::Tagged {
+            return;
+        }
         let caller_fid = self.f.func_id;
         let skip = self.ops.new_dynamic_label();
         let off = (caller_fid as i32) * 4;
