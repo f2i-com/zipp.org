@@ -2101,6 +2101,11 @@ impl<'p> Vm<'p> {
                     scanned = scanned.saturating_add(1);
                     self.preflight_native_iteration_work(scanned)?;
                     index += 1;
+                    if pair.is_none() && scanned == 1 {
+                        // The step began on a tombstone: past the dead prefix
+                        // in one move (`m.keys().next()` on a queue).
+                        index = index.max(self.coll_dead_prefix(coll));
+                    }
                     if let Some((k, v)) = pair {
                         let yielded = match kind {
                             0 => k,

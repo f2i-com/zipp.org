@@ -1942,14 +1942,17 @@ impl<'p> Vm<'p> {
                 // One pass over the backing store; a Map's fresh [key, value]
                 // pairs are allocated after it, outside the heap borrow.
                 let lim = max as usize;
+                let dead = self.coll_dead_prefix(v.heap_index());
                 let (mut out, pairs): (Vec<Value>, Vec<(Value, Value)>) =
                     match self.heap.get(v.heap_index()) {
                         HeapObj::Set(items) => {
+                            let items = &items[dead.min(items.len())..];
                             let live = items.iter().copied().filter(|x| !x.is_hole());
                             (live.take(lim).collect(), Vec::new())
                         }
                         HeapObj::Map { keys, vals } => {
-                            let live = keys.iter().copied().zip(vals.iter().copied());
+                            let from = dead.min(keys.len());
+                            let live = keys[from..].iter().copied().zip(vals[from..].iter().copied());
                             let live = live.filter(|(k, _)| !k.is_hole());
                             (Vec::new(), live.take(lim).collect())
                         }
@@ -2721,17 +2724,23 @@ impl<'p> Vm<'p> {
             match self.heap.get(v.heap_index()) {
                 HeapObj::Array(_) => Plan::ArrayAt(v.heap_index()),
                 HeapObj::TypedArray { .. } => Plan::TypedAt(v.heap_index()),
-                // A Set's tombstoned (deleted) slots are skipped.
+                // A Set's tombstoned (deleted) slots are skipped, the dead
+                // prefix in one move.
                 HeapObj::Set(items) => {
-                    Plan::Vals(items.iter().copied().filter(|v| !v.is_hole()).collect())
+                    let from = self.coll_dead_prefix(v.heap_index()).min(items.len());
+                    Plan::Vals(items[from..].iter().copied().filter(|v| !v.is_hole()).collect())
                 }
-                HeapObj::Map { keys, vals } => Plan::Pairs(
-                    keys.iter()
-                        .copied()
-                        .zip(vals.iter().copied())
-                        .filter(|(k, _)| !k.is_hole())
-                        .collect(),
-                ),
+                HeapObj::Map { keys, vals } => {
+                    let from = self.coll_dead_prefix(v.heap_index()).min(keys.len());
+                    Plan::Pairs(
+                        keys[from..]
+                            .iter()
+                            .copied()
+                            .zip(vals[from..].iter().copied())
+                            .filter(|(k, _)| !k.is_hole())
+                            .collect(),
+                    )
+                }
                 _ => {
                     return Err(Thrown::join3("TypeError: ", &self.display(v), " is not iterable"))
                 }

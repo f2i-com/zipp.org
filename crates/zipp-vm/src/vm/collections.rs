@@ -148,6 +148,14 @@ pub(crate) struct CollIndex {
     mask: usize,
     /// Live entries (excludes tombstones).
     live: usize,
+    /// Every backing slot below this position is a tombstone: the dead
+    /// prefix of a collection whose entries are taken from the front (a
+    /// queue, a cache that evicts its oldest key) or that `clear` emptied.
+    /// A lower bound that is never past a live entry: entries are only
+    /// appended, so nothing live appears below it. A reader that starts on a
+    /// tombstone jumps here (`Vm::coll_dead_prefix`) instead of stepping over
+    /// each one, and `clear` fills only from here.
+    head: usize,
     /// Occupied slots INCLUDING tombstones — what bounds probe-chain length,
     /// so growth/rehash triggers on this.
     #[cfg(not(feature = "safe-sandbox"))]
@@ -383,6 +391,7 @@ impl CollIndex {
                 table: vec![(0, META_EMPTY); cap],
                 mask: cap - 1,
                 live: 0,
+                head: 0,
                 used: 0,
                 identity: false,
                 indexed_len: 0,
@@ -395,6 +404,7 @@ impl CollIndex {
             let buckets = (n * 2 + 1).next_power_of_two().max(16);
             return CollIndex {
                 live: 0,
+                head: 0,
                 chains: Some(Chains::with_buckets(buckets)),
                 tree: BTreeMap::new(),
                 hash_builder: RandomState::new(),
@@ -409,10 +419,38 @@ impl CollIndex {
             table: vec![(0, META_EMPTY); cap],
             mask: cap - 1,
             live: 0,
+            head: 0,
             used: 0,
             identity: true,
             indexed_len: 0,
             unindexed_dead: 0,
+        }
+    }
+
+    /// Empty this index in place for a collection `clear` has just emptied,
+    /// whose backing is `backing_len` tombstones: `false` when a fresh index
+    /// is the better answer (a table grown for thousands of entries, which
+    /// the next few would not need).
+    fn reset_cleared(&mut self, backing_len: usize) -> bool {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            if self.identity || self.table.len() > 4096 {
+                return false;
+            }
+            if self.used != 0 {
+                self.table.fill((0, META_EMPTY));
+            }
+            self.live = 0;
+            self.used = 0;
+            self.indexed_len = 0;
+            self.unindexed_dead = 0;
+            self.head = backing_len;
+            true
+        }
+        #[cfg(feature = "safe-sandbox")]
+        {
+            let _ = backing_len;
+            false
         }
     }
 
@@ -424,6 +462,7 @@ impl CollIndex {
                 ix.insert(heap, k, i as u32);
             }
         }
+        ix.head = keys.iter().take_while(|k| k.is_hole()).count();
         ix
     }
 
@@ -1816,7 +1855,57 @@ impl<'p> Vm<'p> {
         } = self;
         if let Some(ix) = collection_index.get_mut(&idx) {
             ix.remove(heap, key, pos as u32);
+            // A tombstone at the front edge: the dead prefix grows over it
+            // and over the tombstones behind it. The edge only moves forward,
+            // so each slot is passed once in the collection's life.
+            if pos == ix.head {
+                let keys: &[Value] = match heap.get(idx) {
+                    HeapObj::Map { keys, .. } => keys,
+                    HeapObj::Set(items) => items,
+                    _ => &[],
+                };
+                if keys.get(pos).is_some_and(|k| k.is_hole()) {
+                    let mut h = pos + 1;
+                    while h < keys.len() && keys[h].is_hole() {
+                        h += 1;
+                    }
+                    ix.head = h;
+                }
+            }
         }
+    }
+
+    /// How many leading slots of Map/Set `idx` are known to be tombstones
+    /// (`CollIndex::head`); 0 for a collection with no index, which is at
+    /// most a few slots long or has never been searched. Asked by a reader
+    /// that finds a tombstone where it starts: `m.keys().next()` on a Map
+    /// used as a queue stepped over every entry ever taken from it.
+    #[inline]
+    pub(crate) fn coll_dead_prefix(&self, idx: u32) -> usize {
+        self.collection_index.get(&idx).map_or(0, |ix| ix.head)
+    }
+
+    /// A loop's position `cursor` in the Set or Map `it`, moved past the
+    /// tombstones it stands on: the dead prefix in one move, the rest one at
+    /// a time. Anything else, or a live entry: `cursor` as given.
+    #[inline]
+    pub(crate) fn coll_cursor_past_dead(&self, it: Value, mut cursor: usize) -> usize {
+        if !it.is_heap() {
+            return cursor;
+        }
+        let idx = it.heap_index();
+        let keys: &[Value] = match self.heap.get(idx) {
+            HeapObj::Set(items) => items,
+            HeapObj::Map { keys, .. } => keys,
+            _ => return cursor,
+        };
+        if cursor < keys.len() && keys[cursor].is_hole() {
+            cursor = cursor.max(self.coll_dead_prefix(idx));
+            while cursor < keys.len() && keys[cursor].is_hole() {
+                cursor += 1;
+            }
+        }
+        cursor
     }
 
     /// Reset a Map/Set index after `clear()`. The backing slots stay as
@@ -1825,7 +1914,15 @@ impl<'p> Vm<'p> {
     /// every old tombstone after each clear/add cycle.
     pub(crate) fn coll_index_clear(&mut self, idx: u32, backing_len: usize) {
         if backing_len >= INDEX_THRESHOLD || self.collection_index.contains_key(&idx) {
-            self.collection_index.insert(idx, CollIndex::with_capacity(0));
+            // A collection emptied and refilled over and over allocated a
+            // table for each round.
+            if self.collection_index.get_mut(&idx).is_some_and(|ix| ix.reset_cleared(backing_len)) {
+                return;
+            }
+            let mut ix = CollIndex::with_capacity(0);
+            // Every slot is a tombstone now.
+            ix.head = backing_len;
+            self.collection_index.insert(idx, ix);
         } else {
             self.collection_index.remove(&idx);
         }

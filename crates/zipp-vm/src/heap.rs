@@ -15199,15 +15199,18 @@ impl Heap {
 
     /// Extend dense Array `dst` directly from `HeapObj::Set` `src` (skipping
     /// tombstoned holes) without allocating a temporary `Vec<Value>`.
+    ///
+    /// `from` is the Set's dead prefix (`Vm::coll_dead_prefix`): the slots
+    /// below it are tombstones, neither read nor counted in the room made.
     #[inline]
-    pub(crate) fn array_extend_from_set(&mut self, dst: u32, src: u32) -> bool {
+    pub(crate) fn array_extend_from_set(&mut self, dst: u32, src: u32, from: usize) -> bool {
         if dst == src {
             return false;
         }
         let (di, si) = (dst as usize, src as usize);
         #[allow(unused_variables)]
         let (d_len, old_cap, s_len) = match (&self.objs[di], &self.objs[si]) {
-            (HeapObj::Array(d), HeapObj::Set(s)) => (d.len(), d.capacity(), s.len()),
+            (HeapObj::Array(d), HeapObj::Set(s)) if from <= s.len() => (d.len(), d.capacity(), s.len() - from),
             _ => return false,
         };
         if s_len == 0 {
@@ -15235,7 +15238,7 @@ impl Heap {
                 if !d.is_empty() {
                     fresh.extend_from_slice(d);
                 }
-                for &v in s {
+                for &v in &s[from..] {
                     if !v.is_hole() {
                         fresh.push(v);
                     }
@@ -15258,8 +15261,8 @@ impl Heap {
             (&mut right[0], &left[si])
         };
         if let (HeapObj::Array(d), HeapObj::Set(s)) = (d_obj, s_obj) {
-            d.reserve(s.len());
-            for &v in s {
+            d.reserve(s_len);
+            for &v in &s[from..] {
                 if !v.is_hole() {
                     d.push(v);
                 }

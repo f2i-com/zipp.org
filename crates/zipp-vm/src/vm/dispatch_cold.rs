@@ -314,15 +314,7 @@ impl<'p> Vm<'p> {
         // Array/Set element, string char, or Map [k,v] at the cursor.
         let mut cursor = array_index(self.get(base, idx)).unwrap_or(0);
         // A Set's / Map's tombstoned (deleted) slots are skipped.
-        while match self.heap.get(it.heap_index()) {
-            HeapObj::Set(items) => cursor < items.len() && items[cursor].is_hole(),
-            HeapObj::Map { keys, .. } => {
-                cursor < keys.len() && keys[cursor].is_hole()
-            }
-            _ => false,
-        } {
-            cursor += 1;
-        }
+        cursor = self.coll_cursor_past_dead(it, cursor);
         // A STRING iterates by CODE POINT (one step per scalar; an
         // astral char is ONE step) while the cursor advances in
         // UTF-16 units (matching `.length`). Flatten a rope first
@@ -2509,17 +2501,7 @@ impl<'p> Vm<'p> {
                     _ => {
                         let mut cursor = array_index(self.get(base, idx)).unwrap_or(0);
                         // A Set's / Map's tombstoned (deleted) slots are skipped.
-                        while match self.heap.get(it.heap_index()) {
-                            HeapObj::Set(items) => {
-                                cursor < items.len() && items[cursor].is_hole()
-                            }
-                            HeapObj::Map { keys, .. } => {
-                                cursor < keys.len() && keys[cursor].is_hole()
-                            }
-                            _ => false,
-                        } {
-                            cursor += 1;
-                        }
+                        cursor = self.coll_cursor_past_dead(it, cursor);
                         // A STRING iterates by CODE POINT (one step per
                         // scalar) while the cursor advances in UTF-16
                         // units; flatten a rope first (no-op otherwise).
@@ -2771,17 +2753,7 @@ impl<'p> Vm<'p> {
                     _ => {
                         let mut cursor = array_index(self.get(base, idx)).unwrap_or(0);
                         // A Set's / Map's tombstoned (deleted) slots are skipped.
-                        while match self.heap.get(it.heap_index()) {
-                            HeapObj::Set(items) => {
-                                cursor < items.len() && items[cursor].is_hole()
-                            }
-                            HeapObj::Map { keys, .. } => {
-                                cursor < keys.len() && keys[cursor].is_hole()
-                            }
-                            _ => false,
-                        } {
-                            cursor += 1;
-                        }
+                        cursor = self.coll_cursor_past_dead(it, cursor);
                         // A STRING iterates by CODE POINT (one step per
                         // scalar) while the cursor advances in UTF-16
                         // units; flatten a rope first (no-op otherwise).

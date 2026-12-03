@@ -5757,11 +5757,12 @@ impl<'p> Vm<'p> {
                         array_src = Some(sidx);
                     }
                     HeapObj::Set(_) => {
-                        if self.heap.array_extend_from_set(aidx, sidx) {
+                        let dead = self.coll_dead_prefix(sidx);
+                        if self.heap.array_extend_from_set(aidx, sidx, dead) {
                             return Ok(());
                         }
                         if let HeapObj::Set(items) = self.heap.get(sidx) {
-                            let elems: Vec<Value> = items
+                            let elems: Vec<Value> = items[dead.min(items.len())..]
                                 .iter()
                                 .copied()
                                 .filter(|v| !v.is_hole())
@@ -5776,11 +5777,14 @@ impl<'p> Vm<'p> {
                         }
                     }
                     HeapObj::Map { keys, vals } => {
-                        // Skip tombstoned (deleted) entries.
+                        // Skip tombstoned (deleted) entries, the dead prefix
+                        // in one move.
+                        let from = self.coll_dead_prefix(sidx).min(keys.len());
                         map_pairs = Some(
-                            keys.iter()
+                            keys[from..]
+                                .iter()
                                 .copied()
-                                .zip(vals.iter().copied())
+                                .zip(vals[from..].iter().copied())
                                 .filter(|(k, _)| !k.is_hole())
                                 .collect(),
                         );

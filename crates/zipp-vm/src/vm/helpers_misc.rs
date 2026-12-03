@@ -1075,10 +1075,14 @@ pub(crate) extern "win64" fn jit_coll_mutate(
         }
         return jit_weak_coll(vm as *mut Vm as *mut core::ffi::c_void, recv_bits, key_bits, val_bits, id);
     }
+    // A site's `clear()` is op 1 whatever it is called on: the receiver says
+    // whether it is a Map's or a Set's. A Set's went on to the general call
+    // (the kind proof below declined it), three times the cost of the lane.
+    let op = if op == 1 && matches!(vm.heap.get(idx), HeapObj::Set(_)) { COLL_MUTATE_SET_CLEAR } else { op };
     let (name, kind) = coll_mutate_name(op);
     let nid = match op {
         0 => 1usize, // set
-        1 => 5,      // clear
+        1 | COLL_MUTATE_SET_CLEAR => 5, // clear
         2 => 3,      // add
         3 | 4 => 4,  // delete
         _ => return crate::codegen::SELF_CALL_DEOPT,
@@ -1091,6 +1095,11 @@ pub(crate) extern "win64" fn jit_coll_mutate(
     coll_mutate_proven(vm, idx, key_bits, val_bits, op)
 }
 
+/// `Set.prototype.clear()` in [`coll_mutate_proven`]: no site passes it,
+/// [`jit_coll_mutate`] makes it of a site's op 1 on a Set receiver.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const COLL_MUTATE_SET_CLEAR: u64 = 5;
+
 /// [`jit_coll_mutate`]'s method name and receiver kind for `op`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline]
@@ -1100,6 +1109,7 @@ fn coll_mutate_name(op: u64) -> (&'static str, u8) {
         1 => ("clear", 4),
         2 => ("add", 3),
         3 => ("delete", 4),
+        COLL_MUTATE_SET_CLEAR => ("clear", 3),
         _ => ("delete", 3),
     }
 }
@@ -1121,7 +1131,7 @@ fn coll_mutate_proven(vm: &mut Vm, idx: u32, key_bits: u64, val_bits: u64, op: u
         let args = [key, val];
         let args = match op {
             0 => &args[..2],
-            1 => &args[..0],
+            1 | COLL_MUTATE_SET_CLEAR => &args[..0],
             _ => &args[..1],
         };
         let result = if kind == 4 {
@@ -17502,6 +17512,9 @@ pub(crate) extern "win64" fn jit_iter_next(
             *regs.add(idx_reg)
         }))
         .unwrap_or(0);
+        if cur < items.len() && items[cur].is_hole() {
+            cur = cur.max(vm.coll_dead_prefix(it_heap_idx));
+        }
         while cur < items.len() && items[cur].is_hole() {
             cur += 1;
         }
@@ -17529,6 +17542,9 @@ pub(crate) extern "win64" fn jit_iter_next(
             *regs.add(idx_reg)
         }))
         .unwrap_or(0);
+        if cur < keys.len() && keys[cur].is_hole() {
+            cur = cur.max(vm.coll_dead_prefix(it_heap_idx));
+        }
         while cur < keys.len() && keys[cur].is_hole() {
             cur += 1;
         }

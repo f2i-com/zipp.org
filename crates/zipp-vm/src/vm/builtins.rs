@@ -5552,11 +5552,16 @@ impl<'p> Vm<'p> {
                 Ok(Some(Value::bool(false)))
             }
             "clear" => {
+                // The slots below the dead prefix are tombstones already: a
+                // Map emptied and refilled over and over filled every slot it
+                // had ever had, each time.
+                let dead = self.coll_dead_prefix(idx);
                 let backing_len = if let HeapObj::Map { keys, vals } = self.heap.get_mut(idx) {
                     // Preserve positions for active iterators / forEach cursors.
                     // A later set appends after these empty records and must be seen.
-                    keys.fill(Value::HOLE);
-                    vals.fill(Value::UNDEFINED);
+                    let from = dead.min(keys.len());
+                    keys[from..].fill(Value::HOLE);
+                    vals[from..].fill(Value::UNDEFINED);
                     keys.len()
                 } else {
                     0
@@ -5593,8 +5598,10 @@ impl<'p> Vm<'p> {
                         outcome = Err(e);
                         break;
                     }
-                    // A tombstoned (deleted) entry is skipped.
+                    // A tombstoned (deleted) entry is skipped, and the dead
+                    // prefix with it.
                     if k.is_hole() {
+                        i = i.max(self.coll_dead_prefix(idx));
                         continue;
                     }
                     // callback(value, key, map)
@@ -5977,10 +5984,13 @@ impl<'p> Vm<'p> {
                 Ok(Some(Value::bool(false)))
             }
             "clear" => {
+                // As `Map.prototype.clear`: the dead prefix is not filled again.
+                let dead = self.coll_dead_prefix(idx);
                 let backing_len = if let HeapObj::Set(items) = self.heap.get_mut(idx) {
                     // Preserve positions for active iterators / forEach cursors.
                     // A later add appends after these empty records and must be seen.
-                    items.fill(Value::HOLE);
+                    let from = dead.min(items.len());
+                    items[from..].fill(Value::HOLE);
                     items.len()
                 } else {
                     0
@@ -6016,8 +6026,10 @@ impl<'p> Vm<'p> {
                         outcome = Err(e);
                         break;
                     }
-                    // A tombstoned (deleted) slot is skipped.
+                    // A tombstoned (deleted) slot is skipped, and the dead
+                    // prefix with it.
                     if v.is_hole() {
+                        i = i.max(self.coll_dead_prefix(idx));
                         continue;
                     }
                     // callback(value, value, set) — value passed twice, mirroring Map.
@@ -6061,7 +6073,9 @@ impl<'p> Vm<'p> {
                     Value,
                 ) = match a0.is_heap().then(|| self.heap.get(a0.heap_index())) {
                     Some(HeapObj::Set(items)) => {
-                        // Skip tombstoned (deleted) slots.
+                        // Skip tombstoned (deleted) slots, the dead prefix in
+                        // one move.
+                        let items = &items[self.coll_dead_prefix(a0.heap_index()).min(items.len())..];
                         self.preflight_native_iteration_work(items.len() as u64)?;
                         let items: Vec<Value> =
                             items.iter().copied().filter(|v| !v.is_hole()).collect();
@@ -6112,6 +6126,7 @@ impl<'p> Vm<'p> {
                 // is included — see union/difference/symmetricDifference mutation tests).
                 let this_items: Vec<Value> = match self.heap.get(idx) {
                     HeapObj::Set(items) => {
+                        let items = &items[self.coll_dead_prefix(idx).min(items.len())..];
                         self.preflight_native_iteration_work(items.len() as u64)?;
                         items.iter().copied().filter(|v| !v.is_hole()).collect()
                     }
@@ -6130,6 +6145,7 @@ impl<'p> Vm<'p> {
                         let it = self.set_rec_keys_iter(&other_real, other_keys, a0)?;
                         let mut r: Vec<Value> = match self.heap.get(idx) {
                             HeapObj::Set(items) => {
+                                let items = &items[self.coll_dead_prefix(idx).min(items.len())..];
                                 items.iter().copied().filter(|v| !v.is_hole()).collect()
                             }
                             _ => Vec::new(),
@@ -6153,6 +6169,7 @@ impl<'p> Vm<'p> {
                         let it = self.set_rec_keys_iter(&other_real, other_keys, a0)?;
                         let mut r: Vec<Value> = match self.heap.get(idx) {
                             HeapObj::Set(items) => {
+                                let items = &items[self.coll_dead_prefix(idx).min(items.len())..];
                                 items.iter().copied().filter(|v| !v.is_hole()).collect()
                             }
                             _ => Vec::new(),
