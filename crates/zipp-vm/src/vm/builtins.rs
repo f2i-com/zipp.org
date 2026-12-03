@@ -924,6 +924,19 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
+        // The proof compared the live slot with these bits when the cache is
+        // of this version: the answer is in hand, with no second name lookup.
+        if self.ci_pristine.ver == self.heap.version_of(self.fn_proto) {
+            let bits = match name {
+                "call" => self.ci_pristine.call_bits,
+                "apply" => self.ci_pristine.apply_bits,
+                "bind" => self.ci_pristine.bind_bits,
+                _ => 0,
+            };
+            if bits != 0 {
+                return Some(bits);
+            }
+        }
         match self.heap.get(self.fn_proto) {
             HeapObj::Object(m) => m.pos(name).map(|slot| m.val_at(slot).bits()),
             _ => None,

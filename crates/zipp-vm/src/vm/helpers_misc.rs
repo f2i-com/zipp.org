@@ -593,7 +593,27 @@ pub(crate) extern "win64" fn jit_has_own_call(
         return crate::codegen::SELF_CALL_DEOPT;
     }
 
-    match vm.has_own_index_fast(Value::from_bits(this_bits), Value::from_bits(key_bits)) {
+    has_own_call_proven(vm, this_bits, key_bits)
+}
+
+/// `hasOwnProperty.call(this, key)` once the call is proved to be the
+/// intrinsic's: an index key of an Array or ordinary object, else a flat
+/// string key of an ordinary object, both read in place and neither running
+/// user code or allocating. These are the native's own two fast answers
+/// (`PROTO_HAS_OWN`), in its order; anything else (a rope or symbol key, a
+/// primitive or exotic receiver, a key needing ToPropertyKey) declines with
+/// `SELF_CALL_DEOPT` before any observable action, and the generic call runs
+/// the native. The string half is the common spelling in library code
+/// (`hasOwnProperty.call(attribs, name)`), which used to decline every time.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn has_own_call_proven(vm: &mut Vm, this_bits: u64, key_bits: u64) -> u64 {
+    let (this, key) = (Value::from_bits(this_bits), Value::from_bits(key_bits));
+    let answer = match vm.has_own_index_fast(this, key) {
+        Some(answer) => Some(answer),
+        None => vm.has_own_str_fast(this, key),
+    };
+    match answer {
         Some(answer) => {
             callstats::hasown_hit();
             Value::bool(answer).bits()
@@ -1310,7 +1330,15 @@ pub(crate) extern "win64" fn jit_captured_method(
                 lane
             }
             captured_op::CALL => {
-                if argc != 2 || vm.fn_call_apply_bits(recv, "call") != Some(callee_bits) {
+                // The lane serves `hasOwnProperty.call(o, k)` and nothing else,
+                // and every two-argument `f.call(a, b)` site is handed to it.
+                // The receiver's kind is one load, so it is asked first: the
+                // `%Function.prototype%.call` proof came before it and was
+                // over half of what an ordinary `f.call(obj, x)` cost.
+                if argc != 2
+                    || !matches!(vm.heap.get(idx), HeapObj::Native(id) if *id == native::PROTO_HAS_OWN)
+                    || vm.fn_call_apply_bits(recv, "call") != Some(callee_bits)
+                {
                     return SELF_CALL_DEOPT;
                 }
                 Lane::HasOwnCall
@@ -1359,7 +1387,14 @@ pub(crate) extern "win64" fn jit_captured_method(
         Lane::Weak(id) => jit_weak_coll(vm, recv_bits, arg(0), if argc >= 2 { arg(1) } else { 0 }, id),
         Lane::IndexOf => jit_str_index_of(vm, recv_bits, arg(0)),
         Lane::Substring(mode) => jit_str_substring(vm, recv_bits, args as u64, mode),
-        Lane::HasOwnCall => jit_has_own_call(vm, recv_bits, arg(0), arg(1)),
+        Lane::HasOwnCall => {
+            // SAFETY: as above. `fn_call_apply_bits` is `jit_has_own_call`'s
+            // proof (the receiver is the native, has no own `call`, inherits
+            // from the main `%Function.prototype%`, whose `call` is pristine)
+            // and the captured callee is that slot's value.
+            let vm = unsafe { &mut *(vm as *mut Vm) };
+            has_own_call_proven(vm, arg(0), arg(1))
+        }
         Lane::DataView(slot) => jit_dv_method_call(vm, recv_bits, args, slot | ((argc as u32) << 8)),
         Lane::StrMatch => jit_str_match_regex_proven(vm, recv_bits, arg(0)),
         Lane::Builtin(is_arr, memo) => {
