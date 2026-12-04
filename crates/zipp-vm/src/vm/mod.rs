@@ -126,6 +126,52 @@ impl Es5ProtoMemo {
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const DICT_PROP_MEMO_SLOTS: usize = 4096;
 
+/// Buckets of `Vm::coll_lookup_memo` (2-way set-associative, 2 × 32B = 64B cache
+/// line per bucket) keyed by `(coll_idx, op, key_a, key_b)` and guarded by
+/// `Heap::version_of(coll_idx)`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const COLL_LOOKUP_MEMO_BUCKETS: usize = 2048;
+
+/// Total slots of `Vm::coll_lookup_memo` (`COLL_LOOKUP_MEMO_BUCKETS * 2`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const COLL_LOOKUP_MEMO_SLOTS: usize = COLL_LOOKUP_MEMO_BUCKETS * 2;
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_COLL_LOOKUP_MEMO=1`: bypass `<stub:coll_lookup>` and its
+    /// version-guarded Map/Set lookup memo, calling `jit_coll_lookup_direct`
+    /// directly (same-binary A/B).
+    fn coll_lookup_memo_enabled() = "ZIPP_NO_COLL_LOOKUP_MEMO"
+}
+
+/// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
+/// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
+/// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys
+/// (`key_a = key_bits` with bit 63 = 0, `key_b = 0`), guarded by
+/// `Heap::version_of(coll_idx)`. `#[repr(C)]`, 32 bytes for x86-64 JIT probing.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct CollLookupMemo {
+    /// `(coll_idx << 2) | op` (`op`: 0=Map.get, 1=Map.has, 2=Set.has); `u32::MAX` = empty.
+    pub(crate) coll_op: u32,
+    pub(crate) coll_ver: u32,
+    pub(crate) key_a: u64,
+    pub(crate) key_b: u64,
+    pub(crate) ans: u64,
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+impl CollLookupMemo {
+    pub(crate) const EMPTY: CollLookupMemo = CollLookupMemo {
+        coll_op: u32::MAX,
+        coll_ver: 0,
+        key_a: 0,
+        key_b: 0,
+        ans: 0,
+    };
+}
+
 /// Cached own DATA property slot for dictionary-mode (`shape::DICT`) objects
 /// (`NodePath`, `Scope`, `Parser`, `Printer`, `File`, `opts`), guarded by
 /// `Heap::version_of(idx)`. `writable == 1` iff own writable data slot.
@@ -4699,12 +4745,19 @@ pub struct Vm<'p> {
     pub(crate) dict_prop_memo: Vec<DictPropMemo>,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) dict_prop_memo_raw: u64,
-    /// Direct-mapped `(shape, packed) -> slot` memo for megamorphic shaped
+    /// 2-way `(shape, key_id) -> slot` memo for megamorphic shaped
     /// `GetProp` misses (>32 AST shapes), probed inline from `mega_get_prop_stub`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) shape_prop_memo: Vec<ShapePropMemo>,
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) shape_prop_memo_raw: u64,
+    /// 2-way `(coll_idx, op, key) -> ans` memo for proved `Map.get`/`Map.has`/`Set.has`
+    /// lookups on packed 1..=8B ASCII strings and `i32` keys, guarded by
+    /// `Heap::version_of(coll_idx)` and probed zero-FFI from `<stub:coll_lookup>`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) coll_lookup_memo: Vec<CollLookupMemo>,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) coll_lookup_memo_raw: u64,
     /// 1-slot cache for `jit_array_push` 1-hop Array subclass prototypes (e.g.
     /// DOM `NodeList extends Array`): `(first_proto_idx, proto_ver, chain_epoch)`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]

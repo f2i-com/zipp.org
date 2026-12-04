@@ -659,6 +659,9 @@ pub(crate) const JIT_ES5_PROTO_MEMO_RAW_OFFSET: usize =
 pub(crate) const JIT_CLASS_PROP_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, class_prop_memo_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_COLL_LOOKUP_MEMO_RAW_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, coll_lookup_memo_raw);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ADD_MEMO_RAW_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, jit_add_memo_raw);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

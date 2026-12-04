@@ -353,6 +353,19 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_PRIM_NO_BARRIER=1`: emit the inline `0x7FFD` heap-tag store
+    /// barrier check even when the stored SSA value is statically non-heap
+    /// (same-binary A/B).
+    fn opt_prim_no_barrier_enabled() = "ZIPP_NO_OPT_PRIM_NO_BARRIER"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_STR_LEN_FAST=1`: disable the string-first tightened
+    /// `Op::Length` fast path in Tier O (same-binary A/B).
+    fn opt_str_len_fast_enabled() = "ZIPP_NO_OPT_STR_LEN_FAST"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"

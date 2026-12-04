@@ -933,7 +933,23 @@ pub(crate) extern "win64" fn jit_coll_lookup_direct(
     if !branded {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    coll_lookup_proven(vm, idx, key_bits, op)
+    let ans = coll_lookup_proven(vm, idx, key_bits, op);
+    if crate::vm::coll_lookup_memo_enabled() && idx < (1 << 30) {
+        let key = Value::from_bits(key_bits);
+        if key.is_heap() {
+            let kidx = key.heap_index();
+            if let Some((key_a, key_b)) = vm.heap.packed_ascii_mirror(kidx) {
+                coll_lookup_memo_put(vm, idx, op as u32, key_a, key_b, ans);
+            } else if (kidx as usize) < vm.heap.len() && vm.heap.hot_mirror_of(kidx).vals != 0 {
+                // `HeapObj::Object` uses pointer-identity SameValueZero (`key_bits`,
+                // bit 63 = 0, disjoint from packed ASCII strings and `TAG_INT_HI`).
+                coll_lookup_memo_put(vm, idx, op as u32, key_bits, 0, ans);
+            }
+        } else if key.is_int() {
+            coll_lookup_memo_put(vm, idx, op as u32, key_bits, 0, ans);
+        }
+    }
+    ans
 }
 
 /// [`jit_coll_lookup_direct`]'s twin for mutations compiled code calls
@@ -10956,6 +10972,56 @@ pub(crate) fn is_plain_set_key(key: &str) -> bool {
             .as_bytes()
             .first()
             .is_some_and(|b| b.is_ascii_digit() || *b == b'-' || *b == b'#')
+}
+
+/// 2-way bucket base index into `Vm::coll_lookup_memo` (2048 buckets × 2 ways = 4096 slots).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+fn coll_lookup_memo_bucket(coll_op: u32, key_a: u64) -> usize {
+    let k = (key_a as u32) ^ ((key_a >> 32) as u32);
+    let h = coll_op.wrapping_mul(0x9E37_79B1) ^ k.wrapping_mul(0xC2B2_AE35);
+    ((h >> 21) as usize & (crate::vm::COLL_LOOKUP_MEMO_BUCKETS - 1)) * 2
+}
+
+/// Record a proved `Map.get`/`Map.has`/`Set.has` lookup into the 2-way MRU
+/// `Vm::coll_lookup_memo`, guarded by `Heap::version_of(coll_idx)`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn coll_lookup_memo_put(
+    vm: &mut Vm,
+    coll_idx: u32,
+    op: u32,
+    key_a: u64,
+    key_b: u64,
+    ans: u64,
+) {
+    if vm.coll_lookup_memo.is_empty() {
+        vm.coll_lookup_memo = vec![crate::vm::CollLookupMemo::EMPTY; crate::vm::COLL_LOOKUP_MEMO_SLOTS];
+        vm.coll_lookup_memo_raw = vm.coll_lookup_memo.as_ptr() as u64;
+    }
+    let coll_op = (coll_idx << 2) | (op & 3);
+    let coll_ver = vm.heap.version_of(coll_idx);
+    let entry = crate::vm::CollLookupMemo {
+        coll_op,
+        coll_ver,
+        key_a,
+        key_b,
+        ans,
+    };
+    let b = coll_lookup_memo_bucket(coll_op, key_a);
+    let e0 = vm.coll_lookup_memo[b];
+    if e0.coll_op == coll_op && e0.key_a == key_a && e0.key_b == key_b {
+        vm.coll_lookup_memo[b] = entry;
+        return;
+    }
+    let e1 = vm.coll_lookup_memo[b + 1];
+    if e1.coll_op == coll_op && e1.key_a == key_a && e1.key_b == key_b {
+        vm.coll_lookup_memo[b + 1] = e0;
+        vm.coll_lookup_memo[b] = entry;
+        return;
+    }
+    vm.coll_lookup_memo[b + 1] = e0;
+    vm.coll_lookup_memo[b] = entry;
 }
 
 /// Direct-mapped slot index into `Vm::es5_proto_memo` (4096 slots).

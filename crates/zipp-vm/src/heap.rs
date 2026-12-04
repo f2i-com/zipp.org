@@ -17661,6 +17661,30 @@ impl Heap {
     /// - bit 63 set (`STR_MIRROR_INLINE_BIT | bytes_le`): `1..=8` flat-ASCII
     ///   bytes packed directly little-endian (all ASCII bytes have bit 7 == 0,
     ///   so bit 63 is free as a tag and never collides with user-space pointers).
+    /// Ensure a `1..=8`-byte flat-ASCII `HeapObj::Str` at `idx` has its packed
+    /// `(upvals_mirror, this_mirror)` entry populated and return `(key_a, key_b)`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn packed_ascii_mirror(&mut self, idx: u32) -> Option<(u64, u64)> {
+        let i = idx as usize;
+        if i >= self.objs.len() {
+            return None;
+        }
+        if self.hot_mirror[i].fid == FID_MIRROR_STR && (self.upvals_mirror[i] as i64) < 0 {
+            return Some((self.upvals_mirror[i], self.this_mirror[i]));
+        }
+        let packable = matches!(
+            self.objs[i],
+            HeapObj::Str(ref s) if s.is_ascii() && (1..=8).contains(&s.units())
+        );
+        if !packable {
+            return None;
+        }
+        self.pin_ascii_str_mirror(idx, false);
+        let key_a = self.upvals_mirror[i];
+        ((key_a as i64) < 0).then_some((key_a, self.this_mirror[i]))
+    }
+
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
     pub(crate) fn pin_ascii_str_mirror(&mut self, idx: u32, promote_inline: bool) {

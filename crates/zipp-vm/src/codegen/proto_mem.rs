@@ -15171,6 +15171,7 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) arr_push: usize,
     pub(crate) arr_pop: usize,
     pub(crate) arr_at: usize,
+    pub(crate) coll_lookup: usize,
 }
 
 pub(crate) struct SharedStubs {
@@ -15209,6 +15210,7 @@ impl SharedStubs {
         let l_arr_push = ops.new_dynamic_label();
         let l_arr_pop = ops.new_dynamic_label();
         let l_arr_at = ops.new_dynamic_label();
+        let l_coll_lookup = ops.new_dynamic_label();
 
         let o_ta_read = ops.offset();
         emit_ta_read_stub(&mut ops, l_ta_read);
@@ -15287,11 +15289,13 @@ impl SharedStubs {
         emit_arr_pop_stub(&mut ops, l_arr_pop);
         let o_arr_at = ops.offset();
         emit_arr_at_stub(&mut ops, l_arr_at);
+        let o_coll_lookup = ops.offset();
+        emit_coll_lookup_stub(&mut ops, l_coll_lookup, heap.coll_lookup_direct);
 
         let buf = crate::codegen::finalize_code(ops)?;
         let base = buf.ptr(dynasmrt::AssemblyOffset(0)) as u64;
         #[cfg(not(feature = "safe-sandbox"))]
-        let stub_spans: [(&str, usize); 25] = [
+        let stub_spans: [(&str, usize); 26] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15317,9 +15321,10 @@ impl SharedStubs {
             ("<stub:arr_push>", o_arr_push.0),
             ("<stub:arr_pop>", o_arr_pop.0),
             ("<stub:arr_at>", o_arr_at.0),
+            ("<stub:coll_lookup>", o_coll_lookup.0),
         ];
         #[cfg(feature = "safe-sandbox")]
-        let stub_spans: [(&str, usize); 24] = [
+        let stub_spans: [(&str, usize); 25] = [
             ("<stub:ta_read>", o_ta_read.0),
             ("<stub:ta_write>", o_ta_write.0),
             ("<stub:strict_eq>", o_strict_eq.0),
@@ -15344,6 +15349,7 @@ impl SharedStubs {
             ("<stub:arr_push>", o_arr_push.0),
             ("<stub:arr_pop>", o_arr_pop.0),
             ("<stub:arr_at>", o_arr_at.0),
+            ("<stub:coll_lookup>", o_coll_lookup.0),
         ];
         for i in 0..stub_spans.len() {
             let (name, start) = stub_spans[i];
@@ -15385,6 +15391,7 @@ impl SharedStubs {
             arr_push: buf.ptr(o_arr_push) as usize,
             arr_pop: buf.ptr(o_arr_pop) as usize,
             arr_at: buf.ptr(o_arr_at) as usize,
+            coll_lookup: buf.ptr(o_coll_lookup) as usize,
         };
         Some(Self { _buf: buf, addrs })
     }
@@ -18060,6 +18067,108 @@ fn emit_recv_cached_set(
     );
     super::emit_heap_store_barrier(ops, gen_lane, done);
     dynasm!(ops ; => full);
+}
+
+/// Shared zero-FFI 2-way memo probe stub for proved `Map.get`/`Map.has`/`Set.has`
+/// lookups (`<stub:coll_lookup>`).
+///
+/// Calling convention (matches `emit_coll_lookup_proved`'s call site):
+/// - `rdi`: `*mut Vm` (preserved)
+/// - `rdx`: `recv_bits` (proven `Map` for op 0/1 or `Set` for op 2; preserved on miss)
+/// - `r8`:  `key_bits` (preserved on miss)
+/// - `r9d`: `op` (`0` = Map.get, `1` = Map.has, `2` = Set.has; preserved on miss)
+/// - Returns `rax = Value` bits on hit, or tail-jumps to `jit_coll_lookup_direct`
+///   with Win64 `(rcx=rdi, rdx, r8, r9d)` intact on miss.
+fn emit_coll_lookup_stub(
+    ops: &mut crate::codegen::X64Asm,
+    stub: dynasmrt::DynamicLabel,
+    coll_lookup_direct: usize,
+) {
+    use crate::vm::host_api::{
+        JIT_COLL_LOOKUP_MEMO_RAW_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_LEN_OFFSET,
+        JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_THIS_MIRROR_RAW_OFFSET,
+        JIT_UPVALS_MIRROR_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+    };
+    let slow = ops.new_dynamic_label();
+    dynasm!(ops
+        ; => stub
+        ; mov rax, r8
+        ; shr rax, 48
+        ; cmp eax, TAG_HEAP_HI as i32
+        ; jne > not_heap
+        ; mov ecx, r8d
+        ; cmp ecx, DWORD [rdi + JIT_HOT_MIRROR_LEN_OFFSET as i32]
+        ; jae => slow
+        ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r10, [r10 + rcx * 8]
+        ; cmp DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
+        ; jne > try_obj_key
+        ; mov r10, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+        ; mov r11, [r10 + rcx * 8]
+        ; test r11, r11
+        ; jns => slow
+        ; mov r10, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+        ; mov rcx, [r10 + rcx * 8]
+        ; jmp > have_key
+        ; try_obj_key:
+        ; cmp QWORD [r10 + rcx * 8 + JIT_HOT_VALS_OFF as i32], 0
+        ; je => slow
+        ; mov r11, r8
+        ; xor ecx, ecx
+        ; jmp > have_key
+        ; not_heap:
+        ; cmp eax, INT_TAG_HI as i32
+        ; jne => slow
+        ; mov r11, r8
+        ; xor ecx, ecx
+        ; have_key:
+        ; mov eax, edx
+        ; cmp eax, 0x4000_0000
+        ; jae => slow
+        ; shl eax, 2
+        ; or eax, r9d
+        ; imul eax, eax, 0x9E37_79B1u32 as i32
+        ; mov r10, r11
+        ; shr r10, 32
+        ; xor r10d, r11d
+        ; imul r10d, r10d, 0xC2B2_AE35u32 as i32
+        ; xor eax, r10d
+        ; shr eax, 21
+        ; shl rax, 6
+        ; mov r10, [rdi + JIT_COLL_LOOKUP_MEMO_RAW_OFFSET as i32]
+        ; test r10, r10
+        ; jz => slow
+        ; add r10, rax
+        ; mov eax, edx
+        ; shl eax, 2
+        ; or eax, r9d
+        ; cmp DWORD [r10], eax
+        ; jne > try_way1
+        ; cmp QWORD [r10 + 8], r11
+        ; jne > try_way1
+        ; cmp QWORD [r10 + 16], rcx
+        ; je > way_hit
+        ; try_way1:
+        ; add r10, 32
+        ; cmp DWORD [r10], eax
+        ; jne => slow
+        ; cmp QWORD [r10 + 8], r11
+        ; jne => slow
+        ; cmp QWORD [r10 + 16], rcx
+        ; jne => slow
+        ; way_hit:
+        ; mov ecx, edx
+        ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; mov eax, DWORD [r11 + rcx * 4]
+        ; cmp DWORD [r10 + 4], eax
+        ; jne => slow
+        ; mov rax, [r10 + 24]
+        ; ret
+        ; => slow
+        ; mov rcx, rdi
+        ; mov rax, QWORD coll_lookup_direct as i64
+        ; jmp rax
+    );
 }
 
 /// Whether `ZIPP_PERF_MAP=ops` (Linux) or `ZIPP_PROF_PC_CODE` (the sampler's

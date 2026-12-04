@@ -5964,6 +5964,7 @@ impl<'p> Vm<'p> {
                         pushed = Some(items.len());
                         items.push(val);
                     }
+                    self.heap.version_step(idx);
                     if let Some(p) = pushed {
                         self.coll_index_insert(idx, val, p);
                     }
@@ -5978,6 +5979,7 @@ impl<'p> Vm<'p> {
                         // slot is filtered out by size / has / iteration / set algebra.
                         items[i] = Value::HOLE;
                     }
+                    self.heap.version_step(idx);
                     // Positions don't shift, so only the dead value leaves the index.
                     self.coll_index_remove(idx, a0, i);
                     return Ok(Some(Value::bool(true)));
@@ -5996,6 +5998,7 @@ impl<'p> Vm<'p> {
                 } else {
                     0
                 };
+                self.heap.version_step(idx);
                 // Keep later lookups on the empty index instead of repeatedly
                 // rescanning all old tombstones after clear/add cycles.
                 self.coll_index_clear(idx, backing_len);

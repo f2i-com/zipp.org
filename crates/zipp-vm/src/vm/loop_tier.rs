@@ -6288,6 +6288,7 @@ impl<'p> Vm<'p> {
                                 if let HeapObj::Set(items) = self.heap.get_mut(idx) {
                                     items[i] = Value::HOLE;
                                 }
+                                self.heap.version_step(idx);
                                 self.coll_index_remove(idx, a0, i);
                                 true
                             } else {
@@ -6334,6 +6335,7 @@ impl<'p> Vm<'p> {
                                     keys[i] = Value::HOLE;
                                     vals[i] = Value::UNDEFINED;
                                 }
+                                self.heap.version_step(idx);
                                 self.coll_index_remove(idx, a0, i);
                                 true
                             } else {

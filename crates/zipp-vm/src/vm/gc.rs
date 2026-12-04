@@ -1409,6 +1409,10 @@ impl Vm<'_> {
         self.bump_ab_detach_epoch();
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         self.jit.d3_tainted.0.fill(0);
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if !self.coll_lookup_memo.is_empty() {
+            self.coll_lookup_memo.fill(crate::vm::CollLookupMemo::EMPTY);
+        }
         let t_roots = gcstats::now(stats);
         // --- Trace ---------------------------------------------------------
         // B6 oracle (stats only): attribute marking work to the generation of

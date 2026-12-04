@@ -168,6 +168,7 @@ pub(crate) fn emit_coll_lookup_proved(
     heap: &HeapHelpers,
     is_get: bool,
     general: dynasmrt::DynamicLabel,
+    coll_lookup_stub: Option<usize>,
 ) -> bool {
     use crate::heap::{FID_MIRROR_MAP, FID_MIRROR_SET};
     use crate::vm::host_api::{
@@ -230,13 +231,22 @@ pub(crate) fn emit_coll_lookup_proved(
             ; => next
         );
     }
-    dynasm!(ops
-        ; jmp => general
-        ; => call
-        ; mov rcx, rdi
-        ; mov rax, QWORD heap.coll_lookup_direct as i64
-        ; call rax
-    );
+    if let Some(stub) = coll_lookup_stub.filter(|&s| s != 0 && crate::vm::coll_lookup_memo_enabled()) {
+        dynasm!(ops
+            ; jmp => general
+            ; => call
+            ; mov rax, QWORD stub as i64
+            ; call rax
+        );
+    } else {
+        dynasm!(ops
+            ; jmp => general
+            ; => call
+            ; mov rcx, rdi
+            ; mov rax, QWORD heap.coll_lookup_direct as i64
+            ; call rax
+        );
+    }
     true
 }
 

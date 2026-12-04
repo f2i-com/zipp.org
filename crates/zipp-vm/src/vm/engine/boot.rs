@@ -984,6 +984,10 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             shape_prop_memo_raw: 0,
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            coll_lookup_memo: Vec::new(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            coll_lookup_memo_raw: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             arr_push_sub_cache: (0, 0, 0),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             arr_sub_proto_bits: 0,

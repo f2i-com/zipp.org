@@ -1778,6 +1778,7 @@ impl<'p> Vm<'p> {
         };
         if let Some(inserted) = indexed_outcome {
             if inserted {
+                self.heap.version_step(idx);
                 self.heap.clear_leaf(idx);
                 self.store_barrier(crate::heap::gcoracle::COLL_INSERT, idx, val);
             }
@@ -1785,6 +1786,7 @@ impl<'p> Vm<'p> {
         }
         if self.coll_find(idx, val).is_none() {
             if let Some(p) = self.heap.set_push_val(idx, val) {
+                self.heap.version_step(idx);
                 self.coll_index_insert(idx, val, p);
             }
         }
