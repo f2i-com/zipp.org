@@ -12521,6 +12521,35 @@ pub(crate) extern "win64" fn jit_tierc_run_region(
     }
 }
 
+/// Cold bail/deopt handler for Tier C direct native `yield_entry` calls.
+/// Runs only when a directly-called pure reg-homed region returned a resume ip
+/// outside its known clean exits (entry guard bail, internal deopt, or pending
+/// throw). Updates `note_region_resume` (which flips `direct_ok` to 0 while
+/// `deopts > 0`, routing subsequent entries through `jit_tierc_run_region` so
+/// clean exits decay `deopts`, or evicts the region past `OSR_DEOPT_LIMIT`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_tierc_region_bail(
+    vm: *mut core::ffi::c_void,
+    head: u32,
+    func_id: u32,
+    resume: u32,
+) -> u64 {
+    const NOT_RUN: u64 = u32::MAX as u64;
+    // SAFETY: the running Tier C body holds no borrow of the VM.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let exempt = std::mem::take(&mut vm.osr_deopt_exempt);
+    if !exempt {
+        vm.jit.note_region_resume(func_id, head, resume);
+    }
+    if resume == head && vm.pending_throw.is_some() {
+        resume as u64 | 0x8000_0000
+    } else if resume < 0x8000_0000 {
+        resume as u64
+    } else {
+        NOT_RUN
+    }
+}
+
 /// Tier C's DataView accessor lane: `view.<name>(args…)` for the
 /// `DV_PROTO_METHODS` entry `packed & 0xff` with `packed >> 8` arguments at
 /// `args`, through the interpreter's pristine-DataView lanes (numeric

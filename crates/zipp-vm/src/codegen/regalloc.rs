@@ -3175,11 +3175,11 @@ pub(crate) fn compile_region_regalloc(
     // regions, whose LoadGlobal ranges must retain the generic plan.
     sroa_obj_global: Option<u32>,
     meter: Option<crate::codegen::meter::Meter>,
-    // `(code, engaged_boxref)`. The flag rides back so `Jit::compile_region` can
+    // `(code, engaged_boxref, ta_pin_caches)`. The flag rides back so `Jit::compile_region` can
     // tag the installed region: a BOXREF region that evicts must retry WITHOUT
     // the boxed arms rather than be blacklisted, which for a DOUBLE region means
     // the loop runs interpreted (B102's 11x).
-) -> Option<(JitFn, bool)> {
+) -> Option<(JitFn, bool, Box<[crate::codegen::TaPinCache]>)> {
     if !region_can_compile(proto, start, end, None) {
         return None;
     }
@@ -3439,14 +3439,14 @@ pub(crate) fn compile_region_regalloc(
     // {obj_bits, base, len} (or {0,0,0} if the live receiver is no longer a kind-`kind`
     // view → the per-access identity guard then misses → deopt). r12/rbx are
     // callee-saved across the call. This is the last call before the loop.
+    let ta_pin_caches = crate::codegen::alloc_ta_pin_caches(ta_plan, meter);
     for (j, pin) in ta_plan.pins.iter().enumerate() {
-        crate::codegen::emit::emit_ta_pin_src_rdx(&mut ops, pin.src);
-        dynasm!(ops
-            ; mov rcx, rdi                      // vm
-            ; mov r8d, pin.snapshot_tag() as i32 // kind + intrinsic method mask
-            ; lea r9, [rsp + ta_base + 32 * j as i32] // out: {obj_bits,base,len}
-            ; mov rax, QWORD ta_snapshot as i64
-            ; call rax
+        crate::codegen::emit::emit_ta_pin_snapshot_cached(
+            &mut ops,
+            pin,
+            ta_base + 32 * j as i32,
+            ta_snapshot,
+            crate::codegen::ta_pin_cache_ptr(&ta_pin_caches, j, pin),
         );
     }
     // ── W7 hoisted pin identity guards ── one snapshot-validity check per
@@ -4758,5 +4758,6 @@ pub(crate) fn compile_region_regalloc(
             osr_heads: Box::default(),
         },
         needs_ic,
+        ta_pin_caches,
     ))
 }

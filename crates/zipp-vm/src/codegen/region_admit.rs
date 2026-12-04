@@ -2193,8 +2193,8 @@ pub(crate) fn compile_region(
     boxref_ok: bool,
     allow_mem: bool,
     meter: Option<crate::codegen::meter::Meter>,
-    // `(code, is_mem, engaged_boxref)`.
-) -> Option<(JitFn, bool, bool)> {
+    // `(code, is_mem, engaged_boxref, ta_pin_caches)`.
+) -> Option<(JitFn, bool, bool, Box<[crate::codegen::TaPinCache]>)> {
     // The register/SROA paths decline any region containing a Call/CallMethod, so
     // leaf and method-call inlining remain reachable only through the memory path.
     // The register path does consume one accessor-plan shape: an exact, call-free
@@ -2231,7 +2231,7 @@ pub(crate) fn compile_region(
         ta_plan
     };
 
-    if let Some((f, bx)) = compile_region_regalloc(
+    if let Some((f, bx, ta_pin_caches)) = compile_region_regalloc(
         proto,
         start,
         end,
@@ -2245,7 +2245,7 @@ pub(crate) fn compile_region(
         None,
         meter,
     ) {
-        return Some((f, false, bx));
+        return Some((f, false, bx, ta_pin_caches));
     }
     if !allow_mem {
         return None;
@@ -2268,7 +2268,7 @@ pub(crate) fn compile_region(
         meter,
         None,
     )
-    .map(|f| (f, true, false))
+    .map(|f| (f, true, false, Box::default()))
 }
 
 /// Compile a (rewritten, purely-numeric) field-promoted region via the integer or
@@ -2285,7 +2285,7 @@ pub(crate) fn compile_region_numeric(
     meter: Option<crate::codegen::meter::Meter>,
 ) -> Option<(JitFn, bool)> {
     // SROA-rewritten code has no index ops, so an empty TA plan (no snapshot) is correct.
-    if let Some(f) = compile_region_int(
+    if let Some((f, _)) = compile_region_int(
         proto,
         start,
         end,
@@ -2316,7 +2316,7 @@ pub(crate) fn compile_region_numeric(
         Some(sroa_obj_global),
         meter,
     )
-    .map(|(f, _)| (f, false))
+    .map(|(f, _, _)| (f, false))
 }
 
 /// Clone `proto` and rewrite the region's heap ops to scratch field-globals so

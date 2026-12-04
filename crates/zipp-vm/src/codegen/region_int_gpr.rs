@@ -2542,6 +2542,7 @@ pub(crate) fn compile_region_int_gpr(
     globals_base_helper: usize,
     ta_plan: &TaPinPlan,
     ta_snapshot: usize,
+    ta_pin_caches: &[crate::codegen::TaPinCache],
     math_imul_guard: Option<MathIntrinsicGuard>,
     plan: &RegionPlan,
     // See `compile_region_int_maybe_cold`: the deopt resume map + hoisted entry
@@ -2785,12 +2786,24 @@ pub(crate) fn compile_region_int_gpr(
         ; mov rbx, rcx
         ; mov rsi, rdx
         ; mov rdi, r8
+    );
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        let _ = globals_base_helper;
+        dynasm!(ops
+            ; mov r12, [rdi + crate::vm::host_api::JIT_GLOBALS_RAW_OFFSET as i32]
+        );
+    }
+    #[cfg(feature = "safe-sandbox")]
+    dynasm!(ops
         ; sub rsp, 40
         ; mov rcx, rdi
         ; mov rax, QWORD globals_base_helper as i64
         ; call rax
         ; mov r12, rax
         ; add rsp, 40
+    );
+    dynasm!(ops
         ; mov r13, QWORD TWO_POW_53           // guard: + 2^53
         ; mov r14, QWORD TWO_POW_54           // guard: unsigned upper bound 2^54
         ; sub rsp, frame
@@ -2825,13 +2838,12 @@ pub(crate) fn compile_region_int_gpr(
     // volatile registers; every home here is either callee-saved or filled
     // later). Same slot layout and guards as the xmm tier.
     for (j, pin) in ta_plan.pins.iter().enumerate() {
-        crate::codegen::emit::emit_ta_pin_src_rdx(&mut ops, pin.src);
-        dynasm!(ops
-            ; mov rcx, rdi                      // vm
-            ; mov r8d, pin.snapshot_tag() as i32 // kind + intrinsic method mask
-            ; lea r9, [rsp + ta_base + 32 * j as i32] // out: {obj_bits,base,len}
-            ; mov rax, QWORD ta_snapshot as i64
-            ; call rax
+        crate::codegen::emit::emit_ta_pin_snapshot_cached(
+            &mut ops,
+            pin,
+            ta_base + 32 * j as i32,
+            ta_snapshot,
+            crate::codegen::ta_pin_cache_ptr(ta_pin_caches, j, pin),
         );
     }
     // ── W7 hoisted pin identity guards ── same contract as the xmm tier: one

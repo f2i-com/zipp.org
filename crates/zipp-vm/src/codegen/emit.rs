@@ -1344,6 +1344,73 @@ pub(crate) fn emit_refetch_ta(
     }
 }
 
+/// Emit the prologue snapshot for one pin of a register-homed region. When
+/// `cache_ptr` is `Some(addr)` (only for local TypedArray element pins
+/// `kind < 9 && method_mask == 0` on unmetered builds with `ZIPP_NO_TA_SNAP_CACHE`
+/// off), probe the region-owned `TaPinCache` inline on `(obj_bits, ab_detach_epoch)`
+/// and copy the 32-byte `TaSnap` via two XMM moves, skipping `jit_ta_snapshot`.
+/// On miss, call `jit_ta_snapshot` and populate the cache iff the resulting
+/// snapshot is non-zero and carries `TA_SNAP_LOCAL` (excluding SharedArrayBuffer
+/// and detached/immutable/ineligible views).
+///
+/// Precondition: no numeric homes are loaded yet (volatile GPRs and xmm0..5 are
+/// free), `rsp` is 16-byte aligned with 32-byte shadow space at `[rsp]`,
+/// `rdi = vm`, `rbx = regs`, `r12 = globals`.
+pub(crate) fn emit_ta_pin_snapshot_cached(
+    ops: &mut crate::codegen::X64Asm,
+    pin: &crate::codegen::TaPin,
+    ta_slot_off: i32,
+    ta_snapshot: usize,
+    cache_ptr: Option<usize>,
+) {
+    emit_ta_pin_src_rdx(ops, pin.src);
+    if let Some(ptr) = cache_ptr {
+        let miss = ops.new_dynamic_label();
+        let done = ops.new_dynamic_label();
+        let epoch_off = crate::vm::host_api::JIT_AB_DETACH_EPOCH_OFFSET as i32;
+        dynasm!(ops
+            ; mov r10, QWORD ptr as i64
+            ; cmp rdx, [r10]                    // live obj_bits == cache.obj_bits?
+            ; jne => miss
+            ; mov eax, DWORD [rdi + epoch_off]
+            ; cmp eax, DWORD [r10 + 32]         // vm.ab_detach_epoch == cache.epoch?
+            ; jne => miss
+            ; movdqu xmm0, [r10]
+            ; movdqu xmm1, [r10 + 16]
+            ; movdqu [rsp + ta_slot_off], xmm0
+            ; movdqu [rsp + ta_slot_off + 16], xmm1
+            ; jmp => done
+            ; => miss
+            ; mov rcx, rdi                      // vm (rdx still holds obj_bits)
+            ; mov r8d, pin.snapshot_tag() as i32
+            ; lea r9, [rsp + ta_slot_off]       // out: {obj_bits,base,len,flags}
+            ; mov rax, QWORD ta_snapshot as i64
+            ; call rax
+            ; mov rax, [rsp + ta_slot_off]
+            ; test rax, rax
+            ; jz => done
+            ; test QWORD [rsp + ta_slot_off + 24], crate::vm::TA_SNAP_LOCAL as i32
+            ; jz => done
+            ; mov r10, QWORD ptr as i64
+            ; movdqu xmm0, [rsp + ta_slot_off]
+            ; movdqu xmm1, [rsp + ta_slot_off + 16]
+            ; movdqu [r10], xmm0
+            ; movdqu [r10 + 16], xmm1
+            ; mov eax, DWORD [rdi + epoch_off]
+            ; mov DWORD [r10 + 32], eax
+            ; => done
+        );
+    } else {
+        dynasm!(ops
+            ; mov rcx, rdi                      // vm
+            ; mov r8d, pin.snapshot_tag() as i32 // kind + intrinsic method mask
+            ; lea r9, [rsp + ta_slot_off]       // out: {obj_bits,base,len,flags}
+            ; mov rax, QWORD ta_snapshot as i64
+            ; call rax
+        );
+    }
+}
+
 /// Materialise a TypedArray element index from `regs[key]` into `rcx` (i64):
 /// an Int tag sign-extends its payload; a double must be exactly integral
 /// (cvttsd2si round-trip — NaN/±Inf/huge yield the 0x8000… sentinel, which

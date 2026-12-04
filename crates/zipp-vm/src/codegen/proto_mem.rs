@@ -3855,6 +3855,8 @@ pub(crate) fn compile_proto_mem(
     // B206: loop-head ips owned by live reg-homed regions; the body bails
     // unconditionally at each so those loops stay with their regions.
     yield_heads: &[u32],
+    // Direct native dispatch targets for pure reg-homed regions at `yield_heads`.
+    direct_yield: &FxHashMap<usize, crate::codegen::DirectYieldTarget>,
     // B205: fused random-scale windows (window-start ip -> plan).
     random_fuse: &FxHashMap<usize, crate::codegen::RandomScaleFusePlan>,
     // B257 / C3: plain `MakeFunc` and inline `MakeClosure`/`MakeArrow` plans.
@@ -5102,16 +5104,69 @@ pub(crate) fn compile_proto_mem(
                 _ => {}
             }
             let helper = crate::vm::jit_tierc_run_region as *const () as usize;
-            dynasm!(ops
-                ; mov rcx, rdi                        // vm
-                ; mov rdx, rbx                        // this activation's window
-                ; mov r8d, head as i32                // loop head
-                ; mov r9d, func_id as i32
-                ; mov rax, QWORD helper as i64
-                ; call rax
-                ; cmp eax, -1
-                ; je => not_run
-            );
+            let direct = direct_yield
+                .get(&head)
+                .copied()
+                .filter(|dt| exits.iter().all(|&e| e < dt.start || e > dt.end));
+            if let Some(dt) = direct {
+                let slow_call = ops.new_dynamic_label();
+                let after_helper = ops.new_dynamic_label();
+                let bail_helper = crate::vm::jit_tierc_region_bail as *const () as usize;
+                dynasm!(ops
+                    ; cmp BYTE [rdi + crate::vm::host_api::JIT_ENABLED_OFFSET as i32], 0
+                    ; je => not_run
+                    ; cmp DWORD [rdi + crate::vm::JIT_RECURSE_DEPTH_OFFSET as i32], 0
+                    ; jne => not_run
+                    ; cmp DWORD [rdi + crate::vm::host_api::JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], 0
+                    ; jne => slow_call
+                    ; mov rax, QWORD dt.direct_ok as i64
+                    ; cmp BYTE [rax], 1
+                    ; jne => slow_call
+                    ; mov rcx, rbx
+                    ; mov rdx, rsi
+                    ; mov r8, rdi
+                    ; mov rax, QWORD dt.entry as i64
+                    ; call rax
+                    ; mov eax, DWORD [rsi]
+                    ; mov DWORD [rsi], NO_BAIL as i32
+                );
+                for &e in exits.iter() {
+                    dynasm!(ops
+                        ; cmp eax, e as i32
+                        ; je => labels[e as usize]
+                    );
+                }
+                dynasm!(ops
+                    ; mov rcx, rdi
+                    ; mov edx, head as i32
+                    ; mov r8d, func_id as i32
+                    ; mov r9d, eax
+                    ; mov rax, QWORD bail_helper as i64
+                    ; call rax
+                    ; jmp => after_helper
+                    ; => slow_call
+                    ; mov rcx, rdi                        // vm
+                    ; mov rdx, rbx                        // this activation's window
+                    ; mov r8d, head as i32                // loop head
+                    ; mov r9d, func_id as i32
+                    ; mov rax, QWORD helper as i64
+                    ; call rax
+                    ; => after_helper
+                    ; cmp eax, -1
+                    ; je => not_run
+                );
+            } else {
+                dynasm!(ops
+                    ; mov rcx, rdi                        // vm
+                    ; mov rdx, rbx                        // this activation's window
+                    ; mov r8d, head as i32                // loop head
+                    ; mov r9d, func_id as i32
+                    ; mov rax, QWORD helper as i64
+                    ; call rax
+                    ; cmp eax, -1
+                    ; je => not_run
+                );
+            }
             // A region exit can run a materialization that allocates. The
             // resume ip waits in the bail slot across the refetch (a callee
             // may spill into its home space, so not on the stack); the slot

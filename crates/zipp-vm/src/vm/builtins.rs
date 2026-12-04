@@ -5061,6 +5061,7 @@ impl<'p> Vm<'p> {
                 if let HeapObj::ArrayBuffer { data, .. } = self.heap.get_mut(idx) {
                     data.resize_bytes(n as usize);
                 }
+                self.bump_ab_detach_epoch();
                 Ok(Some(Value::UNDEFINED))
             }
             // `SharedArrayBuffer.prototype.grow(newLength)` — only GROWS (never

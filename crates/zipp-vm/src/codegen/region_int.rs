@@ -832,7 +832,7 @@ pub(crate) fn compile_region_int(
     entry: &IntEntry<'_>,
     sroa_obj_global: Option<u32>,
     meter: Option<crate::codegen::meter::Meter>,
-) -> Option<JitFn> {
+) -> Option<(JitFn, Box<[crate::codegen::TaPinCache]>)> {
     compile_region_int_maybe_cold(
         proto,
         start,
@@ -893,13 +893,14 @@ pub(crate) fn compile_region_int_maybe_cold(
     entry: &IntEntry<'_>,
     sroa_obj_global: Option<u32>,
     meter: Option<crate::codegen::meter::Meter>,
-) -> Option<JitFn> {
+) -> Option<(JitFn, Box<[crate::codegen::TaPinCache]>)> {
     let (s, e) = (start as usize, end as usize);
     let captured_math = crate::codegen::captured_math_sites(proto, s, e);
     let bare_math_globals = crate::codegen::bare_math_globals(proto, s, e);
     if (!captured_math.is_empty() || !bare_math_globals.is_empty()) && math_imul_guard.is_none() {
         return None;
     }
+    let ta_pin_caches = crate::codegen::alloc_ta_pin_caches(ta_plan, meter);
     let unadmitted = int_unadmitted_ips(proto, start, end, ta_plan, false)?;
     let cold: FxHashSet<usize> = if unadmitted.is_empty() {
         FxHashSet::default()
@@ -943,13 +944,14 @@ pub(crate) fn compile_region_int_maybe_cold(
                     globals_base_helper,
                     ta_plan,
                     ta_snapshot,
+                    &ta_pin_caches,
                     math_imul_guard,
                     &p,
                     entry,
                     meter,
                     false, // W10.3: never spill on the first attempt (B96 ordering)
                 ) {
-                    GprAttempt::Emitted(f) => return Some(f),
+                    GprAttempt::Emitted(f) => return Some((f, ta_pin_caches)),
                     // The B119 relief valve: one shared-home re-plan when only
                     // the pool overflowed (the 43-op swizzle region against an
                     // 8-10 GPR pool is exactly the case it exists for).
@@ -983,13 +985,14 @@ pub(crate) fn compile_region_int_maybe_cold(
                                 globals_base_helper,
                                 ta_plan,
                                 ta_snapshot,
+                                &ta_pin_caches,
                                 math_imul_guard,
                                 &shared,
                                 entry,
                                 meter,
                                 true,
                             ) {
-                                return Some(f);
+                                return Some((f, ta_pin_caches));
                             }
                         }
                     }
@@ -1132,13 +1135,14 @@ pub(crate) fn compile_region_int_maybe_cold(
                         globals_base_helper,
                         ta_plan,
                         ta_snapshot,
+                        &ta_pin_caches,
                         math_imul_guard,
                         &shared,
                         entry,
                         meter,
                         true,
                     ) {
-                        return Some(f);
+                        return Some((f, ta_pin_caches));
                     }
                 }
             }
@@ -1177,13 +1181,14 @@ pub(crate) fn compile_region_int_maybe_cold(
                             globals_base_helper,
                             ta_plan,
                             ta_snapshot,
+                            &ta_pin_caches,
                             math_imul_guard,
                             &p2,
                             entry,
                             meter,
                             false, // W10.3: never spill on the first attempt
                         ) {
-                            GprAttempt::Emitted(f) => return Some(f),
+                            GprAttempt::Emitted(f) => return Some((f, ta_pin_caches)),
                             // Same B119 relief valve as the main flow: one
                             // shared-home re-plan when only the pool overflowed.
                             GprAttempt::PoolOverflow if gpr_nest_enabled() => {
@@ -1221,13 +1226,14 @@ pub(crate) fn compile_region_int_maybe_cold(
                                         globals_base_helper,
                                         ta_plan,
                                         ta_snapshot,
+                                        &ta_pin_caches,
                                         math_imul_guard,
                                         &shared,
                                         entry,
                                         meter,
                                         true,
                                     ) {
-                                        return Some(f);
+                                        return Some((f, ta_pin_caches));
                                     }
                                 }
                             }
@@ -1278,13 +1284,14 @@ pub(crate) fn compile_region_int_maybe_cold(
             globals_base_helper,
             ta_plan,
             ta_snapshot,
+            &ta_pin_caches,
             math_imul_guard,
             &plan,
             entry,
             meter,
             false, // W10.3 spilling is scoped to the DV / split-fallback retries above
         ) {
-            GprAttempt::Emitted(f) => return Some(f),
+            GprAttempt::Emitted(f) => return Some((f, ta_pin_caches)),
             // ── B119 nested-loop residual ── the ENCLOSING region of a loop
             // nest carries the inner loop's counters and temps too, so
             // one-home-per-value overflows the small GPR pool even though most
@@ -1326,13 +1333,14 @@ pub(crate) fn compile_region_int_maybe_cold(
                         globals_base_helper,
                         ta_plan,
                         ta_snapshot,
+                        &ta_pin_caches,
                         math_imul_guard,
                         &shared,
                         entry,
                         meter,
                         false, // W10.3 spilling is scoped to the DV / split-fallback retries
                     ) {
-                        return Some(f);
+                        return Some((f, ta_pin_caches));
                     }
                 }
             }
@@ -1470,12 +1478,24 @@ pub(crate) fn compile_region_int_maybe_cold(
         ; mov rbx, rcx
         ; mov rsi, rdx
         ; mov rdi, r8
+    );
+    #[cfg(not(feature = "safe-sandbox"))]
+    {
+        let _ = globals_base_helper;
+        dynasm!(ops
+            ; mov r12, [rdi + crate::vm::host_api::JIT_GLOBALS_RAW_OFFSET as i32]
+        );
+    }
+    #[cfg(feature = "safe-sandbox")]
+    dynasm!(ops
         ; sub rsp, 40
         ; mov rcx, rdi
         ; mov rax, QWORD globals_base_helper as i64
         ; call rax
         ; mov r12, rax
         ; add rsp, 40
+    );
+    dynasm!(ops
         ; mov r13, QWORD TWO_POW_53           // guard: + 2^53
         ; mov r14, QWORD TWO_POW_54           // guard: unsigned upper bound 2^54
         ; sub rsp, frame
@@ -1530,13 +1550,12 @@ pub(crate) fn compile_region_int_maybe_cold(
     // per-access identity guard misses → deopt). r12/rbx/r13/r14 are callee-saved across
     // the call. This is the last call before the loop.
     for (j, pin) in ta_plan.pins.iter().enumerate() {
-        crate::codegen::emit::emit_ta_pin_src_rdx(&mut ops, pin.src);
-        dynasm!(ops
-            ; mov rcx, rdi                      // vm
-            ; mov r8d, pin.snapshot_tag() as i32 // kind + intrinsic method mask
-            ; lea r9, [rsp + ta_base + 32 * j as i32] // out: {obj_bits,base,len}
-            ; mov rax, QWORD ta_snapshot as i64
-            ; call rax
+        crate::codegen::emit::emit_ta_pin_snapshot_cached(
+            &mut ops,
+            pin,
+            ta_base + 32 * j as i32,
+            ta_snapshot,
+            crate::codegen::ta_pin_cache_ptr(&ta_pin_caches, j, pin),
         );
     }
     // ── W20 M2 push eligibility, hoisted ── the seven conditions
@@ -2811,13 +2830,16 @@ pub(crate) fn compile_region_int_maybe_cold(
         log_pinned_recvs("INT", start, end, proto, &plan);
     }
     let entry_ptr = buf.ptr(dynasmrt::AssemblyOffset(0));
-    Some(JitFn {
-        _buf: buf,
-        entry: entry_ptr,
-        self_binding: None,
-        int_tier: false,
-        osr_heads: Box::default(),
-    })
+    Some((
+        JitFn {
+            _buf: buf,
+            entry: entry_ptr,
+            self_binding: None,
+            int_tier: false,
+            osr_heads: Box::default(),
+        },
+        ta_pin_caches,
+    ))
 }
 
 #[cfg(test)]

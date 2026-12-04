@@ -140,6 +140,19 @@ pub(crate) const JIT_MI_CLASS_EPOCH_OFFSET: usize =
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_CLASS_PROTO_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, class_proto_epoch);
+/// `Vm::ab_detach_epoch`: bumped on every GC, ArrayBuffer detach/transfer/resize,
+/// and Wasm memory grow (never 0). Guards inline `TaPinCache` hits in reg-homed
+/// region prologues.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_AB_DETACH_EPOCH_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, ab_detach_epoch);
+/// `Vm::jit_enabled`: byte flag checked by Tier C direct `yield_entry` guards.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_ENABLED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit_enabled);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+const _: () = {
+    assert!(core::mem::size_of::<bool>() == 1);
+};
 /// Exact `[[IsHTMLDDA]]` singleton mirror used by call-free loose-null
 /// comparisons. The companion byte preserves `ZIPP_NO_HTMLDDA_SCALAR`'s
 /// HashSet/counter ablation by routing heap operands back to the helper when

@@ -751,6 +751,20 @@ env_off_switch! {
     fn yield_entry_enabled() = "ZIPP_NO_YIELD_ENTRY"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_DIRECT_YIELD_ENTRY=1` routes Tier C `yield_entry` back through
+    /// `jit_tierc_run_region` -> `try_run_osr` instead of calling pure reg-homed
+    /// regions directly from Tier C.
+    fn direct_yield_entry_enabled() = "ZIPP_NO_DIRECT_YIELD_ENTRY"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_TA_SNAP_CACHE=1` disables the per-pin epoch-guarded `TaPinCache`
+    /// in register-homed region prologues, calling `jit_ta_snapshot` on every
+    /// region entry.
+    fn ta_snap_cache_enabled() = "ZIPP_NO_TA_SNAP_CACHE"
+}
+
 env_off_switch!(
     /// Allow a genuinely different-FuncProto plain-call IC to carry one emitted
     /// CROSS3 guard arm for each eligible fid it has already observed. The arms
@@ -3765,6 +3779,79 @@ impl JitFn {
 /// runs that bailed back inside the region; past `OSR_DEOPT_LIMIT` the region is
 /// evicted. A native run returns the ip to resume interpreting at — a clean loop
 /// exit (ip outside `[start,end]`) or a guard bail (ip inside it).
+/// Per-pin epoch-guarded TypedArray snapshot cache owned by a compiled
+/// register-homed `Region` (parked in `Jit::retired` alongside its native code).
+/// Populated only for local, non-shared TypedArray element pins (`kind < 9 &&
+/// method_mask == 0`, `(flags & TA_SNAP_LOCAL) != 0`), valid while `epoch ==
+/// vm.ab_detach_epoch` (which never lands on 0 and bumps on every GC minor/major,
+/// ArrayBuffer detach/transfer/resize, and Wasm memory grow).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TaPinCache {
+    pub obj_bits: u64,
+    pub base: u64,
+    pub len: u64,
+    pub flags: u64,
+    pub epoch: u32,
+    pub _pad: u32,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(TaPinCache, obj_bits) == 0);
+    assert!(core::mem::offset_of!(TaPinCache, base) == 8);
+    assert!(core::mem::offset_of!(TaPinCache, len) == 16);
+    assert!(core::mem::offset_of!(TaPinCache, flags) == 24);
+    assert!(core::mem::offset_of!(TaPinCache, epoch) == 32);
+};
+
+pub(crate) fn alloc_ta_pin_caches(
+    ta_plan: &TaPinPlan,
+    meter: Option<crate::codegen::meter::Meter>,
+) -> Box<[TaPinCache]> {
+    #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+    {
+        let _ = (ta_plan, meter);
+        Box::new([])
+    }
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    {
+        if meter.is_some()
+            || !ta_snap_cache_enabled()
+            || !ta_plan
+                .pins
+                .iter()
+                .any(|p| p.kind < 9 && p.method_mask == 0)
+        {
+            Box::new([])
+        } else {
+            vec![TaPinCache::default(); ta_plan.pins.len()].into_boxed_slice()
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn ta_pin_cache_ptr(
+    caches: &[TaPinCache],
+    j: usize,
+    pin: &TaPin,
+) -> Option<usize> {
+    if pin.kind < 9 && pin.method_mask == 0 {
+        caches.get(j).map(|c| c as *const TaPinCache as usize)
+    } else {
+        None
+    }
+}
+
+/// Target metadata for Tier C direct native `yield_entry` dispatch into a pure
+/// register-homed `Region` (no SROA sync, no cells, no BOXREF, no metering).
+#[derive(Clone, Copy)]
+pub(crate) struct DirectYieldTarget {
+    pub entry: usize,
+    pub direct_ok: usize,
+    pub start: u32,
+    pub end: u32,
+}
+
 pub struct Region {
     code: JitFn,
     start: u32,
@@ -3802,6 +3889,21 @@ pub struct Region {
     /// True when this MEM region carries a specialized field-stream prefix
     /// reducer (`field-read-stream` / `field-write-stream`).
     has_stream: bool,
+    /// Stable heap flag read by Tier C direct `yield_entry`: `1` iff this region
+    /// is still installed in `Jit::regions` AND `deopts == 0 && entry_refusals == 0`.
+    /// Cleared to `0` on any deopt/refusal (routing back through `jit_tierc_run_region`
+    /// so clean exits decay `deopts`) and permanently on retirement.
+    direct_ok: Box<u8>,
+    /// Per-pin epoch-guarded snapshot caches referenced by address from `code`.
+    /// Kept alive alongside `code` in `Jit::retired`.
+    _ta_pin_caches: Box<[TaPinCache]>,
+}
+
+impl Region {
+    #[inline]
+    fn sync_direct_ok(&mut self) {
+        *self.direct_ok = u8::from(self.deopts == 0 && self.entry_refusals == 0);
+    }
 }
 
 /// A captured cell whose value lives in pool global `slot` during a native run:
@@ -5015,7 +5117,10 @@ impl Jit {
     #[cfg(feature = "instrument")]
     pub fn set_meter(&mut self, m: meter::Meter) {
         self.meter = Some(m);
-        self.retired.extend(self.regions.drain().map(|(_, r)| r));
+        let drained: Vec<Region> = self.regions.drain().map(|(_, r)| r).collect();
+        for r in drained {
+            self.retire_region(r);
+        }
         // No regions remain live, so the W9 per-func region census resets too
         // — a stale count would suppress Tier C for a metered VM forever.
         self.fn_reg_region.clear();
@@ -5639,7 +5744,7 @@ impl Jit {
             }
             if let Some(r) = self.regions.remove(&key) {
                 self.note_reg_region_removed(key.0, &r);
-                self.retired.push(r);
+                self.retire_region(r);
             }
             self.clear_region_count(key.0, key.1);
         }
@@ -6213,6 +6318,7 @@ impl Jit {
             }
             let arith_fb_base = self.arith_table(func_id, proto.code.len());
             let arith_fb = self.arith_feedback(func_id).map(<[u8]>::to_vec);
+            let direct_yield = self.direct_yield_targets(func_id, yield_heads);
             #[cfg(feature = "python")]
             let py_attr_plan = take_py_attr_plan(self as *const Self as usize, func_id);
             let compiled_proto = {
@@ -6231,6 +6337,7 @@ impl Jit {
                             &acc_emit,
                             meter,
                             yield_heads,
+                            &direct_yield,
                             random_fuse,
                             callable_make,
                             arith_fb.as_deref(),
@@ -6262,6 +6369,7 @@ impl Jit {
                         &acc_emit,
                         meter,
                         yield_heads,
+                        &direct_yield,
                         random_fuse,
                         callable_make,
                         arith_fb.as_deref(),
@@ -6653,6 +6761,53 @@ impl Jit {
     /// dense array read. The caller must `compile_defer` on `true` — declining
     /// without re-arming permanently disarms the offer (B65).
     #[inline]
+    /// Park a removed region in `self.retired` and disarm its `direct_ok` flag
+    /// so any Tier C direct `yield_entry` site falls back to `jit_tierc_run_region`.
+    fn retire_region(&mut self, mut r: Region) {
+        *r.direct_ok = 0;
+        self.retired.push(r);
+    }
+
+    /// Collect Tier C direct `yield_entry` targets for `func_id`'s eligible
+    /// pure register-homed regions.
+    fn direct_yield_targets(
+        &self,
+        func_id: u32,
+        yield_heads: &[u32],
+    ) -> FxHashMap<usize, DirectYieldTarget> {
+        let mut out = FxHashMap::default();
+        if yield_heads.is_empty()
+            || !direct_yield_entry_enabled()
+            || self.meter.is_some()
+            || crate::vm::interp_stats::enabled()
+        {
+            return out;
+        }
+        for &h in yield_heads {
+            if let Some(r) = self.regions.get(&(func_id, h)) {
+                if !r.is_mem
+                    && !r.is_boxref
+                    && !r.has_stream
+                    && r.field_plan.is_none()
+                    && r.local_sroa.is_none()
+                    && r.cells.is_empty()
+                {
+                    out.insert(
+                        h as usize,
+                        DirectYieldTarget {
+                            entry: r.entry() as usize,
+                            direct_ok: (&*r.direct_ok as *const u8) as usize,
+                            start: r.start,
+                            end: r.end,
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
     /// B206: the entry ips of `func_id`'s live REG-homed regions — the
     /// loop heads a yield-with-entry Tier-C body bails at.
     pub fn reg_region_heads(&self, func_id: u32) -> Vec<u32> {
@@ -6770,7 +6925,7 @@ impl Jit {
                         k.0, r.start, r.end
                     );
                 }
-                self.retired_fns.push(r.code);
+                self.retire_region(r);
                 self.region_blacklist.insert(k);
                 self.set_region_dead(k.0, k.1);
             }
@@ -7066,7 +7221,7 @@ impl Jit {
                         && r.end <= end
                         && (r.start != start || r.end != end)
                 });
-                if let Some((code, is_mem, is_boxref)) = compile_region(
+                if let Some((code, is_mem, is_boxref, ta_pin_caches)) = compile_region(
                     rewritten,
                     start,
                     end,
@@ -7121,6 +7276,8 @@ impl Jit {
                             cells: Vec::new(),
                             is_boxref,
                             has_stream: false,
+                            direct_ok: Box::new(1),
+                            _ta_pin_caches: ta_pin_caches,
                         },
                     );
                     self.note_reg_region_installed(func_id, is_mem);
@@ -7200,6 +7357,8 @@ impl Jit {
                                 cells: Vec::new(),
                                 is_boxref: false,
                                 has_stream: false,
+                                direct_ok: Box::new(1),
+                                _ta_pin_caches: Box::new([]),
                             },
                         );
                         self.note_reg_region_installed(func_id, false);
@@ -7235,7 +7394,7 @@ impl Jit {
                 None => (proto, start, end, ta_plan),
             };
             let entry = splice.as_ref().map(|sp| sp.entry()).unwrap_or_default();
-            if let Some(code) = compile_region_int(
+            if let Some((code, ta_pin_caches)) = compile_region_int(
                 iproto,
                 istart,
                 iend,
@@ -7276,6 +7435,8 @@ impl Jit {
                         cells: splice.as_ref().map(|sp| sp.cells.clone()).unwrap_or_default(),
                         is_boxref: false,
                         has_stream: false,
+                        direct_ok: Box::new(1),
+                        _ta_pin_caches: ta_pin_caches,
                     },
                 );
                 self.note_reg_region_installed(func_id, false);
@@ -7328,7 +7489,7 @@ impl Jit {
             !encloses_reg,
             meter,
         ) {
-            Some((code, is_mem, is_boxref)) => {
+            Some((code, is_mem, is_boxref, ta_pin_caches)) => {
                 if crate::jitlog_enabled() {
                     let tier = if is_mem { "MEM" } else { "DOUBLE" };
                     eprintln!(
@@ -7366,6 +7527,8 @@ impl Jit {
                         has_stream: is_mem
                             && meter.is_none()
                             && region_mem::region_has_field_stream(proto, start, end),
+                        direct_ok: Box::new(1),
+                        _ta_pin_caches: ta_pin_caches,
                     },
                 );
                 self.note_reg_region_installed(func_id, is_mem);
@@ -7404,6 +7567,7 @@ impl Jit {
                 // Retry on a SIMPLER path if this was an int region (value grew
                 // past 2^53 → double handles it) or a SROA region (a field turned
                 // non-numeric → the inline-cache mem path handles any type).
+                r.sync_direct_ok();
                 (
                     r.deopts >= OSR_DEOPT_LIMIT,
                     r.is_int || r.field_plan.is_some() || r.local_sroa.is_some() || r.is_boxref,
@@ -7426,6 +7590,7 @@ impl Jit {
                     r.ok_runs = 0;
                     r.deopts = r.deopts.saturating_sub(1);
                 }
+                r.sync_direct_ok();
                 (false, false)
             }
         } else {
@@ -7444,7 +7609,7 @@ impl Jit {
             if let Some(r) = self.regions.remove(&key) {
                 boxref_evicted = r.is_boxref;
                 self.note_reg_region_removed(key.0, &r);
-                self.retired.push(r);
+                self.retire_region(r);
             }
             if retry {
                 // Don't blacklist the loop — let it recompile on a more general
@@ -7480,6 +7645,7 @@ impl Jit {
         let evict = match self.regions.get_mut(&key) {
             Some(r) => {
                 r.entry_refusals += 1;
+                r.sync_direct_ok();
                 r.entry_refusals >= ENTRY_REFUSAL_LIMIT
             }
             None => false,
@@ -7490,7 +7656,7 @@ impl Jit {
             }
             if let Some(r) = self.regions.remove(&key) {
                 self.note_reg_region_removed(key.0, &r);
-                self.retired.push(r);
+                self.retire_region(r);
             }
             self.region_int_blacklist.insert(key);
             self.clear_region_count(key.0, key.1);
@@ -7656,7 +7822,7 @@ impl Jit {
                     );
                 }
                 self.note_reg_region_removed(key.0, &r);
-                self.retired.push(r);
+                self.retire_region(r);
                 self.clear_region_count(key.0, key.1);
             }
         }
@@ -7728,7 +7894,7 @@ impl Jit {
                 self.region_boxref_blacklist.insert(owner);
                 *self.direct_miss_recompiles.entry(owner).or_insert(0) += 1;
                 self.note_reg_region_removed(owner.0, &r);
-                self.retired.push(r);
+                self.retire_region(r);
                 self.clear_region_count(owner.0, owner.1);
             }
             return DirectMissGate::Recompile;
@@ -7801,7 +7967,7 @@ impl Jit {
                     );
                 }
                 self.note_reg_region_removed(key.0, &r);
-                self.retired.push(r);
+                self.retire_region(r);
                 self.clear_region_count(key.0, key.1);
             }
         }
