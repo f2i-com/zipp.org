@@ -464,23 +464,59 @@ pub(crate) fn emit_ready_make_closure(
             ; mov DWORD [rdx + cl.func_off], plan.child as i32
             ; mov BYTE [rdx + cl.inline_len_off], n as i8
         );
-        for (k, src) in plan.upvalues.iter().enumerate() {
-            let slot_off = cl.inline_slots_off + (k * 4) as i32;
-            match *src {
+        if crate::codegen::ready_closure_nop_reload_enabled() && (n == 1 || n == 2) {
+            // Keep packed cell index/pair live in `rcx` across Step 3 & hot/this
+            // mirror stores, avoiding a 4B+4B -> 8B store-forwarding stall on reload.
+            match plan.upvalues[0] {
                 UpvalSource::ParentLocal(reg) => {
-                    dynasm!(ops
-                        ; mov r8d, DWORD [rbx + dreg(reg)]
-                        ; mov DWORD [rdx + slot_off], r8d
-                    );
+                    dynasm!(ops ; mov ecx, DWORD [rbx + dreg(reg)]);
                 }
                 UpvalSource::ParentUpval(u) => {
-                    emit_load_upval_cell(ops, 11, plan.parent_upval_count as usize, u, 8);
-                    dynasm!(ops
-                        ; mov DWORD [rdx + slot_off], r8d
-                    );
+                    emit_load_upval_cell(ops, 11, plan.parent_upval_count as usize, u, 1);
                 }
                 UpvalSource::ParentLocalVal(_) | UpvalSource::ParentUpvalVal(_) => {
                     unreachable!("cell PlainClosurePlan only allows cell sources")
+                }
+            }
+            if n == 1 {
+                dynasm!(ops ; mov DWORD [rdx + cl.inline_slots_off], ecx);
+            } else {
+                match plan.upvalues[1] {
+                    UpvalSource::ParentLocal(reg) => {
+                        dynasm!(ops ; mov r8d, DWORD [rbx + dreg(reg)]);
+                    }
+                    UpvalSource::ParentUpval(u) => {
+                        emit_load_upval_cell(ops, 11, plan.parent_upval_count as usize, u, 8);
+                    }
+                    UpvalSource::ParentLocalVal(_) | UpvalSource::ParentUpvalVal(_) => {
+                        unreachable!("cell PlainClosurePlan only allows cell sources")
+                    }
+                }
+                dynasm!(ops
+                    ; shl r8, 32
+                    ; or rcx, r8
+                    ; mov QWORD [rdx + cl.inline_slots_off], rcx
+                );
+            }
+        } else {
+            for (k, src) in plan.upvalues.iter().enumerate() {
+                let slot_off = cl.inline_slots_off + (k * 4) as i32;
+                match *src {
+                    UpvalSource::ParentLocal(reg) => {
+                        dynasm!(ops
+                            ; mov r8d, DWORD [rbx + dreg(reg)]
+                            ; mov DWORD [rdx + slot_off], r8d
+                        );
+                    }
+                    UpvalSource::ParentUpval(u) => {
+                        emit_load_upval_cell(ops, 11, plan.parent_upval_count as usize, u, 8);
+                        dynasm!(ops
+                            ; mov DWORD [rdx + slot_off], r8d
+                        );
+                    }
+                    UpvalSource::ParentLocalVal(_) | UpvalSource::ParentUpvalVal(_) => {
+                        unreachable!("cell PlainClosurePlan only allows cell sources")
+                    }
                 }
             }
         }
@@ -524,22 +560,40 @@ pub(crate) fn emit_ready_make_closure(
                 );
             }
             1 => {
-                dynasm!(ops
-                    ; mov r8d, DWORD [rdx + cl.inline_slots_off]
-                    ; mov r10, QWORD UPVAL_MIRROR_PACKED_BIT as i64
-                    ; or r8, r10
-                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                    ; mov [rcx + rax * 8], r8
-                );
+                if crate::codegen::ready_closure_nop_reload_enabled() {
+                    dynasm!(ops
+                        ; mov r10, QWORD UPVAL_MIRROR_PACKED_BIT as i64
+                        ; or rcx, r10
+                        ; mov r8, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                        ; mov [r8 + rax * 8], rcx
+                    );
+                } else {
+                    dynasm!(ops
+                        ; mov r8d, DWORD [rdx + cl.inline_slots_off]
+                        ; mov r10, QWORD UPVAL_MIRROR_PACKED_BIT as i64
+                        ; or r8, r10
+                        ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                        ; mov [rcx + rax * 8], r8
+                    );
+                }
             }
             2 => {
-                dynasm!(ops
-                    ; mov r8, QWORD [rdx + cl.inline_slots_off]
-                    ; mov r10, QWORD UPVAL_MIRROR_PACKED_BIT as i64
-                    ; or r8, r10
-                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                    ; mov [rcx + rax * 8], r8
-                );
+                if crate::codegen::ready_closure_nop_reload_enabled() {
+                    dynasm!(ops
+                        ; mov r10, QWORD UPVAL_MIRROR_PACKED_BIT as i64
+                        ; or rcx, r10
+                        ; mov r8, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                        ; mov [r8 + rax * 8], rcx
+                    );
+                } else {
+                    dynasm!(ops
+                        ; mov r8, QWORD [rdx + cl.inline_slots_off]
+                        ; mov r10, QWORD UPVAL_MIRROR_PACKED_BIT as i64
+                        ; or r8, r10
+                        ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                        ; mov [rcx + rax * 8], r8
+                    );
+                }
             }
             _ => unreachable!("PlainClosurePlan enforces n <= READY_CLOSURE_UPVALS (2)"),
         }

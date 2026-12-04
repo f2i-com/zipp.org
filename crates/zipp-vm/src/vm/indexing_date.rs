@@ -758,29 +758,30 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[cold]
     #[inline(never)]
-    pub(crate) fn record_keyed_get_ic(&mut self, func_id: u32, ip: u32, obj: Value, key: Value) {
+    pub(crate) fn record_keyed_get_ic(&mut self, func_id: u32, ip: u32, obj: Value, key: Value) -> bool {
         #[cfg(feature = "safe-sandbox")]
         {
             let _ = (func_id, ip, obj, key);
+            false
         }
         #[cfg(not(feature = "safe-sandbox"))]
         {
             if !self.jit_enabled || self.keyed_slot_memo.is_empty() || !obj.is_heap() || !key.is_heap() {
-                return;
+                return false;
             }
             let oidx = obj.heap_index();
             if (oidx == self.global_this && self.global_this != 0)
                 || (oidx == self.arr_proto && self.arr_proto != 0)
             {
-                return;
+                return false;
             }
             let mir = self.heap.hot_mirror_of(oidx);
             if mir.shape == crate::shape::DICT || !crate::heap::fid_mirror_plain(mir.fid) {
-                return;
+                return false;
             }
             let kidx = key.heap_index();
             if kidx >= (i32::MAX as u32 / 4) {
-                return;
+                return false;
             }
             let e = self.keyed_slot_memo[keyed_memo_index(mir.shape, kidx)];
             if e.owner != mir.shape
@@ -790,23 +791,25 @@ impl<'p> Vm<'p> {
                 || (e.flags & KSM_ABSENT_MASK != 0)
                 || self.heap.version_of(kidx) != e.kver
             {
-                return;
+                return false;
             }
             let kbits = key.bits();
             match self.keyed_get_ic.get_mut(&(func_id, ip)) {
                 Some(site) => {
                     if site.multi_key {
-                        return;
+                        return false;
                     }
                     if site.key_bits != kbits || site.key_ver != e.kver {
                         site.multi_key = true;
-                        return;
+                        return false;
                     }
                     let n = site.n as usize;
                     if !site.ways[..n].iter().any(|&(s, _)| s == mir.shape) && n < site.ways.len() {
                         site.ways[n] = (mir.shape, e.slot);
                         site.n += 1;
+                        return true;
                     }
+                    false
                 }
                 None => {
                     let mut ways = [(0u32, 0u32); 8];
@@ -822,6 +825,7 @@ impl<'p> Vm<'p> {
                             multi_key: false,
                         },
                     );
+                    true
                 }
             }
         }

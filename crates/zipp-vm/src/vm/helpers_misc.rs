@@ -11706,6 +11706,51 @@ pub(crate) extern "win64" fn jit_opt_poly_harvest(
     }
 }
 
+/// Harvest an observed constant-key `(shape, slot)` pair on a Tier O
+/// `Op::GetIndex` cold `<stub:keyed_get_pure>` hit into `Vm::keyed_get_ic`,
+/// sharing `Vm::opt_harvest_budget` / `opt_poly_replan` so 1-way or unseeded
+/// `KeyedGetPlan` sites (`this[NEXT]`, `node[END]`) self-upgrade to inline
+/// multi-way shape dispatch without trapping in `<stub:keyed_get_pure>`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_opt_keyed_get_harvest(
+    vm: *mut core::ffi::c_void,
+    obj_bits: u64,
+    key_bits: u64,
+    packed_fid_ip: u64,
+) {
+    const MAX_POLY_REPLANS: u8 = 1;
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let caller_fid = (packed_fid_ip >> 32) as u32;
+    let ip = packed_fid_ip as u32;
+    let Some(budget) = vm.opt_harvest_budget.get_mut(caller_fid as usize) else {
+        return;
+    };
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let remaining = *budget;
+    if vm.record_keyed_get_ic(
+        caller_fid,
+        ip,
+        Value::from_bits(obj_bits),
+        Value::from_bits(key_bits),
+    ) {
+        vm.opt_poly_harvest_gained.insert(caller_fid);
+    }
+    if remaining == 0 {
+        if vm.opt_poly_harvest_gained.remove(&caller_fid) {
+            let entry = vm.opt_poly_replans.entry(caller_fid).or_insert(0);
+            if *entry < MAX_POLY_REPLANS {
+                *entry += 1;
+                vm.jit.opt_poly_replan(caller_fid);
+            }
+        } else {
+            vm.opt_poly_replans.insert(caller_fid, MAX_POLY_REPLANS);
+        }
+    }
+}
+
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_inline_mega_get_prop(
     vm: *mut core::ffi::c_void,

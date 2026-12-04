@@ -325,6 +325,20 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_D3_SELF_TAIL=1`: disable the zero-frame D3 self-tail-call fast
+    /// path (`emit_d3_tail_call`) and dynamic-closure windowed `d3_tainted`
+    /// pre-check (same-binary A/B).
+    fn opt_d3_self_tail_enabled() = "ZIPP_NO_D3_SELF_TAIL"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_KEYED_HARVEST=1`: disable Tier O cold `<stub:keyed_get_pure>`
+    /// shape harvesting into `keyed_get_ic` and the 1024-op poly-harvest ceiling
+    /// (same-binary A/B).
+    fn opt_keyed_harvest_enabled() = "ZIPP_NO_OPT_KEYED_HARVEST"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"

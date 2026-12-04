@@ -6463,10 +6463,14 @@ impl<'p> Vm<'p> {
         if self.jit.opt_compiles_now(func_id) {
             const POLY_HARVEST_BUDGET: u32 = 256;
             const MAX_POLY_REPLANS: u8 = 1;
-            const POLY_HARVEST_MAX_OPS: usize = 400;
+            let poly_harvest_max_ops: usize = if crate::codegen::opt_keyed_harvest_enabled() {
+                1024
+            } else {
+                400
+            };
             let replans = self.opt_poly_replans.get(&func_id).copied().unwrap_or(0);
             if replans < MAX_POLY_REPLANS
-                && self.func(func_id as usize).code.len() <= POLY_HARVEST_MAX_OPS
+                && self.func(func_id as usize).code.len() <= poly_harvest_max_ops
                 && !crate::vm::icstats_enabled()
             {
                 let fi = func_id as usize;

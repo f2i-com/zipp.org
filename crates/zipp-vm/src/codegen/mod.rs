@@ -799,6 +799,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_READY_CLOSURE_NOP_RELOAD=1`: restore the legacy memory reload of
+    /// `inline_slots_off` in `emit_ready_make_closure` for 1- and 2-cell closures
+    /// (same-binary A/B).
+    fn ready_closure_nop_reload_enabled() = "ZIPP_NO_READY_CLOSURE_NOP_RELOAD"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_CROSS3_ACT_FREE=1`: every inline cross call installs its
     /// callee's activation (and roots a frame-free prior), even when the
     /// callee's body never reads it (`activation_free`). Plan-time.
@@ -8398,7 +8405,7 @@ mod kernels;
 pub(crate) mod meter;
 mod opt;
 pub(crate) use opt::{
-    admits as opt_admits, plan_callee_ids as opt_plan_callee_ids,
+    admits as opt_admits, opt_keyed_harvest_enabled, plan_callee_ids as opt_plan_callee_ids,
     plan_nested_sites as opt_plan_nested_sites, KeyedGetPlan, OptCallee, OptCallees,
 };
 mod plan;
