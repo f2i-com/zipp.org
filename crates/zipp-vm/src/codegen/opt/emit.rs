@@ -4195,6 +4195,25 @@ impl Em<'_> {
                                             want_bits: bits,
                                         })
                                     }
+                                    _ if super::opt_prop_push_fast_enabled() => {
+                                        let push_slot = super::super::emit_misc::arr_proto_fast_index("push")
+                                            .map(|k| heap.arr_proto_slot_ptrs[k])
+                                            .unwrap_or(0);
+                                        let from_arr_push_prop = push_slot != 0
+                                            && matches!(
+                                                self.f.insts[callee_v as usize].op,
+                                                Op::CallOut {
+                                                    lane: CallLane::Prop { arr_slot_ptr, .. },
+                                                    ..
+                                                } if arr_slot_ptr == push_slot
+                                            );
+                                        from_arr_push_prop.then_some(ArrPushPopFast::PushCaptured {
+                                            callee_v,
+                                            recv_v: tv,
+                                            arg0_v: a0,
+                                            want_bits: heap.push_intrinsic_bits,
+                                        })
+                                    }
                                     _ => None,
                                 }
                             }
@@ -7150,6 +7169,57 @@ impl Em<'_> {
                             ; xorps Rx(d), Rx(d)
                             ; cvtsi2sd Rx(d), DWORD [r10 + rax * 4]
                         );
+                        if super::opt_f64_fs_fuse_enabled() {
+                            // Also inline common integer TypedArray kinds (Uint8/Clamped/Int8/Int16/Uint16/Uint32)
+                            // on the `Rep::F64` lane before falling back to `<stub:ta_read>`.
+                            let chk_i16 = self.ops.new_dynamic_label();
+                            let chk_u16 = self.ops.new_dynamic_label();
+                            let chk_u32 = self.ops.new_dynamic_label();
+                            let chk_i8 = self.ops.new_dynamic_label();
+                            let load_u8 = self.ops.new_dynamic_label();
+                            let real_other = self.ops.new_dynamic_label();
+                            ta_other = Some(real_other);
+                            dynasm!(self.ops
+                                ; jmp => done
+                                ; => other
+                                ; cmp ecx, 1
+                                ; je => load_u8
+                                ; cmp ecx, 2
+                                ; jne => chk_i16
+                                ; => load_u8
+                                ; movzx ecx, BYTE [r10 + rax]
+                                ; xorps Rx(d), Rx(d)
+                                ; cvtsi2sd Rx(d), ecx
+                                ; jmp => done
+                                ; => chk_i16
+                                ; cmp ecx, 3
+                                ; jne => chk_u16
+                                ; movsx ecx, WORD [r10 + rax * 2]
+                                ; xorps Rx(d), Rx(d)
+                                ; cvtsi2sd Rx(d), ecx
+                                ; jmp => done
+                                ; => chk_u16
+                                ; cmp ecx, 4
+                                ; jne => chk_u32
+                                ; movzx ecx, WORD [r10 + rax * 2]
+                                ; xorps Rx(d), Rx(d)
+                                ; cvtsi2sd Rx(d), ecx
+                                ; jmp => done
+                                ; => chk_u32
+                                ; cmp ecx, 6
+                                ; jne => chk_i8
+                                ; mov ecx, DWORD [r10 + rax * 4]
+                                ; xorps Rx(d), Rx(d)
+                                ; cvtsi2sd Rx(d), rcx
+                                ; jmp => done
+                                ; => chk_i8
+                                ; cmp ecx, 0
+                                ; jne => real_other
+                                ; movsx ecx, BYTE [r10 + rax]
+                                ; xorps Rx(d), Rx(d)
+                                ; cvtsi2sd Rx(d), ecx
+                            );
+                        }
                     }
                     dynasm!(self.ops ; => done);
                     self.deferred_cold.push(ColdTask::GetIndexF64Slow {

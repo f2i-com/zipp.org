@@ -765,6 +765,13 @@ env_off_switch! {
     fn ta_snap_cache_enabled() = "ZIPP_NO_TA_SNAP_CACHE"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_TA_ARR_PIN_CACHE=1` disables per-pin epoch-guarded `TaPinCache`
+    /// hits for dense JS `Array` pins (`0xfb`/`0xfc`, `method_mask == 0`) in
+    /// register-homed region prologues.
+    fn ta_arr_pin_cache_enabled() = "ZIPP_NO_TA_ARR_PIN_CACHE"
+}
+
 env_off_switch!(
     /// Allow a genuinely different-FuncProto plain-call IC to carry one emitted
     /// CROSS3 guard arm for each eligible fid it has already observed. The arms
@@ -3799,8 +3806,10 @@ pub(crate) struct TaPinCache {
     pub base: u64,
     pub len: u64,
     pub flags: u64,
-    pub epoch: u32,
-    pub _pad: u32,
+    pub epoch: u64,
+    pub chain_epoch: u32,
+    pub proto_has_index: u8,
+    pub _pad: [u8; 3],
 }
 
 const _: () = {
@@ -3809,7 +3818,15 @@ const _: () = {
     assert!(core::mem::offset_of!(TaPinCache, len) == 16);
     assert!(core::mem::offset_of!(TaPinCache, flags) == 24);
     assert!(core::mem::offset_of!(TaPinCache, epoch) == 32);
+    assert!(core::mem::offset_of!(TaPinCache, chain_epoch) == 40);
+    assert!(core::mem::offset_of!(TaPinCache, proto_has_index) == 44);
 };
+
+#[inline]
+fn ta_pin_cacheable(pin: &TaPin) -> bool {
+    pin.method_mask == 0
+        && (pin.kind < 9 || (ta_arr_pin_cache_enabled() && is_arr_pin(pin.kind)))
+}
 
 pub(crate) fn alloc_ta_pin_caches(
     ta_plan: &TaPinPlan,
@@ -3824,10 +3841,7 @@ pub(crate) fn alloc_ta_pin_caches(
     {
         if meter.is_some()
             || !ta_snap_cache_enabled()
-            || !ta_plan
-                .pins
-                .iter()
-                .any(|p| p.kind < 9 && p.method_mask == 0)
+            || !ta_plan.pins.iter().any(ta_pin_cacheable)
         {
             Box::new([])
         } else {
@@ -3842,7 +3856,7 @@ pub(crate) fn ta_pin_cache_ptr(
     j: usize,
     pin: &TaPin,
 ) -> Option<usize> {
-    if pin.kind < 9 && pin.method_mask == 0 {
+    if ta_pin_cacheable(pin) {
         caches.get(j).map(|c| c as *const TaPinCache as usize)
     } else {
         None

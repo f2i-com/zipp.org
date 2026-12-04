@@ -1367,39 +1367,89 @@ pub(crate) fn emit_ta_pin_snapshot_cached(
     if let Some(ptr) = cache_ptr {
         let miss = ops.new_dynamic_label();
         let done = ops.new_dynamic_label();
-        let epoch_off = crate::vm::host_api::JIT_AB_DETACH_EPOCH_OFFSET as i32;
-        dynasm!(ops
-            ; mov r10, QWORD ptr as i64
-            ; cmp rdx, [r10]                    // live obj_bits == cache.obj_bits?
-            ; jne => miss
-            ; mov eax, DWORD [rdi + epoch_off]
-            ; cmp eax, DWORD [r10 + 32]         // vm.ab_detach_epoch == cache.epoch?
-            ; jne => miss
-            ; movdqu xmm0, [r10]
-            ; movdqu xmm1, [r10 + 16]
-            ; movdqu [rsp + ta_slot_off], xmm0
-            ; movdqu [rsp + ta_slot_off + 16], xmm1
-            ; jmp => done
-            ; => miss
-            ; mov rcx, rdi                      // vm (rdx still holds obj_bits)
-            ; mov r8d, pin.snapshot_tag() as i32
-            ; lea r9, [rsp + ta_slot_off]       // out: {obj_bits,base,len,flags}
-            ; mov rax, QWORD ta_snapshot as i64
-            ; call rax
-            ; mov rax, [rsp + ta_slot_off]
-            ; test rax, rax
-            ; jz => done
-            ; test QWORD [rsp + ta_slot_off + 24], crate::vm::TA_SNAP_LOCAL as i32
-            ; jz => done
-            ; mov r10, QWORD ptr as i64
-            ; movdqu xmm0, [rsp + ta_slot_off]
-            ; movdqu xmm1, [rsp + ta_slot_off + 16]
-            ; movdqu [r10], xmm0
-            ; movdqu [r10 + 16], xmm1
-            ; mov eax, DWORD [rdi + epoch_off]
-            ; mov DWORD [r10 + 32], eax
-            ; => done
-        );
+        if crate::codegen::is_arr_pin(pin.kind) {
+            let arr_ep_off = crate::vm::host_api::JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32;
+            let chain_off = crate::vm::host_api::JIT_CHAIN_EPOCH_OFFSET as i32;
+            let proto_idx_off = crate::vm::host_api::JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32;
+            dynasm!(ops
+                ; mov r10, QWORD ptr as i64
+                ; cmp rdx, [r10]                    // live obj_bits == cache.obj_bits?
+                ; jne => miss
+                ; mov rax, [rdi + arr_ep_off]
+                ; cmp rax, [r10 + 32]               // vm.heap.array_snapshot_epoch == cache.epoch?
+                ; jne => miss
+                ; cmp rax, -1                       // saturated epoch is permanently dirty
+                ; je => miss
+                ; mov eax, DWORD [rdi + chain_off]
+                ; cmp eax, DWORD [r10 + 40]         // vm.chain_epoch == cache.chain_epoch?
+                ; jne => miss
+                ; mov al, BYTE [rdi + proto_idx_off]
+                ; cmp al, BYTE [r10 + 44]           // vm.array_proto_has_index == cache.proto_has_index?
+                ; jne => miss
+                ; movdqu xmm0, [r10]
+                ; movdqu xmm1, [r10 + 16]
+                ; movdqu [rsp + ta_slot_off], xmm0
+                ; movdqu [rsp + ta_slot_off + 16], xmm1
+                ; jmp => done
+                ; => miss
+                ; mov rcx, rdi                      // vm (rdx still holds obj_bits)
+                ; mov r8d, pin.snapshot_tag() as i32
+                ; lea r9, [rsp + ta_slot_off]       // out: {obj_bits,base,len,flags}
+                ; mov rax, QWORD ta_snapshot as i64
+                ; call rax
+                ; mov rax, [rsp + ta_slot_off]
+                ; test rax, rax
+                ; jz => done
+                ; test QWORD [rsp + ta_slot_off + 24], crate::vm::TA_SNAP_LOCAL as i32
+                ; jz => done
+                ; mov r10, QWORD ptr as i64
+                ; movdqu xmm0, [rsp + ta_slot_off]
+                ; movdqu xmm1, [rsp + ta_slot_off + 16]
+                ; movdqu [r10], xmm0
+                ; movdqu [r10 + 16], xmm1
+                ; mov rax, [rdi + arr_ep_off]
+                ; mov [r10 + 32], rax
+                ; mov eax, DWORD [rdi + chain_off]
+                ; mov DWORD [r10 + 40], eax
+                ; mov al, BYTE [rdi + proto_idx_off]
+                ; mov BYTE [r10 + 44], al
+                ; => done
+            );
+        } else {
+            let epoch_off = crate::vm::host_api::JIT_AB_DETACH_EPOCH_OFFSET as i32;
+            dynasm!(ops
+                ; mov r10, QWORD ptr as i64
+                ; cmp rdx, [r10]                    // live obj_bits == cache.obj_bits?
+                ; jne => miss
+                ; mov eax, DWORD [rdi + epoch_off]
+                ; cmp eax, DWORD [r10 + 32]         // vm.ab_detach_epoch == cache.epoch?
+                ; jne => miss
+                ; movdqu xmm0, [r10]
+                ; movdqu xmm1, [r10 + 16]
+                ; movdqu [rsp + ta_slot_off], xmm0
+                ; movdqu [rsp + ta_slot_off + 16], xmm1
+                ; jmp => done
+                ; => miss
+                ; mov rcx, rdi                      // vm (rdx still holds obj_bits)
+                ; mov r8d, pin.snapshot_tag() as i32
+                ; lea r9, [rsp + ta_slot_off]       // out: {obj_bits,base,len,flags}
+                ; mov rax, QWORD ta_snapshot as i64
+                ; call rax
+                ; mov rax, [rsp + ta_slot_off]
+                ; test rax, rax
+                ; jz => done
+                ; test QWORD [rsp + ta_slot_off + 24], crate::vm::TA_SNAP_LOCAL as i32
+                ; jz => done
+                ; mov r10, QWORD ptr as i64
+                ; movdqu xmm0, [rsp + ta_slot_off]
+                ; movdqu xmm1, [rsp + ta_slot_off + 16]
+                ; movdqu [r10], xmm0
+                ; movdqu [r10 + 16], xmm1
+                ; mov eax, DWORD [rdi + epoch_off]
+                ; mov DWORD [r10 + 32], eax
+                ; => done
+            );
+        }
     } else {
         dynasm!(ops
             ; mov rcx, rdi                      // vm

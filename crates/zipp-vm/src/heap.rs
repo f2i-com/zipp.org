@@ -21030,6 +21030,7 @@ impl Heap {
         if let Some(e) = self.arr_mirror.get_mut(idx as usize) {
             *e = [0, 0];
         }
+        self.dirty_array_snapshots();
     }
 
     /// Settle slot `idx`'s array mirror from its live dense store (see the

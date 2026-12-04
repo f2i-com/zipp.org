@@ -509,6 +509,12 @@ env_off_switch! {
     fn ta_mac_loop_enabled() = "ZIPP_NO_TA_MAC_LOOP"
 }
 
+env_off_switch! {
+    /// Same-binary A/B switch for the 2-way ILP unrolled binary decision-tree
+    /// kernel and out-of-line int-threshold/leaf fast path in DOUBLE regions.
+    fn tree_kernel_2x_enabled() = "ZIPP_NO_TREE_KERNEL_2X"
+}
+
 struct TaMacLoop {
     col: u16,
     cols: u16,
@@ -1940,6 +1946,447 @@ fn emit_gbdt_tree_loop_prefix(
         ; imul rax, rcx                   // trees * leaf_count
         ; cmp rax, [rsp + leaves_off + 16]
         ; ja => fallback
+    );
+    if tree_kernel_2x_enabled() {
+        // Pick two scratch XMMs disjoint from xmm0, xmm1, and `sum_h`.
+        let mut scratch_xmms = [15u8, 14, 13, 12]
+            .into_iter()
+            .filter(|&x| x != sum_h);
+        let x2 = scratch_xmms.next().expect("x2");
+        let x3 = scratch_xmms.next().expect("x3");
+
+        let pair_tree_loop = ops.new_dynamic_label();
+        let pair_node_loop = ops.new_dynamic_label();
+        let pair_exit_check = ops.new_dynamic_label();
+        let pair_leaves = ops.new_dynamic_label();
+        let single_tree_loop = ops.new_dynamic_label();
+        let single_node_loop = ops.new_dynamic_label();
+        let done_trees = ops.new_dynamic_label();
+        let t0_done = ops.new_dynamic_label();
+        let t0_left = ops.new_dynamic_label();
+        let t0_thr_cold = ops.new_dynamic_label();
+        let t0_thr_ok = ops.new_dynamic_label();
+        let t1_done = ops.new_dynamic_label();
+        let t1_left = ops.new_dynamic_label();
+        let t1_thr_cold = ops.new_dynamic_label();
+        let t1_thr_ok = ops.new_dynamic_label();
+        let l0_cold = ops.new_dynamic_label();
+        let l0_ok = ops.new_dynamic_label();
+        let l1_cold = ops.new_dynamic_label();
+        let l1_ok = ops.new_dynamic_label();
+        let s_done = ops.new_dynamic_label();
+        let s_left = ops.new_dynamic_label();
+        let s_thr_cold = ops.new_dynamic_label();
+        let s_thr_ok = ops.new_dynamic_label();
+        let s_leaf_cold = ops.new_dynamic_label();
+        let s_leaf_ok = ops.new_dynamic_label();
+        let finish_t0 = ops.new_dynamic_label();
+        let finish_t1 = ops.new_dynamic_label();
+
+        // Save 11 GPRs (88B) + 40B local scratch (x2 at +0, x3 at +16) = 128B (16B-aligned).
+        dynasm!(ops
+            ; push rbx
+            ; push rsi
+            ; push rdi
+            ; push r8
+            ; push r9
+            ; push r10
+            ; push r11
+            ; push r12
+            ; push r13
+            ; push r14
+            ; push r15
+            ; sub rsp, 40
+            ; movdqu [rsp + 0], Rx(x2)
+            ; movdqu [rsp + 16], Rx(x3)
+            ; mov r12d, DWORD [rsp + 4 + 128]   // internal
+            ; mov eax, DWORD [rsp + 0 + 128]    // tree
+            ; mov r14d, DWORD [rsp + 12 + 128]  // trees
+            ; sub r14d, eax                     // trees_rem >= 1
+            ; mov rcx, rax
+            ; imul rcx, r12
+            ; shl rcx, 3                        // tree * internal * 8
+            ; mov r9, [rsp + split_off + 8 + 128]
+            ; add r9, rcx
+            ; mov r10, [rsp + thr_off + 8 + 128]
+            ; add r10, rcx
+            ; shl r12, 3                        // r12 = split_stride = internal * 8
+            ; mov r15d, DWORD [rsp + 16 + 128]  // leaf_count
+            ; mov rcx, rax
+            ; imul rcx, r15
+            ; shl rcx, 3                        // tree * leaf_count * 8
+            ; mov r13, [rsp + leaves_off + 8 + 128]
+            ; add r13, rcx
+            ; shl r15, 3                        // r15 = leaf_stride = leaf_count * 8
+            ; mov edx, DWORD [rsp + 8 + 128]    // row
+            ; mov r11, [rsp + feat_off + 16 + 128]
+            ; sub r11, rdx                      // feat_rem = feat_len - row
+            ; mov r8, [rsp + feat_off + 8 + 128]
+        );
+        if m.feat_kind == 7 {
+            dynasm!(ops ; lea r8, [r8 + rdx * 4]);
+        } else {
+            dynasm!(ops ; lea r8, [r8 + rdx * 8]);
+        }
+        dynasm!(ops
+            ; cmp r14d, 2
+            ; jb => single_tree_loop
+            ; lea rbx, [r9 + r12]               // split_cur_1 = split_cur + split_stride
+            ; lea rdi, [r10 + r12]              // thr_cur_1   = thr_cur   + split_stride
+            // 3a. 2-way ILP tree loop (trees t and t+1 walked concurrently; sum updated in exact order).
+            ; => pair_tree_loop
+            ; xor eax, eax                      // node0_b = 0
+            ; xor esi, esi                      // node1_b = 0
+            ; => pair_node_loop
+            // --- Tree 0 step ---
+            ; mov rcx, [r9 + rax]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; cmp edx, INT_TAG_HI as i32
+            ; jne => mid_fallback
+            ; movsxd rcx, ecx
+            ; test ecx, ecx
+            ; js => t0_left
+            ; cmp rcx, r11
+            ; jae => mid_fallback
+        );
+        if m.feat_kind == 7 {
+            dynasm!(ops
+                ; movss xmm0, [r8 + rcx * 4]
+                ; cvtss2sd xmm0, xmm0
+            );
+        } else {
+            dynasm!(ops ; movsd xmm0, [r8 + rcx * 8]);
+        }
+        dynasm!(ops
+            ; mov rcx, [r10 + rax]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; sub edx, INT_TAG_HI as i32
+            ; cmp edx, 4
+            ; jbe => t0_thr_cold
+            ; movq xmm1, rcx
+            ; => t0_thr_ok
+            ; ucomisd xmm1, xmm0
+            ; setb cl
+            ; movzx ecx, cl
+            ; lea rax, [rax + rax + 8]
+            ; lea rax, [rax + rcx * 8]
+            ; => t0_done
+            // --- Tree 1 step (independent data chain for OoO ILP) ---
+            ; mov rcx, [rbx + rsi]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; cmp edx, INT_TAG_HI as i32
+            ; jne => mid_fallback
+            ; movsxd rcx, ecx
+            ; test ecx, ecx
+            ; js => t1_left
+            ; cmp rcx, r11
+            ; jae => mid_fallback
+        );
+        if m.feat_kind == 7 {
+            dynasm!(ops
+                ; movss Rx(x2), [r8 + rcx * 4]
+                ; cvtss2sd Rx(x2), Rx(x2)
+            );
+        } else {
+            dynasm!(ops ; movsd Rx(x2), [r8 + rcx * 8]);
+        }
+        dynasm!(ops
+            ; mov rcx, [rdi + rsi]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; sub edx, INT_TAG_HI as i32
+            ; cmp edx, 4
+            ; jbe => t1_thr_cold
+            ; movq Rx(x3), rcx
+            ; => t1_thr_ok
+            ; ucomisd Rx(x3), Rx(x2)
+            ; setb cl
+            ; movzx ecx, cl
+            ; lea rsi, [rsi + rsi + 8]
+            ; lea rsi, [rsi + rcx * 8]
+            ; => t1_done
+            ; cmp rax, r12
+            ; jae => pair_exit_check
+            ; cmp rsi, r12
+            ; jb => pair_node_loop
+            ; jmp => finish_t0
+            ; => pair_exit_check
+            ; cmp rsi, r12
+            ; jb => finish_t1
+            // Both trees finished: validate BOTH leaves before touching sum_h.
+            ; => pair_leaves
+            ; sub rax, r12
+            ; mov rcx, [r13 + rax]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; sub edx, INT_TAG_HI as i32
+            ; cmp edx, 4
+            ; jbe => l0_cold
+            ; movq xmm0, rcx
+            ; => l0_ok
+            ; sub rsi, r12
+            ; add rsi, r15
+            ; mov rcx, [r13 + rsi]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; sub edx, INT_TAG_HI as i32
+            ; cmp edx, 4
+            ; jbe => l1_cold
+            ; movq Rx(x2), rcx
+            ; => l1_ok
+            ; addsd Rx(sum_h), xmm0
+            ; addsd Rx(sum_h), Rx(x2)
+            ; lea rcx, [r12 * 2]
+            ; add r9, rcx
+            ; add r10, rcx
+            ; add rbx, rcx
+            ; add rdi, rcx
+            ; lea rcx, [r15 * 2]
+            ; add r13, rcx
+            ; sub r14d, 2
+            ; cmp r14d, 2
+            ; jae => pair_tree_loop
+            ; test r14d, r14d
+            ; jz => done_trees
+            // 3b. Odd final tree (r14d == 1).
+            ; => single_tree_loop
+            ; xor eax, eax
+            ; => single_node_loop
+            ; mov rcx, [r9 + rax]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; cmp edx, INT_TAG_HI as i32
+            ; jne => mid_fallback
+            ; movsxd rcx, ecx
+            ; test ecx, ecx
+            ; js => s_left
+            ; cmp rcx, r11
+            ; jae => mid_fallback
+        );
+        if m.feat_kind == 7 {
+            dynasm!(ops
+                ; movss xmm0, [r8 + rcx * 4]
+                ; cvtss2sd xmm0, xmm0
+            );
+        } else {
+            dynasm!(ops ; movsd xmm0, [r8 + rcx * 8]);
+        }
+        dynasm!(ops
+            ; mov rcx, [r10 + rax]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; sub edx, INT_TAG_HI as i32
+            ; cmp edx, 4
+            ; jbe => s_thr_cold
+            ; movq xmm1, rcx
+            ; => s_thr_ok
+            ; ucomisd xmm1, xmm0
+            ; setb cl
+            ; movzx ecx, cl
+            ; lea rax, [rax + rax + 8]
+            ; lea rax, [rax + rcx * 8]
+            ; => s_done
+            ; cmp rax, r12
+            ; jb => single_node_loop
+            ; sub rax, r12
+            ; mov rcx, [r13 + rax]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; sub edx, INT_TAG_HI as i32
+            ; cmp edx, 4
+            ; jbe => s_leaf_cold
+            ; movq xmm0, rcx
+            ; => s_leaf_ok
+            ; addsd Rx(sum_h), xmm0
+            ; add r9, r12
+            ; add r10, r12
+            ; add r13, r15
+            ; dec r14d
+            ; jnz => single_tree_loop
+            ; => done_trees
+            ; movdqu Rx(x2), [rsp + 0]
+            ; movdqu Rx(x3), [rsp + 16]
+            ; add rsp, 40
+            ; pop r15
+            ; pop r14
+            ; pop r13
+            ; pop r12
+            ; pop r11
+            ; pop r10
+            ; pop r9
+            ; pop r8
+            ; pop rdi
+            ; pop rsi
+            ; pop rbx
+            ; ucomisd Rx(sum_h), Rx(sum_h)
+            ; jnp => sum_ok
+            ; mov rax, QWORD QNAN_BITS as i64
+            ; movq Rx(sum_h), rax
+            ; => sum_ok
+            ; movaps Rx(tree_h), Rx(trees_h)
+            ; jmp => after_loop
+            // Out-of-line cold tails (int thresholds/leaves, feature < 0, non-pow2 tails).
+            ; => t0_left
+            ; lea rax, [rax + rax + 8]
+            ; jmp => t0_done
+            ; => t1_left
+            ; lea rsi, [rsi + rsi + 8]
+            ; jmp => t1_done
+            ; => t0_thr_cold
+            ; test edx, edx
+            ; jnz => mid_fallback
+            ; cvtsi2sd xmm1, ecx
+            ; jmp => t0_thr_ok
+            ; => t1_thr_cold
+            ; test edx, edx
+            ; jnz => mid_fallback
+            ; cvtsi2sd Rx(x3), ecx
+            ; jmp => t1_thr_ok
+            ; => l0_cold
+            ; test edx, edx
+            ; jnz => mid_fallback
+            ; cvtsi2sd xmm0, ecx
+            ; jmp => l0_ok
+            ; => l1_cold
+            ; test edx, edx
+            ; jnz => mid_fallback
+            ; cvtsi2sd Rx(x2), ecx
+            ; jmp => l1_ok
+            ; => s_left
+            ; lea rax, [rax + rax + 8]
+            ; jmp => s_done
+            ; => s_thr_cold
+            ; test edx, edx
+            ; jnz => mid_fallback
+            ; cvtsi2sd xmm1, ecx
+            ; jmp => s_thr_ok
+            ; => s_leaf_cold
+            ; test edx, edx
+            ; jnz => mid_fallback
+            ; cvtsi2sd xmm0, ecx
+            ; jmp => s_leaf_ok
+            // Non-power-of-two internal tail: finish tree 0 (`rax < r12`) while `rsi >= r12`.
+            ; => finish_t0
+            ; mov rcx, [r9 + rax]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; cmp edx, INT_TAG_HI as i32
+            ; jne => mid_fallback
+            ; movsxd rcx, ecx
+            ; test ecx, ecx
+            ; js > f0_left
+            ; cmp rcx, r11
+            ; jae => mid_fallback
+        );
+        if m.feat_kind == 7 {
+            dynasm!(ops
+                ; movss xmm0, [r8 + rcx * 4]
+                ; cvtss2sd xmm0, xmm0
+            );
+        } else {
+            dynasm!(ops ; movsd xmm0, [r8 + rcx * 8]);
+        }
+        dynasm!(ops
+            ; mov rcx, [r10 + rax]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; sub edx, INT_TAG_HI as i32
+            ; cmp edx, 4
+            ; jbe > f0_thr_int
+            ; movq xmm1, rcx
+            ; jmp > f0_cmp
+            ; f0_thr_int:
+            ; test edx, edx
+            ; jnz => mid_fallback
+            ; cvtsi2sd xmm1, ecx
+            ; f0_cmp:
+            ; ucomisd xmm1, xmm0
+            ; setb cl
+            ; movzx ecx, cl
+            ; lea rax, [rax + rax + 8]
+            ; lea rax, [rax + rcx * 8]
+            ; cmp rax, r12
+            ; jb => finish_t0
+            ; jmp => pair_leaves
+            ; f0_left:
+            ; lea rax, [rax + rax + 8]
+            ; cmp rax, r12
+            ; jb => finish_t0
+            ; jmp => pair_leaves
+            // Non-power-of-two internal tail: finish tree 1 (`rsi < r12`) while `rax >= r12`.
+            ; => finish_t1
+            ; mov rcx, [rbx + rsi]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; cmp edx, INT_TAG_HI as i32
+            ; jne => mid_fallback
+            ; movsxd rcx, ecx
+            ; test ecx, ecx
+            ; js > f1_left
+            ; cmp rcx, r11
+            ; jae => mid_fallback
+        );
+        if m.feat_kind == 7 {
+            dynasm!(ops
+                ; movss Rx(x2), [r8 + rcx * 4]
+                ; cvtss2sd Rx(x2), Rx(x2)
+            );
+        } else {
+            dynasm!(ops ; movsd Rx(x2), [r8 + rcx * 8]);
+        }
+        dynasm!(ops
+            ; mov rcx, [rdi + rsi]
+            ; mov rdx, rcx
+            ; shr rdx, 48
+            ; sub edx, INT_TAG_HI as i32
+            ; cmp edx, 4
+            ; jbe > f1_thr_int
+            ; movq Rx(x3), rcx
+            ; jmp > f1_cmp
+            ; f1_thr_int:
+            ; test edx, edx
+            ; jnz => mid_fallback
+            ; cvtsi2sd Rx(x3), ecx
+            ; f1_cmp:
+            ; ucomisd Rx(x3), Rx(x2)
+            ; setb cl
+            ; movzx ecx, cl
+            ; lea rsi, [rsi + rsi + 8]
+            ; lea rsi, [rsi + rcx * 8]
+            ; cmp rsi, r12
+            ; jb => finish_t1
+            ; jmp => pair_leaves
+            ; f1_left:
+            ; lea rsi, [rsi + rsi + 8]
+            ; cmp rsi, r12
+            ; jb => finish_t1
+            ; jmp => pair_leaves
+            ; => mid_fallback
+            ; mov eax, DWORD [rsp + 12 + 128]
+            ; sub eax, r14d
+            ; movdqu Rx(x2), [rsp + 0]
+            ; movdqu Rx(x3), [rsp + 16]
+            ; add rsp, 40
+            ; pop r15
+            ; pop r14
+            ; pop r13
+            ; pop r12
+            ; pop r11
+            ; pop r10
+            ; pop r9
+            ; pop r8
+            ; pop rdi
+            ; pop rsi
+            ; pop rbx
+            ; cvtsi2sd Rx(tree_h), rax
+            ; => fallback
+        );
+        return;
+    }
+    dynasm!(ops
         // Save r8..r15 (8 × 8B = 64B, preserving 16B stack alignment) and keep
         // all 8 loop invariants in GPRs (zero stack loads inside node_loop/tree_loop):
         //   r8  = feat_row_ptr = feat_ptr + row * elem_size

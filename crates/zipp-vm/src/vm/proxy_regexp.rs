@@ -4182,6 +4182,8 @@ impl<'p> Vm<'p> {
             }
         }
         self.arr_props.insert(idx, m);
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        self.heap.dirty_array_snapshots();
     }
 
     /// Promote only when an operation targets one of the compact properties.

@@ -339,6 +339,20 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_PROP_PUSH_FAST=1`: disable Tier O zero-FFI `<stub:arr_push>`
+    /// fast path on `CallLane::Plain` when `callee_v` comes from a `GetProp` with
+    /// `Array.prototype.push`'s `arr_slot_ptr` (same-binary A/B).
+    fn opt_prop_push_fast_enabled() = "ZIPP_NO_OPT_PROP_PUSH_FAST"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_F64_FS_FUSE=1`: restrict `fuse_get_index_f64` to single-use
+    /// sites including `FrameState` uses, disabling unboxed `Rep::F64` fusion on
+    /// `a[i] + b[i]` first operands and extra TypedArray kinds (same-binary A/B).
+    fn opt_f64_fs_fuse_enabled() = "ZIPP_NO_OPT_F64_FS_FUSE"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"

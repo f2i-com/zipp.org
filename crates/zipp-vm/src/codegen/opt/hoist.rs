@@ -32,6 +32,9 @@ pub(crate) fn optimize(f: &mut Func) {
     if lowered {
         dom_gvn(f);
     }
+    if fold_implied_branches(f) {
+        simplify_phis(f);
+    }
     try_shape_cse(f);
     let empty_virts = EntryVirts::default();
     licm(f, &empty_virts);
@@ -611,6 +614,85 @@ fn thread_short_circuit(f: &mut Func) {
     if any_cfg_changed {
         rebuild_rpo(f);
     }
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_IMPLIED_BRANCH=1`: Tier O tests a value's truthiness
+    /// every time it is asked, and keeps a branch a dominating branch has
+    /// already decided (`fold_implied_branches`).
+    fn implied_branch_fold_enabled() = "ZIPP_NO_OPT_IMPLIED_BRANCH"
+}
+
+/// Fold a branch on a condition that a dominating branch decided.
+///
+/// `if (this.decodeEntities) { ... }` inlined under the caller's own test
+/// of the same property, or an inlined `a && b` after `a` was tested, is
+/// two branches on one value once GVN has given the two tests one value
+/// (`GvnEnv::truthy`). A block whose only predecessor ends in a branch on
+/// `c` is reached by one edge of it, so `c` is known in the block and in
+/// every block it dominates; a branch on `c` there goes one way.
+///
+/// The edge not taken loses its predecessor (and that slot of its phis);
+/// `rebuild_rpo` drops what is no longer reached. Returns whether a branch
+/// was folded.
+fn fold_implied_branches(f: &mut Func) -> bool {
+    if !implied_branch_fold_enabled() {
+        return false;
+    }
+    let nb = f.blocks.len();
+    if nb < 3 {
+        return false;
+    }
+    let idom = compute_idom(f);
+    let mut children = vec![Vec::new(); nb];
+    for b in 1..nb {
+        let d = idom[b];
+        if d < nb {
+            children[d].push(b);
+        }
+    }
+    let mut changed = false;
+    // Dominator-tree walk, each block with the conditions known on entry.
+    let mut stack: Vec<(usize, Vec<(V, bool)>)> = vec![(0, Vec::new())];
+    while let Some((b, mut known)) = stack.pop() {
+        if let [p] = f.blocks[b].preds[..] {
+            if let Term::Branch { cond, t, f: fb } = f.blocks[p as usize].term {
+                if t != fb && (t as usize == b || fb as usize == b) {
+                    known.push((cond, t as usize == b));
+                }
+            }
+        }
+        if let Term::Branch { cond, t, f: fb } = f.blocks[b].term {
+            if t != fb {
+                if let Some(&(_, val)) = known.iter().find(|&&(c, _)| c == cond) {
+                    let (taken, untaken) = if val { (t, fb) } else { (fb, t) };
+                    if let Some(pidx) = f.blocks[untaken as usize].preds.iter().position(|&q| q as usize == b) {
+                        f.blocks[untaken as usize].preds.remove(pidx);
+                        let phis: Vec<V> = f.blocks[untaken as usize]
+                            .insts
+                            .iter()
+                            .copied()
+                            .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                            .collect();
+                        for phi in phis {
+                            if let Op::Phi(ins) = &mut f.insts[phi as usize].op {
+                                ins.remove(pidx);
+                            }
+                        }
+                    }
+                    f.blocks[b].term = Term::Jump(taken);
+                    changed = true;
+                }
+            }
+        }
+        for &c in &children[b] {
+            stack.push((c, known.clone()));
+        }
+    }
+    if changed {
+        rebuild_rpo(f);
+    }
+    changed
 }
 
 /// Remove side-effect-free, non-deopting instructions whose SSA results have
@@ -1453,6 +1535,9 @@ struct GvnEnv {
     t2i_exact: FxHashMap<V, V>,
     f2i: FxHashMap<V, V>,
     boxed: FxHashMap<V, V>,
+    /// `TaggedTruthy(x)` by `x`: `ToBoolean` runs no user code and reads
+    /// nothing that changes (a string that grows in place is a new value).
+    truthy: FxHashMap<V, V>,
     fids: FxHashSet<(V, u32)>,
     // Reshape-sensitive expressions.
     shapes: FxHashMap<(V, u32), V>,
@@ -1685,6 +1770,15 @@ fn dom_gvn(f: &mut Func) -> bool {
                         Some(Some(prev))
                     } else {
                         env.boxed.insert(a, v);
+                        None
+                    }
+                }
+                Op::TaggedTruthy(a) if implied_branch_fold_enabled() => {
+                    let a = resolve(&subst, a);
+                    if let Some(&prev) = env.truthy.get(&a) {
+                        Some(Some(prev))
+                    } else {
+                        env.truthy.insert(a, v);
                         None
                     }
                 }
@@ -3739,51 +3833,76 @@ pub(crate) fn optimize_regexp_exec(
 /// re-unboxing.
 fn fuse_get_index_f64(f: &mut Func) {
     let nv = f.insts.len();
-    let mut uses = vec![0u32; nv];
-    for blk in &f.blocks {
+    let allow_fs_uses = super::opt_f64_fs_fuse_enabled();
+    let mut real_uses = vec![0u32; nv];
+    let mut t2f_uses = vec![0u32; nv];
+    let mut has_same_blk_t2f = vec![false; nv];
+    let mut fs_uses = vec![0u32; nv];
+    for (bi, blk) in f.blocks.iter().enumerate() {
         for &v in &blk.insts {
             let op = &f.insts[v as usize].op;
-            op.for_each_operand(|u| uses[u as usize] = uses[u as usize].saturating_add(1));
+            if let Op::TaggedToF64(gi) = *op {
+                t2f_uses[gi as usize] = t2f_uses[gi as usize].saturating_add(1);
+                if f.insts[gi as usize].block == bi as B {
+                    has_same_blk_t2f[gi as usize] = true;
+                }
+            }
+            op.for_each_operand(|u| real_uses[u as usize] = real_uses[u as usize].saturating_add(1));
             if let Op::Phi(ins) = op {
                 for &u in ins {
-                    uses[u as usize] = uses[u as usize].saturating_add(1);
+                    real_uses[u as usize] = real_uses[u as usize].saturating_add(1);
                 }
             }
         }
         match blk.term {
-            Term::Branch { cond, .. } => uses[cond as usize] = uses[cond as usize].saturating_add(1),
-            Term::Switch { val, .. } => uses[val as usize] = uses[val as usize].saturating_add(1),
-            Term::Return(v) => uses[v as usize] = uses[v as usize].saturating_add(1),
+            Term::Branch { cond, .. } => real_uses[cond as usize] = real_uses[cond as usize].saturating_add(1),
+            Term::Switch { val, .. } => real_uses[val as usize] = real_uses[val as usize].saturating_add(1),
+            Term::Return(v) => real_uses[v as usize] = real_uses[v as usize].saturating_add(1),
             Term::Jump(_) | Term::Exit => {}
         }
         if let Some((_, regs)) = &blk.entry_state {
             for &(_, u) in regs {
-                uses[u as usize] = uses[u as usize].saturating_add(1);
+                fs_uses[u as usize] = fs_uses[u as usize].saturating_add(1);
             }
         }
     }
     for st in &f.states {
         st.for_each_val(|u| {
-            uses[u as usize] = uses[u as usize].saturating_add(1);
+            fs_uses[u as usize] = fs_uses[u as usize].saturating_add(1);
         });
     }
 
     let mut subst: Vec<V> = (0..nv as V).collect();
     let mut deleted: Vec<bool> = vec![false; nv];
+    let mut promoted: Vec<bool> = vec![false; nv];
     let mut any = false;
-    for (bi, blk) in f.blocks.iter().enumerate() {
+    for blk in &f.blocks {
         for &u in &blk.insts {
             let Op::TaggedToF64(gi) = f.insts[u as usize].op else {
                 continue;
             };
-            if uses[gi as usize] != 1 || f.insts[gi as usize].rep != Rep::Tagged {
+            let gi_idx = gi as usize;
+            let ok_uses = if allow_fs_uses {
+                real_uses[gi_idx] == t2f_uses[gi_idx]
+                    && t2f_uses[gi_idx] >= 1
+                    && has_same_blk_t2f[gi_idx]
+            } else {
+                real_uses[gi_idx] == 1 && fs_uses[gi_idx] == 0 && has_same_blk_t2f[gi_idx]
+            };
+            if !ok_uses {
                 continue;
             }
-            if f.insts[gi as usize].block != bi as B {
+            if promoted[gi_idx] {
+                subst[u as usize] = gi;
+                deleted[u as usize] = true;
+                any = true;
+                continue;
+            }
+            if f.insts[gi_idx].rep != Rep::Tagged {
                 continue;
             }
             if matches!(
-                f.insts[gi as usize].op,
+                f.insts[gi_idx].op,
                 Op::GetIndex {
                     ta: Some(_),
                     inlined: false,
@@ -3792,7 +3911,8 @@ fn fuse_get_index_f64(f: &mut Func) {
                     ..
                 }
             ) {
-                f.insts[gi as usize].rep = Rep::F64;
+                f.insts[gi_idx].rep = Rep::F64;
+                promoted[gi_idx] = true;
                 subst[u as usize] = gi;
                 deleted[u as usize] = true;
                 any = true;
