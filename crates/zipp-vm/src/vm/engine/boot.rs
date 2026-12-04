@@ -687,6 +687,12 @@ impl<'p> Vm<'p> {
             ab_detach_epoch: 1,
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             ta_read_cache: Box::new([TaReadSlot::EMPTY; TA_READ_CACHE_LEN]),
+            #[cfg(all(
+                feature = "jit",
+                target_arch = "x86_64",
+                not(any(feature = "meter-only", feature = "safe-sandbox"))
+            ))]
+            ta_read_cache_raw: 0,
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             dv_cache: DvCacheSlot::EMPTY,
             jit_route_dirty: 0,
@@ -1243,6 +1249,14 @@ impl<'p> Vm<'p> {
         #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
         {
             vm.instanceof_pair_memo_raw = vm.instanceof_pair_memo.as_ptr() as u64;
+        }
+        #[cfg(all(
+            feature = "jit",
+            target_arch = "x86_64",
+            not(any(feature = "meter-only", feature = "safe-sandbox"))
+        ))]
+        {
+            vm.ta_read_cache_raw = vm.ta_read_cache.as_ptr() as u64;
         }
         vm
     }

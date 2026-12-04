@@ -1049,6 +1049,14 @@ env_off_switch!(
     fn double_ta_length_enabled() = "ZIPP_NO_DOUBLE_TA_LENGTH"
 );
 
+#[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+env_off_switch!(
+    /// `ZIPP_NO_TA_READ_CACHE_JIT=1`: disable zero-FFI JIT probes of
+    /// `Vm::ta_read_cache` in `<stub:keyed_get>`, `<stub:ta_fill_cache>`,
+    /// and region TA pin prologues.
+    fn ta_read_cache_jit_enabled() = "ZIPP_NO_TA_READ_CACHE_JIT"
+);
+
 env_off_switch!(
     /// Tier O's fused constructor stores (`Op::AddRun`): a run of appends
     /// to `this` (`this.a = x; this.b = y; this[SYM] = z`) is checked once

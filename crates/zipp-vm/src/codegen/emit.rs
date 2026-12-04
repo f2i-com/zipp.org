@@ -1327,20 +1327,77 @@ pub(crate) fn emit_ta_pin_src_rax(ops: &mut crate::codegen::X64Asm, src: TaPinSr
     }
 }
 
+/// Derive one pinned snapshot into `[rsp + ta_slot_off]`. For fixed-length,
+/// writable, non-shared TypedArray element pins (`pin.kind < 9 && method_mask == 0`),
+/// probes `Vm::ta_read_cache` inline before falling back to `jit_ta_snapshot`
+/// so `region_mem` prologues and post-call refetches stay zero-FFI across
+/// multi-layer TypedArray loops. Clobbers only volatile registers.
+pub(crate) fn emit_ta_pin_snapshot_one(
+    ops: &mut crate::codegen::X64Asm,
+    pin: &crate::codegen::TaPin,
+    ta_slot_off: i32,
+    snapshot_helper: usize,
+) {
+    emit_ta_pin_src_rdx(ops, pin.src);
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    if pin.kind < 9 && pin.method_mask == 0 && crate::codegen::ta_read_cache_jit_enabled() {
+        let epoch_off = crate::vm::host_api::JIT_AB_DETACH_EPOCH_OFFSET as i32;
+        let ta_raw_off = crate::vm::host_api::JIT_TA_READ_CACHE_RAW_OFFSET as i32;
+        let kind_writable = (u16::from(pin.kind) | 0x0100) as i16;
+        let call_ffi = ops.new_dynamic_label();
+        let done = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, rdx
+            ; shr rax, 48
+            ; cmp eax, TAG_HEAP_HI as i32
+            ; jne => call_ffi
+            ; mov r9, [rdi + ta_raw_off]
+            ; mov eax, edx
+            ; shr eax, 7
+            ; xor eax, edx
+            ; and eax, (crate::vm::TA_READ_CACHE_LEN - 1) as i32
+            ; shl rax, 5
+            ; add r9, rax
+            ; cmp DWORD [r9 + 16], edx
+            ; jne => call_ffi
+            ; mov eax, DWORD [rdi + epoch_off]
+            ; cmp DWORD [r9 + 20], eax
+            ; jne => call_ffi
+            ; cmp WORD [r9 + 24], kind_writable
+            ; jne => call_ffi
+            ; mov [rsp + ta_slot_off], rdx
+            ; mov r8, [r9]
+            ; mov [rsp + ta_slot_off + 8], r8
+            ; mov rcx, [r9 + 8]
+            ; mov [rsp + ta_slot_off + 16], rcx
+            ; mov QWORD [rsp + ta_slot_off + 24], crate::vm::TA_SNAP_LOCAL as i32
+            ; jmp => done
+            ; => call_ffi
+            ; mov rcx, rdi
+            ; mov r8d, pin.snapshot_tag() as i32
+            ; lea r9, [rsp + ta_slot_off]
+            ; mov rax, QWORD snapshot_helper as i64
+            ; call rax
+            ; => done
+        );
+        return;
+    }
+    dynasm!(ops
+        ; mov rcx, rdi                      // vm
+        ; mov r8d, pin.snapshot_tag() as i32 // kind + intrinsic method mask
+        ; lea r9, [rsp + ta_slot_off]       // out: snapshot slot
+        ; mov rax, QWORD snapshot_helper as i64
+        ; call rax
+    );
+}
+
 pub(crate) fn emit_refetch_ta(
     ops: &mut crate::codegen::X64Asm,
     snapshot_helper: usize,
     plan: &TaPinPlan,
 ) {
     for (j, pin) in plan.pins.iter().enumerate() {
-        emit_ta_pin_src_rdx(ops, pin.src);
-        dynasm!(ops
-            ; mov rcx, rdi                      // vm
-            ; mov r8d, pin.snapshot_tag() as i32 // kind + intrinsic method mask
-            ; lea r9, [rsp + ta_slot_off(j)]    // out: snapshot slot
-            ; mov rax, QWORD snapshot_helper as i64
-            ; call rax
-        );
+        emit_ta_pin_snapshot_one(ops, pin, ta_slot_off(j), snapshot_helper);
     }
 }
 
@@ -1430,6 +1487,50 @@ pub(crate) fn emit_ta_pin_snapshot_cached(
                 ; movdqu [rsp + ta_slot_off + 16], xmm1
                 ; jmp => done
                 ; => miss
+            );
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            if pin.kind < 9 && pin.method_mask == 0 && crate::codegen::ta_read_cache_jit_enabled() {
+                let ta_raw_off = crate::vm::host_api::JIT_TA_READ_CACHE_RAW_OFFSET as i32;
+                let kind_writable = (u16::from(pin.kind) | 0x0100) as i16;
+                let call_ffi = ops.new_dynamic_label();
+                // On 1-entry `TaPinCache` miss (e.g. multi-layer neural-net calls
+                // alternating across 20+ TypedArrays), probe the 128-slot direct-mapped
+                // `Vm::ta_read_cache` inline before falling back to Rust `jit_ta_snapshot`.
+                dynasm!(ops
+                    ; mov rax, rdx
+                    ; shr rax, 48
+                    ; cmp eax, TAG_HEAP_HI as i32
+                    ; jne => call_ffi
+                    ; mov r9, [rdi + ta_raw_off]
+                    ; mov eax, edx
+                    ; shr eax, 7
+                    ; xor eax, edx
+                    ; and eax, (crate::vm::TA_READ_CACHE_LEN - 1) as i32
+                    ; shl rax, 5
+                    ; add r9, rax
+                    ; cmp DWORD [r9 + 16], edx
+                    ; jne => call_ffi
+                    ; mov eax, DWORD [rdi + epoch_off]
+                    ; cmp DWORD [r9 + 20], eax
+                    ; jne => call_ffi
+                    ; cmp WORD [r9 + 24], kind_writable
+                    ; jne => call_ffi
+                    ; mov [rsp + ta_slot_off], rdx
+                    ; mov r8, [r9]
+                    ; mov [rsp + ta_slot_off + 8], r8
+                    ; mov rcx, [r9 + 8]
+                    ; mov [rsp + ta_slot_off + 16], rcx
+                    ; mov QWORD [rsp + ta_slot_off + 24], crate::vm::TA_SNAP_LOCAL as i32
+                    ; mov [r10], rdx
+                    ; mov [r10 + 8], r8
+                    ; mov [r10 + 16], rcx
+                    ; mov QWORD [r10 + 24], crate::vm::TA_SNAP_LOCAL as i32
+                    ; mov DWORD [r10 + 32], eax
+                    ; jmp => done
+                    ; => call_ffi
+                );
+            }
+            dynasm!(ops
                 ; mov rcx, rdi                      // vm (rdx still holds obj_bits)
                 ; mov r8d, pin.snapshot_tag() as i32
                 ; lea r9, [rsp + ta_slot_off]       // out: {obj_bits,base,len,flags}

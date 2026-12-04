@@ -151,6 +151,13 @@ env_off_switch! {
     fn fn_absent_memo_enabled() = "ZIPP_NO_FN_ABSENT_MEMO"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_EMPTY_SHAPE_ABSENT=1`: exclude `shape::EMPTY` (`{}`) from
+    /// `keyed_slot_memo`, `shape_prop_memo`, and `SHAPE_PAIR_ABSENT_SLOT`
+    /// absent-property caches (same-binary A/B).
+    fn empty_shape_absent_enabled() = "ZIPP_NO_EMPTY_SHAPE_ABSENT"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys
@@ -522,22 +529,24 @@ impl CiPristine {
 }
 
 /// Direct-mapped slot count of [`Vm::ta_read_cache`] (power of two).
-/// 64 slots avoids collisions when neural-net / DSP loops alternate across
-/// 20+ TypedArrays (`Float32Array`, `Uint16Array`, `Int32Array`, etc.), stored
-/// out-of-line behind a `Box` so `Vm` stays compact.
+/// 128 slots (4 KiB, L1d-resident) avoids collisions when neural-net / DSP
+/// loops alternate across 20–40+ TypedArrays (`Float32Array`, `Uint16Array`,
+/// `Int32Array`, etc.), stored out-of-line behind a `Box` so `Vm` stays compact.
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
-pub(crate) const TA_READ_CACHE_LEN: usize = 64;
+pub(crate) const TA_READ_CACHE_LEN: usize = 128;
 
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
 #[inline(always)]
 pub(crate) fn ta_read_cache_slot(ta_idx: u32) -> usize {
-    ((ta_idx ^ (ta_idx >> 6)) as usize) & (TA_READ_CACHE_LEN - 1)
+    ((ta_idx ^ (ta_idx >> 7)) as usize) & (TA_READ_CACHE_LEN - 1)
 }
 
 /// One slot of [`Vm::ta_read_cache`]: a fixed-length, non-resizable, non-shared
 /// `TypedArray`'s pre-offset data pointer and element length, valid while
-/// `epoch == vm.ab_detach_epoch`. Sized to 32 bytes (power of two).
+/// `epoch == vm.ab_detach_epoch`. Sized to 32 bytes (power of two) with fixed
+/// `#[repr(C)]` layout probed directly by JIT stubs and region prologues.
 #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct TaReadSlot {
     pub(crate) ptr: *mut u8,
@@ -3731,12 +3740,19 @@ pub struct Vm<'p> {
     /// this value matches). Never 0 (0 = empty cache slot).
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     pub(crate) ab_detach_epoch: u32,
-    /// 64-slot direct-mapped cache of fixed-length, non-resizable, non-shared
+    /// 128-slot direct-mapped cache of fixed-length, non-resizable, non-shared
     /// `TypedArray` backing pointers indexed by [`ta_read_cache_slot`], guarded by
     /// `ab_detach_epoch`. Heap-boxed so `struct Vm` stays compact while neural-net
     /// loops accessing 20+ weight arrays avoid slot collisions.
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     pub(crate) ta_read_cache: Box<[TaReadSlot; TA_READ_CACHE_LEN]>,
+    /// Stable raw base pointer to [`Self::ta_read_cache`] for zero-FFI JIT probes.
+    #[cfg(all(
+        feature = "jit",
+        target_arch = "x86_64",
+        not(any(feature = "meter-only", feature = "safe-sandbox"))
+    ))]
+    pub(crate) ta_read_cache_raw: u64,
     /// Single-entry cache for the most recent fixed-length DataView window,
     /// guarded by `ab_detach_epoch` and `dv_tracking.is_empty()`.
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]

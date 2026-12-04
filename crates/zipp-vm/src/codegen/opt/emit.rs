@@ -3142,6 +3142,59 @@ impl Em<'_> {
                                 match cl {
                                     CapturedLane::Direct {
                                         bits,
+                                        helper,
+                                        ..
+                                    } if argc == 1
+                                        && super::opt_d3_captured_push_enabled()
+                                        && self.f.heap.as_ref().is_some_and(|h| {
+                                            h.push_intrinsic_bits != 0
+                                                && helper == h.array_push
+                                                && bits == h.push_intrinsic_bits
+                                        }) =>
+                                    {
+                                        let d3_transient = self.d3_deopt_transient.unwrap_or(d3_deopt);
+                                        if let (Some(tv), Some(a0)) = (this_v, args_v[0]) {
+                                            if self.rep(callee_v) == Rep::Tagged && self.rep(tv) == Rep::Tagged {
+                                                let rc = self.gpr(callee_v, R10);
+                                                dynasm!(self.ops
+                                                    ; mov r11, QWORD bits as i64
+                                                    ; cmp Rq(rc), r11
+                                                    ; jne => d3_deopt
+                                                );
+                                                self.save_vol();
+                                                if self.rep(a0) == Rep::F64 {
+                                                    self.emit_d3_load_arg_non_f64(Some(tv), RDX);
+                                                    dynasm!(self.ops ; mov [rsp + 0], rdx);
+                                                    let xa = self.xmm(a0, X1);
+                                                    self.box_f64(xa, 8);
+                                                    dynasm!(self.ops ; mov rdx, [rsp + 0]);
+                                                } else {
+                                                    self.emit_d3_load_arg_non_f64(Some(tv), RDX);
+                                                    self.emit_d3_load_arg_non_f64(Some(a0), 8);
+                                                }
+                                                dynasm!(self.ops
+                                                    ; mov rax, QWORD self.shared.arr_push as i64
+                                                    ; call rax
+                                                );
+                                                self.restore_vol();
+                                                dynasm!(self.ops
+                                                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                                    ; cmp rax, r10
+                                                    ; je => d3_transient
+                                                );
+                                                if i.rep != Rep::Void {
+                                                    let (d, st) = self.dst_gpr(v);
+                                                    dynasm!(self.ops ; mov Rq(d), rax);
+                                                    self.done_gpr(d, st);
+                                                }
+                                                return;
+                                            }
+                                        }
+                                        dynasm!(self.ops ; jmp => d3_deopt);
+                                        return;
+                                    }
+                                    CapturedLane::Direct {
+                                        bits,
                                         helper: ch,
                                         is_char_code_at: true,
                                         ..
@@ -11504,6 +11557,39 @@ impl Em<'_> {
                 let got = self.ops.new_dynamic_label();
                 if let Some((fill, rec)) = ta_fill {
                     dynasm!(self.ops ; => fill);
+                    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                    if crate::codegen::ta_read_cache_jit_enabled() {
+                        let fill_miss = self.ops.new_dynamic_label();
+                        let vs = self.vol_save;
+                        if self.uses_r8 {
+                            dynasm!(self.ops ; mov [rsp + vs], r8);
+                        }
+                        if self.uses_r9 {
+                            dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                        }
+                        let ro = self.gpr(obj, RDX);
+                        dynasm!(self.ops ; mov rdx, Rq(ro));
+                        self.key_to_r8(key);
+                        dynasm!(self.ops
+                            ; lea r9, [rsp + rec]
+                            ; mov r10, QWORD self.shared.ta_fill_cache as i64
+                            ; call r10
+                        );
+                        if self.uses_r8 {
+                            dynasm!(self.ops ; mov r8, [rsp + vs]);
+                        }
+                        if self.uses_r9 {
+                            dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                        }
+                        dynasm!(self.ops
+                            ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                            ; cmp rax, r10
+                            ; je => fill_miss
+                            ; mov Rq(d), rax
+                            ; jmp => done
+                            ; => fill_miss
+                        );
+                    }
                     self.save_vol();
                     let ro = self.gpr(obj, RDX);
                     dynasm!(self.ops ; mov rdx, Rq(ro));
@@ -11636,6 +11722,34 @@ impl Em<'_> {
                         ; jne => lbl
                         ; => fill
                     );
+                    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                    if crate::codegen::ta_read_cache_jit_enabled() {
+                        if self.uses_r8 {
+                            dynasm!(self.ops ; mov [rsp + vs], r8);
+                        }
+                        if self.uses_r9 {
+                            dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                        }
+                        let ro = self.gpr(obj, RDX);
+                        dynasm!(self.ops ; mov rdx, Rq(ro));
+                        self.key_to_r8(key);
+                        dynasm!(self.ops
+                            ; lea r9, [rsp + rec]
+                            ; mov r10, QWORD self.shared.ta_fill_cache as i64
+                            ; call r10
+                        );
+                        if self.uses_r8 {
+                            dynasm!(self.ops ; mov r8, [rsp + vs]);
+                        }
+                        if self.uses_r9 {
+                            dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                        }
+                        dynasm!(self.ops
+                            ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                            ; cmp rax, r10
+                            ; jne => unbox_rax
+                        );
+                    }
                     self.save_vol();
                     let ro = self.gpr(obj, RDX);
                     dynasm!(self.ops ; mov rdx, Rq(ro));
@@ -11754,6 +11868,34 @@ impl Em<'_> {
                         ; jne => lbl
                         ; => fill
                     );
+                    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                    if crate::codegen::ta_read_cache_jit_enabled() {
+                        if self.uses_r8 {
+                            dynasm!(self.ops ; mov [rsp + vs], r8);
+                        }
+                        if self.uses_r9 {
+                            dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                        }
+                        let ro = self.gpr(obj, RDX);
+                        dynasm!(self.ops ; mov rdx, Rq(ro));
+                        self.key_to_r8(key);
+                        dynasm!(self.ops
+                            ; lea r9, [rsp + rec]
+                            ; mov r10, QWORD self.shared.ta_fill_cache as i64
+                            ; call r10
+                        );
+                        if self.uses_r8 {
+                            dynasm!(self.ops ; mov r8, [rsp + vs]);
+                        }
+                        if self.uses_r9 {
+                            dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                        }
+                        dynasm!(self.ops
+                            ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                            ; cmp rax, r10
+                            ; jne => unbox_rax
+                        );
+                    }
                     self.save_vol();
                     let ro = self.gpr(obj, RDX);
                     dynasm!(self.ops ; mov rdx, Rq(ro));
@@ -13050,6 +13192,15 @@ impl Em<'_> {
             ; jz => skip
             ; cmp DWORD [r10 + off], 0
             ; je => skip
+        );
+        // Only heap keys (string/symbol) can populate `keyed_get_ic`: skip Int
+        // TypedArray hits inline without saving volatile regs or burning budget.
+        let rk0 = self.gpr(key, R10);
+        dynasm!(self.ops
+            ; mov r10, Rq(rk0)
+            ; shr r10, 48
+            ; cmp r10d, 0x7FFD
+            ; jne => skip
         );
         self.save_vol();
         // Load `obj` -> `rdx` BEFORE `key` -> `r8` (and both BEFORE moving `rsp`),
@@ -14997,6 +15148,32 @@ fn d3_partial_pure_blocks(f: &Func, allow_calls: bool) -> Option<Vec<bool>> {
     Some(live)
 }
 
+fn d3_is_captured_push(f: &Func, op: &Op) -> bool {
+    let Op::CallOut {
+        ip,
+        argc: 1,
+        lane:
+            CallLane::Plain {
+                this_v: Some(_),
+                args_v: [Some(_), ..],
+                ..
+            },
+        ..
+    } = op
+    else {
+        return false;
+    };
+    let Some(heap) = f.heap.as_ref() else {
+        return false;
+    };
+    heap.push_intrinsic_bits != 0
+        && matches!(
+            f.captured.get(ip),
+            Some(&super::super::inline::CapturedLane::Direct { bits, helper, .. })
+                if helper == heap.array_push && bits == heap.push_intrinsic_bits
+        )
+}
+
 fn d3_is_mut_op(f: &Func, op: &Op) -> bool {
     matches!(
         op,
@@ -15025,6 +15202,7 @@ fn d3_is_mut_op(f: &Func, op: &Op) -> bool {
                     ..
                 }
             ))
+        || (super::opt_d3_captured_push_enabled() && d3_is_captured_push(f, op))
 }
 
 pub(super) fn d3_op_never_deopts_pub(op: &Op) -> bool {

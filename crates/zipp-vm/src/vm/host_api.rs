@@ -146,6 +146,31 @@ pub(crate) const JIT_CLASS_PROTO_EPOCH_OFFSET: usize =
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_AB_DETACH_EPOCH_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, ab_detach_epoch);
+/// Stable raw base pointer of `Vm::ta_read_cache` (`*const TaReadSlot`),
+/// probed directly by `<stub:keyed_get>`, `<stub:ta_fill_cache>`, and region
+/// TA pin prologues.
+#[cfg(all(
+    feature = "jit",
+    target_arch = "x86_64",
+    not(any(feature = "meter-only", feature = "safe-sandbox"))
+))]
+pub(crate) const JIT_TA_READ_CACHE_RAW_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, ta_read_cache_raw);
+#[cfg(all(
+    feature = "jit",
+    target_arch = "x86_64",
+    not(any(feature = "meter-only", feature = "safe-sandbox"))
+))]
+const _: () = {
+    use crate::vm::TaReadSlot;
+    assert!(core::mem::size_of::<TaReadSlot>() == 32);
+    assert!(core::mem::offset_of!(TaReadSlot, ptr) == 0);
+    assert!(core::mem::offset_of!(TaReadSlot, len) == 8);
+    assert!(core::mem::offset_of!(TaReadSlot, ta_idx) == 16);
+    assert!(core::mem::offset_of!(TaReadSlot, epoch) == 20);
+    assert!(core::mem::offset_of!(TaReadSlot, kind) == 24);
+    assert!(core::mem::offset_of!(TaReadSlot, writable) == 25);
+};
 /// `Vm::jit_enabled`: byte flag checked by Tier C direct `yield_entry` guards.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_ENABLED_OFFSET: usize = core::mem::offset_of!(Vm<'static>, jit_enabled);

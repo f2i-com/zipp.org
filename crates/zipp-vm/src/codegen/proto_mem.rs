@@ -11353,7 +11353,7 @@ pub(crate) fn compile_proto_mem(
         emit_is_array_stub(&mut ops, lbl, heap.is_array);
     }
     if let Some(lbl) = keyed_get_stub {
-        emit_keyed_memo_get_stub(&mut ops, lbl, heap.get_index);
+        emit_keyed_memo_get_stub(&mut ops, lbl, heap.get_index, None);
     }
     if let Some(lbl) = keyed_set_stub {
         emit_keyed_memo_set_stub(&mut ops, lbl, heap.inline_store_lane_ok, heap.set_index);
@@ -12528,13 +12528,17 @@ pub(crate) fn emit_is_array_stub(
 }
 
 /// Shared per-function inline `Vm::keyed_slot_memo` probe for `Instr::GetIndex`
-/// (`o[k]` with a string key on a shaped or DICT plain object). Tail-jumps to
-/// `jit_get_index` on any miss without allocating an extra stack frame.
+/// (`o[k]` with a string key on a shaped or DICT plain object, plus zero-FFI
+/// `Vm::ta_read_cache` lookup for non-negative Int keys on fixed-length
+/// TypedArrays when `ta_read_lbl` is provided). Tail-jumps to `jit_get_index`
+/// (or returns `SELF_CALL_DEOPT` when `get_index_helper == 0`) on any miss
+/// without allocating an extra stack frame.
 /// Input: `rdx = obj_bits`, `r8 = key_bits`, `rdi = vm`. Output: `rax = val_bits`.
 pub(crate) fn emit_keyed_memo_get_stub(
     ops: &mut crate::codegen::X64Asm,
     stub: dynasmrt::DynamicLabel,
     get_index_helper: usize,
+    ta_read_lbl: Option<dynasmrt::DynamicLabel>,
 ) {
     use crate::vm::host_api::{
         JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_ARR_PROTO_IDX_OFFSET,
@@ -12545,6 +12549,14 @@ pub(crate) fn emit_keyed_memo_get_stub(
         JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SYM_ITERATOR_BITS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
     };
     use crate::vm::{KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_IMMUTABLE_KEY, KSM_PURE_SHAPE};
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    let ta_read_target = ta_read_lbl.filter(|_| crate::codegen::ta_read_cache_jit_enabled());
+    #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+    let ta_read_target: Option<dynasmrt::DynamicLabel> = {
+        let _ = ta_read_lbl;
+        None
+    };
+    let try_int_ta = ops.new_dynamic_label();
     let arr_sym_iter = ops.new_dynamic_label();
     let arr_iter_proto_ok = ops.new_dynamic_label();
     let dict_path = ops.new_dynamic_label();
@@ -12555,6 +12567,7 @@ pub(crate) fn emit_keyed_memo_get_stub(
     let absent_null_proto = ops.new_dynamic_label();
     let ret_undef = ops.new_dynamic_label();
     let slow = ops.new_dynamic_label();
+    let non_heap_key_target = if ta_read_target.is_some() { try_int_ta } else { slow };
     dynasm!(ops
         ; => stub
         ; mov rax, rdx
@@ -12564,7 +12577,7 @@ pub(crate) fn emit_keyed_memo_get_stub(
         ; mov rax, r8
         ; shr rax, 48
         ; cmp eax, TAG_HEAP_HI as i32
-        ; jne => slow
+        ; jne => non_heap_key_target
         ; cmp r8, [rdi + JIT_SYM_ITERATOR_BITS_OFFSET as i32]
         ; je => arr_sym_iter
         ; mov r9, [rdi + JIT_KEYED_MEMO_RAW_OFFSET as i32]
@@ -12623,8 +12636,14 @@ pub(crate) fn emit_keyed_memo_get_stub(
         ; => shaped_absent
         ; cmp DWORD [r10 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_NONE as i32
         ; jne => slow
-        ; cmp DWORD [r10], crate::shape::EMPTY as i32
-        ; je => slow
+    );
+    if !crate::vm::empty_shape_absent_enabled() {
+        dynasm!(ops
+            ; cmp DWORD [r10], crate::shape::EMPTY as i32
+            ; je => slow
+        );
+    }
+    dynasm!(ops
         ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
         ; jne => slow
         ; test ecx, KSM_ABSENT_NULL_PROTO as i32
@@ -12744,7 +12763,39 @@ pub(crate) fn emit_keyed_memo_get_stub(
         ; cmp rax, [r9]
         ; jne => slow
         ; ret
-
+    );
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    if let Some(ta_read_lbl) = ta_read_target {
+        use crate::vm::host_api::{JIT_AB_DETACH_EPOCH_OFFSET, JIT_TA_READ_CACHE_RAW_OFFSET};
+        dynasm!(ops
+            // Fixed-length non-resizable TypedArray element read via `Vm::ta_read_cache`.
+            // Input: `edx = aidx` (proven heap), `r8 = key_bits` (`eax = r8 >> 48`).
+            ; => try_int_ta
+            ; cmp eax, INT_TAG_HI as i32
+            ; jne => slow
+            ; test r8d, r8d
+            ; js => slow
+            ; mov r9, [rdi + JIT_TA_READ_CACHE_RAW_OFFSET as i32]
+            ; mov eax, edx
+            ; shr eax, 7
+            ; xor eax, edx
+            ; and eax, (crate::vm::TA_READ_CACHE_LEN - 1) as i32
+            ; shl rax, 5
+            ; add r9, rax
+            ; cmp DWORD [r9 + 16], edx
+            ; jne => slow
+            ; mov eax, DWORD [rdi + JIT_AB_DETACH_EPOCH_OFFSET as i32]
+            ; cmp DWORD [r9 + 20], eax
+            ; jne => slow
+            ; mov edx, r8d
+            ; cmp rdx, [r9 + 8]
+            ; jae => ret_undef
+            ; movzx ecx, BYTE [r9 + 24]
+            ; mov r9, [r9]
+            ; jmp => ta_read_lbl
+        );
+    }
+    dynasm!(ops
         ; => slow
     );
     if get_index_helper != 0 {
@@ -12891,8 +12942,14 @@ pub(crate) fn emit_keyed_memo_has_stub(
         ; => shaped_absent
         ; cmp DWORD [r10 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_NONE as i32
         ; jne => slow
-        ; cmp DWORD [r10], crate::shape::EMPTY as i32
-        ; je => slow
+    );
+    if !crate::vm::empty_shape_absent_enabled() {
+        dynasm!(ops
+            ; cmp DWORD [r10], crate::shape::EMPTY as i32
+            ; je => slow
+        );
+    }
+    dynasm!(ops
         ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
         ; jne => slow
         ; test ecx, KSM_ABSENT_NULL_PROTO as i32
@@ -15172,6 +15229,8 @@ fn emit_deferred_prop_cold(
 #[derive(Clone, Copy)]
 pub(crate) struct SharedStubAddrs {
     pub(crate) ta_read: usize,
+    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+    pub(crate) ta_fill_cache: usize,
     pub(crate) ta_write: usize,
     pub(crate) strict_eq: usize,
     pub(crate) truthy: usize,
@@ -15211,6 +15270,8 @@ impl SharedStubs {
     pub(crate) fn compile(heap: &HeapHelpers, gen_lane: bool) -> Option<Self> {
         let mut ops = crate::codegen::new_x64_asm();
         let l_ta_read = ops.new_dynamic_label();
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        let l_ta_fill_cache = ops.new_dynamic_label();
         let l_ta_write = ops.new_dynamic_label();
         let l_strict_eq = ops.new_dynamic_label();
         let l_truthy = ops.new_dynamic_label();
@@ -15242,6 +15303,12 @@ impl SharedStubs {
 
         let o_ta_read = ops.offset();
         emit_ta_read_stub(&mut ops, l_ta_read);
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        let o_ta_fill_cache = {
+            let o = ops.offset();
+            emit_ta_fill_cache_stub(&mut ops, l_ta_fill_cache, l_ta_read);
+            o
+        };
         let o_ta_write = ops.offset();
         emit_ta_write_stub(&mut ops, l_ta_write);
         let o_strict_eq = ops.offset();
@@ -15253,7 +15320,7 @@ impl SharedStubs {
         let o_is_array = ops.offset();
         emit_is_array_stub(&mut ops, l_is_array, heap.is_array);
         let o_keyed_get_pure = ops.offset();
-        emit_keyed_memo_get_stub(&mut ops, l_keyed_get_pure, 0);
+        emit_keyed_memo_get_stub(&mut ops, l_keyed_get_pure, 0, Some(l_ta_read));
         let o_keyed_set = ops.offset();
         emit_keyed_memo_set_stub(&mut ops, l_keyed_set, gen_lane, heap.set_index);
         let o_has_prop = ops.offset();
@@ -15322,20 +15389,25 @@ impl SharedStubs {
 
         let buf = crate::codegen::finalize_code(ops)?;
         let base = buf.ptr(dynasmrt::AssemblyOffset(0)) as u64;
+        let mut stub_spans: Vec<(&str, usize)> = Vec::with_capacity(28);
+        stub_spans.push(("<stub:ta_read>", o_ta_read.0));
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        stub_spans.push(("<stub:ta_fill_cache>", o_ta_fill_cache.0));
+        stub_spans.extend_from_slice(&[
+            ("<stub:ta_write>", o_ta_write.0),
+            ("<stub:strict_eq>", o_strict_eq.0),
+            ("<stub:truthy>", o_truthy.0),
+            ("<stub:loose_eq>", o_loose_eq.0),
+            ("<stub:is_array>", o_is_array.0),
+            ("<stub:keyed_get>", o_keyed_get_pure.0),
+            ("<stub:keyed_set>", o_keyed_set.0),
+            ("<stub:has_prop>", o_has_prop.0),
+            ("<stub:mega_prop>", o_mega_prop_dict.0),
+            ("<stub:mega_set>", o_mega_set_dict.0),
+        ]);
         #[cfg(not(feature = "safe-sandbox"))]
-        let stub_spans: [(&str, usize); 26] = [
-            ("<stub:ta_read>", o_ta_read.0),
-            ("<stub:ta_write>", o_ta_write.0),
-            ("<stub:strict_eq>", o_strict_eq.0),
-            ("<stub:truthy>", o_truthy.0),
-            ("<stub:loose_eq>", o_loose_eq.0),
-            ("<stub:is_array>", o_is_array.0),
-            ("<stub:keyed_get>", o_keyed_get_pure.0),
-            ("<stub:keyed_set>", o_keyed_set.0),
-            ("<stub:has_prop>", o_has_prop.0),
-            ("<stub:mega_prop>", o_mega_prop_dict.0),
-            ("<stub:mega_set>", o_mega_set_dict.0),
-            ("<stub:instanceof_pair>", o_instanceof_pair.0),
+        stub_spans.push(("<stub:instanceof_pair>", o_instanceof_pair.0));
+        stub_spans.extend_from_slice(&[
             ("<stub:fn_get_call>", o_fn_get_call.0),
             ("<stub:fn_get_apply>", o_fn_get_apply.0),
             ("<stub:fn_call_dyn>", o_fn_call_dyn.0),
@@ -15350,35 +15422,7 @@ impl SharedStubs {
             ("<stub:arr_pop>", o_arr_pop.0),
             ("<stub:arr_at>", o_arr_at.0),
             ("<stub:coll_lookup>", o_coll_lookup.0),
-        ];
-        #[cfg(feature = "safe-sandbox")]
-        let stub_spans: [(&str, usize); 25] = [
-            ("<stub:ta_read>", o_ta_read.0),
-            ("<stub:ta_write>", o_ta_write.0),
-            ("<stub:strict_eq>", o_strict_eq.0),
-            ("<stub:truthy>", o_truthy.0),
-            ("<stub:loose_eq>", o_loose_eq.0),
-            ("<stub:is_array>", o_is_array.0),
-            ("<stub:keyed_get>", o_keyed_get_pure.0),
-            ("<stub:keyed_set>", o_keyed_set.0),
-            ("<stub:has_prop>", o_has_prop.0),
-            ("<stub:mega_prop>", o_mega_prop_dict.0),
-            ("<stub:mega_set>", o_mega_set_dict.0),
-            ("<stub:fn_get_call>", o_fn_get_call.0),
-            ("<stub:fn_get_apply>", o_fn_get_apply.0),
-            ("<stub:fn_call_dyn>", o_fn_call_dyn.0),
-            ("<stub:fn_apply_arr>", o_fn_apply_arr.0),
-            ("<stub:fn_apply_dyn>", o_fn_apply_dyn.0),
-            ("<stub:cross3_dyn>", o_cross3_dyn.0),
-            ("<stub:super_ctor>", o_super_ctor.0),
-            ("<stub:new_class>", o_new_class.0),
-            ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
-            ("<stub:arr_search>", o_arr_search.0),
-            ("<stub:arr_push>", o_arr_push.0),
-            ("<stub:arr_pop>", o_arr_pop.0),
-            ("<stub:arr_at>", o_arr_at.0),
-            ("<stub:coll_lookup>", o_coll_lookup.0),
-        ];
+        ]);
         for i in 0..stub_spans.len() {
             let (name, start) = stub_spans[i];
             let end = if i + 1 < stub_spans.len() {
@@ -15392,6 +15436,8 @@ impl SharedStubs {
         }
         let addrs = SharedStubAddrs {
             ta_read: buf.ptr(o_ta_read) as usize,
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            ta_fill_cache: buf.ptr(o_ta_fill_cache) as usize,
             ta_write: buf.ptr(o_ta_write) as usize,
             strict_eq: buf.ptr(o_strict_eq) as usize,
             truthy: buf.ptr(o_truthy) as usize,
@@ -17006,6 +17052,81 @@ pub(crate) fn emit_ta_read_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt
         ; ret
         ; => canon
         ; mov rax, QWORD QNAN_BITS as i64
+        ; ret
+    );
+}
+
+/// Shared zero-FFI TypedArray stack-record filler for Tier O `GetIndex*Slow`
+/// `ta_fill` cold paths. Probes `Vm::ta_read_cache` for a fixed-length,
+/// non-resizable, non-shared view valid for `vm.ab_detach_epoch`; on hit,
+/// writes the 40-byte stack `ta_record` at `[r9]` and tail-jumps to
+/// `ta_read_lbl` (or returns `undefined` if OOB) without saving XMMs or
+/// entering Rust. On miss, leaves `[r9]` untouched and returns `SELF_CALL_DEOPT`.
+///
+/// Input: `rdi = vm`, `rdx = obj_bits`, `r8 = key_bits`, `r9 = &mut [u64; 5]`.
+/// Output: `rax = Value bits` or `SELF_CALL_DEOPT`.
+/// Clobbers: `rax, rcx, rdx, r9, r10, r11, xmm0, xmm1` (`r8` untouched).
+#[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+pub(crate) fn emit_ta_fill_cache_stub(
+    ops: &mut crate::codegen::X64Asm,
+    stub: dynasmrt::DynamicLabel,
+    ta_read_lbl: dynasmrt::DynamicLabel,
+) {
+    use crate::vm::host_api::{
+        JIT_AB_DETACH_EPOCH_OFFSET, JIT_TA_READ_CACHE_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+    };
+    let ta_data_epoch = &crate::heap::TA_DATA_EPOCH as *const _ as i64;
+    let ret_undef = ops.new_dynamic_label();
+    let miss = ops.new_dynamic_label();
+    dynasm!(ops
+        ; => stub
+        ; mov rax, rdx
+        ; shr rax, 48
+        ; cmp eax, TAG_HEAP_HI as i32
+        ; jne => miss
+        ; mov rax, r8
+        ; shr rax, 48
+        ; cmp eax, INT_TAG_HI as i32
+        ; jne => miss
+        ; test r8d, r8d
+        ; js => miss
+        ; mov r11, [rdi + JIT_TA_READ_CACHE_RAW_OFFSET as i32]
+        ; mov eax, edx
+        ; shr eax, 7
+        ; xor eax, edx
+        ; and eax, (crate::vm::TA_READ_CACHE_LEN - 1) as i32
+        ; shl rax, 5
+        ; add r11, rax
+        ; cmp DWORD [r11 + 16], edx
+        ; jne => miss
+        ; mov eax, DWORD [rdi + JIT_AB_DETACH_EPOCH_OFFSET as i32]
+        ; cmp DWORD [r11 + 20], eax
+        ; jne => miss
+        ; mov [r9], rdx
+        ; mov r10, [r11]
+        ; mov [r9 + 8], r10
+        ; mov rax, [r11 + 8]
+        ; mov [r9 + 16], rax
+        ; movzx ecx, WORD [r11 + 24]
+        ; mov DWORD [r9 + 24], ecx
+        ; mov rcx, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; mov edx, edx
+        ; mov ecx, DWORD [rcx + rdx * 4]
+        ; mov DWORD [r9 + 28], ecx
+        ; mov rcx, QWORD ta_data_epoch
+        ; mov rcx, [rcx]
+        ; mov [r9 + 32], rcx
+        ; mov edx, r8d
+        ; cmp rdx, rax
+        ; jae => ret_undef
+        ; movzx ecx, BYTE [r11 + 24]
+        ; mov r9, r10
+        ; jmp => ta_read_lbl
+        ; => ret_undef
+        ; mov rax, QWORD Value::UNDEFINED.bits() as i64
+        ; ret
+        ; => miss
+        ; mov rax, QWORD crate::codegen::SELF_CALL_DEOPT as i64
         ; ret
     );
 }

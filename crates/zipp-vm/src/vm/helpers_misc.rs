@@ -6149,9 +6149,26 @@ pub(crate) extern "win64" fn jit_ta_snapshot(
         // ta_effective_len guarantees byte_offset + len*size fits the live
         // buffer, and an empty view has byte_offset 0 — the add stays in
         // (or one-past) the allocation.
+        let ptr = unsafe { base.add(byte_offset) };
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        if flags == TA_SNAP_LOCAL
+            && crate::codegen::ta_read_cache_jit_enabled()
+            && (vm.ta_tracking.is_empty() || !vm.ta_tracking.contains(&idx))
+            && (vm.ab_max.is_empty() || !vm.ab_max.contains_key(&buffer))
+            && (vm.shared_buffers.is_empty() || !vm.shared_buffers.contains(&buffer))
+        {
+            vm.ta_read_cache[crate::vm::ta_read_cache_slot(idx)] = crate::vm::TaReadSlot {
+                ptr,
+                len,
+                ta_idx: idx,
+                epoch: vm.ab_detach_epoch,
+                kind: k,
+                writable: true,
+            };
+        }
         Some(TaSnap {
             obj_bits: ta_bits,
-            base: unsafe { base.add(byte_offset) } as u64,
+            base: ptr as u64,
             len: len as u64,
             flags,
         })
@@ -11785,6 +11802,10 @@ pub(crate) extern "win64" fn jit_opt_keyed_get_harvest(
     packed_fid_ip: u64,
 ) {
     const MAX_POLY_REPLANS: u8 = 1;
+    let key = Value::from_bits(key_bits);
+    if !key.is_heap() {
+        return;
+    }
     let vm = unsafe { &mut *(vm as *mut Vm) };
     let caller_fid = (packed_fid_ip >> 32) as u32;
     let ip = packed_fid_ip as u32;
@@ -11796,12 +11817,7 @@ pub(crate) extern "win64" fn jit_opt_keyed_get_harvest(
     }
     *budget -= 1;
     let remaining = *budget;
-    if vm.record_keyed_get_ic(
-        caller_fid,
-        ip,
-        Value::from_bits(obj_bits),
-        Value::from_bits(key_bits),
-    ) {
+    if vm.record_keyed_get_ic(caller_fid, ip, Value::from_bits(obj_bits), key) {
         vm.opt_poly_harvest_gained.insert(caller_fid);
     }
     if remaining == 0 {
@@ -12102,7 +12118,10 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                 && vm.realm_global_objs.is_empty()
             {
                 let obj_proto_lacks = vm.obj_proto_lacks_key(key);
-                if recv_shape != crate::shape::DICT && recv_shape != crate::shape::EMPTY {
+                if recv_shape != crate::shape::DICT
+                    && (recv_shape != crate::shape::EMPTY
+                        || crate::vm::empty_shape_absent_enabled())
+                {
                     // `shape_prop_memo` is keyed by `(shape, key_id)` alone and
                     // shared between null-prototype objects and ordinary
                     // `%Object.prototype%` objects of the same shape, so an
@@ -12254,7 +12273,7 @@ fn jit_fill_absent_ic(
         && (raw_proto == 0 || vm.obj_proto_lacks_key(key));
     let shape_absent_ok = plain_default_obj
         && sh != crate::shape::DICT
-        && sh != crate::shape::EMPTY
+        && (sh != crate::shape::EMPTY || crate::vm::empty_shape_absent_enabled())
         && crate::codegen::shape_ways_enabled()
         && proto_absent_ok;
     if shape_absent_ok {

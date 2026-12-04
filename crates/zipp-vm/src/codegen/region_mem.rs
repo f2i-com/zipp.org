@@ -32,14 +32,7 @@ fn emit_refetch_ta_partition(
         if is_arr_pin(pin.kind) != arrays {
             continue;
         }
-        crate::codegen::emit::emit_ta_pin_src_rdx(ops, pin.src);
-        dynasm!(ops
-            ; mov rcx, rdi
-            ; mov r8d, pin.snapshot_tag() as i32
-            ; lea r9, [rsp + ta_slot_off(j)]
-            ; mov rax, QWORD snapshot_helper as i64
-            ; call rax
-        );
+        crate::codegen::emit::emit_ta_pin_snapshot_one(ops, pin, ta_slot_off(j), snapshot_helper);
     }
 }
 
@@ -6061,7 +6054,7 @@ pub(crate) fn compile_region_mem(
         ; ret
     );
     if let Some(lbl) = keyed_get_stub {
-        super::proto_mem::emit_keyed_memo_get_stub(&mut ops, lbl, heap.get_index);
+        super::proto_mem::emit_keyed_memo_get_stub(&mut ops, lbl, heap.get_index, None);
     }
     if let Some(lbl) = keyed_set_stub {
         super::proto_mem::emit_keyed_memo_set_stub(

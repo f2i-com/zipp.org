@@ -302,7 +302,8 @@ impl<'p> Vm<'p> {
                 if (e.flags & KSM_PURE_SHAPE != 0) && self.heap.version_of(kidx) == e.kver {
                     if e.flags & KSM_ABSENT_MASK != 0 {
                         if mir.fid == crate::heap::FID_MIRROR_NONE
-                            && mir.shape != crate::shape::EMPTY
+                            && (mir.shape != crate::shape::EMPTY
+                                || crate::vm::empty_shape_absent_enabled())
                             && self.deferred_ns_state.is_empty()
                             && self.realm_global_objs.is_empty()
                         {
@@ -415,7 +416,8 @@ impl<'p> Vm<'p> {
                 if (e.flags & KSM_PURE_SHAPE != 0) && self.heap.version_of(kidx) == e.kver {
                     if e.flags & KSM_ABSENT_MASK != 0 {
                         if mir.fid == crate::heap::FID_MIRROR_NONE
-                            && mir.shape != crate::shape::EMPTY
+                            && (mir.shape != crate::shape::EMPTY
+                                || crate::vm::empty_shape_absent_enabled())
                             && self.deferred_ns_state.is_empty()
                             && self.realm_global_objs.is_empty()
                         {
@@ -530,7 +532,9 @@ impl<'p> Vm<'p> {
         if e.flags & KSM_ABSENT_MASK != 0 {
             if m.class.is_none()
                 && !m.is_ctor
-                && (by_object || owner != crate::shape::EMPTY)
+                && (by_object
+                    || owner != crate::shape::EMPTY
+                    || crate::vm::empty_shape_absent_enabled())
                 && self.deferred_ns_state.is_empty()
                 && self.realm_global_objs.is_empty()
             {
@@ -1006,7 +1010,11 @@ impl<'p> Vm<'p> {
         }
         let (owner, by_object) = match self.heap.get(oidx) {
             HeapObj::Object(m) => {
-                if m.class.is_some() || m.is_ctor || m.shape() == crate::shape::EMPTY {
+                if m.class.is_some()
+                    || m.is_ctor
+                    || (m.shape() == crate::shape::EMPTY
+                        && !crate::vm::empty_shape_absent_enabled())
+                {
                     return;
                 }
                 keyed_memo_owner(oidx, m)
