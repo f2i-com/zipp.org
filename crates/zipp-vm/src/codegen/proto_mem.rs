@@ -13844,6 +13844,19 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; => check_fn_dict
         ; cmp DWORD [r10 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_FUNC_MAX as i32
         ; jae => slow
+    );
+    if crate::vm::mega_set_fn_guard_enabled() {
+        // Fresh closures without any `fn_props` side table (`VERSION_FN_PROPS`
+        // unset) cannot hit `dict_prop_memo`; jump straight to `slow` before
+        // probing the 128 KB memo table.
+        dynasm!(ops
+            ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; mov eax, edx
+            ; test DWORD [r11 + rax * 4], crate::heap::VERSION_FN_PROPS as i32
+            ; jz => slow
+        );
+    }
+    dynasm!(ops
         ; => fn_dict_body
         ; imul eax, edx, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32

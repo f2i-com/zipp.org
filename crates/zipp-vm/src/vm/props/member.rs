@@ -1228,11 +1228,76 @@ impl<'p> Vm<'p> {
         !(f.lexical_this || f.non_constructable || f.is_async)
     }
 
+    /// Zero-allocation fast path for `fn.name` when the name can be borrowed
+    /// directly without building a temporary `String` via `callable_name_length`.
+    fn callable_intrinsic_name_fast(&mut self, obj: Value) -> Option<Value> {
+        let mut stack_buf = [0u8; 64];
+        let stack_len: usize;
+        match self.heap.get(obj.heap_index()) {
+            HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => {
+                let raw = self.func(*fid as usize).name.as_str();
+                let name = if raw.starts_with('<') { "" } else { raw };
+                return Some(Value::heap(self.heap.alloc_str_copy(name)));
+            }
+            HeapObj::BoundResolver { .. } | HeapObj::CombinatorResolver { .. } => {
+                return Some(Value::heap(crate::heap::INTERN_EMPTY));
+            }
+            HeapObj::NativeClosure { name, .. } => {
+                let name = *name;
+                return Some(Value::heap(self.heap.alloc_str_copy(name)));
+            }
+            HeapObj::Native(id) => {
+                let id = *id;
+                if (native::BUFFER_GETTER_BASE
+                    ..native::BUFFER_GETTER_BASE + native::BUFFER_GETTERS.len() as u16)
+                    .contains(&id)
+                    || (native::SAB_GETTER_BASE
+                        ..native::SAB_GETTER_BASE + native::SAB_GETTERS.len() as u16)
+                        .contains(&id)
+                {
+                    return None;
+                }
+                let name = native::proto_method(id)
+                    .map(|(n, _, _)| n)
+                    .or_else(|| native::math_method(id).map(|(n, _, _)| n))
+                    .or_else(|| native::static_name_length(id).map(|(n, _)| n))?;
+                return Some(Value::heap(self.heap.alloc_str_copy(name)));
+            }
+            HeapObj::Class(c) => {
+                let name = if c.name.starts_with('<') {
+                    ""
+                } else {
+                    c.name.as_str()
+                };
+                if name.len() > stack_buf.len() {
+                    return None;
+                }
+                stack_len = name.len();
+                stack_buf[..stack_len].copy_from_slice(name.as_bytes());
+            }
+            HeapObj::Wrapped { name, .. } => {
+                if name.len() > stack_buf.len() {
+                    return None;
+                }
+                stack_len = name.len();
+                stack_buf[..stack_len].copy_from_slice(name.as_bytes());
+            }
+            _ => return None,
+        }
+        let s = core::str::from_utf8(&stack_buf[..stack_len]).ok()?;
+        Some(Value::heap(self.heap.alloc_str_copy(s)))
+    }
+
     /// The current value of a callable's `name`/`length` own property (allocating
     /// the name string), or None if absent/deleted.
     pub(crate) fn callable_intrinsic_value(&mut self, obj: Value, key: &str) -> Option<Value> {
         if !self.callable_has_intrinsic(obj, key) {
             return None;
+        }
+        if key == "name" && crate::vm::zero_alloc_intrinsic_has_enabled() {
+            if let Some(v) = self.callable_intrinsic_name_fast(obj) {
+                return Some(v);
+            }
         }
         let (nm, len) = match self.plain_callable_length(obj) {
             Some(len) if key == "length" => (String::new(), len),

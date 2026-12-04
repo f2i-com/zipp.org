@@ -180,6 +180,26 @@ env_off_switch! {
     fn builtin_iter_arr_fast_enabled() = "ZIPP_NO_BUILTIN_ITER_ARR_FAST"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_MEGA_SET_FN_GUARD=1`: skip the `VERSION_FN_PROPS` guard in
+    /// `<stub:mega_set>` `check_fn_dict` and the hot-mirror-first guard in
+    /// `jit_set_prop_miss` (same-binary A/B).
+    fn mega_set_fn_guard_enabled() = "ZIPP_NO_MEGA_SET_FN_GUARD"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_ZERO_ALLOC_INTRINSIC_HAS=1`: bypass zero-allocation
+    /// `callable_intrinsic_value` ("name") and borrowed-key `has_property`
+    /// exotic/class/TypedArray arms (same-binary A/B).
+    fn zero_alloc_intrinsic_has_enabled() = "ZIPP_NO_ZERO_ALLOC_INTRINSIC_HAS"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_SPREAD_ARR_POOL=1`: clone dense arrays via raw `Vec::clone`
+    /// instead of `Heap::take_arr_buf` in `spread_array_elements` (same-binary A/B).
+    fn spread_arr_pool_enabled() = "ZIPP_NO_SPREAD_ARR_POOL"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys

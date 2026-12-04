@@ -402,7 +402,12 @@ pub(crate) extern "win64" fn jit_region_make_fn(
                     closure,
                     frame_backed: true,
                 };
-                if vm.func(func_id as usize).upvalues.len() <= crate::heap::READY_CLOSURE_UPVALS {
+                let max_small = if crate::heap::inline_upvals_wide_enabled() {
+                    crate::heap::READY_CLOSURE_UPVALS
+                } else {
+                    3
+                };
+                if vm.func(func_id as usize).upvalues.len() <= max_small {
                     let mut small = [0u32; crate::heap::READY_CLOSURE_UPVALS];
                     let Some(n) =
                         resolve_upvalues_small(vm, regs, reg_count, site, func_id as usize, &mut small)
@@ -475,12 +480,17 @@ pub(crate) extern "win64" fn jit_make_closure(
         let upval_count = vm.func(child).upvalues.len();
         let mut small_vals = [Value::UNDEFINED; crate::heap::INLINE_VAL_UPVALS_CAP];
         let mut small_cells = [0u32; crate::heap::READY_CLOSURE_UPVALS];
+        let max_small = if crate::heap::inline_upvals_wide_enabled() {
+            crate::heap::READY_CLOSURE_UPVALS
+        } else {
+            3
+        };
         let big_cells = if is_vals {
             if resolve_upvalues_vals(vm, regs, reg_count, site, child, &mut small_vals).is_none() {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
             None
-        } else if upval_count <= crate::heap::READY_CLOSURE_UPVALS {
+        } else if upval_count <= max_small {
             if resolve_upvalues_small(vm, regs, reg_count, site, child, &mut small_cells).is_none()
             {
                 return crate::codegen::SELF_CALL_DEOPT;

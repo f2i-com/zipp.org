@@ -463,18 +463,27 @@ impl<'p> Vm<'p> {
                 // then any named own prop (`ta.constructor` override in arr_props),
                 // then the %TypedArray%.prototype chain (`"subarray" in ta`).
                 HeapObj::TypedArray { .. } => {
-                    let k = self.key_of(key);
+                    let kbuf;
+                    let k: &str = if crate::vm::zero_alloc_intrinsic_has_enabled() {
+                        match flat_k {
+                            Some(s) => s,
+                            None => owned_k.get_or_insert_with(|| self.key_of(key)).as_str(),
+                        }
+                    } else {
+                        kbuf = self.key_of(key);
+                        &kbuf
+                    };
                     // A CanonicalNumericIndexString is absorbed by the integer-indexed
                     // exotic [[HasProperty]]: present iff it's a VALID integer index,
                     // and never inherited from the prototype (so `TA.prototype[5]`
                     // does not make `5 in ta` true on a shorter array).
-                    if self.is_canonical_numeric_index(&k) {
-                        return self.ta_valid_index(idx, &k).is_some();
+                    if self.is_canonical_numeric_index(k) {
+                        return self.ta_valid_index(idx, k).is_some();
                     }
                     if self
                         .arr_props
                         .get(&idx)
-                        .map_or(false, |m| m.pos(&k).is_some())
+                        .map_or(false, |m| m.pos(k).is_some())
                     {
                         return true;
                     }
@@ -489,7 +498,16 @@ impl<'p> Vm<'p> {
                 // Static members (data + `static get`/`set` accessors) are own
                 // properties of the class value and are inherited up the chain.
                 HeapObj::Class(_) => {
-                    let k = self.key_of(key);
+                    let kbuf;
+                    let k: &str = if crate::vm::zero_alloc_intrinsic_has_enabled() {
+                        match flat_k {
+                            Some(s) => s,
+                            None => owned_k.get_or_insert_with(|| self.key_of(key)).as_str(),
+                        }
+                    } else {
+                        kbuf = self.key_of(key);
+                        &kbuf
+                    };
                     // A class always owns `prototype`.
                     if k == "prototype" && self.callable_has_prototype(obj) {
                         return true;
@@ -498,9 +516,9 @@ impl<'p> Vm<'p> {
                     while let Some(cidx) = cur {
                         match self.heap.get(cidx) {
                             HeapObj::Class(c) => {
-                                if c.statics.get(&k).is_some()
-                                    || c.static_getters.iter().any(|(n, _)| *n == k)
-                                    || c.static_setters.iter().any(|(n, _)| *n == k)
+                                if c.statics.get(k).is_some()
+                                    || c.static_getters.iter().any(|(n, _)| n == k)
+                                    || c.static_setters.iter().any(|(n, _)| n == k)
                                 {
                                     return true;
                                 }
@@ -512,13 +530,22 @@ impl<'p> Vm<'p> {
                     return false;
                 }
                 _ => {
-                    let k = self.key_of(key);
+                    let kbuf;
+                    let k: &str = if crate::vm::zero_alloc_intrinsic_has_enabled() {
+                        match flat_k {
+                            Some(s) => s,
+                            None => owned_k.get_or_insert_with(|| self.key_of(key)).as_str(),
+                        }
+                    } else {
+                        kbuf = self.key_of(key);
+                        &kbuf
+                    };
                     // Exotic objects (boxed primitives, Date, Promise, RegExp, Weak*,
                     // …) keep their named own props in the arr_props side table.
                     if self
                         .arr_props
                         .get(&idx)
-                        .map_or(false, |m| m.pos(&k).is_some())
+                        .map_or(false, |m| m.pos(k).is_some())
                     {
                         return true;
                     }
@@ -545,7 +572,7 @@ impl<'p> Vm<'p> {
                     ) && self
                         .fn_props
                         .get(&idx)
-                        .map_or(false, |m| m.pos(&k).is_some())
+                        .map_or(false, |m| m.pos(k).is_some())
                     {
                         return true;
                     }

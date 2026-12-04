@@ -15775,10 +15775,38 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
         idx,
         Value::from_bits(val_bits),
     );
+    let fn_guard = crate::vm::mega_set_fn_guard_enabled();
+    let mir = vm.heap.hot_mirror_of(idx);
     // Plain-data write onto a function/closure side table (`query.shouldTestNextSiblings = ...`):
     // commits without `jit_set_prop_slow` / `set_prop` and immediately seeds
     // `dict_prop_memo` so subsequent reads hit `<stub:mega_prop>` `check_fn_dict` inline.
-    if vm.deferred_ns_state.is_empty()
+    if fn_guard {
+        if mir.fid < crate::heap::FID_MIRROR_FUNC_MAX {
+            if vm.deferred_ns_state.is_empty() {
+                if let Some((vals_ptr, slot, version)) =
+                    vm.set_fn_prop_plain_fast_fid(idx, mir.fid, key, Value::from_bits(val_bits))
+                {
+                    let key_id = if key_id_cache != 0 {
+                        debug_assert_eq!(key_id_cache, vm.prop_key_id(func_id, name_idx));
+                        key_id_cache
+                    } else {
+                        vm.prop_key_id(func_id, name_idx)
+                    };
+                    dict_prop_memo_put(
+                        vm,
+                        idx,
+                        key_id,
+                        version,
+                        vals_ptr,
+                        slot,
+                        is_plain_set_key(key),
+                    );
+                    return 0;
+                }
+            }
+            return crate::codegen::PROP_VIA_IC;
+        }
+    } else if vm.deferred_ns_state.is_empty()
         && matches!(vm.heap.get(idx), HeapObj::Func(_) | HeapObj::Closure { .. })
     {
         if let Some((vals_ptr, slot, version)) =
@@ -15802,7 +15830,9 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
             return 0;
         }
     }
-    if jit_add_way_hit(vm, site_idx, func_id, name_idx, idx, val_bits, &mut key_id_cache) {
+    if (!fn_guard || crate::heap::fid_mirror_plain(mir.fid))
+        && jit_add_way_hit(vm, site_idx, func_id, name_idx, idx, val_bits, &mut key_id_cache)
+    {
         return 0;
     }
     // A store the receiver's class chain is known to answer (a setter, a
@@ -15851,7 +15881,6 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
     // Fast cross-site (shape, key) writable-slot memo via the hot mirror for
     // Direct or thrashing sites (`store_barrier` already ran above; `class_proto`
     // and exotics are pinned to DICT so never match).
-    let mir = vm.heap.hot_mirror_of(idx);
     if mir.shape != crate::shape::DICT && crate::heap::fid_mirror_plain(mir.fid) {
         if let Some(slot) = vm.own_writable_slot_cached(mir.shape, key) {
             shape_prop_memo_put(vm, mir.shape, key_id, slot, true);
@@ -17268,8 +17297,9 @@ fn jit_tierc_cell(vm: &Vm<'_>, idx: u32) -> Option<u32> {
     // `upvals_mirror` word (`TiercActivationState::upvals_raw`):
     // - 0: no upvalues
     // - bits 63|62 (`UPVAL_MIRROR_PACKED3_BIT`): 3 cells packed into 20+20+20 bits
+    // - bits 63|61 (`UPVAL_MIRROR_INLINE_IDX_BIT`): 4..=10 cells inline at `objs[cidx]`
     // - bit 63 (`UPVAL_MIRROR_PACKED_BIT`): 1..=2 cells packed into low/high halves
-    // - otherwise: live `Upvals::Heap` buffer pointer (>= 4 upvalues, or 3 >= 2^20).
+    // - otherwise: live `Upvals::Heap` buffer pointer (> 10 upvalues, or 3 >= 2^20).
     let raw = vm.jit_tierc_activation.upvals_raw;
     if raw == 0 {
         return None;
@@ -17283,11 +17313,22 @@ fn jit_tierc_cell(vm: &Vm<'_>, idx: u32) -> Option<u32> {
             2 => ((raw >> 40) & 0x000F_FFFF) as u32,
             _ => return None,
         }
+    } else if raw & crate::heap::UPVAL_MIRROR_INLINE_IDX_BIT
+        == crate::heap::UPVAL_MIRROR_INLINE_IDX_BIT
+    {
+        let cidx = raw as u32;
+        if (cidx as usize) >= vm.heap.len() {
+            return None;
+        }
+        match vm.heap.get(cidx) {
+            HeapObj::Closure { upvalues, .. } => *upvalues.as_cells()?.get(idx as usize)?,
+            _ => return None,
+        }
     } else if raw & crate::heap::UPVAL_MIRROR_PACKED_BIT != 0 {
         if idx == 0 {
             raw as u32
         } else if idx == 1 {
-            ((raw >> 32) & 0x3FFF_FFFF) as u32
+            ((raw >> 32) & 0x1FFF_FFFF) as u32
         } else {
             return None;
         }

@@ -5970,7 +5970,7 @@ impl<'p> Vm<'p> {
             } => {
                 let n = *len as usize;
                 assert!((idx as usize) < n, "upvalue index out of range");
-                if n >= 1 && n <= crate::heap::INLINE_UPVALS_CAP {
+                if n >= 1 && n <= 3 {
                     let c1 = if n >= 2 { slots[1] as u64 } else { 0 };
                     let c2 = if n >= 3 { slots[2] as u64 } else { 0 };
                     cache.extra = c1 | (c2 << 32);

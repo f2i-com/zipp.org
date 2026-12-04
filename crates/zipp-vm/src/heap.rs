@@ -165,7 +165,7 @@ pub(crate) const FID_MIRROR_STR: u32 = FID_MIRROR_CTOR - 1;
 pub(crate) const STR_MIRROR_INLINE_BIT: u64 = 1u64 << 63;
 
 /// Bit 63 tag in `Heap::upvals_mirror[i]` for a closure with `1..=2` upvalues:
-/// cell 0 sits in bits `0..32`, cell 1 (when present) in bits `32..62`.
+/// cell 0 sits in bits `0..32`, cell 1 (when present) in bits `32..61` (`< 2^29`).
 #[cfg(feature = "jit")]
 pub(crate) const UPVAL_MIRROR_PACKED_BIT: u64 = 1u64 << 63;
 
@@ -177,16 +177,32 @@ pub(crate) const UPVAL_MIRROR_PACKED_BIT: u64 = 1u64 << 63;
 #[cfg(feature = "jit")]
 pub(crate) const UPVAL_MIRROR_PACKED3_BIT: u64 = (1u64 << 63) | (1u64 << 62);
 
+/// Bits 63|61 tag in `Heap::upvals_mirror[i]` for a closure with `4..=10`
+/// inline cell upvalues stored in `Heap::objs[idx].Closure.upvalues.Inline.slots`:
+/// low 32 bits hold the closure's heap slot index `idx` (stable across `objs`
+/// growth; mutually exclusive with `PACKED_BIT` because `c1 < 2^29` keeps bit 61
+/// clear, and with `PACKED3_BIT` because bit 62 is clear).
+#[cfg(feature = "jit")]
+pub(crate) const UPVAL_MIRROR_INLINE_IDX_BIT: u64 = (1u64 << 63) | (1u64 << 61);
+
 /// Exclusive upper bound on each cell index for 3-cell `UPVAL_MIRROR_PACKED3_BIT`
 /// packing (`2^20 = 1,048,576` heap slots).
 pub(crate) const PACKED3_CELL_LIMIT: u32 = 1u32 << 20;
 
 /// Maximum number of upvalue cell indices stored inline inside `HeapObj::Closure`
-/// with zero heap allocation (`3` on all targets; `1..=2` pack into 32+30 bits
-/// and `3` pack into 20+20+20 bits of `upvals_mirror` for zero-load `UpvalGet`).
-/// Closures with `>= 4` cell upvalues (or 3 cells with any index `>= 1 << 20`)
-/// use pooled `Upvals::Heap(Vec<u32>)` for 1-load `UpvalGet`.
-pub(crate) const INLINE_UPVALS_CAP: usize = 3;
+/// with zero heap allocation (`10` fits inside the existing 48B `Upvals` enum
+/// alongside 5-slot `Upvals::Vals`, keeping `size_of::<HeapObj>() == 64`).
+/// `1..=2` pack into 32+29 bits (`PACKED_BIT`), `3` pack into 20+20+20 bits
+/// (`PACKED3_BIT`), and `4..=10` index `objs[idx].Inline.slots[k]` via
+/// `UPVAL_MIRROR_INLINE_IDX_BIT | idx`.
+pub(crate) const INLINE_UPVALS_CAP: usize = 10;
+
+env_off_switch! {
+    /// `ZIPP_NO_INLINE_UPVALS_WIDE=1`: cap inline cell upvalues (`Upvals::Inline`
+    /// and `PlainClosurePlan`) at the legacy 3-cell limit instead of 10
+    /// (same-binary A/B).
+    fn inline_upvals_wide_enabled() = "ZIPP_NO_INLINE_UPVALS_WIDE"
+}
 
 /// Maximum number of direct immutable `Value` captures stored inline inside
 /// `HeapObj::Closure` (`Upvals::Vals`) with zero `HeapObj::Cell` allocation
@@ -225,14 +241,15 @@ const _: () = assert!(std::mem::size_of::<HeapObj>() == 64);
 
 impl Upvals {
     /// True iff cell slice `s` fits in `Upvals::Inline` AND its `upvals_mirror`
-    /// zero-load packed encoding (`0..=2` cells with `c1 < 2^30`, or `3` cells
-    /// all `< PACKED3_CELL_LIMIT`).
+    /// encoding (`0..=2` cells with `c1 < 2^29`, `3` cells `< PACKED3_CELL_LIMIT`,
+    /// or `4..=INLINE_UPVALS_CAP` cells when `inline_upvals_wide_enabled()`).
     #[inline]
     pub(crate) fn can_inline_cells(s: &[u32]) -> bool {
         match s.len() {
             0 | 1 => true,
-            2 => s[1] < 0x4000_0000,
+            2 => s[1] < 0x2000_0000,
             3 => (s[0] | s[1] | s[2]) < PACKED3_CELL_LIMIT,
+            4..=INLINE_UPVALS_CAP => inline_upvals_wide_enabled(),
             _ => false,
         }
     }
@@ -370,7 +387,7 @@ pub(crate) fn encode_upvals_mirror(idx: u32, upvalues: &Upvals) -> u64 {
         Upvals::Inline { len: 0, .. } | Upvals::Vals { len: 0, .. } => 0,
         Upvals::Inline { len: 1, slots } => UPVAL_MIRROR_PACKED_BIT | (slots[0] as u64),
         Upvals::Inline { len: 2, slots } => {
-            debug_assert!(slots[1] < 0x4000_0000);
+            debug_assert!(slots[1] < 0x2000_0000);
             UPVAL_MIRROR_PACKED_BIT | (slots[0] as u64) | ((slots[1] as u64) << 32)
         }
         Upvals::Inline { len: 3, slots } => {
@@ -380,7 +397,10 @@ pub(crate) fn encode_upvals_mirror(idx: u32, upvalues: &Upvals) -> u64 {
                 | ((slots[1] as u64) << 20)
                 | ((slots[2] as u64) << 40)
         }
-        Upvals::Inline { .. } => unreachable!("INLINE_UPVALS_CAP == 3"),
+        Upvals::Inline { len, .. } => {
+            debug_assert!((*len as usize) <= INLINE_UPVALS_CAP);
+            UPVAL_MIRROR_INLINE_IDX_BIT | (idx as u64)
+        }
         Upvals::Vals { .. } => UPVAL_MIRROR_PACKED_BIT | (idx as u64),
         Upvals::Heap(v) => {
             if v.is_empty() {

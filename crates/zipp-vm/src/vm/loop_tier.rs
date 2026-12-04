@@ -4242,10 +4242,15 @@ unsafe fn upval_list(vm: *mut c_void) -> bool {
             if n == 0 || n > crate::heap::INLINE_UPVALS_CAP {
                 return false;
             }
-            let c1 = if n >= 2 { slots[1] as u64 } else { 0 };
-            let c2 = if n >= 3 { slots[2] as u64 } else { 0 };
-            vm.lite.loops.upv = c1 | (c2 << 32);
-            vm.lite.loops.upv_tag = (1u64 << 63) | ((n as u64) << 32) | (slots[0] as u64);
+            if n <= 3 {
+                let c1 = if n >= 2 { slots[1] as u64 } else { 0 };
+                let c2 = if n >= 3 { slots[2] as u64 } else { 0 };
+                vm.lite.loops.upv = c1 | (c2 << 32);
+                vm.lite.loops.upv_tag = (1u64 << 63) | ((n as u64) << 32) | (slots[0] as u64);
+            } else {
+                vm.lite.loops.upv = 0;
+                vm.lite.loops.upv_tag = (1u64 << 61) | (n as u64);
+            }
             true
         }
         HeapObj::Closure {
@@ -4297,6 +4302,12 @@ unsafe fn upval(cx: Cx, idx: u32) -> Option<(u32, Value)> {
             return None;
         }
         return Some((u32::MAX, vm.closure_upvalue_val(t.closure, idx as u16)));
+    } else if tag & (1u64 << 61) != 0 {
+        let n = (tag & 0xFFFF_FFFF) as u32;
+        if idx >= n {
+            return None;
+        }
+        vm.closure_upvalue(t.closure, idx as u16)
     } else {
         if idx as u64 >= tag {
             return None;

@@ -219,8 +219,8 @@ pub(crate) fn emit_load_upval_cell(
                 dynasm!(ops ; mov Rq(dst_reg), Rq(upvals_reg));
             }
             dynasm!(ops
-                ; shl Rq(dst_reg), 2
-                ; shr Rq(dst_reg), 34
+                ; shl Rq(dst_reg), 3
+                ; shr Rq(dst_reg), 35
             );
             return;
         }
@@ -263,6 +263,17 @@ pub(crate) fn emit_load_upval_cell(
             ; =>heap_fb
             ; mov Rd(dst_reg), DWORD [Rq(upvals_reg) + (idx as i32) * 4]
             ; =>done
+        );
+        return;
+    } else if n_upvals <= crate::heap::INLINE_UPVALS_CAP && crate::heap::inline_upvals_wide_enabled() {
+        let cl = crate::heap::closure_layout().expect("closure_layout verified on x86_64");
+        let slot_off = cl.inline_slots_off + (idx as i32) * 4;
+        let objs_off = crate::vm::host_api::JIT_OBJS_RAW_OFFSET as i32;
+        dynasm!(ops
+            ; mov Rd(dst_reg), Rd(upvals_reg)
+            ; shl Rq(dst_reg), 6
+            ; add Rq(dst_reg), [rdi + objs_off]
+            ; mov Rd(dst_reg), DWORD [Rq(dst_reg) + slot_off]
         );
         return;
     }
@@ -595,7 +606,15 @@ pub(crate) fn emit_ready_make_closure(
                     );
                 }
             }
-            _ => unreachable!("PlainClosurePlan enforces n <= READY_CLOSURE_UPVALS (2)"),
+            4..=crate::heap::INLINE_UPVALS_CAP => {
+                dynasm!(ops
+                    ; mov r8, QWORD crate::heap::UPVAL_MIRROR_INLINE_IDX_BIT as i64
+                    ; or r8, rax
+                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                    ; mov [rcx + rax * 8], r8
+                );
+            }
+            _ => unreachable!("PlainClosurePlan enforces n <= READY_CLOSURE_UPVALS"),
         }
     }
     dynasm!(ops

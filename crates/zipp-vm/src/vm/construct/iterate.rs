@@ -2520,6 +2520,25 @@ impl<'p> Vm<'p> {
             }
             return Ok(out);
         }
+        if crate::vm::spread_arr_pool_enabled() {
+            let dense_len = match self.heap.get(arr_idx) {
+                HeapObj::Array(items) if !Value::any_hole(items) => Some(items.len()),
+                HeapObj::Array(_) => None,
+                _ => return Ok(Vec::new()),
+            };
+            if let Some(len) = dense_len {
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if len <= crate::heap::ARR_POOL_MAX_CAP {
+                    let mut out = self.heap.take_arr_buf(len);
+                    if let HeapObj::Array(items) = self.heap.get(arr_idx) {
+                        out.extend_from_slice(items);
+                    }
+                    return Ok(out);
+                }
+            }
+        }
         let items = match self.heap.get(arr_idx) {
             HeapObj::Array(items) => items.clone(),
             _ => return Ok(Vec::new()),

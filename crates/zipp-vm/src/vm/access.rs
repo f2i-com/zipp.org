@@ -1393,6 +1393,24 @@ impl<'p> Vm<'p> {
             HeapObj::Func(fid) | HeapObj::Closure { func: fid, .. } => *fid,
             _ => return None,
         };
+        self.set_fn_prop_plain_fast_fid(oi, fid, key, val)
+    }
+
+    /// Mirror-guarded variant of [`Self::set_fn_prop_plain_fast`] for callers
+    /// that already verified `hot_mirror[oi].fid < FID_MIRROR_FUNC_MAX`: avoids
+    /// touching cold 64B `Heap::objs[oi]` both on entry and on version bump.
+    #[inline]
+    pub(crate) fn set_fn_prop_plain_fast_fid(
+        &mut self,
+        oi: u32,
+        fid: u32,
+        key: &str,
+        val: Value,
+    ) -> Option<(u64, u32, u32)> {
+        debug_assert!(
+            matches!(self.heap.get(oi), HeapObj::Func(f) if *f == fid)
+                || matches!(self.heap.get(oi), HeapObj::Closure { func, .. } if *func == fid)
+        );
         let fp_info = self.func(fid as usize);
         if fp_info.is_async
             || fp_info.is_generator
@@ -1431,7 +1449,16 @@ impl<'p> Vm<'p> {
                 "bind" => self.fn_props_has_bind = 1,
                 _ => {}
             }
-            self.heap.bump_version(oi);
+            if crate::vm::mega_set_fn_guard_enabled() {
+                #[cfg(feature = "jit")]
+                {
+                    debug_assert_eq!(self.heap.hot_mirror_of(oi).shape, crate::shape::DICT);
+                    debug_assert_eq!(self.heap.hot_mirror_of(oi).vals, 0);
+                }
+                self.heap.version_step(oi);
+            } else {
+                self.heap.bump_version(oi);
+            }
             return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
         }
         #[cfg(not(feature = "safe-sandbox"))]
@@ -1491,7 +1518,16 @@ impl<'p> Vm<'p> {
             "bind" => self.fn_props_has_bind = 1,
             _ => {}
         }
-        self.heap.bump_version(oi);
+        if crate::vm::mega_set_fn_guard_enabled() {
+            #[cfg(feature = "jit")]
+            {
+                debug_assert_eq!(self.heap.hot_mirror_of(oi).shape, crate::shape::DICT);
+                debug_assert_eq!(self.heap.hot_mirror_of(oi).vals, 0);
+            }
+            self.heap.version_step(oi);
+        } else {
+            self.heap.bump_version(oi);
+        }
         Some((vals_ptr, 0, self.heap.version_of(oi)))
     }
 

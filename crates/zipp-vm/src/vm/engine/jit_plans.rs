@@ -2398,7 +2398,12 @@ impl<'p> Vm<'p> {
                             _ => false,
                         })
                 } else {
-                    cp.upvalues.len() <= crate::heap::READY_CLOSURE_UPVALS
+                    let max_cells = if crate::heap::inline_upvals_wide_enabled() {
+                        crate::heap::READY_CLOSURE_UPVALS
+                    } else {
+                        3
+                    };
+                    cp.upvalues.len() <= max_cells
                         && cp.upvalues.iter().all(|src| match *src {
                             crate::bytecode::UpvalSource::ParentLocal(r) => r < caller_reg_count,
                             crate::bytecode::UpvalSource::ParentUpval(u) => {
