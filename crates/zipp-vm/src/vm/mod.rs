@@ -5240,6 +5240,22 @@ impl Thrown {
         Self(message.to_owned())
     }
 
+    /// A compile error, thrown from code that compiles at run time. Most of
+    /// the compiler's errors are bare text and are SyntaxErrors; the ones
+    /// that name their kind (an invalid regular expression, a reserved word
+    /// in strict code, `import.meta` outside a module, nesting past the
+    /// limit as a RangeError) are thrown as that. Prefixing those again made
+    /// `eval("/(/")` throw a SyntaxError whose message began "SyntaxError: ".
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn from_compile_error(e: String) -> Self {
+        if e.starts_with("SyntaxError: ") || e.starts_with("RangeError: ") {
+            Self(e)
+        } else {
+            Self(format!("SyntaxError: {e}"))
+        }
+    }
+
     /// Out-of-line 2-piece error builder avoiding inline `core::fmt::Arguments`
     /// setup in hot interpreter and builtin match arms.
     #[cold]

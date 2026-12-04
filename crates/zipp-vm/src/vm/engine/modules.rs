@@ -908,7 +908,7 @@ impl<'p> Vm<'p> {
                     "TypeError: top-level await is not supported in imported modules yet",
                 ));
             }
-            Err(e) => return Err(Thrown(format!("SyntaxError: {e}"))),
+            Err(e) => return Err(Thrown::from_compile_error(e)),
         };
         // Charged now rather than when the module is prepared: its imports
         // install their own programs before that, and the budget this one

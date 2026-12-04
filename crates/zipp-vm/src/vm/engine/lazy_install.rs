@@ -74,8 +74,7 @@ impl<'p> Vm<'p> {
         let footprint = crate::heap::footprint_bytes();
         let result = match session.compile(fid, self.funcs.len() as u32) {
             Ok(body) => self.lazy_place(&session, fid, body),
-            Err(e) if e.starts_with("SyntaxError") || e.starts_with("RangeError") => Err(Thrown(e)),
-            Err(e) => Err(Thrown(format!("SyntaxError: {e}"))),
+            Err(e) => Err(Thrown::from_compile_error(e)),
         };
         self.lazy = Some(session);
         // What the compile kept is code, not objects (`Heap::discount_footprint`).

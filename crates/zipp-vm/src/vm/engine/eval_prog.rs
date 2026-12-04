@@ -928,7 +928,7 @@ impl<'p> Vm<'p> {
         // Within what this VM has left for object-literal plans, so the
         // script's literals are made in one step (`PlanBudget`).
         let prog = crate::compile::compile_installed_script(&ast, code, completion, self.static_key_plan_budget())
-            .map_err(|e| Thrown(format!("SyntaxError: {e}")))?;
+            .map_err(Thrown::from_compile_error)?;
         // Dev aid (same flag as the main-program dump in lib.rs).
         // Browser WASM has no process environment or stderr bytecode dump.
         // Asked once: this runs for every script an embedder or the Node

@@ -3805,7 +3805,7 @@ impl<'p> Vm<'p> {
             outer_lexicals,
         ) {
             Ok(p) => p,
-            Err(e) => return Err(Thrown(format!("SyntaxError: {e}"))),
+            Err(e) => return Err(Thrown::from_compile_error(e)),
         };
         if let Some(key) = fn_ctor_key {
             let (_, base_func) = self.prepare_eval_program(

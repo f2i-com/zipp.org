@@ -124,13 +124,8 @@ impl<'p> Vm<'p> {
         // (invalid-parameter-list.js). Lexer-level messages carry no
         // "SyntaxError:" prefix — add it so the error classifies correctly.
         // (A RangeError — the nesting budget — keeps its own kind.)
-        let as_syntax_error = |e: crate::parse::parser::SyntaxError| {
-            Thrown(if e.msg.starts_with("SyntaxError") || e.msg.starts_with("RangeError") {
-                e.msg
-            } else {
-                format!("SyntaxError: {}", e.msg)
-            })
-        };
+        let as_syntax_error =
+            |e: crate::parse::parser::SyntaxError| Thrown::from_compile_error(e.msg);
         crate::parse::stmt::parse_standalone_params(&params).map_err(as_syntax_error)?;
         // The BODY is not parsed on its own (step 18): `do_eval` requires the
         // assembled source to be exactly the one bare function expression, so
