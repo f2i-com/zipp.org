@@ -3464,6 +3464,82 @@ impl Em<'_> {
                                 }
                                 return;
                             }
+                            if let Some(m @ (MethodIntr::Push | MethodIntr::Pop)) = intr {
+                                let heap = f.heap.expect("Tier O bodies have their helpers");
+                                let is_push = matches!(m, MethodIntr::Push);
+                                let a0_opt = if is_push && argc == 1 { args_v[0] } else { None };
+                                let (want_bits, slot_ptr) = if heap.arr_proto_ver != u32::MAX {
+                                    let want = if is_push {
+                                        heap.push_intrinsic_bits
+                                    } else {
+                                        heap.pop_intrinsic_bits
+                                    };
+                                    let slot = super::super::emit_misc::arr_proto_fast_index(
+                                        if is_push { "push" } else { "pop" },
+                                    )
+                                    .map(|k| heap.arr_proto_slot_ptrs[k])
+                                    .unwrap_or(0);
+                                    (want, slot)
+                                } else {
+                                    (0, 0)
+                                };
+                                if self.rep(obj_v) != Rep::Tagged
+                                    || want_bits == 0
+                                    || slot_ptr == 0
+                                    || (is_push && a0_opt.is_none())
+                                {
+                                    dynasm!(self.ops ; jmp => d3_deopt);
+                                } else {
+                                    use crate::vm::host_api::{
+                                        JIT_ARR_PROTO_IDX_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+                                    };
+                                    let d3_transient = self.d3_deopt_transient.unwrap_or(d3_deopt);
+                                    dynasm!(self.ops
+                                        ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
+                                        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                                        ; cmp DWORD [r10 + rax * 4], heap.arr_proto_ver as i32
+                                        ; jne => d3_deopt
+                                        ; mov r10, QWORD slot_ptr as i64
+                                        ; mov r11, QWORD want_bits as i64
+                                        ; cmp [r10], r11
+                                        ; jne => d3_deopt
+                                    );
+                                    self.save_vol();
+                                    if let Some(a0) = a0_opt.filter(|&u| self.rep(u) == Rep::F64) {
+                                        self.emit_d3_load_arg_non_f64(Some(obj_v), RDX);
+                                        dynasm!(self.ops ; mov [rsp + 0], rdx);
+                                        let xa = self.xmm(a0, X1);
+                                        self.box_f64(xa, 8);
+                                        dynasm!(self.ops ; mov rdx, [rsp + 0]);
+                                    } else {
+                                        self.emit_d3_load_arg_non_f64(Some(obj_v), RDX);
+                                        if is_push {
+                                            self.emit_d3_load_arg_non_f64(a0_opt, 8);
+                                        }
+                                    }
+                                    let stub = if is_push {
+                                        self.shared.arr_push
+                                    } else {
+                                        self.shared.arr_pop
+                                    };
+                                    dynasm!(self.ops
+                                        ; mov rax, QWORD stub as i64
+                                        ; call rax
+                                    );
+                                    self.restore_vol();
+                                    dynasm!(self.ops
+                                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                        ; cmp rax, r10
+                                        ; je => d3_transient
+                                    );
+                                    if i.rep != Rep::Void {
+                                        let (d, st) = self.dst_gpr(v);
+                                        dynasm!(self.ops ; mov Rq(d), rax);
+                                        self.done_gpr(d, st);
+                                    }
+                                }
+                                return;
+                            }
                             let method_done = self.ops.new_dynamic_label();
                             if let Some(
                                 m @ (MethodIntr::Get
@@ -14930,6 +15006,25 @@ fn d3_is_mut_op(f: &Func, op: &Op) -> bool {
             | Op::StoreSlotOrSlow { .. }
             | Op::SetIndex { .. }
     ) || (!f.upval_vals && matches!(op, Op::UpvalSet(..)))
+        || (super::opt_d3_push_pop_enabled()
+            && matches!(
+                op,
+                Op::CallOut {
+                    argc: 1,
+                    lane: CallLane::Method {
+                        intr: Some(MethodIntr::Push),
+                        ..
+                    },
+                    ..
+                } | Op::CallOut {
+                    argc: 0,
+                    lane: CallLane::Method {
+                        intr: Some(MethodIntr::Pop),
+                        ..
+                    },
+                    ..
+                }
+            ))
 }
 
 pub(super) fn d3_op_never_deopts_pub(op: &Op) -> bool {

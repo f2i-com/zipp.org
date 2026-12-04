@@ -1447,8 +1447,9 @@ impl<'p> Vm<'p> {
                         && plan.keys()[0].as_str() == key
                     {
                         // SAFETY: VM's shape plans outlive any access to `fn_props`.
-                        planned_map =
-                            Some(unsafe { ObjMap::side_table_single_planned(val, plan, borrow) });
+                        planned_map = Some(unsafe {
+                            self.heap.alloc_side_table_single_planned(val, plan, borrow)
+                        });
                     }
                 }
             }
@@ -1465,7 +1466,7 @@ impl<'p> Vm<'p> {
                         if plan.len() == 1 && !plan.has_element_key() {
                             self.init_prop_cache[slot] = (crate::shape::EMPTY, after);
                             // SAFETY: VM's shape plans outlive any access to `fn_props`.
-                            unsafe { ObjMap::side_table_single_planned(val, &plan, borrow) }
+                            unsafe { self.heap.alloc_side_table_single_planned(val, &plan, borrow) }
                         } else {
                             ObjMap::side_table_single(key.to_string(), val)
                         }
@@ -1481,6 +1482,7 @@ impl<'p> Vm<'p> {
         let map = ObjMap::side_table_single(key.to_string(), val);
         let vals_ptr = map.vals_ptr_raw() as u64;
         self.heap.clear_leaf(oi);
+        self.heap.mark_has_side_props(oi);
         self.fn_props.insert_fresh(oi, map);
         self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
         match key {
@@ -1518,6 +1520,10 @@ impl<'p> Vm<'p> {
             return FnPropFastRead::Slow;
         }
         if let Some(m) = self.fn_props.get(&oi) {
+            debug_assert!(
+                (self.heap.version_of(oi) & crate::heap::VERSION_FN_PROPS) != 0,
+                "fn_props entry missing VERSION_FN_PROPS bit on slot {oi}"
+            );
             if let Some(pos) = m.pos(key) {
                 let a = m.attr_at(pos);
                 if !a.accessor {
@@ -1562,6 +1568,40 @@ impl<'p> Vm<'p> {
             }
         }
         FnPropFastRead::Slow
+    }
+
+    /// True when every dynamic function sub-prototype (`AsyncFunction.prototype`,
+    /// `GeneratorFunction.prototype`, `AsyncGeneratorFunction.prototype`) is on
+    /// its default `%Function.prototype%` link, has no `arr_props`, and lacks `key`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn fn_dynfn_protos_lack_key(&self, key: &str) -> bool {
+        let fp = self.fn_proto;
+        if fp == 0 {
+            return false;
+        }
+        for p in [self.async_fn_proto, self.gen_fn_proto, self.asyncgen_fn_proto] {
+            if p == 0 {
+                continue;
+            }
+            if let Some(link) = self.proto_of.get_copied(p) {
+                if !(link.is_heap() && link.heap_index() == fp) {
+                    return false;
+                }
+            }
+            if !self.arr_props.is_empty() && self.arr_props.has(p) {
+                return false;
+            }
+            let absent = match self.heap.get(p) {
+                HeapObj::Object(m) => {
+                    crate::vm::ic::own_pos_in(&self.own_slot_cache, m, key).is_none()
+                }
+                _ => false,
+            };
+            if !absent {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn set_prop(
@@ -2262,6 +2302,7 @@ impl<'p> Vm<'p> {
                     _ => {}
                 }
                 self.heap.clear_leaf(idx);
+                self.heap.mark_has_side_props(idx);
                 let added = self
                     .fn_props
                     .entry(idx)

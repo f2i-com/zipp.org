@@ -1318,6 +1318,11 @@ impl PlanHandle {
     }
 
     #[inline]
+    pub(crate) fn has_sym_key(&self) -> bool {
+        self.data().has_sym_key
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.data().keys.len()
     }
@@ -1445,6 +1450,11 @@ impl PlanHandle {
     #[inline]
     pub(crate) fn has_element_key(&self) -> bool {
         self.0.has_element_key()
+    }
+
+    #[inline]
+    pub(crate) fn has_sym_key(&self) -> bool {
+        self.0.has_sym_key()
     }
 
     #[inline]

@@ -1803,6 +1803,7 @@ impl<'p> Vm<'p> {
             self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
             if let Some(m) = self.fn_props.remove(&tvi) {
                 self.heap.clear_leaf(oidx);
+                self.heap.mark_has_side_props(oidx);
                 self.fn_props.insert(oidx, m);
                 self.heap.bump_version(tvi);
             }

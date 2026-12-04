@@ -3526,6 +3526,10 @@ pub struct StaticKeyPlanData {
     /// precomputed so the one-step `FinalizeObject` allocation keeps
     /// `ObjMap::has_element_key` exact without rescanning keys per object.
     pub has_element_key: bool,
+    /// Whether any key is an internal symbol property (`"@@..."`) —
+    /// precomputed so object-spread fast paths (`spread_copy_into_empty`,
+    /// `spread_copy`, `direct_spread_snapshot`) stay O(1) on planned maps.
+    pub has_sym_key: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3545,10 +3549,12 @@ impl StaticKeyPlan {
             keys.iter().all(|key| seen.insert(key.as_str()))
         };
         let has_element_key = keys.iter().any(|key| key_names_element(key));
+        let has_sym_key = keys.iter().any(|key| key.starts_with("@@"));
         Self(std::sync::Arc::new(StaticKeyPlanData {
             keys,
             runtime_valid,
             has_element_key,
+            has_sym_key,
         }))
     }
 
@@ -3556,6 +3562,12 @@ impl StaticKeyPlan {
     #[inline]
     pub fn has_element_key(&self) -> bool {
         self.0.has_element_key
+    }
+
+    /// Precomputed "any key is an internal symbol key (`@@...`)" bit.
+    #[inline]
+    pub fn has_sym_key(&self) -> bool {
+        self.0.has_sym_key
     }
 
     #[inline]

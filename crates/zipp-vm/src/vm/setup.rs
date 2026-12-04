@@ -922,6 +922,7 @@ impl<'p> Vm<'p> {
         {
             let nv = self.setup_str("[Symbol.asyncIterator]");
             self.heap.clear_leaf(f.heap_index());
+            self.heap.mark_has_side_props(f.heap_index());
             self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
             self.fn_props
                 .entry(f.heap_index())

@@ -294,7 +294,15 @@ impl<'p> Vm<'p> {
             .get(&arr_idx)
             .is_some_and(|m| m.is_empty() && m.extensible && !m.sealed && !m.frozen);
         if empty && !self.array_js_len.contains_key(&arr_idx) {
-            self.arr_props.remove(&arr_idx);
+            if let Some(old) = self.arr_props.remove(&arr_idx) {
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    let mut old = old;
+                    old.strip_slab();
+                }
+                #[cfg(feature = "safe-sandbox")]
+                drop(old);
+            }
         }
     }
 

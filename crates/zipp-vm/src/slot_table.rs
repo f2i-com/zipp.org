@@ -399,7 +399,15 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     /// only caller, and this is the half of the win the ablation measured: a walk
     /// of the live entries rather than of a capacity that a burst inflated and
     /// nothing ever shrinks.
-    pub(crate) fn retain<F: FnMut(&u32, &mut V) -> bool>(&mut self, mut f: F) {
+    pub(crate) fn retain<F: FnMut(&u32, &mut V) -> bool>(&mut self, f: F) {
+        self.retain_with_drop(f, drop);
+    }
+
+    pub(crate) fn retain_with_drop<F: FnMut(&u32, &mut V) -> bool, D: FnMut(V)>(
+        &mut self,
+        mut f: F,
+        mut on_drop: D,
+    ) {
         let mut i = 0;
         while i < self.vals.len() {
             if f(&self.keys[i], &mut self.vals[i]) {
@@ -407,7 +415,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
             } else {
                 let k = self.keys[i];
                 self.clear_pos(k);
-                self.unlink(i);
+                on_drop(self.unlink(i));
             }
         }
         self.fresh_keys.clear();
@@ -431,6 +439,16 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     /// `live[k]` is `false` for every slot in `freed` and `ready` and `true`
     /// for every live/old slot.
     pub(crate) fn prune_freed_slices(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
+        self.prune_freed_slices_with_drop(freed, ready, live, drop);
+    }
+
+    pub(crate) fn prune_freed_slices_with_drop<D: FnMut(V)>(
+        &mut self,
+        freed: &[u32],
+        ready: &[u32],
+        live: &[bool],
+        mut on_drop: D,
+    ) {
         if self.vals.is_empty() {
             self.fresh_keys.clear();
             self.fresh_overflow = false;
@@ -445,7 +463,9 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
                 let mut fresh = std::mem::take(&mut self.fresh_keys);
                 for &k in &fresh {
                     if !live[k as usize] {
-                        self.remove(&k);
+                        if let Some(old) = self.remove(&k) {
+                            on_drop(old);
+                        }
                     }
                 }
                 fresh.clear();
@@ -454,13 +474,17 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
             }
         }
         if self.vals.len() <= total_dead {
-            self.retain(|&k, _| live[k as usize]);
+            self.retain_with_drop(|&k, _| live[k as usize], on_drop);
         } else {
             for i in freed {
-                self.remove(i);
+                if let Some(old) = self.remove(i) {
+                    on_drop(old);
+                }
             }
             for i in ready {
-                self.remove(i);
+                if let Some(old) = self.remove(i) {
+                    on_drop(old);
+                }
             }
             self.fresh_keys.clear();
             self.fresh_overflow = false;
@@ -528,9 +552,18 @@ impl PropsTable {
         self.table.get_mut(k)
     }
 
-    pub(crate) fn insert(&mut self, k: u32, v: crate::heap::ObjMap) -> Option<crate::heap::ObjMap> {
+    #[inline]
+    fn drop_side_map(#[allow(unused_mut)] mut m: crate::heap::ObjMap) {
+        #[cfg(not(feature = "safe-sandbox"))]
+        m.strip_slab();
+        drop(m);
+    }
+
+    pub(crate) fn insert(&mut self, k: u32, v: crate::heap::ObjMap) {
         self.note(k);
-        self.table.insert(k, v)
+        if let Some(old) = self.table.insert(k, v) {
+            Self::drop_side_map(old);
+        }
     }
 
     #[inline]
@@ -552,11 +585,13 @@ impl PropsTable {
     /// Keep the entries whose holder `keep` accepts: the collector's prunes,
     /// which only take entries away (and so see the holder, not its map).
     pub(crate) fn retain<F: FnMut(&u32) -> bool>(&mut self, mut keep: F) {
-        self.table.retain(|k, _| keep(k));
+        self.table
+            .retain_with_drop(|k, _| keep(k), Self::drop_side_map);
     }
 
     pub(crate) fn prune_freed_slices(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
-        self.table.prune_freed_slices(freed, ready, live);
+        self.table
+            .prune_freed_slices_with_drop(freed, ready, live, Self::drop_side_map);
     }
 
     /// The holders whose maps may have been written since

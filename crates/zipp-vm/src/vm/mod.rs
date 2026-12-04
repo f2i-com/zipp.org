@@ -144,6 +144,13 @@ env_off_switch! {
     fn coll_lookup_memo_enabled() = "ZIPP_NO_COLL_LOOKUP_MEMO"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_FN_ABSENT_MEMO=1`: bypass the zero-FFI absent `Func`/`Closure`
+    /// property probe in `<stub:mega_prop>` (same-binary A/B).
+    fn fn_absent_memo_enabled() = "ZIPP_NO_FN_ABSENT_MEMO"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys

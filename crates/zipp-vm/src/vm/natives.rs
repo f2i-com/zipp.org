@@ -6512,6 +6512,7 @@ impl<'p> Vm<'p> {
             Value::num(len)
         };
         self.heap.clear_leaf(idx);
+        self.heap.mark_has_side_props(idx);
         self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
         let m = self
             .fn_props

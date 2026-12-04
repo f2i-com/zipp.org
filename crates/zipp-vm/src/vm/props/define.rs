@@ -1024,11 +1024,13 @@ impl<'p> Vm<'p> {
                     };
                     let m = ObjMap::side_table_single_planned_with_attr(stored, attr, plan);
                     self.heap.clear_leaf(idx);
+                    self.heap.mark_has_side_props(idx);
                     self.fn_props.insert(idx, m);
                 } else {
                     let mut m = ObjMap::new_side_table();
                     m.define(key, stored, attr);
                     self.heap.clear_leaf(idx);
+                    self.heap.mark_has_side_props(idx);
                     self.fn_props.insert(idx, m);
                 }
             }

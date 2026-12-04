@@ -13134,7 +13134,37 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
                     }
                 }
             }
-            DictRead::Absent => return Value::UNDEFINED.bits(),
+            DictRead::Absent => {
+                if crate::vm::fn_absent_memo_enabled()
+                    && vm.fn_proto != 0
+                    && vm.realm_global_objs.is_empty()
+                    && vm.fn_dynfn_protos_lack_key(key)
+                {
+                    let mut hops = [0u32; 5];
+                    let mut nhops = 0usize;
+                    for p in [
+                        vm.fn_proto,
+                        vm.obj_proto,
+                        vm.async_fn_proto,
+                        vm.gen_fn_proto,
+                        vm.asyncgen_fn_proto,
+                    ] {
+                        if p != 0 {
+                            hops[nhops] = p;
+                            nhops += 1;
+                        }
+                    }
+                    es5_proto_memo_put(
+                        vm,
+                        vm.fn_proto | 0x8000_0000,
+                        key_id,
+                        &hops[..nhops],
+                        0,
+                        u32::MAX,
+                    );
+                }
+                return Value::UNDEFINED.bits();
+            }
             DictRead::Str => {
                 if let Some(bits) = vm.str_proto_method_memo_bits(key) {
                     return bits;

@@ -13317,13 +13317,15 @@ pub(crate) fn emit_mega_get_prop_stub(
     use crate::vm::host_api::{
         JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROP_MEMO_RAW_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
         JIT_DEFERRED_NS_NONEMPTY_OFFSET, JIT_DICT_PROP_MEMO_RAW_OFFSET,
-        JIT_ES5_PROTO_MEMO_RAW_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF,
-        JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_PROTO_IDX_OFFSET,
+        JIT_ES5_PROTO_MEMO_RAW_OFFSET, JIT_FN_PROTO_IDX_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET,
+        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_PROTO_IDX_OFFSET,
         JIT_OBJ_PROTO_SETUP_VER_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
         JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SHAPE_PROP_MEMO_RAW_OFFSET,
         JIT_VERSIONS_RAW_OFFSET,
     };
     let check_fn_dict = ops.new_dynamic_label();
+    let fn_check_absent = ops.new_dynamic_label();
+    let fn_proto_ok = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
     let dict_special = ops.new_dynamic_label();
     let shape_hit = ops.new_dynamic_label();
@@ -13332,9 +13334,11 @@ pub(crate) fn emit_mega_get_prop_stub(
     let class_prop = ops.new_dynamic_label();
     let class_hit = ops.new_dynamic_label();
     let es5_proto = ops.new_dynamic_label();
+    let es5_proto_probe = ops.new_dynamic_label();
     let ret_undef = ops.new_dynamic_label();
     let ret_deopt = ops.new_dynamic_label();
     let slow = ops.new_dynamic_label();
+    let fn_absent_on = crate::vm::fn_absent_memo_enabled();
     dynasm!(ops
         ; => full_lbl
         ; mov rax, rdx
@@ -13476,6 +13480,7 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; cmp eax, TAG_HEAP_HI as i32
         ; jne => slow
         ; mov r10d, r10d
+        ; => es5_proto_probe
         ; imul eax, r10d, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
         ; xor eax, r11d
@@ -13564,10 +13569,33 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; => check_fn_dict
         ; mov eax, DWORD [r10 + JIT_HOT_FID_OFF as i32]
         ; cmp eax, crate::heap::FID_MIRROR_FUNC_MAX as i32
-        ; jb => dict_body
+        ; jb => fn_check_absent
         ; cmp eax, crate::heap::FID_MIRROR_CTOR as i32
         ; jne => slow
+        ; jmp => dict_body
 
+        ; => fn_check_absent
+    );
+    if fn_absent_on {
+        dynasm!(ops
+            ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; mov eax, edx
+            ; test DWORD [r11 + rax * 4], crate::heap::VERSION_FN_PROPS as i32
+            ; jnz => dict_body
+            ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_REALM_GLOBALS as i8
+            ; jnz => slow
+            ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+            ; jae => fn_proto_ok
+            ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+            ; cmp QWORD [r10 + rax * 8], 0
+            ; jne => slow
+            ; => fn_proto_ok
+            ; mov r10d, DWORD [rdi + JIT_FN_PROTO_IDX_OFFSET as i32]
+            ; or r10d, 0x8000_0000u32 as i32
+            ; jmp => es5_proto_probe
+        );
+    }
+    dynasm!(ops
         ; => dict_body
         ; imul eax, edx, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32

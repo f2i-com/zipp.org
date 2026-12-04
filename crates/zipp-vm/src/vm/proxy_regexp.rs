@@ -4180,6 +4180,11 @@ impl<'p> Vm<'p> {
             } else {
                 m.extensible = old.extensible;
             }
+            #[cfg(not(feature = "safe-sandbox"))]
+            {
+                let mut old = old;
+                old.strip_slab();
+            }
         }
         self.arr_props.insert(idx, m);
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]

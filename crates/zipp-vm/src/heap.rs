@@ -119,6 +119,15 @@ const HASH_TREE_ENTRY_BYTES: usize = 48;
 /// step; the steps keep it until the slot's occupant goes.
 pub(crate) const VERSION_GUARD: u32 = 1 << 31;
 
+/// The bit of a callable/exotic slot's version word that marks it as having
+/// (or having had) an entry in `Vm::fn_props` or `Vm::arr_props`. Preserved
+/// across `version_step` and cleared on `version_retire` (including direct
+/// `ready_closures` recycling), letting `<stub:mega_prop>` prove absent
+/// properties on plain `Func`/`Closure` receivers without touching `fn_props`.
+pub(crate) const VERSION_FN_PROPS: u32 = 1 << 30;
+
+const VERSION_FLAGS_MASK: u32 = VERSION_GUARD | VERSION_FN_PROPS;
+
 /// Whether this build has the stamped chain entries that read
 /// `Heap::chain_epoch` (`vm::ic::SiteIc`). Without them no object is ever
 /// marked and the version steps carry no epoch test: `chain_epoch` never
@@ -1945,6 +1954,27 @@ impl PropKeys {
         }
     }
 
+    #[inline]
+    fn has_sym_key(&self) -> bool {
+        match self {
+            Self::Planned { all, visible_len } if plan_sym_cache_enabled() => {
+                if !all.has_sym_key() {
+                    false
+                } else if *visible_len >= all.len() {
+                    true
+                } else {
+                    all.keys()[..*visible_len]
+                        .iter()
+                        .any(|k| k.starts_with("@@"))
+                }
+            }
+            Self::Planned { all, visible_len } => all.keys()[..*visible_len]
+                .iter()
+                .any(|k| k.starts_with("@@")),
+            Self::Owned(keys) => keys.iter().any(|k| k.starts_with("@@")),
+        }
+    }
+
     fn planned(plan: StaticKeyPlan) -> Self {
         Self::Planned {
             all: PlanHandle::owned(plan),
@@ -3311,6 +3341,27 @@ env_off_switch! {
     fn nursery_live_scale_enabled() = "ZIPP_NO_NURSERY_LIVE_SCALE"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_READY_REFILL_SKIP_CLEAR=1`: keep the redundant mirror prefetches
+    /// and clears in `ready_closures_refill` (same-binary A/B).
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+    fn ready_refill_skip_clear_enabled() = "ZIPP_NO_READY_REFILL_SKIP_CLEAR"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_FN_PROP_SLAB=1`: allocate single-property `fn_props` side tables
+    /// with `ValStore::Vec` instead of `val_slab[0]` (same-binary A/B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn fn_prop_slab_enabled() = "ZIPP_NO_FN_PROP_SLAB"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_PLAN_SYM_CACHE=1`: rescan planned keys for `@@` symbol keys in
+    /// object spread fast paths instead of using `StaticKeyPlanData::has_sym_key`
+    /// (same-binary A/B).
+    fn plan_sym_cache_enabled() = "ZIPP_NO_PLAN_SYM_CACHE"
+}
+
 /// Where compiled code writes in a ready object's map. Enum payloads have no
 /// `offset_of!`, so these are read off a real map once.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -4205,7 +4256,7 @@ impl ObjMap {
     /// the same shape and indexes are that object. `None` otherwise: the
     /// caller copies property by property.
     pub(crate) fn spread_copy(&self) -> Option<ObjMap> {
-        if !matches!(self.attrs, PropAttrs::AllData { .. }) || self.keys.iter().any(|k| k.starts_with("@@")) {
+        if !matches!(self.attrs, PropAttrs::AllData { .. }) || self.keys.has_sym_key() {
             return None;
         }
         let mut m = ObjMap::new();
@@ -4234,7 +4285,7 @@ impl ObjMap {
             || self.has_holes()
             || self.has_element_key
             || self.keys.len() > 32
-            || self.keys.iter().any(|k| k.starts_with("@@"))
+            || self.keys.has_sym_key()
         {
             return DirectSpread::Slow;
         }
@@ -4664,6 +4715,14 @@ impl ObjMap {
         }
         m.has_element_key = has_elem;
         m
+    }
+
+    /// Return any `ValStore::Slab` cell held by this side-table map back to its
+    /// owning `ValSlabClass` before the map is dropped outside `free_slot`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn strip_slab(&mut self) {
+        self.vals.strip_slab();
     }
 
     /// Side table initialized with a single ordinary data property backed by a
@@ -14532,6 +14591,8 @@ impl Heap {
                 }
                 let free_end = self.free.len();
                 let free_start = free_end - n_free;
+                #[cfg(feature = "jit")]
+                let skip_clear = ready_refill_skip_clear_enabled();
                 let mut k = free_end;
                 while k > free_start {
                     k -= 1;
@@ -14544,7 +14605,7 @@ impl Heap {
                             prefetch_line(self.gen.as_ptr().wrapping_add(a));
                         }
                         #[cfg(feature = "jit")]
-                        {
+                        if !skip_clear {
                             prefetch_line(self.hot_mirror.as_ptr().wrapping_add(a));
                             prefetch_line(self.this_mirror.as_ptr().wrapping_add(a));
                             prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(a));
@@ -14553,7 +14614,23 @@ impl Heap {
                     let i = idx as usize;
                     self.reuse_slot_write(idx, HeapObj::READY_CLOSURE);
                     #[cfg(feature = "jit")]
-                    {
+                    if skip_clear {
+                        debug_assert_eq!(
+                            self.hot_mirror[i],
+                            HotMirror::CLEAR,
+                            "free_slot leaves a recycled slot's hot_mirror cleared"
+                        );
+                        debug_assert_eq!(
+                            self.this_mirror[i],
+                            Value::UNDEFINED.bits(),
+                            "free_slot leaves a recycled slot's this_mirror cleared"
+                        );
+                        debug_assert_eq!(
+                            self.upvals_mirror[i],
+                            0,
+                            "free_slot leaves a recycled slot's upvals_mirror cleared"
+                        );
+                    } else {
                         self.hot_mirror[i] = HotMirror::CLEAR;
                         self.this_mirror[i] = Value::UNDEFINED.bits();
                         self.upvals_mirror[i] = 0;
@@ -14600,7 +14677,12 @@ impl Heap {
                 self.reuse_slot_begin();
                 self.reuse_slot_write(idx, HeapObj::READY_CLOSURE);
                 #[cfg(feature = "jit")]
-                {
+                if ready_refill_skip_clear_enabled() {
+                    let i = idx as usize;
+                    debug_assert_eq!(self.hot_mirror[i], HotMirror::CLEAR);
+                    debug_assert_eq!(self.this_mirror[i], Value::UNDEFINED.bits());
+                    debug_assert_eq!(self.upvals_mirror[i], 0);
+                } else {
                     self.hot_mirror[idx as usize] = HotMirror::CLEAR;
                     self.this_mirror[idx as usize] = Value::UNDEFINED.bits();
                     self.upvals_mirror[idx as usize] = 0;
@@ -15518,6 +15600,53 @@ impl Heap {
         Some(self.alloc_array_settled(buf))
     }
 
+    /// Allocate a single-property planned side-table `ObjMap` backed by a 4-slot
+    /// `val_slab[0]` cell (zero `mi_malloc`/`mi_free` on short-lived `fn_props`
+    /// such as `query.shouldTestNextSiblings = ...`).
+    ///
+    /// # Safety
+    /// Same lifetime contract as [`ObjMap::side_table_single_planned`]; callers
+    /// must store the map in a `PropsTable` that strips slab cells on prune/drop.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) unsafe fn alloc_side_table_single_planned(
+        &mut self,
+        val: Value,
+        plan: &StaticKeyPlan,
+        borrow: bool,
+    ) -> ObjMap {
+        if !self.thin_alloc || !fn_prop_slab_enabled() {
+            return unsafe { ObjMap::side_table_single_planned(val, plan, borrow) };
+        }
+        debug_assert!(plan.len() == 1 && !plan.has_element_key());
+        let cap = val_slab_class_cap(0);
+        let owner_addr = std::ptr::from_mut(&mut self.val_slab[0]).expose_provenance();
+        let base = self.val_slab[0].alloc_cell(cap);
+        // SAFETY: `base` is an exclusively owned `cap`-slot cell (`cap == 4 >= 1`).
+        unsafe {
+            *std::ptr::with_exposed_provenance_mut::<Value>(base) = val;
+        }
+        let mut m = ObjMap::new_side_table();
+        m.keys = PropKeys::Planned {
+            all: if borrow {
+                unsafe { PlanHandle::borrowed(plan) }
+            } else {
+                PlanHandle::owned(plan.clone())
+            },
+            visible_len: 1,
+        };
+        m.vals = ValStore::Slab {
+            base,
+            owner_and_len: owner_addr | 1,
+        };
+        if attrs_elide_enabled() {
+            m.attrs = PropAttrs::AllData { len: 1 };
+        } else {
+            m.attrs = PropAttrs::Mixed(vec![PropAttr::data()]);
+        }
+        m
+    }
+
     /// Fast in-place `{ ...src }` copy into an empty plain target object `dst`,
     /// keeping `dst` on `ValStore::Slab` (zero `Vec::to_vec` malloc when `n` fits
     /// a slab class) and preserving `PropKeys::Planned` and shape.
@@ -15534,7 +15663,7 @@ impl Heap {
                     && matches!(sm.attrs, PropAttrs::AllData { .. })
                     && !sm.has_holes()
                     && !sm.has_element_key
-                    && !sm.keys.iter().any(|k| k.starts_with("@@"))
+                    && !sm.keys.has_sym_key()
                     && tm.is_empty()
                     && tm.extensible
                     && tm.class.is_none()
@@ -20874,31 +21003,43 @@ impl Heap {
             self.hot.str_proto_flags = 0;
         }
         let v = self.versions[idx as usize].get();
-        self.versions[idx as usize].set(v.wrapping_add(1));
+        let next = (v.wrapping_add(1) & !VERSION_FLAGS_MASK) | (v & VERSION_FLAGS_MASK);
+        self.versions[idx as usize].set(next);
         if CHAIN_STAMPS && v & VERSION_GUARD != 0 {
             self.chain_epoch_step();
         }
     }
 
+    /// Mark slot `idx` as carrying (or having carried) an entry in `Vm::fn_props`
+    /// or `Vm::arr_props`. Preserved across `version_step` and cleared on
+    /// `version_retire`.
+    #[inline(always)]
+    pub(crate) fn mark_has_side_props(&mut self, idx: u32) {
+        let v = self.versions[idx as usize].get();
+        self.versions[idx as usize].set(v | VERSION_FN_PROPS);
+    }
+
     /// One step of slot `idx`'s version when its occupant goes (freed or
-    /// replaced): the next occupant starts unguarded.
+    /// replaced): the next occupant starts unguarded and with no side-props bit.
     #[inline(always)]
     fn version_retire(&mut self, idx: u32) {
         let v = self.versions[idx as usize].get();
-        if CHAIN_STAMPS && v & VERSION_GUARD != 0 {
+        if v & VERSION_FLAGS_MASK != 0 {
             self.version_retire_guarded(idx, v);
         } else {
-            self.versions[idx as usize].set(v.wrapping_add(1));
+            self.versions[idx as usize].set(v.wrapping_add(1) & !VERSION_FLAGS_MASK);
         }
     }
 
-    /// [`Self::version_retire`] of a guarded chain member, out of line: one
-    /// in thousands of the objects a sweep frees is one.
+    /// [`Self::version_retire`] of a guarded chain member or side-props slot,
+    /// out of line: only a small fraction of reclaimed slots carry either bit.
     #[cold]
     #[inline(never)]
     fn version_retire_guarded(&mut self, idx: u32, v: u32) {
-        self.versions[idx as usize].set(v.wrapping_add(1) & !VERSION_GUARD);
-        self.chain_epoch_step();
+        self.versions[idx as usize].set(v.wrapping_add(1) & !VERSION_FLAGS_MASK);
+        if CHAIN_STAMPS && v & VERSION_GUARD != 0 {
+            self.chain_epoch_step();
+        }
     }
 
     /// One step of the version of a free slot an allocation is taking. The
@@ -20908,8 +21049,11 @@ impl Heap {
     #[inline(always)]
     fn version_reuse(&mut self, idx: u32) {
         let v = self.versions[idx as usize].get();
-        debug_assert!(!CHAIN_STAMPS || v & VERSION_GUARD == 0, "a free slot carries a chain mark");
-        self.versions[idx as usize].set(v.wrapping_add(1));
+        debug_assert!(
+            v & VERSION_FLAGS_MASK == 0,
+            "a free slot carries a chain or side-props mark"
+        );
+        self.versions[idx as usize].set(v.wrapping_add(1) & !VERSION_FLAGS_MASK);
     }
 
     #[inline]

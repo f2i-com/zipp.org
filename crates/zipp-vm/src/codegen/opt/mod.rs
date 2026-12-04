@@ -366,6 +366,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_D3_PUSH_POP=1`: disable CommitTailMut D3 admission of
+    /// `Array.prototype.push(x)` (1-arg) and `Array.prototype.pop()` (0-arg)
+    /// (same-binary A/B).
+    fn opt_d3_push_pop_enabled() = "ZIPP_NO_D3_PUSH_POP"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"
