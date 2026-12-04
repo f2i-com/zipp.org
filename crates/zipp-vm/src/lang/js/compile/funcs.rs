@@ -2136,9 +2136,14 @@ impl<'a> FnCompiler<'a> {
             let ups = self.upvalues.borrow();
             ups.is_empty() || ups[0].1.is_val()
         };
+        let max_val_upvals = if crate::heap::val_upvals_5_enabled() {
+            crate::heap::INLINE_VAL_UPVALS_CAP
+        } else {
+            3
+        };
         if cell_count == 0
             && total >= 1
-            && total <= crate::heap::INLINE_VAL_UPVALS_CAP
+            && total <= max_val_upvals
             && parent_can_forward_val
             && self.with_stack.is_empty()
             && self.inherited_with_shadows.is_empty()

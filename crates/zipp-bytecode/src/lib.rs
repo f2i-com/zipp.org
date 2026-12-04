@@ -15,4 +15,4 @@ pub mod value;
 pub const STRING_CONST_BIT: u32 = 0x8000_0000;
 
 /// Maximum inline value upvalues stored directly in `Upvals::Vals` without a `Cell`.
-pub const INLINE_VAL_UPVALS_CAP: usize = 3;
+pub const INLINE_VAL_UPVALS_CAP: usize = 5;

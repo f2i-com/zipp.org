@@ -182,11 +182,17 @@ pub(crate) const INLINE_UPVALS_CAP: usize = 3;
 /// Maximum number of direct immutable `Value` captures stored inline inside
 /// `HeapObj::Closure` (`Upvals::Vals`) with zero `HeapObj::Cell` allocation
 /// and zero `Vec` allocation while keeping `size_of::<HeapObj>() == 64`.
-pub(crate) const INLINE_VAL_UPVALS_CAP: usize = 3;
+pub(crate) const INLINE_VAL_UPVALS_CAP: usize = zipp_bytecode::INLINE_VAL_UPVALS_CAP;
+
+env_off_switch! {
+    /// `ZIPP_NO_VAL_UPVALS_5=1`: cap direct-value closure captures (`Upvals::Vals`)
+    /// at the legacy 3-slot limit instead of 5 (same-binary A/B).
+    fn val_upvals_5_enabled() = "ZIPP_NO_VAL_UPVALS_5"
+}
 
 /// Inline-first upvalue storage for `HeapObj::Closure`:
 /// - `Inline`: `0..=3` mutable cell indices inline (zero heap alloc, zero-load `UpvalGet`)
-/// - `Vals`: `1..=3` direct immutable `Value`s inline (zero Cell alloc, zero `Vec` alloc)
+/// - `Vals`: `1..=5` direct immutable `Value`s inline (zero Cell alloc, zero `Vec` alloc)
 /// - `Heap`: `>= 4` mutable cell indices (or 3 cells with index `>= 2^20`) in a pooled `Vec<u32>`
 ///
 /// Every `FuncProto` is statically either all-`Vals` (`upvalues_are_vals()`) or
@@ -205,7 +211,8 @@ pub(crate) enum Upvals {
     Heap(Vec<u32>) = 2,
 }
 
-const _: () = assert!(std::mem::size_of::<Upvals>() == 32);
+const _: () = assert!(std::mem::size_of::<Upvals>() == 48);
+const _: () = assert!(std::mem::size_of::<HeapObj>() == 64);
 
 impl Upvals {
     /// True iff cell slice `s` fits in `Upvals::Inline` AND its `upvals_mirror`
@@ -3042,7 +3049,13 @@ pub(crate) fn closure_layout() -> Option<ClosureLayout> {
 
         let obj_vals = HeapObj::Closure {
             func: 0x1234_5678,
-            upvalues: Upvals::from_vals(&[Value::int(11), Value::int(22), Value::int(33)]),
+            upvalues: Upvals::from_vals(&[
+                Value::int(11),
+                Value::int(22),
+                Value::int(33),
+                Value::int(44),
+                Value::int(55),
+            ]),
             this_val: Value::UNDEFINED,
         };
         let base_v = std::ptr::from_ref(&obj_vals).cast::<u8>().expose_provenance();
@@ -3101,11 +3114,13 @@ pub(crate) fn closure_layout() -> Option<ClosureLayout> {
             *(p.offset(func_off as isize).cast::<u32>()) = 77;
             *(p.offset(this_off as isize).cast::<u64>()) = Value::int(5).bits();
             *(p.offset(upvals_tag_off as isize)) = vals_tag;
-            *(p.offset(vals_len_off as isize)) = 3;
+            *(p.offset(vals_len_off as isize)) = 5;
             let vp = p.offset(vals_off as isize).cast::<u64>();
             vp.write(Value::int(10).bits());
             vp.add(1).write(Value::int(20).bits());
             vp.add(2).write(Value::int(30).bits());
+            vp.add(3).write(Value::int(40).bits());
+            vp.add(4).write(Value::int(50).bits());
         }
         let HeapObj::Closure {
             func,
@@ -3117,7 +3132,16 @@ pub(crate) fn closure_layout() -> Option<ClosureLayout> {
         };
         if *func != 77
             || *this_val != Value::int(5)
-            || upvalues.as_vals() != Some(&[Value::int(10), Value::int(20), Value::int(30)][..])
+            || upvalues.as_vals()
+                != Some(
+                    &[
+                        Value::int(10),
+                        Value::int(20),
+                        Value::int(30),
+                        Value::int(40),
+                        Value::int(50),
+                    ][..],
+                )
         {
             return None;
         }
@@ -3272,6 +3296,19 @@ env_off_switch! {
     /// same-binary A/B).
     #[cfg(not(feature = "safe-sandbox"))]
     fn ready_objects_enabled() = "ZIPP_NO_READY_OBJECTS"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_READY_BATCH_FAST=1`: disable batched prefetched ready-pool refills
+    /// and cap-8 `arr_pool` reuse in `ready_arrays_refill` (same-binary A/B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn ready_batch_fast_enabled() = "ZIPP_NO_READY_BATCH_FAST"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_NURSERY_LIVE_SCALE=1`: keep the legacy 16k nursery floor regardless
+    /// of post-sweep live heap size (same-binary A/B).
+    fn nursery_live_scale_enabled() = "ZIPP_NO_NURSERY_LIVE_SCALE"
 }
 
 /// Where compiled code writes in a ready object's map. Enum payloads have no
@@ -14463,7 +14500,6 @@ impl Heap {
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
-    #[cold]
     #[inline(never)]
     fn ready_closures_refill(&mut self) -> bool {
         if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
@@ -14484,9 +14520,69 @@ impl Heap {
         let mut buf = std::mem::take(&mut rc.buf);
         buf.clear();
         buf.reserve(want);
-        for _ in 0..want {
-            let idx = self.alloc_ready_closure_slot();
-            buf.push(idx);
+        if self.thin_alloc && ready_batch_fast_enabled() {
+            let n_free = want.min(self.free.len());
+            if n_free > 0 {
+                if footprint_bytes() >= self.footprint_gc_at {
+                    self.note_footprint_growth();
+                }
+                let nursery = self.nursery;
+                if nursery {
+                    self.young.reserve(n_free);
+                }
+                let free_end = self.free.len();
+                let free_start = free_end - n_free;
+                let mut k = free_end;
+                while k > free_start {
+                    k -= 1;
+                    let idx = self.free[k];
+                    if k >= free_start + 8 {
+                        let a = self.free[k - 8] as usize;
+                        prefetch_line(self.objs.as_ptr().wrapping_add(a));
+                        prefetch_line(self.versions.as_ptr().wrapping_add(a));
+                        if nursery {
+                            prefetch_line(self.gen.as_ptr().wrapping_add(a));
+                        }
+                        #[cfg(feature = "jit")]
+                        {
+                            prefetch_line(self.hot_mirror.as_ptr().wrapping_add(a));
+                            prefetch_line(self.this_mirror.as_ptr().wrapping_add(a));
+                            prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(a));
+                        }
+                    }
+                    let i = idx as usize;
+                    self.reuse_slot_write(idx, HeapObj::READY_CLOSURE);
+                    #[cfg(feature = "jit")]
+                    {
+                        self.hot_mirror[i] = HotMirror::CLEAR;
+                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                        self.upvals_mirror[i] = 0;
+                    }
+                    self.version_reuse(idx);
+                    if nursery {
+                        // SAFETY: `idx` came from `self.free`, so `i < self.gen.len()`.
+                        unsafe {
+                            *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                        }
+                        self.young.push(idx);
+                    }
+                    buf.push(idx);
+                }
+                self.free.truncate(free_start);
+                self.live += n_free;
+                if self.live >= self.gc_threshold {
+                    self.set_gc_requested(true);
+                }
+            }
+            for _ in n_free..want {
+                let idx = self.alloc_ready_closure_slot();
+                buf.push(idx);
+            }
+        } else {
+            for _ in 0..want {
+                let idx = self.alloc_ready_closure_slot();
+                buf.push(idx);
+            }
         }
         self.ready_closures.buf = buf;
         self.ready_closures.open();
@@ -14631,7 +14727,6 @@ impl Heap {
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
-    #[cold]
     #[inline(never)]
     fn ready_arrays_refill(&mut self) -> bool {
         if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
@@ -14652,13 +14747,98 @@ impl Heap {
         let mut buf = std::mem::take(&mut ra.buf);
         buf.clear();
         buf.reserve(want);
-        for _ in 0..want {
-            let idx = self.alloc_ready_array_slot();
-            buf.push(idx);
+        if self.thin_alloc && ready_batch_fast_enabled() {
+            let n_free = want.min(self.free.len());
+            if n_free > 0 {
+                if footprint_bytes() >= self.footprint_gc_at {
+                    self.note_footprint_growth();
+                }
+                let nursery = self.nursery;
+                if nursery {
+                    self.young.reserve(n_free);
+                }
+                let free_end = self.free.len();
+                let free_start = free_end - n_free;
+                let mut k = free_end;
+                while k > free_start {
+                    k -= 1;
+                    let idx = self.free[k];
+                    if k >= free_start + 8 {
+                        let a = self.free[k - 8] as usize;
+                        prefetch_line(self.objs.as_ptr().wrapping_add(a));
+                        prefetch_line(self.versions.as_ptr().wrapping_add(a));
+                        if nursery {
+                            prefetch_line(self.gen.as_ptr().wrapping_add(a));
+                        }
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        prefetch_line(self.arr_mirror.as_ptr().wrapping_add(a));
+                    }
+                    let items = self.take_ready_arr_buf();
+                    let i = idx as usize;
+                    #[cfg(feature = "jit")]
+                    debug_assert_eq!(
+                        self.hot_mirror[i],
+                        HotMirror::CLEAR,
+                        "free_slot leaves a recycled slot's mirror cleared"
+                    );
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    let arr_entry = [items.as_ptr() as u64, 0u64];
+                    self.reuse_slot_write_array(idx, items);
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    {
+                        self.arr_mirror[i] = arr_entry;
+                    }
+                    self.version_reuse(idx);
+                    if nursery {
+                        // SAFETY: `idx` came from `self.free`, so `i < self.gen.len()`.
+                        unsafe {
+                            *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                        }
+                        self.young.push(idx);
+                    }
+                    buf.push(idx);
+                }
+                self.free.truncate(free_start);
+                self.live += n_free;
+                if self.live >= self.gc_threshold {
+                    self.set_gc_requested(true);
+                }
+            }
+            for _ in n_free..want {
+                let idx = self.alloc_ready_array_slot();
+                buf.push(idx);
+            }
+        } else {
+            for _ in 0..want {
+                let idx = self.alloc_ready_array_slot();
+                buf.push(idx);
+            }
         }
         self.ready_arrays.buf = buf;
         self.ready_arrays.open();
         true
+    }
+
+    /// Pop a pooled `Vec<Value>` suitable for [`ReadyArrays`] (`cap` in `4..=8`):
+    /// checks the exact cap-4 bucket first, then falls back to cap-8 (matching
+    /// `sweep_dead_young_slot`'s `READY_ARRAY_CAP..=8` recycle range) before
+    /// allocating a fresh cap-4 buffer.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn take_ready_arr_buf(&mut self) -> Vec<Value> {
+        if let Some(mut v) = self.arr_pool[0].pop() {
+            self.arr_pool_pops[0] += 1;
+            v.clear();
+            return v;
+        }
+        if ready_batch_fast_enabled() {
+            if let Some(mut v) = self.arr_pool[1].pop() {
+                self.arr_pool_pops[1] += 1;
+                v.clear();
+                return v;
+            }
+        }
+        Vec::with_capacity(ARR_POOL_CAPS[0])
     }
 
     /// Allocate a fresh untaken ready array slot backed by a pooled `Vec<Value>`
@@ -14666,7 +14846,7 @@ impl Heap {
     /// settled `arr_mirror[idx] = [ptr, 0]`.
     #[cfg(not(feature = "safe-sandbox"))]
     fn alloc_ready_array_slot(&mut self) -> u32 {
-        let items = self.take_arr_buf(READY_ARRAY_CAP);
+        let items = self.take_ready_arr_buf();
         debug_assert!(items.capacity() >= READY_ARRAY_CAP && items.is_empty());
         self.alloc_array_settled(items)
     }
@@ -15835,7 +16015,6 @@ impl Heap {
     /// every value stored (an audit, an oracle) or a young object would not
     /// be young (a pretenure scope), whose inline stores have no barrier.
     #[cfg(not(feature = "safe-sandbox"))]
-    #[cold]
     #[inline(never)]
     fn ready_refill(&mut self, class: usize) -> bool {
         if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
@@ -15858,16 +16037,136 @@ impl Heap {
         buf.clear();
         buf.reserve(want);
         let empty = empty_key_plan();
-        for _ in 0..want {
-            let idx = self.alloc_ctor_object_new_with_empty(cap, None, empty);
-            let HeapObj::Object(m) = &mut self.objs[idx as usize] else {
-                unreachable!("alloc_ctor_object_new made an object")
-            };
-            buf.push(ReadyObj {
-                map: std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance(),
-                vals: m.vals.as_ptr().expose_provenance(),
-                idx,
-            });
+        if self.thin_alloc && ready_batch_fast_enabled() {
+            let n_free = want.min(self.free.len());
+            if n_free > 0 {
+                if footprint_bytes() >= self.footprint_gc_at {
+                    self.note_footprint_growth();
+                }
+                let nursery = self.nursery;
+                if nursery {
+                    self.young.reserve(n_free);
+                }
+                let owner_addr = std::ptr::from_mut(&mut self.val_slab[class]).expose_provenance();
+                let free_end = self.free.len();
+                let free_start = free_end - n_free;
+                let mut exact_pops = 0usize;
+                let mut k = free_end;
+                while k > free_start {
+                    k -= 1;
+                    let idx = self.free[k];
+                    if k >= free_start + 8 {
+                        let a = self.free[k - 8] as usize;
+                        prefetch_line(self.objs.as_ptr().wrapping_add(a));
+                        prefetch_line(self.versions.as_ptr().wrapping_add(a));
+                        if nursery {
+                            prefetch_line(self.gen.as_ptr().wrapping_add(a));
+                        }
+                        #[cfg(feature = "jit")]
+                        prefetch_line(self.hot_mirror.as_ptr().wrapping_add(a));
+                    }
+                    let plen = self.obj_pool[class].len();
+                    if plen >= 4 {
+                        prefetch_line::<ObjMap>(&*self.obj_pool[class][plen - 4]);
+                    }
+                    let (mut boxed, base) = if let Some(mut b) = self.obj_pool[class].pop() {
+                        exact_pops += 1;
+                        let base = match &b.vals {
+                            ValStore::Slab {
+                                base,
+                                owner_and_len,
+                            } if *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK == owner_addr => *base,
+                            ValStore::Slab { .. } => {
+                                b.vals.strip_slab();
+                                self.val_slab[class].alloc_cell(cap)
+                            }
+                            ValStore::Vec(_) => self.val_slab[class].alloc_cell(cap),
+                        };
+                        b.reset_for_ready(
+                            ValStore::Slab {
+                                base,
+                                owner_and_len: owner_addr,
+                            },
+                            None,
+                            empty,
+                        );
+                        (b, base)
+                    } else {
+                        let (shell, vals) = self.take_shell_and_empty_slab(class as u8);
+                        let base = match vals {
+                            ValStore::Slab { base, .. } => base,
+                            ValStore::Vec(_) => {
+                                unreachable!("take_shell_and_empty_slab returns Slab")
+                            }
+                        };
+                        let b = match shell {
+                            Some(mut b) => {
+                                b.reset_for_ready(vals, None, empty);
+                                b
+                            }
+                            None => Box::new(ObjMap::new_ready(vals, None, empty)),
+                        };
+                        (b, base)
+                    };
+                    let map_ptr = std::ptr::from_mut::<ObjMap>(&mut *boxed).expose_provenance();
+                    let i = idx as usize;
+                    self.reuse_slot_write(idx, HeapObj::Object(boxed));
+                    #[cfg(feature = "jit")]
+                    {
+                        self.hot_mirror[i] = HotMirror {
+                            shape: crate::shape::EMPTY,
+                            fid: FID_MIRROR_NONE,
+                            vals: base as u64,
+                        };
+                    }
+                    self.version_reuse(idx);
+                    if nursery {
+                        // SAFETY: `idx` came from `self.free`, so `i < self.gen.len()`.
+                        unsafe {
+                            *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
+                        }
+                        self.young.push(idx);
+                    }
+                    buf.push(ReadyObj {
+                        map: map_ptr,
+                        vals: base,
+                        idx,
+                    });
+                }
+                self.free.truncate(free_start);
+                if exact_pops != 0 {
+                    self.obj_pool_pops[class] += exact_pops;
+                    self.obj_pool_pops_major[class] =
+                        self.obj_pool_pops_major[class].saturating_add(exact_pops);
+                }
+                self.live += n_free;
+                if self.live >= self.gc_threshold {
+                    self.set_gc_requested(true);
+                }
+            }
+            for _ in n_free..want {
+                let idx = self.alloc_ctor_object_new_with_empty(cap, None, empty);
+                let HeapObj::Object(m) = &mut self.objs[idx as usize] else {
+                    unreachable!("alloc_ctor_object_new made an object")
+                };
+                buf.push(ReadyObj {
+                    map: std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance(),
+                    vals: m.vals.as_ptr().expose_provenance(),
+                    idx,
+                });
+            }
+        } else {
+            for _ in 0..want {
+                let idx = self.alloc_ctor_object_new_with_empty(cap, None, empty);
+                let HeapObj::Object(m) = &mut self.objs[idx as usize] else {
+                    unreachable!("alloc_ctor_object_new made an object")
+                };
+                buf.push(ReadyObj {
+                    map: std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance(),
+                    vals: m.vals.as_ptr().expose_provenance(),
+                    idx,
+                });
+            }
         }
         self.ready[class].buf = buf;
         self.ready[class].open();
@@ -18682,22 +18981,45 @@ impl Heap {
     /// (54% -> 15% survival on `survival.js`) every doubling pays and the
     /// budget still climbs. `ZIPP_NO_NURSERY_MARGINAL=1` restores the plain
     /// controller.
+    #[inline]
+    fn nursery_live_floor(&self) -> usize {
+        if !nursery_live_scale_enabled() {
+            return NURSERY_BUDGET_MIN;
+        }
+        let post_live = self
+            .objs
+            .len()
+            .saturating_sub(self.free.len())
+            .saturating_sub(self.young.len());
+        if post_live >= 81_920 {
+            NURSERY_BUDGET_MAX
+        } else if post_live >= 45_056 {
+            NURSERY_BUDGET_MIN * 2
+        } else {
+            NURSERY_BUDGET_MIN
+        }
+    }
+
     pub fn adapt_young_budget(&mut self, survivors: usize, log_len: usize) {
         if self.budget_pinned || log_len == 0 {
             return;
         }
+        let floor = self.nursery_live_floor();
         if !nursery_marginal_enabled() {
             if survivors * 5 > log_len * 2 {
                 self.young_budget = (self.young_budget * 2).min(NURSERY_BUDGET_MAX);
             } else if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
+                self.young_budget = (self.young_budget / 2).max(floor);
+            }
+            if self.young_budget < floor {
+                self.young_budget = floor;
             }
             return;
         }
         let survival = (survivors * 1000 / log_len) as u32;
         if survivors * 5 > log_len * 2 {
             if self.grew_from_survival != 0 && survival * 5 > self.grew_from_survival * 4 {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
+                self.young_budget = (self.young_budget / 2).max(floor);
                 self.grew_from_survival = 0;
                 self.grow_hold = NURSERY_GROW_HOLD;
                 return;
@@ -18705,6 +19027,9 @@ impl Heap {
             if self.grow_hold > 0 {
                 self.grow_hold -= 1;
                 self.grew_from_survival = 0;
+                if self.young_budget < floor {
+                    self.young_budget = floor;
+                }
                 return;
             }
             if self.young_budget < NURSERY_BUDGET_MAX {
@@ -18716,8 +19041,11 @@ impl Heap {
         } else {
             self.grew_from_survival = 0;
             if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
+                self.young_budget = (self.young_budget / 2).max(floor);
             }
+        }
+        if self.young_budget < floor {
+            self.young_budget = floor;
         }
     }
 

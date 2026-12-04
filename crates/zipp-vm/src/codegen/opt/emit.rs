@@ -8306,9 +8306,10 @@ impl Em<'_> {
                         ; cmp r10, [rdi + JIT_READY_CLOSURES_OFFSET as i32 + 8]
                         ; je => d3_deopt
                     );
-                    // Stage all 1..=4 capture values (and arrow `this_reg`) into
-                    // `OUT_AREA` (`[rsp + 0..40]`) using only `rax`/`rcx`/`r11`
+                    // Stage all 1..=5 capture values (and arrow `this_reg`) into
+                    // `OUT_AREA` (`[rsp + 0..48]`) using only `rax`/`rcx`/`r11`
                     // so live allocator registers (`r8`, `r9`, callee-saved) stay intact.
+                    let this_stage_off = (crate::heap::INLINE_VAL_UPVALS_CAP * 8) as i32;
                     for (k, src) in plan.upvalues.iter().enumerate() {
                         let off = (k * 8) as i32;
                         match *src {
@@ -8345,7 +8346,7 @@ impl Em<'_> {
                         } else {
                             self.emit_d3_load_arg_non_f64(Some(tv), R11);
                         }
-                        dynasm!(self.ops ; mov [rsp + 32], r11);
+                        dynasm!(self.ops ; mov [rsp + this_stage_off], r11);
                     }
                     // Pop ready slot and initialize `HeapObj::Closure` (`Upvals::Vals`) + mirrors.
                     let n = plan.upvalues.len();
@@ -8371,7 +8372,7 @@ impl Em<'_> {
                     }
                     if plan.this_reg.is_some() {
                         dynasm!(self.ops
-                            ; mov r11, [rsp + 32]
+                            ; mov r11, [rsp + this_stage_off]
                             ; mov [rdx + cl.this_off], r11
                             ; mov rcx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
                             ; mov [rcx + rax * 8], r11
