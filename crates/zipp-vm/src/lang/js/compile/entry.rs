@@ -312,6 +312,9 @@ pub fn compile_eval(
     // plans: with it the program's literals are made in one step. `None`
     // when the program is not for installing (a probe of its source).
     plan_budget: Option<crate::bytecode::PlanBudget>,
+    // For a direct eval in a module's code: the names of the module's
+    // bindings that cannot be assigned (see `Compiler::outer_consts`).
+    outer_consts: Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>,
 ) -> R<Program> {
     let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Compile);
     // MODULE early errors (ModuleDeclarationInstantiation): duplicate
@@ -413,6 +416,7 @@ pub fn compile_eval(
     c.eval_mode = true;
     c.eval_locals = !is_module;
     c.fn_ctor_no_self_name = fn_ctor;
+    c.outer_consts = outer_consts;
     // A module body is an ASYNC context: top-level `await` compiles and the
     // activation returns its body promise (read by the loader). No-await
     // bodies still complete synchronously.

@@ -352,6 +352,14 @@ struct Compiler {
     /// Global slots bound by a top-level `const` (immutable): assignment to one
     /// is a runtime TypeError.
     const_globals: HashSet<u32>,
+    /// For a direct eval in a module's code: the names of that module's
+    /// immutable bindings (its `const`s and its imports), which the eval'd
+    /// code reads as free names. The slots this compile gives them are
+    /// `outer_const_globals`: an assignment to one is the TypeError it is in
+    /// the module's own code. Apart from `const_globals`, which are the
+    /// program's own declarations and travel with it.
+    outer_consts: Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>,
+    outer_const_globals: HashSet<u32>,
     /// Global slots bound by a top-level `let`/`const` (lexical) declaration. Such a
     /// binding is in its TDZ — the slot is UNINITIALIZED — until its declaration runs,
     /// so an assignment to it before then is a ReferenceError even in sloppy mode

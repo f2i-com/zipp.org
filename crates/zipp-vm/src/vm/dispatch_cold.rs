@@ -575,6 +575,21 @@ impl<'p> Vm<'p> {
                         "TypeError: Assignment to constant variable.".into(),
                     ));
                 }
+                // The same for a top-level `const` of the main program. Its
+                // own code never stores to one after the first (that is a
+                // compile-time throw), so a later store here is code
+                // compiled at run time whose name was not known to be this
+                // binding until now: a sloppy function's eval, where an
+                // earlier eval's `var` of the name would have taken the
+                // store above. (Slots of the main program keep their
+                // numbers, and the list is sorted.)
+                if !self.globals[idx as usize].is_uninitialized()
+                    && self.program.const_globals.binary_search(&idx).is_ok()
+                {
+                    return Err(Thrown(
+                        "TypeError: Assignment to constant variable.".into(),
+                    ));
+                }
                 if self.globals[idx as usize].is_uninitialized() {
                     // A script lexical's slot is in its TDZ: this store is
                     // its initialization, which a same-named own property
@@ -2275,6 +2290,12 @@ impl<'p> Vm<'p> {
                         }
                         self.direct_eval_want = true;
                         self.direct_eval_installed = None;
+                    }
+                    // In a module's code, or code an eval there installed,
+                    // the eval'd program's free names are that module's
+                    // bindings first (`ModuleScope`).
+                    if !self.module_scope_ranges.is_empty() {
+                        self.eval_caller_scope = self.module_scope_of(func_id);
                     }
                     let evaled = self.do_eval(
                         &code,

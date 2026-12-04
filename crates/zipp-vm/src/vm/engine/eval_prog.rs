@@ -128,6 +128,17 @@ impl<'p> Vm<'p> {
         // for THIS program only (lexical-collision SyntaxErrors, realm-
         // persistent lexicals, non-configurable brandNew var/fn bindings).
         let script_gdi = std::mem::take(&mut self.eval_script_gdi);
+        // A direct eval in a module's code: the module scope its free names
+        // resolve in. And whether this program holds a direct eval itself: a
+        // module that does keeps its scope by name, and an eval program that
+        // does passes the scope it was given on to its functions.
+        let link_scope = std::mem::take(&mut self.eval_link_scope).filter(|_| !module);
+        let holds_eval = (module || link_scope.is_some())
+            && eval_prog
+                .functions
+                .iter()
+                .any(|f| f.code.iter().any(|i| matches!(i, Instr::DirectEval { .. })));
+        let func_count = eval_prog.functions.len() as u32;
         let cjs_module = std::mem::take(&mut self.eval_cjs_module);
         // Runtime base ids: eval functions and classes are appended past the
         // compile-time tables (parallel to global slots).
@@ -162,6 +173,15 @@ impl<'p> Vm<'p> {
                 self.pool_slot_names
                     .insert(s, crate::vm::PoolSlotName::Module(name.as_str().into()));
                 gmap.push(s);
+            } else if let Some(&slot) = link_scope
+                .and_then(|s| self.module_scopes[s as usize].slots.get(name.as_str()))
+            {
+                // The module's own binding of that name, or its import: the
+                // slot the module's code reads and writes. Resolved as a
+                // global, the name was not defined at all, and a direct eval
+                // in a module saw none of the module's `const`s, functions,
+                // classes or imports.
+                gmap.push(slot);
             } else {
                 gmap.push(self.eval_global_slot(name)?);
             }
@@ -174,6 +194,28 @@ impl<'p> Vm<'p> {
                 gmap[import_local as usize] = live;
             }
         }
+        let new_scope = (module && holds_eval).then(|| {
+            let is_import = |i: u32| import_aliases.is_some_and(|m| m.contains_key(&i));
+            let consts: rustc_hash::FxHashSet<u32> = eval_prog.const_globals.iter().copied().collect();
+            let mut slots: rustc_hash::FxHashMap<Box<str>, u32> = Default::default();
+            let mut fixed: rustc_hash::FxHashSet<Box<str>> = Default::default();
+            for (i, name) in eval_prog.global_names.iter().enumerate() {
+                let i = i as u32;
+                if decl.contains(&i)
+                    || is_import(i)
+                    || self_aliases.is_some_and(|m| m.contains_key(&i))
+                {
+                    slots.insert(name.as_str().into(), gmap[i as usize]);
+                    if consts.contains(&i) || is_import(i) {
+                        fixed.insert(name.as_str().into());
+                    }
+                }
+            }
+            crate::vm::ModuleScope {
+                slots,
+                consts: std::sync::Arc::new(fixed),
+            }
+        });
         // 4. Install eval classes: re-index their member func ids (which point into
         //    the eval functions installed below) by base_func, leak each ClassDef,
         //    and reserve a class_values slot per class (MakeClass writes it). A
@@ -771,6 +813,13 @@ impl<'p> Vm<'p> {
                 self.globals[slot as usize] = v;
                 self.bump_global_gen(slot);
             }
+        }
+        if let Some(scope) = new_scope {
+            let id = self.module_scopes.len() as u32;
+            self.module_scopes.push(scope);
+            self.module_scope_ranges.push((base_func, base_func + func_count, id));
+        } else if let (Some(id), true) = (link_scope, holds_eval) {
+            self.module_scope_ranges.push((base_func, base_func + func_count, id));
         }
         Ok((gmap, base_func))
     }

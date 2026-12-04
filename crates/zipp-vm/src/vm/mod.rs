@@ -850,6 +850,15 @@ const _: () = assert!(
     "the JIT pins `globals`: reserve the whole eval pool"
 );
 
+/// A module's top-level bindings, as a direct `eval` in its code sees them
+/// (`Vm::module_scopes`). Kept only for a module that holds a direct eval.
+pub(crate) struct ModuleScope {
+    /// Name to live global slot: the module's declarations and its imports.
+    pub(crate) slots: rustc_hash::FxHashMap<Box<str>, u32>,
+    /// The names among them that cannot be assigned: `const`s and imports.
+    pub(crate) consts: std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>,
+}
+
 /// What an unnamed run-time pool slot binds (see `Vm::pool_slot_names`).
 pub(crate) enum PoolSlotName {
     /// A module-scope declaration: uninitialized means its TDZ.
@@ -4244,6 +4253,24 @@ pub struct Vm<'p> {
     /// ids outside every range (entry script / eval code) use the Vm-wide
     /// `import_meta` singleton.
     module_func_ranges: Vec<(u32, u32, u32)>,
+    /// The top-level bindings of each module that holds a direct `eval`
+    /// (`ModuleScope`): what the eval'd code's free names are before they
+    /// are globals.
+    module_scopes: Vec<ModuleScope>,
+    /// Function id ranges `[start, end)` whose direct evals see a module's
+    /// scope, with its index in `module_scopes`: the module's own functions,
+    /// and those of each program a direct eval in them installed that holds
+    /// an eval of its own. In order of `start`: ids are only ever appended.
+    module_scope_ranges: Vec<(u32, u32, u32)>,
+    /// One-shot, from the `DirectEval` arm to `do_eval`: the module scope of
+    /// the calling function.
+    eval_caller_scope: Option<u32>,
+    /// One-shot, from `do_eval` to the `prepare_eval_program` it runs next.
+    eval_link_scope: Option<u32>,
+    /// The names of the main program's top-level `const`s, made at the
+    /// first run-time compile that asks (`Vm::main_const_names`); the inner
+    /// `None` is a program with none.
+    main_consts: Option<Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>>,
     /// Unified-function-id ranges of main-program nested functions installed
     /// past `main_func_count` by `LazySession` when pre-parser-skipped bodies
     /// compile on demand. Merged when contiguous so this holds only a few entries.

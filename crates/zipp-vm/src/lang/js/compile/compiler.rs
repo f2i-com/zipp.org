@@ -152,6 +152,8 @@ impl Compiler {
             in_derived_ctor: false,
             fn_ctor_no_self_name: false,
             const_globals: HashSet::default(),
+            outer_consts: None,
+            outer_const_globals: HashSet::default(),
             lexical_globals: HashSet::default(),
             decl_globals: HashSet::default(),
             module_exports: Vec::new(),
@@ -258,6 +260,9 @@ impl Compiler {
         }
         let i = checked_global_slot_index(self.globals.len())
             .expect("a program cannot contain more than u32::MAX globals");
+        if self.outer_consts.as_ref().is_some_and(|names| names.contains(name)) {
+            self.outer_const_globals.insert(i);
+        }
         let owned = name.to_string();
         self.globals.push(owned.clone());
         let old = self.global_index.insert(owned, i);

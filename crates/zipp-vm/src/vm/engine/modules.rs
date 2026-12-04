@@ -893,6 +893,7 @@ impl<'p> Vm<'p> {
             false,
             None,
             Some(self.static_key_plan_budget()),
+            None,
         ) {
             Ok(p) => p,
             // Top-level await in an IMPORTED module needs the async-module
@@ -2055,6 +2056,7 @@ impl<'p> Vm<'p> {
             Vec::new(),
             false,
             false,
+            None,
             None,
             None,
         ) else {

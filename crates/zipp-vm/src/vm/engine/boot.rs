@@ -177,6 +177,30 @@ impl<'p> Vm<'p> {
         module_func_range_contains(&self.module_func_ranges, func_id)
     }
 
+    /// The module scope a direct eval in function `func_id` resolves its free
+    /// names in, if that function is a module's or came from an eval in one.
+    pub(crate) fn module_scope_of(&self, func_id: u32) -> Option<u32> {
+        let after = self.module_scope_ranges.partition_point(|&(start, _, _)| start <= func_id);
+        let &(_, end, scope) = self.module_scope_ranges.get(after.checked_sub(1)?)?;
+        (func_id < end).then_some(scope)
+    }
+
+    /// The names of the main program's top-level `const`s, for a run-time
+    /// compile: code it compiles may read them and not assign them.
+    pub(crate) fn main_const_names(&mut self) -> Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>> {
+        if self.main_consts.is_none() {
+            let names: rustc_hash::FxHashSet<Box<str>> = self
+                .program
+                .const_globals
+                .iter()
+                .filter_map(|&slot| self.program.global_names.get(slot as usize))
+                .map(|n| n.as_str().into())
+                .collect();
+            self.main_consts = Some((!names.is_empty()).then(|| std::sync::Arc::new(names)));
+        }
+        self.main_consts.clone().flatten()
+    }
+
     /// Record an immutable module function id range `[start, end)` while
     /// preserving sorted order for `module_func_range_contains`'s binary search.
     pub(crate) fn push_module_func_range(&mut self, start: u32, end: u32, ns: u32) {
@@ -671,6 +695,11 @@ impl<'p> Vm<'p> {
             module_source_slots: std::collections::HashMap::new(),
             module_metas: Default::default(),
             module_func_ranges: Vec::new(),
+            module_scopes: Vec::new(),
+            module_scope_ranges: Vec::new(),
+            eval_caller_scope: None,
+            eval_link_scope: None,
+            main_consts: None,
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             lazy_func_ranges: Vec::new(),
             import_meta: 0,

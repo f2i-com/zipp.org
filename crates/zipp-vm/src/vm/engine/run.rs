@@ -3592,6 +3592,9 @@ impl<'p> Vm<'p> {
         // Likewise one-shot: the DirectEval arm asking which program this
         // compile installs (see `direct_eval_cache`).
         let report_install = std::mem::take(&mut self.direct_eval_want);
+        // One-shot too: the module scope the DirectEval arm found for its
+        // caller (`Vm::module_scope_of`). Only a direct eval is given one.
+        let module_scope = std::mem::take(&mut self.eval_caller_scope).filter(|_| direct);
         self.require_external_code_enabled()?;
         // This is the common gate for every runtime compiler entry: direct and
         // indirect eval, Function constructors, ShadowRealm.evaluate, and the
@@ -3734,6 +3737,20 @@ impl<'p> Vm<'p> {
         } else {
             (rustc_hash::FxHashSet::default(), None)
         };
+        // The bindings the eval'd code can read as free names and may not
+        // assign: the `const`s and imports of the module whose code called
+        // a direct eval, else the main program's top-level `const`s. An
+        // assignment compiles to the TypeError it is in the declaring
+        // program's own code; compiled as a store to a global of that name,
+        // `const k = 1; eval("k = 2")` changed `k`. Where the name may be
+        // an eval's `var` in the calling function (a sloppy function's
+        // eval), the compiled store asks that first. Not in another realm,
+        // whose names are its own.
+        let outer_consts = match module_scope {
+            Some(s) => Some(self.module_scopes[s as usize].consts.clone()),
+            None if self.active_realm.is_none() => self.main_const_names(),
+            None => None,
+        };
         // 2. Compile in eval mode (top-level returns its completion value).
         let eval_prog = match crate::compile::compile_eval(
             &ast,
@@ -3775,6 +3792,7 @@ impl<'p> Vm<'p> {
             origin,
             // Installed just below, with nothing installed in between.
             Some(self.static_key_plan_budget()),
+            outer_consts,
         ) {
             Ok(p) => p,
             Err(e) => return Err(Thrown(format!("SyntaxError: {e}"))),
@@ -3811,6 +3829,7 @@ impl<'p> Vm<'p> {
         if report_install && eval_program_declares_nothing(&eval_prog) {
             self.direct_eval_installed = Some((self.main_func_count + self.eval_funcs.len()) as u32);
         }
+        self.eval_link_scope = module_scope;
         self.run_eval_program(
             eval_prog,
             this_override,

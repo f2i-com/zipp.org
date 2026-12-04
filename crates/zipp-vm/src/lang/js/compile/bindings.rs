@@ -177,7 +177,14 @@ impl<'a> FnCompiler<'a> {
         let is_const = match b {
             Binding::Local(r) | Binding::LocalCell(r) => self.const_regs.contains(r),
             Binding::Spill(idx) => self.const_spills.contains(idx),
-            Binding::Global(idx) => self.cx.const_globals.contains(idx),
+            // An outer program's `const` read here as a free name (code
+            // compiled at run time): immutable too, unless the store is the
+            // dynamic one, which first asks whether the name is an eval's
+            // `var` in the calling function and refuses the const itself.
+            Binding::Global(idx) => {
+                self.cx.const_globals.contains(idx)
+                    || (self.cx.outer_const_globals.contains(idx) && !self.global_store_is_dynamic(*idx))
+            }
             // A captured `const`/`using` binding is statically known immutable
             // unless sloppy direct `eval` could have shadowed it with an
             // `EvalScope` `var` (in which case the declaring scope kept
@@ -207,27 +214,10 @@ impl<'a> FnCompiler<'a> {
                 self.emit(Instr::UpvalGet { dst: t, idx: *ui });
                 self.dec_next_reg(1);
             }
-            let save = self.next_reg;
-            let e = self.alloc_reg();
-            // V8's message, as programs and their tests read it.
-            let msg = self.alloc_reg();
-            let text = crate::parse::ast::Expr::Str(crate::parse::token::StrVal::Utf8(
-                "Assignment to constant variable.".into(),
-            ));
-            if let Ok(m) = self.expr_into(&text, msg) {
-                if m != msg {
-                    self.emit(Instr::Move { dst: msg, src: m });
-                }
+            if let Binding::Global(idx) = b {
+                self.emit_outer_const_tdz_read(*idx);
             }
-            self.emit(Instr::NewError {
-                dst: e,
-                kind: 1,
-                arg: crate::bytecode::OptReg::new(Some(msg)),
-                opts: crate::bytecode::OptReg::new(None),
-                errors: crate::bytecode::OptReg::new(None),
-            });
-            self.emit(Instr::Throw { src: e });
-            self.set_next_reg(save);
+            self.emit_const_assign_throw();
             return;
         }
         match b {
@@ -616,6 +606,53 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    /// Throw the TypeError of an assignment to an immutable binding.
+    fn emit_const_assign_throw(&mut self) {
+        let save = self.next_reg;
+        let e = self.alloc_reg();
+        // V8's message, as programs and their tests read it.
+        let msg = self.alloc_reg();
+        let text = crate::parse::ast::Expr::Str(crate::parse::token::StrVal::Utf8(
+            "Assignment to constant variable.".into(),
+        ));
+        if let Ok(m) = self.expr_into(&text, msg) {
+            if m != msg {
+                self.emit(Instr::Move { dst: msg, src: m });
+            }
+        }
+        self.emit(Instr::NewError {
+            dst: e,
+            kind: 1,
+            arg: crate::bytecode::OptReg::new(Some(msg)),
+            opts: crate::bytecode::OptReg::new(None),
+            errors: crate::bytecode::OptReg::new(None),
+        });
+        self.emit(Instr::Throw { src: e });
+        self.set_next_reg(save);
+    }
+
+    /// An outer program's `const` may still be before its declaration when
+    /// code compiled at run time assigns it: SetMutableBinding throws the
+    /// ReferenceError of an uninitialized binding before the TypeError of
+    /// an immutable one, and a read of the slot is that check.
+    fn emit_outer_const_tdz_read(&mut self, idx: u32) {
+        if self.cx.outer_const_globals.contains(&idx) {
+            let t = self.alloc_reg();
+            self.emit(Instr::LoadGlobal { dst: t, idx });
+            self.dec_next_reg(1);
+        }
+    }
+
+    /// Whether a store to global `idx` here is the dynamic one of a sloppy
+    /// eval zone: the name may be a `var` an eval declared into the calling
+    /// function, known only when the store runs (`StoreGlobalDyn`, or the
+    /// probed pair of `store_binding_snapped_ex`).
+    fn global_store_is_dynamic(&self, idx: u32) -> bool {
+        !self.cx.in_strict
+            && !self.cx.lexical_globals.contains(&idx)
+            && (self.box_all_locals || self.cx.dyn_global_zone)
+    }
+
     /// Assignment-reference SNAPSHOT for a sloppy direct-eval zone: PutValue
     /// writes the reference resolved BEFORE the RHS ran, so a `var` binding a
     /// direct eval in the RHS introduces is visible to later reads but NOT to
@@ -664,7 +701,13 @@ impl<'a> FnCompiler<'a> {
         };
         let j_scope = self.here();
         self.emit(Instr::JumpIfTrue { cond: p, target: 0 });
-        self.emit(static_store);
+        if matches!(b, Binding::Global(_)) && self.cx.outer_const_globals.contains(&name_slot) {
+            // Not an eval's `var`: the name is the outer program's `const`.
+            self.emit_outer_const_tdz_read(name_slot);
+            self.emit_const_assign_throw();
+        } else {
+            self.emit(static_store);
+        }
         let j_end = self.here();
         self.emit(Instr::Jump { target: 0 });
         let at_scope = self.here();
