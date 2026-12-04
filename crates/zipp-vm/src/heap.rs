@@ -1720,15 +1720,26 @@ fn arr_pool_push_class(cap: usize) -> usize {
 }
 
 /// Largest string byte-buffer CAPACITY the byte pool retains (see
-/// `Heap::byte_pool`). Five power-of-two size classes (`32..=512`) cover
-/// medium HTML/text/selector strings while remaining demand-gated per class.
-pub(crate) const BYTE_POOL_MAX_CAP: usize = 512;
+/// `Heap::byte_pool`). Seven power-of-two size classes (`32..=2048`) cover
+/// small/medium/paragraph HTML/text/markdown strings while remaining
+/// strictly demand-gated per class.
+pub(crate) const BYTE_POOL_MAX_CAP: usize = 2048;
 
 #[cfg(not(feature = "safe-sandbox"))]
-const BYTE_POOL_CLASSES: usize = 5;
+const BYTE_POOL_CLASSES: usize = 7;
 
 #[cfg(not(feature = "safe-sandbox"))]
-const BYTE_POOL_CAPS: [usize; BYTE_POOL_CLASSES] = [32, 64, 128, 256, 512];
+const BYTE_POOL_CAPS: [usize; BYTE_POOL_CLASSES] = [32, 64, 128, 256, 512, 1024, 2048];
+
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline(always)]
+fn byte_pool_active_max_cap() -> usize {
+    if pool_and_chain_fast_enabled() {
+        BYTE_POOL_MAX_CAP
+    } else {
+        512
+    }
+}
 
 #[cfg(not(feature = "safe-sandbox"))]
 #[inline(always)]
@@ -3241,7 +3252,10 @@ pub(crate) fn ready_layout() -> ReadyLayout {
         base: 0,
         owner_and_len: 0,
     };
-    m.attrs = PropAttrs::AllData { len: 0 };
+    m.attrs = PropAttrs::AllData {
+        len: 0,
+        flags: PropAttrs::DEFAULT_FLAGS,
+    };
     let at = |p: *const u8, m: &ObjMap| {
         (p.expose_provenance() - std::ptr::from_ref(m).cast::<u8>().expose_provenance()) as i32
     };
@@ -3251,7 +3265,7 @@ pub(crate) fn ready_layout() -> ReadyLayout {
         keys_all = at(std::ptr::from_ref(all).cast(), &m);
         keys_len = at(std::ptr::from_ref(visible_len).cast(), &m);
     }
-    if let PropAttrs::AllData { len } = &m.attrs {
+    if let PropAttrs::AllData { len, .. } = &m.attrs {
         attrs_len = at(std::ptr::from_ref(len).cast(), &m);
     }
     if let ValStore::Slab {
@@ -3362,6 +3376,21 @@ env_off_switch! {
     fn plan_sym_cache_enabled() = "ZIPP_NO_PLAN_SYM_CACHE"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_SWEEP_PREFETCH_TUNE=1`: restore the wider `SLOT_AHEAD=20`
+    /// 5-line prefetch and uncollapsed `ready_reset` checks in young sweep
+    /// (same-binary A/B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn sweep_prefetch_tune_enabled() = "ZIPP_NO_SWEEP_PREFETCH_TUNE"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_POOL_AND_CHAIN_FAST=1`: disable slab/inline single-attr fn
+    /// `defineProperty`, pooled `chain_reseat`/`chain_trim`/`push_known`, and
+    /// extended `byte_pool`/`arr_pool` demand tracking (same-binary A/B).
+    fn pool_and_chain_fast_enabled() = "ZIPP_NO_POOL_AND_CHAIN_FAST"
+}
+
 /// Where compiled code writes in a ready object's map. Enum payloads have no
 /// `offset_of!`, so these are read off a real map once.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -3431,8 +3460,13 @@ pub(crate) enum DirectSpread {
 
 #[derive(Clone, Debug)]
 enum PropAttrs {
-    /// Every slot is `PropAttr::data()`; only the count is stored.
-    AllData { len: u32 },
+    /// Every slot is a non-accessor data property sharing `flags`
+    /// (`bit 0 = writable`, `bit 1 = enumerable`, `bit 2 = configurable`;
+    /// `DEFAULT_FLAGS = 7` is `PropAttr::data()`). Keeping 2 variants preserves
+    /// `Vec`'s `NonNull` niche (`size_of::<PropAttrs>() == 24`,
+    /// `size_of::<ObjMap>() == 112`) while avoiding `Vec<PropAttr>` mallocs on
+    /// single-property non-default side tables (e.g. `Object.defineProperty(fn, "name", ...)`).
+    AllData { len: u32, flags: u8 },
     /// At least one slot deviated (or the elision latch is off): the full
     /// parallel vector, exactly the pre-elision representation.
     Mixed(Vec<PropAttr>),
@@ -3443,7 +3477,10 @@ impl Default for PropAttrs {
     /// `Default`, so this must make the same choice `ObjMap::new` makes).
     fn default() -> Self {
         if attrs_elide_enabled() {
-            PropAttrs::AllData { len: 0 }
+            PropAttrs::AllData {
+                len: 0,
+                flags: Self::DEFAULT_FLAGS,
+            }
         } else {
             PropAttrs::Mixed(Vec::new())
         }
@@ -3451,6 +3488,12 @@ impl Default for PropAttrs {
 }
 
 impl PropAttrs {
+    const ATTR_WRITABLE: u8 = 1 << 0;
+    const ATTR_ENUMERABLE: u8 = 1 << 1;
+    const ATTR_CONFIGURABLE: u8 = 1 << 2;
+    const DEFAULT_FLAGS: u8 =
+        Self::ATTR_WRITABLE | Self::ATTR_ENUMERABLE | Self::ATTR_CONFIGURABLE;
+
     const DEFAULT: PropAttr = PropAttr {
         writable: true,
         enumerable: true,
@@ -3458,6 +3501,39 @@ impl PropAttrs {
         accessor: false,
         setter: Value::UNDEFINED,
     };
+
+    #[inline(always)]
+    fn flags_of(a: &PropAttr) -> u8 {
+        (if a.writable { Self::ATTR_WRITABLE } else { 0 })
+            | (if a.enumerable { Self::ATTR_ENUMERABLE } else { 0 })
+            | (if a.configurable { Self::ATTR_CONFIGURABLE } else { 0 })
+    }
+
+    #[inline(always)]
+    fn from_flags(flags: u8) -> PropAttr {
+        if flags == Self::DEFAULT_FLAGS {
+            Self::DEFAULT
+        } else {
+            PropAttr {
+                writable: (flags & Self::ATTR_WRITABLE) != 0,
+                enumerable: (flags & Self::ATTR_ENUMERABLE) != 0,
+                configurable: (flags & Self::ATTR_CONFIGURABLE) != 0,
+                accessor: false,
+                setter: Value::UNDEFINED,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn is_all_default(&self) -> bool {
+        matches!(
+            self,
+            PropAttrs::AllData {
+                flags: Self::DEFAULT_FLAGS,
+                ..
+            }
+        )
+    }
 
     /// Is `a` bit-identical to the default data attribute? (`setter` compares
     /// by NaN-box bits; only `UNDEFINED` matches.)
@@ -3469,7 +3545,7 @@ impl PropAttrs {
     #[inline]
     fn len(&self) -> usize {
         match self {
-            PropAttrs::AllData { len } => *len as usize,
+            PropAttrs::AllData { len, .. } => *len as usize,
             PropAttrs::Mixed(v) => v.len(),
         }
     }
@@ -3480,9 +3556,9 @@ impl PropAttrs {
     #[cfg_attr(not(feature = "wasm-lite"), inline)]
     fn at(&self, i: usize) -> PropAttr {
         match self {
-            PropAttrs::AllData { len } => {
+            PropAttrs::AllData { len, flags } => {
                 assert!(i < *len as usize, "attr index {i} out of range {len}");
-                Self::DEFAULT
+                Self::from_flags(*flags)
             }
             PropAttrs::Mixed(v) => v[i],
         }
@@ -3505,7 +3581,9 @@ impl PropAttrs {
     #[inline]
     fn is_writable_data(&self, i: usize) -> bool {
         match self {
-            PropAttrs::AllData { len } => i < *len as usize,
+            PropAttrs::AllData { len, flags } => {
+                i < *len as usize && (*flags & Self::ATTR_WRITABLE) != 0
+            }
             PropAttrs::Mixed(v) => v.get(i).is_some_and(|a| !a.accessor && a.writable),
         }
     }
@@ -3514,15 +3592,17 @@ impl PropAttrs {
     #[inline]
     fn get(&self, i: usize) -> Option<PropAttr> {
         match self {
-            PropAttrs::AllData { len } => (i < *len as usize).then_some(Self::DEFAULT),
+            PropAttrs::AllData { len, flags } => {
+                (i < *len as usize).then(|| Self::from_flags(*flags))
+            }
             PropAttrs::Mixed(v) => v.get(i).copied(),
         }
     }
 
     /// Switch to the explicit vector (a no-op if already there) and return it.
     fn materialize(&mut self) -> &mut Vec<PropAttr> {
-        if let PropAttrs::AllData { len } = *self {
-            *self = PropAttrs::Mixed(vec![Self::DEFAULT; len as usize]);
+        if let PropAttrs::AllData { len, flags } = *self {
+            *self = PropAttrs::Mixed(vec![Self::from_flags(flags); len as usize]);
         }
         match self {
             PropAttrs::Mixed(v) => v,
@@ -3533,7 +3613,17 @@ impl PropAttrs {
     #[inline]
     fn push(&mut self, a: PropAttr) {
         match self {
-            PropAttrs::AllData { len } if Self::is_default(&a) => *len += 1,
+            PropAttrs::AllData { len, flags }
+                if !a.accessor
+                    && a.setter == Value::UNDEFINED
+                    && (*flags == Self::flags_of(&a)
+                        || (*len == 0 && pool_and_chain_fast_enabled())) =>
+            {
+                if *len == 0 {
+                    *flags = Self::flags_of(&a);
+                }
+                *len += 1;
+            }
             _ => self.materialize().push(a),
         }
     }
@@ -3541,10 +3631,14 @@ impl PropAttrs {
     #[inline]
     fn remove(&mut self, i: usize) -> PropAttr {
         match self {
-            PropAttrs::AllData { len } => {
+            PropAttrs::AllData { len, flags } => {
                 assert!(i < *len as usize, "attr index {i} out of range {len}");
+                let old = Self::from_flags(*flags);
                 *len -= 1;
-                Self::DEFAULT
+                if *len == 0 {
+                    *flags = Self::DEFAULT_FLAGS;
+                }
+                old
             }
             PropAttrs::Mixed(v) => v.remove(i),
         }
@@ -3642,7 +3736,7 @@ impl ObjMap {
                 && self.index.is_none()
                 && matches!(&self.keys, PropKeys::Planned { all, .. } if all.is_borrowed())
                 && self.vals.is_slab()
-                && matches!(self.attrs, PropAttrs::AllData { .. });
+                && self.attrs.is_all_default();
             if ok {
                 self.extra_flags |= OBJ_FLAG_INLINE_ADD;
             } else {
@@ -3704,6 +3798,45 @@ impl ObjMap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(always)]
     fn ready_reset(&mut self, empty: &'static StaticKeyPlan, empty_borrow: bool) -> bool {
+        if sweep_prefetch_tune_enabled()
+            && self.extra_flags == OBJ_FLAG_INLINE_ADD
+            && empty_borrow
+        {
+            if !self.extensible
+                || self.is_ctor
+                || self.class_proto
+                || self.frozen
+                || self.sealed
+                || self.is_raw_json
+                || self.numeric_index.is_some()
+            {
+                return false;
+            }
+            debug_assert!(
+                self.shape != crate::shape::DICT
+                    && !self.has_element_key
+                    && self.index.is_none()
+            );
+            let (
+                PropKeys::Planned { all, visible_len },
+                ValStore::Slab { owner_and_len, .. },
+                PropAttrs::AllData { len, flags },
+            ) = (&mut self.keys, &mut self.vals, &mut self.attrs)
+            else {
+                return false;
+            };
+            debug_assert!(all.is_borrowed() && *flags == PropAttrs::DEFAULT_FLAGS);
+            // SAFETY: `OBJ_FLAG_INLINE_ADD` guarantees `all` is borrowed (no Arc
+            // refcount to drop) and `empty` is `'static`.
+            unsafe { std::ptr::write(all, PlanHandle::borrowed(empty)) };
+            *visible_len = 0;
+            *owner_and_len &= !VAL_SLAB_OWNER_LEN_MASK;
+            *len = 0;
+            self.shape = crate::shape::EMPTY;
+            self.class = None;
+            self.key_bytes = 0;
+            return true;
+        }
         if self.shape == crate::shape::DICT
             || !self.extensible
             || self.is_ctor
@@ -3718,11 +3851,17 @@ impl ObjMap {
         {
             return false;
         }
-        let (PropKeys::Planned { all, visible_len }, ValStore::Slab { owner_and_len, .. }, PropAttrs::AllData { len }) =
-            (&mut self.keys, &mut self.vals, &mut self.attrs)
+        let (
+            PropKeys::Planned { all, visible_len },
+            ValStore::Slab { owner_and_len, .. },
+            PropAttrs::AllData { len, flags },
+        ) = (&mut self.keys, &mut self.vals, &mut self.attrs)
         else {
             return false;
         };
+        if *flags != PropAttrs::DEFAULT_FLAGS {
+            *flags = PropAttrs::DEFAULT_FLAGS;
+        }
         let handle = if empty_borrow {
             // SAFETY: `empty` is `'static`, so a borrowed handle outlives every map.
             unsafe { PlanHandle::borrowed(empty) }
@@ -3764,7 +3903,10 @@ impl ObjMap {
         if let ValStore::Slab { owner_and_len, .. } = &mut self.vals {
             *owner_and_len |= n;
         }
-        self.attrs = PropAttrs::AllData { len: n as u32 };
+        self.attrs = PropAttrs::AllData {
+            len: n as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         self.shape = shape;
         if shape == crate::shape::DICT {
             self.clear_inline_add();
@@ -4022,7 +4164,7 @@ impl ObjMap {
     /// `true` only means "explicit attributes present", not "has accessors".
     #[inline]
     pub fn may_deviate_attrs(&self) -> bool {
-        matches!(self.attrs, PropAttrs::Mixed(_))
+        !self.attrs.is_all_default()
     }
 
     /// The ADDRESS of slot `i`'s setter, for the accessor inline cache, which
@@ -4112,7 +4254,13 @@ impl ObjMap {
                     if all.is_borrowed() && *visible_len == self.vals.len()
             );
             let vals_ok = self.vals.is_slab();
-            let attrs_ok = matches!(self.attrs, PropAttrs::AllData { len } if len as usize == self.vals.len());
+            let attrs_ok = matches!(
+                self.attrs,
+                PropAttrs::AllData {
+                    len,
+                    flags: PropAttrs::DEFAULT_FLAGS
+                } if len as usize == self.vals.len()
+            );
             if !keys_ok
                 || !vals_ok
                 || !attrs_ok
@@ -4256,7 +4404,7 @@ impl ObjMap {
     /// the same shape and indexes are that object. `None` otherwise: the
     /// caller copies property by property.
     pub(crate) fn spread_copy(&self) -> Option<ObjMap> {
-        if !matches!(self.attrs, PropAttrs::AllData { .. }) || self.keys.has_sym_key() {
+        if !self.attrs.is_all_default() || self.keys.has_sym_key() {
             return None;
         }
         let mut m = ObjMap::new();
@@ -4264,6 +4412,7 @@ impl ObjMap {
         m.vals = ValStore::Vec(self.vals_slice().to_vec());
         m.attrs = PropAttrs::AllData {
             len: self.keys.len() as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
         };
         m.shape = self.shape;
         m.index = self.index.clone();
@@ -4281,7 +4430,7 @@ impl ObjMap {
     /// non-empty plain target (`{ a: 1, ...src }`, `{ ...a, ...b }`).
     pub(crate) fn direct_spread_snapshot(&self) -> DirectSpread {
         if self.is_ctor
-            || !matches!(self.attrs, PropAttrs::AllData { .. })
+            || !self.attrs.is_all_default()
             || self.has_holes()
             || self.has_element_key
             || self.keys.len() > 32
@@ -4475,7 +4624,10 @@ impl ObjMap {
         if let Some(vals) = vals {
             *store = vals;
         }
-        *attrs = PropAttrs::AllData { len: n as u32 };
+        *attrs = PropAttrs::AllData {
+            len: n as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         *class = None;
         *extensible = true;
         *is_ctor = false;
@@ -4536,7 +4688,10 @@ impl ObjMap {
                 v.extend_from_slice(vals);
             }
         }
-        self.attrs = PropAttrs::AllData { len: n as u32 };
+        self.attrs = PropAttrs::AllData {
+            len: n as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         self.class = None;
         self.extensible = true;
         self.is_ctor = false;
@@ -4580,7 +4735,10 @@ impl ObjMap {
                 }
             }
         }
-        self.attrs = PropAttrs::AllData { len: 0 };
+        self.attrs = PropAttrs::AllData {
+            len: 0,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         self.class = class;
         self.extensible = true;
         self.is_ctor = false;
@@ -4618,7 +4776,10 @@ impl ObjMap {
                 }
             }
         }
-        self.attrs = PropAttrs::AllData { len: 0 };
+        self.attrs = PropAttrs::AllData {
+            len: 0,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         self.class = None;
         self.extensible = true;
         self.is_ctor = false;
@@ -4661,7 +4822,10 @@ impl ObjMap {
             visible_len: n,
         });
         m.vals = vals;
-        m.attrs = PropAttrs::AllData { len: n as u32 };
+        m.attrs = PropAttrs::AllData {
+            len: n as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         m.shape = shape;
         m.has_element_key = has_element_key;
         // The cold tails the per-append `index_appended` would have built: the
@@ -4709,7 +4873,10 @@ impl ObjMap {
         m.keys = PropKeys::Owned(vec![key]);
         m.vals = ValStore::Vec(vec![val]);
         if attrs_elide_enabled() {
-            m.attrs = PropAttrs::AllData { len: 1 };
+            m.attrs = PropAttrs::AllData {
+                len: 1,
+                flags: PropAttrs::DEFAULT_FLAGS,
+            };
         } else {
             m.attrs = PropAttrs::Mixed(vec![PropAttr::data()]);
         }
@@ -4751,7 +4918,10 @@ impl ObjMap {
         };
         m.vals = ValStore::Vec(vec![val]);
         if attrs_elide_enabled() {
-            m.attrs = PropAttrs::AllData { len: 1 };
+            m.attrs = PropAttrs::AllData {
+                len: 1,
+                flags: PropAttrs::DEFAULT_FLAGS,
+            };
         } else {
             m.attrs = PropAttrs::Mixed(vec![PropAttr::data()]);
         }
@@ -4776,12 +4946,14 @@ impl ObjMap {
         m.has_element_key = plan.has_element_key();
         m.vals = ValStore::Vec(vec![val]);
         if attrs_elide_enabled()
-            && attr.writable
-            && attr.enumerable
-            && attr.configurable
             && !attr.accessor
+            && attr.setter == Value::UNDEFINED
+            && (PropAttrs::is_default(&attr) || pool_and_chain_fast_enabled())
         {
-            m.attrs = PropAttrs::AllData { len: 1 };
+            m.attrs = PropAttrs::AllData {
+                len: 1,
+                flags: PropAttrs::flags_of(&attr),
+            };
         } else {
             m.attrs = PropAttrs::Mixed(vec![attr]);
         }
@@ -4804,7 +4976,10 @@ impl ObjMap {
             },
             vals,
             attrs: if attrs_elide_enabled() {
-                PropAttrs::AllData { len: 0 }
+                PropAttrs::AllData {
+                    len: 0,
+                    flags: PropAttrs::DEFAULT_FLAGS,
+                }
             } else {
                 PropAttrs::Mixed(Vec::new())
             },
@@ -4846,10 +5021,16 @@ impl ObjMap {
         }
         self.vals = vals;
         match &mut self.attrs {
-            PropAttrs::AllData { len } if attrs_elide_enabled() => *len = 0,
+            PropAttrs::AllData { len, flags } if attrs_elide_enabled() => {
+                *len = 0;
+                *flags = PropAttrs::DEFAULT_FLAGS;
+            }
             _ => {
                 self.attrs = if attrs_elide_enabled() {
-                    PropAttrs::AllData { len: 0 }
+                    PropAttrs::AllData {
+                        len: 0,
+                        flags: PropAttrs::DEFAULT_FLAGS,
+                    }
                 } else {
                     PropAttrs::Mixed(Vec::new())
                 };
@@ -4936,7 +5117,10 @@ impl ObjMap {
             keys: PropKeys::default(),
             vals: ValStore::Vec(Vec::new()),
             attrs: if attrs_elide_enabled() {
-                PropAttrs::AllData { len: 0 }
+                PropAttrs::AllData {
+                    len: 0,
+                    flags: PropAttrs::DEFAULT_FLAGS,
+                }
             } else {
                 PropAttrs::Mixed(Vec::new())
             },
@@ -5007,7 +5191,7 @@ impl ObjMap {
     /// enumerable, configurable, not an accessor).
     #[inline]
     pub(crate) fn attrs_all_data(&self) -> bool {
-        matches!(self.attrs, PropAttrs::AllData { .. })
+        self.attrs.is_all_default()
     }
 
     /// Whether any key here names an element — see [`ObjMap::has_element_key`].
@@ -5403,7 +5587,13 @@ impl ObjMap {
             self.vals[i] = val;
             // Raw slot write (shape handled below); materializes only when the
             // incoming attributes actually deviate from the stored defaults.
-            if !(matches!(self.attrs, PropAttrs::AllData { .. }) && PropAttrs::is_default(&attr)) {
+            if !(matches!(
+                self.attrs,
+                PropAttrs::AllData { flags, .. }
+                    if !attr.accessor
+                        && attr.setter == Value::UNDEFINED
+                        && flags == PropAttrs::flags_of(&attr)
+            )) {
                 self.clear_inline_add();
                 self.attrs.materialize()[i] = attr;
             }
@@ -5692,7 +5882,12 @@ impl ObjMap {
         vals.truncate(w);
         match attrs {
             PropAttrs::Mixed(a) => a.truncate(w),
-            PropAttrs::AllData { len } => *len = w as u32,
+            PropAttrs::AllData { len, flags } => {
+                *len = w as u32;
+                if w == 0 {
+                    *flags = PropAttrs::DEFAULT_FLAGS;
+                }
+            }
         }
         if let Some(ix) = index {
             ix.remap(&to);
@@ -6124,6 +6319,29 @@ impl StrBytes {
 
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
+    fn replace_with_vec(&mut self, buf: Vec<u8>, wellformed: bool) -> Option<Vec<u8>> {
+        let old = match std::mem::replace(
+            self,
+            if wellformed {
+                StrBytes::from_utf8(buf)
+            } else {
+                StrBytes::Wtf8(buf)
+            },
+        ) {
+            StrBytes::Utf8(s) => s.into_bytes(),
+            StrBytes::Wtf8(v) => v,
+        };
+        (old.capacity() > 0).then_some(old)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn shrink_to_inline(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
     fn ensure_heap_capacity(&mut self, target_capacity: usize) -> (*mut u8, usize, usize) {
         let bytes = self.wtf8_mut();
         if bytes.capacity() < target_capacity {
@@ -6240,6 +6458,19 @@ impl StrBytes {
     #[inline]
     fn into_vec(self) -> Vec<u8> {
         self.0
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn replace_with_vec(&mut self, buf: Vec<u8>, _wellformed: bool) -> Option<Vec<u8>> {
+        let old = std::mem::replace(&mut self.0, buf);
+        (old.capacity() > 0).then_some(old)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn shrink_to_inline(&mut self) -> Option<Vec<u8>> {
+        None
     }
 
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -6596,6 +6827,34 @@ impl StrBytes {
     #[inline]
     fn slice(&self, a: usize, b: usize) -> StrBytes {
         Self::from_slice(&self.as_slice()[a..b])
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn replace_with_vec(&mut self, buf: Vec<u8>, _wellformed: bool) -> Option<Vec<u8>> {
+        let old = if self.is_inline() {
+            None
+        } else {
+            let v = self.take_vec();
+            (v.capacity() > 0).then_some(v)
+        };
+        *self = Self::from_vec(buf);
+        old
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn shrink_to_inline(&mut self) -> Option<Vec<u8>> {
+        if self.is_inline() {
+            return None;
+        }
+        let len = unsafe { self.heap.len };
+        if len > STR_INLINE_CAP {
+            return None;
+        }
+        let old = self.take_vec();
+        *self = Self::from_slice(&old);
+        (old.capacity() > 0).then_some(old)
     }
 
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -7490,7 +7749,7 @@ impl JsStr {
 
     /// True iff this string holds any UTF-16 surrogate unit (astral scalar or
     /// lone surrogate). O(1) from `memo_state` bit 2.
-    #[cfg(feature = "python")]
+    #[cfg_attr(feature = "meter-only", allow(dead_code))]
     #[inline]
     pub(crate) fn has_surrogate(&self) -> bool {
         self.memo_state & STR_MEMO_HAS_SURROGATE != 0
@@ -7702,6 +7961,40 @@ impl JsStr {
             self.wellformed = self.bytes.is_text_or(true);
         } else {
             self.push_wtf8(&add.bytes);
+        }
+    }
+
+    /// Append bytes whose UTF-16 length and well-formedness metadata are
+    /// already known (from another `JsStr`), skipping `is_ascii` / `wtf8_units`
+    /// / `wtf8_is_wellformed` scans on `jit_concat_chain_fast`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn push_known(
+        &mut self,
+        add: &[u8],
+        units: u32,
+        ascii: bool,
+        wellformed: bool,
+        has_sur: bool,
+    ) {
+        if self.wellformed && wellformed {
+            debug_assert!(!self.frozen(), "mutated a frozen concat-memo string");
+            if self.ascii {
+                self.cursor.set(0);
+            }
+            self.units += units;
+            self.ascii &= ascii;
+            if has_sur {
+                self.memo_state |= STR_MEMO_HAS_SURROGATE;
+            }
+            if ascii {
+                self.bytes.push_ascii_bytes(add);
+            } else {
+                self.bytes.push_utf8(add);
+            }
+            self.wellformed = self.bytes.is_text_or(true);
+        } else {
+            self.push_wtf8(add);
         }
     }
 
@@ -14920,6 +15213,9 @@ impl Heap {
                 return v;
             }
         }
+        if pool_and_chain_fast_enabled() {
+            self.arr_pool_pops[0] += 1;
+        }
         Vec::with_capacity(ARR_POOL_CAPS[0])
     }
 
@@ -15640,11 +15936,58 @@ impl Heap {
             owner_and_len: owner_addr | 1,
         };
         if attrs_elide_enabled() {
-            m.attrs = PropAttrs::AllData { len: 1 };
+            m.attrs = PropAttrs::AllData {
+                len: 1,
+                flags: PropAttrs::DEFAULT_FLAGS,
+            };
         } else {
             m.attrs = PropAttrs::Mixed(vec![PropAttr::data()]);
         }
         m
+    }
+
+    /// Allocate a single-property planned side-table `ObjMap` with custom
+    /// `PropAttr` (e.g. `Object.defineProperty(fn, "name", { value: ... })`),
+    /// using a `val_slab[0]` cell and inline `PropAttrs::AllData { len: 1, flags }`
+    /// to avoid both `Vec<Value>` and `Vec<PropAttr>` `mi_malloc` allocations.
+    #[inline]
+    pub(crate) fn alloc_side_table_single_planned_with_attr(
+        &mut self,
+        val: Value,
+        attr: PropAttr,
+        plan: &'static StaticKeyPlan,
+    ) -> ObjMap {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if self.thin_alloc && fn_prop_slab_enabled() && pool_and_chain_fast_enabled() {
+            debug_assert!(plan.len() == 1 && canonical_array_index_key(&plan.keys()[0]).is_none());
+            let cap = val_slab_class_cap(0);
+            let owner_addr = std::ptr::from_mut(&mut self.val_slab[0]).expose_provenance();
+            let base = self.val_slab[0].alloc_cell(cap);
+            // SAFETY: `base` is an exclusively owned `cap`-slot cell (`cap == 4 >= 1`).
+            unsafe {
+                *std::ptr::with_exposed_provenance_mut::<Value>(base) = val;
+            }
+            let mut m = ObjMap::new_side_table();
+            m.keys = PropKeys::Planned {
+                all: PlanHandle::of_static(plan),
+                visible_len: 1,
+            };
+            m.has_element_key = plan.has_element_key();
+            m.vals = ValStore::Slab {
+                base,
+                owner_and_len: owner_addr | 1,
+            };
+            if attrs_elide_enabled() && !attr.accessor && attr.setter == Value::UNDEFINED {
+                m.attrs = PropAttrs::AllData {
+                    len: 1,
+                    flags: PropAttrs::flags_of(&attr),
+                };
+            } else {
+                m.attrs = PropAttrs::Mixed(vec![attr]);
+            }
+            return m;
+        }
+        ObjMap::side_table_single_planned_with_attr(val, attr, plan)
     }
 
     /// Fast in-place `{ ...src }` copy into an empty plain target object `dst`,
@@ -15660,7 +16003,7 @@ impl Heap {
         let n = match (&self.objs[si], &self.objs[di]) {
             (HeapObj::Object(sm), HeapObj::Object(tm))
                 if !sm.is_ctor
-                    && matches!(sm.attrs, PropAttrs::AllData { .. })
+                    && sm.attrs.is_all_default()
                     && !sm.has_holes()
                     && !sm.has_element_key
                     && !sm.keys.has_sym_key()
@@ -15746,7 +16089,10 @@ impl Heap {
             owner_and_len: owner_addr | n,
         };
         tm.set_keys(sm.keys.clone());
-        tm.attrs = PropAttrs::AllData { len: n as u32 };
+        tm.attrs = PropAttrs::AllData {
+            len: n as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         tm.shape = sm.shape;
         tm.index = sm.index.clone();
         tm.numeric_index = sm.numeric_index.clone();
@@ -15766,7 +16112,7 @@ impl Heap {
             return Vec::new();
         }
         #[cfg(not(feature = "safe-sandbox"))]
-        if cap <= BYTE_POOL_MAX_CAP {
+        if cap <= byte_pool_active_max_cap() {
             let cls = byte_pool_take_class(cap);
             self.byte_pool_asks[cls] += 1;
             if let Some(mut v) = self.byte_pool[cls].pop() {
@@ -15784,7 +16130,7 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn try_take_byte_buf_pooled(&mut self, cap: usize) -> Vec<u8> {
-        if cap > 0 && cap <= BYTE_POOL_MAX_CAP {
+        if cap > 0 && cap <= byte_pool_active_max_cap() {
             let cls = byte_pool_take_class(cap);
             if let Some(mut v) = self.byte_pool[cls].pop() {
                 v.clear();
@@ -15800,7 +16146,7 @@ impl Heap {
     #[inline]
     pub(crate) fn return_byte_buf(&mut self, v: Vec<u8>) {
         #[cfg(not(feature = "safe-sandbox"))]
-        if (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&v.capacity()) {
+        if (BYTE_POOL_CAPS[0]..=byte_pool_active_max_cap()).contains(&v.capacity()) {
             let cls = byte_pool_push_class(v.capacity());
             self.byte_pool[cls].push(v);
             return;
@@ -15815,12 +16161,98 @@ impl Heap {
     #[inline]
     pub(crate) fn note_byte_buf_demand(&mut self, cap: usize) {
         #[cfg(not(feature = "safe-sandbox"))]
-        if (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) {
+        if (BYTE_POOL_CAPS[0]..=byte_pool_active_max_cap()).contains(&cap) {
             let cls = byte_pool_push_class(cap);
             self.byte_pool_asks[cls] += 1;
         }
         #[cfg(feature = "safe-sandbox")]
         let _ = cap;
+    }
+
+    /// Pooled, metadata-preserving reseat for `jit_concat_chain_fast`: skips
+    /// reallocation when the builder already has `capacity >= cap`, takes a
+    /// buffer from `byte_pool` instead of raw `Vec::with_capacity`, preserves
+    /// `units`/`ascii`/`wellformed`/`memo_state` without rescanning UTF-8, and
+    /// recycles the replaced buffer back to `byte_pool`. Never allocates a VM
+    /// heap slot (`self.objs` does not move).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn reseat_str_buf(&mut self, ai: u32, cap: usize, last: bool) -> bool {
+        if last || cap == 0 {
+            return false;
+        }
+        let need = match self.objs.get(ai as usize) {
+            Some(HeapObj::Str(js)) => {
+                let len = js.as_bytes().len();
+                len < cap && js.bytes.capacity() < cap
+            }
+            _ => false,
+        };
+        if !need {
+            return false;
+        }
+        let mut buf = self.take_byte_buf(cap);
+        let old = if let HeapObj::Str(js) = &mut self.objs[ai as usize] {
+            buf.extend_from_slice(js.as_bytes());
+            let wf = js.wellformed;
+            js.bytes.replace_with_vec(buf, wf)
+        } else {
+            self.return_byte_buf(buf);
+            return false;
+        };
+        if let Some(old_buf) = old {
+            self.return_byte_buf(old_buf);
+        }
+        true
+    }
+
+    /// Pooled, metadata-preserving trim for `jit_concat_chain_fast`'s final
+    /// link: moves `<= STR_INLINE_CAP` results into inline SSO (zero malloc)
+    /// and skips copying when the buffer is already in the tightest `byte_pool`
+    /// bucket, recycling the oversized buffer back to `byte_pool` without
+    /// rescanning UTF-8 or allocating a VM heap slot.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn trim_str_buf(&mut self, ai: u32, cap: usize) -> bool {
+        let (len, actual_cap) = match self.objs.get(ai as usize) {
+            Some(HeapObj::Str(js)) => (js.as_bytes().len(), js.bytes.capacity()),
+            _ => return false,
+        };
+        if len * 2 > cap || cap - len < 32 || actual_cap <= len {
+            return false;
+        }
+        if len <= STR_INLINE_CAP {
+            let old = if let HeapObj::Str(js) = &mut self.objs[ai as usize] {
+                js.bytes.shrink_to_inline()
+            } else {
+                None
+            };
+            if let Some(old_buf) = old {
+                self.return_byte_buf(old_buf);
+                return true;
+            }
+            // Fall through for non-SSO builds (`safe-sandbox` / 32-bit).
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if len > 0 && len <= byte_pool_active_max_cap() {
+            let target_cls = byte_pool_take_class(len);
+            if actual_cap <= BYTE_POOL_CAPS[target_cls] {
+                return false;
+            }
+        }
+        let mut buf = self.take_byte_buf(len);
+        let old = if let HeapObj::Str(js) = &mut self.objs[ai as usize] {
+            buf.extend_from_slice(js.as_bytes());
+            let wf = js.wellformed;
+            js.bytes.replace_with_vec(buf, wf)
+        } else {
+            self.return_byte_buf(buf);
+            return false;
+        };
+        if let Some(old_buf) = old {
+            self.return_byte_buf(old_buf);
+        }
+        true
     }
 
     /// B187 stage 2: allocate a FINALIZE-BORN literal with its values in the
@@ -16728,7 +17160,11 @@ impl Heap {
         {
             return None;
         }
-        let PropAttrs::AllData { len: attr_len } = src.attrs else {
+        let PropAttrs::AllData {
+            len: attr_len,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        } = src.attrs
+        else {
             return None;
         };
         let PropKeys::Planned { all, visible_len } = &src.keys else {
@@ -16795,7 +17231,10 @@ impl Heap {
                     if let ValStore::Slab { owner_and_len, .. } = &mut m.vals {
                         *owner_and_len |= n;
                     }
-                    m.attrs = PropAttrs::AllData { len: n as u32 };
+                    m.attrs = PropAttrs::AllData {
+            len: n as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
                     m.shape = shape;
                 }
                 #[cfg(feature = "jit")]
@@ -16840,7 +17279,10 @@ impl Heap {
             visible_len: n,
         });
         m.vals = store;
-        m.attrs = PropAttrs::AllData { len: n as u32 };
+        m.attrs = PropAttrs::AllData {
+            len: n as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         m.shape = shape;
         if n >= PLANNED_INDEX_THRESHOLD {
             m.index = Some(PropIndex::build(&m.keys));
@@ -16933,7 +17375,11 @@ impl Heap {
         {
             return None;
         }
-        let PropAttrs::AllData { len: attr_len } = src.attrs else {
+        let PropAttrs::AllData {
+            len: attr_len,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        } = src.attrs
+        else {
             return None;
         };
         let PropKeys::Planned { all, visible_len } = &src.keys else {
@@ -16961,7 +17407,10 @@ impl Heap {
             visible_len: n,
         });
         m.vals = ValStore::Vec(vals);
-        m.attrs = PropAttrs::AllData { len: n as u32 };
+        m.attrs = PropAttrs::AllData {
+            len: n as u32,
+            flags: PropAttrs::DEFAULT_FLAGS,
+        };
         m.shape = shape;
         if n >= PLANNED_INDEX_THRESHOLD {
             m.index = Some(PropIndex::build(&m.keys));
@@ -18719,22 +19168,28 @@ impl Heap {
         // behind its Box a second one (the two hottest lines of `free_slot`).
         // Ask for the slot, version, gen, and hot_mirror eight entries ahead and,
         // once it has had time to arrive, a dead object's map four ahead.
-        const SLOT_AHEAD: usize = 20;
-        const MAP_AHEAD: usize = 8;
+        #[cfg(not(feature = "safe-sandbox"))]
+        let tune_pf = sweep_prefetch_tune_enabled();
+        #[cfg(feature = "safe-sandbox")]
+        let tune_pf = false;
+        let slot_ahead: usize = if tune_pf { 12 } else { 20 };
+        let map_ahead: usize = if tune_pf { 6 } else { 8 };
         let log_len = log.len();
         for j in 0..log_len {
             let idx = log[j];
-            if j + SLOT_AHEAD < log_len {
-                let a = log[j + SLOT_AHEAD] as usize;
+            if j + slot_ahead < log_len {
+                let a = log[j + slot_ahead] as usize;
                 prefetch_line(marks.as_ptr().wrapping_add(a));
                 prefetch_line(self.objs.as_ptr().wrapping_add(a));
-                prefetch_line(self.versions.as_ptr().wrapping_add(a));
-                prefetch_line(self.gen.as_ptr().wrapping_add(a));
-                #[cfg(feature = "jit")]
-                prefetch_line(self.hot_mirror.as_ptr().wrapping_add(a));
+                if !tune_pf {
+                    prefetch_line(self.versions.as_ptr().wrapping_add(a));
+                    prefetch_line(self.gen.as_ptr().wrapping_add(a));
+                    #[cfg(feature = "jit")]
+                    prefetch_line(self.hot_mirror.as_ptr().wrapping_add(a));
+                }
             }
-            if j + MAP_AHEAD < log_len {
-                let near = log[j + MAP_AHEAD] as usize;
+            if j + map_ahead < log_len {
+                let near = log[j + map_ahead] as usize;
                 #[cfg(not(feature = "safe-sandbox"))]
                 let near_dead = {
                     debug_assert!(near < n_objs);
@@ -18744,12 +19199,22 @@ impl Heap {
                 #[cfg(feature = "safe-sandbox")]
                 let near_dead = !marks[near];
                 if near_dead {
+                    if tune_pf {
+                        prefetch_line(self.versions.as_ptr().wrapping_add(near));
+                        prefetch_line(self.gen.as_ptr().wrapping_add(near));
+                    }
                     #[cfg(not(feature = "safe-sandbox"))]
                     let near_obj = unsafe { self.objs.get_unchecked(near) };
                     #[cfg(feature = "safe-sandbox")]
                     let near_obj = &self.objs[near];
                     match near_obj {
-                        HeapObj::Object(m) => prefetch_objmap(&**m),
+                        HeapObj::Object(m) => {
+                            prefetch_objmap(&**m);
+                            #[cfg(feature = "jit")]
+                            if tune_pf {
+                                prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
+                            }
+                        }
                         #[cfg(feature = "jit")]
                         HeapObj::Closure {
                             upvalues,
@@ -18761,6 +19226,9 @@ impl Heap {
                             }
                             if ready_clo_want == 0 || !upvalues.is_inline() {
                                 prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(near));
+                                if tune_pf {
+                                    prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
+                                }
                             }
                         }
                         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -18770,8 +19238,21 @@ impl Heap {
                         HeapObj::Cell => {
                             prefetch_line(self.cell_vals_mirror.as_ptr().wrapping_add(near));
                         }
-                        _ => {}
+                        #[cfg(feature = "jit")]
+                        HeapObj::Func(_) => {
+                            if tune_pf && ready_func_want == 0 {
+                                prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
+                            }
+                        }
+                        _ => {
+                            #[cfg(feature = "jit")]
+                            if tune_pf {
+                                prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
+                            }
+                        }
                     }
+                } else if tune_pf {
+                    prefetch_line(self.gen.as_ptr().wrapping_add(near));
                 }
             }
             let i = idx as usize;
@@ -19877,7 +20358,7 @@ impl Heap {
                 if pool_ok
                     && {
                         let cap = js.byte_capacity();
-                        (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) && {
+                        (BYTE_POOL_CAPS[0]..=byte_pool_active_max_cap()).contains(&cap) && {
                             let cls = byte_pool_push_class(cap);
                             self.byte_pool_want[cls] || self.byte_pool_asks[cls] != 0
                         }
@@ -20125,7 +20606,7 @@ impl Heap {
                 if pool_ok
                     && {
                         let cap = js.byte_capacity();
-                        (BYTE_POOL_CAPS[0]..=BYTE_POOL_MAX_CAP).contains(&cap) && {
+                        (BYTE_POOL_CAPS[0]..=byte_pool_active_max_cap()).contains(&cap) && {
                             let cls = byte_pool_push_class(cap);
                             self.byte_pool_want[cls] || self.byte_pool_asks[cls] != 0
                         }
@@ -20676,7 +21157,7 @@ impl Heap {
             for cls in 0..BYTE_POOL_CLASSES {
                 let asks = self.byte_pool_asks[cls];
                 let floor = if asks != 0 {
-                    (OBJ_POOL_FLOOR / 2) >> cls.min(3)
+                    (OBJ_POOL_FLOOR / 2) >> cls.min(5)
                 } else {
                     0
                 };

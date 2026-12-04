@@ -766,6 +766,15 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
+        if !self.array_memo_is_intrinsic(memo as usize, name) {
+            return None;
+        }
+        if name == "join" && crate::vm::array_join_fast_enabled() {
+            if !self.array_is_virtual(idx) {
+                return self.array_join_dense_fast(idx, args);
+            }
+            return None;
+        }
         let numeric = |v: &Value| v.is_number() || *v == Value::UNDEFINED;
         let ok = match name {
             "indexOf" | "includes" | "lastIndexOf" => args.iter().skip(1).all(numeric),
@@ -789,7 +798,7 @@ impl<'p> Vm<'p> {
                     })
             }
         };
-        if !ok || !self.array_memo_is_intrinsic(memo as usize, name) {
+        if !ok {
             return None;
         }
         if name == "slice" {
@@ -805,6 +814,267 @@ impl<'p> Vm<'p> {
             Ok(Some(v)) => Some(v),
             _ => None,
         }
+    }
+
+    /// Single-pass dense `Array.prototype.join` for plain non-virtual arrays
+    /// (`array_read_fast` already proved default prototype, no `arr_props`, no
+    /// indexed prototype properties, single realm, and intrinsic `join`).
+    /// Accumulates into a 128-byte stack buffer first (zero heap allocation
+    /// for `<= 23B` ASCII) and spills once into a pooled `Vec<u8>` without
+    /// re-scanning earlier elements. Returns `None` with zero side effects on
+    /// any non-trivial separator/element, surrogate seam, or size/budget limit.
+    #[cfg(not(feature = "meter-only"))]
+    fn array_join_dense_fast(&mut self, idx: u32, args: &[Value]) -> Option<Value> {
+        let sep_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let (sep_idx, sep_bytes_len, sep_units, sep_ascii, sep_has_sur) =
+            if sep_arg == Value::UNDEFINED {
+                (None, 1usize, 1usize, true, false)
+            } else if sep_arg.is_heap() {
+                let si = sep_arg.heap_index();
+                match self.heap.get(si) {
+                    HeapObj::Str(js) if js.is_wellformed() => {
+                        let b = js.as_bytes();
+                        let ascii = js.is_ascii();
+                        let has_sur = !ascii && js.has_surrogate();
+                        (Some(si), b.len(), js.units(), ascii, has_sur)
+                    }
+                    _ => return None,
+                }
+            } else {
+                return None;
+            };
+
+        let len = match self.heap.get(idx) {
+            HeapObj::Array(items) => items.len(),
+            _ => return None,
+        };
+        if len == 0 {
+            return Some(Value::heap(crate::heap::INTERN_EMPTY));
+        }
+        if len == 1 {
+            let v = match self.heap.get(idx) {
+                HeapObj::Array(items) => items[0],
+                _ => return None,
+            };
+            if v.is_nullish() || v.is_hole() {
+                return Some(Value::heap(crate::heap::INTERN_EMPTY));
+            }
+            if v.is_heap() {
+                return matches!(self.heap.get(v.heap_index()), HeapObj::Str(_)).then_some(v);
+            }
+            if v.is_int() {
+                let (buf, start) = super::coerce::fmt_i32_buf(v.as_int());
+                let s = &buf[start..];
+                if s.len() == 1 {
+                    return Some(Value::heap(s[0] as u32));
+                }
+                self.preflight_guest_string_size(s.len()).ok()?;
+                let js = crate::heap::JsStr::from_ascii_slice(s);
+                return Some(Value::heap(self.heap.alloc_str_settled_packed_ascii(js)));
+            }
+            if v.is_bool() {
+                let s: &[u8] = if v.as_bool() { b"true" } else { b"false" };
+                self.preflight_guest_string_size(s.len()).ok()?;
+                let js = crate::heap::JsStr::from_ascii_slice(s);
+                return Some(Value::heap(self.heap.alloc_str_settled_packed_ascii(js)));
+            }
+            return None;
+        }
+
+        const STACK_CAP: usize = 128;
+        let mut stack = [0u8; STACK_CAP];
+        let mut stack_len = 0usize;
+        let mut total_units = 0usize;
+        let mut all_ascii = sep_ascii;
+        let mut has_sur = sep_has_sur;
+        let mut spill_k: Option<usize> = None;
+
+        {
+            let sep: &[u8] = match sep_idx {
+                None => b",",
+                Some(si) => match self.heap.get(si) {
+                    HeapObj::Str(js) => js.as_bytes(),
+                    _ => return None,
+                },
+            };
+            let HeapObj::Array(items) = self.heap.get(idx) else {
+                return None;
+            };
+            for (k, &v) in items.iter().enumerate() {
+                let add_sep = if k != 0 { sep_bytes_len } else { 0 };
+                let mut int_buf = [0u8; 16];
+                let (elem, e_units, e_ascii, e_sur): (&[u8], usize, bool, bool) =
+                    if v.is_nullish() || v.is_hole() {
+                        (&[], 0, true, false)
+                    } else if v.is_heap() {
+                        match self.heap.get(v.heap_index()) {
+                            HeapObj::Str(js) if js.is_wellformed() => {
+                                let b = js.as_bytes();
+                                let ascii = js.is_ascii();
+                                let sur = !ascii && js.has_surrogate();
+                                (b, js.units(), ascii, sur)
+                            }
+                            _ => return None,
+                        }
+                    } else if v.is_int() {
+                        let (b, start) = super::coerce::fmt_i32_buf(v.as_int());
+                        let slen = b.len() - start;
+                        int_buf[..slen].copy_from_slice(&b[start..]);
+                        (&int_buf[..slen], slen, true, false)
+                    } else if v.is_bool() {
+                        if v.as_bool() {
+                            (b"true", 4, true, false)
+                        } else {
+                            (b"false", 5, true, false)
+                        }
+                    } else {
+                        return None;
+                    };
+                let add_total = add_sep + elem.len();
+                if stack_len + add_total > STACK_CAP {
+                    spill_k = Some(k);
+                    break;
+                }
+                if add_sep != 0 {
+                    stack[stack_len..stack_len + add_sep].copy_from_slice(sep);
+                    stack_len += add_sep;
+                    total_units += sep_units;
+                }
+                if !elem.is_empty() {
+                    stack[stack_len..stack_len + elem.len()].copy_from_slice(elem);
+                    stack_len += elem.len();
+                    total_units += e_units;
+                    all_ascii &= e_ascii;
+                    has_sur |= e_sur;
+                }
+            }
+        }
+
+        let Some(k_spill) = spill_k else {
+            if stack_len == 0 {
+                return Some(Value::heap(crate::heap::INTERN_EMPTY));
+            }
+            if stack_len == 1 && all_ascii {
+                return Some(Value::heap(stack[0] as u32));
+            }
+            self.preflight_guest_string_size(stack_len).ok()?;
+            if all_ascii && stack_len <= crate::heap::STR_INLINE_CAP {
+                let js = crate::heap::JsStr::from_ascii_slice(&stack[..stack_len]);
+                return Some(Value::heap(self.heap.alloc_str_settled_packed_ascii(js)));
+            }
+            let mut out = self.heap.take_byte_buf(stack_len);
+            out.extend_from_slice(&stack[..stack_len]);
+            let js = crate::heap::JsStr::from_utf8_known(out, total_units, all_ascii, has_sur);
+            return Some(Value::heap(self.heap.alloc_str_settled(js)));
+        };
+
+        let avg = if k_spill > 0 {
+            (stack_len / k_spill).max(4)
+        } else {
+            32
+        };
+        let est = stack_len
+            .saturating_add(avg.saturating_mul(len - k_spill))
+            .max(256)
+            .min(super::MAX_STRING_BYTES);
+        if self.preflight_guest_string_size(est).is_err() {
+            return None;
+        }
+        let mut out: Vec<u8> = if est <= crate::heap::BYTE_POOL_MAX_CAP {
+            self.heap.take_byte_buf(est)
+        } else {
+            let mut v = Vec::new();
+            if v.try_reserve(est).is_err() {
+                return None;
+            }
+            v
+        };
+        out.extend_from_slice(&stack[..stack_len]);
+
+        let mut ok = true;
+        {
+            let sep: &[u8] = match sep_idx {
+                None => b",",
+                Some(si) => match self.heap.get(si) {
+                    HeapObj::Str(js) => js.as_bytes(),
+                    _ => {
+                        ok = false;
+                        b""
+                    }
+                },
+            };
+            if ok {
+                if let HeapObj::Array(items) = self.heap.get(idx) {
+                    for (offset, &v) in items[k_spill..].iter().enumerate() {
+                        let k = k_spill + offset;
+                        let add_sep = if k != 0 { sep_bytes_len } else { 0 };
+                        let mut int_buf = [0u8; 16];
+                        let (elem, e_units, e_ascii, e_sur): (&[u8], usize, bool, bool) =
+                            if v.is_nullish() || v.is_hole() {
+                                (&[], 0, true, false)
+                            } else if v.is_heap() {
+                                match self.heap.get(v.heap_index()) {
+                                    HeapObj::Str(js) if js.is_wellformed() => {
+                                        let b = js.as_bytes();
+                                        let ascii = js.is_ascii();
+                                        let sur = !ascii && !has_sur && b.iter().any(|&c| c >= 0xF0);
+                                        (b, js.units(), ascii, sur)
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else if v.is_int() {
+                                let (b, start) = super::coerce::fmt_i32_buf(v.as_int());
+                                let slen = b.len() - start;
+                                int_buf[..slen].copy_from_slice(&b[start..]);
+                                (&int_buf[..slen], slen, true, false)
+                            } else if v.is_bool() {
+                                if v.as_bool() {
+                                    (b"true", 4, true, false)
+                                } else {
+                                    (b"false", 5, true, false)
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            };
+                        let Some(next_len) = out.len().checked_add(add_sep).and_then(|n| n.checked_add(elem.len())) else {
+                            ok = false;
+                            break;
+                        };
+                        if next_len > super::MAX_STRING_BYTES {
+                            ok = false;
+                            break;
+                        }
+                        if next_len > out.capacity() && out.try_reserve(next_len - out.len()).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        if add_sep != 0 {
+                            out.extend_from_slice(sep);
+                            total_units += sep_units;
+                        }
+                        if !elem.is_empty() {
+                            out.extend_from_slice(elem);
+                            total_units += e_units;
+                            all_ascii &= e_ascii;
+                            has_sur |= e_sur;
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+        }
+
+        if !ok || self.preflight_guest_string_size(out.len()).is_err() {
+            self.heap.return_byte_buf(out);
+            return None;
+        }
+        let js = crate::heap::JsStr::from_utf8_known(out, total_units, all_ascii, has_sur);
+        Some(Value::heap(self.heap.alloc_str_settled(js)))
     }
 
     /// The dense mutators called past the builtin call chain, by compiled

@@ -158,6 +158,28 @@ env_off_switch! {
     fn empty_shape_absent_enabled() = "ZIPP_NO_EMPTY_SHAPE_ABSENT"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_MEGA_PASS_KEY_ID=1`: do not pass `key_id` from `<stub:mega_prop>`
+    /// / `<stub:mega_set>` into `jit_get_prop_miss` / `jit_set_prop_miss`
+    /// (same-binary A/B).
+    fn mega_pass_key_id_enabled() = "ZIPP_NO_MEGA_PASS_KEY_ID"
+}
+
+#[cfg(not(feature = "meter-only"))]
+env_off_switch! {
+    /// `ZIPP_NO_ARRAY_JOIN_FAST=1`: bypass single-pass `array_join_dense_fast`
+    /// in `array_read_fast` (same-binary A/B).
+    fn array_join_fast_enabled() = "ZIPP_NO_ARRAY_JOIN_FAST"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_BUILTIN_ITER_ARR_FAST=1`: bypass the `arr_mirror_live` +
+    /// direct-mapped `array_subproto_iter_memo` fast path in `builtin_iter_fast`
+    /// (same-binary A/B).
+    fn builtin_iter_arr_fast_enabled() = "ZIPP_NO_BUILTIN_ITER_ARR_FAST"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys

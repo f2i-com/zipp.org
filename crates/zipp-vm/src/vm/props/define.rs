@@ -1022,7 +1022,9 @@ impl<'p> Vm<'p> {
                             crate::bytecode::StaticKeyPlan::new(vec!["length".into()])
                         })
                     };
-                    let m = ObjMap::side_table_single_planned_with_attr(stored, attr, plan);
+                    let m = self
+                        .heap
+                        .alloc_side_table_single_planned_with_attr(stored, attr, plan);
                     self.heap.clear_leaf(idx);
                     self.heap.mark_has_side_props(idx);
                     self.fn_props.insert(idx, m);

@@ -13388,14 +13388,17 @@ pub(crate) fn emit_mega_get_prop_stub(
     let shape_hit = ops.new_dynamic_label();
     let dict_shape_hit = ops.new_dynamic_label();
     let shape_special = ops.new_dynamic_label();
+    let shape_special_raw = ops.new_dynamic_label();
     let class_prop = ops.new_dynamic_label();
     let class_hit = ops.new_dynamic_label();
     let es5_proto = ops.new_dynamic_label();
     let es5_proto_probe = ops.new_dynamic_label();
     let ret_undef = ops.new_dynamic_label();
     let ret_deopt = ops.new_dynamic_label();
+    let slow_hi = ops.new_dynamic_label();
     let slow = ops.new_dynamic_label();
     let fn_absent_on = crate::vm::fn_absent_memo_enabled();
+    let pass_key_id = crate::vm::mega_pass_key_id_enabled();
     dynasm!(ops
         ; => full_lbl
         ; mov rax, rdx
@@ -13424,13 +13427,13 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; shl rax, 5
         ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
-        ; jz => slow
+        ; jz => slow_hi
         ; add r11, rax
         ; cmp QWORD [r11], rcx
         ; je => shape_hit
         ; add r11, 16
         ; cmp QWORD [r11], rcx
-        ; jne => slow
+        ; jne => slow_hi
         ; => shape_hit
         ; mov eax, DWORD [r11 + 8]
         ; test eax, eax
@@ -13441,6 +13444,7 @@ pub(crate) fn emit_mega_get_prop_stub(
 
         ; => shape_special
         ; shr rcx, 32
+        ; => shape_special_raw
         ; mov r10d, DWORD [r10 + JIT_HOT_FID_OFF as i32]
         ; cmp r10d, crate::heap::FID_MIRROR_NONE as i32
         ; jne => class_prop
@@ -13481,9 +13485,9 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; shl rcx, 32
-        ; mov eax, r10d
-        ; or rax, rcx
+        ; mov eax, ecx
+        ; shl rax, 32
+        ; or rax, r10
         ; cmp QWORD [r11], rax
         ; je > class_way_hit
         ; add r11, 32
@@ -13547,19 +13551,19 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; shl rcx, 32
-        ; mov eax, r10d
-        ; or rax, rcx
+        ; mov eax, ecx
+        ; shl rax, 32
+        ; or rax, r10
         ; cmp QWORD [r11], rax
         ; jne => slow
         ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
         ; cmp DWORD [r11 + 8], eax
         ; jne => slow
-        ; mov ecx, DWORD [r11 + 12]
-        ; cmp ecx, -1
+        ; mov eax, DWORD [r11 + 12]
+        ; cmp eax, -1
         ; je => ret_undef
         ; mov r10, [r11 + 16]
-        ; mov rax, [r10 + rcx * 8]
+        ; mov rax, [r10 + rax * 8]
         ; cmp QWORD [r11 + 24], 0
         ; jne > es5_getter
         ; mov r11, QWORD Value::UNINITIALIZED.bits() as i64
@@ -13610,18 +13614,18 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; shl rax, 5
         ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
-        ; jz => slow
+        ; jz => slow_hi
         ; add r11, rax
         ; cmp QWORD [r11], rcx
         ; je => dict_shape_hit
         ; add r11, 16
         ; cmp QWORD [r11], rcx
-        ; jne => slow
+        ; jne => slow_hi
         ; => dict_shape_hit
         ; mov eax, DWORD [r11 + 8]
         ; test eax, eax
         ; js => shape_special
-        ; jmp => slow
+        ; jmp => slow_hi
 
         ; => check_fn_dict
         ; mov eax, DWORD [r10 + JIT_HOT_FID_OFF as i32]
@@ -13663,9 +13667,10 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; shl rcx, 32
-        ; mov eax, edx
-        ; or rax, rcx
+        ; mov eax, ecx
+        ; shl rax, 32
+        ; mov r10d, edx
+        ; or rax, r10
         ; cmp QWORD [r11], rax
         ; jne => slow
         ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
@@ -13688,11 +13693,22 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r10, [r10 + r11 * 8]
         ; lea r10, [r10 + r11 * 8]
-        ; jmp => shape_special
+        ; jmp => shape_special_raw
 
+        ; => slow_hi
+        ; shr rcx, 32
         ; => slow
         ; test r8d, r8d
         ; js => ret_deopt
+    );
+    if pass_key_id {
+        dynasm!(ops
+            ; shl rcx, 32
+            ; mov r8d, r8d
+            ; or r8, rcx
+        );
+    }
+    dynasm!(ops
         ; mov rcx, rdi
         ; mov rax, QWORD get_prop_miss_helper as i64
         ; jmp rax
@@ -13733,9 +13749,11 @@ pub(crate) fn emit_mega_set_prop_stub(
     let dict_body = ops.new_dynamic_label();
     let set_shape_hit = ops.new_dynamic_label();
     let add_way_try = ops.new_dynamic_label();
+    let add_slow = ops.new_dynamic_label();
     let barrier = ops.new_dynamic_label();
     let ret_ok = ops.new_dynamic_label();
     let slow = ops.new_dynamic_label();
+    let pass_key_id = crate::vm::mega_pass_key_id_enabled();
     dynasm!(ops
         ; => full_lbl
         ; mov rax, rdx
@@ -13805,9 +13823,10 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; shl rcx, 32
-        ; mov eax, edx
-        ; or rax, rcx
+        ; mov eax, ecx
+        ; shl rax, 32
+        ; mov r10d, edx
+        ; or rax, r10
         ; cmp QWORD [r11], rax
         ; jne => slow
         ; cmp QWORD [r11 + 24], 1
@@ -13835,9 +13854,10 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; test r11, r11
         ; jz => slow
         ; add r11, rax
-        ; shl rcx, 32
-        ; mov eax, edx
-        ; or rax, rcx
+        ; mov eax, ecx
+        ; shl rax, 32
+        ; mov r10d, edx
+        ; or rax, r10
         ; cmp QWORD [r11], rax
         ; jne => slow
         ; cmp QWORD [r11 + 24], 1
@@ -13921,32 +13941,33 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; jne => slow
         ; cmp QWORD [r11 + 32], 0
         ; je => slow
+        ; mov DWORD [rsp + 24], ecx
         ; movzx ecx, BYTE [r11 + 40]
         ; mov eax, ecx
         ; and eax, 1
         ; cmp eax, DWORD [rsp + 16]
-        ; jne => slow
+        ; jne => add_slow
         ; test ecx, 1
         ; jz > add_chk_chain
         ; mov eax, DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32]
         ; cmp DWORD [r11 + 20], eax
-        ; jne => slow
+        ; jne => add_slow
         ; mov eax, DWORD [rsp + 8]
         ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; mov eax, DWORD [r10 + rax * 4]
         ; cmp DWORD [r11 + 16], eax
-        ; jne => slow
+        ; jne => add_slow
         ; add_chk_chain:
         ; test ecx, 2
         ; jz > add_chk_ver
         ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
         ; cmp DWORD [r11 + 24], eax
-        ; jne => slow
+        ; jne => add_slow
         ; add_chk_ver:
         ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; mov eax, edx
         ; cmp DWORD [r10 + rax * 4], 0x7FFF_FFFEu32 as i32
-        ; ja => slow
+        ; ja => add_slow
     );
     if rl.obj_stride > 0 && (rl.obj_stride as u32).is_power_of_two() {
         let sh = rl.obj_stride.trailing_zeros() as i8;
@@ -13965,24 +13986,24 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; add rax, [rdi + JIT_OBJS_RAW_OFFSET as i32]
         ; mov r10, [rax + rl.obj_box_off]
         ; test BYTE [r10 + rl.extra_flags], crate::heap::OBJ_FLAG_INLINE_ADD as i8
-        ; jz => slow
+        ; jz => add_slow
         ; mov eax, DWORD [r11]
         ; cmp DWORD [r10 + rl.shape], eax
-        ; jne => slow
+        ; jne => add_slow
         ; cmp BYTE [r10 + rl.extensible], 0
-        ; je => slow
+        ; je => add_slow
         ; cmp BYTE [r10 + rl.is_ctor], 0
-        ; jne => slow
+        ; jne => add_slow
         ; cmp BYTE [r10 + rl.class_proto], 0
-        ; jne => slow
+        ; jne => add_slow
         ; mov rax, [r10 + rl.vals_owner_len]
         ; mov ecx, eax
         ; and ecx, crate::heap::VAL_SLAB_OWNER_LEN_MASK as i32
         ; cmp ecx, DWORD [r11 + 28]
-        ; jne => slow
+        ; jne => add_slow
         ; and rax, !(crate::heap::VAL_SLAB_OWNER_LEN_MASK as i32)
         ; cmp rcx, [rax + rl.val_slab_cap_off]
-        ; jae => slow
+        ; jae => add_slow
         // Commit in-place slab append + shape transition + mirror + version bump.
         ; mov rax, [r10 + rl.vals_base]
         ; mov [rax + rcx * 8], r8
@@ -14033,7 +14054,16 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; xor eax, eax
         ; ret
 
+        ; => add_slow
+        ; mov ecx, DWORD [rsp + 24]
         ; => slow
+    );
+    if pass_key_id {
+        dynasm!(ops
+            ; mov DWORD [rsp + 44], ecx
+        );
+    }
+    dynasm!(ops
         ; mov rcx, rdi
         ; mov rax, QWORD set_prop_miss_helper as i64
         ; jmp rax

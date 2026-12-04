@@ -10017,9 +10017,17 @@ pub(crate) extern "win64" fn jit_concat_chain_fast(
         // pointer) must not cross a slot-moving collection. The reseat, the
         // trim and the buffer growth are all the JsStr's own Rust Vec — they
         // never touch the VM heap (which is what the debug asserts pin).
+        let pool_chain = crate::heap::pool_and_chain_fast_enabled();
         if b.is_int() {
+            if pool_chain {
+                if vm.heap.reseat_str_buf(ai, cap, last) {
+                    chainstats::reseat();
+                }
+            }
             if let HeapObj::Str(js) = vm.heap.get_mut(ai) {
-                chain_reseat(js, cap, last);
+                if !pool_chain {
+                    chain_reseat(js, cap, last);
+                }
                 let n = b.as_int();
                 if (0..=9).contains(&n) {
                     js.push_ascii(b'0' + n as u8);
@@ -10027,8 +10035,13 @@ pub(crate) extern "win64" fn jit_concat_chain_fast(
                     let (buf, start) = super::coerce::fmt_i32_buf(n);
                     js.push_wtf8(&buf[start..]);
                 }
-                if last {
+                if last && !pool_chain {
                     chain_trim(js, cap);
+                }
+                if last && pool_chain {
+                    if vm.heap.trim_str_buf(ai, cap) {
+                        chainstats::trim();
+                    }
                 }
                 #[cfg(debug_assertions)]
                 debug_assert_eq!(heap_len, vm.heap.len(), "in-place int arm allocated");
@@ -10045,29 +10058,56 @@ pub(crate) extern "win64" fn jit_concat_chain_fast(
             // later `&mut` retags the slot vector, a DIFFERENT allocation from
             // the leaf's byte buffer (a JsStr owns its Vec), so the leaf
             // pointer keeps its provenance.
-            let leaf = match vm.heap.get(b.heap_index()) {
-                HeapObj::Str(vs) => {
-                    let bytes = vs.as_bytes();
-                    Some((bytes.as_ptr(), bytes.len()))
-                }
-                _ => None, // rope leaf → generic (O(1) rope links preserved)
-            };
-            if let Some((ptr, len)) = leaf {
-                if let HeapObj::Str(js) = vm.heap.get_mut(ai) {
-                    chain_reseat(js, cap, last);
-                    // SAFETY: distinct slots (`b.heap_index() != ai`), and a
-                    // JsStr owns its byte Vec, so the leaf's buffer and the
-                    // builder's are disjoint allocations; nothing since the
-                    // leaf pointer was taken has allocated on the VM heap or
-                    // written to the leaf, so its slot cannot have moved.
-                    unsafe { js.push_wtf8(std::slice::from_raw_parts(ptr, len)) };
-                    if last {
-                        chain_trim(js, cap);
+            let is_flat_str = matches!(vm.heap.get(b.heap_index()), HeapObj::Str(_));
+            if is_flat_str {
+                if pool_chain {
+                    if vm.heap.reseat_str_buf(ai, cap, last) {
+                        chainstats::reseat();
                     }
-                    #[cfg(debug_assertions)]
-                    debug_assert_eq!(heap_len, vm.heap.len(), "in-place str arm allocated");
-                    chainstats::fast_str();
-                    return a_bits;
+                }
+                let leaf = match vm.heap.get(b.heap_index()) {
+                    HeapObj::Str(vs) => {
+                        let bytes = vs.as_bytes();
+                        Some((
+                            bytes.as_ptr(),
+                            bytes.len(),
+                            vs.units() as u32,
+                            vs.is_ascii(),
+                            vs.is_wellformed(),
+                            vs.has_surrogate(),
+                        ))
+                    }
+                    _ => None, // rope leaf → generic (O(1) rope links preserved)
+                };
+                if let Some((ptr, len, l_units, l_ascii, l_wf, l_sur)) = leaf {
+                    if let HeapObj::Str(js) = vm.heap.get_mut(ai) {
+                        if !pool_chain {
+                            chain_reseat(js, cap, last);
+                        }
+                        // SAFETY: distinct slots (`b.heap_index() != ai`), and a
+                        // JsStr owns its byte Vec, so the leaf's buffer and the
+                        // builder's are disjoint allocations; nothing since the
+                        // leaf pointer was taken has allocated on the VM heap or
+                        // written to the leaf, so its slot cannot have moved.
+                        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                        if pool_chain {
+                            js.push_known(slice, l_units, l_ascii, l_wf, l_sur);
+                        } else {
+                            js.push_wtf8(slice);
+                        }
+                        if last && !pool_chain {
+                            chain_trim(js, cap);
+                        }
+                        if last && pool_chain {
+                            if vm.heap.trim_str_buf(ai, cap) {
+                                chainstats::trim();
+                            }
+                        }
+                        #[cfg(debug_assertions)]
+                        debug_assert_eq!(heap_len, vm.heap.len(), "in-place str arm allocated");
+                        chainstats::fast_str();
+                        return a_bits;
+                    }
                 }
             }
         }
@@ -12735,9 +12775,11 @@ pub(crate) extern "win64" fn jit_dv_method_call(
 pub(crate) extern "win64" fn jit_get_prop_miss(
     vm: *mut core::ffi::c_void,
     obj_bits: u64,
-    site_idx: u32,
+    site_and_key: u64,
     packed: u64,
 ) -> u64 {
+    let site_idx = site_and_key as u32;
+    let passed_key_id = (site_and_key >> 32) as u32;
     let obj = Value::from_bits(obj_bits);
     // No cache holds a primitive: `n.toFixed`, and the TypeError of `null.x`.
     if !obj.is_heap() {
@@ -12784,7 +12826,12 @@ pub(crate) extern "win64" fn jit_get_prop_miss(
     {
         settle_arr_mirror_after_store(vm, idx);
     }
-    let key_id = vm.prop_key_id(func_id, name_idx);
+    let key_id = if passed_key_id != 0 {
+        debug_assert_eq!(passed_key_id, vm.prop_key_id(func_id, name_idx));
+        passed_key_id
+    } else {
+        vm.prop_key_id(func_id, name_idx)
+    };
     let plain_set_key = is_plain_set_key(key);
     // ── fast cross-site (shape, key) memo via hot mirror ──
     // Checked BEFORE `jit_class_read_hit`, `vm.heap.get(idx)` (cold DRAM
@@ -15560,6 +15607,7 @@ fn jit_add_way_hit(
     name_idx: u32,
     idx: u32,
     val_bits: u64,
+    key_id_cache: &mut u32,
 ) -> bool {
     let (before, cls_opt) = match vm.heap.get(idx) {
         HeapObj::Object(m) if m.extensible && !m.is_ctor => {
@@ -15585,7 +15633,15 @@ fn jit_add_way_hit(
                     && vm.class_proto_epoch == w.epoch
             };
             if ok && (!w.has_chain || vm.heap.chain_epoch == w.chain_epoch) {
-                let key_id = vm.prop_key_id(func_id, name_idx);
+                let key_id = if *key_id_cache != 0 {
+                    *key_id_cache
+                } else {
+                    let k = vm.prop_key_id(func_id, name_idx);
+                    if crate::vm::mega_pass_key_id_enabled() {
+                        *key_id_cache = k;
+                    }
+                    k
+                };
                 if key_id != 0 {
                     jit_add_memo_put(vm, key_id, &w);
                 }
@@ -15611,7 +15667,15 @@ fn jit_add_way_hit(
         } else {
             (false, add_way_proto(vm, idx))
         };
-        let key_id = vm.prop_key_id(func_id, name_idx);
+        let key_id = if *key_id_cache != 0 {
+            *key_id_cache
+        } else {
+            let k = vm.prop_key_id(func_id, name_idx);
+            if crate::vm::mega_pass_key_id_enabled() {
+                *key_id_cache = k;
+            }
+            k
+        };
         if key_id == 0 {
             return None;
         }
@@ -15671,8 +15735,10 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
     obj_bits: u64,
     val_bits: u64,
     packed: u64,
-    site_idx: u32,
+    site_and_key: u64,
 ) -> u64 {
+    let site_idx = site_and_key as u32;
+    let mut key_id_cache = (site_and_key >> 32) as u32;
     let obj = Value::from_bits(obj_bits);
     if !obj.is_heap() {
         return crate::codegen::PROP_VIA_IC;
@@ -15718,7 +15784,12 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
         if let Some((vals_ptr, slot, version)) =
             vm.set_fn_prop_plain_fast(idx, key, Value::from_bits(val_bits))
         {
-            let key_id = vm.prop_key_id(func_id, name_idx);
+            let key_id = if key_id_cache != 0 {
+                debug_assert_eq!(key_id_cache, vm.prop_key_id(func_id, name_idx));
+                key_id_cache
+            } else {
+                vm.prop_key_id(func_id, name_idx)
+            };
             dict_prop_memo_put(
                 vm,
                 idx,
@@ -15731,14 +15802,23 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
             return 0;
         }
     }
-    if jit_add_way_hit(vm, site_idx, func_id, name_idx, idx, val_bits) {
+    if jit_add_way_hit(vm, site_idx, func_id, name_idx, idx, val_bits, &mut key_id_cache) {
         return 0;
     }
     // A store the receiver's class chain is known to answer (a setter, a
     // method the instance shadows): `set_prop`'s, with nothing more asked
     // here. After the add way, so a constructor's adds are not asked this.
     if class_set_memo_enabled() && !vm.class_set_memo.is_empty() {
-        let key_id = vm.prop_key_id(func_id, name_idx);
+        let key_id = if key_id_cache != 0 {
+            debug_assert_eq!(key_id_cache, vm.prop_key_id(func_id, name_idx));
+            key_id_cache
+        } else {
+            let k = vm.prop_key_id(func_id, name_idx);
+            if crate::vm::mega_pass_key_id_enabled() {
+                key_id_cache = k;
+            }
+            k
+        };
         if class_set_memo_hit(vm, idx, key_id) {
             return crate::codegen::PROP_VIA_IC;
         }
@@ -15762,7 +15842,12 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
         let guardable = matches!(vm.heap.get(idx), HeapObj::Object(m) if m.shape_guardable());
         icstats::set_miss(guardable);
     }
-    let key_id = vm.prop_key_id(func_id, name_idx);
+    let key_id = if key_id_cache != 0 {
+        debug_assert_eq!(key_id_cache, vm.prop_key_id(func_id, name_idx));
+        key_id_cache
+    } else {
+        vm.prop_key_id(func_id, name_idx)
+    };
     // Fast cross-site (shape, key) writable-slot memo via the hot mirror for
     // Direct or thrashing sites (`store_barrier` already ran above; `class_proto`
     // and exotics are pinned to DICT so never match).

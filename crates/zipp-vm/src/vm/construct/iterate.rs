@@ -1469,12 +1469,32 @@ impl<'p> Vm<'p> {
             return false;
         }
         let idx = v.heap_index();
-        let (slot, holder, default) = match self.heap.get(idx) {
-            HeapObj::Array(_) => (0, self.arr_proto, self.default_array_iter),
-            HeapObj::Set(_) => (1, self.set_proto, self.default_set_iter),
-            HeapObj::Map { .. } => (2, self.map_proto, self.default_map_iter),
+        let arr_fast = crate::vm::builtin_iter_arr_fast_enabled();
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let (slot, holder, default, live_arr_mirror) =
+            if arr_fast && self.heap.arr_mirror_live(idx) {
+                (0, self.arr_proto, self.default_array_iter, true)
+            } else {
+                match self.heap.get(idx) {
+                    HeapObj::Array(_) => (0, self.arr_proto, self.default_array_iter, false),
+                    HeapObj::Set(_) => (1, self.set_proto, self.default_set_iter, false),
+                    HeapObj::Map { .. } => (2, self.map_proto, self.default_map_iter, false),
+                    // A primitive has no own properties and always %String.prototype%.
+                    HeapObj::Str(_) | HeapObj::Cons { .. } => {
+                        (3, self.str_proto, self.default_string_iter, false)
+                    }
+                    _ => return false,
+                }
+            };
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        let (slot, holder, default, live_arr_mirror) = match self.heap.get(idx) {
+            HeapObj::Array(_) => (0, self.arr_proto, self.default_array_iter, false),
+            HeapObj::Set(_) => (1, self.set_proto, self.default_set_iter, false),
+            HeapObj::Map { .. } => (2, self.map_proto, self.default_map_iter, false),
             // A primitive has no own properties and always %String.prototype%.
-            HeapObj::Str(_) | HeapObj::Cons { .. } => (3, self.str_proto, self.default_string_iter),
+            HeapObj::Str(_) | HeapObj::Cons { .. } => {
+                (3, self.str_proto, self.default_string_iter, false)
+            }
             _ => return false,
         };
         // An own property (an own `@@iterator`, or any the side table holds)
@@ -1486,13 +1506,19 @@ impl<'p> Vm<'p> {
                 if let Some(m) = self.arr_props.get(&idx) {
                     if m.pos("@@iterator").is_some()
                         || (closes && m.pos("return").is_some())
-                        || (slot == 0 && m.overlays_elements())
+                        || (!live_arr_mirror && slot == 0 && m.overlays_elements())
                     {
                         return false;
                     }
                 }
             }
-            if let Some(&first_proto) = self.proto_of.get(&idx) {
+            let first_proto_opt = if arr_fast {
+                let raw = self.proto_of.raw_bits(idx);
+                (raw != 0).then(|| Value::from_bits(raw))
+            } else {
+                self.proto_of.get(&idx).copied()
+            };
+            if let Some(first_proto) = first_proto_opt {
                 if !first_proto.is_heap() {
                     return false;
                 }
@@ -1502,15 +1528,27 @@ impl<'p> Vm<'p> {
                     reached = true;
                 } else {
                     let first_ver = self.heap.version_of(first_idx);
-                    for cell in &self.array_subproto_iter_memo {
-                        let (p_idx, p_ver, p_holder) = cell.get();
+                    if arr_fast {
+                        let slot_i = (first_idx as usize) & 3;
+                        let (p_idx, p_ver, p_holder) = self.array_subproto_iter_memo[slot_i].get();
                         if p_idx == first_idx
                             && p_ver == first_ver
                             && p_holder == holder
-                            && self.proto_of.get(&first_idx) == Some(&Value::heap(holder))
+                            && self.proto_of.raw_bits(first_idx) == Value::heap(holder).bits()
                         {
                             reached = true;
-                            break;
+                        }
+                    } else {
+                        for cell in &self.array_subproto_iter_memo {
+                            let (p_idx, p_ver, p_holder) = cell.get();
+                            if p_idx == first_idx
+                                && p_ver == first_ver
+                                && p_holder == holder
+                                && self.proto_of.get(&first_idx) == Some(&Value::heap(holder))
+                            {
+                                reached = true;
+                                break;
+                            }
                         }
                     }
                 }
