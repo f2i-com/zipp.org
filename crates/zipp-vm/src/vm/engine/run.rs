@@ -3751,6 +3751,15 @@ impl<'p> Vm<'p> {
             None if self.active_realm.is_none() => self.main_const_names(),
             None => None,
         };
+        // And the main program's `let`s and classes, which are uninitialized
+        // until their declarations run: an assignment before that is the
+        // ReferenceError it is in the program's own code, where the plain
+        // store of a free name would have initialized the binding. (A
+        // module's are its own bindings, not globals.)
+        let outer_lexicals = match module_scope {
+            None if self.active_realm.is_none() => self.main_lexical_names(),
+            _ => None,
+        };
         // 2. Compile in eval mode (top-level returns its completion value).
         let eval_prog = match crate::compile::compile_eval(
             &ast,
@@ -3793,6 +3802,7 @@ impl<'p> Vm<'p> {
             // Installed just below, with nothing installed in between.
             Some(self.static_key_plan_budget()),
             outer_consts,
+            outer_lexicals,
         ) {
             Ok(p) => p,
             Err(e) => return Err(Thrown(format!("SyntaxError: {e}"))),

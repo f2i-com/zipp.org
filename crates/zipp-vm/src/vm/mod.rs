@@ -4271,6 +4271,8 @@ pub struct Vm<'p> {
     /// first run-time compile that asks (`Vm::main_const_names`); the inner
     /// `None` is a program with none.
     main_consts: Option<Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>>,
+    /// The same for its top-level `let`s and classes (`Vm::main_lexical_names`).
+    main_lexicals: Option<Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>>,
     /// Unified-function-id ranges of main-program nested functions installed
     /// past `main_func_count` by `LazySession` when pre-parser-skipped bodies
     /// compile on demand. Merged when contiguous so this holds only a few entries.

@@ -170,6 +170,24 @@ impl<'a> FnCompiler<'a> {
                 return;
             }
         }
+        // A global named inside an eval zone when the static store cannot
+        // take `StoreGlobalDyn` (a program's own `let`/`const`/`class`, or
+        // strict code inside a sloppy eval zone): a `var` an eval declared
+        // into the function (or one around it) is nearer than the global,
+        // and whether there is one is known only when the store runs. Ask
+        // then; the other arm is the static store, with its TDZ, strict and
+        // immutability checks.
+        if let Binding::Global(idx) = b {
+            if self.lexical_global_in_eval_zone(*idx)
+                || (self.cx.in_strict && (self.box_all_locals || self.cx.dyn_global_zone))
+            {
+                let p = self.alloc_reg();
+                self.emit(Instr::EvalScopeHas { dst: p, idx: *idx });
+                self.store_binding_snapped_ex(b, src, Some(p), read_first);
+                self.dec_next_reg(1);
+                return;
+            }
+        }
         // Assignment to a `const` binding is a runtime TypeError (PutValue on an
         // immutable binding). The RHS has already been evaluated into `src` (its
         // side effects must happen first), so emit the throw now. Initialization
@@ -177,13 +195,11 @@ impl<'a> FnCompiler<'a> {
         let is_const = match b {
             Binding::Local(r) | Binding::LocalCell(r) => self.const_regs.contains(r),
             Binding::Spill(idx) => self.const_spills.contains(idx),
-            // An outer program's `const` read here as a free name (code
-            // compiled at run time): immutable too, unless the store is the
-            // dynamic one, which first asks whether the name is an eval's
-            // `var` in the calling function and refuses the const itself.
+            // A program's own `const` (or an outer program's, read here as a
+            // free name by code compiled at run time): an eval-zone store to
+            // one already branched above, so any store reaching here is static.
             Binding::Global(idx) => {
-                self.cx.const_globals.contains(idx)
-                    || (self.cx.outer_const_globals.contains(idx) && !self.global_store_is_dynamic(*idx))
+                self.cx.const_globals.contains(idx) || self.cx.outer_const_globals.contains(idx)
             }
             // A captured `const`/`using` binding is statically known immutable
             // unless sloppy direct `eval` could have shadowed it with an
@@ -215,7 +231,7 @@ impl<'a> FnCompiler<'a> {
                 self.dec_next_reg(1);
             }
             if let Binding::Global(idx) = b {
-                self.emit_outer_const_tdz_read(*idx);
+                self.emit_const_tdz_read(*idx);
             }
             self.emit_const_assign_throw();
             return;
@@ -269,13 +285,19 @@ impl<'a> FnCompiler<'a> {
                 // is a ReferenceError, not a silent global creation. A top-level
                 // lexical (`let`) binding is likewise checked even in sloppy mode: a
                 // store while it is still in its TDZ (UNINITIALIZED) is a ReferenceError.
-                if self.cx.in_strict || self.cx.lexical_globals.contains(idx) {
+                if self.cx.in_strict
+                    || self.cx.lexical_globals.contains(idx)
+                    || self.cx.outer_lexical_globals.contains(idx)
+                {
                     // A read-modify-write's Get already resolved the reference,
                     // so its Put may not throw ReferenceError — but a global
                     // LEXICAL keeps the checked store: its TDZ is about
                     // INITIALIZATION, and `let x; ... x += 1` in the TDZ must
                     // still throw (the read would have thrown first anyway).
-                    if read_first && !self.cx.lexical_globals.contains(idx) {
+                    if read_first
+                        && !self.cx.lexical_globals.contains(idx)
+                        && !self.cx.outer_lexical_globals.contains(idx)
+                    {
                         self.emit(Instr::StoreGlobalResolved { idx: *idx, src });
                     } else {
                         self.emit(Instr::StoreGlobalStrict { idx: *idx, src });
@@ -631,40 +653,39 @@ impl<'a> FnCompiler<'a> {
         self.set_next_reg(save);
     }
 
-    /// An outer program's `const` may still be before its declaration when
-    /// code compiled at run time assigns it: SetMutableBinding throws the
-    /// ReferenceError of an uninitialized binding before the TypeError of
-    /// an immutable one, and a read of the slot is that check.
-    fn emit_outer_const_tdz_read(&mut self, idx: u32) {
-        if self.cx.outer_const_globals.contains(&idx) {
-            let t = self.alloc_reg();
-            self.emit(Instr::LoadGlobal { dst: t, idx });
-            self.dec_next_reg(1);
-        }
+    /// A read of a program `const`'s slot, for the ReferenceError it throws
+    /// while the binding is before its declaration (including a hoisted
+    /// function declared after a top-level `const` and called before it, or
+    /// code compiled at run time).
+    fn emit_const_tdz_read(&mut self, idx: u32) {
+        let t = self.alloc_reg();
+        self.emit(Instr::LoadGlobal { dst: t, idx });
+        self.dec_next_reg(1);
     }
 
-    /// Whether a store to global `idx` here is the dynamic one of a sloppy
-    /// eval zone: the name may be a `var` an eval declared into the calling
-    /// function, known only when the store runs (`StoreGlobalDyn`, or the
-    /// probed pair of `store_binding_snapped_ex`).
-    fn global_store_is_dynamic(&self, idx: u32) -> bool {
-        !self.cx.in_strict
-            && !self.cx.lexical_globals.contains(&idx)
-            && (self.box_all_locals || self.cx.dyn_global_zone)
+    /// Whether global `idx` is a program's `let`/`const`/`class` (this one's
+    /// or the outer program's) and this code is inside an eval zone, where a
+    /// sloppy eval's `var` of the same name shadows it (`const k = 1;
+    /// function f() { eval("var k"); k = 2; }` writes the var). A zone no
+    /// sloppy eval declares into has an empty scope, and the probe answers
+    /// false.
+    pub(crate) fn lexical_global_in_eval_zone(&self, idx: u32) -> bool {
+        (self.box_all_locals || self.cx.dyn_global_zone)
+            && (self.cx.lexical_globals.contains(&idx)
+                || self.cx.const_globals.contains(&idx)
+                || self.cx.outer_lexical_globals.contains(&idx)
+                || self.cx.outer_const_globals.contains(&idx))
     }
 
-    /// Assignment-reference SNAPSHOT for a sloppy direct-eval zone: PutValue
-    /// writes the reference resolved BEFORE the RHS ran, so a `var` binding a
-    /// direct eval in the RHS introduces is visible to later reads but NOT to
-    /// the in-flight assignment. Emits an `EvalScopeHas` probe (None when the
-    /// target isn't a dyn-zone sloppy global — then `store_binding` is exact).
+    /// Assignment-reference SNAPSHOT for a direct-eval zone: PutValue writes
+    /// the reference resolved BEFORE the RHS ran, so a `var` binding a direct
+    /// eval in the RHS introduces is visible to later reads but NOT to the
+    /// in-flight assignment. Emits an `EvalScopeHas` probe (None when the
+    /// target isn't a dyn-zone global or sloppy eval-zone upvalue — then
+    /// `store_binding` is exact).
     pub(crate) fn eval_snap_probe(&mut self, binding: &Binding) -> Option<Reg> {
         match binding {
-            Binding::Global(idx)
-                if !self.cx.in_strict
-                    && !self.cx.lexical_globals.contains(idx)
-                    && (self.box_all_locals || self.cx.dyn_global_zone) =>
-            {
+            Binding::Global(idx) if self.box_all_locals || self.cx.dyn_global_zone => {
                 let p = self.alloc_reg();
                 self.emit(Instr::EvalScopeHas { dst: p, idx: *idx });
                 Some(p)
@@ -688,7 +709,18 @@ impl<'a> FnCompiler<'a> {
         read_first: bool,
     ) {
         let (p, name_slot, static_store): (Reg, u32, Instr) = match (snap, b) {
-            (Some(p), Binding::Global(idx)) => (p, *idx, Instr::StoreGlobal { idx: *idx, src }),
+            (Some(p), Binding::Global(idx)) => {
+                let store = if self.cx.in_strict {
+                    if read_first {
+                        Instr::StoreGlobalResolved { idx: *idx, src }
+                    } else {
+                        Instr::StoreGlobalStrict { idx: *idx, src }
+                    }
+                } else {
+                    Instr::StoreGlobal { idx: *idx, src }
+                };
+                (p, *idx, store)
+            }
             (Some(p), Binding::Upvalue(uidx)) => {
                 let name = self.upvalues.borrow()[*uidx as usize].0.clone();
                 let slot = self.cx.global_slot(&name) as u32;
@@ -701,10 +733,19 @@ impl<'a> FnCompiler<'a> {
         };
         let j_scope = self.here();
         self.emit(Instr::JumpIfTrue { cond: p, target: 0 });
-        if matches!(b, Binding::Global(_)) && self.cx.outer_const_globals.contains(&name_slot) {
-            // Not an eval's `var`: the name is the outer program's `const`.
-            self.emit_outer_const_tdz_read(name_slot);
+        let global = matches!(b, Binding::Global(_));
+        if global
+            && (self.cx.outer_const_globals.contains(&name_slot) || self.cx.const_globals.contains(&name_slot))
+        {
+            // Not an eval's `var`: the name is a program's `const`, which
+            // may still be before its declaration.
+            self.emit_const_tdz_read(name_slot);
             self.emit_const_assign_throw();
+        } else if global
+            && (self.cx.lexical_globals.contains(&name_slot) || self.cx.outer_lexical_globals.contains(&name_slot))
+        {
+            // The program's `let` or `class`: the store that checks its TDZ.
+            self.emit(Instr::StoreGlobalStrict { idx: name_slot, src });
         } else {
             self.emit(static_store);
         }

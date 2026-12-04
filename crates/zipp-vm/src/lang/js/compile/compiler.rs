@@ -154,6 +154,8 @@ impl Compiler {
             const_globals: HashSet::default(),
             outer_consts: None,
             outer_const_globals: HashSet::default(),
+            outer_lexicals: None,
+            outer_lexical_globals: HashSet::default(),
             lexical_globals: HashSet::default(),
             decl_globals: HashSet::default(),
             module_exports: Vec::new(),
@@ -262,6 +264,9 @@ impl Compiler {
             .expect("a program cannot contain more than u32::MAX globals");
         if self.outer_consts.as_ref().is_some_and(|names| names.contains(name)) {
             self.outer_const_globals.insert(i);
+        }
+        if self.outer_lexicals.as_ref().is_some_and(|names| names.contains(name)) {
+            self.outer_lexical_globals.insert(i);
         }
         let owned = name.to_string();
         self.globals.push(owned.clone());
@@ -1056,11 +1061,19 @@ impl Compiler {
         // reuses the cell (entry_lexicals), ending the TDZ.
         if is_script && fc.cx.eval_locals {
             let mut lex = rustc_hash::FxHashSet::default();
+            let mut const_lex = rustc_hash::FxHashSet::default();
             for s in body {
                 match s {
                     ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
+                        let is_const = matches!(
+                            d.kind,
+                            ast::VarKind::Const | ast::VarKind::Using | ast::VarKind::AwaitUsing
+                        );
                         for decl in &d.decls {
                             capture::collect_pattern_names(&decl.id, &mut lex);
+                            if is_const {
+                                capture::collect_pattern_names(&decl.id, &mut const_lex);
+                            }
                         }
                     }
                     ast::Stmt::ClassDecl(c) => {
@@ -1079,6 +1092,10 @@ impl Compiler {
                     fc.emit(Instr::MakeCellTdz { reg: r });
                     fc.cell_regs.insert(r);
                     fc.entry_lexicals.insert(name.clone());
+                    fc.entry_tdz_cells.insert(r);
+                    if const_lex.contains(name) {
+                        fc.pre_const_cells.insert(r);
+                    }
                 }
             }
         }

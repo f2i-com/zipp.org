@@ -360,6 +360,14 @@ struct Compiler {
     /// program's own declarations and travel with it.
     outer_consts: Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>,
     outer_const_globals: HashSet<u32>,
+    /// For code compiled at run time: the names of the main program's
+    /// top-level `let`s and classes, and the slots this compile gives them.
+    /// Such a binding is uninitialized until its declaration runs, and the
+    /// plain store of a sloppy free name would initialize it
+    /// (`eval("x = 1"); let x;`): an assignment to one is the checked store
+    /// and a `typeof` the read that throws, as in the program's own code.
+    outer_lexicals: Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>,
+    outer_lexical_globals: HashSet<u32>,
     /// Global slots bound by a top-level `let`/`const` (lexical) declaration. Such a
     /// binding is in its TDZ — the slot is UNINITIALIZED — until its declaration runs,
     /// so an assignment to it before then is a ReferenceError even in sloppy mode

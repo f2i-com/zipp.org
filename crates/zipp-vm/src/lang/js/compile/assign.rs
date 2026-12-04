@@ -1610,6 +1610,9 @@ impl<'a> FnCompiler<'a> {
                     Binding::Global(idx)
                         if self.cx.in_strict
                             && !self.cx.lexical_globals.contains(idx)
+                            && !self.cx.outer_lexical_globals.contains(idx)
+                            && !self.cx.const_globals.contains(idx)
+                            && !self.cx.outer_const_globals.contains(idx)
                             && !self.cx.hoisted_globals.contains(idx)
                             && !self.cx.decl_globals.contains(idx)
                 );

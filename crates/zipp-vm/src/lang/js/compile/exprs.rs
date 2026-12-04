@@ -2421,8 +2421,15 @@ impl<'a> FnCompiler<'a> {
                     // compiler never saw declared degrades to "undefined" via
                     // the non-throwing load.
                     let declared_lexical = self.cx.lexical_globals.contains(&(idx as u32))
-                        || self.cx.const_globals.contains(&(idx as u32));
-                    if declared_lexical {
+                        || self.cx.const_globals.contains(&(idx as u32))
+                        || self.cx.outer_lexical_globals.contains(&(idx as u32))
+                        || self.cx.outer_const_globals.contains(&(idx as u32));
+                    if declared_lexical && (self.box_all_locals || self.cx.dyn_global_zone) {
+                        // An eval's `var` of the name is nearer; otherwise
+                        // the dynamic read throws for the TDZ as the plain
+                        // one does.
+                        self.emit(Instr::LoadGlobalDyn { dst, idx });
+                    } else if declared_lexical {
                         self.emit(Instr::LoadGlobal { dst, idx });
                     } else if self.box_all_locals || self.cx.dyn_global_zone {
                         self.emit(Instr::LoadGlobalOrUndefinedDyn { dst, idx });

@@ -2216,6 +2216,11 @@ impl<'p> Vm<'p> {
                         } else {
                             Some(self.frames[fi].eval_scope)
                         }
+                    } else if !var_env_is_global {
+                        // A strict direct eval inside a sloppy function's
+                        // nested strict closure still sees the enclosing
+                        // EvalScope (its own `var`s stay eval-local).
+                        self.frame_eval_scope(self.frames.len() - 1)
                     } else {
                         None
                     };
@@ -2968,9 +2973,14 @@ impl<'p> Vm<'p> {
                 // act() throw — staging/sm/Proxy/getPrototypeOf).
                 // An unnamed pool slot is a DECLARED module/realm
                 // binding: the store itself raises its error.
-                let name = if self.globals[idx as usize].is_uninitialized() {
+                let name = if self.globals[idx as usize].is_uninitialized()
+                    && self.eval_scope_lookup(idx).is_none()
+                {
                     self.global_slot_name(idx)
                 } else {
+                    if !self.strict_unresolvable_globals.is_empty() {
+                        self.strict_unresolvable_globals.retain(|&i| i != idx);
+                    }
                     None
                 };
                 if let Some(name) = name {

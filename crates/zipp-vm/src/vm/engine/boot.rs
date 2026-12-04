@@ -201,6 +201,23 @@ impl<'p> Vm<'p> {
         self.main_consts.clone().flatten()
     }
 
+    /// The names of the main program's top-level `let`s and classes (its
+    /// lexical bindings that are not `const`), for a run-time compile.
+    pub(crate) fn main_lexical_names(&mut self) -> Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>> {
+        if self.main_lexicals.is_none() {
+            let names: rustc_hash::FxHashSet<Box<str>> = self
+                .program
+                .lexical_globals
+                .iter()
+                .filter(|&slot| !self.program.const_globals.contains(slot))
+                .filter_map(|&slot| self.program.global_names.get(slot as usize))
+                .map(|n| n.as_str().into())
+                .collect();
+            self.main_lexicals = Some((!names.is_empty()).then(|| std::sync::Arc::new(names)));
+        }
+        self.main_lexicals.clone().flatten()
+    }
+
     /// Record an immutable module function id range `[start, end)` while
     /// preserving sorted order for `module_func_range_contains`'s binary search.
     pub(crate) fn push_module_func_range(&mut self, start: u32, end: u32, ns: u32) {
@@ -700,6 +717,7 @@ impl<'p> Vm<'p> {
             eval_caller_scope: None,
             eval_link_scope: None,
             main_consts: None,
+            main_lexicals: None,
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             lazy_func_ranges: Vec::new(),
             import_meta: 0,

@@ -315,6 +315,9 @@ pub fn compile_eval(
     // For a direct eval in a module's code: the names of the module's
     // bindings that cannot be assigned (see `Compiler::outer_consts`).
     outer_consts: Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>,
+    // The main program's top-level `let`s and classes, which the code reads
+    // and assigns as free names (see `Compiler::outer_lexicals`).
+    outer_lexicals: Option<std::sync::Arc<rustc_hash::FxHashSet<Box<str>>>>,
 ) -> R<Program> {
     let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Compile);
     // MODULE early errors (ModuleDeclarationInstantiation): duplicate
@@ -417,10 +420,17 @@ pub fn compile_eval(
     c.eval_locals = !is_module;
     c.fn_ctor_no_self_name = fn_ctor;
     c.outer_consts = outer_consts;
+    c.outer_lexicals = outer_lexicals;
     // A module body is an ASYNC context: top-level `await` compiles and the
     // activation returns its body promise (read by the loader). No-await
     // bodies still complete synchronously.
     c.module_mode = is_module;
+    // An enclosing sloppy function has a dynamic EvalScope: even a strict
+    // direct eval (and nested functions inside it) sees `var`s an earlier
+    // sloppy eval declared into that scope.
+    if fn_var_env {
+        c.dyn_global_zone = true;
+    }
     // A sloppy FUNCTION-context eval declares its var/function names into the
     // caller's dynamic EvalScope (never globals): record them so the var
     // hoist skips them and their accesses compile to the Dyn global ops.

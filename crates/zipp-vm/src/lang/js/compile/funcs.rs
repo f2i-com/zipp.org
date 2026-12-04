@@ -446,6 +446,8 @@ impl<'a> FnCompiler<'a> {
                     cell: *cell,
                     src: *t,
                 });
+                self.entry_tdz_cells.remove(cell);
+                self.block_tdz_cells.remove(cell);
                 self.dec_next_reg(1); // reclaim the temp
             }
             Dest::Global(slot, t) => {
