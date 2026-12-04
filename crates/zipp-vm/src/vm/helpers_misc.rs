@@ -3677,6 +3677,15 @@ pub(crate) extern "win64" fn jit_call_with_this_ic(
     })
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_NATIVE_CALL_OWN_FAST=1`: disables direct dispatch for
+    /// `Array.prototype.*.call(arr, ...)` and `String.prototype.*.call(str, ...)`
+    /// in `jit_call_with_this_cross`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn native_call_own_fast_enabled() = "ZIPP_NO_NATIVE_CALL_OWN_FAST"
+}
+
 /// [`jit_call_with_this_ic`] that first makes the call native to native
 /// (`jit_cross_call_impl`, the B83 route, with the captured receiver as
 /// `this`), for the general route of a compiled `CallWithThis` site: the
@@ -3731,6 +3740,132 @@ pub(crate) extern "win64" fn jit_call_with_this_cross(
                             Ok(Some(v)) => return v.bits(),
                             Ok(None) => {}
                             Err(t) => return vm.jit_thrown_to_sentinel(t),
+                        }
+                    }
+                }
+            }
+            // Direct `NativeFn.call(recv, ...args)` for captured boot Array/String
+            // methods (e.g. `replace.call(str, re, fn)`, `reduce.call(arr, fn, init)`):
+            // skips `Function.prototype.call` + `call_value` + `call_native`.
+            if native_call_own_fast_enabled()
+                && callee_bits == vm.fn_call_native_bits
+                && argc >= 1
+            {
+                if let HeapObj::Native(nid) = *vm.heap.get(this.heap_index()) {
+                    let real_this = Value::from_bits(*caller_base_ptr.add(arg_base as usize));
+                    if real_this.is_heap() {
+                        let is_arr = match vm.heap.get(real_this.heap_index()) {
+                            HeapObj::Array(_) => Some(true),
+                            HeapObj::Str(_) | HeapObj::Cons { .. } => Some(false),
+                            _ => None,
+                        };
+                        if let Some(is_arr) = is_arr {
+                            if let Some(own) = vm.captured_own_method(nid, is_arr) {
+                                if !matches!(
+                                    own,
+                                    "toString" | "valueOf" | "toLocaleString" | "toJSON"
+                                ) {
+                                    if vm.at_call_cap() {
+                                        vm.osr_deopt_exempt = true;
+                                        return crate::codegen::SELF_CALL_DEOPT;
+                                    }
+                                    vm.maybe_gc();
+                                    let real_argc = (argc - 1) as usize;
+                                    let regs_base = vm.regs.as_ptr() as *const u64;
+                                    let base = caller_base_ptr.offset_from(regs_base) as usize;
+                                    let rest_start = base + arg_base as usize + 1;
+                                    if !is_arr {
+                                        if own == "replace"
+                                            && real_argc == 2
+                                            && super::proxy_regexp::string_regexp_call_direct_enabled()
+                                        {
+                                            let arg0 = vm.regs[rest_start];
+                                            let arg1 = vm.regs[rest_start + 1];
+                                            match vm.string_regexp_call_direct(
+                                                this,
+                                                real_this,
+                                                arg0,
+                                                arg1,
+                                                crate::bytecode::RegExpMethod::Replace,
+                                                true,
+                                            ) {
+                                                Ok(Some(v)) => return v.bits(),
+                                                Ok(None) => {}
+                                                Err(t) => return vm.jit_thrown_to_sentinel(t),
+                                            }
+                                        }
+                                        super::builtins::builtin_stats_count(vm, real_this, own);
+                                        let mut stackbuf = [Value::UNDEFINED; 8];
+                                        let heapbuf: Vec<Value>;
+                                        let rest: &[Value] = if real_argc <= stackbuf.len() {
+                                            for i in 0..real_argc {
+                                                stackbuf[i] = vm.regs[rest_start + i];
+                                            }
+                                            &stackbuf[..real_argc]
+                                        } else {
+                                            heapbuf = (0..real_argc)
+                                                .map(|i| vm.regs[rest_start + i])
+                                                .collect();
+                                            &heapbuf
+                                        };
+                                        let res = if matches!(
+                                            own,
+                                            "replace"
+                                                | "replaceAll"
+                                                | "split"
+                                                | "match"
+                                                | "search"
+                                                | "matchAll"
+                                        ) {
+                                            vm.string_symbol_method(real_this, own, rest).map(Some)
+                                        } else {
+                                            vm.string_method(real_this.heap_index(), own, rest)
+                                        };
+                                        match res {
+                                            Ok(Some(v)) => return v.bits(),
+                                            Ok(None) => {}
+                                            Err(t) => return vm.jit_thrown_to_sentinel(t),
+                                        }
+                                    } else {
+                                        let idx = real_this.heap_index();
+                                        let copy_safe = !matches!(own, "slice" | "concat")
+                                            || ((vm.arr_props.is_empty() || !vm.arr_props.has(idx))
+                                                && (vm.proto_of.is_empty()
+                                                    || vm.proto_of.raw_bits(idx) == 0
+                                                    || vm.proto_of.raw_bits(idx)
+                                                        == Value::heap(vm.arr_proto).bits()));
+                                        if copy_safe {
+                                            super::builtins::builtin_stats_count(
+                                                vm, real_this, own,
+                                            );
+                                            let mut stackbuf = [Value::UNDEFINED; 8];
+                                            let heapbuf: Vec<Value>;
+                                            let rest: &[Value] = if real_argc <= stackbuf.len() {
+                                                for i in 0..real_argc {
+                                                    stackbuf[i] = vm.regs[rest_start + i];
+                                                }
+                                                &stackbuf[..real_argc]
+                                            } else {
+                                                heapbuf = (0..real_argc)
+                                                    .map(|i| vm.regs[rest_start + i])
+                                                    .collect();
+                                                &heapbuf
+                                            };
+                                            let res = if let Some(lane) = vm.array_cb_lane(idx, own)
+                                            {
+                                                vm.array_cb_run(idx, lane, rest)
+                                            } else {
+                                                vm.array_method(idx, own, rest)
+                                            };
+                                            match res {
+                                                Ok(Some(v)) => return v.bits(),
+                                                Ok(None) => {}
+                                                Err(t) => return vm.jit_thrown_to_sentinel(t),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

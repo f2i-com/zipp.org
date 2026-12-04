@@ -9977,11 +9977,11 @@ impl<'p> Vm<'p> {
                     }
                 }
             } else if self.is_callable(repl) {
-                self.ensure_regexp_ascii_twin_deferred(re, subj_len_hint);
                 // Zero-Match-allocation fast path for unnamed 0..=8 capture
-                // functional replacers on ASCII subjects: runs ONE `for_each_ascii_caps`
-                // pass collecting compact u32 spans into a flat buffer (reusing one
-                // `rxjit` session with zero `BacktrackExecutor` / `Match` allocations).
+                // functional replacers on ASCII subjects: collects compact u32
+                // spans into a flat buffer (zero `BacktrackExecutor`/`Match`
+                // allocations) and dispatches the replacer directly via D3 /
+                // native callback window without copying the subject buffer.
                 let small_unnamed = if subj_len_hint <= u32::MAX as usize {
                     match self.heap.get(re) {
                         HeapObj::RegExp(r)
@@ -9995,6 +9995,7 @@ impl<'p> Vm<'p> {
                     None
                 };
                 if let Some(ngroups) = small_unnamed {
+                    let cb_fast = regex_replace_cb_fast_enabled();
                     let stride = 2 + 2 * ngroups;
                     // The spans go in the scratch a `matchAll` drain uses
                     // (taken empty, handed back cleared): grown from nothing
@@ -10004,37 +10005,94 @@ impl<'p> Vm<'p> {
                     flat.clear();
                     let mut cur_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
                     let mut last_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
-                    if let (HeapObj::Str(js), HeapObj::RegExp(r)) =
-                        (self.heap.get(s_idx), self.heap.get(re))
-                    {
-                        let subj = js.as_str_wf();
-                        let regex = match r.ascii_twin.get() {
-                            Some(Some(twin)) => &**twin,
-                            _ => &*r.regex,
-                        };
-                        regex.for_each_ascii_caps(
-                            subj,
-                            global,
-                            &mut cur_caps[..ngroups],
-                            |mr, caps| {
-                                flat.push(mr.start as u32);
-                                flat.push(mr.end as u32);
-                                for g in 0..ngroups {
-                                    match &caps[g] {
-                                        Some(cr) => {
-                                            flat.push(cr.start as u32);
-                                            flat.push(cr.end as u32);
+                    let mut collected_fast = false;
+                    if cb_fast && ngroups == 0 {
+                        if let (HeapObj::Str(js), HeapObj::RegExp(r)) =
+                            (self.heap.get(s_idx), self.heap.get(re))
+                        {
+                            let subj_b = js.as_bytes();
+                            if let Some(lit) = r.core.pure_literal_finder() {
+                                let nlen = lit.finder.needle().len();
+                                if nlen > 0 {
+                                    collected_fast = true;
+                                    let mut base = 0usize;
+                                    while base < subj_b.len() {
+                                        let Some(rel) = lit.finder.find(&subj_b[base..]) else {
+                                            break;
+                                        };
+                                        let st = base + rel;
+                                        let en = st + nlen;
+                                        flat.push(st as u32);
+                                        flat.push(en as u32);
+                                        if !global {
+                                            break;
                                         }
-                                        None => {
-                                            flat.push(u32::MAX);
-                                            flat.push(u32::MAX);
+                                        base = en;
+                                    }
+                                }
+                            } else if let Some(plan) = r.core.ascii_plan_cached() {
+                                collected_fast = true;
+                                let mut base = 0usize;
+                                while base < subj_b.len() {
+                                    match plan.find_next_checked(subj_b, base, false) {
+                                        crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                            if en == st {
+                                                flat.clear();
+                                                collected_fast = false;
+                                                break;
+                                            }
+                                            flat.push(st as u32);
+                                            flat.push(en as u32);
+                                            if !global {
+                                                break;
+                                            }
+                                            base = en;
+                                        }
+                                        crate::heap::AsciiPlanMatch::Miss => break,
+                                        crate::heap::AsciiPlanMatch::Fallback => {
+                                            flat.clear();
+                                            collected_fast = false;
+                                            break;
                                         }
                                     }
-                                    last_caps[g] = caps[g].clone();
                                 }
-                                true
-                            },
-                        );
+                            }
+                        }
+                    }
+                    if !collected_fast {
+                        self.ensure_regexp_ascii_twin_deferred(re, subj_len_hint);
+                        if let (HeapObj::Str(js), HeapObj::RegExp(r)) =
+                            (self.heap.get(s_idx), self.heap.get(re))
+                        {
+                            let subj = js.as_str_wf();
+                            let regex = match r.ascii_twin.get() {
+                                Some(Some(twin)) => &**twin,
+                                _ => &*r.regex,
+                            };
+                            regex.for_each_ascii_caps(
+                                subj,
+                                global,
+                                &mut cur_caps[..ngroups],
+                                |mr, caps| {
+                                    flat.push(mr.start as u32);
+                                    flat.push(mr.end as u32);
+                                    for g in 0..ngroups {
+                                        match &caps[g] {
+                                            Some(cr) => {
+                                                flat.push(cr.start as u32);
+                                                flat.push(cr.end as u32);
+                                            }
+                                            None => {
+                                                flat.push(u32::MAX);
+                                                flat.push(u32::MAX);
+                                            }
+                                        }
+                                        last_caps[g] = caps[g].clone();
+                                    }
+                                    true
+                                },
+                            );
+                        }
                     }
                     if flat.is_empty() {
                         self.matchall_flat_scratch = flat;
@@ -10052,78 +10110,381 @@ impl<'p> Vm<'p> {
                         subj_len,
                         true,
                     );
-                    let mut subject_buf = self.heap.take_byte_buf(subj_len);
-                    if let HeapObj::Str(js) = self.heap.get(s_idx) {
-                        subject_buf.extend_from_slice(js.as_bytes());
-                    }
                     let mut out = self.heap.take_byte_buf(subj_len.saturating_add(16));
                     let mut out_ascii = true;
                     let mut last = 0usize;
                     let mut err: Option<Thrown> = None;
                     let argv_len = ngroups + 3;
                     let mut stack_argv = [Value::UNDEFINED; 12];
-                    for mi in 0..n_matches {
-                        let base = mi * stride;
-                        let st = flat[base] as usize;
-                        let en = flat[base + 1] as usize;
-                        if st < last {
-                            continue;
+                    if cb_fast {
+                        #[inline]
+                        fn append_replace_chunk(
+                            heap: &crate::heap::Heap,
+                            s_idx: u32,
+                            rv_idx: u32,
+                            last: usize,
+                            st: usize,
+                            out: &mut Vec<u8>,
+                            out_ascii: &mut bool,
+                        ) -> bool {
+                            let gap = st.saturating_sub(last);
+                            if gap > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                                return false;
+                            }
+                            if let HeapObj::Str(sj) = heap.get(s_idx) {
+                                out.extend_from_slice(&sj.as_bytes()[last..st]);
+                            }
+                            if let HeapObj::Str(rj) = heap.get(rv_idx) {
+                                let bytes = rj.as_bytes();
+                                if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                                    return false;
+                                }
+                                if rj.is_ascii() {
+                                    out.extend_from_slice(bytes);
+                                } else {
+                                    *out_ascii = false;
+                                    crate::heap::wtf8_push(out, bytes);
+                                }
+                            }
+                            true
                         }
-                        out.extend_from_slice(&subject_buf[last..st]);
-                        let whole = self.ascii_slice_value(s_idx, st..en);
-                        stack_argv[0] = whole;
-                        for g in 0..ngroups {
-                            let cs = flat[base + 2 + 2 * g];
-                            let ce = flat[base + 3 + 2 * g];
-                            stack_argv[1 + g] = if cs == u32::MAX {
-                                Value::UNDEFINED
-                            } else if cs as usize == st && ce as usize == en {
-                                whole
+                        let mut mi = 0usize;
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        let mut pending_non_str: Option<(usize, usize, Value)> = None;
+                        // Phase 1: zero-window D3 direct callback fast path.
+                        // Every D3 body guarantees `param_count <= 3`, no `arguments`,
+                        // and no `...rest`, so extra arguments past index 2 are
+                        // unobservable; on any deopt (`SELF_CALL_DEOPT`) zero visible
+                        // side effects occurred and Phase 2 replays `mi`.
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(repl) {
+                            let _gc = self.gc_lock_guard();
+                            let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                            let this_bits = Value::UNDEFINED.bits();
+                            while mi < n_matches {
+                                if self.heap.gc_requested {
+                                    break;
+                                }
+                                let base = mi * stride;
+                                let st = flat[base] as usize;
+                                let en = flat[base + 1] as usize;
+                                if st < last {
+                                    mi += 1;
+                                    continue;
+                                }
+                                let whole = self.ascii_slice_value(s_idx, st..en);
+                                let off_val = if st <= i32::MAX as usize {
+                                    Value::int(st as i32)
+                                } else {
+                                    Value::num(st as f64)
+                                };
+                                let (arg1, arg2) = match ngroups {
+                                    0 => (off_val, Value::heap(s_idx)),
+                                    1 => {
+                                        let cs = flat[base + 2];
+                                        let ce = flat[base + 3];
+                                        let c0 = if cs == u32::MAX {
+                                            Value::UNDEFINED
+                                        } else if cs as usize == st && ce as usize == en {
+                                            whole
+                                        } else {
+                                            self.ascii_slice_value(s_idx, cs as usize..ce as usize)
+                                        };
+                                        (c0, off_val)
+                                    }
+                                    _ => {
+                                        let cs0 = flat[base + 2];
+                                        let ce0 = flat[base + 3];
+                                        let c0 = if cs0 == u32::MAX {
+                                            Value::UNDEFINED
+                                        } else if cs0 as usize == st && ce0 as usize == en {
+                                            whole
+                                        } else {
+                                            self.ascii_slice_value(
+                                                s_idx,
+                                                cs0 as usize..ce0 as usize,
+                                            )
+                                        };
+                                        let cs1 = flat[base + 4];
+                                        let ce1 = flat[base + 5];
+                                        let c1 = if cs1 == u32::MAX {
+                                            Value::UNDEFINED
+                                        } else if cs1 as usize == st && ce1 as usize == en {
+                                            whole
+                                        } else {
+                                            self.ascii_slice_value(
+                                                s_idx,
+                                                cs1 as usize..ce1 as usize,
+                                            )
+                                        };
+                                        (c0, c1)
+                                    }
+                                };
+                                let r_bits = bridge(
+                                    d3_entry,
+                                    vm_ptr,
+                                    this_bits,
+                                    cb_idx,
+                                    whole.bits(),
+                                    arg1.bits(),
+                                    arg2.bits(),
+                                );
+                                if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                                    break;
+                                }
+                                let r = Value::from_bits(r_bits);
+                                let str_rv = if r.is_heap() {
+                                    let ri = r.heap_index();
+                                    match self.heap.get(ri) {
+                                        HeapObj::Str(_) => Some(ri),
+                                        HeapObj::Cons { .. } => {
+                                            self.heap.flatten(ri);
+                                            Some(ri)
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(rv_idx) = str_rv {
+                                    if !append_replace_chunk(
+                                        &self.heap,
+                                        s_idx,
+                                        rv_idx,
+                                        last,
+                                        st,
+                                        &mut out,
+                                        &mut out_ascii,
+                                    ) {
+                                        err = Some(Thrown::from_static(
+                                            "RangeError: Invalid string length",
+                                        ));
+                                        break;
+                                    }
+                                    last = en;
+                                    mi += 1;
+                                } else {
+                                    pending_non_str = Some((st, en, r));
+                                    mi += 1;
+                                    break;
+                                }
+                            }
+                        }
+                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                        if let Some((st, en, r)) = pending_non_str {
+                            let saved_roots = self.host_result_roots.len();
+                            if let Err(e) = self.reserve_host_roots(3) {
+                                err = Some(e);
                             } else {
-                                self.ascii_slice_value(s_idx, cs as usize..ce as usize)
+                                self.push_host_root(Value::heap(s_idx));
+                                self.push_host_root(repl);
+                                self.push_host_root(r);
+                                match self.to_str_value(r) {
+                                    Ok(rv) => {
+                                        let rv_idx = rv.heap_index();
+                                        if matches!(self.heap.get(rv_idx), HeapObj::Cons { .. }) {
+                                            self.heap.flatten(rv_idx);
+                                        }
+                                        if !append_replace_chunk(
+                                            &self.heap,
+                                            s_idx,
+                                            rv_idx,
+                                            last,
+                                            st,
+                                            &mut out,
+                                            &mut out_ascii,
+                                        ) {
+                                            err = Some(Thrown::from_static(
+                                                "RangeError: Invalid string length",
+                                            ));
+                                        } else {
+                                            last = en;
+                                        }
+                                    }
+                                    Err(e) => err = Some(e),
+                                }
+                            }
+                            self.host_result_roots.truncate(saved_roots);
+                        }
+                        // Phase 2: reused native callback window (`open_cb_window` +
+                        // `run_cb_elem`) for non-D3 callbacks, post-deopt tails, or
+                        // interpreter-only builds. Root `s_idx` and `repl` across
+                        // callbacks so the subject bytes stay live without copying.
+                        if mi < n_matches && err.is_none() {
+                            let saved_roots = self.host_result_roots.len();
+                            if let Err(e) = self.reserve_host_roots(2) {
+                                err = Some(e);
+                            } else {
+                                self.push_host_root(Value::heap(s_idx));
+                                self.push_host_root(repl);
+                                let (native, win) = self.open_cb_window(repl, Value::UNDEFINED);
+                                while mi < n_matches {
+                                    let base = mi * stride;
+                                    let st = flat[base] as usize;
+                                    let en = flat[base + 1] as usize;
+                                    mi += 1;
+                                    if st < last {
+                                        continue;
+                                    }
+                                    let whole = self.ascii_slice_value(s_idx, st..en);
+                                    stack_argv[0] = whole;
+                                    for g in 0..ngroups {
+                                        let cs = flat[base + 2 + 2 * g];
+                                        let ce = flat[base + 3 + 2 * g];
+                                        stack_argv[1 + g] = if cs == u32::MAX {
+                                            Value::UNDEFINED
+                                        } else if cs as usize == st && ce as usize == en {
+                                            whole
+                                        } else {
+                                            self.ascii_slice_value(s_idx, cs as usize..ce as usize)
+                                        };
+                                    }
+                                    stack_argv[1 + ngroups] = if st <= i32::MAX as usize {
+                                        Value::int(st as i32)
+                                    } else {
+                                        Value::num(st as f64)
+                                    };
+                                    stack_argv[2 + ngroups] = Value::heap(s_idx);
+                                    let r = match self.run_cb_elem(
+                                        &native,
+                                        win,
+                                        repl,
+                                        &stack_argv[..argv_len],
+                                        Value::UNDEFINED,
+                                    ) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            err = Some(e);
+                                            break;
+                                        }
+                                    };
+                                    let rv = if r.is_heap()
+                                        && matches!(self.heap.get(r.heap_index()), HeapObj::Str(_))
+                                    {
+                                        r
+                                    } else {
+                                        match self.to_str_value(r) {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    };
+                                    let rv_idx = rv.heap_index();
+                                    if matches!(self.heap.get(rv_idx), HeapObj::Cons { .. }) {
+                                        self.heap.flatten(rv_idx);
+                                    }
+                                    if !append_replace_chunk(
+                                        &self.heap,
+                                        s_idx,
+                                        rv_idx,
+                                        last,
+                                        st,
+                                        &mut out,
+                                        &mut out_ascii,
+                                    ) {
+                                        err = Some(Thrown::from_static(
+                                            "RangeError: Invalid string length",
+                                        ));
+                                        break;
+                                    }
+                                    last = en;
+                                }
+                                self.regs.truncate(win);
+                            }
+                            self.host_result_roots.truncate(saved_roots);
+                        }
+                        if err.is_none() {
+                            if let HeapObj::Str(sj) = self.heap.get(s_idx) {
+                                let tail = &sj.as_bytes()[last..];
+                                if tail.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                                    err = Some(Thrown::from_static(
+                                        "RangeError: Invalid string length",
+                                    ));
+                                } else {
+                                    out.extend_from_slice(tail);
+                                }
+                            }
+                        }
+                    } else {
+                        let mut subject_buf = self.heap.take_byte_buf(subj_len);
+                        if let HeapObj::Str(js) = self.heap.get(s_idx) {
+                            subject_buf.extend_from_slice(js.as_bytes());
+                        }
+                        for mi in 0..n_matches {
+                            let base = mi * stride;
+                            let st = flat[base] as usize;
+                            let en = flat[base + 1] as usize;
+                            if st < last {
+                                continue;
+                            }
+                            out.extend_from_slice(&subject_buf[last..st]);
+                            let whole = self.ascii_slice_value(s_idx, st..en);
+                            stack_argv[0] = whole;
+                            for g in 0..ngroups {
+                                let cs = flat[base + 2 + 2 * g];
+                                let ce = flat[base + 3 + 2 * g];
+                                stack_argv[1 + g] = if cs == u32::MAX {
+                                    Value::UNDEFINED
+                                } else if cs as usize == st && ce as usize == en {
+                                    whole
+                                } else {
+                                    self.ascii_slice_value(s_idx, cs as usize..ce as usize)
+                                };
+                            }
+                            // A string index: an int (`st` came out of a `u32`
+                            // below `MAX_STRING_UNITS`), without the round trip
+                            // through a double that `Value::num` proves it by.
+                            stack_argv[1 + ngroups] = if st <= i32::MAX as usize {
+                                Value::int(st as i32)
+                            } else {
+                                Value::num(st as f64)
                             };
+                            stack_argv[2 + ngroups] = Value::heap(s_idx);
+                            let r = match self.call_value(
+                                repl,
+                                Value::UNDEFINED,
+                                &stack_argv[..argv_len],
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            };
+                            let rv = match self.to_str_value(r) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    err = Some(e);
+                                    break;
+                                }
+                            };
+                            let rv_idx = rv.heap_index();
+                            if matches!(self.heap.get(rv_idx), HeapObj::Cons { .. }) {
+                                self.heap.flatten(rv_idx);
+                            }
+                            if let HeapObj::Str(rj) = self.heap.get(rv_idx) {
+                                let bytes = rj.as_bytes();
+                                if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                                    err = Some(Thrown::from_static(
+                                        "RangeError: Invalid string length",
+                                    ));
+                                    break;
+                                }
+                                if rj.is_ascii() {
+                                    out.extend_from_slice(bytes);
+                                } else {
+                                    out_ascii = false;
+                                    crate::heap::wtf8_push(&mut out, bytes);
+                                }
+                            }
+                            last = en;
                         }
-                        // A string index: an int (`st` came out of a `u32`
-                        // below `MAX_STRING_UNITS`), without the round trip
-                        // through a double that `Value::num` proves it by.
-                        stack_argv[1 + ngroups] = if st <= i32::MAX as usize {
-                            Value::int(st as i32)
-                        } else {
-                            Value::num(st as f64)
-                        };
-                        stack_argv[2 + ngroups] = Value::heap(s_idx);
-                        let r = match self.call_value(repl, Value::UNDEFINED, &stack_argv[..argv_len]) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        };
-                        let rv = match self.to_str_value(r) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        };
-                        let rv_idx = rv.heap_index();
-                        if matches!(self.heap.get(rv_idx), HeapObj::Cons { .. }) {
-                            self.heap.flatten(rv_idx);
+                        if err.is_none() {
+                            out.extend_from_slice(&subject_buf[last..]);
                         }
-                        if let HeapObj::Str(rj) = self.heap.get(rv_idx) {
-                            let bytes = rj.as_bytes();
-                            if bytes.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
-                                err = Some(Thrown::from_static("RangeError: Invalid string length"));
-                                break;
-                            }
-                            if rj.is_ascii() {
-                                out.extend_from_slice(bytes);
-                            } else {
-                                out_ascii = false;
-                                crate::heap::wtf8_push(&mut out, bytes);
-                            }
-                        }
-                        last = en;
+                        self.heap.return_byte_buf(subject_buf);
                     }
                     // Back to the scratch, unless a long subject grew it
                     // past what is worth keeping for the next call.
@@ -10132,12 +10493,9 @@ impl<'p> Vm<'p> {
                         self.matchall_flat_scratch = flat;
                     }
                     if let Some(e) = err {
-                        self.heap.return_byte_buf(subject_buf);
                         self.heap.return_byte_buf(out);
                         return Err(e);
                     }
-                    out.extend_from_slice(&subject_buf[last..]);
-                    self.heap.return_byte_buf(subject_buf);
                     if out_ascii {
                         let val = match out.len() {
                             0 => {
@@ -11306,6 +11664,28 @@ pub(crate) fn regexp_call_direct_enabled() -> bool {
         1 => true,
         _ => {
             let v = crate::env_var_os("ZIPP_NO_RX_CALL_DIRECT").is_none() as u8;
+            ON.store(v, Ordering::Relaxed);
+            v == 1
+        }
+    }
+}
+
+/// `ZIPP_NO_REGEX_REPLACE_CB_FAST=1` restores `call_value` per match, full
+/// subject-buffer copying, and `regress` span collection for 0-capture ASCII
+/// functional replacers in `regex_replace_ascii`.
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline]
+pub(crate) fn regex_replace_cb_fast_enabled() -> bool {
+    if crate::WASM_STATIC_SWITCHES {
+        return true;
+    }
+    use std::sync::atomic::Ordering;
+    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
+    match ON.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let v = crate::env_var_os("ZIPP_NO_REGEX_REPLACE_CB_FAST").is_none() as u8;
             ON.store(v, Ordering::Relaxed);
             v == 1
         }
