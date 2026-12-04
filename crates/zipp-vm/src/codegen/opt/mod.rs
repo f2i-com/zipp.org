@@ -312,6 +312,18 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_PARTIAL_INLINE=1`: a callee Tier O cannot inline whole is
+    /// called, never inlined in part (`build::partial_inline_cold`).
+    fn opt_partial_inline_on() = "ZIPP_NO_OPT_PARTIAL_INLINE"
+}
+
+/// `opt_partial_inline_on`, for `build`.
+#[inline]
+pub(crate) fn opt_partial_inline_enabled() -> bool {
+    opt_partial_inline_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_D3=1`: disables direct Tier-O-to-Tier-O register calls
     /// (`d3_fast_entry` and caller D3 probes), for same-binary A/B.
     fn opt_d3_on() = "ZIPP_NO_OPT_D3"

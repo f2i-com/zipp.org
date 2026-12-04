@@ -2846,6 +2846,217 @@ fn inlinable_ops(
     }
 }
 
+/// The block a partially inlined callee's edges to its cold blocks name
+/// until the block that makes the call exists (`Builder::patch_cold_exits`).
+const COLD_EXIT: B = B::MAX - 1;
+
+/// For a callee `inlinable_ops` turns down: which of its basic blocks (in
+/// `inline_cfg`'s numbering) are left to the call, and how many ops the
+/// others hold. `stateText(c) { if (c === Lt) { ...calls and stores... } }`
+/// is two compares for every character that is not `<`, and a call was made
+/// for each of them because of what the other branch holds.
+///
+/// A block is cold when it holds an op an inlined body may not (a store, a
+/// call that is not itself inlined, an allocation, a backward jump). The
+/// blocks reached from the entry through the others are inlined, and an
+/// edge into a cold block goes to the site's ordinary call of the callee,
+/// which runs it from its first op. That is sound for the reason a guard of
+/// an inlined body may resume the interpreter at the call: what an inlined
+/// body does before it returns has no effect anyone can see (the one write
+/// `inlinable_ops` allows, a captured variable's in the last ops of a body,
+/// makes its block cold here).
+///
+/// `None` unless the entry is inlined, some `return` is reached through
+/// inlined blocks alone and some cold block is reached from them, and for a
+/// callee that holds a loop.
+fn partial_inline_cold(
+    callee: &super::OptCallee,
+    fid: u32,
+    method: bool,
+    math: Option<&MathIntrinsicGuard>,
+    has_bool_fn: bool,
+    callees: &FxHashMap<u32, super::OptCallee>,
+    stack: &mut Vec<u32>,
+) -> Option<(usize, Vec<bool>)> {
+    if !super::opt_partial_inline_enabled() || stack.contains(&fid) {
+        return None;
+    }
+    let c = callee.proto;
+    let n = c.code.len();
+    if n == 0
+        || c.is_generator
+        || c.is_async
+        || c.rest_reg.is_some()
+        || c.arguments_reg.is_some()
+        || !c.eval_sites.is_empty()
+        || n > MAX_INLINE_OPS
+        || c.reg_count as usize > MAX_INLINE_OPS
+        || (c.param_count as usize) >= (c.reg_count as usize).max(1)
+        || !matches!(c.code[n - 1], Instr::Return { .. } | Instr::ReturnUndefined)
+    {
+        return None;
+    }
+    let reads = math_reads_known(&c.code, math);
+    let admit = Admit {
+        p: c,
+        plan: &callee.prop_shape,
+        top: None,
+        strs: &callee.const_strs,
+        poly: &callee.poly,
+        const_props: &callee.const_props,
+        callee_sites: (!callee.sites.is_empty()).then_some(&callee.sites),
+        callee_has_obj: true,
+        math,
+        math_reads: &reads,
+        cell_regs: &[],
+        has_bool_fn,
+    };
+    // The blocks, as `inline_cfg` cuts them.
+    let mut leader = vec![false; n];
+    leader[0] = true;
+    for (ip, i) in c.code.iter().enumerate() {
+        let (ft, t) = flow(i, ip);
+        if let Some(t) = t {
+            // A callee with a loop spends its time in the loop, which no
+            // prefix of it reaches: it is called.
+            if t >= n || t <= ip {
+                return None;
+            }
+            leader[t] = true;
+            if ip + 1 < n {
+                leader[ip + 1] = true;
+            }
+        }
+        if ft.is_none() && ip + 1 < n {
+            leader[ip + 1] = true;
+        }
+    }
+    let starts: Vec<usize> = (0..n).filter(|&ip| leader[ip]).collect();
+    let nb = starts.len();
+    let end_of = |b: usize| if b + 1 < nb { starts[b + 1] } else { n };
+    let block_of = |ip: usize| starts.partition_point(|&s| s <= ip) - 1;
+    stack.push(fid);
+    let mut cold = vec![false; nb];
+    let mut ops = vec![0usize; nb];
+    let mut reads_this = vec![false; nb];
+    // The op that made each cold block cold, for the log.
+    let mut cold_at = vec![usize::MAX; nb];
+    for b in 0..nb {
+        for ip in starts[b]..end_of(b) {
+            let i = &c.code[ip];
+            cold_at[b] = ip;
+            let Some((uses, def)) = uses_def(i, ip, &admit) else {
+                cold[b] = true;
+                break;
+            };
+            if matches!(*i, Instr::UpvalSet { .. }) || uses.iter().chain(def.iter()).any(|&r| r >= c.reg_count) {
+                cold[b] = true;
+                break;
+            }
+            let (_, target) = flow(i, ip);
+            if target.is_some_and(|t| t <= ip) {
+                cold[b] = true;
+                break;
+            }
+            let is_inline_str_case = matches!(
+                *i,
+                Instr::CallMethod { name, argc: 0, .. }
+                    if c.string_constants
+                        .get(name as usize)
+                        .is_some_and(|k| k == "toLowerCase" || k == "toUpperCase")
+            );
+            if !is_inline_str_case
+                && matches!(*i, Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::CallMethod { .. })
+            {
+                let nested = callee.sites.get(&ip).and_then(|sub_site| {
+                    let sub_fid = sub_site.single_fid()?;
+                    let sub_callee = callees.get(&sub_fid)?;
+                    inlinable_ops(sub_callee, sub_fid, sub_site.method(), true, math, has_bool_fn, callees, 1, stack)
+                });
+                match nested {
+                    Some(k) => ops[b] += k,
+                    None => {
+                        cold[b] = true;
+                        break;
+                    }
+                }
+            }
+            ops[b] += 1;
+            reads_this[b] |= uses.contains(&0);
+        }
+    }
+    stack.pop();
+    let log = |verdict: &str, hot_ops: usize| {
+        if crate::jitlog_enabled() {
+            let at: Vec<String> = (0..nb)
+                .filter(|&b| cold[b])
+                .take(4)
+                .map(|b| format!("{}:{:?}", cold_at[b], c.code[cold_at[b]]))
+                .collect();
+            eprintln!(
+                "[opt] partial inline of fn{fid} ({n} ops): {verdict}; {} of {nb} blocks cold, {hot_ops} hot ops; cold at {}",
+                cold.iter().filter(|&&x| x).count(),
+                at.join(", ")
+            );
+        }
+    };
+    if cold[0] {
+        log("no (the entry is cold)", 0);
+        return None;
+    }
+    let mut reach = vec![false; nb];
+    reach[0] = true;
+    let mut hot_ops = 0usize;
+    let mut hot_return = false;
+    let mut cold_edge = false;
+    let mut this_read = false;
+    for b in 0..nb {
+        if !reach[b] || cold[b] {
+            continue;
+        }
+        hot_ops += ops[b];
+        this_read |= reads_this[b];
+        let last = end_of(b) - 1;
+        if matches!(c.code[last], Instr::Return { .. } | Instr::ReturnUndefined) {
+            hot_return = true;
+        }
+        let (ft, t) = flow(&c.code[last], last);
+        for s in [ft, t].into_iter().flatten() {
+            if s >= n {
+                return None;
+            }
+            let sb = block_of(s);
+            if sb <= b {
+                return None;
+            }
+            if cold[sb] {
+                cold_edge = true;
+            } else {
+                reach[sb] = true;
+            }
+        }
+    }
+    if !hot_return || !cold_edge || hot_ops > MAX_INLINE_OPS {
+        log(
+            if !hot_return {
+                "no (no return without a cold block)"
+            } else if !cold_edge {
+                "no (no cold block is reached)"
+            } else {
+                "no (too many hot ops)"
+            },
+            hot_ops,
+        );
+        return None;
+    }
+    if this_read && !c.lexical_this && !(method || c.is_strict) {
+        log("no (sloppy `this`)", hot_ops);
+        return None;
+    }
+    log("yes", hot_ops);
+    Some((hot_ops, cold))
+}
+
 /// Whether `callee` reads register `0` (`this`) anywhere in its bytecode.
 fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard>) -> bool {
     let c = callee.proto;
@@ -3447,6 +3658,24 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
 /// The IR of `proto`, or `None` when Tier O does not admit it.
 #[cold]
 pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func> {
+    // A partially inlined callee is new ground for the builder: should a
+    // body with one decline, it is built again as it was before them.
+    let partial_used = std::cell::Cell::new(false);
+    let first = build_with(p, func_id, inputs, Some(&partial_used));
+    if first.is_none() && partial_used.get() {
+        return build_with(p, func_id, inputs, None);
+    }
+    first
+}
+
+/// [`build`], making partial inline plans when `partial` is given (set when
+/// one was made).
+fn build_with(
+    p: &FuncProto,
+    func_id: u32,
+    inputs: &Inputs,
+    partial: Option<&std::cell::Cell<bool>>,
+) -> Option<Func> {
     let code = &p.code;
     let n = code.len();
     let nregs = p.reg_count as usize;
@@ -3502,6 +3731,8 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
     let mut inline_budget: usize = 0;
     const MAX_INLINE_BUDGET: usize = 384;
     let mut inline_stack = vec![func_id];
+    // The sites whose callee is inlined in part: its cold blocks.
+    let mut partial_at: FxHashMap<usize, Vec<bool>> = FxHashMap::default();
     let all_generic = inputs.generic.is_some_and(|g| g.contains(&ALL_SITES));
     for (ip, site) in site_ips {
         let deopted = is_generic(inputs.generic, ip as u32);
@@ -3528,6 +3759,17 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                             inline_at.insert(ip, InlinePlan::Poly(vec![(callee, fid)]));
                         } else {
                             inline_at.insert(ip, InlinePlan::Single(callee, site));
+                        }
+                    }
+                } else if let (Some(used), false) = (partial, deopted_fid) {
+                    if let Some((cost, cold)) =
+                        partial_inline_cold(callee, fid, false, math, has_bool_fn, inputs.callees, &mut inline_stack)
+                    {
+                        if inline_budget + cost <= MAX_INLINE_BUDGET {
+                            inline_budget += cost;
+                            inline_at.insert(ip, InlinePlan::Poly(vec![(callee, fid)]));
+                            partial_at.insert(ip, cold);
+                            used.set(true);
                         }
                     }
                 }
@@ -3607,6 +3849,27 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                             inline_at.insert(ip, InlinePlan::Single(callee, site));
                         }
                     }
+                } else if let Some(used) = partial {
+                    if let Some((cost, cold)) =
+                        partial_inline_cold(callee, fid, true, math, has_bool_fn, inputs.callees, &mut inline_stack)
+                    {
+                        if inline_budget + cost <= MAX_INLINE_BUDGET {
+                            inline_budget += cost;
+                            inline_at.insert(
+                                ip,
+                                InlinePlan::ClassPoly {
+                                    callee,
+                                    fid,
+                                    value,
+                                    epoch,
+                                    ways: vec![(recv_shape, class, ver)],
+                                    is_getter: false,
+                                },
+                            );
+                            partial_at.insert(ip, cold);
+                            used.set(true);
+                        }
+                    }
                 }
             }
             Site::ClassMethodPoly { epoch, fid, value } => {
@@ -3633,6 +3896,27 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
                                 is_getter: false,
                             },
                         );
+                    }
+                } else if let Some(used) = partial {
+                    if let Some((cost, cold)) =
+                        partial_inline_cold(callee, fid, true, math, has_bool_fn, inputs.callees, &mut inline_stack)
+                    {
+                        if inline_budget + cost <= MAX_INLINE_BUDGET {
+                            inline_budget += cost;
+                            inline_at.insert(
+                                ip,
+                                InlinePlan::ClassPoly {
+                                    callee,
+                                    fid,
+                                    value,
+                                    epoch,
+                                    ways: lane.ways.clone(),
+                                    is_getter: false,
+                                },
+                            );
+                            partial_at.insert(ip, cold);
+                            used.set(true);
+                        }
                     }
                 }
             }
@@ -4264,6 +4548,8 @@ pub(crate) fn build(p: &FuncProto, func_id: u32, inputs: &Inputs) -> Option<Func
         consts: Vec::new(),
         inlined: 0,
         inlined_callees: Vec::new(),
+        partial_at,
+        partial_cold: None,
         math: inputs.math,
         heap: *inputs.heap,
         shape_memo: Vec::new(),
@@ -5857,6 +6143,9 @@ fn translate(
                     let cv = b.tagged(defs[callee as usize]);
                     let this = b.konst(Op::ConstTagged(undefined_bits), Rep::Tagged);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                    if f.is_top {
+                        b.partial_cold = b.partial_at.get(&ip).cloned();
+                    }
                     b.inline_poly_call(arms, cv, this, &args, s, f.i32_spec_for_inline(ip), fallback_op(), f.callees)?
                 }
                 _ if nested.is_some() => {
@@ -6000,6 +6289,9 @@ fn translate(
                 let o = b.tagged(defs[obj as usize]);
                 let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
                 let fb = make_top_method_slow();
+                if f.is_top {
+                    b.partial_cold = b.partial_at.get(&ip).cloned();
+                }
                 b.inline_class_poly(callee_info, fid, value, epoch, ways, o, &args, s, f.i32_spec_for_inline(ip), fb, f.callees)?
             } else {
             match method_target {
@@ -6168,6 +6460,9 @@ fn translate(
                     let cv = b.tagged(defs[callee as usize]);
                     let this = b.tagged(defs[this_v as usize]);
                     let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                    if f.is_top {
+                        b.partial_cold = b.partial_at.get(&ip).cloned();
+                    }
                     b.inline_poly_call(arms, cv, this, &args, s, f.i32_spec_for_inline(ip), fallback_op(), f.callees)?
                 }
                 _ if nested.is_some() => {
@@ -7454,6 +7749,12 @@ struct Builder<'a> {
     consts: Vec<(Rep, u64, V)>,
     inlined: u32,
     inlined_callees: Vec<u32>,
+    /// The top-level call sites whose callee is inlined in part, each with
+    /// the callee's cold blocks (`partial_inline_cold`).
+    partial_at: FxHashMap<usize, Vec<bool>>,
+    /// The cold blocks of the callee the next `inline_class_poly` or
+    /// `inline_poly_call` inlines, which takes them.
+    partial_cold: Option<Vec<bool>>,
     /// The intrinsic `Math` (`Inputs::math`), for inlined callees.
     math: Option<MathIntrinsicGuard>,
     /// Helper addresses + compile-time `atoms` snapshot, for inlined callees.
@@ -7782,12 +8083,59 @@ impl Builder<'_> {
         let res = if let Some(path) = self.inline_path(callee, args) {
             self.inline(callee, callee_v, this, args, call_fs, i32_spec_blame, &path, callees, depth)
         } else {
-            self.inline_cfg(callee, callee_v, this, args, call_fs, i32_spec_blame, callees, depth)
+            self.inline_cfg(callee, callee_v, this, args, call_fs, i32_spec_blame, callees, depth, None)
         };
         if res.is_some() && !self.inlined_callees.contains(&callee_fid) {
             self.inlined_callees.push(callee_fid);
         }
         res
+    }
+
+    /// [`Self::inline_call`] for a callee inlined in part: its blocks that
+    /// are not `cold`, with the blocks whose edges into a cold one wait for
+    /// the fallback block pushed onto `cold_exits`.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_call_partial(
+        &mut self,
+        callee: &super::OptCallee,
+        callee_fid: u32,
+        callee_v: Option<V>,
+        this: V,
+        args: &[V],
+        call_fs: u32,
+        i32_spec_blame: Option<u32>,
+        callees: &FxHashMap<u32, super::OptCallee>,
+        cold: &[bool],
+        cold_exits: &mut Vec<B>,
+    ) -> Option<V> {
+        let res = self.inline_cfg(callee, callee_v, this, args, call_fs, i32_spec_blame, callees, 1, Some((cold, cold_exits)));
+        if res.is_some() && !self.inlined_callees.contains(&callee_fid) {
+            self.inlined_callees.push(callee_fid);
+        }
+        res
+    }
+
+    /// Point the edges `inline_cfg` left for a partially inlined callee's
+    /// cold blocks at `fb_blk`, the block that calls the callee instead.
+    fn patch_cold_exits(&mut self, exits: &[B], fb_blk: B) {
+        for &e in exits {
+            match &mut self.blocks[e as usize].term {
+                Term::Jump(t) => {
+                    if *t == COLD_EXIT {
+                        *t = fb_blk;
+                    }
+                }
+                Term::Branch { t, f, .. } => {
+                    if *t == COLD_EXIT {
+                        *t = fb_blk;
+                    }
+                    if *f == COLD_EXIT {
+                        *f = fb_blk;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Polymorphic non-deopting call inlining: emits an `Op::IsFid` branch chain
@@ -7812,6 +8160,10 @@ impl Builder<'_> {
         let entry_const_objs = self.const_obj_memo.clone();
         let entry_globals = self.global_memo.clone();
         let mut arm_exits: Vec<(B, V)> = Vec::with_capacity(arms.len() + 1);
+        // One arm, inlined in part: its edges into cold blocks join the miss
+        // arm's call below.
+        let cold = self.partial_cold.take().filter(|_| arms.len() == 1);
+        let mut cold_exits: Vec<B> = Vec::new();
         for &(callee_info, fid) in arms {
             let cond = self.emit(Op::IsFid { v: callee_v, fid }, Rep::Bool);
             let check_blk = self.cur_block;
@@ -7830,7 +8182,21 @@ impl Builder<'_> {
             self.const_obj_memo = entry_const_objs.clone();
             self.global_memo = entry_globals.clone();
             self.cur_preds = vec![check_blk];
-            let rv = self.inline_call(callee_info, fid, Some(callee_v), this, args, call_fs, i32_spec_blame, callees, 1)?;
+            let rv = match &cold {
+                Some(cold) => self.inline_call_partial(
+                    callee_info,
+                    fid,
+                    Some(callee_v),
+                    this,
+                    args,
+                    call_fs,
+                    i32_spec_blame,
+                    callees,
+                    cold,
+                    &mut cold_exits,
+                )?,
+                None => self.inline_call(callee_info, fid, Some(callee_v), this, args, call_fs, i32_spec_blame, callees, 1)?,
+            };
             let rv_t = self.tagged(rv);
             let arm_exit = self.cur_block;
             debug_assert_eq!(arm_exit as usize, self.blocks.len());
@@ -7859,6 +8225,14 @@ impl Builder<'_> {
         // Fallback arm: non-deopting `Op::CallOut` (with `cross3_dyn`).
         let fb_blk = self.cur_block;
         debug_assert_eq!(fb_blk as usize, self.blocks.len());
+        if !cold_exits.is_empty() {
+            self.patch_cold_exits(&cold_exits, fb_blk);
+            self.cur_preds.extend_from_slice(&cold_exits);
+            self.shape_memo.clear();
+            self.atom_memo.clear();
+            self.const_obj_memo.clear();
+            self.global_memo.clear();
+        }
         let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
         self.blocks.push(Block {
             insts: std::mem::take(&mut self.out),
@@ -7936,7 +8310,25 @@ impl Builder<'_> {
         self.global_memo = entry_globals.clone();
         self.cur_preds = vec![check_blk];
         let cv = self.konst(Op::ConstTagged(value), Rep::Tagged);
-        let rv = self.inline_call(callee_info, fid, Some(cv), this, args, call_fs, i32_spec_blame, callees, 1)?;
+        // A callee inlined in part: its edges into cold blocks join the
+        // miss arm's call below.
+        let cold = self.partial_cold.take();
+        let mut cold_exits: Vec<B> = Vec::new();
+        let rv = match &cold {
+            Some(cold) => self.inline_call_partial(
+                callee_info,
+                fid,
+                Some(cv),
+                this,
+                args,
+                call_fs,
+                i32_spec_blame,
+                callees,
+                cold,
+                &mut cold_exits,
+            )?,
+            None => self.inline_call(callee_info, fid, Some(cv), this, args, call_fs, i32_spec_blame, callees, 1)?,
+        };
         let rv_t = self.tagged(rv);
         let arm_exit = self.cur_block;
         debug_assert_eq!(arm_exit as usize, self.blocks.len());
@@ -7961,6 +8353,14 @@ impl Builder<'_> {
         self.const_obj_memo = entry_const_objs;
         self.global_memo = entry_globals;
         self.cur_preds = vec![check_blk];
+        if !cold_exits.is_empty() {
+            self.patch_cold_exits(&cold_exits, fb_blk);
+            self.cur_preds.extend_from_slice(&cold_exits);
+            self.shape_memo.clear();
+            self.atom_memo.clear();
+            self.const_obj_memo.clear();
+            self.global_memo.clear();
+        }
         let fb_v = self.push_out(fallback_op, Rep::Tagged, Some(call_fs));
         self.blocks.push(Block {
             insts: std::mem::take(&mut self.out),
@@ -8094,6 +8494,7 @@ impl Builder<'_> {
         i32_spec_blame: Option<u32>,
         callees: &FxHashMap<u32, super::OptCallee>,
         depth: u8,
+        cold: Option<(&[bool], &mut Vec<B>)>,
     ) -> Option<V> {
         let c = callee_info.proto;
         let code = &c.code;
@@ -8135,20 +8536,30 @@ impl Builder<'_> {
                 }
             }
         }
+        // The blocks left to the call (`partial_inline_cold`) are not built,
+        // and nothing is reached through one.
+        let (cold_map, mut cold_exits) = match cold {
+            Some((m, e)) => (Some(m), Some(e)),
+            None => (None, None),
+        };
+        if cold_map.is_some_and(|m| m.len() != c_nb || m[0]) {
+            return None;
+        }
+        let is_cold = |cb: usize| cold_map.is_some_and(|m| m[cb]);
         let mut reach = vec![false; c_nb];
         reach[0] = true;
         for cb in 0..c_nb {
-            if reach[cb] {
+            if reach[cb] && !is_cold(cb) {
                 for &s in &c_succs[cb] {
                     reach[s] = true;
                 }
             }
         }
-        let reach_list: Vec<usize> = (0..c_nb).filter(|&cb| reach[cb]).collect();
+        let reach_list: Vec<usize> = (0..c_nb).filter(|&cb| reach[cb] && !is_cold(cb)).collect();
         let mut c_preds: Vec<Vec<usize>> = vec![Vec::new(); c_nb];
         for &cb in &reach_list {
             for &s in &c_succs[cb] {
-                if reach[s] {
+                if reach[s] && !is_cold(s) {
                     c_preds[s].push(cb);
                 }
             }
@@ -8333,20 +8744,28 @@ impl Builder<'_> {
             });
         }
         let cont_id = self.blocks.len() as B;
+        let entry_of = |t: usize| if is_cold(t) { COLD_EXIT } else { c_entry_ir[t] };
         for (exit_id, iterm) in pending_c_terms {
-            self.blocks[exit_id as usize].term = match iterm {
-                InlineTerm::Jump(t) => Term::Jump(c_entry_ir[t]),
+            let (term, to_cold) = match iterm {
+                InlineTerm::Jump(t) => (Term::Jump(entry_of(t)), is_cold(t)),
                 InlineTerm::Branch { cond, t, f } => {
-                    let tb = c_entry_ir[t];
-                    let fb = c_entry_ir[f];
-                    if tb == fb {
+                    let tb = entry_of(t);
+                    let fb = entry_of(f);
+                    let term = if tb == fb {
                         Term::Jump(tb)
                     } else {
                         Term::Branch { cond, t: tb, f: fb }
-                    }
+                    };
+                    (term, is_cold(t) || is_cold(f))
                 }
-                InlineTerm::Ret => Term::Jump(cont_id),
+                InlineTerm::Ret => (Term::Jump(cont_id), false),
             };
+            self.blocks[exit_id as usize].term = term;
+            if to_cold {
+                if let Some(exits) = cold_exits.as_mut() {
+                    exits.push(exit_id);
+                }
+            }
         }
 
         // Open the continuation block for the caller's remaining ops.
