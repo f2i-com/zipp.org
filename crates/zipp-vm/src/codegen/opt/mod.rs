@@ -416,6 +416,43 @@ pub(crate) fn stress_every() -> u32 {
     })
 }
 
+/// `ZIPP_OPT_IR=<fid>[,<fid>...]` or `all`: whether to print this body's IR.
+fn ir_wanted(func_id: u32) -> bool {
+    let Some(want) = crate::env_var_os("ZIPP_OPT_IR") else {
+        return false;
+    };
+    let want = want.to_string_lossy();
+    want == "all" || want.split(',').any(|w| w.trim().parse::<u32>() == Ok(func_id))
+}
+
+/// The body as text on stderr: each block's predecessors, values (number,
+/// representation, op, the position its frame state resumes at) and
+/// terminator. A diagnostic, read by people: `ZIPP_OPT_IR`.
+fn print_ir(f: &build::Func, stage: &str) {
+    use build::Term;
+    eprintln!("[opt-ir] fn{} {stage}: {} blocks, {} values", f.func_id, f.blocks.len(), f.insts.len());
+    for (b, block) in f.blocks.iter().enumerate() {
+        eprintln!("  b{b}: preds {:?}", block.preds);
+        for &v in &block.insts {
+            let inst = &f.insts[v as usize];
+            let state = match inst.fs {
+                Some(s) => format!("  @ip{}", f.states[s as usize].ip),
+                None => String::new(),
+            };
+            eprintln!("    v{v}: {:?} = {:?}{state}", inst.rep, inst.op);
+        }
+        match block.term {
+            Term::Jump(to) => eprintln!("    jump b{to}"),
+            Term::Branch { cond, t, f } => eprintln!("    branch v{cond} ? b{t} : b{f}"),
+            Term::Switch { val, min_val, ref targets, default } => {
+                eprintln!("    switch v{val} from {min_val}: {targets:?} else b{default}")
+            }
+            Term::Return(v) => eprintln!("    return v{v}"),
+            Term::Exit => eprintln!("    exit"),
+        }
+    }
+}
+
 /// `ZIPP_OPT_ONLY=3,7`: only these functions take Tier O (a diagnostic,
 /// to weigh one body at a time).
 fn only_fns() -> Option<&'static [u32]> {
@@ -558,7 +595,14 @@ pub(crate) fn compile(
     let mut func = build::build(proto, func_id, &inputs)?;
     func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
     hoist::optimize_regexp_exec(&mut func, proto, env.generic);
+    let show_ir = ir_wanted(func_id);
+    if show_ir {
+        print_ir(&func, "built");
+    }
     hoist::optimize(&mut func);
+    if show_ir {
+        print_ir(&func, "optimised");
+    }
     func.gen_lane = env.gen_lane;
     func.body_gen = env.body_gen;
     func.route_epoch = env.route_epoch;
