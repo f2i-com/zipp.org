@@ -1916,9 +1916,22 @@ impl<'p> Vm<'p> {
                     if n as usize > super::MAX_DENSE_ARRAY_LEN {
                         virtual_len = Some(n as u32);
                         Vec::new()
+                    } else if crate::vm::array_subclass_super_fast_enabled()
+                        && (n as usize) > 0
+                        && (n as usize) <= crate::heap::ARR_POOL_MAX_CAP
+                    {
+                        let mut v = self.heap.take_arr_buf(n as usize);
+                        v.resize(n as usize, Value::HOLE);
+                        v
                     } else {
                         vec![Value::HOLE; n as usize]
                     }
+                } else if crate::vm::array_subclass_super_fast_enabled()
+                    && args.len() <= crate::heap::ARR_POOL_MAX_CAP
+                {
+                    let mut v = self.heap.take_arr_buf(args.len());
+                    v.extend_from_slice(args);
+                    v
                 } else {
                     args.to_vec()
                 };

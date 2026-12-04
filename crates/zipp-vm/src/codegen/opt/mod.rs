@@ -332,6 +332,14 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_D3_LIVE_ROUTE_EPOCH=1`: compare `global_route_epoch` in D3
+    /// prologues against the baked compile-time `f.route_epoch` immediate
+    /// instead of reading the live refreshed epoch from `cross_table[fid]`
+    /// (same-binary A/B).
+    fn opt_d3_live_route_epoch_enabled() = "ZIPP_NO_D3_LIVE_ROUTE_EPOCH"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_KEYED_HARVEST=1`: disable Tier O cold `<stub:keyed_get_pure>`
     /// shape harvesting into `keyed_get_ic` and the 1024-op poly-harvest ceiling
     /// (same-binary A/B).
@@ -858,6 +866,52 @@ impl super::Jit {
         if self.self_cache.is_some_and(|(id, _)| id == func_id) {
             self.self_cache = None;
         }
+    }
+
+    /// Account for an off-frame getter execution (`accessor_fast_get` /
+    /// `try_method_inline` / `leaf_getter`) toward Tier O + D3 tier-up when
+    /// `func_id` does not yet have a D3 entry. Returns `true` when the caller
+    /// should fall through to `jit_accessor_call` once so `setup_call` compiles
+    /// `func_id` (Tier C -> Tier O + D3).
+    #[inline]
+    pub(crate) fn tick_getter_tier_up(&mut self, func_id: u32) -> bool {
+        if self.d3_table.get(func_id as usize).copied().unwrap_or(0) != 0 {
+            return false;
+        }
+        if !opt_enabled()
+            || !opt_d3_enabled()
+            || self.opt_bodies.contains(&func_id)
+            || self.opt_non_d3.contains(&func_id)
+            || self.opt_blacklist.contains(&func_id)
+        {
+            return false;
+        }
+        if self.opt_ready.contains(&func_id) {
+            return true;
+        }
+        if let Some(c) = self.opt_counters.get_mut(&func_id) {
+            let next = (**c).saturating_sub(TIER_UP_SCALE);
+            **c = next;
+            if next == 0 {
+                self.opt_tier_up(func_id);
+                return true;
+            }
+            return false;
+        }
+        if self.fn_state(func_id) == super::FN_COLD {
+            let i = func_id as usize;
+            if self.counts.len() <= i {
+                self.counts.resize(i + 1, 0);
+            }
+            let thresh = self.fn_threshold();
+            let next = self.counts[i].saturating_add(1);
+            if next >= thresh {
+                self.counts[i] = thresh.saturating_sub(1);
+                return true;
+            }
+            self.counts[i] = next;
+        }
+        false
     }
 
     /// Count clean completions of a cold function's `MEM` OSR loop region.

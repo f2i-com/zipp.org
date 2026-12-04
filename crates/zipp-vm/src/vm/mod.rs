@@ -200,6 +200,22 @@ env_off_switch! {
     fn spread_arr_pool_enabled() = "ZIPP_NO_SPREAD_ARR_POOL"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_ARRAY_SUBCLASS_SUPER_FAST=1`: bypass the direct `Array` subclass
+    /// `super()` fast path in `super_parent_direct` and `ObjMap` recycling in
+    /// `Heap::replace` (same-binary A/B).
+    fn array_subclass_super_fast_enabled() = "ZIPP_NO_ARRAY_SUBCLASS_SUPER_FAST"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_D3_GETTER_WARM=1`: disable Tier O getter tier-up accounting in
+    /// off-frame `jit_prop_slow_impl` getter fast paths and transient D3 deopt
+    /// on pure-D3 `ClassGetter` cache fills in `jit_inline_mega_get_prop`
+    /// (same-binary A/B).
+    fn d3_getter_warm_enabled() = "ZIPP_NO_D3_GETTER_WARM"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys

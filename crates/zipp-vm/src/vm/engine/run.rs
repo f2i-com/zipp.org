@@ -2116,6 +2116,105 @@ impl<'p> Vm<'p> {
     }
 
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(never)]
+    fn super_array_direct(
+        &mut self,
+        obj: Value,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> Option<Result<Value, Thrown>> {
+        if self.arr_proto == 0
+            || !self.realm_ctor_main.is_empty()
+            || (!self.pending_ctor_proto.is_empty()
+                && self.pending_ctor_proto.contains_key(&obj.heap_index()))
+        {
+            return None;
+        }
+        let oidx = obj.heap_index();
+        let (class, is_ctor) = match self.heap.get(oidx) {
+            HeapObj::Object(m) => (m.class, m.is_ctor),
+            _ => return None,
+        };
+        let sub_proto = if let Some(p) = self.proto_of.get_copied(oidx) {
+            p
+        } else if oidx == self.obj_proto {
+            Value::NULL
+        } else if let Some(cidx) = class {
+            self.prototype_of(Value::heap(cidx)).unwrap_or_else(|| {
+                if is_ctor && self.fn_proto != 0 {
+                    Value::heap(self.fn_proto)
+                } else if self.obj_proto != 0 {
+                    Value::heap(self.obj_proto)
+                } else {
+                    Value::NULL
+                }
+            })
+        } else if is_ctor && self.fn_proto != 0 {
+            Value::heap(self.fn_proto)
+        } else if self.obj_proto != 0 {
+            Value::heap(self.obj_proto)
+        } else {
+            Value::NULL
+        };
+        let mut virtual_len: Option<u32> = None;
+        let items = if argc == 0 {
+            Vec::new()
+        } else if argc == 1 {
+            let a0 = self.get(base, arg_base);
+            if a0.is_number() {
+                let n = a0.as_f64();
+                if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+                    return Some(Err(Thrown::from_static(
+                        "RangeError: Invalid array length",
+                    )));
+                }
+                let len = n as usize;
+                if len == 0 {
+                    Vec::new()
+                } else if len > crate::vm::MAX_DENSE_ARRAY_LEN {
+                    virtual_len = Some(len as u32);
+                    Vec::new()
+                } else if len <= crate::heap::ARR_POOL_MAX_CAP {
+                    let mut v = self.heap.take_arr_buf(len);
+                    v.resize(len, Value::HOLE);
+                    v
+                } else {
+                    vec![Value::HOLE; len]
+                }
+            } else {
+                let mut v = self.heap.take_arr_buf(1);
+                v.push(a0);
+                v
+            }
+        } else {
+            let n = argc as usize;
+            let mut v = if n <= crate::heap::ARR_POOL_MAX_CAP {
+                self.heap.take_arr_buf(n)
+            } else {
+                Vec::with_capacity(n)
+            };
+            let start = base + arg_base as usize;
+            if start + n <= self.regs.len() {
+                v.extend_from_slice(&self.regs[start..start + n]);
+            } else {
+                for k in 0..argc {
+                    v.push(self.get(base, arg_base + k));
+                }
+            }
+            v
+        };
+        self.heap.replace(oidx, HeapObj::Array(items));
+        if let Some(n) = virtual_len {
+            self.array_js_len.insert(oidx, n);
+        }
+        if sub_proto.is_heap() {
+            self.proto_of.insert(oidx, sub_proto);
+        }
+        Some(Ok(obj))
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn super_parent_direct(
         &mut self,
@@ -2134,6 +2233,17 @@ impl<'p> Vm<'p> {
             || !self.obj_realm.is_empty()
         {
             return None;
+        }
+        // `class Sub extends Array`: direct `super(...)` fast path skipping
+        // `resolve_ctor_chain_cached`, `is_constructor`, `arg_window`,
+        // `run_class_ctor`, `brand_builtin_subclass`, and `object_get_prototype_of`.
+        if self.array_ctor != 0
+            && cval.heap_index() == self.array_ctor
+            && crate::vm::array_subclass_super_fast_enabled()
+        {
+            if let Some(res) = self.super_array_direct(obj, base, arg_base, argc) {
+                return Some(res);
+            }
         }
         let (chain_slot, entry) = self.resolve_ctor_chain_cached(cval.heap_index())?;
         if entry.kind == 3 {

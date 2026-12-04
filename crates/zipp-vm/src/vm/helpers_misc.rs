@@ -11879,42 +11879,52 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
     obj_bits: u64,
     packed: u64,
 ) -> u64 {
-    let obj = Value::from_bits(obj_bits);
-    if !obj.is_heap() {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
     // SAFETY: called from a Tier O body with exclusive VM access; never
     // allocates JS objects, triggers GC, or invokes user JS.
     let vm = unsafe { &mut *(vm as *mut Vm) };
+    let (res, transient) = inline_mega_get_prop_inner(vm, obj_bits, packed);
+    if res == crate::codegen::SELF_CALL_DEOPT {
+        vm.jit.hot.d3_last_deopt_tainted = if transient { 0 } else { 1 };
+    }
+    res
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+fn inline_mega_get_prop_inner(vm: &mut Vm, obj_bits: u64, packed: u64) -> (u64, bool) {
+    let obj = Value::from_bits(obj_bits);
+    if !obj.is_heap() {
+        return (crate::codegen::SELF_CALL_DEOPT, false);
+    }
     if !vm.deferred_ns_state.is_empty() {
-        return crate::codegen::SELF_CALL_DEOPT;
+        return (crate::codegen::SELF_CALL_DEOPT, false);
     }
     let func_id = (packed >> 32) as u32;
     let name_idx = packed as u32;
     let key = &vm.func(func_id as usize).string_constants[name_idx as usize];
     if is_private_key(key) {
-        return crate::codegen::SELF_CALL_DEOPT;
+        return (crate::codegen::SELF_CALL_DEOPT, false);
     }
     let idx = obj.heap_index();
     let key_id = vm.prop_key_id(func_id, name_idx);
     let recv_shape = match vm.heap.get(idx) {
         HeapObj::Object(m) => {
             if !vm.ic_obj_ok(idx) {
-                return crate::codegen::SELF_CALL_DEOPT;
+                return (crate::codegen::SELF_CALL_DEOPT, false);
             }
             if m.is_ctor {
                 if key == "caller" || key == "arguments" {
-                    return crate::codegen::SELF_CALL_DEOPT;
+                    return (crate::codegen::SELF_CALL_DEOPT, false);
                 }
                 let Some(slot) = vm.own_pos(m, key) else {
-                    return crate::codegen::SELF_CALL_DEOPT;
+                    return (crate::codegen::SELF_CALL_DEOPT, false);
                 };
                 if m.attr_at(slot).accessor {
-                    return crate::codegen::SELF_CALL_DEOPT;
+                    return (crate::codegen::SELF_CALL_DEOPT, false);
                 }
                 let v = m.val_at(slot);
                 if v.is_uninitialized() {
-                    return crate::codegen::SELF_CALL_DEOPT;
+                    return (crate::codegen::SELF_CALL_DEOPT, false);
                 }
                 let bits = v.bits();
                 let vals_ptr = m.vals_ptr_raw() as u64;
@@ -11922,7 +11932,7 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                     let ver = vm.heap.version_of(idx);
                     dict_prop_memo_put(vm, idx, key_id, ver, vals_ptr, slot as u32, false);
                 }
-                return bits;
+                return (bits, false);
             }
             m.shape()
         }
@@ -11936,7 +11946,7 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
         | HeapObj::BoundResolver { .. }
         | HeapObj::CombinatorResolver { .. } => {
             let Some((bits, vals_ptr, slot, n_hops, _)) = vm.callable_or_class_ic_read(idx, key) else {
-                return crate::codegen::SELF_CALL_DEOPT;
+                return (crate::codegen::SELF_CALL_DEOPT, false);
             };
             if n_hops == 0 && key_id != 0 {
                 let mir = vm.heap.hot_mirror_of(idx);
@@ -11948,9 +11958,9 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                     dict_prop_memo_put(vm, idx, key_id, ver, vals_ptr, slot, false);
                 }
             }
-            return bits;
+            return (bits, false);
         }
-        _ => return crate::codegen::SELF_CALL_DEOPT,
+        _ => return (crate::codegen::SELF_CALL_DEOPT, false),
     };
     let mut mir = vm.heap.hot_mirror_of(idx);
     if mir.shape == crate::shape::DICT && recv_shape != crate::shape::DICT {
@@ -11961,11 +11971,11 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
     match vm.ic_walk(obj, key) {
         crate::vm::ic::Walked::OwnData { slot } => {
             let Some((_, m)) = vm.ic_recv_map(obj) else {
-                return crate::codegen::SELF_CALL_DEOPT;
+                return (crate::codegen::SELF_CALL_DEOPT, false);
             };
             let v = m.val_at(slot);
             if v.is_uninitialized() {
-                return crate::codegen::SELF_CALL_DEOPT;
+                return (crate::codegen::SELF_CALL_DEOPT, false);
             }
             if key_id != 0 && plain_mir {
                 let w = !m.class_proto && m.attr_at(slot).writable && is_plain_set_key(key);
@@ -11977,7 +11987,7 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                     dict_prop_memo_put(vm, idx, key_id, ver, vals_ptr, slot as u32, w);
                 }
             }
-            v.bits()
+            (v.bits(), false)
         }
         crate::vm::ic::Walked::ClassMethod { class, callee } => {
             if key_id != 0 && plain_mir && (mir.fid & 0x7FFF_FFFF) == class {
@@ -12003,7 +12013,7 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                     );
                 }
             }
-            callee.bits()
+            (callee.bits(), false)
         }
         crate::vm::ic::Walked::ClassMiss { class, nhops, hops } => {
             let undef = Value::UNDEFINED.bits();
@@ -12030,21 +12040,21 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                     );
                 }
             }
-            undef
+            (undef, false)
         }
         crate::vm::ic::Walked::ChainData { hops, slot, .. } => {
             let n = hops.1 as usize;
             if n == 0 {
-                return crate::codegen::SELF_CALL_DEOPT;
+                return (crate::codegen::SELF_CALL_DEOPT, false);
             }
             let first_proto = hops.0[0].0;
             let holder = hops.0[n - 1].0;
             let (v, vals_ptr) = match vm.heap.get(holder) {
                 HeapObj::Object(hm) => (hm.val_at(slot as usize), hm.vals_ptr_raw() as u64),
-                _ => return crate::codegen::SELF_CALL_DEOPT,
+                _ => return (crate::codegen::SELF_CALL_DEOPT, false),
             };
             if v.is_uninitialized() {
-                return crate::codegen::SELF_CALL_DEOPT;
+                return (crate::codegen::SELF_CALL_DEOPT, false);
             }
             if key_id != 0
                 && vm.realm_global_objs.is_empty()
@@ -12080,7 +12090,7 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                     );
                 }
             }
-            v.bits()
+            (v.bits(), false)
         }
         #[cfg(not(feature = "safe-sandbox"))]
         crate::vm::ic::Walked::ChainDeepData {
@@ -12092,10 +12102,10 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
             let first_proto = first_hop;
             let (v, vals_ptr) = match vm.heap.get(holder) {
                 HeapObj::Object(hm) => (hm.val_at(slot as usize), hm.vals_ptr_raw() as u64),
-                _ => return crate::codegen::SELF_CALL_DEOPT,
+                _ => return (crate::codegen::SELF_CALL_DEOPT, false),
             };
             if v.is_uninitialized() {
-                return crate::codegen::SELF_CALL_DEOPT;
+                return (crate::codegen::SELF_CALL_DEOPT, false);
             }
             if key_id != 0
                 && vm.realm_global_objs.is_empty()
@@ -12146,7 +12156,7 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                     }
                 }
             }
-            v.bits()
+            (v.bits(), false)
         }
         crate::vm::ic::Walked::ChainMiss { first, .. } => {
             if key_id != 0
@@ -12183,19 +12193,25 @@ pub(crate) extern "win64" fn jit_inline_mega_get_prop(
                     dict_prop_memo_put(vm, idx, key_id, ver, 0, crate::vm::SHAPE_PROP_ABSENT, false);
                 }
             }
-            Value::UNDEFINED.bits()
+            (Value::UNDEFINED.bits(), false)
         }
         crate::vm::ic::Walked::ClassGetter { class, getter } => {
+            let mut pure_d3_cached = false;
             if key_id != 0
                 && plain_mir
                 && (mir.fid & 0x7FFF_FFFF) == class
                 && recv_shape != crate::shape::DICT
             {
                 class_prop_memo_put_getter(vm, recv_shape, class, key_id, getter.bits());
+                if crate::vm::d3_getter_warm_enabled() && getter.is_heap() {
+                    let g_fid = vm.heap.hot_mirror_of(getter.heap_index()).fid;
+                    let d3_raw = vm.jit.d3_table.get(g_fid as usize).copied().unwrap_or(0);
+                    pure_d3_cached = d3_raw != 0 && (d3_raw & 1) == 0;
+                }
             }
-            crate::codegen::SELF_CALL_DEOPT
+            (crate::codegen::SELF_CALL_DEOPT, pure_d3_cached)
         }
-        _ => crate::codegen::SELF_CALL_DEOPT,
+        _ => (crate::codegen::SELF_CALL_DEOPT, false),
     }
 }
 

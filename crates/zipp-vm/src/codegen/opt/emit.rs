@@ -10986,26 +10986,36 @@ impl Em<'_> {
                     ; => got
                 );
                 self.restore_vol();
+                let fail_tgt = if self.d3_deopt == Some(stub) && crate::vm::d3_getter_warm_enabled() {
+                    self.d3_child_deopt.unwrap_or(stub)
+                } else {
+                    stub
+                };
                 dynasm!(self.ops
                     ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
                     ; cmp rax, r10
-                    ; je => stub
+                    ; je => fail_tgt
                     ; mov Rq(d), rax
                     ; jmp => done
                 );
                 if let Some(cg) = emit_cg {
-                    let getter_miss = self.ops.new_dynamic_label();
                     dynasm!(self.ops ; => cg);
                     self.save_vol();
                     let ro2 = self.gpr(obj, RDX);
                     dynasm!(self.ops ; mov rdx, Rq(ro2));
-                    self.emit_d3_invoke_getter_r11(getter_miss);
-                    dynasm!(self.ops
-                        ; jmp => got
-                        ; => getter_miss
-                        ; mov rax, QWORD crate::codegen::SELF_CALL_DEOPT as i64
-                        ; jmp => got
-                    );
+                    if self.d3_deopt == Some(stub) && crate::vm::d3_getter_warm_enabled() {
+                        self.emit_d3_invoke_getter_r11(stub);
+                        dynasm!(self.ops ; jmp => got);
+                    } else {
+                        let getter_miss = self.ops.new_dynamic_label();
+                        self.emit_d3_invoke_getter_r11(getter_miss);
+                        dynasm!(self.ops
+                            ; jmp => got
+                            ; => getter_miss
+                            ; mov rax, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                            ; jmp => got
+                        );
+                    }
                 }
             }
             ColdTask::SetPropSlow {
@@ -16091,12 +16101,33 @@ pub(crate) fn emit(
             }
         }
         if d3_has_globals {
-            dynasm!(ops
-                ; cmp BYTE [rdi + JIT_ROUTE_DIRTY_OFFSET as i32], 0
-                ; jne => d3_deopt_pre_depth
-                ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], f.route_epoch as i32
-                ; jne => d3_deopt_pre_depth
-            );
+            if super::opt_d3_live_route_epoch_enabled()
+                && (f.func_id as u64) * 32 + 12 <= i32::MAX as u64
+            {
+                let d3_route_ok = ops.new_dynamic_label();
+                let off = (f.func_id as i32) * 32 + 12;
+                dynasm!(ops
+                    ; cmp BYTE [rdi + JIT_ROUTE_DIRTY_OFFSET as i32], 0
+                    ; jne => d3_deopt_pre_depth
+                    ; mov r11, [rdi + crate::vm::host_api::JIT_CROSS_TABLE_RAW_OFFSET as i32]
+                    ; mov eax, DWORD [r11 + off]
+                    ; test eax, crate::codegen::CROSS_DYN_NO_GLOBALS as i32
+                    ; jnz => d3_route_ok
+                    ; test eax, crate::codegen::CROSS_DYN_EPOCH_OK as i32
+                    ; jz => d3_deopt_pre_depth
+                    ; shr eax, crate::codegen::CROSS_DYN_ROUTE_SHIFT as i8
+                    ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], eax
+                    ; jne => d3_deopt_pre_depth
+                    ; => d3_route_ok
+                );
+            } else {
+                dynasm!(ops
+                    ; cmp BYTE [rdi + JIT_ROUTE_DIRTY_OFFSET as i32], 0
+                    ; jne => d3_deopt_pre_depth
+                    ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], f.route_epoch as i32
+                    ; jne => d3_deopt_pre_depth
+                );
+            }
         }
         if d3_has_js_calls {
             dynasm!(ops

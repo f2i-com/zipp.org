@@ -21444,14 +21444,56 @@ impl Heap {
             }
             _ => {}
         }
-        // The OLD occupant is discarded; a slab-born one hands its cell home
-        // first (the strip makes the shell's drop cell-blind).
+        // The OLD occupant is discarded; recycle clean planned `Box<ObjMap>`
+        // shells out-of-line so `Heap::replace` stays compact at all call sites.
         #[cfg(not(feature = "safe-sandbox"))]
-        if let HeapObj::Object(mut m) = old {
-            m.vals.strip_slab();
+        if let HeapObj::Object(m) = old {
+            self.recycle_replaced_object(m);
         }
         self.version_retire(idx);
         self.refresh_mirror(idx);
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(never)]
+    fn recycle_replaced_object(&mut self, mut m: Box<ObjMap>) {
+        if self.obj_pool_refill
+            && obj_pool_enabled()
+            && crate::vm::array_subclass_super_fast_enabled()
+            && m.shape() != crate::shape::DICT
+            && matches!(m.keys, PropKeys::Planned { .. })
+        {
+            match &m.vals {
+                ValStore::Slab { owner_and_len, .. } => {
+                    let bucket = if self.shell_cell {
+                        let slab = self.val_slab.as_ptr().expose_provenance();
+                        let owner = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
+                        (owner - slab) / std::mem::size_of::<ValSlabClass>()
+                    } else {
+                        m.vals.strip_slab();
+                        OBJ_POOL_OTHER
+                    };
+                    if self.obj_pool[bucket].len() < 16384 {
+                        if self.oracle {
+                            self.obj_pool_stats[0] += 1;
+                        }
+                        self.obj_pool[bucket].push(m);
+                        return;
+                    }
+                }
+                ValStore::Vec(v) if v.capacity() == 0 => {
+                    if self.obj_pool[OBJ_POOL_OTHER].len() < 16384 {
+                        if self.oracle {
+                            self.obj_pool_stats[0] += 1;
+                        }
+                        self.obj_pool[OBJ_POOL_OTHER].push(m);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        m.vals.strip_slab();
     }
 
     /// Bump object `idx`'s version (call after a key-add reallocates its `vals`).

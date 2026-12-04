@@ -342,14 +342,18 @@ impl<'p> Vm<'p> {
                                 if self.func(fid as usize).lexical_this {
                                     return SELF_CALL_DEOPT;
                                 }
-                                if let Some(bits) = self.accessor_fast_get(fid, recv) {
-                                    return bits;
-                                }
-                                if let Some(bits) = self.try_method_inline(fid, recv, base, 0, 0) {
-                                    return bits;
-                                }
-                                if let Some(v) = self.leaf_getter(fid, closure, recv) {
-                                    return v.bits();
+                                let compile_getter = crate::vm::d3_getter_warm_enabled()
+                                    && self.jit.tick_getter_tier_up(fid);
+                                if !compile_getter {
+                                    if let Some(bits) = self.accessor_fast_get(fid, recv) {
+                                        return bits;
+                                    }
+                                    if let Some(bits) = self.try_method_inline(fid, recv, base, 0, 0) {
+                                        return bits;
+                                    }
+                                    if let Some(v) = self.leaf_getter(fid, closure, recv) {
+                                        return v.bits();
+                                    }
                                 }
                                 return self.jit_accessor_call(
                                     fid, closure, recv, base, 0, 0, ip, getter,
@@ -412,25 +416,29 @@ impl<'p> Vm<'p> {
                     if self.func(fid as usize).lexical_this {
                         return SELF_CALL_DEOPT;
                     }
-                    // Q7 S-ACC: a trivial `return this.field` getter over an own
-                    // data slot is served off-frame (no setup_call / run_loop).
-                    if let Some(bits) = self.accessor_fast_get(fid, recv) {
-                        return bits;
-                    }
-                    // S2 SUPER-ACC: a trivial getter body containing a `super.<name>`
-                    // read (e.g. `get v(){ return super.v * 2 }`) runs off-frame via
-                    // the two-pass method-inline evaluator (`argc = 0`). It resolves
-                    // the super read with the version-guarded `ic_super_get` and reads
-                    // an inherited data slot / trivial super-getter field directly.
-                    // `None` ⇒ a non-trivial body ⇒ frame-call below.
-                    if let Some(bits) = self.try_method_inline(fid, recv, base, 0, 0) {
-                        return bits;
-                    }
-                    // A leaf getter (straight-line arithmetic over own data
-                    // reads, `leaf_scan`) runs frameless, as the interpreter's
-                    // accessor reads run it.
-                    if let Some(v) = self.leaf_getter(fid, closure, recv) {
-                        return v.bits();
+                    let compile_getter = crate::vm::d3_getter_warm_enabled()
+                        && self.jit.tick_getter_tier_up(fid);
+                    if !compile_getter {
+                        // Q7 S-ACC: a trivial `return this.field` getter over an own
+                        // data slot is served off-frame (no setup_call / run_loop).
+                        if let Some(bits) = self.accessor_fast_get(fid, recv) {
+                            return bits;
+                        }
+                        // S2 SUPER-ACC: a trivial getter body containing a `super.<name>`
+                        // read (e.g. `get v(){ return super.v * 2 }`) runs off-frame via
+                        // the two-pass method-inline evaluator (`argc = 0`). It resolves
+                        // the super read with the version-guarded `ic_super_get` and reads
+                        // an inherited data slot / trivial super-getter field directly.
+                        // `None` ⇒ a non-trivial body ⇒ frame-call below.
+                        if let Some(bits) = self.try_method_inline(fid, recv, base, 0, 0) {
+                            return bits;
+                        }
+                        // A leaf getter (straight-line arithmetic over own data
+                        // reads, `leaf_scan`) runs frameless, as the interpreter's
+                        // accessor reads run it.
+                        if let Some(v) = self.leaf_getter(fid, closure, recv) {
+                            return v.bits();
+                        }
                     }
                     self.jit_accessor_call(fid, closure, recv, base, 0, 0, ip, getter)
                 }
