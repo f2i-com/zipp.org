@@ -4303,6 +4303,13 @@ pub struct ClassDef {
     /// Computed keys park a "\u{1}cm{i}" placeholder here, renamed in place by
     /// `ClassAddMember` once the key value is known.
     pub proto_order: Vec<String>,
+    /// The same for the class's own keys: its public static methods and
+    /// accessors in SOURCE order, a computed one as its parked placeholder.
+    /// Static methods live in one table and static accessors in two lists,
+    /// which cannot say that `static get a(){} static b(){}` lists `a` first,
+    /// or where a computed member stood. Empty when the methods' own order
+    /// is the answer (no static accessor and no computed static member).
+    pub static_order: Vec<String>,
     /// `static name()` methods: own properties of the class value itself.
     pub statics: Vec<(String, u32)>,
     /// `static get name()` / `static set name(v)` accessors: invoked with

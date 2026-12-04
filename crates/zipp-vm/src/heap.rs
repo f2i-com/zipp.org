@@ -8087,6 +8087,11 @@ pub struct ClassData {
     /// — the order `C.prototype`'s property map is built in, which the three
     /// kind-grouped lists above cannot express on their own.
     pub proto_order: Vec<String>,
+    /// The class body's public static methods and accessors in SOURCE order
+    /// (see `ClassDef::static_order`): the head of the class's own keys.
+    /// Fields and what is added later follow in `statics`' own order. A key
+    /// leaves the list when it is deleted.
+    pub static_order: Vec<String>,
     /// Static members — own properties of the class value (`C.method`,
     /// `C.field`). Methods start here; static fields are added by SetProp.
     pub statics: ObjMap,
@@ -12720,6 +12725,7 @@ impl HeapObj {
                     .saturating_add(named_value_vec_payload(&class.getters))
                     .saturating_add(named_value_vec_payload(&class.setters))
                     .saturating_add(string_vec_payload(&class.proto_order))
+                    .saturating_add(string_vec_payload(&class.static_order))
                     .saturating_add(class.statics.resident_bytes())
                     .saturating_add(named_value_vec_payload(&class.static_getters))
                     .saturating_add(named_value_vec_payload(&class.static_setters))

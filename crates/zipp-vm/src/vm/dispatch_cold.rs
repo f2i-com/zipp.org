@@ -990,6 +990,7 @@ impl<'p> Vm<'p> {
                     getters,
                     setters,
                     proto_order: cd.proto_order,
+                    static_order: cd.static_order,
                     statics,
                     static_getters,
                     static_setters,
@@ -1160,20 +1161,86 @@ impl<'p> Vm<'p> {
                 // merely moves an already-present later definition.
                 let mut stored_member = None;
                 if let HeapObj::Class(c) = self.heap.get_mut(cv.heap_index()) {
-                    if kind == 3 {
-                        // Static method â€” non-enumerable (like a named one).
-                        let attr = PropAttr {
-                            writable: true,
-                            enumerable: false,
-                            configurable: true,
-                            accessor: false,
-                            setter: Value::UNDEFINED,
-                        };
-                        c.statics.define(&kstr, fv, attr);
-                        stored_member = Some(fv);
+                    // kind: 0=method 1=getter 2=setter, 3/4/5 the same on
+                    // the class itself.
+                    let is_static = kind >= 3;
+                    let role = if is_static { kind - 3 } else { kind };
+                    // The compile pass parked a position-keeping
+                    // PLACEHOLDER ("\u{1}cm{func_id}") at this member's
+                    // source position, in its kind's list and in the
+                    // cross-kind order of its side (`proto_order`,
+                    // `static_order`). Where the key stands in that order
+                    // says what else defines it: nothing, an EARLIER
+                    // element (this one redefines it, as each element is a
+                    // DefinePropertyOrThrow in turn), or only LATER named
+                    // elements, which `MakeClass` installed before any
+                    // computed key was known and which have the last word.
+                    let ph = format!("\u{1}cm{func}");
+                    let (dup, parked) = {
+                        let ord = if is_static { &c.static_order } else { &c.proto_order };
+                        (
+                            ord.iter().position(|n| *n == kstr),
+                            ord.iter().position(|n| *n == ph),
+                        )
+                    };
+                    let later = matches!((dup, parked), (Some(d), Some(p)) if p < d);
+                    let has = |l: &[(String, Value)]| l.iter().any(|(n, _)| *n == kstr);
+                    let (has_data, has_get, has_set) = if is_static {
+                        (
+                            c.statics.pos(&kstr).is_some(),
+                            has(&c.static_getters),
+                            has(&c.static_setters),
+                        )
                     } else {
-                        // kind: 1=getter 2=setter 4=static getter 5=static
-                        // setter, else instance method.
+                        (has(&c.methods), has(&c.getters), has(&c.setters))
+                    };
+                    // A later method replaces whatever this element defines,
+                    // a later accessor replaces a method, and a later getter
+                    // or setter replaces this one of its own kind: what is
+                    // left to install is the half of an accessor pair the
+                    // later elements did not give. Taking a method for the
+                    // winner whatever came after it made
+                    // `class C { [k](){} get [k](){ return 2 } }` answer a
+                    // function for `new C()[k]`.
+                    let install = !later
+                        || match role {
+                            0 => false,
+                            1 => !has_data && !has_get,
+                            _ => !has_data && !has_set,
+                        };
+                    if install {
+                        // The other kind of property of this key goes: a
+                        // method and an accessor cannot both be it.
+                        if role == 0 {
+                            if is_static {
+                                c.static_getters.retain(|(n, _)| *n != kstr);
+                                c.static_setters.retain(|(n, _)| *n != kstr);
+                            } else {
+                                c.getters.retain(|(n, _)| *n != kstr);
+                                c.setters.retain(|(n, _)| *n != kstr);
+                            }
+                        } else if has_data {
+                            if is_static {
+                                c.statics.remove(&kstr);
+                            } else {
+                                c.methods.retain(|(n, _)| *n != kstr);
+                            }
+                        }
+                    }
+                    if kind == 3 {
+                        if install {
+                            // Static method — non-enumerable (like a named one).
+                            let attr = PropAttr {
+                                writable: true,
+                                enumerable: false,
+                                configurable: true,
+                                accessor: false,
+                                setter: Value::UNDEFINED,
+                            };
+                            c.statics.define(&kstr, fv, attr);
+                            stored_member = Some(fv);
+                        }
+                    } else {
                         let list = match kind {
                             1 => &mut c.getters,
                             2 => &mut c.setters,
@@ -1181,74 +1248,60 @@ impl<'p> Vm<'p> {
                             5 => &mut c.static_setters,
                             _ => &mut c.methods,
                         };
-                        // The compile pass parked a position-keeping
-                        // PLACEHOLDER ("\u{1}cm{func_id}") at this member's
-                        // source position; rename it in place — unless an
-                        // earlier same-key member exists (a duplicate keeps
-                        // its ORIGINAL position, last definition wins), in
-                        // which case overwrite that one and drop the parked
-                        // placeholder.
-                        let ph = format!("\u{1}cm{func}");
-                        let dup = list.iter().position(|(n, _)| *n == kstr);
-                        let parked = list.iter().position(|(n, _)| *n == ph);
-                        match (dup, parked) {
-                            // Defined twice in one class body: the
-                            // property keeps the FIRST definition's
-                            // position and the LAST definition's value.
-                            // Which came first is the entry ORDER — the
-                            // placeholder sits at the computed member's
-                            // source position — and this arm is the case
-                            // where the computed one is EARLIER, so the
-                            // already-installed named member is the
-                            // later definition and its value wins.
-                            // Overwriting unconditionally instead made a
-                            // computed member beat a later same-named one
-                            // (`class C { [k](){return 1} m(){return 2} }`
-                            // answered 1), which is also what let an
-                            // `accessor [k]` clobber a `get k` below it.
-                            (Some(d), Some(p)) if p < d => {
-                                let v = list[d].1;
-                                list[p] = (kstr.clone(), v);
-                                list.remove(d);
-                            }
-                            (Some(d), p) => {
+                        let dup_l = list.iter().position(|(n, _)| *n == kstr);
+                        let parked_l = list.iter().position(|(n, _)| *n == ph);
+                        match (install, dup_l, parked_l) {
+                            // An earlier element of this kind holds the key:
+                            // it keeps its place and takes this value.
+                            (true, Some(d), p) => {
                                 list[d].1 = fv;
                                 stored_member = Some(fv);
                                 if let Some(p) = p {
                                     list.remove(p);
                                 }
                             }
-                            (None, Some(p)) => {
+                            (true, None, Some(p)) => {
                                 list[p] = (kstr.clone(), fv);
                                 stored_member = Some(fv);
                             }
-                            (None, None) => {
+                            (true, None, None) => {
                                 list.push((kstr.clone(), fv));
                                 stored_member = Some(fv);
                             }
+                            // Not installed: a later element of this kind
+                            // keeps its value and moves to this place...
+                            (false, Some(d), Some(p)) => {
+                                let v = list[d].1;
+                                list[p] = (kstr.clone(), v);
+                                list.remove(d);
+                            }
+                            // ...and one of another kind leaves nothing of
+                            // this element but its place in the order.
+                            (false, None, Some(p)) => {
+                                list.remove(p);
+                            }
+                            (false, _, None) => {}
                         }
-                        // Mirror the rename into the cross-kind source
-                        // order that builds `C.prototype` — the same
-                        // "first definition keeps the position" rule,
-                        // but measured across methods AND accessors
-                        // (each kind's own list can only order within
-                        // itself). Static members do not participate:
-                        // their order comes from the `statics` ObjMap.
-                        if matches!(kind, 0 | 1 | 2) {
-                            let ord = &mut c.proto_order;
-                            let dup = ord.iter().position(|n| *n == kstr);
-                            let parked = ord.iter().position(|n| *n == ph);
-                            match (dup, parked) {
-                                (Some(d), Some(p)) if p < d => {
-                                    ord[p] = kstr;
-                                    ord.remove(d);
-                                }
-                                (Some(_), Some(p)) => {
-                                    ord.remove(p);
-                                }
-                                (None, Some(p)) => ord[p] = kstr,
-                                (Some(_), None) => {}
-                                (None, None) => ord.push(kstr),
+                    }
+                    // The same rename in the cross-kind source order: the
+                    // first definition keeps the position.
+                    let ord = if is_static { &mut c.static_order } else { &mut c.proto_order };
+                    match (dup, parked) {
+                        (Some(d), Some(p)) if p < d => {
+                            ord[p] = kstr;
+                            ord.remove(d);
+                        }
+                        (Some(_), Some(p)) => {
+                            ord.remove(p);
+                        }
+                        (None, Some(p)) => ord[p] = kstr,
+                        (Some(_), None) => {}
+                        // A class with no parked order (no list was kept for
+                        // its side) takes the key at the end, where the
+                        // tables' own order puts it too.
+                        (None, None) => {
+                            if !is_static || !ord.is_empty() {
+                                ord.push(kstr);
                             }
                         }
                     }

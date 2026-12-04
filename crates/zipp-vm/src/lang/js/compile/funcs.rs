@@ -1084,6 +1084,7 @@ impl<'a> FnCompiler<'a> {
             getters: Vec::new(),
             setters: Vec::new(),
             proto_order: Vec::new(),
+            static_order: Vec::new(),
             statics: Vec::new(),
             static_getters: Vec::new(),
             static_setters: Vec::new(),
@@ -1134,6 +1135,10 @@ impl<'a> FnCompiler<'a> {
         // Public INSTANCE prototype keys in SOURCE order — see `ClassDef::proto_order`.
         // The kind-grouped lists above cannot express `get g(){} m(){}`'s interleaving.
         let mut proto_order: Vec<String> = Vec::new();
+        // Public STATIC method and accessor keys in SOURCE order — see
+        // `ClassDef::static_order` — and whether the class needs the list.
+        let mut static_key_order: Vec<String> = Vec::new();
+        let mut static_keys_mixed = false;
         // `static { … }` initializer blocks, in source order. Each is compiled to a
         // thunk and run once at class definition time with `this` = the class.
         let mut static_blocks: Vec<&'b [ast::Stmt]> = Vec::new();
@@ -1283,6 +1288,12 @@ impl<'a> FnCompiler<'a> {
                             {
                                 proto_order.push(name.clone());
                             }
+                            if m.is_static && !name.starts_with('#') {
+                                static_keys_mixed |= !matches!(m.kind, ast::MethodKind::Method);
+                                if !static_key_order.iter().any(|n| *n == name) {
+                                    static_key_order.push(name.clone());
+                                }
+                            }
                             match (m.is_static, m.kind) {
                                 (true, ast::MethodKind::Method) => {
                                     drop_member(&mut static_getters, &name);
@@ -1328,8 +1339,12 @@ impl<'a> FnCompiler<'a> {
                             // below, which the dispatch arm can recompute). The
                             // placeholder is also what tells the VM which of a
                             // duplicate pair came first. Kind 3 (static method)
-                            // is excluded: it lands in the class's ObjMap, which
-                            // already keeps insertion order.
+                            // parks in the static key order only: it lands in
+                            // the class's ObjMap, not in a list.
+                            if matches!(kind, 3 | 4 | 5) {
+                                static_keys_mixed = true;
+                                static_key_order.push(format!("\u{1}cm{}", computed.len()));
+                            }
                             if matches!(kind, 0 | 1 | 2 | 4 | 5) {
                                 let ph = format!("\u{1}cm{}", computed.len());
                                 if matches!(kind, 0 | 1 | 2) {
@@ -1405,6 +1420,12 @@ impl<'a> FnCompiler<'a> {
                             {
                                 proto_order.push(name.clone());
                             }
+                            if p.is_static && !name.starts_with('#') {
+                                static_keys_mixed = true;
+                                if !static_key_order.iter().any(|n| *n == name) {
+                                    static_key_order.push(name.clone());
+                                }
+                            }
                             let (ml, gl, sl) = if p.is_static {
                                 (&mut statics, &mut static_getters, &mut static_setters)
                             } else {
@@ -1430,6 +1451,9 @@ impl<'a> FnCompiler<'a> {
                             };
                             if !p.is_static {
                                 proto_order.push(format!("\u{1}cm{i}"));
+                            } else {
+                                static_keys_mixed = true;
+                                static_key_order.push(format!("\u{1}cm{i}"));
                             }
                             gl.push((format!("\u{1}cm{i}"), &*acc.getter));
                             sl.push((format!("\u{1}cs{i}"), &*acc.setter));
@@ -1923,37 +1947,48 @@ impl<'a> FnCompiler<'a> {
         // the parked entry in place (preserving the member's source position).
         // An auto-accessor pair parks two entries, distinguished at compile time
         // by the "cs" marker; both end up as the "cm{fid}" the VM looks for.
-        for (i, (_, fid, kind, pair_fid)) in computed_defs.iter().enumerate() {
-            if !matches!(*kind, 0 | 1 | 2 | 4 | 5) {
-                continue;
-            }
-            let old = format!("\u{1}cm{i}");
-            let list = match *kind {
-                1 => &mut getter_defs,
-                2 => &mut setter_defs,
-                4 => &mut static_getter_defs,
-                5 => &mut static_setter_defs,
-                _ => &mut method_defs,
+        //
+        // Each entry is rewritten once, from the ordinal it was parked
+        // under. A pass per member that looked its ordinal's name up in the
+        // lists met, in a small program whose func ids are as low as the
+        // ordinals, an entry an earlier pass had already renamed to that
+        // very spelling: the wrong member took the id, the right one kept
+        // an ordinal `ClassAddMember` never asks for, and the class answered
+        // `["constructor","a1","m","g1"]` for `[a]() get [g]() m()`.
+        let renamed = |name: &str| -> Option<String> {
+            let (ordinal, setter_of_pair) = match name.strip_prefix("\u{1}cm") {
+                Some(digits) => (digits.parse::<usize>().ok()?, false),
+                None => (name.strip_prefix("\u{1}cs")?.parse::<usize>().ok()?, true),
             };
-            if let Some(slot) = list.iter_mut().find(|(n, _)| *n == old) {
-                slot.0 = format!("\u{1}cm{fid}");
+            let &(_, fid, kind, pair_fid) = computed_defs.get(ordinal)?;
+            if !matches!(kind, 0..=5) {
+                return None;
             }
-            // …and the same rename in the source-order list the prototype's
-            // property map is built from.
-            if let Some(slot) = proto_order.iter_mut().find(|n| **n == old) {
-                *slot = format!("\u{1}cm{fid}");
-            }
-            if let Some(sf) = pair_fid {
-                let old = format!("\u{1}cs{i}");
-                let list = if *kind == 4 {
-                    &mut static_setter_defs
-                } else {
-                    &mut setter_defs
-                };
-                if let Some(slot) = list.iter_mut().find(|(n, _)| *n == old) {
-                    slot.0 = format!("\u{1}cm{sf}");
+            let id = if setter_of_pair { pair_fid? } else { fid };
+            Some(format!("\u{1}cm{id}"))
+        };
+        for list in [
+            &mut method_defs,
+            &mut getter_defs,
+            &mut setter_defs,
+            &mut static_getter_defs,
+            &mut static_setter_defs,
+        ] {
+            for slot in list.iter_mut() {
+                if let Some(to) = renamed(&slot.0) {
+                    slot.0 = to;
                 }
             }
+        }
+        // …and the same rename in the source-order list the prototype's
+        // property map is built from.
+        for slot in proto_order.iter_mut().chain(static_key_order.iter_mut()) {
+            if let Some(to) = renamed(slot) {
+                *slot = to;
+            }
+        }
+        if !static_keys_mixed {
+            static_key_order.clear();
         }
         // `static { … }` blocks: each body compiles to a zero-arg thunk (like a
         // method, so `this`/`super` and arguments work) that class_decl runs once
@@ -1999,6 +2034,7 @@ impl<'a> FnCompiler<'a> {
             getters: getter_defs,
             setters: setter_defs,
             proto_order,
+            static_order: static_key_order,
             statics: static_defs,
             static_getters: static_getter_defs,
             static_setters: static_setter_defs,

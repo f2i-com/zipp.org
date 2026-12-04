@@ -14,7 +14,7 @@ use crate::bytecode::*;
 use crate::value::Value;
 
 /// Bumped when this file's layout changes.
-pub const FORMAT: u32 = 8;
+pub const FORMAT: u32 = 9;
 
 pub struct Writer {
     pub out: Vec<u8>,
@@ -589,6 +589,7 @@ fn encode_class(w: &mut Writer, c: &ClassDef, sources: &mut Sources) {
         getters,
         setters,
         proto_order,
+        static_order,
         statics,
         static_getters,
         static_setters,
@@ -605,6 +606,7 @@ fn encode_class(w: &mut Writer, c: &ClassDef, sources: &mut Sources) {
     w.named(getters);
     w.named(setters);
     w.strs(proto_order);
+    w.strs(static_order);
     w.named(statics);
     w.named(static_getters);
     w.named(static_setters);
@@ -649,6 +651,7 @@ fn decode_class(r: &mut Reader, sources: &Sources) -> R<ClassDef> {
         getters: r.named()?,
         setters: r.named()?,
         proto_order: r.strs()?,
+        static_order: r.strs()?,
         statics: r.named()?,
         static_getters: r.named()?,
         static_setters: r.named()?,

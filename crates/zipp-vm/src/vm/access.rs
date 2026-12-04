@@ -688,6 +688,7 @@ impl<'p> Vm<'p> {
                         c.statics.remove(key);
                         c.static_getters.retain(|(k, _)| k != key);
                         c.static_setters.retain(|(k, _)| k != key);
+                        c.static_order.retain(|k| k != key);
                     }
                     self.heap.bump_version(idx);
                 }
@@ -806,6 +807,9 @@ impl<'p> Vm<'p> {
                 let sl = c.static_setters.len();
                 c.static_setters.retain(|(n, _)| n != key);
                 removed |= c.static_getters.len() != gl || c.static_setters.len() != sl;
+                if removed {
+                    c.static_order.retain(|k| k != key);
+                }
                 removed
             }
             // A function's assigned own property (`delete fn.x`) — the

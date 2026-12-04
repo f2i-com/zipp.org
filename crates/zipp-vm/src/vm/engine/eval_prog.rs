@@ -208,6 +208,35 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
+            // A computed member's parked entry spells its function's id
+            // ("\u{1}cm{fid}"), and `ClassAddMember` spells it again from
+            // its own operand, which step 5 moves by `base_func`: the name
+            // moves with it. Left as compiled, the entry was never found in
+            // a module, an `eval` or a `Function` body: the member went to
+            // the end of its class's keys and the parked name stayed among
+            // them, for `Object.getOwnPropertyNames` to list and a read to
+            // trip over.
+            if base_func != 0 {
+                let moved = |name: &mut String| {
+                    if let Some(id) = name.strip_prefix("\u{1}cm").and_then(|d| d.parse::<u32>().ok()) {
+                        *name = format!("\u{1}cm{}", id + base_func);
+                    }
+                };
+                for lst in [
+                    &mut cd.methods,
+                    &mut cd.getters,
+                    &mut cd.setters,
+                    &mut cd.static_getters,
+                    &mut cd.static_setters,
+                ] {
+                    for (name, _) in lst.iter_mut() {
+                        moved(name);
+                    }
+                }
+                for name in cd.proto_order.iter_mut().chain(cd.static_order.iter_mut()) {
+                    moved(name);
+                }
+            }
             let node = self.eval_arena.classes.push(self.eval_class_tail, cd);
             self.eval_class_tail = Some(node);
             self.eval_classes.push(&node.value);

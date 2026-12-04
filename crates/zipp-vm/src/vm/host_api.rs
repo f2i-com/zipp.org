@@ -1030,6 +1030,7 @@ fn retained_class_bytes(c: &crate::bytecode::ClassDef) -> usize {
         + members(&c.static_getters)
         + members(&c.static_setters)
         + strings(&c.proto_order)
+        + strings(&c.static_order)
         + strings(&c.instance_field_names)
 }
 

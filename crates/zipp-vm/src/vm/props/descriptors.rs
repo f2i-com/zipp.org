@@ -5,6 +5,39 @@
 #![allow(unused_imports)]
 use super::*;
 
+/// The keys a class holds in its three tables (the data statics, the static
+/// getters, the static setters), each once, in the order they were created:
+/// the class body's methods and accessors as written (`static_order`), then
+/// the static fields and what was added later, which the data table keeps in
+/// order. Reading the tables one after another listed every accessor after
+/// every method and field, so `class C { static get a(){} static b(){} }`
+/// answered `["b","a"]`, and a computed method came after the named ones.
+fn class_table_keys(c: &crate::heap::ClassData) -> Vec<&str> {
+    let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+    let mut out: Vec<&str> = Vec::new();
+    let held = |k: &str| {
+        c.statics.pos(k).is_some()
+            || c.static_getters.iter().any(|(n, _)| n == k)
+            || c.static_setters.iter().any(|(n, _)| n == k)
+    };
+    for k in &c.static_order {
+        if held(k) && seen.insert(k.as_str()) {
+            out.push(k.as_str());
+        }
+    }
+    for k in c
+        .statics
+        .keys_iter()
+        .chain(c.static_getters.iter().map(|(n, _)| n))
+        .chain(c.static_setters.iter().map(|(n, _)| n))
+    {
+        if seen.insert(k.as_str()) {
+            out.push(k.as_str());
+        }
+    }
+    out
+}
+
 impl<'p> Vm<'p> {
     /// A Proxy's `getOwnPropertyDescriptor` trap (ES 10.5.5). Returns:
     /// * `Some(descriptor)` — `obj` is a proxy: the trap's (normalized) result, or
@@ -665,14 +698,8 @@ impl<'p> Vm<'p> {
                                 named.push(k.to_string());
                             }
                         };
-                        for k in c.statics.keys_iter() {
+                        for k in class_table_keys(c) {
                             push_key(k);
-                        }
-                        for (n, _) in &c.static_getters {
-                            push_key(n);
-                        }
-                        for (n, _) in &c.static_setters {
-                            push_key(n);
                         }
                     }
                     ints.sort_unstable();
@@ -844,6 +871,33 @@ impl<'p> Vm<'p> {
         Ok(self.alloc_array_current_realm(names))
     }
 
+    /// The symbol keys (in their "@@" spelling) of the class at `idx`, in
+    /// the order `class_table_keys` gives: a
+    /// class keeps its own properties in three tables (the data statics, the
+    /// static getters and the static setters), and what was assigned to it
+    /// later beside them. `Reflect.ownKeys` read only the last, so a class's
+    /// symbol-keyed statics were missing from it, from
+    /// `Object.getOwnPropertyDescriptors`, and from every copy made through
+    /// them (`Object.assign({}, C)`, `{ ...C }`).
+    pub(crate) fn class_own_symbol_keys(&self, idx: u32) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        if let HeapObj::Class(c) = self.heap.get(idx) {
+            for k in class_table_keys(c) {
+                if k.starts_with("@@") {
+                    keys.push(k.to_string());
+                }
+            }
+        }
+        if let Some(m) = self.arr_props.get(&idx) {
+            for k in m.keys_iter() {
+                if k.starts_with("@@") && !keys.iter().any(|e| e == k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        keys
+    }
+
     /// `Reflect.ownKeys(obj)` — every own property key: the String keys (in
     /// `[[OwnPropertyKeys]]` order, integer-index-first then creation order)
     /// followed by the Symbol keys in creation order. A Proxy's ownKeys trap
@@ -851,6 +905,16 @@ impl<'p> Vm<'p> {
     pub(crate) fn object_own_keys(&mut self, obj: Value) -> Result<Value, Thrown> {
         if let Some(keys) = self.proxy_own_keys(obj)? {
             return Ok(self.alloc_array_current_realm(keys));
+        }
+        if obj.is_heap() && matches!(self.heap.get(obj.heap_index()), HeapObj::Class(_)) {
+            let names = self.object_own_property_names(obj)?;
+            let mut out = self.array_snapshot(names.heap_index());
+            for k in self.class_own_symbol_keys(obj.heap_index()) {
+                if let Some(&sym) = self.symbol_keys.get(&k) {
+                    out.push(sym);
+                }
+            }
+            return Ok(self.alloc_array_current_realm(out));
         }
         // String keys (reuses the [[OwnPropertyKeys]] string ordering).
         let names = self.object_own_property_names(obj)?;

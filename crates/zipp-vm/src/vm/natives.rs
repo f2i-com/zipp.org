@@ -6688,33 +6688,8 @@ impl<'p> Vm<'p> {
                         syms.push(sym);
                     }
                 }
-            } else if let HeapObj::Class(c) = self.heap.get(a0.heap_index()) {
-                let mut keys: Vec<String> = Vec::new();
-                for k in c
-                    .statics
-                    .keys_iter()
-                    .chain(c.static_getters.iter().map(|(n, _)| n))
-                    .chain(c.static_setters.iter().map(|(n, _)| n))
-                {
-                    if k.starts_with("@@") && !keys.iter().any(|e| e == k) {
-                        keys.push(k.clone());
-                    }
-                }
-                for k in keys {
-                    if let Some(&sym) = self.symbol_keys.get(&k) {
-                        syms.push(sym);
-                    }
-                }
-                let extra: Vec<String> =
-                    self.arr_props
-                        .get(&a0.heap_index())
-                        .map_or(Vec::new(), |m| {
-                            m.keys_iter()
-                                .filter(|k| k.starts_with("@@"))
-                                .cloned()
-                                .collect()
-                        });
-                for k in extra {
+            } else if matches!(self.heap.get(a0.heap_index()), HeapObj::Class(_)) {
+                for k in self.class_own_symbol_keys(a0.heap_index()) {
                     if let Some(&sym) = self.symbol_keys.get(&k) {
                         syms.push(sym);
                     }
