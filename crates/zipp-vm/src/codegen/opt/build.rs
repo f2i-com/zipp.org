@@ -1166,7 +1166,7 @@ impl Op {
                 | Op::GetPropPoly { slow: PropSlow::Top { .. }, .. }
                 | Op::StrCase { inlined: false, .. }
                 | Op::Length { pure_deopt: false, .. }
-                | Op::GetIndex { .. }
+                | Op::GetIndex { inlined: false, .. }
                 | Op::SetIndex { .. }
                 | Op::NewLane { .. }
                 | Op::NewEmptyColl { .. }
@@ -1203,7 +1203,7 @@ impl Op {
                 | Op::IterToArray { .. }
                 | Op::GetPriv { .. }
                 | Op::SetPriv { .. }
-        )
+        ) || (!super::opt_local_closure_sroa_enabled() && matches!(self, Op::GetIndex { .. }))
     }
 
     /// Whether the op writes its frame state after a hot-path native call (a
@@ -1834,12 +1834,50 @@ pub(crate) struct Block {
 
 /// What a failed guard writes back: the position to resume at and, for
 /// each VM register live there, the value it holds.
+#[derive(Clone)]
 pub(crate) struct FrameState {
     pub(crate) ip: u32,
     /// The site a deopt here blames (`Jit::note_opt_deopt`): the op's
     /// position, an inlined body's call, or `ENTRY_SITE`.
     pub(crate) why: u32,
     pub(crate) regs: Vec<(u16, V)>,
+    /// Scalar-replaced local `MakeCell`s live at this bail point: `(cell_reg, live_val)`.
+    pub(crate) virt_cells: Vec<(u16, V)>,
+    /// Scalar-replaced local `MakeClosure`/`MakeArrow`/`MakeFunc`s live at this
+    /// bail point: `(clos_reg, make_ip, non_cell_captures)`.
+    pub(crate) virt_closures: Vec<(u16, u32, Vec<(u16, V)>)>,
+}
+
+impl FrameState {
+    #[inline]
+    pub(crate) fn for_each_val(&self, mut f: impl FnMut(V)) {
+        for &(_, v) in &self.regs {
+            f(v);
+        }
+        for &(_, v) in &self.virt_cells {
+            f(v);
+        }
+        for (_, _, caps) in &self.virt_closures {
+            for &(_, v) in caps {
+                f(v);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn for_each_val_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        for (_, v) in &mut self.regs {
+            f(v);
+        }
+        for (_, v) in &mut self.virt_cells {
+            f(v);
+        }
+        for (_, _, caps) in &mut self.virt_closures {
+            for (_, v) in caps {
+                f(v);
+            }
+        }
+    }
 }
 
 /// The deopt site of the parameters unboxed at entry.
@@ -3312,6 +3350,46 @@ fn inline_sim(
     None
 }
 
+/// Find bytecode registers whose sole writer in `proto.code` is a local
+/// `MakeClosure`, `MakeArrow`, or `MakeFunc` (excluding `self_fid`, params,
+/// `rest_reg`, and `arguments_reg`). Used by `plan_sites` so cold call sites of
+/// local helper closures (e.g. UTF-8 branches in `crcUpdate`) are discovered and
+/// inlined alongside hot IC-observed sites.
+pub(crate) fn local_callable_defs(proto: &FuncProto, self_fid: u32) -> FxHashMap<u16, u32> {
+    let nregs = proto.reg_count as usize;
+    let mut writes = vec![0u32; nregs];
+    let mut cand: FxHashMap<u16, u32> = FxHashMap::default();
+    let mut bump = |r: u16| {
+        if let Some(c) = writes.get_mut(r as usize) {
+            *c = c.saturating_add(1);
+        }
+    };
+    for ins in &proto.code {
+        if let Some(r) = dst_of(ins) {
+            bump(r);
+        }
+        if let Instr::IterNext { done_dst, idx, .. } = *ins {
+            bump(done_dst);
+            bump(idx);
+        }
+        match *ins {
+            Instr::MakeClosure { dst, func_id, .. }
+            | Instr::MakeArrow { dst, func_id, .. }
+            | Instr::MakeFunc { dst, func_id }
+                if func_id != self_fid
+                    && dst > proto.param_count
+                    && Some(dst) != proto.rest_reg
+                    && Some(dst) != proto.arguments_reg =>
+            {
+                cand.insert(dst, func_id);
+            }
+            _ => {}
+        }
+    }
+    cand.retain(|&r, _| writes.get(r as usize) == Some(&1));
+    cand
+}
+
 fn dst_of(i: &Instr) -> Option<u16> {
     match *i {
         Instr::LoadInt { dst, .. }
@@ -4782,6 +4860,8 @@ fn build_with(
                     .filter(|&r| entry_live.get(r))
                     .map(|r| (r as u16, defs[r]))
                     .collect(),
+                virt_cells: Vec::new(),
+                virt_closures: Vec::new(),
             });
             for r in unbox {
                 let c = b.push(Op::TaggedToF64(defs[r]), Rep::F64, Some(s));
@@ -5811,7 +5891,12 @@ fn translate(
                 Op::ConstI32(k) if k & 31 != 0 => Some((k & 31) as u8),
                 _ => None,
             };
-            defs[dst as usize] = if let (true, Some(k)) = (f.ushr_i.is_some_and(|s| s.contains(&ip)), small_shift) {
+            defs[dst as usize] = if let (true, Some(k)) = (
+                matches!(op, BitwiseOp::Ushr)
+                    && (f.ushr_i.is_some_and(|s| s.contains(&ip))
+                        || (!f.is_top && super::opt_local_closure_sroa_enabled())),
+                small_shift,
+            ) {
                 b.emit(Op::UshrI(x, k), Rep::I32)
             } else if matches!(op, BitwiseOp::Ushr) {
                 b.emit(Op::UshrF(x, y), Rep::F64)
@@ -7714,6 +7799,8 @@ impl FsCtx<'_> {
             ip: self.ip,
             why: self.ip,
             regs,
+            virt_cells: Vec::new(),
+            virt_closures: Vec::new(),
         });
         self.id = Some(id);
         id
@@ -7728,6 +7815,8 @@ impl FsCtx<'_> {
             ip: base_ip,
             why,
             regs,
+            virt_cells: Vec::new(),
+            virt_closures: Vec::new(),
         });
         id
     }

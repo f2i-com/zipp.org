@@ -570,6 +570,114 @@ pub(crate) extern "win64" fn jit_make_closure(
     })
 }
 
+/// Cold bail materializer for a scalar-replaced non-escaping `MakeCell` in
+/// Tier O. The cell's live value is already stored in `regs[reg_idx]` (a GC
+/// root in this activation's window), so `maybe_gc()` is safe before reading
+/// it back and replacing `regs[reg_idx]` with the fresh `HeapObj::Cell`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_opt_materialize_cell(
+    vm: *mut core::ffi::c_void,
+    regs: *mut u64,
+    reg_idx: u32,
+) {
+    // SAFETY: Tier O owns exclusive access to `vm` and `regs` during bail state writeback.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    vm.maybe_gc();
+    let v = Value::from_bits(unsafe { *regs.add(reg_idx as usize) });
+    let cell = vm.heap.alloc_cell(v);
+    unsafe { *regs.add(reg_idx as usize) = Value::heap(cell).bits() };
+}
+
+/// Cold bail materializer for a scalar-replaced non-escaping `MakeClosure` /
+/// `MakeArrow` / `MakeFunc` in Tier O. Every captured `ParentLocal` cell (if
+/// scalar-replaced, already materialized by `jit_opt_materialize_cell`),
+/// `ParentLocalVal` value, and arrow `this_reg` already resides in `regs`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_opt_materialize_closure(
+    vm: *mut core::ffi::c_void,
+    regs: *mut u64,
+    packed_fip: u64,
+    clos_reg: u32,
+) {
+    // SAFETY: Tier O owns exclusive access to `vm` and `regs` during bail state writeback.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let caller = (packed_fip >> 32) as u32 as usize;
+    let ip = packed_fip as u32 as usize;
+    let instr = vm.func(caller).code[ip];
+    vm.maybe_gc();
+    let active = if vm.jit_tierc_activation.active && vm.jit_tierc_activation.callee != NO_CLOSURE {
+        Some(vm.jit_tierc_activation.callee)
+    } else {
+        None
+    };
+    let (idx, this_reg_some) = match instr {
+        Instr::MakeFunc { func_id, .. } => {
+            let i = vm.heap.alloc_func_ready(func_id);
+            (i, false)
+        }
+        Instr::MakeClosure { func_id, .. } | Instr::MakeArrow { func_id, .. } => {
+            let this_reg = match instr {
+                Instr::MakeArrow { this_reg, .. } => Some(this_reg),
+                _ => None,
+            };
+            let this_val = match this_reg {
+                Some(r) => Value::from_bits(unsafe { *regs.add(r as usize) }),
+                None => Value::UNDEFINED,
+            };
+            let is_vals = vm.func(func_id as usize).upvalues_are_vals();
+            let upvals_len = vm.func(func_id as usize).upvalues.len();
+            let i = if is_vals {
+                let mut vals = [Value::UNDEFINED; crate::heap::INLINE_VAL_UPVALS_CAP];
+                for (k, slot) in vals.iter_mut().take(upvals_len).enumerate() {
+                    let crate::bytecode::UpvalSource::ParentLocalVal(r) =
+                        vm.func(func_id as usize).upvalues[k]
+                    else {
+                        unreachable!("virtual closure only admits ParentLocal/ParentLocalVal");
+                    };
+                    *slot = Value::from_bits(unsafe { *regs.add(r as usize) });
+                }
+                vm.heap
+                    .alloc_closure_from_vals(func_id, &vals[..upvals_len], this_val)
+            } else {
+                let mut cells = [0u32; crate::heap::READY_CLOSURE_UPVALS];
+                for (k, slot) in cells.iter_mut().take(upvals_len).enumerate() {
+                    let crate::bytecode::UpvalSource::ParentLocal(r) =
+                        vm.func(func_id as usize).upvalues[k]
+                    else {
+                        unreachable!("virtual closure only admits ParentLocal/ParentLocalVal");
+                    };
+                    let v = Value::from_bits(unsafe { *regs.add(r as usize) });
+                    *slot = v.heap_index();
+                }
+                vm.heap
+                    .alloc_closure_from_slice(func_id, &cells[..upvals_len], this_val)
+            };
+            (i, this_reg.is_some())
+        }
+        _ => unreachable!("virtual closure site must be MakeFunc/MakeClosure/MakeArrow"),
+    };
+    if let Some(act) = active {
+        if this_reg_some && !vm.closure_home.is_empty() {
+            if let Some(&home) = vm.closure_home.get(&act) {
+                vm.record_closure_home(idx, home);
+            }
+        }
+        if !vm.closure_eval_scope.is_empty() {
+            if let Some(&scope) = vm.closure_eval_scope.get(&act) {
+                vm.heap.clear_leaf(idx);
+                vm.closure_eval_scope.insert(
+                    &mut vm.heap.hot.jit_slow_flags,
+                    crate::heap::JIT_SLOW_EVAL_SCOPE,
+                    idx,
+                    scope,
+                );
+            }
+        }
+    }
+    vm.realm_tag_new(idx);
+    unsafe { *regs.add(clos_reg as usize) = Value::heap(idx).bits() };
+}
+
 /// `CellSetChecked { cell, src }` — the TDZ-checked sibling of the region
 /// path's `jit_cell_set`: a write to a lexical cell still in its TDZ declines
 /// so the interpreter throws its exact ReferenceError. The nursery barrier

@@ -33,13 +33,24 @@ pub(crate) fn optimize(f: &mut Func) {
         dom_gvn(f);
     }
     try_shape_cse(f);
-    licm(f);
+    let empty_virts = EntryVirts::default();
+    licm(f, &empty_virts);
     hoist_d3_targets(f);
+    if let Some(entry_virts) = scalarize_local_closures_and_cells(f) {
+        licm(f, &entry_virts);
+        for blk in &mut f.blocks {
+            blk.entry_state = None;
+        }
+        simplify_phis(f);
+    }
     dom_gvn(f);
     simplify_phis(f);
     fold_branch_bool_uses(f);
     simplify_phis(f);
     fuse_get_index_f64(f);
+    if super::opt_local_closure_sroa_enabled() {
+        fuse_get_index_i32(f);
+    }
     dce_pure(f);
     hoist_commit_tail_guards(f);
 }
@@ -243,9 +254,9 @@ fn thread_short_circuit(f: &mut Func) {
         // Track all uses of every SSA value outside direct successor-phi forwarding.
         let mut state_or_entry_used = vec![false; nv];
         for st in &f.states {
-            for &(_, u) in &st.regs {
+            st.for_each_val(|u| {
                 state_or_entry_used[u as usize] = true;
-            }
+            });
         }
         for blk in &f.blocks {
             if let Some((_, regs)) = &blk.entry_state {
@@ -551,9 +562,9 @@ fn thread_short_circuit(f: &mut Func) {
             }
         }
         for st in &mut f.states {
-            for (_, u) in &mut st.regs {
+            st.for_each_val_mut(|u| {
                 *u = resolve(&subst, *u);
-            }
+            });
         }
     }
 
@@ -634,9 +645,9 @@ fn dce_pure(f: &mut Func) {
             }
         }
         for st in &f.states {
-            for &(_, u) in &st.regs {
+            st.for_each_val(|u| {
                 used[u as usize] = true;
-            }
+            });
         }
         let mut removed = false;
         for blk in &mut f.blocks {
@@ -777,9 +788,9 @@ fn simplify_phis(f: &mut Func) {
         }
     }
     for st in &mut f.states {
-        for (_, u) in &mut st.regs {
+        st.for_each_val_mut(|u| {
             *u = resolve(&subst, *u);
-        }
+        });
     }
 }
 
@@ -1013,7 +1024,9 @@ fn is_guard_licm_op(
     }
 }
 
-fn licm(f: &mut Func) {
+type EntryVirts = FxHashMap<usize, (Vec<(u16, V)>, Vec<(u16, u32, Vec<(u16, V)>)>)>;
+
+fn licm(f: &mut Func, entry_virts: &EntryVirts) {
     let nb = f.blocks.len();
     if nb <= 1 {
         return;
@@ -1113,11 +1126,17 @@ fn licm(f: &mut Func) {
         }
         // Check whether header `h` has a valid entry state whose values all
         // resolve cleanly at the preheader (defined outside `body` or phis of `h`).
+        let val_ok_at_pre = |u: V| {
+            let ub = f.insts[u as usize].block as usize;
+            !loops[li].body[ub] || (ub == h && matches!(f.insts[u as usize].op, Op::Phi(_)))
+        };
         let entry_ok = f.blocks[h].entry_state.as_ref().is_some_and(|(_, regs)| {
-            regs.iter().all(|&(_, u)| {
-                let ub = f.insts[u as usize].block as usize;
-                !loops[li].body[ub] || (ub == h && matches!(f.insts[u as usize].op, Op::Phi(_)))
-            })
+            regs.iter().all(|&(_, u)| val_ok_at_pre(u))
+        }) && entry_virts.get(&h).is_none_or(|(vc, vcl)| {
+            vc.iter().all(|&(_, u)| val_ok_at_pre(u))
+                && vcl
+                    .iter()
+                    .all(|(_, _, caps)| caps.iter().all(|&(_, u)| val_ok_at_pre(u)))
         });
 
         // Fixpoint selection of invariant instructions from always-executed blocks.
@@ -1183,7 +1202,77 @@ fn licm(f: &mut Func) {
                 }
             }
         }
-        if hoisted.is_empty() {
+        // All-paths `LoadGlobal(g)` hoisting: when `!loop_stores_global && entry_ok`,
+        // if a global `g` is loaded on every path from some always-executed loop
+        // block (`dom_all_latches`) to the loop latches (e.g. across an if/else chain
+        // like UTF-8 encoding branches in `crcUpdate`), hoist one `LoadGlobal(g)`
+        // to the preheader so `dom_gvn` eliminates every in-loop reload.
+        let mut hoist_all_paths_lg: Vec<(u32, u32)> = Vec::new();
+        if !loop_stores_global && entry_ok && super::opt_local_closure_sroa_enabled() {
+            let mut already_lg: FxHashSet<u32> = FxHashSet::default();
+            for &(_, v) in &hoisted {
+                if let Op::LoadGlobal(g) = f.insts[v as usize].op {
+                    already_lg.insert(g);
+                }
+            }
+            let mut cand_lgs: Vec<(u32, u32)> = Vec::new();
+            let mut seen_cand: FxHashSet<u32> = FxHashSet::default();
+            for b in 0..f.blocks.len() {
+                if !loops[li].body[b] {
+                    continue;
+                }
+                for &v in &f.blocks[b].insts {
+                    if let Op::LoadGlobal(g) = f.insts[v as usize].op {
+                        if !already_lg.contains(&g) && seen_cand.insert(g) {
+                            if let Some(s) = f.insts[v as usize].fs {
+                                cand_lgs.push((g, f.states[s as usize].why));
+                            }
+                        }
+                    }
+                }
+            }
+            for (g, why) in cand_lgs {
+                let nb_now = f.blocks.len();
+                let mut must_lg = vec![false; nb_now];
+                for b in 0..nb_now {
+                    if loops[li].body[b]
+                        && f.blocks[b]
+                            .insts
+                            .iter()
+                            .any(|&v| matches!(f.insts[v as usize].op, Op::LoadGlobal(gg) if gg == g))
+                    {
+                        must_lg[b] = true;
+                    }
+                }
+                let mut prog = true;
+                while prog {
+                    prog = false;
+                    for b in 0..nb_now {
+                        if !loops[li].body[b] || must_lg[b] {
+                            continue;
+                        }
+                        let mut any_succ = false;
+                        let mut all_ok = true;
+                        for s in f.blocks[b].term.succs() {
+                            any_succ = true;
+                            let si = s as usize;
+                            if !loops[li].body[si] || si == h || !must_lg[si] {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if any_succ && all_ok {
+                            must_lg[b] = true;
+                            prog = true;
+                        }
+                    }
+                }
+                if (0..nb_now).any(|b| loops[li].dom_all_latches[b] && must_lg[b]) {
+                    hoist_all_paths_lg.push((g, why));
+                }
+            }
+        }
+        if hoisted.is_empty() && hoist_all_paths_lg.is_empty() {
             li += 1;
             continue;
         }
@@ -1271,11 +1360,24 @@ fn licm(f: &mut Func) {
 
         // Precompute `pre`-substituted `FrameState` entries lazily per `why`.
         let pre_entry = f.blocks[h].entry_state.as_ref().map(|(ip, regs)| {
-            let mapped: Vec<(u16, V)> = regs
-                .iter()
-                .map(|&(r, u)| (r, h_phi_to_pre.get(&u).copied().unwrap_or(u)))
-                .collect();
-            (*ip, mapped)
+            let map_v = |u: V| h_phi_to_pre.get(&u).copied().unwrap_or(u);
+            let mapped: Vec<(u16, V)> = regs.iter().map(|&(r, u)| (r, map_v(u))).collect();
+            let (vcells, vclos) = match entry_virts.get(&h) {
+                Some((vc, vcl)) => (
+                    vc.iter().map(|&(r, u)| (r, map_v(u))).collect(),
+                    vcl.iter()
+                        .map(|(r, mc_ip, caps)| {
+                            (
+                                *r,
+                                *mc_ip,
+                                caps.iter().map(|&(cr, u)| (cr, map_v(u))).collect(),
+                            )
+                        })
+                        .collect(),
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
+            (*ip, mapped, vcells, vclos)
         });
         let mut fs_by_why: FxHashMap<u32, u32> = FxHashMap::default();
 
@@ -1291,12 +1393,15 @@ fn licm(f: &mut Func) {
             if let Some(orig_s) = f.insts[v as usize].fs {
                 let why = f.states[orig_s as usize].why;
                 let new_s = *fs_by_why.entry(why).or_insert_with(|| {
-                    let (ip, ref regs) = pre_entry.as_ref().expect("guard hoist requires entry_state");
+                    let (ip, ref regs, ref vcells, ref vclos) =
+                        pre_entry.as_ref().expect("guard hoist requires entry_state");
                     let id = f.states.len() as u32;
                     f.states.push(FrameState {
                         ip: *ip,
                         why,
                         regs: regs.clone(),
+                        virt_cells: vcells.clone(),
+                        virt_closures: vclos.clone(),
                     });
                     id
                 });
@@ -1304,6 +1409,29 @@ fn licm(f: &mut Func) {
             }
             f.insts[v as usize].block = pre as B;
             f.blocks[pre].insts.push(v);
+        }
+        for (g, why) in hoist_all_paths_lg {
+            let new_s = *fs_by_why.entry(why).or_insert_with(|| {
+                let (ip, ref regs, ref vcells, ref vclos) =
+                    pre_entry.as_ref().expect("guard hoist requires entry_state");
+                let id = f.states.len() as u32;
+                f.states.push(FrameState {
+                    ip: *ip,
+                    why,
+                    regs: regs.clone(),
+                    virt_cells: vcells.clone(),
+                    virt_closures: vclos.clone(),
+                });
+                id
+            });
+            let lg_v = f.insts.len() as V;
+            f.insts.push(Inst {
+                op: Op::LoadGlobal(g),
+                rep: Rep::Tagged,
+                fs: Some(new_s),
+                block: pre as B,
+            });
+            f.blocks[pre].insts.push(lg_v);
         }
         li += 1;
     }
@@ -1504,7 +1632,17 @@ fn dom_gvn(f: &mut Func) -> bool {
                 }
                 Op::TaggedToI32(a) => {
                     let a = resolve(&subst, a);
-                    if let Some(&prev) = env.t2i.get(&a) {
+                    if let Op::Box(inner) = f.insts[a as usize].op {
+                        let inner = resolve(&subst, inner);
+                        if f.insts[inner as usize].rep == Rep::I32 {
+                            Some(Some(inner))
+                        } else if let Some(&prev) = env.t2i.get(&a) {
+                            Some(Some(prev))
+                        } else {
+                            env.t2i.insert(a, v);
+                            None
+                        }
+                    } else if let Some(&prev) = env.t2i.get(&a) {
                         Some(Some(prev))
                     } else {
                         env.t2i.insert(a, v);
@@ -1513,7 +1651,18 @@ fn dom_gvn(f: &mut Func) -> bool {
                 }
                 Op::TaggedToI32Exact(a) => {
                     let a = resolve(&subst, a);
-                    if let Some(&prev) = env.t2i_exact.get(&a) {
+                    if let Op::Box(inner) = f.insts[a as usize].op {
+                        let inner = resolve(&subst, inner);
+                        if f.insts[inner as usize].rep == Rep::I32 {
+                            Some(Some(inner))
+                        } else if let Some(&prev) = env.t2i_exact.get(&a) {
+                            Some(Some(prev))
+                        } else {
+                            env.t2i_exact.insert(a, v);
+                            env.t2i.entry(a).or_insert(v);
+                            None
+                        }
+                    } else if let Some(&prev) = env.t2i_exact.get(&a) {
                         Some(Some(prev))
                     } else {
                         env.t2i_exact.insert(a, v);
@@ -1888,9 +2037,9 @@ fn dom_gvn(f: &mut Func) -> bool {
         }
     }
     for st in &mut f.states {
-        for (_, u) in &mut st.regs {
+        st.for_each_val_mut(|u| {
             *u = resolve(&subst, *u);
-        }
+        });
     }
     any_lowered_shape
 }
@@ -2294,9 +2443,9 @@ fn fold_branch_bool_uses(f: &mut Func) {
         }
     }
     for st in &f.states {
-        for &(_, u) in &st.regs {
+        st.for_each_val(|u| {
             uses[u as usize] += 1;
-        }
+        });
     }
 
     // Collect only Branch blocks whose `Rep::Bool` condition has a second use
@@ -2519,7 +2668,7 @@ fn fold_branch_bool_uses(f: &mut Func) {
                             && !rewrite_sids.contains(&sidx)
                         {
                             let mut hits = false;
-                            for &(_, u) in &f.states[sidx].regs {
+                            f.states[sidx].for_each_val(|u| {
                                 if u == c {
                                     need_b = true;
                                     hits = true;
@@ -2527,7 +2676,7 @@ fn fold_branch_bool_uses(f: &mut Func) {
                                     need_t = true;
                                     hits = true;
                                 }
-                            }
+                            });
                             if hits {
                                 rewrite_sids.push(sidx);
                             }
@@ -2605,9 +2754,9 @@ fn fold_branch_bool_uses(f: &mut Func) {
                 }
             }
             for sidx in rewrite_sids {
-                for (_, u) in &mut f.states[sidx].regs {
+                f.states[sidx].for_each_val_mut(|u| {
                     *u = map_val(*u);
-                }
+                });
             }
         }
     }
@@ -3576,6 +3725,8 @@ pub(crate) fn optimize_regexp_exec(
         for (sid, st) in f.states.iter_mut().enumerate() {
             if !fs_live[sid] {
                 st.regs.clear();
+                st.virt_cells.clear();
+                st.virt_closures.clear();
             }
         }
     }
@@ -3612,9 +3763,9 @@ fn fuse_get_index_f64(f: &mut Func) {
         }
     }
     for st in &f.states {
-        for &(_, u) in &st.regs {
+        st.for_each_val(|u| {
             uses[u as usize] = uses[u as usize].saturating_add(1);
-        }
+        });
     }
 
     let mut subst: Vec<V> = (0..nv as V).collect();
@@ -3677,9 +3828,115 @@ fn fuse_get_index_f64(f: &mut Func) {
         }
     }
     for st in &mut f.states {
-        for (_, u) in st.regs.iter_mut() {
+        st.for_each_val_mut(|u| {
             *u = subst[*u as usize];
+        });
+    }
+}
+
+/// Fuse single-use `Op::TaggedToI32(Op::GetIndex { ta: Some(_), keyed: None })`
+/// into an unboxed `Rep::I32` `Op::GetIndex` so integer TypedArray lookups
+/// (especially `Uint32Array` CRC tables where half the entries exceed `i32::MAX`)
+/// read straight into a 32-bit GPR (`mov dst, DWORD [base + idx*4]`) without
+/// `<stub:ta_read>`, NaN-boxing, `f64` conversion, or 50/50 branch mispredictions.
+fn fuse_get_index_i32(f: &mut Func) {
+    let nv = f.insts.len();
+    let mut uses = vec![0u32; nv];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let op = &f.insts[v as usize].op;
+            op.for_each_operand(|u| uses[u as usize] = uses[u as usize].saturating_add(1));
+            if let Op::Phi(ins) = op {
+                for &u in ins {
+                    uses[u as usize] = uses[u as usize].saturating_add(1);
+                }
+            }
         }
+        match blk.term {
+            Term::Branch { cond, .. } => {
+                uses[cond as usize] = uses[cond as usize].saturating_add(1);
+            }
+            Term::Switch { val, .. } => {
+                uses[val as usize] = uses[val as usize].saturating_add(1);
+            }
+            Term::Return(v) => uses[v as usize] = uses[v as usize].saturating_add(1),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &blk.entry_state {
+            for &(_, u) in regs {
+                uses[u as usize] = uses[u as usize].saturating_add(1);
+            }
+        }
+    }
+    for st in &f.states {
+        st.for_each_val(|u| {
+            uses[u as usize] = uses[u as usize].saturating_add(1);
+        });
+    }
+
+    let mut subst: Vec<V> = (0..nv as V).collect();
+    let mut deleted: Vec<bool> = vec![false; nv];
+    let mut any = false;
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for &u in &blk.insts {
+            let Op::TaggedToI32(gi) = f.insts[u as usize].op else {
+                continue;
+            };
+            if uses[gi as usize] != 1 || f.insts[gi as usize].rep != Rep::Tagged {
+                continue;
+            }
+            if f.insts[gi as usize].block != bi as B {
+                continue;
+            }
+            if matches!(
+                f.insts[gi as usize].op,
+                Op::GetIndex {
+                    ta: Some(_),
+                    keyed: None,
+                    inlined,
+                    f64_ok,
+                    ..
+                } if inlined || f64_ok
+            ) {
+                f.insts[gi as usize].rep = Rep::I32;
+                subst[u as usize] = gi;
+                deleted[u as usize] = true;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    for blk in &mut f.blocks {
+        blk.insts.retain(|&v| !deleted[v as usize]);
+        for &v in &blk.insts {
+            let op = &mut f.insts[v as usize].op;
+            match op {
+                Op::Phi(ins) => {
+                    for u in ins.iter_mut() {
+                        *u = subst[*u as usize];
+                    }
+                }
+                _ => op.map_operands(|u| subst[u as usize]),
+            }
+        }
+        match &mut blk.term {
+            Term::Branch { cond, .. } => *cond = subst[*cond as usize],
+            Term::Switch { val, .. } => *val = subst[*val as usize],
+            Term::Return(v) => *v = subst[*v as usize],
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &mut blk.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = subst[*u as usize];
+            }
+        }
+    }
+    for st in &mut f.states {
+        st.for_each_val_mut(|u| {
+            *u = subst[*u as usize];
+        });
     }
 }
 
@@ -3968,4 +4225,1098 @@ fn hoist_commit_tail_guards(f: &mut Func) {
         f.blocks[bi].insts.extend(hoisted_insts);
         f.blocks[bi].insts.extend(tail_insts);
     }
+}
+
+/// Conservative predicate: ops whose `FrameState` is used only on cold bail /
+/// deopt (or cold miss inside `GetIndex`), never by a hot-path `write_state(s)`
+/// that continues in Tier O. Scalar-replaced cells and closures are only
+/// permitted in `FrameState`s attached exclusively to these ops.
+fn op_allows_virt_fs(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Length { pure_deopt: true, .. }
+            | Op::CharCodeStr(_)
+            | Op::GuardCharCodeStr(_)
+            | Op::CharCodeAt { .. }
+            | Op::AddI(..)
+            | Op::SubI(..)
+            | Op::AddIK(..)
+            | Op::TaggedToI32(_)
+            | Op::TaggedToI32Exact(_)
+            | Op::TaggedToF64(_)
+            | Op::F64ToI32(_)
+            | Op::GuardFid { .. }
+            | Op::GuardClass { .. }
+            | Op::GuardConstObj { .. }
+            | Op::GuardBits { .. }
+            | Op::MathGuard { .. }
+            | Op::ShapeVals { .. }
+            | Op::LoadSlot { .. }
+            | Op::GetPropShape {
+                slow: PropSlow::Deopt,
+                ..
+            }
+            | Op::GetPropPoly {
+                slow: PropSlow::Deopt,
+                ..
+            }
+            | Op::InlineMegaGetProp { .. }
+            | Op::GetIndex { inlined: true, .. }
+            | Op::GetIndex { ta: Some(_), .. }
+            | Op::LoadGlobal(_)
+            | Op::LoadGlobalOrUndef(_)
+            | Op::CellGet { .. }
+            | Op::UpvalGet(_)
+            | Op::CalleeUpvalGet { .. }
+            | Op::CalleeThis { .. }
+            | Op::CheckCoercible { .. }
+            | Op::ThisCheck { .. }
+            | Op::Throw { .. }
+            | Op::BailOnly { .. }
+            | Op::TailCallGuard { .. }
+            | Op::LooseEq { inlined: true, .. }
+            | Op::IsNullish { inlined: true, .. }
+            | Op::IsArray { inlined: true, .. }
+            | Op::HasProp { inlined: true, .. }
+            | Op::StrCase { inlined: true, .. }
+    )
+}
+
+/// Phase 1: Specialize `GuardFid`, `CalleeUpvalGet`, `CalleeUpvalSet`, and
+/// `CalleeThis` on statically-known local `MakeClosure`/`MakeFunc` values
+/// (lowering `CalleeUpvalGet`/`CalleeUpvalSet` directly to `CellGet`/`CellSet`
+/// or the captured immutable value).
+///
+/// Phase 2: Scalar-replace non-escaping local `MakeClosure`/`MakeFunc` and
+/// `MakeCell` allocations into pure SSA values and `Op::Phi`s, moving their
+/// cold bail recovery into `FrameState::{virt_cells, virt_closures}`. Eliminates
+/// per-call cell/closure allocations and unlocks `D3Kind::Pure` for helpers like
+/// `crcUpdate`.
+fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
+    if !super::opt_local_closure_sroa_enabled() {
+        return None;
+    }
+    let mut has_candidate = false;
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            if matches!(
+                f.insts[v as usize].op,
+                Op::MakeClosure { .. }
+                    | Op::MakeFunc { .. }
+                    | Op::MakeCell { .. }
+                    | Op::CalleeUpvalGet { .. }
+                    | Op::CalleeUpvalSet { .. }
+                    | Op::CalleeThis { .. }
+            ) {
+                has_candidate = true;
+                break;
+            }
+        }
+        if has_candidate {
+            break;
+        }
+    }
+    if !has_candidate {
+        return None;
+    }
+
+    let mut changed = false;
+
+    // ── Phase 1: Specialize guards & inlined upvalue/this ops on local closures ──
+    {
+        let nv = f.insts.len();
+        let mut subst: Vec<V> = (0..nv as V).collect();
+        let mut dead = vec![false; nv];
+        let mut phase1_any = false;
+        for bi in 0..f.blocks.len() {
+            let insts_copy = f.blocks[bi].insts.clone();
+            for v in insts_copy {
+                let op = f.insts[v as usize].op.clone();
+                let fs = f.insts[v as usize].fs;
+                match op {
+                    Op::GuardFid { v: cv, fid } => {
+                        let proven = match f.insts[cv as usize].op {
+                            Op::MakeClosure { ip, .. } => {
+                                f.plain_closures.get(&ip).is_some_and(|p| p.child == fid)
+                            }
+                            Op::MakeFunc { ip } => f.plain_makefunc.get(&ip) == Some(&fid),
+                            _ => false,
+                        };
+                        if proven {
+                            dead[v as usize] = true;
+                            phase1_any = true;
+                        }
+                    }
+                    Op::CalleeUpvalGet { callee, idx, .. } => {
+                        if let Op::MakeClosure { ip: mc_ip, ref captures, .. } =
+                            f.insts[callee as usize].op
+                        {
+                            if let Some(plan) = f.plain_closures.get(&mc_ip) {
+                                match plan.upvalues.get(idx as usize).copied() {
+                                    Some(crate::bytecode::UpvalSource::ParentLocal(pr)) => {
+                                        if let Some(&(_, cell_v)) =
+                                            captures.iter().find(|&&(r, _)| r == pr)
+                                        {
+                                            let call_ip = fs.map_or(0, |s| f.states[s as usize].ip);
+                                            f.insts[v as usize].op = Op::CellGet {
+                                                cell: cell_v,
+                                                ip: call_ip,
+                                            };
+                                            phase1_any = true;
+                                        }
+                                    }
+                                    Some(crate::bytecode::UpvalSource::ParentLocalVal(pr)) => {
+                                        if let Some(&(_, val_v)) =
+                                            captures.iter().find(|&&(r, _)| r == pr)
+                                        {
+                                            if f.insts[val_v as usize].rep == Rep::Tagged {
+                                                subst[v as usize] = val_v;
+                                                dead[v as usize] = true;
+                                            } else {
+                                                f.insts[v as usize].op = Op::Box(val_v);
+                                                f.insts[v as usize].fs = None;
+                                            }
+                                            phase1_any = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    Op::CalleeUpvalSet { callee, idx, val, .. } => {
+                        if let Op::MakeClosure { ip: mc_ip, ref captures, .. } =
+                            f.insts[callee as usize].op
+                        {
+                            if let Some(plan) = f.plain_closures.get(&mc_ip) {
+                                if let Some(crate::bytecode::UpvalSource::ParentLocal(pr)) =
+                                    plan.upvalues.get(idx as usize).copied()
+                                {
+                                    if let Some(&(_, cell_v)) =
+                                        captures.iter().find(|&&(r, _)| r == pr)
+                                    {
+                                        let call_ip = fs.map_or(0, |s| f.states[s as usize].ip);
+                                        f.insts[v as usize].op = Op::CellSet {
+                                            cell: cell_v,
+                                            src: val,
+                                            checked: false,
+                                            ip: call_ip,
+                                        };
+                                        f.insts[v as usize].fs = None;
+                                        phase1_any = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::CalleeThis { callee } => {
+                        if let Op::MakeClosure { ip: mc_ip, ref captures, .. } =
+                            f.insts[callee as usize].op
+                        {
+                            if let Some(plan) = f.plain_closures.get(&mc_ip) {
+                                if let Some(tr) = plan.this_reg {
+                                    if let Some(&(_, this_v)) =
+                                        captures.iter().find(|&&(r, _)| r == tr)
+                                    {
+                                        if f.insts[this_v as usize].rep == Rep::Tagged {
+                                            subst[v as usize] = this_v;
+                                            dead[v as usize] = true;
+                                        } else {
+                                            f.insts[v as usize].op = Op::Box(this_v);
+                                            f.insts[v as usize].fs = None;
+                                        }
+                                        phase1_any = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if phase1_any {
+            changed = true;
+            for blk in &mut f.blocks {
+                blk.insts.retain(|&v| !dead[v as usize]);
+                for &v in &blk.insts {
+                    if let Op::Phi(ins) = &mut f.insts[v as usize].op {
+                        for u in ins.iter_mut() {
+                            *u = resolve(&subst, *u);
+                        }
+                    } else {
+                        f.insts[v as usize].op.map_operands(|u| resolve(&subst, u));
+                    }
+                }
+                match &mut blk.term {
+                    Term::Branch { cond, .. } => *cond = resolve(&subst, *cond),
+                    Term::Switch { val, .. } => *val = resolve(&subst, *val),
+                    Term::Return(v) => *v = resolve(&subst, *v),
+                    Term::Jump(_) | Term::Exit => {}
+                }
+                if let Some((_, regs)) = &mut blk.entry_state {
+                    for (_, u) in regs.iter_mut() {
+                        *u = resolve(&subst, *u);
+                    }
+                }
+            }
+            for st in &mut f.states {
+                st.for_each_val_mut(|u| *u = resolve(&subst, *u));
+            }
+        }
+    }
+
+    // ── Phase 2: Non-escaping local MakeClosure/MakeFunc and MakeCell SROA ──
+    let nv = f.insts.len();
+    let nb = f.blocks.len();
+    let idom = compute_idom(f);
+    let make_cell_helper = crate::vm::jit_make_cell as *const () as u64;
+    let mut has_mark_cell_const = false;
+    let mut fs_users: Vec<Vec<(usize, usize, V)>> = vec![Vec::new(); f.states.len()];
+    let mut inst_uses = vec![0u32; nv];
+
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for (pos, &v) in blk.insts.iter().enumerate() {
+            let inst = &f.insts[v as usize];
+            if matches!(inst.op, Op::AllocOut { helper, .. } if helper == make_cell_helper) {
+                has_mark_cell_const = true;
+            }
+            if let Some(sid) = inst.fs {
+                let sidx = sid as usize;
+                fs_users[sidx].push((bi, pos, v));
+            }
+            inst.op.for_each_operand(|u| {
+                inst_uses[u as usize] = inst_uses[u as usize].saturating_add(1);
+            });
+            if let Op::Phi(ins) = &inst.op {
+                for &u in ins {
+                    inst_uses[u as usize] = inst_uses[u as usize].saturating_add(1);
+                }
+            }
+        }
+        match blk.term {
+            Term::Branch { cond, .. } => {
+                inst_uses[cond as usize] = inst_uses[cond as usize].saturating_add(1);
+            }
+            Term::Switch { val, .. } => {
+                inst_uses[val as usize] = inst_uses[val as usize].saturating_add(1);
+            }
+            Term::Return(v) => {
+                inst_uses[v as usize] = inst_uses[v as usize].saturating_add(1);
+            }
+            Term::Jump(_) | Term::Exit => {}
+        }
+    }
+
+    // Collect non-escaping dead MakeClosure / MakeFunc values (zero runtime uses).
+    #[derive(Clone)]
+    struct VirtClosInfo {
+        mc_ip: u32,
+        def_b: usize,
+        def_pos: usize,
+        /// All `(reg, val_v)` captures: `ParentLocal`, `ParentLocalVal`, and `this_reg`.
+        captures: Vec<(u16, V)>,
+        /// Subset of captures that are `ParentLocal(cell_reg)` pointing at a cell `V`.
+        cell_caps: Vec<(u16, V)>,
+    }
+    let mut virt_clos: FxHashMap<V, VirtClosInfo> = FxHashMap::default();
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for (pos, &v) in blk.insts.iter().enumerate() {
+            if inst_uses[v as usize] != 0 {
+                continue;
+            }
+            let info = match f.insts[v as usize].op {
+                Op::MakeClosure {
+                    ip: mc_ip,
+                    ref captures,
+                    ..
+                } => {
+                    let Some(plan) = f.plain_closures.get(&mc_ip) else {
+                        continue;
+                    };
+                    if !plan.upvalues.iter().all(|s| {
+                        matches!(
+                            s,
+                            crate::bytecode::UpvalSource::ParentLocal(_)
+                                | crate::bytecode::UpvalSource::ParentLocalVal(_)
+                        )
+                    }) {
+                        continue;
+                    }
+                    let mut cell_caps = Vec::new();
+                    let mut cap_ok = true;
+                    for src in &plan.upvalues {
+                        if let crate::bytecode::UpvalSource::ParentLocal(pr) = *src {
+                            if let Some(&(_, cv)) = captures.iter().find(|&&(r, _)| r == pr) {
+                                cell_caps.push((pr, cv));
+                            } else {
+                                cap_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !cap_ok {
+                        continue;
+                    }
+                    // Reject duplicate capture regs with conflicting values.
+                    let mut conflict = false;
+                    for i in 0..captures.len() {
+                        for j in (i + 1)..captures.len() {
+                            if captures[i].0 == captures[j].0 && captures[i].1 != captures[j].1 {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if conflict {
+                        continue;
+                    }
+                    VirtClosInfo {
+                        mc_ip,
+                        def_b: bi,
+                        def_pos: pos,
+                        captures: captures.clone(),
+                        cell_caps,
+                    }
+                }
+                Op::MakeFunc { ip: mc_ip } => {
+                    if !f.plain_makefunc.contains_key(&mc_ip) {
+                        continue;
+                    }
+                    VirtClosInfo {
+                        mc_ip,
+                        def_b: bi,
+                        def_pos: pos,
+                        captures: Vec::new(),
+                        cell_caps: Vec::new(),
+                    }
+                }
+                _ => continue,
+            };
+            virt_clos.insert(v, info);
+        }
+    }
+
+    // Fixed-point prune `virt_clos`: ignore FrameState users that are themselves
+    // dead closures in `virt_clos` (e.g. `const inc = ...; const mul = ...;`),
+    // and drop any closure whose remaining live FrameStates are hot, undominated,
+    // or have conflicting capture-register bindings.
+    loop {
+        let mut drop_clos: FxHashSet<V> = FxHashSet::default();
+        for (&v, info) in &virt_clos {
+            let mut ok = true;
+            for (sid, st) in f.states.iter().enumerate() {
+                if !st.regs.iter().any(|&(_, u)| u == v) {
+                    continue;
+                }
+                let mut has_live_user = false;
+                for &(ubi, upos, uv) in &fs_users[sid] {
+                    if virt_clos.contains_key(&uv) {
+                        continue;
+                    }
+                    has_live_user = true;
+                    if !op_allows_virt_fs(&f.insts[uv as usize].op)
+                        || !dominates(info.def_b, ubi, &idom)
+                        || (ubi == info.def_b && upos <= info.def_pos)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                if has_live_user {
+                    for &(cap_r, cap_v) in &info.captures {
+                        if st.regs.iter().any(|&(rr, uv)| rr == cap_r && uv != cap_v) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                drop_clos.insert(v);
+            }
+        }
+        if virt_clos.len() >= 2 {
+            for (sid, st) in f.states.iter().enumerate() {
+                if fs_users[sid].iter().all(|&(_, _, uv)| virt_clos.contains_key(&uv)) {
+                    continue;
+                }
+                let live_vc: Vec<V> = st
+                    .regs
+                    .iter()
+                    .filter_map(|&(_, u)| virt_clos.contains_key(&u).then_some(u))
+                    .collect();
+                if live_vc.len() < 2 {
+                    continue;
+                }
+                let mut seen_cap: FxHashMap<u16, V> = FxHashMap::default();
+                for &vc in &live_vc {
+                    for &(cr, cv) in &virt_clos[&vc].captures {
+                        if let Some(&prev) = seen_cap.get(&cr) {
+                            if prev != cv {
+                                for &x in &live_vc {
+                                    drop_clos.insert(x);
+                                }
+                                break;
+                            }
+                        } else {
+                            seen_cap.insert(cr, cv);
+                        }
+                    }
+                }
+            }
+        }
+        if drop_clos.is_empty() {
+            break;
+        }
+        for vc in drop_clos {
+            virt_clos.remove(&vc);
+        }
+    }
+
+    // Collect non-escaping MakeCell candidates (only used by CellGet, unchecked CellSet,
+    // and closures in `virt_clos`).
+    struct VirtCellCand {
+        v_cell: V,
+        cell_reg: u16,
+        def_b: usize,
+        def_pos: usize,
+        init: Option<V>,
+        tdz: bool,
+    }
+    let mut cell_cands: Vec<VirtCellCand> = Vec::new();
+    if !has_mark_cell_const {
+        // Count non-eligible uses of every V (excluding CellGet, unchecked CellSet,
+        // and dead MakeClosures in `virt_clos`).
+        let mut bad_cell_use = vec![false; nv];
+        for blk in &f.blocks {
+            for &v in &blk.insts {
+                if virt_clos.contains_key(&v) {
+                    continue;
+                }
+                let inst = &f.insts[v as usize];
+                match inst.op {
+                    Op::CellGet { .. } => {}
+                    Op::CellSet {
+                        cell: _,
+                        src,
+                        checked: false,
+                        ..
+                    } => {
+                        bad_cell_use[src as usize] = true;
+                    }
+                    Op::Phi(ref ins) => {
+                        for &u in ins {
+                            bad_cell_use[u as usize] = true;
+                        }
+                    }
+                    _ => {
+                        inst.op.for_each_operand(|u| bad_cell_use[u as usize] = true);
+                    }
+                }
+            }
+            match blk.term {
+                Term::Branch { cond, .. } => bad_cell_use[cond as usize] = true,
+                Term::Switch { val, .. } => bad_cell_use[val as usize] = true,
+                Term::Return(v) => bad_cell_use[v as usize] = true,
+                Term::Jump(_) | Term::Exit => {}
+            }
+        }
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            for (pos, &v) in blk.insts.iter().enumerate() {
+                let Op::MakeCell {
+                    reg,
+                    init,
+                    tdz,
+                    fn_name: false,
+                    ..
+                } = f.insts[v as usize].op
+                else {
+                    continue;
+                };
+                if bad_cell_use[v as usize] {
+                    continue;
+                }
+                // Check all CellGet/CellSet uses are dominated by (bi, pos).
+                let mut ok = true;
+                for (ubi, ublk) in f.blocks.iter().enumerate() {
+                    for (upos, &uv) in ublk.insts.iter().enumerate() {
+                        let uses_this = match f.insts[uv as usize].op {
+                            Op::CellGet { cell, .. } => cell == v,
+                            Op::CellSet {
+                                cell,
+                                checked: false,
+                                ..
+                            } => cell == v,
+                            _ => false,
+                        };
+                        if uses_this && (!dominates(bi, ubi, &idom) || (ubi == bi && upos <= pos)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                // Check all FrameStates mentioning `v` (directly or via a `virt_clos`
+                // capturing `v`) are pure-bail-only, dominated by `(bi, pos)`, and have
+                // no conflicting register binding at `reg`.
+                for (sid, st) in f.states.iter().enumerate() {
+                    let direct = st.regs.iter().any(|&(_, u)| u == v);
+                    let via_clos = st.regs.iter().any(|&(_, u)| {
+                        virt_clos
+                            .get(&u)
+                            .is_some_and(|ci| ci.cell_caps.iter().any(|&(_, cv)| cv == v))
+                    });
+                    if !direct && !via_clos {
+                        continue;
+                    }
+                    // Ignore FrameStates whose ONLY users are dead `virt_clos`
+                    // allocations (or this cell's own ops), since those ops are
+                    // deleted when scalarized.
+                    let mut live_bad = false;
+                    let mut live_dom_ok = true;
+                    for &(ubi, upos, uv) in &fs_users[sid] {
+                        if uv == v || virt_clos.contains_key(&uv) {
+                            continue;
+                        }
+                        if matches!(
+                            f.insts[uv as usize].op,
+                            Op::CellGet { cell, .. } | Op::CellSet { cell, checked: false, .. } if cell == v
+                        ) {
+                            continue;
+                        }
+                        if !op_allows_virt_fs(&f.insts[uv as usize].op) {
+                            live_bad = true;
+                            break;
+                        }
+                        if !dominates(bi, ubi, &idom) || (ubi == bi && upos <= pos) {
+                            live_dom_ok = false;
+                            break;
+                        }
+                    }
+                    if live_bad || !live_dom_ok {
+                        ok = false;
+                        break;
+                    }
+                    if st.regs.iter().any(|&(rr, uv)| rr == reg && uv != v) {
+                        ok = false;
+                        break;
+                    }
+                    if st.regs.iter().any(|&(rr, uv)| uv == v && rr != reg) {
+                        // Cell value also copied to a second register (rare alias): skip.
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    cell_cands.push(VirtCellCand {
+                        v_cell: v,
+                        cell_reg: reg,
+                        def_b: bi,
+                        def_pos: pos,
+                        init,
+                        tdz,
+                    });
+                }
+            }
+        }
+    }
+
+    if virt_clos.is_empty() && cell_cands.is_empty() {
+        return changed.then(EntryVirts::default);
+    }
+
+    // ── SSA Construction for each candidate MakeCell ──
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CellVal {
+        Uninit,
+        Init,
+        Val(V),
+        Phi(usize),
+    }
+    struct SolvedCell {
+        v_cell: V,
+        def_b: usize,
+        init: Option<V>,
+        tdz: bool,
+        phi_blocks: Vec<usize>,
+        in_val: Vec<Option<CellVal>>,
+        out_val: Vec<Option<CellVal>>,
+        get_vals: Vec<(V, CellVal)>,
+        set_insts: Vec<V>,
+        /// For every live instruction `u` whose `fs` needs this cell: `u -> CellVal`.
+        inst_fs_vals: FxHashMap<V, CellVal>,
+    }
+
+    let mut solved_cells: Vec<SolvedCell> = Vec::new();
+    let mut solved_cell_map: FxHashMap<V, usize> = FxHashMap::default();
+    let mut used_cell_regs_per_fs: Vec<FxHashSet<u16>> = vec![FxHashSet::default(); f.states.len()];
+
+    for cand in cell_cands {
+        let def_b = cand.def_b;
+        let v_cell = cand.v_cell;
+        // Pre-compute which FrameStates need this cell (directly or via virt_clos).
+        let mut fs_needs = vec![false; f.states.len()];
+        let mut reg_clash = false;
+        for (sid, st) in f.states.iter().enumerate() {
+            let needs = st.regs.iter().any(|&(_, u)| u == v_cell)
+                || st.regs.iter().any(|&(_, u)| {
+                    virt_clos
+                        .get(&u)
+                        .is_some_and(|ci| ci.cell_caps.iter().any(|&(_, cv)| cv == v_cell))
+                });
+            if needs {
+                if used_cell_regs_per_fs[sid].contains(&cand.cell_reg) {
+                    reg_clash = true;
+                    break;
+                }
+                fs_needs[sid] = true;
+            }
+        }
+        if reg_clash {
+            continue;
+        }
+        let mut dom_blocks = Vec::new();
+        let mut is_dom = vec![false; nb];
+        for b in def_b..nb {
+            if dominates(def_b, b, &idom) {
+                is_dom[b] = true;
+                dom_blocks.push(b);
+            }
+        }
+        let mut phi_blocks = Vec::new();
+        let mut has_phi = vec![false; nb];
+        for &b in &dom_blocks {
+            if b != def_b && f.blocks[b].preds.len() >= 2 {
+                has_phi[b] = true;
+                phi_blocks.push(b);
+            }
+        }
+
+        let mut in_val: Vec<Option<CellVal>> = vec![None; nb];
+        let mut out_val: Vec<Option<CellVal>> = vec![None; nb];
+        let mut get_vals: Vec<(V, CellVal)> = Vec::new();
+        let mut set_insts: Vec<V> = Vec::new();
+        let mut inst_fs_vals: FxHashMap<V, CellVal> = FxHashMap::default();
+        let mut ok = true;
+
+        for &b in &dom_blocks {
+            let mut cur = if b == def_b {
+                CellVal::Uninit
+            } else if has_phi[b] {
+                CellVal::Phi(b)
+            } else {
+                let Some(&p) = f.blocks[b].preds.first() else {
+                    ok = false;
+                    break;
+                };
+                let Some(pv) = out_val[p as usize] else {
+                    ok = false;
+                    break;
+                };
+                pv
+            };
+            if b != def_b {
+                in_val[b] = Some(cur);
+            }
+            let start_pos = if b == def_b { cand.def_pos } else { 0 };
+            for (pos, &u) in f.blocks[b].insts.iter().enumerate().skip(start_pos) {
+                if b == def_b && pos == cand.def_pos {
+                    cur = if cand.tdz {
+                        CellVal::Uninit
+                    } else {
+                        CellVal::Init
+                    };
+                    continue;
+                }
+                if let Some(sid) = f.insts[u as usize].fs {
+                    if fs_needs[sid as usize] {
+                        inst_fs_vals.insert(u, cur);
+                    }
+                }
+                match f.insts[u as usize].op {
+                    Op::CellGet { cell, .. } if cell == v_cell => {
+                        if cur == CellVal::Uninit {
+                            ok = false;
+                            break;
+                        }
+                        get_vals.push((u, cur));
+                    }
+                    Op::CellSet {
+                        cell,
+                        src,
+                        checked: false,
+                        ..
+                    } if cell == v_cell => {
+                        set_insts.push(u);
+                        cur = CellVal::Val(src);
+                    }
+                    _ => {}
+                }
+            }
+            if !ok {
+                break;
+            }
+            out_val[b] = Some(cur);
+        }
+        if !ok {
+            continue;
+        }
+        // Verify every Phi predecessor is in `dom_blocks` and initialized (no TDZ into a merge).
+        for &b in &phi_blocks {
+            for &p in &f.blocks[b].preds {
+                match out_val[p as usize] {
+                    Some(CellVal::Uninit) | None => {
+                        ok = false;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        for (sid, &needs) in fs_needs.iter().enumerate() {
+            if needs {
+                used_cell_regs_per_fs[sid].insert(cand.cell_reg);
+            }
+        }
+        let idx = solved_cells.len();
+        solved_cell_map.insert(v_cell, idx);
+        solved_cells.push(SolvedCell {
+            v_cell,
+            def_b,
+            init: cand.init,
+            tdz: cand.tdz,
+            phi_blocks,
+            in_val,
+            out_val,
+            get_vals,
+            set_insts,
+            inst_fs_vals,
+        });
+    }
+
+    if virt_clos.is_empty() && solved_cells.is_empty() {
+        return changed.then(EntryVirts::default);
+    }
+
+    // ── Commit Phase ──
+    changed = true;
+    let mut dead_set: FxHashSet<V> = FxHashSet::default();
+    let mut subst_map: FxHashMap<V, V> = FxHashMap::default();
+    let mut uninit_const: Option<V> = None;
+    let mut get_uninit = |f: &mut Func| -> V {
+        if let Some(c) = uninit_const {
+            return c;
+        }
+        let c = f.insts.len() as V;
+        f.insts.push(Inst {
+            op: Op::ConstTagged(Value::UNINITIALIZED.bits()),
+            rep: Rep::Tagged,
+            fs: None,
+            block: 0,
+        });
+        f.blocks[0].insts.insert(0, c);
+        uninit_const = Some(c);
+        c
+    };
+
+    // Materialize SSA Phis and initial Box (if needed) for each solved cell.
+    let mut cell_init_v: Vec<Option<V>> = vec![None; solved_cells.len()];
+    let mut cell_phi_v: Vec<FxHashMap<usize, V>> = vec![FxHashMap::default(); solved_cells.len()];
+    for (ci, sc) in solved_cells.iter().enumerate() {
+        if !sc.tdz {
+            let iv = sc.init.expect("non-tdz MakeCell has init");
+            let boxed = if f.insts[iv as usize].rep == Rep::Tagged {
+                iv
+            } else {
+                let bv = f.insts.len() as V;
+                f.insts.push(Inst {
+                    op: Op::Box(iv),
+                    rep: Rep::Tagged,
+                    fs: None,
+                    block: sc.def_b as B,
+                });
+                let ins_pos = f.blocks[sc.def_b]
+                    .insts
+                    .iter()
+                    .position(|&x| x == sc.v_cell)
+                    .map_or(0, |p| p + 1);
+                f.blocks[sc.def_b].insts.insert(ins_pos, bv);
+                bv
+            };
+            cell_init_v[ci] = Some(boxed);
+        }
+        for &pb in &sc.phi_blocks {
+            let pv = f.insts.len() as V;
+            let npreds = f.blocks[pb].preds.len();
+            f.insts.push(Inst {
+                op: Op::Phi(vec![0; npreds]),
+                rep: Rep::Tagged,
+                fs: None,
+                block: pb as B,
+            });
+            f.blocks[pb].insts.insert(0, pv);
+            cell_phi_v[ci].insert(pb, pv);
+        }
+    }
+
+    let mut resolve_cell_val = |ci: usize,
+                            cv: CellVal,
+                            f: &mut Func,
+                            cell_init_v: &[Option<V>],
+                            cell_phi_v: &[FxHashMap<usize, V>]|
+     -> V {
+        match cv {
+            CellVal::Uninit => get_uninit(f),
+            CellVal::Init => cell_init_v[ci].expect("init boxed"),
+            CellVal::Val(v) => v,
+            CellVal::Phi(b) => cell_phi_v[ci][&b],
+        }
+    };
+
+    for (ci, sc) in solved_cells.iter().enumerate() {
+        for &pb in &sc.phi_blocks {
+            let pv = cell_phi_v[ci][&pb];
+            let preds = f.blocks[pb].preds.clone();
+            let mut ins = Vec::with_capacity(preds.len());
+            for p in preds {
+                let cv = sc.out_val[p as usize].expect("verified phi pred");
+                ins.push(resolve_cell_val(ci, cv, f, &cell_init_v, &cell_phi_v));
+            }
+            f.insts[pv as usize].op = Op::Phi(ins);
+        }
+        for &(gv, cv) in &sc.get_vals {
+            let rv = resolve_cell_val(ci, cv, f, &cell_init_v, &cell_phi_v);
+            subst_map.insert(gv, rv);
+            dead_set.insert(gv);
+        }
+        for &sv in &sc.set_insts {
+            dead_set.insert(sv);
+        }
+        dead_set.insert(sc.v_cell);
+    }
+    for &vc in virt_clos.keys() {
+        dead_set.insert(vc);
+    }
+
+    // Rewrite FrameStates per live instruction (cloning if two ops share a `sid`
+    // with different live cell values).
+    let orig_states = f.states.clone();
+    let mut sid_in_place_key: Vec<Option<(Vec<(u16, V)>, Vec<(u16, u32, Vec<(u16, V)>)>)>> =
+        vec![None; orig_states.len()];
+    let mut sid_clones: FxHashMap<(u32, Vec<(u16, V)>, Vec<(u16, u32, Vec<(u16, V)>)>), u32> =
+        FxHashMap::default();
+
+    for bi in 0..f.blocks.len() {
+        let insts_copy = f.blocks[bi].insts.clone();
+        for u in insts_copy {
+            if dead_set.contains(&u) {
+                continue;
+            }
+            let Some(sid) = f.insts[u as usize].fs else {
+                continue;
+            };
+            let orig = &orig_states[sid as usize];
+            let touches = orig
+                .regs
+                .iter()
+                .any(|&(_, v)| solved_cell_map.contains_key(&v) || virt_clos.contains_key(&v));
+            if !touches {
+                continue;
+            }
+            let mut new_regs = Vec::with_capacity(orig.regs.len());
+            let mut new_vcells: Vec<(u16, V)> = orig.virt_cells.clone();
+            let mut new_vclos: Vec<(u16, u32, Vec<(u16, V)>)> = orig.virt_closures.clone();
+            let mut added_cell_regs: FxHashSet<u16> =
+                new_vcells.iter().map(|&(r, _)| r).collect();
+
+            for &(r, v) in &orig.regs {
+                if let Some(&ci) = solved_cell_map.get(&v) {
+                    let cv = solved_cells[ci].inst_fs_vals[&u];
+                    let lv = resolve_cell_val(ci, cv, f, &cell_init_v, &cell_phi_v);
+                    if added_cell_regs.insert(r) {
+                        new_vcells.push((r, lv));
+                    }
+                } else if let Some(info) = virt_clos.get(&v) {
+                    let mut caps = Vec::new();
+                    for &(cap_r, cap_v) in &info.captures {
+                        if let Some(&ci) = solved_cell_map.get(&cap_v) {
+                            let cv = solved_cells[ci].inst_fs_vals[&u];
+                            let lv = resolve_cell_val(ci, cv, f, &cell_init_v, &cell_phi_v);
+                            if added_cell_regs.insert(cap_r) {
+                                new_vcells.push((cap_r, lv));
+                            }
+                        } else {
+                            caps.push((cap_r, cap_v));
+                        }
+                    }
+                    new_vclos.push((r, info.mc_ip, caps));
+                } else {
+                    new_regs.push((r, v));
+                }
+            }
+
+            let key = (new_vcells.clone(), new_vclos.clone());
+            match &sid_in_place_key[sid as usize] {
+                None => {
+                    f.states[sid as usize].regs = new_regs;
+                    f.states[sid as usize].virt_cells = new_vcells;
+                    f.states[sid as usize].virt_closures = new_vclos;
+                    sid_in_place_key[sid as usize] = Some(key);
+                }
+                Some(prev) if *prev == key => {}
+                Some(_) => {
+                    let full_key = (sid, key.0, key.1);
+                    let new_sid = *sid_clones.entry(full_key).or_insert_with(|| {
+                        let id = f.states.len() as u32;
+                        f.states.push(FrameState {
+                            ip: orig.ip,
+                            why: orig.why,
+                            regs: new_regs,
+                            virt_cells: new_vcells,
+                            virt_closures: new_vclos,
+                        });
+                        id
+                    });
+                    f.insts[u as usize].fs = Some(new_sid);
+                }
+            }
+        }
+    }
+
+    // Rewrite loop-header `entry_state`s into `entry_virts` so a post-SROA `licm`
+    // pass can hoist loop-invariant guards (`Length`, `LoadGlobal`, `CharCodeStr`)
+    // that were previously blocked by `CellSet` / `GetIndex`.
+    let mut entry_virts: EntryVirts = EntryVirts::default();
+    for bi in 0..f.blocks.len() {
+        let Some((ip, orig_regs)) = f.blocks[bi].entry_state.take() else {
+            continue;
+        };
+        let mut new_regs = Vec::with_capacity(orig_regs.len());
+        let mut new_vcells: Vec<(u16, V)> = Vec::new();
+        let mut new_vclos: Vec<(u16, u32, Vec<(u16, V)>)> = Vec::new();
+        let mut added_cell_regs: FxHashSet<u16> = FxHashSet::default();
+        let mut entry_valid = true;
+        for &(r, v) in &orig_regs {
+            if let Some(&ci) = solved_cell_map.get(&v) {
+                let Some(cv) = solved_cells[ci].in_val[bi] else {
+                    entry_valid = false;
+                    break;
+                };
+                let lv = resolve_cell_val(ci, cv, f, &cell_init_v, &cell_phi_v);
+                if added_cell_regs.insert(r) {
+                    new_vcells.push((r, lv));
+                }
+            } else if let Some(info) = virt_clos.get(&v) {
+                let mut caps = Vec::new();
+                for &(cap_r, cap_v) in &info.captures {
+                    if let Some(&ci) = solved_cell_map.get(&cap_v) {
+                        let Some(cv) = solved_cells[ci].in_val[bi] else {
+                            entry_valid = false;
+                            break;
+                        };
+                        let lv = resolve_cell_val(ci, cv, f, &cell_init_v, &cell_phi_v);
+                        if added_cell_regs.insert(cap_r) {
+                            new_vcells.push((cap_r, lv));
+                        }
+                    } else {
+                        caps.push((cap_r, cap_v));
+                    }
+                }
+                if !entry_valid {
+                    break;
+                }
+                new_vclos.push((r, info.mc_ip, caps));
+            } else {
+                new_regs.push((r, v));
+            }
+        }
+        if entry_valid {
+            f.blocks[bi].entry_state = Some((ip, new_regs));
+            if !new_vcells.is_empty() || !new_vclos.is_empty() {
+                entry_virts.insert(bi, (new_vcells, new_vclos));
+            }
+        }
+    }
+
+    // Apply `subst_map` transitively (e.g. a CellSet storing the value of an earlier CellGet).
+    let mut full_subst: Vec<V> = (0..f.insts.len() as V).collect();
+    for (&k, &v) in &subst_map {
+        full_subst[k as usize] = v;
+    }
+    for blk in &mut f.blocks {
+        blk.insts.retain(|v| !dead_set.contains(v));
+        if let Some((_, regs)) = &mut blk.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = resolve(&full_subst, *u);
+            }
+        }
+        for &v in &blk.insts {
+            if let Op::Phi(ins) = &mut f.insts[v as usize].op {
+                for u in ins.iter_mut() {
+                    *u = resolve(&full_subst, *u);
+                }
+            } else {
+                f.insts[v as usize]
+                    .op
+                    .map_operands(|u| resolve(&full_subst, u));
+            }
+        }
+        match &mut blk.term {
+            Term::Branch { cond, .. } => *cond = resolve(&full_subst, *cond),
+            Term::Switch { val, .. } => *val = resolve(&full_subst, *val),
+            Term::Return(v) => *v = resolve(&full_subst, *v),
+            Term::Jump(_) | Term::Exit => {}
+        }
+    }
+    for (vcells, vclos) in entry_virts.values_mut() {
+        for (_, u) in vcells.iter_mut() {
+            *u = resolve(&full_subst, *u);
+        }
+        for (_, _, caps) in vclos.iter_mut() {
+            for (_, u) in caps.iter_mut() {
+                *u = resolve(&full_subst, *u);
+            }
+        }
+    }
+    // Clear any FrameStates no longer referenced by any live instruction so
+    // later passes don't observe removed `MakeCell` / `MakeClosure` IDs.
+    let mut fs_live = vec![false; f.states.len()];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            if let Some(sid) = f.insts[v as usize].fs {
+                fs_live[sid as usize] = true;
+            }
+        }
+    }
+    for (sid, st) in f.states.iter_mut().enumerate() {
+        if !fs_live[sid] {
+            st.regs.clear();
+            st.virt_cells.clear();
+            st.virt_closures.clear();
+        }
+    }
+    for st in &mut f.states {
+        st.for_each_val_mut(|u| *u = resolve(&full_subst, *u));
+    }
+
+    let _ = changed;
+    Some(entry_virts)
 }

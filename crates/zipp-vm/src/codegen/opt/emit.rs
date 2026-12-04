@@ -336,6 +336,17 @@ enum ColdTask {
         key: V,
         d: u8,
     },
+    GetIndexI32Slow {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        oob: DynamicLabel,
+        ta_fill: Option<(DynamicLabel, i32)>,
+        ta_other: Option<DynamicLabel>,
+        stub: DynamicLabel,
+        obj: V,
+        key: V,
+        d: u8,
+    },
     SetIndexSlow {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -1805,6 +1816,67 @@ impl Em<'_> {
         }
     }
 
+    /// Materialize scalar-replaced local `MakeCell`s and `MakeClosure`s on bail
+    /// or slow fallback. Writes all cell live values and non-cell closure
+    /// captures into `[rbx + 8*r]` FIRST (while all SSA values are intact), then
+    /// allocates each `HeapObj::Cell` and `HeapObj::Closure` into the window
+    /// under `save_vol`/`restore_vol`.
+    fn materialize_virtuals(&mut self, s: u32, invalidate_window: bool) {
+        let f = self.f;
+        let st = &f.states[s as usize];
+        if st.virt_cells.is_empty() && st.virt_closures.is_empty() {
+            return;
+        }
+        debug_assert!(self.d3_deopt.is_none(), "d3 bodies never call write_state");
+        for &(cell_reg, val_v) in &st.virt_cells {
+            self.store_state_reg(cell_reg, val_v);
+            if invalidate_window {
+                self.invalidate_window_reg(cell_reg);
+            }
+        }
+        for (_, _, caps) in &st.virt_closures {
+            for &(cap_reg, cap_v) in caps {
+                if st.virt_cells.iter().any(|&(cr, _)| cr == cap_reg) {
+                    continue;
+                }
+                if f.readonly_param.get(cap_reg as usize) == Some(&true)
+                    && matches!(f.insts[cap_v as usize].op, Op::Param(pr) if pr == cap_reg)
+                {
+                    continue;
+                }
+                self.store_state_reg(cap_reg, cap_v);
+                if invalidate_window {
+                    self.invalidate_window_reg(cap_reg);
+                }
+            }
+        }
+        self.save_vol();
+        for &(cell_reg, _) in &st.virt_cells {
+            dynasm!(self.ops
+                ; mov rcx, rdi
+                ; mov rdx, rbx
+                ; mov r8d, cell_reg as i32
+                ; mov rax, QWORD crate::vm::jit_opt_materialize_cell as *const () as i64
+                ; call rax
+            );
+        }
+        for &(clos_reg, mc_ip, _) in &st.virt_closures {
+            let fip = ((f.func_id as u64) << 32) | u64::from(mc_ip);
+            dynasm!(self.ops
+                ; mov rcx, rdi
+                ; mov rdx, rbx
+                ; mov r8, QWORD fip as i64
+                ; mov r9d, clos_reg as i32
+                ; mov rax, QWORD crate::vm::jit_opt_materialize_closure as *const () as i64
+                ; call rax
+            );
+            if invalidate_window {
+                self.invalidate_window_reg(clos_reg);
+            }
+        }
+        self.restore_vol();
+    }
+
     /// Unconditional frame state `s` into the window: skips any `(r, v)` already
     /// boxed into `[rbx + 8*r]` earlier in the current basic block, and records
     /// newly written entries into `window_known`.
@@ -1813,6 +1885,7 @@ impl Em<'_> {
         for &(r, v) in &f.states[s as usize].regs {
             self.ensure_window_reg(r, v);
         }
+        self.materialize_virtuals(s, true);
     }
 
     /// Conditional slow-path frame state `s` into the window: skips entries
@@ -1827,6 +1900,7 @@ impl Em<'_> {
             self.store_state_reg(r, v);
             self.invalidate_window_reg(r);
         }
+        self.materialize_virtuals(s, true);
     }
 
     /// Full frame state `s` into the window for out-of-line deopt/bail stubs
@@ -1836,6 +1910,7 @@ impl Em<'_> {
         for &(r, v) in &f.states[s as usize].regs {
             self.store_state_reg(r, v);
         }
+        self.materialize_virtuals(s, false);
     }
 
     /// `d = box(x)` by `Value::num`'s rule: an i32 when exact (not -0),
@@ -7007,7 +7082,11 @@ impl Em<'_> {
                 let slow = self.ops.new_dynamic_label();
                 let done = self.ops.new_dynamic_label();
                 let inlined = inlined || self.d3_deopt.is_some();
-                let ta = if self.d3_deopt.is_some() { None } else { ta };
+                let ta = if self.d3_deopt.is_some() && self.ta_base == 0 {
+                    None
+                } else {
+                    ta
+                };
                 let ta_lane = ta.map(|k| (self.ta_base + TA_RECORD * i32::from(k), self.ops.new_dynamic_label()));
                 if i.rep == Rep::F64 {
                     let (d, st) = self.dst_xmm(v);
@@ -7081,6 +7160,72 @@ impl Em<'_> {
                         d,
                     });
                     self.done_xmm(d, st);
+                    return;
+                }
+                if i.rep == Rep::I32 {
+                    let (d, st) = self.dst_gpr(v);
+                    let stub = self.use_stub(fs);
+                    let oob = self.ops.new_dynamic_label();
+                    let mut ta_fill = None;
+                    let mut ta_other = None;
+                    self.index_to_rax(key, slow);
+                    let ro = self.gpr(obj, RDX);
+                    self.mirror_entry_split(ro, slow, ta_lane.map_or(oob, |(_, l)| l));
+                    dynasm!(self.ops
+                        ; mov r10, [r10 + rax * 8]
+                        ; mov rcx, r10
+                        ; shr rcx, 48
+                        ; cmp ecx, 0x7FF9
+                        ; jne => slow
+                        ; mov Rd(d), r10d
+                    );
+                    if let Some((rec, lane)) = ta_lane {
+                        let fill = self.ops.new_dynamic_label();
+                        let other = self.ops.new_dynamic_label();
+                        let load_32 = self.ops.new_dynamic_label();
+                        let chk_u8 = self.ops.new_dynamic_label();
+                        let load_u8 = self.ops.new_dynamic_label();
+                        ta_fill = Some((fill, rec));
+                        ta_other = Some(other);
+                        dynasm!(self.ops
+                            ; jmp => done
+                            ; => lane
+                        );
+                        self.ta_record_check_split(ro, rec, oob, fill, slow);
+                        dynasm!(self.ops
+                            ; cmp rax, r11
+                            ; jae => slow
+                            ; mov r10, [rsp + rec + 8]
+                            ; movzx ecx, BYTE [rsp + rec + 24]
+                            ; cmp ecx, 6
+                            ; je => load_32
+                            ; cmp ecx, 5
+                            ; jne => chk_u8
+                            ; => load_32
+                            ; mov Rd(d), DWORD [r10 + rax * 4]
+                            ; jmp => done
+                            ; => chk_u8
+                            ; cmp ecx, 1
+                            ; je => load_u8
+                            ; cmp ecx, 2
+                            ; jne => other
+                            ; => load_u8
+                            ; movzx Rd(d), BYTE [r10 + rax]
+                        );
+                    }
+                    dynasm!(self.ops ; => done);
+                    self.deferred_cold.push(ColdTask::GetIndexI32Slow {
+                        lbl: slow,
+                        done,
+                        oob,
+                        ta_fill,
+                        ta_other,
+                        stub,
+                        obj,
+                        key,
+                        d,
+                    });
+                    self.done_gpr(d, st);
                     return;
                 }
                 let (d, st) = self.dst_gpr(v);
@@ -11138,6 +11283,128 @@ impl Em<'_> {
                     ; jmp => done
                 );
             }
+            ColdTask::GetIndexI32Slow {
+                lbl,
+                done,
+                oob,
+                ta_fill,
+                ta_other,
+                stub,
+                obj,
+                key,
+                d,
+            } => {
+                use crate::vm::host_api::{JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF};
+                let unbox_rax = self.ops.new_dynamic_label();
+                let unbox_dbl = self.ops.new_dynamic_label();
+                let vs = self.vol_save;
+                if let Some(other) = ta_other {
+                    let stub_ta = self.shared.ta_read as i64;
+                    dynasm!(self.ops ; => other);
+                    if self.uses_r9 {
+                        dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                    }
+                    dynasm!(self.ops
+                        ; mov rdx, rax
+                        ; mov r9, r10
+                        ; mov r10, QWORD stub_ta
+                        ; call r10
+                    );
+                    if self.uses_r9 {
+                        dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                    }
+                    dynasm!(self.ops ; jmp => unbox_rax);
+                }
+                dynasm!(self.ops
+                    ; => oob
+                    ; cmp QWORD [r10], 0
+                    ; jne => stub
+                );
+                if let Some((fill, rec)) = ta_fill {
+                    dynasm!(self.ops
+                        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                        ; cmp QWORD [r11 + rcx + JIT_HOT_VALS_OFF as i32], 0
+                        ; jne => lbl
+                        ; => fill
+                    );
+                    self.save_vol();
+                    let ro = self.gpr(obj, RDX);
+                    dynasm!(self.ops ; mov rdx, Rq(ro));
+                    self.key_to_r8(key);
+                    dynasm!(self.ops
+                        ; lea r9, [rsp + rec]
+                        ; mov rcx, rdi
+                        ; mov rax, QWORD crate::vm::jit_get_index_ta_fill as *const () as i64
+                        ; call rax
+                    );
+                    self.restore_vol();
+                    dynasm!(self.ops
+                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                        ; cmp rax, r10
+                        ; jne => unbox_rax
+                    );
+                }
+                let kstub_pure = self.shared.keyed_get_pure as i64;
+                let heap_get_index = f.heap.expect("Tier O bodies have their helpers").get_index as i64;
+                dynasm!(self.ops ; => lbl);
+                if self.uses_r8 {
+                    dynasm!(self.ops ; mov [rsp + vs], r8);
+                }
+                if self.uses_r9 {
+                    dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                }
+                let ro = self.gpr(obj, RDX);
+                dynasm!(self.ops ; mov rdx, Rq(ro));
+                self.key_to_r8(key);
+                dynasm!(self.ops
+                    ; mov r10, QWORD kstub_pure
+                    ; call r10
+                );
+                if self.uses_r8 {
+                    dynasm!(self.ops ; mov r8, [rsp + vs]);
+                }
+                if self.uses_r9 {
+                    dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                }
+                dynasm!(self.ops
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; jne => unbox_rax
+                );
+                self.save_vol();
+                let ro2 = self.gpr(obj, RDX);
+                dynasm!(self.ops ; mov rdx, Rq(ro2));
+                self.key_to_r8(key);
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD heap_get_index
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => stub
+                    ; => unbox_rax
+                    ; mov r10, rax
+                    ; shr r10, 48
+                    ; cmp r10d, 0x7FF9
+                    ; jne => unbox_dbl
+                    ; mov Rd(d), eax
+                    ; jmp => done
+                    ; => unbox_dbl
+                    ; sub r10d, 0x7FF9
+                    ; cmp r10d, 4
+                    ; jbe => stub
+                    ; movq xmm0, rax
+                    ; cvttsd2si rax, xmm0
+                    ; mov rcx, QWORD SIGN as i64
+                    ; cmp rax, rcx
+                    ; je => stub
+                    ; mov Rd(d), eax
+                    ; jmp => done
+                );
+            }
             ColdTask::SetIndexSlow {
                 lbl,
                 done,
@@ -14961,9 +15228,23 @@ pub(crate) fn emit(
         } else {
             0
         };
+        let d3_has_ta = super::opt_local_closure_sroa_enabled()
+            && f.ta_records > 0
+            && d3_live_any(&|op| matches!(op, Op::GetIndex { ta: Some(_), .. }));
         let d3_callee_off = d3_vol_save + d3_vol_area;
         let d3_slot_base = d3_callee_off + if d3_use_taint { 8 } else { 0 };
-        let mut d3_frame = d3_slot_base + 8 * d3_slots as i32;
+        let d3_ta_base = if d3_has_ta {
+            d3_slot_base + 8 * d3_slots as i32
+        } else {
+            0
+        };
+        let mut d3_frame = d3_slot_base
+            + 8 * d3_slots as i32
+            + if d3_has_ta {
+                TA_RECORD * i32::from(f.ta_records)
+            } else {
+                0
+            };
         if (d3_frame > 0 || d3_any_call) && (8 + 8 * d3_pushes + d3_frame) % 16 != 0 {
             d3_frame += 8;
         }
@@ -14988,6 +15269,11 @@ pub(crate) fn emit(
         emit_sub_rsp(&mut ops, d3_frame);
         if d3_use_taint {
             dynasm!(ops ; mov DWORD [rsp + d3_callee_off], ecx);
+        }
+        if d3_has_ta {
+            for k in 0..i32::from(f.ta_records) {
+                dynasm!(ops ; mov QWORD [rsp + d3_ta_base + TA_RECORD * k], 0);
+            }
         }
         for (k, &x) in d3_xmm_saves.iter().enumerate() {
             let off = d3_out_area + 16 * k as i32;
@@ -15105,7 +15391,7 @@ pub(crate) fn emit(
             stress,
             epilogue: d3_epilogue,
             lazy_at: Vec::new(),
-            ta_base: 0,
+            ta_base: d3_ta_base,
             c3: 0,
             shared,
             plain_bails: Vec::new(),

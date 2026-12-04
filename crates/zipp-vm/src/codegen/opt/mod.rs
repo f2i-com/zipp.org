@@ -135,6 +135,8 @@ pub(crate) struct OptCallees<'a> {
 /// method by shape, a `Call` site's single or polymorphic (up to 4) cross-call
 /// arms, and a `GetProp` site's class getter.
 pub(crate) fn plan_sites(
+    proto: &FuncProto,
+    func_id: u32,
     cross_plan: &CrossCallPlan,
     class_read: &ClassReadPlan,
     getters: &ClassReadPlan,
@@ -232,11 +234,28 @@ pub(crate) fn plan_sites(
             }
         }
     }
+    if opt_local_closure_sroa_enabled() {
+        let local_defs = build::local_callable_defs(proto, func_id);
+        if !local_defs.is_empty() {
+            for (ip, ins) in proto.code.iter().enumerate() {
+                if sites.contains_key(&ip) {
+                    continue;
+                }
+                if let crate::bytecode::Instr::Call { callee, .. } = *ins {
+                    if let Some(&fid) = local_defs.get(&callee) {
+                        sites.insert(ip, build::Site::Call { fid });
+                    }
+                }
+            }
+        }
+    }
     sites
 }
 
 /// The callees `plan_sites` names, for the VM to supply (`OptCallees`).
 pub(crate) fn plan_callee_ids(
+    proto: &FuncProto,
+    func_id: u32,
     cross_plan: &CrossCallPlan,
     class_read: &ClassReadPlan,
     getters: &ClassReadPlan,
@@ -244,7 +263,7 @@ pub(crate) fn plan_callee_ids(
     poly_methods: &super::ClassPolyPlan,
 ) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
-    for s in plan_sites(cross_plan, class_read, getters, poly_getters, poly_methods).values() {
+    for s in plan_sites(proto, func_id, cross_plan, class_read, getters, poly_getters, poly_methods).values() {
         s.for_each_fid(|fid| ids.push(fid));
     }
     ids.sort_unstable();
@@ -264,7 +283,7 @@ pub(crate) fn plan_nested_sites(
     use crate::bytecode::Instr;
     let empty_getters = ClassReadPlan::default();
     let empty_poly = super::ClassPolyPlan::default();
-    let planned = plan_sites(cross_plan, class_read, &empty_getters, &empty_poly, &empty_poly);
+    let planned = plan_sites(proto, self_fid, cross_plan, class_read, &empty_getters, &empty_poly, &empty_poly);
     let mut sites = FxHashMap::default();
     let mut sub_fids = Vec::new();
     for (ip, site) in planned {
@@ -296,6 +315,13 @@ env_off_switch! {
     /// `ZIPP_NO_OPT=1`: disable Tier O (functions stay on Tier C).
     #[inline]
     fn opt_enabled() = "ZIPP_NO_OPT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_LOCAL_CLOSURE_SROA=1`: disable static local-closure call
+    /// resolution, direct local-closure upvalue lowering, non-escaping
+    /// `MakeCell`/`MakeClosure` scalar replacement, and inlined `UshrI`.
+    fn opt_local_closure_sroa_enabled() = "ZIPP_NO_OPT_LOCAL_CLOSURE_SROA"
 }
 
 env_off_switch! {
@@ -560,6 +586,8 @@ pub(crate) fn compile(
         STRESS_COUNTDOWN.store(stress_every(), std::sync::atomic::Ordering::Relaxed);
     }
     let sites = plan_sites(
+        proto,
+        func_id,
         cross_plan,
         class_read,
         &callees.getters,

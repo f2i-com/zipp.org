@@ -107,9 +107,7 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
                 i.op.for_each_operand(|u| set(use_b, u));
                 if !d3_mode {
                     if let Some(s) = i.fs {
-                        for &(_, u) in &f.states[s as usize].regs {
-                            set(use_b, u);
-                        }
+                        f.states[s as usize].for_each_val(|u| set(use_b, u));
                     }
                 }
             }
@@ -208,9 +206,7 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
                     if let Some(s) = i.fs {
                         // A state written after a native call is read after it.
                         let at = if i.op.state_after_call() { pv + 1 } else { pv };
-                        for &(_, u) in &f.states[s as usize].regs {
-                            extend(u as usize, at, &mut start, &mut end);
-                        }
+                        f.states[s as usize].for_each_val(|u| extend(u as usize, at, &mut start, &mut end));
                     }
                 }
             }

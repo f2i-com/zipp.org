@@ -6652,6 +6652,8 @@ impl<'p> Vm<'p> {
             }
             opt_callees.class_epoch = self.mi_class_epoch;
             let mut queue: Vec<(u32, u8)> = crate::codegen::opt_plan_callee_ids(
+                self.func(func_id as usize),
+                func_id,
                 cross_plan,
                 class_read,
                 &opt_callees.getters,
