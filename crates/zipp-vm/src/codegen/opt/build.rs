@@ -978,6 +978,12 @@ pub(crate) enum Op {
     ObjectKeys { obj: V, callee: V, this_v: V, ip: u32 },
     /// `key in obj` (non-brand) via `heap.has_property`; plain bail/deopt on decline.
     HasProp { key: V, obj: V, ip: u32, inlined: bool },
+    /// Pure speculative dense-Array `includes`/`indexOf` via `<stub:arr_search>`:
+    /// returns the JS result (`TRUE`/`FALSE` or `Int`) on fast-path hit, or
+    /// `Value::UNINITIALIZED` on miss (non-Array, sparse/hole, patched proto) so
+    /// the caller can branch to an exact unspecialized fallback. Never deopts,
+    /// allocates, or throws.
+    TryArrSearch { arr: V, needle: V, is_includes: bool },
     /// `LenOf` via `heap.len_of` (pure, total).
     LenOf { obj: V },
     /// `ForInKeys` via `heap.forin_keys` (allocates; frame state written first).
@@ -1137,6 +1143,7 @@ impl Op {
                 | Op::AppendDataProp { .. }
                 | Op::ObjectKeys { .. }
                 | Op::HasProp { .. }
+                | Op::TryArrSearch { .. }
                 | Op::LenOf { .. }
                 | Op::ForInKeys { .. }
                 | Op::ForInLive { .. }
@@ -1477,6 +1484,7 @@ impl Op {
             | Op::AppendDataProp { obj: a, val: b, .. }
             | Op::ToPropKey { obj: a, src: b, .. }
             | Op::HasProp { key: a, obj: b, .. }
+            | Op::TryArrSearch { arr: a, needle: b, .. }
             | Op::ForInLive { obj: a, key: b }
             | Op::GetIndex { obj: a, key: b, .. }
             | Op::SetPriv { obj: a, val: b, .. }
@@ -1726,6 +1734,7 @@ impl Op {
             | Op::AppendDataProp { obj: a, val: b, .. }
             | Op::ToPropKey { obj: a, src: b, .. }
             | Op::HasProp { key: a, obj: b, .. }
+            | Op::TryArrSearch { arr: a, needle: b, .. }
             | Op::ForInLive { obj: a, key: b }
             | Op::GetIndex { obj: a, key: b, .. }
             | Op::SetPriv { obj: a, val: b, .. }

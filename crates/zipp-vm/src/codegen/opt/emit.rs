@@ -136,6 +136,11 @@ struct Em<'a> {
     d3_in_switch_arm: bool,
     /// Pre-scaled `Upvals::Vals` addressing mode pinned in `rbx` during D3 emission.
     d3_upval_mode: D3UpvalMode,
+    /// Undoable non-heap `(inst_v, slot)` stores in D3 mode (empty in windowed mode).
+    /// Each entry `k` owns a 16-byte stack slot at `[rsp + d3_undo_base + 16*k]`:
+    /// `[+0..+4] = obj_idx (i32, -1 when unexecuted)`, `[+8..+16] = old_val (u64)`.
+    d3_undo_stores: &'a [(V, u32)],
+    d3_undo_base: i32,
 }
 
 enum ColdTask {
@@ -740,6 +745,10 @@ impl Em<'_> {
     /// True when SSA value `v` is statically guaranteed NOT to be a NaN-boxed
     /// heap pointer (`0x7FFD`), so storing it into a heap object/array/cell
     /// never needs the nursery write-barrier tag check (`shr rcx, 48; cmp 0x7FFD`).
+    fn d3_undo_slot(&self, v: V) -> Option<usize> {
+        self.d3_undo_stores.iter().position(|&(uv, _)| uv == v)
+    }
+
     fn is_known_non_heap_atom(&self, v: V) -> bool {
         if matches!(self.rep(v), Rep::I32 | Rep::F64 | Rep::Bool) {
             return true;
@@ -5702,6 +5711,20 @@ impl Em<'_> {
                     ; cmp DWORD [r10 + rcx*8], shape as i32
                     ; jne => miss
                     ; mov r10, [r10 + rcx*8 + hot_vals]
+                );
+                if let Some(uk) = self.d3_undo_slot(v) {
+                    let uoff = self.d3_undo_base + 16 * uk as i32;
+                    let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
+                    dynasm!(self.ops
+                        ; mov rax, [r10 + (slot as i32) * 8]
+                        ; mov [rsp + uoff + 8], rax
+                        ; shr rax, 48
+                        ; cmp eax, 0x7FFD
+                        ; je => undo_deopt
+                        ; mov DWORD [rsp + uoff], ecx
+                    );
+                }
+                dynasm!(self.ops
                     ; mov [r10 + (slot as i32) * 8], Rq(rv)
                 );
                 if need_barrier {
@@ -6315,6 +6338,19 @@ impl Em<'_> {
             Op::StoreSlot { vals, obj, val, slot } => {
                 let rv = self.gpr(vals, RDX);
                 let rx = self.gpr(val, R11);
+                if let Some(uk) = self.d3_undo_slot(v) {
+                    let ro = self.gpr(obj, R10);
+                    let uoff = self.d3_undo_base + 16 * uk as i32;
+                    let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
+                    dynasm!(self.ops
+                        ; mov rax, [Rq(rv) + 8 * slot as i32]
+                        ; mov [rsp + uoff + 8], rax
+                        ; shr rax, 48
+                        ; cmp eax, 0x7FFD
+                        ; je => undo_deopt
+                        ; mov DWORD [rsp + uoff], Rd(ro)
+                    );
+                }
                 dynasm!(self.ops ; mov [Rq(rv) + 8 * slot as i32], Rq(rx));
                 if !self.is_known_non_heap(val) {
                     let barrier = self.ops.new_dynamic_label();
@@ -6351,6 +6387,21 @@ impl Em<'_> {
                 dynasm!(self.ops
                     ; test Rq(rvals), Rq(rvals)
                     ; jz => miss
+                );
+                if let Some(uk) = self.d3_undo_slot(v) {
+                    let ro = self.gpr(obj, R10);
+                    let uoff = self.d3_undo_base + 16 * uk as i32;
+                    let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
+                    dynasm!(self.ops
+                        ; mov rax, [Rq(rvals) + (slot as i32) * 8]
+                        ; mov [rsp + uoff + 8], rax
+                        ; shr rax, 48
+                        ; cmp eax, 0x7FFD
+                        ; je => undo_deopt
+                        ; mov DWORD [rsp + uoff], Rd(ro)
+                    );
+                }
+                dynasm!(self.ops
                     ; mov [Rq(rvals) + (slot as i32) * 8], Rq(rval)
                 );
                 if !self.is_known_non_heap(val) {
@@ -9464,6 +9515,68 @@ impl Em<'_> {
                     ; and eax, 1
                     ; mov Rd(d), eax
                 );
+                self.done_gpr(d, st);
+            }
+            Op::TryArrSearch { arr, needle, is_includes } => {
+                let (d, st) = self.dst_gpr(v);
+                let arr_ok = self.f.heap.as_ref().and_then(|heap| {
+                    if heap.arr_proto_ver == u32::MAX
+                        || self.rep(arr) != Rep::Tagged
+                        || self.rep(needle) == Rep::F64
+                    {
+                        return None;
+                    }
+                    let want_bits = if is_includes {
+                        heap.arr_includes_intrinsic_bits
+                    } else {
+                        heap.arr_index_of_intrinsic_bits
+                    };
+                    let slot_ptr = super::super::emit_misc::arr_proto_fast_index(
+                        if is_includes { "includes" } else { "indexOf" },
+                    )
+                    .map(|k| heap.arr_proto_slot_ptrs[k])
+                    .unwrap_or(0);
+                    (want_bits != 0 && slot_ptr != 0).then_some((heap.arr_proto_ver, slot_ptr, want_bits))
+                });
+                if let Some((arr_proto_ver, slot_ptr, want_bits)) = arr_ok {
+                    use crate::vm::host_api::{
+                        JIT_ARR_PROTO_IDX_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+                    };
+                    let miss = self.ops.new_dynamic_label();
+                    let done = self.ops.new_dynamic_label();
+                    dynasm!(self.ops
+                        ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
+                        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                        ; cmp DWORD [r10 + rax * 4], arr_proto_ver as i32
+                        ; jne => miss
+                        ; mov r10, QWORD slot_ptr as i64
+                        ; mov r11, QWORD want_bits as i64
+                        ; cmp [r10], r11
+                        ; jne => miss
+                    );
+                    let arr_in_r8 = matches!(self.a.loc[arr as usize], Loc::Gpr(8));
+                    if arr_in_r8 {
+                        dynasm!(self.ops ; mov rdx, r8);
+                        self.emit_d3_load_arg_non_f64(Some(needle), 8);
+                    } else {
+                        self.emit_d3_load_arg_non_f64(Some(needle), 8);
+                        self.emit_d3_load_arg_non_f64(Some(arr), RDX);
+                    }
+                    dynasm!(self.ops
+                        ; mov ecx, is_includes as i32
+                        ; mov rax, QWORD self.shared.arr_search as i64
+                        ; call rax
+                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                        ; cmp rax, r10
+                        ; jne => done
+                        ; => miss
+                        ; mov rax, QWORD Value::UNINITIALIZED.bits() as i64
+                        ; => done
+                        ; mov Rq(d), rax
+                    );
+                } else {
+                    dynasm!(self.ops ; mov Rq(d), QWORD Value::UNINITIALIZED.bits() as i64);
+                }
                 self.done_gpr(d, st);
             }
             Op::LenOf { obj } => {
@@ -14990,6 +15103,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::BailOnly { .. }
         | Op::JumpFinally { mode: JumpFinallyMode::LazyBackPoll, .. }
         | Op::HasProp { .. }
+        | Op::TryArrSearch { .. }
         | Op::LenOf { .. }
         | Op::RegExpLitProbe { .. }
         | Op::ToNum { .. }
@@ -15231,6 +15345,7 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::IsFid { .. }
             | Op::IsClassPoly { .. }
             | Op::LenOf { .. }
+            | Op::TryArrSearch { .. }
             | Op::CharCodeStr(_)
     )
 }
@@ -15497,6 +15612,133 @@ fn d3_commit_tail_ops_ok(f: &Func, kept: &[bool], can_deopt: &[bool]) -> bool {
     true
 }
 
+fn d3_val_is_non_heap_atom(f: &Func, v: V) -> bool {
+    let inst = &f.insts[v as usize];
+    if matches!(inst.rep, Rep::I32 | Rep::F64 | Rep::Bool) {
+        return true;
+    }
+    match inst.op {
+        Op::ConstI32(_) | Op::ConstF64(_) | Op::ConstBool(_) => true,
+        Op::ConstTagged(bits) => !Value::from_bits(bits).is_heap(),
+        Op::Box(u) => matches!(f.insts[u as usize].rep, Rep::I32 | Rep::F64 | Rep::Bool),
+        _ => false,
+    }
+}
+
+fn d3_val_is_non_heap(f: &Func, v: V) -> bool {
+    if d3_val_is_non_heap_atom(f, v) {
+        return true;
+    }
+    if let Op::Phi(inputs) = &f.insts[v as usize].op {
+        return !inputs.is_empty()
+            && inputs.iter().all(|&u| u == v || d3_val_is_non_heap_atom(f, u));
+    }
+    false
+}
+
+fn d3_is_undoable_non_heap_store(f: &Func, op: &Op) -> Option<u32> {
+    match *op {
+        Op::StoreSlot { val, slot, .. }
+        | Op::SetPropShape { val, slot, .. }
+        | Op::StoreSlotOrSlow { val, slot, .. }
+            if d3_val_is_non_heap(f, val) =>
+        {
+            Some(slot)
+        }
+        _ => None,
+    }
+}
+
+fn d3_is_js_callout(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::CallOut {
+            lane: CallLane::Plain { .. }
+                | CallLane::Method {
+                    intr: None | Some(MethodIntr::FnCall(_)),
+                    ..
+                },
+            ..
+        }
+    )
+}
+
+fn d3_is_non_d3_callout(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::CallOut {
+            lane: CallLane::Plain { d3_probe: false, .. }
+                | CallLane::Method {
+                    intr: None | Some(MethodIntr::FnCall(_)),
+                    d3_probe: false,
+                    ..
+                },
+            ..
+        }
+    )
+}
+
+/// Collect pre-deopt non-heap property stores `(inst_v, slot)` that can be
+/// rolled back in reverse topological order on any D3 deopt. Returns
+/// `Some(Vec::new())` when no rollback is needed (`d3_commit_tail_ops_ok`),
+/// `Some(undo)` when `1..=4` undoable stores cover every pre-deopt mutation on
+/// an acyclic kept CFG with no `d3_probe: false` or mid-body JS calls, or
+/// `None` otherwise.
+fn d3_collect_undo_stores(
+    f: &Func,
+    kept: &[bool],
+    can_deopt: &[bool],
+    allow_undo: bool,
+) -> Option<Vec<(V, u32)>> {
+    if d3_commit_tail_ops_ok(f, kept, can_deopt) {
+        return Some(Vec::new());
+    }
+    if !allow_undo || !super::opt_d3_undo_store_enabled() {
+        return None;
+    }
+    // Require kept CFG edges to be strictly forward (`su > bi`) so `0..nb` is
+    // a topological order and each undoable store executes at most once per
+    // D3 invocation.
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept[bi] {
+            continue;
+        }
+        for s in b.term.succs() {
+            let su = s as usize;
+            if kept[su] && su <= bi {
+                return None;
+            }
+        }
+    }
+    let mut undo: Vec<(V, u32)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept[bi] {
+            continue;
+        }
+        let succ_deopts = d3_succ_deopts(&b.term, can_deopt);
+        for (pos, &v) in b.insts.iter().enumerate() {
+            let op = &f.insts[v as usize].op;
+            let deopt_after =
+                succ_deopts || b.insts[pos + 1..].iter().any(|&u| d3_inst_may_deopt(f, u));
+            // Reject known non-D3 calls and mid-body JS calls (non-commit-tail
+            // JS calls cannot call `d3-mut` callees and would frequently deopt
+            // after running an undoable store, wasting rollback + taint work).
+            if d3_is_non_d3_callout(op) || (deopt_after && d3_is_js_callout(op)) {
+                return None;
+            }
+            if !d3_is_mut_op(f, op) || !deopt_after {
+                continue;
+            }
+            let slot = d3_is_undoable_non_heap_store(f, op)?;
+            if undo.len() >= 4 {
+                return None;
+            }
+            undo.push((v, slot));
+        }
+    }
+    Some(undo)
+}
+
 fn d3_callout_calls_mut(f: &Func, op: &Op) -> bool {
     if f.d3_mut_callees.is_empty() {
         return false;
@@ -15561,7 +15803,10 @@ fn d3_has_commit_tail_mut_callee(f: &Func, kept: &[bool]) -> bool {
 /// forward/backward reachability (no back-edges), require at least one kept
 /// `d3_is_mut_op`, and verify no deopting or pruned block is reachable after
 /// any mutating op.
-fn d3_partial_commit_tail_blocks(f: &Func) -> Option<Vec<bool>> {
+fn d3_partial_commit_tail_blocks(
+    f: &Func,
+    allow_undo: bool,
+) -> Option<(Vec<bool>, Vec<(V, u32)>)> {
     if !super::opt_d3_mut_tail_enabled() {
         return None;
     }
@@ -15569,6 +15814,7 @@ fn d3_partial_commit_tail_blocks(f: &Func) -> Option<Vec<bool>> {
     if f.insts.len() > 256 || nb > 64 {
         return None;
     }
+    let undo_ok = allow_undo && super::opt_d3_undo_store_enabled();
     let keep: Vec<bool> = f
         .blocks
         .iter()
@@ -15580,7 +15826,11 @@ fn d3_partial_commit_tail_blocks(f: &Func) -> Option<Vec<bool>> {
                     op,
                     Op::CallOut {
                         lane: CallLane::Plain { d3_probe: false, .. }
-                            | CallLane::Method { intr: None, d3_probe: false, .. },
+                            | CallLane::Method {
+                                intr: None | Some(MethodIntr::FnCall(_)),
+                                d3_probe: false,
+                                ..
+                            },
                         ..
                     }
                 ) {
@@ -15590,7 +15840,9 @@ fn d3_partial_commit_tail_blocks(f: &Func) -> Option<Vec<bool>> {
                     return false;
                 }
                 if d3_is_mut_op(f, op) {
-                    saw_mut = true;
+                    if !(undo_ok && d3_is_undoable_non_heap_store(f, op).is_some()) {
+                        saw_mut = true;
+                    }
                 } else if !d3_op_ok(f, op) {
                     return false;
                 }
@@ -15635,11 +15887,20 @@ fn d3_partial_commit_tail_blocks(f: &Func) -> Option<Vec<bool>> {
         }
         for s in f.blocks[b].term.succs() {
             let su = s as usize;
-            if su <= b {
-                return None;
-            }
-            if can_ret[su] {
-                reach[su] = true;
+            if undo_ok {
+                if can_ret[su] {
+                    if su <= b {
+                        return None;
+                    }
+                    reach[su] = true;
+                }
+            } else {
+                if su <= b {
+                    return None;
+                }
+                if can_ret[su] {
+                    reach[su] = true;
+                }
             }
         }
     }
@@ -15651,7 +15912,8 @@ fn d3_partial_commit_tail_blocks(f: &Func) -> Option<Vec<bool>> {
         .filter(|&(_, &ok)| ok)
         .map(|(bi, _)| f.blocks[bi].insts.len())
         .sum();
-    if live_blocks > 20 || live_insts > 64 {
+    let (max_blocks, max_insts) = if undo_ok { (32, 96) } else { (20, 64) };
+    if live_blocks > max_blocks || live_insts > max_insts {
         return None;
     }
     if !live
@@ -15671,19 +15933,17 @@ fn d3_partial_commit_tail_blocks(f: &Func) -> Option<Vec<bool>> {
         return None;
     }
     let can_deopt = d3_compute_can_deopt(f, &live);
-    if !d3_commit_tail_ops_ok(f, &live, &can_deopt) {
-        return None;
-    }
-    Some(live)
+    let undo = d3_collect_undo_stores(f, &live, &can_deopt, undo_ok)?;
+    Some((live, undo))
 }
 
-fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool) {
+fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool, Vec<(V, u32)>) {
     if !f.d3_proto_ok || f.param_count > 3 || f.blocks.is_empty() {
-        return (D3Kind::None, Vec::new(), false);
+        return (D3Kind::None, Vec::new(), false, Vec::new());
     }
     let can_ret = d3_can_return_blocks(f);
     if !can_ret[0] {
-        return (D3Kind::None, Vec::new(), false);
+        return (D3Kind::None, Vec::new(), false, Vec::new());
     }
     let is_mut_op = |op: &Op| d3_is_mut_op(f, op);
     let mut has_store_slot = false;
@@ -15713,9 +15973,9 @@ fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool) {
             && super::opt_d3_mut_tail_enabled()
             && d3_has_commit_tail_mut_callee(f, &can_ret)
         {
-            return (D3Kind::CommitTailMut, can_ret, false);
+            return (D3Kind::CommitTailMut, can_ret, false, Vec::new());
         }
-        return (D3Kind::Pure, can_ret, false);
+        return (D3Kind::Pure, can_ret, false, Vec::new());
     }
     if !has_unsupported && has_store_slot {
         let can_deopt = d3_compute_can_deopt(f, &can_ret);
@@ -15726,25 +15986,38 @@ fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool) {
             // first hit. Prefer a call-free pure fast path when one exists!
             if has_callout {
                 if let Some(fast) = d3_partial_pure_blocks(f, false) {
-                    return (D3Kind::PartialPure, fast, true);
+                    return (D3Kind::PartialPure, fast, true, Vec::new());
                 }
             }
-            return (D3Kind::CommitTailMut, can_ret, false);
+            return (D3Kind::CommitTailMut, can_ret, false, Vec::new());
         }
     }
     if let Some(fast) = d3_partial_pure_blocks(f, false) {
-        return (D3Kind::PartialPure, fast, true);
+        return (D3Kind::PartialPure, fast, true, Vec::new());
     }
-    if let Some(fast) = d3_partial_commit_tail_blocks(f) {
-        return (D3Kind::CommitTailMut, fast, true);
+    if let Some((fast, undo)) = d3_partial_commit_tail_blocks(f, false) {
+        return (D3Kind::CommitTailMut, fast, true, undo);
     }
     if let Some(fast) = d3_partial_pure_blocks(f, true) {
         if super::opt_d3_mut_tail_enabled() && d3_has_commit_tail_mut_callee(f, &fast) {
-            return (D3Kind::CommitTailMut, fast, true);
+            return (D3Kind::CommitTailMut, fast, true, Vec::new());
         }
-        return (D3Kind::PartialPure, fast, true);
+        return (D3Kind::PartialPure, fast, true, Vec::new());
     }
-    (D3Kind::None, Vec::new(), false)
+    // Strictly additive fallback: never downgrades an already-eligible Pure /
+    // PartialPure / zero-undo CommitTailMut body.
+    if super::opt_d3_undo_store_enabled() {
+        if !has_unsupported && has_store_slot {
+            let can_deopt = d3_compute_can_deopt(f, &can_ret);
+            if let Some(undo) = d3_collect_undo_stores(f, &can_ret, &can_deopt, true) {
+                return (D3Kind::CommitTailMut, can_ret, false, undo);
+            }
+        }
+        if let Some((fast, undo)) = d3_partial_commit_tail_blocks(f, true) {
+            return (D3Kind::CommitTailMut, fast, true, undo);
+        }
+    }
+    (D3Kind::None, Vec::new(), false, Vec::new())
 }
 
 pub(crate) fn d3_reject_reason(f: &Func) -> String {
@@ -15838,6 +16111,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::CharCodeAt { .. }
             | Op::GetIndex { .. }
             | Op::HasProp { .. }
+        | Op::TryArrSearch { .. }
             | Op::LenOf { .. }
             | Op::TypeOfIs { .. }
             | Op::TypeOfSame { .. }
@@ -16095,6 +16369,8 @@ pub(crate) fn emit(
         d3_has_switch: false,
         d3_in_switch_arm: false,
         d3_upval_mode: D3UpvalMode::None,
+        d3_undo_stores: &[],
+        d3_undo_base: 0,
     };
     em.emit_all_blocks(&block_labels, &uses);
     // ── out-of-line cold paths ──
@@ -16204,10 +16480,10 @@ pub(crate) fn emit(
     );
     // ── D3 direct Tier-O-to-Tier-O register-call entry (`d3_fast_entry`) ──
     let mut ops = em.ops;
-    let (d3_kind, d3_can_ret, d3_is_partial) = if super::opt_d3_enabled() {
+    let (d3_kind, d3_can_ret, d3_is_partial, d3_undo_stores) = if super::opt_d3_enabled() {
         d3_eligibility(f)
     } else {
-        (D3Kind::None, Vec::new(), false)
+        (D3Kind::None, Vec::new(), false, Vec::new())
     };
     let d3_offset = if d3_kind != D3Kind::None {
         use crate::vm::host_api::{
@@ -16394,18 +16670,18 @@ pub(crate) fn emit(
             && d3_live_any(&|op| matches!(op, Op::GetIndex { ta: Some(_), .. }));
         let d3_callee_off = d3_vol_save + d3_vol_area;
         let d3_slot_base = d3_callee_off + if d3_use_taint { 8 } else { 0 };
+        let d3_ta_bytes = if d3_has_ta {
+            TA_RECORD * i32::from(f.ta_records)
+        } else {
+            0
+        };
         let d3_ta_base = if d3_has_ta {
             d3_slot_base + 8 * d3_slots as i32
         } else {
             0
         };
-        let mut d3_frame = d3_slot_base
-            + 8 * d3_slots as i32
-            + if d3_has_ta {
-                TA_RECORD * i32::from(f.ta_records)
-            } else {
-                0
-            };
+        let d3_undo_base = d3_slot_base + 8 * d3_slots as i32 + d3_ta_bytes;
+        let mut d3_frame = d3_undo_base + 16 * d3_undo_stores.len() as i32;
         if (d3_frame > 0 || d3_any_call) && (8 + 8 * d3_pushes + d3_frame) % 16 != 0 {
             d3_frame += 8;
         }
@@ -16428,6 +16704,9 @@ pub(crate) fn emit(
             dynasm!(ops ; push Rq(r));
         }
         emit_sub_rsp(&mut ops, d3_frame);
+        for k in 0..d3_undo_stores.len() as i32 {
+            dynasm!(ops ; mov DWORD [rsp + d3_undo_base + 16 * k], -1);
+        }
         if d3_use_taint {
             dynasm!(ops ; mov DWORD [rsp + d3_callee_off], ecx);
         }
@@ -16604,6 +16883,8 @@ pub(crate) fn emit(
             d3_has_switch,
             d3_in_switch_arm: false,
             d3_upval_mode,
+            d3_undo_stores: &d3_undo_stores,
+            d3_undo_base,
         };
         // Parallel move incoming register parameters `(rdx, r8, r9, r10)` into
         // their allocated locations for all live `Op::Param(0..=3)` in block 0.
@@ -16723,6 +17004,25 @@ pub(crate) fn emit(
             ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
             ; => d3_deopt_done
         );
+        if !d3_undo_stores.is_empty() {
+            let hot_off = JIT_HOT_MIRROR_RAW_OFFSET as i32;
+            let hot_vals = JIT_HOT_VALS_OFF as i32;
+            for (uk, &(_, slot)) in d3_undo_stores.iter().enumerate().rev() {
+                let uoff = d3_undo_base + 16 * uk as i32;
+                let skip = d3_em.ops.new_dynamic_label();
+                dynasm!(d3_em.ops
+                    ; mov ecx, DWORD [rsp + uoff]
+                    ; cmp ecx, -1
+                    ; je => skip
+                    ; mov r10, [rdi + hot_off]
+                    ; lea r10, [r10 + rcx * 8]
+                    ; mov r10, [r10 + rcx * 8 + hot_vals]
+                    ; mov rax, [rsp + uoff + 8]
+                    ; mov [r10 + (slot as i32) * 8], rax
+                    ; => skip
+                );
+            }
+        }
         if stress {
             let at = &super::STRESS_COUNTDOWN as *const _ as i64;
             let every = super::stress_every() as i32;

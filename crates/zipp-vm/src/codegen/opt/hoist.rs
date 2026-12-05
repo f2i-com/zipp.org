@@ -50,6 +50,7 @@ pub(crate) fn optimize(f: &mut Func) {
     simplify_phis(f);
     fold_branch_bool_uses(f);
     simplify_phis(f);
+    specialize_singleton_array_phi(f);
     fuse_get_index_f64(f);
     if super::opt_local_closure_sroa_enabled() {
         fuse_get_index_i32(f);
@@ -5440,4 +5441,589 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
 
     let _ = changed;
     Some(entry_virts)
+}
+
+/// Specialize non-escaping single-element `NewArrayLit` branches that feed a
+/// short `for (let i = 0; i < arr.length; i++)` / `while (++i < arr.length)`
+/// search loop (`if (typeof x === 'string') x = [x]; ... arr.includes(x[i])` or
+/// `Array.isArray(x) ? x : [x]`).
+///
+/// On the singleton branch, probes `Op::TryArrSearch` (zero-FFI `<stub:arr_search>`)
+/// directly on the unwrapped scalar element `v_elem`, avoiding the array literal
+/// allocation, length/index checks, and loop completely. On any speculative miss
+/// (non-Array receiver, sparse array/hole, patched `Array.prototype`), branches
+/// to the untouched original `NewArrayLit` block so exact JS semantics are preserved.
+fn specialize_singleton_array_phi(f: &mut Func) {
+    if !super::opt_singleton_arr_peel_enabled() || f.blocks.len() < 4 {
+        return;
+    }
+    let Some(heap) = f.heap else {
+        return;
+    };
+    if heap.arr_proto_ver == u32::MAX {
+        return;
+    }
+    let inc_slot = super::super::emit_misc::arr_proto_fast_index("includes")
+        .map(|k| heap.arr_proto_slot_ptrs[k])
+        .unwrap_or(0);
+    let idx_slot = super::super::emit_misc::arr_proto_fast_index("indexOf")
+        .map(|k| heap.arr_proto_slot_ptrs[k])
+        .unwrap_or(0);
+    let has_inc = inc_slot != 0 && heap.arr_includes_intrinsic_bits != 0;
+    let has_idx = idx_slot != 0 && heap.arr_index_of_intrinsic_bits != 0;
+    if !has_inc && !has_idx {
+        return;
+    }
+
+    use super::build::MethodIntr;
+
+    let idom = compute_idom(f);
+    let orig_nb = f.blocks.len();
+    let mut changed = false;
+
+    let eval_cmp_i32 = |c: Cmp, a: i32, b: i32| -> bool {
+        match c {
+            Cmp::Lt => a < b,
+            Cmp::Le => a <= b,
+            Cmp::Gt => a > b,
+            Cmp::Ge => a >= b,
+            Cmp::Eq => a == b,
+            Cmp::Ne => a != b,
+        }
+    };
+
+    let get_i32 = |f: &Func, known: &FxHashMap<V, i32>, u: V| -> Option<i32> {
+        if let Some(&k) = known.get(&u) {
+            return Some(k);
+        }
+        match f.insts[u as usize].op {
+            Op::ConstI32(k) => Some(k),
+            _ => None,
+        }
+    };
+
+    let get_bool = |f: &Func, known: &FxHashMap<V, bool>, u: V| -> Option<bool> {
+        if let Some(&b) = known.get(&u) {
+            return Some(b);
+        }
+        match f.insts[u as usize].op {
+            Op::ConstBool(b) => Some(b),
+            _ => None,
+        }
+    };
+
+    let resolve_val = |map: &FxHashMap<V, V>, mut u: V| -> V {
+        for _ in 0..8 {
+            if let Some(&next) = map.get(&u) {
+                if next == u {
+                    break;
+                }
+                u = next;
+            } else {
+                break;
+            }
+        }
+        u
+    };
+
+    let dom_alloc = |f: &Func, u: V, b_alloc: usize| -> bool {
+        let def_b = f.insts[u as usize].block as usize;
+        def_b == 0 || (def_b < orig_nb && dominates(def_b, b_alloc, &idom))
+    };
+
+    for b_alloc in 1..orig_nb {
+        if f.blocks[b_alloc].preds.is_empty() || f.blocks[b_alloc].insts.len() != 1 {
+            continue;
+        }
+        let Term::Jump(b_merge_b) = f.blocks[b_alloc].term else {
+            continue;
+        };
+        let b_merge = b_merge_b as usize;
+        if b_merge <= b_alloc || b_merge >= orig_nb || f.blocks[b_merge].preds.len() < 2 {
+            continue;
+        }
+        let v_arr = f.blocks[b_alloc].insts[0];
+        let v_elem = match f.insts[v_arr as usize].op {
+            Op::NewArrayLit { ref vals, .. } if vals.len() == 1 => vals[0],
+            _ => continue,
+        };
+        if f.insts[v_elem as usize].rep == Rep::F64 {
+            continue;
+        }
+        let Some(pred_idx) = f.blocks[b_merge].preds.iter().position(|&p| p as usize == b_alloc) else {
+            continue;
+        };
+
+        // Find the unique Phi in `b_merge` receiving `v_arr` along `b_alloc -> b_merge`.
+        let mut v_phi_opt: Option<V> = None;
+        let mut val_map: FxHashMap<V, V> = FxHashMap::default();
+        let mut multi_arr_phi = false;
+        for &v in &f.blocks[b_merge].insts {
+            if let Op::Phi(ref ins) = f.insts[v as usize].op {
+                let incoming = ins[pred_idx];
+                if incoming == v_arr {
+                    if v_phi_opt.is_some() {
+                        multi_arr_phi = true;
+                        break;
+                    }
+                    v_phi_opt = Some(v);
+                } else {
+                    val_map.insert(v, incoming);
+                }
+            }
+        }
+        let Some(v_phi) = v_phi_opt.filter(|_| !multi_arr_phi) else {
+            continue;
+        };
+
+        // Walk the pure prefix from `b_merge` under the singleton assumption
+        // (`Truthy(v_phi) == true`, `Length(v_phi) == 1`) until reaching a 2-pred loop header.
+        let mut known_i32: FxHashMap<V, i32> = FxHashMap::default();
+        let mut known_bool: FxHashMap<V, bool> = FxHashMap::default();
+        let mut cur = b_merge;
+        let mut prev = b_alloc;
+        let mut loop_hdr: Option<(usize, usize, usize)> = None; // (b_hdr, b_pre, b_latch)
+        let mut prefix_ok = true;
+        for step in 0..8 {
+            if step > 0
+                && f.blocks[cur].preds.len() == 2
+                && f.blocks[cur].preds.iter().any(|&p| p as usize >= cur)
+            {
+                let Some(latch) = f.blocks[cur]
+                    .preds
+                    .iter()
+                    .copied()
+                    .find(|&p| p as usize != prev && p as usize >= cur)
+                else {
+                    prefix_ok = false;
+                    break;
+                };
+                loop_hdr = Some((cur, prev, latch as usize));
+                break;
+            }
+            for &v in &f.blocks[cur].insts {
+                match f.insts[v as usize].op {
+                    Op::Phi(ref ins) => {
+                        if cur == b_merge && v == v_phi {
+                            continue;
+                        }
+                        let Some(pi) = f.blocks[cur].preds.iter().position(|&p| p as usize == prev) else {
+                            prefix_ok = false;
+                            break;
+                        };
+                        let inc = resolve_val(&val_map, ins[pi]);
+                        if inc != v_phi {
+                            val_map.insert(v, inc);
+                        } else {
+                            val_map.insert(v, v_phi);
+                        }
+                    }
+                    Op::TaggedTruthy(x) if resolve_val(&val_map, x) == v_phi => {
+                        known_bool.insert(v, true);
+                    }
+                    Op::Length { obj, .. } if resolve_val(&val_map, obj) == v_phi => {
+                        known_i32.insert(v, 1);
+                    }
+                    Op::ConstI32(k) => {
+                        known_i32.insert(v, k);
+                    }
+                    Op::ConstBool(b) => {
+                        known_bool.insert(v, b);
+                    }
+                    Op::ConstTagged(_) => {}
+                    Op::NotB(c) => {
+                        let c = resolve_val(&val_map, c);
+                        let Some(b) = get_bool(f, &known_bool, c) else {
+                            prefix_ok = false;
+                            break;
+                        };
+                        known_bool.insert(v, !b);
+                    }
+                    Op::CmpI(cmp, a, b) => {
+                        let a = resolve_val(&val_map, a);
+                        let b = resolve_val(&val_map, b);
+                        let (Some(ai), Some(bi)) = (get_i32(f, &known_i32, a), get_i32(f, &known_i32, b)) else {
+                            prefix_ok = false;
+                            break;
+                        };
+                        known_bool.insert(v, eval_cmp_i32(cmp, ai, bi));
+                    }
+                    _ => {
+                        prefix_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !prefix_ok {
+                break;
+            }
+            match f.blocks[cur].term {
+                Term::Jump(t) if (t as usize) > cur && (t as usize) < orig_nb => {
+                    prev = cur;
+                    cur = t as usize;
+                }
+                Term::Branch { cond, t, f: fb } => {
+                    let c = resolve_val(&val_map, cond);
+                    let Some(b) = get_bool(f, &known_bool, c) else {
+                        prefix_ok = false;
+                        break;
+                    };
+                    let nxt = if b { t as usize } else { fb as usize };
+                    if nxt <= cur || nxt >= orig_nb {
+                        prefix_ok = false;
+                        break;
+                    }
+                    prev = cur;
+                    cur = nxt;
+                }
+                _ => {
+                    prefix_ok = false;
+                    break;
+                }
+            }
+        }
+        let Some((b_hdr, b_pre, b_latch)) = loop_hdr.filter(|_| prefix_ok) else {
+            continue;
+        };
+
+        // Verify loop header `b_hdr`: single IV phi (`0` or `-1`), `idx < Length(v_phi)`.
+        let Some(pre_pi) = f.blocks[b_hdr].preds.iter().position(|&p| p as usize == b_pre) else {
+            continue;
+        };
+        let latch_pi = 1 - pre_pi;
+        let mut v_iv_info: Option<(V, i32, V)> = None; // (v_iv, init, v_back)
+        let mut hdr_ok = true;
+        let mut v_idx_opt: Option<V> = None;
+        let mut v_len_opt: Option<V> = None;
+        let mut v_cmp_opt: Option<V> = None;
+        for &v in &f.blocks[b_hdr].insts {
+            match f.insts[v as usize].op {
+                Op::Phi(ref ins) => {
+                    if v_iv_info.is_some() {
+                        hdr_ok = false;
+                        break;
+                    }
+                    let init_v = resolve_val(&val_map, ins[pre_pi]);
+                    let Some(init_k) = get_i32(f, &known_i32, init_v) else {
+                        hdr_ok = false;
+                        break;
+                    };
+                    if init_k != 0 && init_k != -1 {
+                        hdr_ok = false;
+                        break;
+                    }
+                    v_iv_info = Some((v, init_k, ins[latch_pi]));
+                    if init_k == 0 {
+                        v_idx_opt = Some(v);
+                    }
+                }
+                Op::AddIK(a, 1, _) if v_iv_info.is_some_and(|(iv, init, back)| init == -1 && a == iv && back == v) => {
+                    v_idx_opt = Some(v);
+                }
+                Op::Length { obj, .. } if resolve_val(&val_map, obj) == v_phi => {
+                    v_len_opt = Some(v);
+                }
+                Op::CmpI(Cmp::Lt, a, b)
+                    if v_idx_opt == Some(a)
+                        && (v_len_opt == Some(b) || get_i32(f, &known_i32, resolve_val(&val_map, b)) == Some(1)) =>
+                {
+                    v_cmp_opt = Some(v);
+                }
+                Op::CmpI(Cmp::Gt, a, b)
+                    if v_idx_opt == Some(b)
+                        && (v_len_opt == Some(a) || get_i32(f, &known_i32, resolve_val(&val_map, a)) == Some(1)) =>
+                {
+                    v_cmp_opt = Some(v);
+                }
+                Op::ConstI32(_) | Op::ConstBool(_) | Op::ConstTagged(_) => {}
+                _ => {
+                    hdr_ok = false;
+                    break;
+                }
+            }
+        }
+        let (Some((v_iv, init_k, v_back)), Some(v_idx), Some(v_cmp)) = (v_iv_info, v_idx_opt, v_cmp_opt) else {
+            continue;
+        };
+        if !hdr_ok {
+            continue;
+        }
+        let Term::Branch { cond, t, f: fb } = f.blocks[b_hdr].term else {
+            continue;
+        };
+        if cond != v_cmp {
+            continue;
+        }
+        let (b_body, b_exit) = (t as usize, fb as usize);
+        if b_body >= orig_nb || b_exit >= orig_nb || f.blocks[b_body].preds != [b_hdr as B] {
+            continue;
+        }
+        // `b_exit` must be a pure return block returning a value dominating `b_alloc`.
+        let exit_pure = f.blocks[b_exit].insts.iter().all(|&v| {
+            matches!(
+                f.insts[v as usize].op,
+                Op::ConstI32(_) | Op::ConstF64(_) | Op::ConstBool(_) | Op::ConstTagged(_)
+            )
+        });
+        let Term::Return(r_miss) = f.blocks[b_exit].term else {
+            continue;
+        };
+        let r_miss = resolve_val(&val_map, r_miss);
+        if !exit_pure || r_miss == v_phi || r_miss == v_arr || !dom_alloc(f, r_miss, b_alloc) {
+            continue;
+        }
+
+        // Verify `b_latch` jumps back to `b_hdr` and performs only the IV step (when `init == 0`).
+        let Term::Jump(latch_tgt) = f.blocks[b_latch].term else {
+            continue;
+        };
+        if latch_tgt as usize != b_hdr {
+            continue;
+        }
+        let latch_ok = if init_k == -1 {
+            f.blocks[b_latch].insts.is_empty()
+        } else {
+            f.blocks[b_latch].insts.len() == 1
+                && f.blocks[b_latch].insts[0] == v_back
+                && matches!(f.insts[v_back as usize].op, Op::AddIK(a, 1, _) if a == v_iv)
+        };
+        if !latch_ok {
+            continue;
+        }
+
+        // Verify `b_body` matches `arr.includes(v_phi[v_idx])` or `arr.indexOf(v_phi[v_idx]) !== -1`.
+        let mut body_ok = true;
+        let mut v_prop_opt: Option<(V, V, bool)> = None; // (v_prop, v_recv, is_includes)
+        let mut v_get_opt: Option<V> = None;
+        let mut v_call_opt: Option<(V, V, bool)> = None; // (v_call, v_recv, is_includes)
+        let mut v_cond_opt: Option<(V, bool)> = None; // (cond_v, invert_branch)
+        for &v in &f.blocks[b_body].insts {
+            match f.insts[v as usize].op {
+                Op::CallOut {
+                    lane: CallLane::Prop { obj_v, arr_slot_ptr, .. },
+                    ..
+                } if arr_slot_ptr != 0 && v_prop_opt.is_none() && v_call_opt.is_none() => {
+                    let is_inc = if has_inc && arr_slot_ptr == inc_slot {
+                        Some(true)
+                    } else if has_idx && arr_slot_ptr == idx_slot {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if let Some(is_inc) = is_inc {
+                        v_prop_opt = Some((v, resolve_val(&val_map, obj_v), is_inc));
+                    } else {
+                        body_ok = false;
+                        break;
+                    }
+                }
+                Op::GetIndex { obj, key, .. }
+                    if resolve_val(&val_map, obj) == v_phi && key == v_idx && v_get_opt.is_none() =>
+                {
+                    v_get_opt = Some(v);
+                }
+                Op::CallOut {
+                    argc: 1,
+                    lane:
+                        CallLane::Plain {
+                            callee_v,
+                            this_v: Some(tv),
+                            args_v: [Some(a0), ..],
+                            ..
+                        },
+                    ..
+                } if v_call_opt.is_none() => {
+                    let Some((vp, recv, is_inc)) = v_prop_opt else {
+                        body_ok = false;
+                        break;
+                    };
+                    if callee_v == vp && resolve_val(&val_map, tv) == recv && v_get_opt == Some(a0) {
+                        v_call_opt = Some((v, recv, is_inc));
+                    } else {
+                        body_ok = false;
+                        break;
+                    }
+                }
+                Op::CallOut {
+                    argc: 1,
+                    lane:
+                        CallLane::Method {
+                            obj_v,
+                            args_v: [Some(a0), ..],
+                            intr: Some(m),
+                            ..
+                        },
+                    ..
+                } if v_call_opt.is_none() && v_get_opt == Some(a0) => {
+                    let is_inc = match m {
+                        MethodIntr::IndexOf if has_idx => Some(false),
+                        MethodIntr::StrArrBuiltin(p) => match ((p >> 16) & 0xff) as u8 {
+                            3 if has_idx => Some(false),
+                            4 if has_inc => Some(true),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(is_inc) = is_inc {
+                        v_call_opt = Some((v, resolve_val(&val_map, obj_v), is_inc));
+                    } else {
+                        body_ok = false;
+                        break;
+                    }
+                }
+                Op::TaggedTruthy(x)
+                    if v_call_opt.is_some_and(|(vc, _, is_inc)| is_inc && vc == x) && v_cond_opt.is_none() =>
+                {
+                    v_cond_opt = Some((v, false));
+                }
+                Op::StrictEqBits(eq, x, bits)
+                    if v_call_opt.is_some_and(|(vc, _, is_inc)| !is_inc && vc == x)
+                        && bits == Value::int(-1).bits()
+                        && v_cond_opt.is_none() =>
+                {
+                    v_cond_opt = Some((v, eq));
+                }
+                Op::NotB(c) if v_cond_opt.is_some_and(|(cv, _)| cv == c) => {
+                    let (_, inv) = v_cond_opt.expect("checked");
+                    v_cond_opt = Some((v, !inv));
+                }
+                Op::ConstI32(_) | Op::ConstBool(_) | Op::ConstTagged(_) => {}
+                _ => {
+                    body_ok = false;
+                    break;
+                }
+            }
+        }
+        let (Some((_, v_recv, is_includes)), Some((v_body_cond, invert))) = (v_call_opt, v_cond_opt) else {
+            continue;
+        };
+        if !body_ok
+            || v_recv == v_phi
+            || v_recv == v_arr
+            || f.insts[v_recv as usize].rep != Rep::Tagged
+            || !dom_alloc(f, v_recv, b_alloc)
+        {
+            continue;
+        }
+        let Term::Branch { cond: bcond, t: bt, f: bf } = f.blocks[b_body].term else {
+            continue;
+        };
+        if bcond != v_body_cond {
+            continue;
+        }
+        let (b_hit, b_cont) = if invert {
+            (bf as usize, bt as usize)
+        } else {
+            (bt as usize, bf as usize)
+        };
+        if b_cont != b_latch || b_hit >= orig_nb {
+            continue;
+        }
+        let hit_pure = f.blocks[b_hit].insts.iter().all(|&v| {
+            matches!(
+                f.insts[v as usize].op,
+                Op::ConstI32(_) | Op::ConstF64(_) | Op::ConstBool(_) | Op::ConstTagged(_)
+            )
+        });
+        let Term::Return(r_hit) = f.blocks[b_hit].term else {
+            continue;
+        };
+        let r_hit = resolve_val(&val_map, r_hit);
+        if !hit_pure || r_hit == v_phi || r_hit == v_arr || !dom_alloc(f, r_hit, b_alloc) {
+            continue;
+        }
+
+        // Rewrite `b_alloc` into a speculative zero-alloc `TryArrSearch` probe:
+        // - hit  -> `b_fast_hit` (returns directly with zero allocation)
+        // - miss -> `b_fb` (original `NewArrayLit` -> `b_merge`, 100% exact fallback)
+        let b_fb = f.blocks.len() as B;
+        f.insts[v_arr as usize].block = b_fb;
+        f.blocks.push(Block {
+            insts: vec![v_arr],
+            term: Term::Jump(b_merge as B),
+            preds: vec![b_alloc as B],
+            entry_state: None,
+        });
+        f.blocks[b_merge].preds[pred_idx] = b_fb;
+
+        let v_res = f.insts.len() as V;
+        f.insts.push(Inst {
+            op: Op::TryArrSearch {
+                arr: v_recv,
+                needle: v_elem,
+                is_includes,
+            },
+            rep: Rep::Tagged,
+            fs: None,
+            block: b_alloc as B,
+        });
+        let v_miss = f.insts.len() as V;
+        f.insts.push(Inst {
+            op: Op::StrictEqBits(true, v_res, Value::UNINITIALIZED.bits()),
+            rep: Rep::Bool,
+            fs: None,
+            block: b_alloc as B,
+        });
+
+        let b_fast_hit = f.blocks.len() as B;
+        let direct_bool_ret = is_includes
+            && matches!(f.insts[r_hit as usize].op, Op::ConstTagged(b) if b == Value::TRUE.bits())
+            && matches!(f.insts[r_miss as usize].op, Op::ConstTagged(b) if b == Value::FALSE.bits());
+        if direct_bool_ret {
+            f.blocks.push(Block {
+                insts: Vec::new(),
+                term: Term::Return(v_res),
+                preds: vec![b_alloc as B],
+                entry_state: None,
+            });
+        } else {
+            let v_hit_cond = f.insts.len() as V;
+            f.insts.push(Inst {
+                op: if is_includes {
+                    Op::StrictEqBits(true, v_res, Value::TRUE.bits())
+                } else {
+                    Op::StrictEqBits(false, v_res, Value::int(-1).bits())
+                },
+                rep: Rep::Bool,
+                fs: None,
+                block: b_fast_hit,
+            });
+            let b_ret_hit = b_fast_hit + 1;
+            let b_ret_miss = b_fast_hit + 2;
+            f.blocks.push(Block {
+                insts: vec![v_hit_cond],
+                term: Term::Branch {
+                    cond: v_hit_cond,
+                    t: b_ret_hit,
+                    f: b_ret_miss,
+                },
+                preds: vec![b_alloc as B],
+                entry_state: None,
+            });
+            f.blocks.push(Block {
+                insts: Vec::new(),
+                term: Term::Return(r_hit),
+                preds: vec![b_fast_hit],
+                entry_state: None,
+            });
+            f.blocks.push(Block {
+                insts: Vec::new(),
+                term: Term::Return(r_miss),
+                preds: vec![b_fast_hit],
+                entry_state: None,
+            });
+        }
+
+        f.blocks[b_alloc].insts = vec![v_res, v_miss];
+        f.blocks[b_alloc].term = Term::Branch {
+            cond: v_miss,
+            t: b_fb,
+            f: b_fast_hit,
+        };
+        changed = true;
+    }
+
+    if changed {
+        rebuild_rpo(f);
+    }
 }

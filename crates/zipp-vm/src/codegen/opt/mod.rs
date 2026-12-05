@@ -359,6 +359,19 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_SINGLETON_ARR_PEEL=1`: disable SSA singleton `NewArrayLit`
+    /// branch specialization (`if (typeof x === 'string') x = [x]; for (...) arr.includes(x[i])`)
+    /// (same-binary A/B).
+    fn opt_singleton_arr_peel_enabled() = "ZIPP_NO_OPT_SINGLETON_ARR_PEEL"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_UNDO_STORE=1`: disable D3 reverse-order rollback of up to
+    /// 2 non-heap `StoreSlot`/`SetPropShape` pre-deopt writes (same-binary A/B).
+    fn opt_d3_undo_store_enabled() = "ZIPP_NO_OPT_D3_UNDO_STORE"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_F64_FS_FUSE=1`: restrict `fuse_get_index_f64` to single-use
     /// sites including `FrameState` uses, disabling unboxed `Rep::F64` fusion on
     /// `a[i] + b[i]` first operands and extra TypedArray kinds (same-binary A/B).
@@ -726,6 +739,7 @@ pub(crate) fn compile(
     };
     let mut func = build::build(proto, func_id, &inputs)?;
     func.class_read = class_read.iter().map(|(&ip, &l)| (ip as u32, l)).collect();
+    func.heap = Some(env.heap);
     hoist::optimize_regexp_exec(&mut func, proto, env.generic);
     let show_ir = ir_wanted(func_id);
     if show_ir {
@@ -738,7 +752,6 @@ pub(crate) fn compile(
     func.gen_lane = env.gen_lane;
     func.body_gen = env.body_gen;
     func.route_epoch = env.route_epoch;
-    func.heap = Some(env.heap);
     func.d3_mut_callees = callees.mut_callees.clone();
     func.cross = cross_plan
         .iter()
