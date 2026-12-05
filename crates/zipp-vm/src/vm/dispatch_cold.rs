@@ -6487,6 +6487,7 @@ impl<'p> Vm<'p> {
             opt_callees.const_props = self.build_const_prop_plan(func_id);
             opt_callees.keyed_get = self.build_keyed_get_plan(func_id);
             opt_callees.keyed_set = self.build_keyed_set_plan(func_id);
+            opt_callees.has_prop = self.build_has_prop_plan(func_id, const_strs);
             let mut super_ctor_sites: Vec<(usize, u32)> = Vec::new();
             for (ip, instr) in self.func(func_id as usize).code.iter().enumerate() {
                 match *instr {
@@ -6694,6 +6695,7 @@ impl<'p> Vm<'p> {
                     let c_const_props = self.build_const_prop_plan(fid);
                     let c_prop_key_ids = self.build_prop_key_ids(fid);
                     let c_keyed_get = self.build_keyed_get_plan(fid);
+                    let c_has_prop = self.build_has_prop_plan(fid, &c_strs);
                     let mut c_poly = rustc_hash::FxHashMap::default();
                     let mut has_call = false;
                     let mut has_closure = false;
@@ -6762,6 +6764,7 @@ impl<'p> Vm<'p> {
                             const_props: c_const_props,
                             prop_key_ids: c_prop_key_ids,
                             keyed_get: c_keyed_get,
+                            has_prop: c_has_prop,
                             sites: c_sites,
                             plain_closures: c_plain_closures,
                         },

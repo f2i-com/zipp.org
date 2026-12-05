@@ -204,6 +204,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) keyed_get: &'a FxHashMap<usize, super::KeyedGetPlan>,
     /// Constant-key shaped writable `SetIndex` plans (`ip -> KeyedGetPlan`).
     pub(crate) keyed_set: &'a FxHashMap<usize, super::KeyedGetPlan>,
+    /// Constant-string `HasProp` inline shape IC plans (`ip -> HasPropPlan`).
+    pub(crate) has_prop: &'a FxHashMap<usize, super::HasPropPlan>,
     /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
     pub(crate) new_empty_colls: &'a FxHashMap<usize, (u64, bool)>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
@@ -978,8 +980,9 @@ pub(crate) enum Op {
     AppendDataProp { obj: V, name: u32, val: V, ip: u32 },
     /// `Object.keys(obj)` via `jit_object_keys`.
     ObjectKeys { obj: V, callee: V, this_v: V, ip: u32 },
-    /// `key in obj` (non-brand) via `heap.has_property`; plain bail/deopt on decline.
-    HasProp { key: V, obj: V, ip: u32, inlined: bool },
+    /// `key in obj` (non-brand) via optional inline shape/class IC (`Func::has_prop_plans`),
+    /// falling back to `<stub:has_prop>` / `heap.has_property`; plain bail/deopt on decline.
+    HasProp { key: V, obj: V, ip: u32, inlined: bool, plan: Option<u16> },
     /// Pure speculative dense-Array `includes`/`indexOf` via `<stub:arr_search>`:
     /// returns the JS result (`TRUE`/`FALSE` or `Int`) on fast-path hit, or
     /// `Value::UNINITIALIZED` on miss (non-Array, sparse/hole, patched proto) so
@@ -2005,6 +2008,8 @@ pub(crate) struct Func {
     /// match in `vm.exec_spans`, and a frame state naming one writes the
     /// Array it stands for (`store_state_reg`).
     pub(crate) span_vals: rustc_hash::FxHashSet<V>,
+    /// Inline shape/class IC plans indexed by `Op::HasProp::plan`.
+    pub(crate) has_prop_plans: Vec<super::HasPropPlan>,
 }
 
 impl Func {
@@ -3747,6 +3752,8 @@ struct Fn<'a> {
     keyed_get: Option<&'a FxHashMap<usize, super::KeyedGetPlan>>,
     /// Constant-key shaped writable `SetIndex` plans (`ip -> KeyedGetPlan`).
     keyed_set: Option<&'a FxHashMap<usize, super::KeyedGetPlan>>,
+    /// Constant-string `HasProp` inline shape IC plans (`ip -> HasPropPlan`).
+    has_prop: Option<&'a FxHashMap<usize, super::HasPropPlan>>,
     /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
     new_empty_colls: Option<&'a FxHashMap<usize, (u64, bool)>>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
@@ -4794,6 +4801,7 @@ fn build_with(
         const_globals: inputs.const_globals,
         const_global_fids: inputs.const_global_fids,
         inlined_closures: Vec::new(),
+        has_prop_plans: Vec::new(),
     };
     // Identify shaped GetProp/SetProp sites that share `(obj, shape)` with at
     // least one other shaped access in the same basic block before a call/reshape
@@ -4938,6 +4946,7 @@ fn build_with(
         const_props: Some(inputs.const_props),
         keyed_get: Some(inputs.keyed_get),
         keyed_set: Some(inputs.keyed_set),
+        has_prop: Some(inputs.has_prop),
         new_empty_colls: Some(inputs.new_empty_colls),
         super_ctors: Some(inputs.super_ctors),
         add_sets: Some(inputs.add_sets),
@@ -5299,6 +5308,7 @@ fn build_with(
         const_global_fids: inputs.const_global_fids.clone(),
         iter_spans: FxHashMap::default(),
         span_vals: rustc_hash::FxHashSet::default(),
+        has_prop_plans: b.has_prop_plans,
     })
 }
 
@@ -7679,12 +7689,24 @@ fn translate(
             let k = b.tagged(defs[key as usize]);
             let o = b.tagged(defs[obj as usize]);
             let s = fs.id(b, defs);
+            let plan = f.has_prop.and_then(|m| m.get(&ip)).and_then(|hp| {
+                if !hp.ways.is_empty()
+                    && matches!(b.insts[k as usize].op, Op::ConstTagged(kb) if kb == hp.key_bits)
+                {
+                    let idx = u16::try_from(b.has_prop_plans.len()).ok()?;
+                    b.has_prop_plans.push(hp.clone());
+                    Some(idx)
+                } else {
+                    None
+                }
+            });
             defs[dst as usize] = b.push_out(
                 Op::HasProp {
                     key: k,
                     obj: o,
                     ip: ip as u32,
                     inlined: !f.is_top,
+                    plan,
                 },
                 Rep::Bool,
                 Some(s),
@@ -8114,6 +8136,8 @@ struct Builder<'a> {
     const_global_fids: &'a FxHashMap<u64, u32>,
     /// Remapped plain closure plans created inside inlined callees.
     inlined_closures: Vec<super::super::PlainClosurePlan>,
+    /// Inline shape/class IC plans indexed by `Op::HasProp::plan`.
+    has_prop_plans: Vec<super::HasPropPlan>,
 }
 
 impl Builder<'_> {
@@ -8771,6 +8795,7 @@ impl Builder<'_> {
             const_props: Some(&callee_info.const_props),
             keyed_get: Some(&callee_info.keyed_get),
             keyed_set: None,
+            has_prop: Some(&callee_info.has_prop),
             new_empty_colls: None,
             super_ctors: None,
             add_sets: None,
@@ -8931,6 +8956,7 @@ impl Builder<'_> {
             const_props: Some(&callee_info.const_props),
             keyed_get: Some(&callee_info.keyed_get),
             keyed_set: None,
+            has_prop: Some(&callee_info.has_prop),
             new_empty_colls: None,
             super_ctors: None,
             add_sets: None,

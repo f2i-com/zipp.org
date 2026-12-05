@@ -48,6 +48,36 @@ pub(crate) struct KeyedGetPlan {
     pub(crate) ways: Vec<(u32, u32)>,
 }
 
+/// One cached shape outcome for a constant-string `Op::HasProp` site
+/// (`'tagName' in node`), harvested from `Vm::keyed_slot_memo`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HasPropWay {
+    /// Own data property at `slot` on any plain/class object of `shape`
+    /// (`vals[slot] != Value::UNINITIALIZED`).
+    Own { shape: u32, slot: u32 },
+    /// Proved absent on a plain object (`fid == FID_MIRROR_NONE`) of `shape`
+    /// with default `%Object.prototype%` at `obj_proto_ver`.
+    PlainAbsentDefault { shape: u32, obj_proto_ver: u32 },
+    /// Proved inherited-present (`present = true`) or absent (`present = false`)
+    /// on a clean class instance (`fid == FID_MIRROR_CLASS | cidx`,
+    /// `!proto_of.has(oidx)`) of `shape`.
+    Class {
+        shape: u32,
+        fid: u32,
+        cidx_ver: u32,
+        proto_epoch: u32,
+        chain_epoch: u32,
+        present: bool,
+    },
+}
+
+/// Inline shape IC plan for a constant-string `Op::HasProp` site.
+#[derive(Clone, Debug)]
+pub(crate) struct HasPropPlan {
+    pub(crate) key_bits: u64,
+    pub(crate) ways: Vec<HasPropWay>,
+}
+
 /// One inlinable callee's bytecode and cached feedback (`OptCallees::bodies`).
 pub(crate) struct OptCallee<'a> {
     pub(crate) fid: u32,
@@ -61,6 +91,8 @@ pub(crate) struct OptCallee<'a> {
     pub(crate) prop_key_ids: Vec<u32>,
     /// Constant-key shaped `GetIndex` plans for this callee (`ip -> KeyedGetPlan`).
     pub(crate) keyed_get: FxHashMap<usize, KeyedGetPlan>,
+    /// Constant-string `HasProp` inline shape IC plans for this callee (`ip -> HasPropPlan`).
+    pub(crate) has_prop: FxHashMap<usize, HasPropPlan>,
     /// Monomorphic `Call` / `CallWithThis` / `CallMethod` sites inside this callee
     /// for depth-2 inlining (`ip -> Site`).
     pub(crate) sites: FxHashMap<usize, build::Site>,
@@ -102,6 +134,8 @@ pub(crate) struct OptCallees<'a> {
     pub(crate) keyed_get: FxHashMap<usize, KeyedGetPlan>,
     /// Constant-key shaped writable `SetIndex` plans for the top-level function (`ip -> KeyedGetPlan`).
     pub(crate) keyed_set: FxHashMap<usize, KeyedGetPlan>,
+    /// Constant-string `HasProp` inline shape IC plans for the top-level function (`ip -> HasPropPlan`).
+    pub(crate) has_prop: FxHashMap<usize, HasPropPlan>,
     /// Zero-arg `new Map()` / `new Set()` sites (`ip -> (ctor_bits, is_set)`).
     pub(crate) new_empty_colls: FxHashMap<usize, (u64, bool)>,
     /// Native-to-native `SuperCtor` plans (`ip -> &'static SuperCtorPlan`).
@@ -455,6 +489,30 @@ pub(crate) fn opt_d3_mut_tail_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_HAS_PROP_INLINE=1`: disable Tier O inline shape/class IC
+    /// and branch fusion for constant-string `Op::HasProp` (`'k' in obj`)
+    /// (same-binary A/B).
+    fn opt_has_prop_inline_on() = "ZIPP_NO_OPT_HAS_PROP_INLINE"
+}
+
+#[inline]
+pub(crate) fn opt_has_prop_inline_enabled() -> bool {
+    opt_has_prop_inline_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_CAPTURED_COLL_STUB=1`: disable Tier O zero-FFI
+    /// `<stub:coll_lookup>` fast path on split `CallLane::Plain`
+    /// `Map.get`/`Map.has`/`Set.has` sites (same-binary A/B).
+    fn opt_captured_coll_stub_on() = "ZIPP_NO_OPT_CAPTURED_COLL_STUB"
+}
+
+#[inline]
+pub(crate) fn opt_captured_coll_stub_enabled() -> bool {
+    opt_captured_coll_stub_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"
@@ -737,6 +795,7 @@ pub(crate) fn compile(
         const_props: &callees.const_props,
         keyed_get: &callees.keyed_get,
         keyed_set: &callees.keyed_set,
+        has_prop: &callees.has_prop,
         new_empty_colls: &callees.new_empty_colls,
         super_ctors: &callees.super_ctors,
         add_sets: &callees.add_sets,

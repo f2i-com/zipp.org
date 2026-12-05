@@ -182,6 +182,14 @@ enum ColdTask {
         dst: Option<(u8, DynamicLabel)>,
         branch: Option<(DynamicLabel, DynamicLabel)>,
     },
+    HasPropSlow {
+        lbl: DynamicLabel,
+        key: V,
+        obj: V,
+        bail: DynamicLabel,
+        dst: Option<(u8, DynamicLabel)>,
+        branch: Option<(DynamicLabel, DynamicLabel)>,
+    },
     StrCaseHeapScan {
         lbl: DynamicLabel,
         slow: DynamicLabel,
@@ -3396,6 +3404,67 @@ impl Em<'_> {
                                                         ; => try_rust
                                                     );
                                                 }
+                                                // Zero-FFI `<stub:coll_lookup>` fast path for captured
+                                                // `Map.get` / `Map.has` / `Set.has` before `jit_d3_captured_pure`.
+                                                let coll_pairs: [Option<(u64, i32)>; 2] = if argc == 1
+                                                    && super::opt_captured_coll_stub_enabled()
+                                                    && self.shared.coll_lookup != 0
+                                                    && self.rep(a0) != Rep::F64
+                                                {
+                                                    if let Some(h) = self.f.heap.as_ref() {
+                                                        match op {
+                                                            cop::GET if h.coll_boot_bits[0] != 0 => {
+                                                                [Some((h.coll_boot_bits[0], 0)), None]
+                                                            }
+                                                            cop::HAS => [
+                                                                (h.coll_boot_bits[2] != 0)
+                                                                    .then_some((h.coll_boot_bits[2], 2)),
+                                                                (h.coll_boot_bits[1] != 0)
+                                                                    .then_some((h.coll_boot_bits[1], 1)),
+                                                            ],
+                                                            _ => [None, None],
+                                                        }
+                                                    } else {
+                                                        [None, None]
+                                                    }
+                                                } else {
+                                                    [None, None]
+                                                };
+                                                if coll_pairs[0].is_some() || coll_pairs[1].is_some() {
+                                                    let try_rust_coll = self.ops.new_dynamic_label();
+                                                    let do_coll_stub = self.ops.new_dynamic_label();
+                                                    let rc = self.gpr(callee_v, R10);
+                                                    for &(bits, coll_op) in coll_pairs.iter().flatten() {
+                                                        let next = self.ops.new_dynamic_label();
+                                                        dynasm!(self.ops
+                                                            ; mov r11, QWORD bits as i64
+                                                            ; cmp Rq(rc), r11
+                                                            ; jne => next
+                                                            ; mov ecx, coll_op
+                                                            ; jmp => do_coll_stub
+                                                            ; => next
+                                                        );
+                                                    }
+                                                    dynasm!(self.ops
+                                                        ; jmp => try_rust_coll
+                                                        ; => do_coll_stub
+                                                    );
+                                                    self.save_vol();
+                                                    self.emit_d3_load_arg_non_f64(Some(tv), RDX);
+                                                    self.emit_d3_load_arg_non_f64(Some(a0), 8);
+                                                    dynasm!(self.ops
+                                                        ; mov r9d, ecx
+                                                        ; mov rax, QWORD self.shared.coll_lookup as i64
+                                                        ; call rax
+                                                    );
+                                                    self.restore_vol();
+                                                    dynasm!(self.ops
+                                                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                                        ; cmp rax, r10
+                                                        ; jne => call_done
+                                                        ; => try_rust_coll
+                                                    );
+                                                }
                                                 self.save_vol();
                                                 self.emit_d3_load_arg_non_f64(Some(tv), RDX);
                                                 dynasm!(self.ops ; mov [rsp + 0], rdx);
@@ -4667,6 +4736,90 @@ impl Em<'_> {
                                 ; => miss
                             );
                             arr_search_hit = Some(hit);
+                        }
+                    }
+                }
+                // Pre-`write_state` zero-FFI `<stub:coll_lookup>` fast path for
+                // split `CallLane::Plain` `Map.get` / `Map.has` / `Set.has`
+                // (`SKIP_TAGS.has(node.tagName)`, etc.). Never allocates or triggers GC.
+                if arr_search_hit.is_none()
+                    && argc == 1
+                    && super::opt_captured_coll_stub_enabled()
+                    && self.shared.coll_lookup != 0
+                {
+                    use super::super::inline::CapturedLane;
+                    use crate::vm::captured_op as cop;
+                    if let CallLane::Plain {
+                        callee_v,
+                        this_v: Some(tv),
+                        args_v: [Some(a0), ..],
+                        ..
+                    } = lane
+                    {
+                        if self.rep(callee_v) == Rep::Tagged
+                            && self.rep(tv) == Rep::Tagged
+                            && self.rep(a0) != Rep::F64
+                        {
+                            let coll_pairs: [Option<(u64, i32)>; 2] =
+                                match (self.f.captured.get(&ip), self.f.heap.as_ref()) {
+                                    (Some(&CapturedLane::Proved { op }), Some(h)) => match op {
+                                        cop::GET if h.coll_boot_bits[0] != 0 => {
+                                            [Some((h.coll_boot_bits[0], 0)), None]
+                                        }
+                                        cop::HAS => [
+                                            (h.coll_boot_bits[2] != 0)
+                                                .then_some((h.coll_boot_bits[2], 2)),
+                                            (h.coll_boot_bits[1] != 0)
+                                                .then_some((h.coll_boot_bits[1], 1)),
+                                        ],
+                                        _ => [None, None],
+                                    },
+                                    _ => [None, None],
+                                };
+                            if coll_pairs[0].is_some() || coll_pairs[1].is_some() {
+                                let hit = self.ops.new_dynamic_label();
+                                let miss = self.ops.new_dynamic_label();
+                                let do_coll_stub = self.ops.new_dynamic_label();
+                                let rt = self.gpr(tv, R10);
+                                dynasm!(self.ops
+                                    ; mov rax, Rq(rt)
+                                    ; shr rax, 48
+                                    ; cmp eax, 0x7FFD
+                                    ; jne => miss
+                                );
+                                let rc = self.gpr(callee_v, R10);
+                                for &(bits, coll_op) in coll_pairs.iter().flatten() {
+                                    let next = self.ops.new_dynamic_label();
+                                    dynasm!(self.ops
+                                        ; mov r11, QWORD bits as i64
+                                        ; cmp Rq(rc), r11
+                                        ; jne => next
+                                        ; mov ecx, coll_op
+                                        ; jmp => do_coll_stub
+                                        ; => next
+                                    );
+                                }
+                                dynasm!(self.ops
+                                    ; jmp => miss
+                                    ; => do_coll_stub
+                                );
+                                self.save_vol();
+                                self.emit_d3_load_arg_non_f64(Some(tv), RDX);
+                                self.emit_d3_load_arg_non_f64(Some(a0), 8);
+                                dynasm!(self.ops
+                                    ; mov r9d, ecx
+                                    ; mov rax, QWORD self.shared.coll_lookup as i64
+                                    ; call rax
+                                );
+                                self.restore_vol();
+                                dynasm!(self.ops
+                                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                    ; cmp rax, r10
+                                    ; jne => hit
+                                    ; => miss
+                                );
+                                arr_search_hit = Some(hit);
+                            }
                         }
                     }
                 }
@@ -9668,32 +9821,15 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
             }
-            Op::HasProp { key, obj, ip, inlined } => {
-                let s = i.fs.expect("HasProp has a frame state");
-                let bail = if inlined {
-                    self.use_stub(fs)
-                } else {
-                    self.add_plain_bail(s, ip)
-                };
-                let rk = self.gpr(key, RDX);
-                dynasm!(self.ops ; mov rax, Rq(rk));
-                let ro = self.gpr(obj, R11);
-                let stub = self.shared.has_prop as i64;
-                dynasm!(self.ops
-                    ; mov r11, Rq(ro)
-                    ; mov rdx, rax
-                    ; mov r8, r11
-                    ; mov rax, QWORD stub
-                    ; call rax
-                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                );
+            Op::HasProp {
+                key,
+                obj,
+                ip,
+                inlined,
+                plan,
+            } => {
                 let (d, st) = self.dst_gpr(v);
-                dynasm!(self.ops
-                    ; and eax, 1
-                    ; mov Rd(d), eax
-                );
+                self.emit_has_prop(key, obj, ip, inlined, plan, fs, Some(d), None);
                 self.done_gpr(d, st);
             }
             Op::TryArrSearch { arr, needle, is_includes } => {
@@ -11046,6 +11182,43 @@ impl Em<'_> {
                         ; test eax, eax
                         ; jnz => eq_lbl
                         ; jmp => ne_lbl
+                    );
+                }
+            }
+            ColdTask::HasPropSlow {
+                lbl,
+                key,
+                obj,
+                bail,
+                dst,
+                branch,
+            } => {
+                dynasm!(self.ops ; => lbl);
+                let rk = self.gpr(key, RDX);
+                dynasm!(self.ops ; mov rax, Rq(rk));
+                let ro = self.gpr(obj, R11);
+                let stub = self.shared.has_prop as i64;
+                dynasm!(self.ops
+                    ; mov r11, Rq(ro)
+                    ; mov rdx, rax
+                    ; mov r8, r11
+                    ; mov rax, QWORD stub
+                    ; call rax
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => bail
+                );
+                if let Some((d, done)) = dst {
+                    dynasm!(self.ops
+                        ; and eax, 1
+                        ; mov Rd(d), eax
+                        ; jmp => done
+                    );
+                } else if let Some((lt, lf)) = branch {
+                    dynasm!(self.ops
+                        ; test al, 1
+                        ; jnz => lt
+                        ; jmp => lf
                     );
                 }
             }
@@ -13154,6 +13327,247 @@ impl Em<'_> {
         }
     }
 
+    /// Emit `Op::HasProp` (`key in obj`, non-brand), supporting both materialized
+    /// boolean `dst` and direct branch fusion `branch = Some((lt, lf))`. When
+    /// `plan` is `Some(pi)`, dispatches cached `HasPropWay` entries inline using
+    /// only scratch registers `rax, rcx, rdx, r10, r11` before falling back to
+    /// `ColdTask::HasPropSlow` (`<stub:has_prop>`).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_has_prop(
+        &mut self,
+        key: V,
+        obj: V,
+        ip: u32,
+        inlined: bool,
+        plan: Option<u16>,
+        fs: Option<u32>,
+        dst: Option<u8>,
+        branch: Option<(DynamicLabel, DynamicLabel)>,
+    ) {
+        let s = fs.expect("HasProp has a frame state");
+        let bail = if inlined {
+            self.use_stub(fs)
+        } else {
+            self.add_plain_bail(s, ip)
+        };
+        let Some(pi) = plan.filter(|_| super::opt_has_prop_inline_enabled()) else {
+            let rk = self.gpr(key, RDX);
+            dynasm!(self.ops ; mov rax, Rq(rk));
+            let ro = self.gpr(obj, R11);
+            let stub = self.shared.has_prop as i64;
+            dynasm!(self.ops
+                ; mov r11, Rq(ro)
+                ; mov rdx, rax
+                ; mov r8, r11
+                ; mov rax, QWORD stub
+                ; call rax
+                ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                ; cmp rax, r10
+                ; je => bail
+            );
+            if let Some(d) = dst {
+                dynasm!(self.ops
+                    ; and eax, 1
+                    ; mov Rd(d), eax
+                );
+            } else if let Some((lt, lf)) = branch {
+                dynasm!(self.ops
+                    ; test al, 1
+                    ; jnz => lt
+                    ; jmp => lf
+                );
+            }
+            return;
+        };
+        use super::HasPropWay;
+        use crate::vm::host_api::{
+            JIT_ARR_PROTO_IDX_OFFSET, JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
+            JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF,
+            JIT_OBJ_PROTO_IDX_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
+            JIT_SLOW_FLAGS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        };
+        debug_assert_eq!(crate::vm::host_api::JIT_HOT_FID_OFF, 4);
+        let slow = self.ops.new_dynamic_label();
+        let (true_lbl, false_lbl, done_opt) = if let Some((lt, lf)) = branch {
+            (lt, lf, None)
+        } else {
+            (
+                self.ops.new_dynamic_label(),
+                self.ops.new_dynamic_label(),
+                Some(self.ops.new_dynamic_label()),
+            )
+        };
+        let ro = self.gpr(obj, RAX);
+        if ro != RAX {
+            dynasm!(self.ops ; mov rax, Rq(ro));
+        }
+        dynasm!(self.ops
+            ; mov rcx, rax
+            ; shr rcx, 48
+            ; cmp ecx, 0x7FFD
+            ; jne => slow
+            ; mov ecx, eax
+            ; cmp ecx, DWORD [rdi + JIT_GLOBAL_THIS_IDX_OFFSET as i32]
+            ; je => slow
+            ; cmp ecx, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
+            ; je => slow
+            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
+            ; jnz => slow
+            ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; lea r10, [r10 + rcx * 8]
+            ; lea r10, [r10 + rcx * 8]
+            ; mov rdx, [r10]
+            ; test rdx, rdx
+            ; jns => slow
+        );
+        let f = self.f;
+        let ways = &f.has_prop_plans[pi as usize].ways;
+        // 1. Own data ways (neither `JIT_SLOW_REALM_GLOBALS` nor `proto_of` needed).
+        for &way in ways {
+            if let HasPropWay::Own { shape, slot } = way {
+                let next = self.ops.new_dynamic_label();
+                let off = (slot * 8) as i32;
+                dynasm!(self.ops
+                    ; cmp edx, shape as i32
+                    ; jne => next
+                    ; mov r11, [r10 + JIT_HOT_VALS_OFF as i32]
+                    ; mov rax, QWORD Value::UNINITIALIZED.bits() as i64
+                    ; cmp [r11 + off], rax
+                    ; je => slow
+                    ; jmp => true_lbl
+                    ; => next
+                );
+            }
+        }
+        // 2. Shared non-own prologue for `Class` and `PlainAbsentDefault` ways:
+        //    both require `JIT_SLOW_REALM_GLOBALS == 0` and `!proto_of.has(oidx)`.
+        let first_class = ways.iter().find_map(|w| match *w {
+            HasPropWay::Class {
+                proto_epoch,
+                chain_epoch,
+                ..
+            } => Some((proto_epoch, chain_epoch)),
+            _ => None,
+        });
+        let first_plain_absent = ways.iter().find_map(|w| match *w {
+            HasPropWay::PlainAbsentDefault { obj_proto_ver, .. } => Some(obj_proto_ver),
+            _ => None,
+        });
+        if first_class.is_some() || first_plain_absent.is_some() {
+            let proto_ok = self.ops.new_dynamic_label();
+            dynasm!(self.ops
+                ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_REALM_GLOBALS as i8
+                ; jnz => slow
+                ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+                ; jae => proto_ok
+                ; mov r11, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+                ; cmp QWORD [r11 + rcx * 8], 0
+                ; jne => slow
+                ; => proto_ok
+            );
+        }
+        // 3. Class inherited-present / absent ways (shared epoch check + versions base).
+        if let Some((proto_epoch, chain_epoch)) = first_class {
+            let after_class = if first_plain_absent.is_some() {
+                self.ops.new_dynamic_label()
+            } else {
+                slow
+            };
+            dynasm!(self.ops
+                ; cmp DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32], proto_epoch as i32
+                ; jne => after_class
+                ; cmp DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32], chain_epoch as i32
+                ; jne => after_class
+                ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            );
+            for &way in ways {
+                if let HasPropWay::Class {
+                    shape,
+                    fid,
+                    cidx_ver,
+                    present,
+                    ..
+                } = way
+                {
+                    let next = self.ops.new_dynamic_label();
+                    let packed = (shape as u64) | ((fid as u64) << 32);
+                    let cidx_off = (4 * (fid & 0x7FFF_FFFF)) as i32;
+                    let out_lbl = if present { true_lbl } else { false_lbl };
+                    dynasm!(self.ops
+                        ; mov rax, QWORD packed as i64
+                        ; cmp rdx, rax
+                        ; jne => next
+                        ; cmp DWORD [r11 + cidx_off], cidx_ver as i32
+                        ; je => out_lbl
+                        ; jmp => slow
+                        ; => next
+                    );
+                }
+            }
+            if first_plain_absent.is_some() {
+                dynasm!(self.ops ; => after_class);
+            }
+        }
+        // 4. Plain-object absent on default `%Object.prototype%` (shared proto guard).
+        if let Some(obj_proto_ver) = first_plain_absent {
+            let obj_proto_ok = self.ops.new_dynamic_label();
+            dynasm!(self.ops
+                ; mov eax, DWORD [rdi + JIT_OBJ_PROTO_IDX_OFFSET as i32]
+                ; test eax, eax
+                ; jz => slow
+                ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                ; cmp DWORD [r11 + rax * 4], obj_proto_ver as i32
+                ; jne => slow
+                ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+                ; jae => obj_proto_ok
+                ; mov r11, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+                ; cmp QWORD [r11 + rax * 8], 0
+                ; jne => slow
+                ; => obj_proto_ok
+            );
+            for &way in ways {
+                if let HasPropWay::PlainAbsentDefault { shape, .. } = way {
+                    let packed = (shape as u64) | ((crate::heap::FID_MIRROR_NONE as u64) << 32);
+                    dynasm!(self.ops
+                        ; mov rax, QWORD packed as i64
+                        ; cmp rdx, rax
+                        ; je => false_lbl
+                    );
+                }
+            }
+        }
+        dynasm!(self.ops ; jmp => slow);
+        if let Some(d) = dst {
+            let done = done_opt.expect("dst mode allocates done label");
+            dynasm!(self.ops
+                ; => false_lbl
+                ; xor Rd(d), Rd(d)
+                ; jmp => done
+                ; => true_lbl
+                ; mov Rd(d), 1
+                ; => done
+            );
+            self.deferred_cold.push(ColdTask::HasPropSlow {
+                lbl: slow,
+                key,
+                obj,
+                bail,
+                dst: Some((d, done)),
+                branch: None,
+            });
+        } else {
+            let _ = branch.expect("branch mode");
+            self.deferred_cold.push(ColdTask::HasPropSlow {
+                lbl: slow,
+                key,
+                obj,
+                bail,
+                dst: None,
+                branch,
+            });
+        }
+    }
+
     /// Specialized `typeof a === <lit>` (or `!==` when `neg`), supporting both
     /// materialized boolean `dst` and direct branch fusion `branch = Some((lt, lf))`.
     fn emit_typeof_is(
@@ -14608,6 +15022,7 @@ impl Em<'_> {
         let f = self.f;
         let stress = self.stress;
         let epilogue = self.epilogue;
+        let has_prop_fuse = super::opt_has_prop_inline_enabled();
         let fused = |b: &super::build::Block| -> Option<V> {
             let Term::Branch { cond, .. } = b.term else {
                 return None;
@@ -14615,7 +15030,7 @@ impl Em<'_> {
             (uses[cond as usize] == 1
                 && b.insts.last() == Some(&cond)
                 && (!stress || f.insts[cond as usize].fs.is_none())
-                && matches!(
+                && (matches!(
                     f.insts[cond as usize].op,
                     Op::CmpF(..)
                         | Op::CmpI(..)
@@ -14632,7 +15047,8 @@ impl Em<'_> {
                         | Op::IsFid { .. }
                         | Op::IsClassPoly { .. }
                         | Op::AddRun { .. }
-                ))
+                ) || (has_prop_fuse
+                    && matches!(f.insts[cond as usize].op, Op::HasProp { .. }))))
             .then_some(cond)
         };
         for (bi, b) in f.blocks.iter().enumerate() {
@@ -14962,6 +15378,17 @@ impl Em<'_> {
                     }
                     Op::AddRun { obj, vals, site } => {
                         self.emit_add_run(*obj, vals, *site, lt, lf);
+                        explicit_both = true;
+                    }
+                    &Op::HasProp {
+                        key,
+                        obj,
+                        ip,
+                        inlined,
+                        plan,
+                    } => {
+                        let fs = f.insts[c as usize].fs;
+                        self.emit_has_prop(key, obj, ip, inlined, plan, fs, None, Some((lt, lf)));
                         explicit_both = true;
                     }
                     _ => unreachable!("only a compare fuses"),

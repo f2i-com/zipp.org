@@ -8434,9 +8434,10 @@ pub(crate) mod meter;
 mod opt;
 pub(crate) use opt::{
     admits as opt_admits, opt_builtin_const_prop_enabled, opt_closure_inline_enabled,
-    opt_d3_mut_tail_enabled, opt_keyed_harvest_enabled, opt_str_from_char_enabled,
-    plan_callee_ids as opt_plan_callee_ids, plan_nested_sites as opt_plan_nested_sites,
-    KeyedGetPlan, OptCallee, OptCallees,
+    opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled, opt_keyed_harvest_enabled,
+    opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,
+    plan_nested_sites as opt_plan_nested_sites, HasPropPlan, HasPropWay, KeyedGetPlan, OptCallee,
+    OptCallees,
 };
 mod plan;
 mod plan_region;

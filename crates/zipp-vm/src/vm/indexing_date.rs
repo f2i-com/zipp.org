@@ -996,6 +996,170 @@ impl<'p> Vm<'p> {
         out
     }
 
+    /// Snapshot inline shape/class IC plans for constant-string `HasProp` sites
+    /// (`'tagName' in node`) in `func_id`, harvested from `Vm::keyed_slot_memo`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn build_has_prop_plan(
+        &self,
+        func_id: u32,
+        const_strs: &rustc_hash::FxHashMap<u32, u64>,
+    ) -> rustc_hash::FxHashMap<usize, crate::codegen::HasPropPlan> {
+        use crate::codegen::{HasPropPlan, HasPropWay};
+        let mut out = rustc_hash::FxHashMap::default();
+        if !crate::codegen::opt_has_prop_inline_enabled()
+            || self.keyed_slot_memo.is_empty()
+            || const_strs.is_empty()
+        {
+            return out;
+        }
+        let code = &self.func(func_id as usize).code;
+        let mut targets: Vec<(usize, u64, String)> = Vec::new();
+        for (ip, instr) in code.iter().enumerate() {
+            let Instr::HasProp {
+                key, brand: false, ..
+            } = *instr
+            else {
+                continue;
+            };
+            let const_idx = code[..ip].iter().rev().take(16).find_map(|prev| match *prev {
+                Instr::LoadConst { dst, idx } if dst == key => Some(Some(idx)),
+                _ if crate::codegen::writes_reg(prev) == Some(key) => Some(None),
+                _ => None,
+            });
+            let Some(Some(idx)) = const_idx else {
+                continue;
+            };
+            let Some(&kbits) = const_strs.get(&idx) else {
+                continue;
+            };
+            let kval = Value::from_bits(kbits);
+            if !kval.is_heap() {
+                continue;
+            }
+            let HeapObj::Str(js) = self.heap.get(kval.heap_index()) else {
+                continue;
+            };
+            let kb = js.as_bytes();
+            if !js.is_wellformed() || kb.starts_with(b"@@") || matches!(kb.first(), Some(b'#')) {
+                continue;
+            }
+            targets.push((ip, kbits, js.as_str_wf().to_owned()));
+        }
+        if targets.is_empty() {
+            return out;
+        }
+        const MAX_WAYS: usize = 8;
+        let mut per_target: Vec<Vec<HasPropWay>> = vec![Vec::new(); targets.len()];
+        let heap_len = self.heap.len() as u32;
+        let obj_proto = self.obj_proto;
+        let obj_proto_ok = obj_proto != 0 && !self.proto_of.has(obj_proto);
+        let obj_proto_ver = if obj_proto_ok {
+            self.heap.version_of(obj_proto)
+        } else {
+            0
+        };
+        let empty_ok = crate::vm::empty_shape_absent_enabled();
+        for e in &self.keyed_slot_memo {
+            if e.owner == u32::MAX
+                || e.owner == crate::shape::DICT
+                || e.by_object
+                || e.key >= heap_len
+                || self.heap.version_of(e.key) != e.kver
+            {
+                continue;
+            }
+            let HeapObj::Str(ejs) = self.heap.get(e.key) else {
+                continue;
+            };
+            if !ejs.is_wellformed() {
+                continue;
+            }
+            let ekey = ejs.as_str_wf();
+            if !targets.iter().any(|(_, _, s)| s == ekey) {
+                continue;
+            }
+            let way = if (e.flags & KSM_PURE_SHAPE != 0) && (e.flags & KSM_ABSENT_MASK == 0) {
+                if e.slot < (i32::MAX as u32 / 8) {
+                    Some(HasPropWay::Own {
+                        shape: e.owner,
+                        slot: e.slot,
+                    })
+                } else {
+                    None
+                }
+            } else if (e.flags & KSM_PURE_SHAPE != 0) && (e.flags & KSM_ABSENT_DEFAULT_PROTO != 0) {
+                if obj_proto_ok
+                    && obj_proto_ver == e.slot
+                    && (e.owner != crate::shape::EMPTY || empty_ok)
+                {
+                    Some(HasPropWay::PlainAbsentDefault {
+                        shape: e.owner,
+                        obj_proto_ver: e.slot,
+                    })
+                } else {
+                    None
+                }
+            } else if e.flags & KSM_CLASS_MASK != 0 {
+                let cidx = e.fid & 0x7FFF_FFFF;
+                if e.fid >= crate::heap::FID_MIRROR_CLASS
+                    && e.fid != crate::heap::FID_MIRROR_NONE
+                    && cidx < (i32::MAX as u32 / 4)
+                    && self.class_proto_epoch == e.over
+                    && self.heap.chain_epoch == e.epoch
+                    && self.heap.version_of(cidx) == e.slot
+                {
+                    Some(HasPropWay::Class {
+                        shape: e.owner,
+                        fid: e.fid,
+                        cidx_ver: e.slot,
+                        proto_epoch: e.over,
+                        chain_epoch: e.epoch,
+                        present: (e.flags & KSM_CLASS_PRESENT) != 0,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(way) = way else {
+                continue;
+            };
+            let way_key = |w: HasPropWay| -> (u32, u32) {
+                match w {
+                    HasPropWay::Own { shape, .. } => (shape, 0),
+                    HasPropWay::PlainAbsentDefault { shape, .. } => {
+                        (shape, crate::heap::FID_MIRROR_NONE)
+                    }
+                    HasPropWay::Class { shape, fid, .. } => (shape, fid),
+                }
+            };
+            let nk = way_key(way);
+            for (ti, (_, _, s)) in targets.iter().enumerate() {
+                if s == ekey && per_target[ti].len() < MAX_WAYS {
+                    let dup = per_target[ti].iter().any(|&w| {
+                        let wk = way_key(w);
+                        wk == nk || (wk.0 == nk.0 && (wk.1 == 0 || nk.1 == 0))
+                    });
+                    if !dup {
+                        per_target[ti].push(way);
+                    }
+                }
+            }
+        }
+        for ((ip, kbits, _), mut ways) in targets.into_iter().zip(per_target) {
+            if !ways.is_empty() {
+                ways.sort_by_key(|w| match *w {
+                    HasPropWay::Own { shape, .. } => (0u8, shape, 0u32),
+                    HasPropWay::Class { shape, fid, .. } => (1u8, shape, fid),
+                    HasPropWay::PlainAbsentDefault { shape, .. } => (2u8, shape, 0u32),
+                });
+                out.insert(ip, HasPropPlan { key_bits: kbits, ways });
+            }
+        }
+        out
+    }
+
     /// Record that the flat string key `kidx` is provably absent on plain
     /// object `oidx` (and on `%Object.prototype%` when using the default
     /// prototype), so repeated missing lookups (e.g. `visitor[node.type]`)
