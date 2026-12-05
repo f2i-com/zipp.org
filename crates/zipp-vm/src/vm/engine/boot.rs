@@ -808,6 +808,8 @@ impl<'p> Vm<'p> {
             arr_proto: 0,
             arr_proto_len: 0,
             array_ctor: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            object_ctor: 0,
             global_fn_intrinsics: [0; crate::bytecode::GlobalFn::COUNT],
             regexp_method_intrinsics: [0; crate::bytecode::RegExpMethod::COUNT],
             regexp_protocol_intrinsics: [0;

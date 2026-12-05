@@ -64,6 +64,9 @@ pub(crate) struct OptCallee<'a> {
     /// Monomorphic `Call` / `CallWithThis` / `CallMethod` sites inside this callee
     /// for depth-2 inlining (`ip -> Site`).
     pub(crate) sites: FxHashMap<usize, build::Site>,
+    /// Plain `Upvals::Vals` `MakeClosure` / `MakeArrow` plans inside this callee
+    /// for closure-factory inlining (`ip -> PlainClosurePlan`).
+    pub(crate) plain_closures: FxHashMap<usize, super::PlainClosurePlan>,
 }
 
 /// What the VM supplies for Tier O's inlining, from the caches.
@@ -367,8 +370,30 @@ env_off_switch! {
 
 env_off_switch! {
     /// `ZIPP_NO_OPT_D3_UNDO_STORE=1`: disable D3 reverse-order rollback of up to
-    /// 2 non-heap `StoreSlot`/`SetPropShape` pre-deopt writes (same-binary A/B).
+    /// 4 non-heap `StoreSlot`/`SetPropShape` pre-deopt writes (same-binary A/B).
     fn opt_d3_undo_store_enabled() = "ZIPP_NO_OPT_D3_UNDO_STORE"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_BUILTIN_CONST_PROP=1`: disable `GuardConstObj` static
+    /// constant-prop folding on main-realm `Array`, `Object`, and `Number`
+    /// constructors (`Array.isArray`, `Object.keys`, `Number.POSITIVE_INFINITY`,
+    /// etc.) (same-binary A/B).
+    fn opt_builtin_const_prop_enabled() = "ZIPP_NO_OPT_BUILTIN_CONST_PROP"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_MAKE_CELL=1`: disable D3 admission of `Op::MakeCell`,
+    /// local `Op::CellSet`, and `Upvals::Inline` cell `Op::MakeClosure`
+    /// (same-binary A/B).
+    fn opt_d3_make_cell_enabled() = "ZIPP_NO_OPT_D3_MAKE_CELL"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_CLOSURE_INLINE=1`: disable inlining plain `Upvals::Vals`
+    /// `MakeClosure`/`MakeArrow` inside inlined closure-factory callees
+    /// (same-binary A/B).
+    fn opt_closure_inline_enabled() = "ZIPP_NO_OPT_CLOSURE_INLINE"
 }
 
 env_off_switch! {

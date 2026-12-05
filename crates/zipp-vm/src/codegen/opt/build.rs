@@ -932,11 +932,13 @@ pub(crate) enum Op {
         ip: u32,
     },
     /// `MakeClosure` / `MakeArrow`: inline `ReadyClosures` pop when
-    /// `Func::plain_closures` has a plan for `ip`, else `jit_make_closure`.
+    /// `Func::plain_closure_plan(ip, inlined_plan)` has a plan, else
+    /// `jit_make_closure` (top-level only).
     MakeClosure {
         dst: u16,
         ip: u32,
         captures: Vec<(u16, V)>,
+        inlined_plan: Option<u32>,
     },
     /// `ThisCheck`: inline zero-FFI check when `this_tdz` and `super_this` are
     /// both empty, else `jit_this_check_ic`.
@@ -1973,6 +1975,9 @@ pub(crate) struct Func {
     pub(crate) inlined_callees: Vec<u32>,
     /// Statically proven plain closure plans (`ReadyClosures`), keyed by `ip`.
     pub(crate) plain_closures: FxHashMap<u32, super::super::PlainClosurePlan>,
+    /// Remapped plain `Upvals::Vals` closure plans created inside inlined callees,
+    /// indexed by `Op::MakeClosure::inlined_plan`.
+    pub(crate) inlined_closures: Vec<super::super::PlainClosurePlan>,
     /// Statically proven plain function plans (`ReadyFuncs`), keyed by `ip`.
     pub(crate) plain_makefunc: FxHashMap<u32, u32>,
     /// Function header metadata for D3 direct register-call emission and inline upvals.
@@ -2000,6 +2005,19 @@ pub(crate) struct Func {
     /// match in `vm.exec_spans`, and a frame state naming one writes the
     /// Array it stands for (`store_state_reg`).
     pub(crate) span_vals: rustc_hash::FxHashSet<V>,
+}
+
+impl Func {
+    pub(crate) fn plain_closure_plan(
+        &self,
+        ip: u32,
+        inlined_plan: Option<u32>,
+    ) -> Option<&super::super::PlainClosurePlan> {
+        match inlined_plan {
+            Some(idx) => self.inlined_closures.get(idx as usize),
+            None => self.plain_closures.get(&ip),
+        }
+    }
 }
 
 /// The typed-array records a body keeps, as Tier C's `ta_cache_regs`.
@@ -2062,6 +2080,8 @@ struct Admit<'a> {
     /// Whether boot `String.fromCodePoint`/`fromCharCode` intrinsic bits are
     /// available for inline `Op::StringFromChar` lowering.
     has_str_from_char: bool,
+    /// Plain `Upvals::Vals` closure plans for an inlined callee (`None` at top level).
+    plain_closures: Option<&'a FxHashMap<usize, super::super::PlainClosurePlan>>,
 }
 
 fn collect_cell_regs(p: &FuncProto) -> Vec<u16> {
@@ -2157,8 +2177,55 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         Instr::MarkCellConst { reg } if top => (vec![reg], None),
         Instr::MakeFunc { dst, .. } if top => (vec![], Some(dst)),
         Instr::MakeClosure { dst, .. } if top => (a.cell_regs.to_vec(), Some(dst)),
+        Instr::MakeClosure { dst, .. } if !top && super::opt_closure_inline_enabled() => {
+            let plan = a.plain_closures.and_then(|m| m.get(&ip))?;
+            if !(plan.is_vals
+                && plan.this_reg.is_none()
+                && plan.upvalues.len() <= crate::heap::INLINE_VAL_UPVALS_CAP
+                && crate::heap::ready_objects_enabled()
+                && crate::heap::closure_layout().is_some())
+            {
+                return None;
+            }
+            let mut u = Vec::with_capacity(plan.upvalues.len());
+            for src in &plan.upvalues {
+                match *src {
+                    crate::bytecode::UpvalSource::ParentLocalVal(r) => u.push(r),
+                    crate::bytecode::UpvalSource::ParentUpvalVal(idx)
+                        if a.callee_has_obj
+                            && a.p.upvalues_are_vals()
+                            && (idx as usize) < a.p.upvalues.len() => {}
+                    _ => return None,
+                }
+            }
+            (u, Some(dst))
+        }
         Instr::MakeArrow { dst, this_reg, .. } if top => {
             let mut u = a.cell_regs.to_vec();
+            u.push(this_reg);
+            (u, Some(dst))
+        }
+        Instr::MakeArrow { dst, this_reg, .. } if !top && super::opt_closure_inline_enabled() => {
+            let plan = a.plain_closures.and_then(|m| m.get(&ip))?;
+            if !(plan.is_vals
+                && plan.this_reg == Some(this_reg)
+                && plan.upvalues.len() <= crate::heap::INLINE_VAL_UPVALS_CAP
+                && crate::heap::ready_objects_enabled()
+                && crate::heap::closure_layout().is_some())
+            {
+                return None;
+            }
+            let mut u = Vec::with_capacity(plan.upvalues.len() + 1);
+            for src in &plan.upvalues {
+                match *src {
+                    crate::bytecode::UpvalSource::ParentLocalVal(r) => u.push(r),
+                    crate::bytecode::UpvalSource::ParentUpvalVal(idx)
+                        if a.callee_has_obj
+                            && a.p.upvalues_are_vals()
+                            && (idx as usize) < a.p.upvalues.len() => {}
+                    _ => return None,
+                }
+            }
             u.push(this_reg);
             (u, Some(dst))
         }
@@ -2253,7 +2320,22 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             callee,
             arg_base,
             argc,
-        } if top => (args(callee, arg_base, argc), None),
+        } if top
+            || (super::opt_closure_inline_enabled()
+                && a.callee_sites
+                    .is_some_and(|s| matches!(s.get(&(ip + 1)), Some(Site::Call { .. })))
+                && matches!(
+                    a.p.code.get(ip + 1),
+                    Some(Instr::Call {
+                        callee: c2,
+                        arg_base: ab2,
+                        argc: n2,
+                        ..
+                    }) if *c2 == callee && *ab2 == arg_base && *n2 == argc
+                )) =>
+        {
+            (args(callee, arg_base, argc), None)
+        }
         Instr::StaticFn {
             dst,
             op: crate::bytecode::StaticFn::StringFromCodePoint
@@ -2769,7 +2851,9 @@ fn inlinable_ops(
     }
     let c = callee.proto;
     let reads = math_reads_known(&c.code, math);
-    let allow_nested = depth == 0 && !callee.sites.is_empty();
+    let allow_nested = (depth == 0
+        || (depth == 1 && c.code.len() <= 16 && super::opt_closure_inline_enabled()))
+        && !callee.sites.is_empty();
     let admit = Admit {
         p: c,
         plan: &callee.prop_shape,
@@ -2784,6 +2868,7 @@ fn inlinable_ops(
         cell_regs: &[],
         has_bool_fn,
         has_str_from_char,
+        plain_closures: Some(&callee.plain_closures),
     };
     let n = c.code.len();
     if n == 0
@@ -2995,6 +3080,7 @@ fn partial_inline_cold(
         cell_regs: &[],
         has_bool_fn,
         has_str_from_char,
+        plain_closures: Some(&callee.plain_closures),
     };
     // The blocks, as `inline_cfg` cuts them.
     let mut leader = vec![false; n];
@@ -3171,6 +3257,7 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
         cell_regs: &[],
         has_bool_fn: true,
         has_str_from_char: true,
+        plain_closures: Some(&callee.plain_closures),
     };
     c.code
         .iter()
@@ -3233,7 +3320,9 @@ fn inline_cfg_ret_rep(
                 | Instr::CallWithThis { arg_base, argc, .. }
                 | Instr::CallMethod { arg_base, argc, .. } = *i
                 {
-                    if depth == 0 {
+                    if depth == 0
+                        || (depth == 1 && c.code.len() <= 16 && super::opt_closure_inline_enabled())
+                    {
                         if let Some(sub) = callee
                             .sites
                             .get(&ip)
@@ -3786,6 +3875,7 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
         cell_regs: &cell_regs,
         has_bool_fn: false,
         has_str_from_char: false,
+        plain_closures: None,
     };
     let nregs = p.reg_count as usize;
     p.code.iter().enumerate().all(|(ip, i)| {
@@ -3841,6 +3931,7 @@ fn build_with(
         cell_regs: &cell_regs,
         has_bool_fn,
         has_str_from_char,
+        plain_closures: None,
     };
     let mut ud = Vec::with_capacity(n);
     for (ip, i) in code.iter().enumerate() {
@@ -4702,6 +4793,7 @@ fn build_with(
         inlined_ta: FxHashMap::default(),
         const_globals: inputs.const_globals,
         const_global_fids: inputs.const_global_fids,
+        inlined_closures: Vec::new(),
     };
     // Identify shaped GetProp/SetProp sites that share `(obj, shape)` with at
     // least one other shaped access in the same basic block before a call/reshape
@@ -5191,6 +5283,7 @@ fn build_with(
         readonly_param,
         inlined_callees: b.inlined_callees,
         plain_closures,
+        inlined_closures: b.inlined_closures,
         plain_makefunc,
         param_count: p.param_count,
         upval_count: p.upvalues.len() as u16,
@@ -6231,7 +6324,7 @@ fn translate(
             argc,
         } => {
             let s = fs.id(b, defs);
-            let nested = if inline.is_none() && !f.is_top && f.inline_depth == 1 {
+            let nested = if inline.is_none() && !f.is_top && f.callee_sites.is_some() {
                 f.callee_sites.and_then(|m| m.get(&ip)).and_then(|&site| match site {
                     Site::Call { fid } => f.callees.get(&fid).map(|ci| (ci, fid)),
                     _ => None,
@@ -6328,7 +6421,7 @@ fn translate(
             argc,
         } => {
             let s = fs.id(b, defs);
-            let nested_method = if inline.is_none() && !f.is_top && f.inline_depth == 1 {
+            let nested_method = if inline.is_none() && !f.is_top && f.callee_sites.is_some() {
                 f.callee_sites.and_then(|m| m.get(&ip)).and_then(|&site| {
                     let fid = site.single_fid()?;
                     matches!(site, Site::Method { .. } | Site::ClassMethod { .. })
@@ -6547,7 +6640,7 @@ fn translate(
             ..
         } => {
             let s = fs.id(b, defs);
-            let nested = if inline.is_none() && !f.is_top && f.inline_depth == 1 {
+            let nested = if inline.is_none() && !f.is_top && f.callee_sites.is_some() {
                 f.callee_sites.and_then(|m| m.get(&ip)).and_then(|&site| match site {
                     Site::Call { fid } => f.callees.get(&fid).map(|ci| (ci, fid)),
                     _ => None,
@@ -7043,8 +7136,10 @@ fn translate(
             );
         }
         Instr::TailCall { .. } => {
-            let s = fs.id(b, defs);
-            b.push_out(Op::TailCallGuard { ip: ip as u32 }, Rep::Void, Some(s));
+            if f.is_top {
+                let s = fs.id(b, defs);
+                b.push_out(Op::TailCallGuard { ip: ip as u32 }, Rep::Void, Some(s));
+            }
         }
         Instr::CheckCoercible { src } => {
             let x = b.tagged(defs[src as usize]);
@@ -7097,28 +7192,82 @@ fn translate(
         }
         Instr::MakeClosure { dst, .. } | Instr::MakeArrow { dst, .. } => {
             let s = fs.id(b, defs);
-            let mut captures = Vec::new();
-            if let Some(plan) = f.plain_closures.and_then(|m| m.get(&ip)) {
-                for src in &plan.upvalues {
-                    if let crate::bytecode::UpvalSource::ParentLocal(r)
-                    | crate::bytecode::UpvalSource::ParentLocalVal(r) = *src
-                    {
-                        captures.push((r, defs[r as usize]));
+            if f.is_top {
+                let mut captures = Vec::new();
+                if let Some(plan) = f.plain_closures.and_then(|m| m.get(&ip)) {
+                    for src in &plan.upvalues {
+                        if let crate::bytecode::UpvalSource::ParentLocal(r)
+                        | crate::bytecode::UpvalSource::ParentLocalVal(r) = *src
+                        {
+                            captures.push((r, defs[r as usize]));
+                        }
+                    }
+                    if let Some(tr) = plan.this_reg {
+                        captures.push((tr, defs[tr as usize]));
                     }
                 }
-                if let Some(tr) = plan.this_reg {
-                    captures.push((tr, defs[tr as usize]));
+                defs[dst as usize] = b.push_out(
+                    Op::MakeClosure {
+                        dst,
+                        ip: ip as u32,
+                        captures,
+                        inlined_plan: None,
+                    },
+                    Rep::Tagged,
+                    Some(s),
+                );
+            } else {
+                let plan = f.plain_closures.and_then(|m| m.get(&ip))?;
+                let mut captures = Vec::with_capacity(plan.upvalues.len() + usize::from(plan.this_reg.is_some()));
+                let mut remapped_upvals = Vec::with_capacity(plan.upvalues.len());
+                for (k, src) in plan.upvalues.iter().enumerate() {
+                    let cap_v = match *src {
+                        crate::bytecode::UpvalSource::ParentLocalVal(r) => b.tagged(defs[r as usize]),
+                        crate::bytecode::UpvalSource::ParentUpvalVal(u) => {
+                            let cv = f.callee_v?;
+                            b.push_out(
+                                Op::CalleeUpvalGet {
+                                    callee: cv,
+                                    idx: u,
+                                    n_upvals: f.p.upvalues.len() as u16,
+                                    is_vals: true,
+                                },
+                                Rep::Tagged,
+                                Some(s),
+                            )
+                        }
+                        _ => return None,
+                    };
+                    captures.push((k as u16, cap_v));
+                    remapped_upvals.push(crate::bytecode::UpvalSource::ParentLocalVal(k as u16));
                 }
+                let remapped_this = if let Some(tr) = plan.this_reg {
+                    let slot = plan.upvalues.len() as u16;
+                    let tv = b.tagged(defs[tr as usize]);
+                    captures.push((slot, tv));
+                    Some(slot)
+                } else {
+                    None
+                };
+                let plan_idx = b.inlined_closures.len() as u32;
+                b.inlined_closures.push(crate::codegen::PlainClosurePlan {
+                    child: plan.child,
+                    this_reg: remapped_this,
+                    parent_upval_count: 0,
+                    is_vals: true,
+                    upvalues: remapped_upvals,
+                });
+                defs[dst as usize] = b.push_out(
+                    Op::MakeClosure {
+                        dst: 0,
+                        ip: 0,
+                        captures,
+                        inlined_plan: Some(plan_idx),
+                    },
+                    Rep::Tagged,
+                    Some(s),
+                );
             }
-            defs[dst as usize] = b.push_out(
-                Op::MakeClosure {
-                    dst,
-                    ip: ip as u32,
-                    captures,
-                },
-                Rep::Tagged,
-                Some(s),
-            );
         }
         Instr::CellGet { dst, cell } => {
             let c = b.tagged(defs[cell as usize]);
@@ -7963,6 +8112,8 @@ struct Builder<'a> {
     const_globals: &'a FxHashMap<u32, u64>,
     /// Verified `func_id`s for folded `const_globals` holding user functions/closures.
     const_global_fids: &'a FxHashMap<u64, u32>,
+    /// Remapped plain closure plans created inside inlined callees.
+    inlined_closures: Vec<super::super::PlainClosurePlan>,
 }
 
 impl Builder<'_> {
@@ -8626,13 +8777,15 @@ impl Builder<'_> {
             const_key_texts: None,
             keyed_lits: None,
             slow_global_loads: None,
-            callee_sites: (depth == 1).then_some(&callee_info.sites),
+            callee_sites: (depth == 1
+                || (depth == 2 && c.code.len() <= 16 && super::opt_closure_inline_enabled()))
+                .then_some(&callee_info.sites),
             callee_v,
             prop_key_ids: &callee_info.prop_key_ids,
             callees,
             inline_depth: depth,
             arith_fb: None,
-            plain_closures: None,
+            plain_closures: Some(&callee_info.plain_closures),
             multi_prop: &[],
             heap: &heap,
             cross_plan: None,
@@ -8784,13 +8937,15 @@ impl Builder<'_> {
             const_key_texts: None,
             keyed_lits: None,
             slow_global_loads: None,
-            callee_sites: (depth == 1).then_some(&callee_info.sites),
+            callee_sites: (depth == 1
+                || (depth == 2 && c.code.len() <= 16 && super::opt_closure_inline_enabled()))
+                .then_some(&callee_info.sites),
             callee_v,
             prop_key_ids: &callee_info.prop_key_ids,
             callees,
             inline_depth: depth,
             arith_fb: None,
-            plain_closures: None,
+            plain_closures: Some(&callee_info.plain_closures),
             multi_prop: &[],
             heap: &heap,
             cross_plan: None,

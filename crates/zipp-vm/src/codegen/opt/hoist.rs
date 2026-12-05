@@ -4458,9 +4458,11 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
                 match op {
                     Op::GuardFid { v: cv, fid } => {
                         let proven = match f.insts[cv as usize].op {
-                            Op::MakeClosure { ip, .. } => {
-                                f.plain_closures.get(&ip).is_some_and(|p| p.child == fid)
-                            }
+                            Op::MakeClosure {
+                                ip, inlined_plan, ..
+                            } => f
+                                .plain_closure_plan(ip, inlined_plan)
+                                .is_some_and(|p| p.child == fid),
                             Op::MakeFunc { ip } => f.plain_makefunc.get(&ip) == Some(&fid),
                             _ => false,
                         };
@@ -4470,10 +4472,14 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
                         }
                     }
                     Op::CalleeUpvalGet { callee, idx, .. } => {
-                        if let Op::MakeClosure { ip: mc_ip, ref captures, .. } =
-                            f.insts[callee as usize].op
+                        if let Op::MakeClosure {
+                            ip: mc_ip,
+                            ref captures,
+                            inlined_plan,
+                            ..
+                        } = f.insts[callee as usize].op
                         {
-                            if let Some(plan) = f.plain_closures.get(&mc_ip) {
+                            if let Some(plan) = f.plain_closure_plan(mc_ip, inlined_plan) {
                                 match plan.upvalues.get(idx as usize).copied() {
                                     Some(crate::bytecode::UpvalSource::ParentLocal(pr)) => {
                                         if let Some(&(_, cell_v)) =
@@ -4507,10 +4513,14 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
                         }
                     }
                     Op::CalleeUpvalSet { callee, idx, val, .. } => {
-                        if let Op::MakeClosure { ip: mc_ip, ref captures, .. } =
-                            f.insts[callee as usize].op
+                        if let Op::MakeClosure {
+                            ip: mc_ip,
+                            ref captures,
+                            inlined_plan,
+                            ..
+                        } = f.insts[callee as usize].op
                         {
-                            if let Some(plan) = f.plain_closures.get(&mc_ip) {
+                            if let Some(plan) = f.plain_closure_plan(mc_ip, inlined_plan) {
                                 if let Some(crate::bytecode::UpvalSource::ParentLocal(pr)) =
                                     plan.upvalues.get(idx as usize).copied()
                                 {
@@ -4532,10 +4542,14 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
                         }
                     }
                     Op::CalleeThis { callee } => {
-                        if let Op::MakeClosure { ip: mc_ip, ref captures, .. } =
-                            f.insts[callee as usize].op
+                        if let Op::MakeClosure {
+                            ip: mc_ip,
+                            ref captures,
+                            inlined_plan,
+                            ..
+                        } = f.insts[callee as usize].op
                         {
-                            if let Some(plan) = f.plain_closures.get(&mc_ip) {
+                            if let Some(plan) = f.plain_closure_plan(mc_ip, inlined_plan) {
                                 if let Some(tr) = plan.this_reg {
                                     if let Some(&(_, this_v)) =
                                         captures.iter().find(|&&(r, _)| r == tr)
@@ -4651,6 +4665,7 @@ fn scalarize_local_closures_and_cells(f: &mut Func) -> Option<EntryVirts> {
                 Op::MakeClosure {
                     ip: mc_ip,
                     ref captures,
+                    inlined_plan: None,
                     ..
                 } => {
                     let Some(plan) = f.plain_closures.get(&mc_ip) else {

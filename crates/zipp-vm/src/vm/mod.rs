@@ -3997,6 +3997,9 @@ pub struct Vm<'p> {
     /// ArraySpeciesCreate to take the fast dense path when the resolved species is
     /// just `%Array%` itself.
     array_ctor: u32,
+    /// The `Object` constructor (the `%Object%` intrinsic). 0 until setup.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    object_ctor: u32,
     /// Exact main-realm identities for the guarded `GlobalFn` bytecode, indexed
     /// by `GlobalFn::index()`. A fixed table keeps the hot guard hash-free.
     global_fn_intrinsics: [u32; crate::bytecode::GlobalFn::COUNT],

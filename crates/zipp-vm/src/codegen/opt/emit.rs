@@ -8830,6 +8830,46 @@ impl Em<'_> {
                 fn_name,
                 ip,
             } => {
+                if let Some(d3_deopt) = self.d3_deopt_transient.or(self.d3_deopt) {
+                    use crate::vm::host_api::{
+                        JIT_CELL_MIRROR_RAW_OFFSET, JIT_READY_CELLS_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+                    };
+                    const CELL_MASK: i8 =
+                        (crate::heap::JIT_SLOW_GC_REQUESTED | crate::heap::JIT_SLOW_GC_STRESS) as i8;
+                    dynasm!(self.ops
+                        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], CELL_MASK
+                        ; jnz => d3_deopt
+                        ; mov r10, [rdi + JIT_READY_CELLS_OFFSET as i32]
+                        ; cmp r10, [rdi + JIT_READY_CELLS_OFFSET as i32 + 8]
+                        ; je => d3_deopt
+                    );
+                    if tdz {
+                        dynasm!(self.ops ; mov r11, QWORD Value::UNINITIALIZED.bits() as i64);
+                    } else if let Some(iv) = init {
+                        if self.rep(iv) == Rep::F64 {
+                            let xv = self.xmm(iv, X1);
+                            self.box_f64(xv, R11);
+                        } else {
+                            self.emit_d3_load_arg_non_f64(Some(iv), R11);
+                        }
+                    } else {
+                        dynasm!(self.ops ; mov r11, QWORD Value::UNDEFINED.bits() as i64);
+                    }
+                    dynasm!(self.ops
+                        ; mov rax, [rdi + JIT_READY_CELLS_OFFSET as i32]
+                        ; lea rcx, [rax + 4]
+                        ; mov [rdi + JIT_READY_CELLS_OFFSET as i32], rcx
+                        ; mov eax, DWORD [rax]
+                        ; mov rcx, [rdi + JIT_CELL_MIRROR_RAW_OFFSET as i32]
+                        ; mov [rcx + rax * 8], r11
+                        ; mov r11, QWORD Value::heap(0).bits() as i64
+                        ; or rax, r11
+                    );
+                    let (d, st) = self.dst_gpr(v);
+                    dynasm!(self.ops ; mov Rq(d), rax);
+                    self.done_gpr(d, st);
+                    return;
+                }
                 let s = i.fs.expect("MakeCell has a frame state");
                 let ready = if !fn_name {
                     if let Some(iv) = init {
@@ -8869,8 +8909,22 @@ impl Em<'_> {
                 self.done_gpr(d, st);
                 self.invalidate_window_reg(reg);
             }
-            Op::MakeClosure { dst, ip, captures } => {
-                if let Some(d3_deopt) = self.d3_deopt_transient.or(self.d3_deopt) {
+            Op::MakeClosure {
+                dst,
+                ip,
+                captures,
+                inlined_plan,
+            } => {
+                let fast_miss = if let Some(d3_deopt) = self.d3_deopt_transient.or(self.d3_deopt) {
+                    Some(d3_deopt)
+                } else if inlined_plan.is_some() {
+                    let s = i.fs.expect("inlined MakeClosure has a frame state");
+                    let call_ip = f.states[s as usize].ip;
+                    Some(self.add_plain_bail(s, call_ip))
+                } else {
+                    None
+                };
+                if let Some(miss) = fast_miss {
                     use crate::bytecode::UpvalSource;
                     use crate::heap::UPVAL_MIRROR_PACKED_BIT;
                     use crate::vm::host_api::{
@@ -8879,11 +8933,10 @@ impl Em<'_> {
                         JIT_THIS_MIRROR_RAW_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET,
                     };
                     let plan = f
-                        .plain_closures
-                        .get(&ip)
-                        .expect("d3_make_closure_ok verified plan");
+                        .plain_closure_plan(ip, inlined_plan)
+                        .expect("fast MakeClosure verified plan");
                     let cl = crate::heap::closure_layout()
-                        .expect("d3_make_closure_ok verified layout");
+                        .expect("fast MakeClosure verified layout");
                     // Pure prefix: verify rare-state flags and ready slot availability
                     // before popping `ready_closures.next`.
                     const CLOSURE_MASK: i8 = (crate::heap::JIT_SLOW_GC_REQUESTED
@@ -8892,38 +8945,89 @@ impl Em<'_> {
                         | crate::heap::JIT_SLOW_EVAL_SCOPE) as i8;
                     dynasm!(self.ops
                         ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], CLOSURE_MASK
-                        ; jnz => d3_deopt
+                        ; jnz => miss
                         ; mov r10, [rdi + JIT_READY_CLOSURES_OFFSET as i32]
                         ; cmp r10, [rdi + JIT_READY_CLOSURES_OFFSET as i32 + 8]
-                        ; je => d3_deopt
+                        ; je => miss
                     );
-                    // Stage all 1..=5 capture values (and arrow `this_reg`) into
-                    // `OUT_AREA` (`[rsp + 0..48]`) using only `rax`/`rcx`/`r11`
-                    // so live allocator registers (`r8`, `r9`, callee-saved) stay intact.
+                    // Stage captures (up to 5x8B vals or 10x4B cell indices = 40B)
+                    // plus optional arrow `this_reg` (8B at +40) into `OUT_AREA`
+                    // (`[rsp + 0..48]`) using only scratch regs (`rax`/`rcx`/`r10`/`r11`).
                     let this_stage_off = (crate::heap::INLINE_VAL_UPVALS_CAP * 8) as i32;
-                    for (k, src) in plan.upvalues.iter().enumerate() {
-                        let off = (k * 8) as i32;
-                        match *src {
-                            UpvalSource::ParentLocalVal(reg) => {
-                                let cv = captures
-                                    .iter()
-                                    .find_map(|&(r, v)| (r == reg).then_some(v))
-                                    .expect("ParentLocalVal present in captures");
-                                if self.rep(cv) == Rep::F64 {
-                                    let xv = self.xmm(cv, X1);
-                                    self.box_f64(xv, R11);
-                                } else {
-                                    self.emit_d3_load_arg_non_f64(Some(cv), R11);
+                    let n = plan.upvalues.len();
+                    if plan.is_vals {
+                        for (k, src) in plan.upvalues.iter().enumerate() {
+                            let off = (k * 8) as i32;
+                            match *src {
+                                UpvalSource::ParentLocalVal(reg) => {
+                                    let cv = captures
+                                        .iter()
+                                        .find_map(|&(r, v)| (r == reg).then_some(v))
+                                        .expect("ParentLocalVal present in captures");
+                                    if self.rep(cv) == Rep::F64 {
+                                        let xv = self.xmm(cv, X1);
+                                        self.box_f64(xv, R11);
+                                    } else {
+                                        self.emit_d3_load_arg_non_f64(Some(cv), R11);
+                                    }
+                                    dynasm!(self.ops ; mov [rsp + off], r11);
                                 }
-                                dynasm!(self.ops ; mov [rsp + off], r11);
+                                UpvalSource::ParentUpvalVal(u) => {
+                                    self.emit_d3_load_upval_val(u, R11);
+                                    dynasm!(self.ops ; mov [rsp + off], r11);
+                                }
+                                UpvalSource::ParentLocal(_) | UpvalSource::ParentUpval(_) => {
+                                    unreachable!("Upvals::Vals plan only allows value sources")
+                                }
                             }
-                            UpvalSource::ParentUpvalVal(u) => {
-                                self.emit_d3_load_upval_val(u, R11);
-                                dynasm!(self.ops ; mov [rsp + off], r11);
+                        }
+                    } else {
+                        let heap_tag_hi16 = (Value::heap(0).bits() >> 48) as i32;
+                        for (k, src) in plan.upvalues.iter().enumerate() {
+                            let off = (k * 4) as i32;
+                            match *src {
+                                UpvalSource::ParentLocal(reg) => {
+                                    let cv = captures
+                                        .iter()
+                                        .find_map(|&(r, v)| (r == reg).then_some(v))
+                                        .expect("ParentLocal present in captures");
+                                    if self.rep(cv) == Rep::F64 {
+                                        let xv = self.xmm(cv, X1);
+                                        self.box_f64(xv, R11);
+                                    } else {
+                                        self.emit_d3_load_arg_non_f64(Some(cv), R11);
+                                    }
+                                    dynasm!(self.ops
+                                        ; mov rax, r11
+                                        ; shr rax, 48
+                                        ; cmp eax, heap_tag_hi16
+                                        ; jne => miss
+                                        ; mov DWORD [rsp + off], r11d
+                                    );
+                                }
+                                UpvalSource::ParentUpval(u) => {
+                                    super::super::emit_misc::emit_load_upval_cell(
+                                        &mut self.ops,
+                                        3, /* rbx */
+                                        plan.parent_upval_count as usize,
+                                        u,
+                                        R11,
+                                    );
+                                    dynasm!(self.ops ; mov DWORD [rsp + off], r11d);
+                                }
+                                UpvalSource::ParentLocalVal(_) | UpvalSource::ParentUpvalVal(_) => {
+                                    unreachable!("Upvals::Inline plan only allows cell sources")
+                                }
                             }
-                            UpvalSource::ParentLocal(_) | UpvalSource::ParentUpval(_) => {
-                                unreachable!("d3 MakeClosure only admits Upvals::Vals plans")
-                            }
+                        }
+                        if n == 3 {
+                            dynasm!(self.ops
+                                ; mov eax, DWORD [rsp + 0]
+                                ; or eax, DWORD [rsp + 4]
+                                ; or eax, DWORD [rsp + 8]
+                                ; test eax, 0xFFF0_0000u32 as i32
+                                ; jnz => miss
+                            );
                         }
                     }
                     if let Some(tr) = plan.this_reg {
@@ -8939,8 +9043,7 @@ impl Em<'_> {
                         }
                         dynasm!(self.ops ; mov [rsp + this_stage_off], r11);
                     }
-                    // Pop ready slot and initialize `HeapObj::Closure` (`Upvals::Vals`) + mirrors.
-                    let n = plan.upvalues.len();
+                    // Pop ready slot and initialize `HeapObj::Closure` + mirrors.
                     dynasm!(self.ops
                         ; mov rax, [rdi + JIT_READY_CLOSURES_OFFSET as i32]
                         ; lea rcx, [rax + 4]
@@ -8950,16 +9053,32 @@ impl Em<'_> {
                         ; shl rdx, 6
                         ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
                         ; mov DWORD [rdx + cl.func_off], plan.child as i32
-                        ; mov BYTE [rdx + cl.upvals_tag_off], cl.vals_tag as i8
-                        ; mov BYTE [rdx + cl.vals_len_off], n as i8
                     );
-                    for k in 0..n {
-                        let off = (k * 8) as i32;
-                        let val_off = cl.vals_off + off;
+                    if plan.is_vals {
                         dynasm!(self.ops
-                            ; mov r11, [rsp + off]
-                            ; mov [rdx + val_off], r11
+                            ; mov BYTE [rdx + cl.upvals_tag_off], cl.vals_tag as i8
+                            ; mov BYTE [rdx + cl.vals_len_off], n as i8
                         );
+                        for k in 0..n {
+                            let off = (k * 8) as i32;
+                            let val_off = cl.vals_off + off;
+                            dynasm!(self.ops
+                                ; mov r11, [rsp + off]
+                                ; mov [rdx + val_off], r11
+                            );
+                        }
+                    } else {
+                        dynasm!(self.ops
+                            ; mov BYTE [rdx + cl.inline_len_off], n as i8
+                        );
+                        for k in 0..n {
+                            let off = (k * 4) as i32;
+                            let slot_off = cl.inline_slots_off + off;
+                            dynasm!(self.ops
+                                ; mov r11d, DWORD [rsp + off]
+                                ; mov DWORD [rdx + slot_off], r11d
+                            );
+                        }
                     }
                     if plan.this_reg.is_some() {
                         dynasm!(self.ops
@@ -8974,10 +9093,70 @@ impl Em<'_> {
                         ; mov r10, rax
                         ; shl r10, 4
                         ; mov DWORD [rcx + r10 + JIT_HOT_FID_OFF as i32], plan.child as i32
-                        ; mov r11, QWORD UPVAL_MIRROR_PACKED_BIT as i64
-                        ; or r11, rax
-                        ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                        ; mov [rcx + rax * 8], r11
+                    );
+                    if plan.is_vals {
+                        dynasm!(self.ops
+                            ; mov r11, QWORD UPVAL_MIRROR_PACKED_BIT as i64
+                            ; or r11, rax
+                            ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                            ; mov [rcx + rax * 8], r11
+                        );
+                    } else {
+                        match n {
+                            0 => {
+                                dynasm!(self.ops
+                                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                    ; mov QWORD [rcx + rax * 8], 0
+                                );
+                            }
+                            1 => {
+                                dynasm!(self.ops
+                                    ; mov r11d, DWORD [rsp + 0]
+                                    ; mov r10, QWORD UPVAL_MIRROR_PACKED_BIT as i64
+                                    ; or r11, r10
+                                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                    ; mov [rcx + rax * 8], r11
+                                );
+                            }
+                            2 => {
+                                dynasm!(self.ops
+                                    ; mov r11d, DWORD [rsp + 4]
+                                    ; shl r11, 32
+                                    ; mov r10d, DWORD [rsp + 0]
+                                    ; or r11, r10
+                                    ; mov r10, QWORD UPVAL_MIRROR_PACKED_BIT as i64
+                                    ; or r11, r10
+                                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                    ; mov [rcx + rax * 8], r11
+                                );
+                            }
+                            3 => {
+                                dynasm!(self.ops
+                                    ; mov r11d, DWORD [rsp + 0]
+                                    ; mov r10d, DWORD [rsp + 4]
+                                    ; shl r10, 20
+                                    ; or r11, r10
+                                    ; mov r10d, DWORD [rsp + 8]
+                                    ; shl r10, 40
+                                    ; or r11, r10
+                                    ; mov r10, QWORD crate::heap::UPVAL_MIRROR_PACKED3_BIT as i64
+                                    ; or r11, r10
+                                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                    ; mov [rcx + rax * 8], r11
+                                );
+                            }
+                            4..=crate::heap::INLINE_UPVALS_CAP => {
+                                dynasm!(self.ops
+                                    ; mov r11, QWORD crate::heap::UPVAL_MIRROR_INLINE_IDX_BIT as i64
+                                    ; or r11, rax
+                                    ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                    ; mov [rcx + rax * 8], r11
+                                );
+                            }
+                            _ => unreachable!("Upvals::Inline MakeClosure exceeds INLINE_UPVALS_CAP"),
+                        }
+                    }
+                    dynasm!(self.ops
                         ; mov r11, QWORD Value::heap(0).bits() as i64
                         ; or rax, r11
                     );
@@ -15151,7 +15330,22 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
             lane: CallLane::Prop { .. },
             ..
         } => true,
-        Op::MakeClosure { ip, .. } => d3_make_closure_ok(f, *ip),
+        Op::MakeCell { fn_name, .. } => {
+            super::opt_d3_make_cell_enabled()
+                && !*fn_name
+                && crate::heap::ready_objects_enabled()
+        }
+        Op::CellSet {
+            cell,
+            checked: false,
+            ..
+        } => {
+            super::opt_d3_make_cell_enabled()
+                && matches!(f.insts[*cell as usize].op, Op::MakeCell { .. })
+        }
+        Op::MakeClosure {
+            ip, inlined_plan, ..
+        } => d3_make_closure_ok(f, *ip, *inlined_plan),
         Op::MakeFunc { ip } => d3_make_func_ok(f, *ip),
         Op::Literal {
             plan_ptr,
@@ -15241,12 +15435,21 @@ fn d3_new_object_ok(hint: u16) -> bool {
     }
 }
 
-fn d3_make_closure_ok(f: &Func, ip: u32) -> bool {
-    f.plain_closures.get(&ip).is_some_and(|p| {
-        p.is_vals
-            && p.upvalues.len() <= crate::heap::INLINE_VAL_UPVALS_CAP
-            && crate::heap::ready_objects_enabled()
+fn d3_make_closure_ok(f: &Func, ip: u32, inlined_plan: Option<u32>) -> bool {
+    f.plain_closure_plan(ip, inlined_plan).is_some_and(|p| {
+        crate::heap::ready_objects_enabled()
             && crate::heap::closure_layout().is_some()
+            && if p.is_vals {
+                p.upvalues.len() <= crate::heap::INLINE_VAL_UPVALS_CAP
+            } else {
+                super::opt_d3_make_cell_enabled()
+                    && p.upvalues.len()
+                        <= if crate::heap::inline_upvals_wide_enabled() {
+                            crate::heap::INLINE_UPVALS_CAP
+                        } else {
+                            3
+                        }
+            }
     })
 }
 
@@ -16078,6 +16281,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::SetPropPoly { .. }
             | Op::StoreSlotOrSlow { .. }
             | Op::SetIndex { .. }
+            | Op::CellSet { .. }
             | Op::MakeClosure { .. }
             | Op::Literal { .. }
             | Op::NewArrayLit { .. }
@@ -16568,7 +16772,11 @@ pub(crate) fn emit(
             && d3_live_any(&|op| {
                 !matches!(
                     op,
-                    Op::MakeClosure { .. } | Op::Literal { .. } | Op::NewArrayLit { .. } | Op::AddT(..)
+                    Op::MakeClosure { .. }
+                        | Op::CellSet { .. }
+                        | Op::Literal { .. }
+                        | Op::NewArrayLit { .. }
+                        | Op::AddT(..)
                 ) && d3_op_makes_call(f, op)
             });
         let d3_use_taint = d3_has_js_calls || d3_has_non_alloc_call;
@@ -16584,10 +16792,16 @@ pub(crate) fn emit(
         };
         let d3_needs_upvals = d3_live_any(&|op| match op {
             Op::UpvalGet(_) | Op::UpvalSet(..) => true,
-            Op::MakeClosure { ip, .. } => f.plain_closures.get(ip).is_some_and(|p| {
-                p.upvalues
-                    .iter()
-                    .any(|s| matches!(s, crate::bytecode::UpvalSource::ParentUpvalVal(_)))
+            Op::MakeClosure {
+                ip, inlined_plan, ..
+            } => f.plain_closure_plan(*ip, *inlined_plan).is_some_and(|p| {
+                p.upvalues.iter().any(|s| {
+                    matches!(
+                        s,
+                        crate::bytecode::UpvalSource::ParentUpvalVal(_)
+                            | crate::bytecode::UpvalSource::ParentUpval(_)
+                    )
+                })
             }),
             _ => false,
         });

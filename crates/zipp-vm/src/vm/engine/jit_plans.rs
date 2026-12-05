@@ -2182,6 +2182,23 @@ impl<'p> Vm<'p> {
         } else {
             0
         };
+        let (array_ctor_watch, object_ctor_watch, number_ctor_watch) =
+            if crate::codegen::opt_builtin_const_prop_enabled() && self.realm_global_objs.is_empty()
+            {
+                (
+                    self.array_ctor,
+                    self.object_ctor,
+                    self.global_fn_intrinsics[crate::bytecode::GlobalFn::Number.index()],
+                )
+            } else {
+                (0, 0, 0)
+            };
+        let is_builtin_ctor_watch = |oidx: u32| -> bool {
+            oidx != 0
+                && (oidx == array_ctor_watch
+                    || oidx == object_ctor_watch
+                    || oidx == number_ctor_watch)
+        };
         let can_watch_more = self.const_watched_objs.len() < MAX_CONST_WATCHED;
         let watched_idx = |v: Value| -> Option<u32> {
             if !v.is_heap() {
@@ -2200,7 +2217,8 @@ impl<'p> Vm<'p> {
             let HeapObj::Object(m) = self.heap.get(oidx) else {
                 return None;
             };
-            if oidx == string_ctor_watch && string_ctor_watch != 0 {
+            if (oidx == string_ctor_watch && string_ctor_watch != 0) || is_builtin_ctor_watch(oidx)
+            {
                 return (!m.class_proto).then_some(oidx);
             }
             if m.is_ctor || m.class_proto {
@@ -2281,6 +2299,17 @@ impl<'p> Vm<'p> {
                                                 )
                                             )
                                         {
+                                            pending.push((ip, oidx, pv.bits()));
+                                        }
+                                    } else if is_builtin_ctor_watch(oidx) {
+                                        let ok = (!pv.is_uninitialized() && !pv.is_heap())
+                                            || (pv.is_heap()
+                                                && pv.heap_index() < self.gc_floor
+                                                && matches!(
+                                                    self.heap.get(pv.heap_index()),
+                                                    HeapObj::Native(_)
+                                                ));
+                                        if ok {
                                             pending.push((ip, oidx, pv.bits()));
                                         }
                                     } else if !pv.is_uninitialized() && !pv.is_heap() {

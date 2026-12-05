@@ -724,6 +724,10 @@ impl<'p> Vm<'p> {
             ],
             Some(obj_proto),
         );
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        {
+            self.object_ctor = object_ctor;
+        }
         let array_ctor = self.setup_build(
             &[
                 ("isArray", ARR_IS_ARRAY),

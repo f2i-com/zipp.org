@@ -6696,6 +6696,7 @@ impl<'p> Vm<'p> {
                     let c_keyed_get = self.build_keyed_get_plan(fid);
                     let mut c_poly = rustc_hash::FxHashMap::default();
                     let mut has_call = false;
+                    let mut has_closure = false;
                     for (cip, cinstr) in callee.code.iter().enumerate() {
                         match cinstr {
                             Instr::GetProp { .. } => {
@@ -6712,10 +6713,26 @@ impl<'p> Vm<'p> {
                             Instr::Call { .. }
                             | Instr::CallWithThis { .. }
                             | Instr::CallMethod { .. } => has_call = true,
+                            Instr::MakeClosure { .. } | Instr::MakeArrow { .. } => {
+                                has_closure = true;
+                            }
                             _ => {}
                         }
                     }
-                    let c_sites = if depth == 0 && has_call {
+                    let c_plain_closures = if has_closure && crate::codegen::opt_closure_inline_enabled() {
+                        let mut plan = self.build_callable_make_plan(fid).plain_closures;
+                        plan.retain(|_, p| {
+                            p.is_vals && p.upvalues.len() <= crate::heap::INLINE_VAL_UPVALS_CAP
+                        });
+                        plan
+                    } else {
+                        rustc_hash::FxHashMap::default()
+                    };
+                    let allow_nested_sites = depth == 0
+                        || (depth == 1
+                            && callee.code.len() <= 16
+                            && crate::codegen::opt_closure_inline_enabled());
+                    let c_sites = if allow_nested_sites && has_call {
                         let (c_cross, _, _) = self.build_cross_call_plan(fid, None, false);
                         let c_class_read = self.build_class_read_plan(fid);
                         let (sites, sub_fids) = crate::codegen::opt_plan_nested_sites(
@@ -6727,7 +6744,7 @@ impl<'p> Vm<'p> {
                         );
                         for sub_fid in sub_fids {
                             if !opt_callees.bodies.contains_key(&sub_fid) {
-                                queue.push((sub_fid, 1));
+                                queue.push((sub_fid, depth + 1));
                             }
                         }
                         sites
@@ -6746,6 +6763,7 @@ impl<'p> Vm<'p> {
                             prop_key_ids: c_prop_key_ids,
                             keyed_get: c_keyed_get,
                             sites: c_sites,
+                            plain_closures: c_plain_closures,
                         },
                     );
                 }
