@@ -9742,6 +9742,45 @@ pub(crate) extern "win64" fn jit_span_code_unit_pair(
 ///
 /// # Safety
 /// `vm` is a valid `*mut Vm`.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_d3_str_concat(
+    vm: *mut core::ffi::c_void,
+    a_bits: u64,
+    b_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    let a = Value::from_bits(a_bits);
+    let b = Value::from_bits(b_bits);
+    if !a.is_heap() || !b.is_heap() {
+        return SELF_CALL_DEOPT;
+    }
+    // SAFETY: caller passes the active VM pointer and holds no conflicting borrow.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if vm.heap.gc_requested() || vm.gc_stress {
+        return SELF_CALL_DEOPT;
+    }
+    let li = a.heap_index();
+    let ri = b.heap_index();
+    if let Some(idx) = vm.heap.try_concat_flat_wellformed(
+        li,
+        ri,
+        crate::vm::SMALL_CONCAT_FLAT_UNITS,
+        crate::vm::MAX_STRING_UNITS,
+    ) {
+        return Value::heap(idx).bits();
+    }
+    if vm.heap.is_str_like(li) && vm.heap.is_str_like(ri) {
+        if let (Some(llen), Some(rlen)) = (vm.heap.str_units(li), vm.heap.str_units(ri)) {
+            if let Some(total) = llen.checked_add(rlen).filter(|&n| n <= crate::vm::MAX_STRING_UNITS) {
+                if total > crate::vm::SMALL_CONCAT_FLAT_UNITS {
+                    return Value::heap(vm.heap.alloc_cons(li, ri, total)).bits();
+                }
+            }
+        }
+    }
+    SELF_CALL_DEOPT
+}
+
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_concat(
     vm: *mut core::ffi::c_void,
@@ -9767,7 +9806,7 @@ pub(crate) extern "win64" fn jit_concat(
         if let Some(idx) = vm.heap.try_concat_flat_wellformed(
             a.heap_index(),
             b.heap_index(),
-            crate::vm::coerce::SMALL_CONCAT_FLAT_UNITS,
+            crate::vm::SMALL_CONCAT_FLAT_UNITS,
             crate::vm::MAX_STRING_UNITS,
         ) {
             return Value::heap(idx).bits();

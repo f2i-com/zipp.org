@@ -2282,6 +2282,10 @@ pub struct HeapHelperAddrs {
     pub boolean_fn_bits: u64,
     /// Value bits of the boot `Number` global function (0 = unavailable).
     pub number_fn_bits: u64,
+    /// Value bits of boot `String.fromCodePoint` and `String.fromCharCode`
+    /// (`HeapObj::Native`, pinned below `gc_floor`; 0 = unavailable/mutated).
+    pub str_from_code_point_bits: u64,
+    pub str_from_char_code_bits: u64,
     /// Boot bits of Map/Set/WeakMap/WeakSet methods (0 = unavailable),
     /// and the helpers a captured callee of one of them calls directly
     /// (`jit_coll_lookup_direct`, `jit_coll_mutate_direct`; see
@@ -2512,6 +2516,8 @@ impl HeapHelperAddrs {
             kind_proto_slot_ptrs: self.kind_proto_slot_ptrs,
             boolean_fn_bits: self.boolean_fn_bits,
             number_fn_bits: self.number_fn_bits,
+            str_from_code_point_bits: self.str_from_code_point_bits,
+            str_from_char_code_bits: self.str_from_char_code_bits,
             coll_boot_bits: self.coll_boot_bits,
             coll_lookup_direct: self.coll_lookup_direct,
             coll_mutate_direct: self.coll_mutate_direct,
@@ -8427,7 +8433,8 @@ mod kernels;
 pub(crate) mod meter;
 mod opt;
 pub(crate) use opt::{
-    admits as opt_admits, opt_keyed_harvest_enabled, plan_callee_ids as opt_plan_callee_ids,
+    admits as opt_admits, opt_d3_mut_tail_enabled, opt_keyed_harvest_enabled,
+    opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,
     plan_nested_sites as opt_plan_nested_sites, KeyedGetPlan, OptCallee, OptCallees,
 };
 mod plan;

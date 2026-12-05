@@ -4399,6 +4399,7 @@ fn op_allows_virt_fs(op: &Op) -> bool {
             | Op::IsArray { inlined: true, .. }
             | Op::HasProp { inlined: true, .. }
             | Op::StrCase { inlined: true, .. }
+            | Op::StringFromChar { inlined: true, .. }
     )
 }
 

@@ -4184,6 +4184,52 @@ impl<'p> Vm<'p> {
                 0 => 0,
                 idx => Value::heap(idx).bits(),
             },
+            str_from_code_point_bits: {
+                let s_ctor = self.global_fn_intrinsics[crate::bytecode::GlobalFn::String.index()];
+                if s_ctor != 0 {
+                    match self.heap.get(s_ctor) {
+                        HeapObj::Object(m) => m
+                            .pos("fromCodePoint")
+                            .filter(|&slot| !m.is_accessor_at(slot))
+                            .map(|slot| m.val_at(slot))
+                            .filter(|v| {
+                                v.is_heap()
+                                    && v.heap_index() < self.gc_floor
+                                    && matches!(
+                                        self.heap.get(v.heap_index()),
+                                        HeapObj::Native(crate::vm::native::STR_FROM_CODE_POINT)
+                                    )
+                            })
+                            .map_or(0, |v| v.bits()),
+                        _ => 0,
+                    }
+                } else {
+                    0
+                }
+            },
+            str_from_char_code_bits: {
+                let s_ctor = self.global_fn_intrinsics[crate::bytecode::GlobalFn::String.index()];
+                if s_ctor != 0 {
+                    match self.heap.get(s_ctor) {
+                        HeapObj::Object(m) => m
+                            .pos("fromCharCode")
+                            .filter(|&slot| !m.is_accessor_at(slot))
+                            .map(|slot| m.val_at(slot))
+                            .filter(|v| {
+                                v.is_heap()
+                                    && v.heap_index() < self.gc_floor
+                                    && matches!(
+                                        self.heap.get(v.heap_index()),
+                                        HeapObj::Native(crate::vm::native::STR_FROM_CHAR_CODE)
+                                    )
+                            })
+                            .map_or(0, |v| v.bits()),
+                        _ => 0,
+                    }
+                } else {
+                    0
+                }
+            },
             get_prop_slow: jit_get_prop_slow as *const () as usize,
             set_prop_slow: jit_set_prop_slow as *const () as usize,
             get_prop_acc: crate::vm::helpers_misc::jit_get_prop_acc as *const () as usize,

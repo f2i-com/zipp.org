@@ -1004,6 +1004,17 @@ pub(crate) enum Op {
     /// Unary `+src` (`ToNumber`): inline Number pass-through, else pure
     /// `jit_to_num_slow` (declining objects/Symbol/BigInt to plain bail).
     ToNum { src: V, ip: u32 },
+    /// Single-arg `String.fromCodePoint(arg)` (`is_code_point: true`) or
+    /// `String.fromCharCode(arg)`: inline zero-FFI ASCII fast path (`0..=127`
+    /// -> pre-interned `Value::heap(cp)`), else cold `jit_static_fn_ic` (or
+    /// deopt when `inlined` / D3).
+    StringFromChar {
+        is_code_point: bool,
+        callee: V,
+        arg: V,
+        ip: u32,
+        inlined: bool,
+    },
     /// Zero-alloc `m[k].length` from `Vm::exec_spans` (`Rep::I32` or `Rep::Tagged`).
     RegExpSpanLen { exec_v: V, k: u8 },
     /// Zero-alloc `m.length` (`ngroups + 1`) from `Vm::exec_spans` (`Rep::I32` or `Rep::Tagged`).
@@ -1132,6 +1143,7 @@ impl Op {
                 | Op::RegExpLitProbe { .. }
                 | Op::RegExpMethod { .. }
                 | Op::ToNum { .. }
+                | Op::StringFromChar { inlined: false, .. }
                 | Op::RegExpSpanNum { .. }
                 | Op::RegExpSpanStr { .. }
                 | Op::RegExpSpanGroupLen { .. }
@@ -1199,6 +1211,7 @@ impl Op {
                 | Op::ForInKeys { .. }
                 | Op::ForInLive { .. }
                 | Op::RegExpMethod { .. }
+                | Op::StringFromChar { inlined: false, .. }
                 | Op::RegExpLitTest { .. }
                 | Op::IterToArray { .. }
                 | Op::GetPriv { .. }
@@ -1247,6 +1260,7 @@ impl Op {
                 | Op::RegExpLitProbe { .. }
                 | Op::RegExpMethod { .. }
                 | Op::ToNum { .. }
+                | Op::StringFromChar { inlined: false, .. }
                 | Op::RegExpSpanNum { .. }
                 | Op::RegExpSpanStr { .. }
                 | Op::RegExpSpanGroupLen { .. }
@@ -1466,6 +1480,7 @@ impl Op {
             | Op::ForInLive { obj: a, key: b }
             | Op::GetIndex { obj: a, key: b, .. }
             | Op::SetPriv { obj: a, val: b, .. }
+            | Op::StringFromChar { callee: a, arg: b, .. }
             | Op::AddF(a, b)
             | Op::SubF(a, b)
             | Op::AddI(a, b, _)
@@ -1714,6 +1729,7 @@ impl Op {
             | Op::ForInLive { obj: a, key: b }
             | Op::GetIndex { obj: a, key: b, .. }
             | Op::SetPriv { obj: a, val: b, .. }
+            | Op::StringFromChar { callee: a, arg: b, .. }
             | Op::AddF(a, b)
             | Op::SubF(a, b)
             | Op::AddI(a, b, _)
@@ -1957,6 +1973,7 @@ pub(crate) struct Func {
     pub(crate) is_strict: bool,
     pub(crate) lexical_this: bool,
     pub(crate) d3_proto_ok: bool,
+    pub(crate) d3_mut_callees: rustc_hash::FxHashSet<u32>,
     pub(crate) route_epoch: u32,
     /// Whole-function-entry lazy handler plan (`proto_mem::lazy_tries_opt`).
     pub(crate) lazy_plan: super::super::proto_mem::LazyPlan,
@@ -2033,6 +2050,9 @@ struct Admit<'a> {
     /// inline `Op::GuardBits` + truthy lowering (enables inlining callees that
     /// call `Boolean(x)`).
     has_bool_fn: bool,
+    /// Whether boot `String.fromCodePoint`/`fromCharCode` intrinsic bits are
+    /// available for inline `Op::StringFromChar` lowering.
+    has_str_from_char: bool,
 }
 
 fn collect_cell_regs(p: &FuncProto) -> Vec<u16> {
@@ -2225,6 +2245,19 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
             arg_base,
             argc,
         } if top => (args(callee, arg_base, argc), None),
+        Instr::StaticFn {
+            dst,
+            op: crate::bytecode::StaticFn::StringFromCodePoint
+                | crate::bytecode::StaticFn::StringFromCharCode,
+            callee,
+            this_v,
+            arg_base,
+            argc: 1,
+        } if top || a.has_str_from_char => {
+            let mut u = args(callee, arg_base, 1);
+            u.push(this_v);
+            (u, Some(dst))
+        }
         Instr::StaticFn {
             dst,
             callee,
@@ -2717,6 +2750,7 @@ fn inlinable_ops(
     callee_has_obj: bool,
     math: Option<&MathIntrinsicGuard>,
     has_bool_fn: bool,
+    has_str_from_char: bool,
     callees: &FxHashMap<u32, super::OptCallee>,
     depth: u8,
     stack: &mut Vec<u32>,
@@ -2740,6 +2774,7 @@ fn inlinable_ops(
         math_reads: &reads,
         cell_regs: &[],
         has_bool_fn,
+        has_str_from_char,
     };
     let n = c.code.len();
     if n == 0
@@ -2838,6 +2873,7 @@ fn inlinable_ops(
                         true,
                         math,
                         has_bool_fn,
+                        has_str_from_char,
                         callees,
                         depth + 1,
                         stack,
@@ -2913,6 +2949,7 @@ fn partial_inline_cold(
     method: bool,
     math: Option<&MathIntrinsicGuard>,
     has_bool_fn: bool,
+    has_str_from_char: bool,
     callees: &FxHashMap<u32, super::OptCallee>,
     stack: &mut Vec<u32>,
 ) -> Option<(usize, Vec<bool>)> {
@@ -2948,6 +2985,7 @@ fn partial_inline_cold(
         math_reads: &reads,
         cell_regs: &[],
         has_bool_fn,
+        has_str_from_char,
     };
     // The blocks, as `inline_cfg` cuts them.
     let mut leader = vec![false; n];
@@ -3009,7 +3047,18 @@ fn partial_inline_cold(
                 let nested = callee.sites.get(&ip).and_then(|sub_site| {
                     let sub_fid = sub_site.single_fid()?;
                     let sub_callee = callees.get(&sub_fid)?;
-                    inlinable_ops(sub_callee, sub_fid, sub_site.method(), true, math, has_bool_fn, callees, 1, stack)
+                    inlinable_ops(
+                        sub_callee,
+                        sub_fid,
+                        sub_site.method(),
+                        true,
+                        math,
+                        has_bool_fn,
+                        has_str_from_char,
+                        callees,
+                        1,
+                        stack,
+                    )
                 });
                 match nested {
                     Some(k) => ops[b] += k,
@@ -3112,6 +3161,7 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
         math_reads: &reads,
         cell_regs: &[],
         has_bool_fn: true,
+        has_str_from_char: true,
     };
     c.code
         .iter()
@@ -3726,6 +3776,7 @@ pub(crate) fn admits(p: &FuncProto, const_strs: &FxHashMap<u32, u64>, math: Opti
         math_reads: &reads,
         cell_regs: &cell_regs,
         has_bool_fn: false,
+        has_str_from_char: false,
     };
     let nregs = p.reg_count as usize;
     p.code.iter().enumerate().all(|(ip, i)| {
@@ -3764,6 +3815,9 @@ fn build_with(
     let top_reads = math_reads_known(code, math);
     let cell_regs = collect_cell_regs(p);
     let has_bool_fn = inputs.heap.boolean_fn_bits != 0;
+    let has_str_from_char = super::opt_str_from_char_enabled()
+        && inputs.heap.str_from_code_point_bits != 0
+        && inputs.heap.str_from_char_code_bits != 0;
     let admit = Admit {
         p,
         plan: inputs.prop_shape,
@@ -3777,6 +3831,7 @@ fn build_with(
         math_reads: &top_reads,
         cell_regs: &cell_regs,
         has_bool_fn,
+        has_str_from_char,
     };
     let mut ud = Vec::with_capacity(n);
     for (ip, i) in code.iter().enumerate() {
@@ -3828,7 +3883,7 @@ fn build_with(
                 let Some(callee) = inputs.callees.get(&fid) else {
                     continue;
                 };
-                if let Some(cost) = inlinable_ops(callee, fid, false, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                if let Some(cost) = inlinable_ops(callee, fid, false, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack) {
                     if inline_budget + cost <= MAX_INLINE_BUDGET {
                         inline_budget += cost;
                         if deopted_fid {
@@ -3841,7 +3896,7 @@ fn build_with(
                     }
                 } else if let (Some(used), false) = (partial, deopted_fid) {
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, false, math, has_bool_fn, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, false, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -3868,7 +3923,7 @@ fn build_with(
                         continue;
                     };
                     if let Some(cost) =
-                        inlinable_ops(callee, fid, false, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack)
+                        inlinable_ops(callee, fid, false, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -3887,7 +3942,7 @@ fn build_with(
                 let Some(callee) = inputs.callees.get(&fid) else {
                     continue;
                 };
-                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack) {
                     if inline_budget + cost <= MAX_INLINE_BUDGET {
                         inline_budget += cost;
                         inline_at.insert(ip, InlinePlan::Single(callee, site));
@@ -3908,7 +3963,7 @@ fn build_with(
                 let Some(callee) = inputs.callees.get(&fid) else {
                     continue;
                 };
-                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack) {
                     if inline_budget + cost <= MAX_INLINE_BUDGET {
                         inline_budget += cost;
                         if deopted_fid {
@@ -3929,7 +3984,7 @@ fn build_with(
                     }
                 } else if let Some(used) = partial {
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, true, math, has_bool_fn, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, true, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -3960,7 +4015,7 @@ fn build_with(
                 let Some(lane) = inputs.poly_methods.get(&ip) else {
                     continue;
                 };
-                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack) {
                     if inline_budget + cost <= MAX_INLINE_BUDGET {
                         inline_budget += cost;
                         inline_at.insert(
@@ -3977,7 +4032,7 @@ fn build_with(
                     }
                 } else if let Some(used) = partial {
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, true, math, has_bool_fn, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, true, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -4012,7 +4067,7 @@ fn build_with(
                 let Some(callee) = inputs.callees.get(&fid) else {
                     continue;
                 };
-                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack) {
                     if inline_budget + cost <= MAX_INLINE_BUDGET {
                         inline_budget += cost;
                         if deopted_fid {
@@ -4043,7 +4098,7 @@ fn build_with(
                 let Some(lane) = inputs.poly_getters.get(&ip) else {
                     continue;
                 };
-                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, inputs.callees, 0, &mut inline_stack) {
+                if let Some(cost) = inlinable_ops(callee, fid, true, true, math, has_bool_fn, has_str_from_char, inputs.callees, 0, &mut inline_stack) {
                     if inline_budget + cost <= MAX_INLINE_BUDGET {
                         inline_budget += cost;
                         inline_at.insert(
@@ -5134,6 +5189,7 @@ fn build_with(
         is_strict: p.is_strict,
         lexical_this: p.lexical_this,
         d3_proto_ok,
+        d3_mut_callees: rustc_hash::FxHashSet::default(),
         route_epoch: 0,
         lazy_plan,
         lazy_ff,
@@ -7254,6 +7310,36 @@ fn translate(
                     )
                 }
             };
+        }
+        Instr::StaticFn {
+            dst,
+            op: op @ (crate::bytecode::StaticFn::StringFromCodePoint
+                | crate::bytecode::StaticFn::StringFromCharCode),
+            callee,
+            arg_base,
+            argc: 1,
+            ..
+        } if super::opt_str_from_char_enabled()
+            && if op == crate::bytecode::StaticFn::StringFromCodePoint {
+                f.heap.str_from_code_point_bits != 0
+            } else {
+                f.heap.str_from_char_code_bits != 0
+            } =>
+        {
+            let s = fs.id(b, defs);
+            let cv = b.tagged(defs[callee as usize]);
+            let av = defs[arg_base as usize];
+            defs[dst as usize] = b.push_out(
+                Op::StringFromChar {
+                    is_code_point: op == crate::bytecode::StaticFn::StringFromCodePoint,
+                    callee: cv,
+                    arg: av,
+                    ip: ip as u32,
+                    inlined: !f.is_top,
+                },
+                Rep::Tagged,
+                Some(s),
+            );
         }
         Instr::StaticFn { dst, .. } => {
             let s = fs.id(b, defs);

@@ -6816,6 +6816,45 @@ impl<'p> Vm<'p> {
         if self.jit.opt_compiles_now(func_id) && crate::codegen::const_key_literal_enabled() {
             self.plan_const_key_literals(func_id, const_strs, &mut opt_callees);
         }
+        if self.jit.opt_compiles_now(func_id) && crate::codegen::opt_d3_mut_tail_enabled() {
+            let func_count = self.main_func_count.saturating_add(self.eval_funcs.len());
+            let mut check_fid = |fid: u32| {
+                if opt_callees.mut_callees.contains(&fid) {
+                    return;
+                }
+                if self.jit.d3_table.get(fid as usize).is_some_and(|&e| (e & 1) != 0) {
+                    opt_callees.mut_callees.insert(fid);
+                    return;
+                }
+                if (fid as usize) < func_count {
+                    let has_mut = self.func(fid as usize).code.iter().any(|ins| {
+                        matches!(
+                            ins,
+                            Instr::SetProp { .. }
+                                | Instr::SetIndex { .. }
+                                | Instr::UpvalSet { .. }
+                        )
+                    });
+                    if has_mut {
+                        opt_callees.mut_callees.insert(fid);
+                    }
+                }
+            };
+            for lane in class_read.values() {
+                check_fid(lane.fid);
+            }
+            for lane in opt_callees.poly_methods.values() {
+                check_fid(lane.fid);
+            }
+            for site in cross_plan.values() {
+                if let Some(m) = site.cross3m {
+                    check_fid(m.fid);
+                }
+                for arm in site.cross3.iter() {
+                    check_fid(arm.fid);
+                }
+            }
+        }
         opt_callees
     }
 

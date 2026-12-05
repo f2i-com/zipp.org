@@ -1945,6 +1945,10 @@ pub(crate) struct HeapHelpers {
     pub(crate) boolean_fn_bits: u64,
     /// See `HeapHelperAddrs::number_fn_bits`.
     pub(crate) number_fn_bits: u64,
+    /// See `HeapHelperAddrs::str_from_code_point_bits`.
+    pub(crate) str_from_code_point_bits: u64,
+    /// See `HeapHelperAddrs::str_from_char_code_bits`.
+    pub(crate) str_from_char_code_bits: u64,
     /// See `HeapHelperAddrs::coll_boot_bits`.
     pub(crate) coll_boot_bits: [u64; 14],
     pub(crate) coll_lookup_direct: usize,

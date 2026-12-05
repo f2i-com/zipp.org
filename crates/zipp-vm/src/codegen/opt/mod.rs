@@ -128,6 +128,11 @@ pub(crate) struct OptCallees<'a> {
     /// The `const_globals` that are symbols (`Value bits`): the keys a
     /// fused run of appends may name (`Op::AddRun`).
     pub(crate) const_syms: rustc_hash::FxHashSet<u64>,
+    /// Referenced callee `func_id`s that are either already compiled as
+    /// `D3Kind::CommitTailMut` (`d3_table[fid] & 1 != 0`) or contain a mutating
+    /// bytecode op (`SetProp`/`SetIndex`/`UpvalSet`), so pure callers invoking
+    /// them at commit-tail positions promote to `D3Kind::CommitTailMut`.
+    pub(crate) mut_callees: rustc_hash::FxHashSet<u32>,
 }
 
 /// The call sites with one or more plain user-function callees: a `CallMethod`
@@ -385,6 +390,30 @@ env_off_switch! {
     /// 1-arg captured `Array.prototype.push(x)` (`CallLane::Plain` with
     /// `CapturedLane::Direct`) (same-binary A/B).
     fn opt_d3_captured_push_enabled() = "ZIPP_NO_D3_CAPTURED_PUSH"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_STR_FROM_CHAR=1`: disable Tier O inline `Op::StringFromChar`
+    /// ASCII fast path and `String.fromCodePoint`/`fromCharCode` const-prop
+    /// folding (same-binary A/B).
+    fn opt_str_from_char_on() = "ZIPP_NO_OPT_STR_FROM_CHAR"
+}
+
+#[inline]
+pub(crate) fn opt_str_from_char_enabled() -> bool {
+    opt_str_from_char_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_D3_MUT_TAIL=1`: disable D3 string+string `AddT`, partial
+    /// `CommitTailMut` D3 bodies, `CommitTailMut` D3 call chaining, and
+    /// non-tainting switch-arm D3 method misses (same-binary A/B).
+    fn opt_d3_mut_tail_on() = "ZIPP_NO_D3_MUT_TAIL"
+}
+
+#[inline]
+pub(crate) fn opt_d3_mut_tail_enabled() -> bool {
+    opt_d3_mut_tail_on()
 }
 
 env_off_switch! {
@@ -710,6 +739,7 @@ pub(crate) fn compile(
     func.body_gen = env.body_gen;
     func.route_epoch = env.route_epoch;
     func.heap = Some(env.heap);
+    func.d3_mut_callees = callees.mut_callees.clone();
     func.cross = cross_plan
         .iter()
         .filter(|(_, s)| !s.cross3.is_empty() || s.cross3m.is_some() || s.proto_read.is_some() || s.class_method)

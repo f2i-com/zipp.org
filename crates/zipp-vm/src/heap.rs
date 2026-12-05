@@ -3363,6 +3363,20 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_SMALL_CONS_CONCAT=1`: keep flat-copy string concatenation up to
+    /// `SMALL_CONCAT_FLAT_UNITS` (256) instead of switching 1-2 unit
+    /// char-accumulator `str + ch` past `STR_INLINE_CAP` (23) and existing
+    /// `Cons` operands to zero-malloc `Cons` with zero-alloc empty-side
+    /// handling (same-binary A/B).
+    fn small_cons_concat_on() = "ZIPP_NO_SMALL_CONS_CONCAT"
+}
+
+#[inline]
+pub(crate) fn small_cons_concat_enabled() -> bool {
+    small_cons_concat_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_READY_BATCH_FAST=1`: disable batched prefetched ready-pool refills
     /// and cap-8 `arr_pool` reuse in `ready_arrays_refill` (same-binary A/B).
     #[cfg(not(feature = "safe-sandbox"))]
@@ -22131,43 +22145,102 @@ impl Heap {
                 self.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(&[b0, b1])),
             );
         }
-        let (HeapObj::Str(l), HeapObj::Str(r)) =
-            (&self.objs[left as usize], &self.objs[right as usize])
-        else {
-            return None;
-        };
-        if !l.wellformed || !r.wellformed {
-            return None;
-        }
-        let llen = l.units();
-        let rlen = r.units();
-        let units = llen.checked_add(rlen)?;
-        if units > max_units {
-            return None;
-        }
-        if units == 0 {
-            return Some(INTERN_EMPTY);
-        }
-        if llen == 0 || rlen == 0 || units <= small_limit {
-            let total_bytes = l.bytes.len() + r.bytes.len();
-            if total_bytes <= STR_INLINE_CAP {
-                let joined = JsStr::concat_wellformed(l, r, units);
-                return Some(self.alloc_str_settled(joined));
-            }
-            if total_bytes <= BYTE_POOL_MAX_CAP {
-                let buf = self.take_byte_buf(total_bytes);
-                let (HeapObj::Str(l), HeapObj::Str(r)) =
-                    (&self.objs[left as usize], &self.objs[right as usize])
-                else {
-                    unreachable!()
+        let small_cons = small_cons_concat_enabled();
+        match (&self.objs[left as usize], &self.objs[right as usize]) {
+            (HeapObj::Str(l), HeapObj::Str(r)) => {
+                let llen = l.units();
+                let rlen = r.units();
+                if small_cons {
+                    if llen == 0 {
+                        return Some(if rlen == 0 { INTERN_EMPTY } else { right });
+                    }
+                    if rlen == 0 {
+                        return Some(left);
+                    }
+                }
+                let units = llen.checked_add(rlen)?;
+                if units > max_units {
+                    return None;
+                }
+                if units == 0 {
+                    return Some(INTERN_EMPTY);
+                }
+                let eff_limit = if small_cons && rlen <= 2 {
+                    STR_INLINE_CAP
+                } else {
+                    small_limit
                 };
-                let joined = JsStr::concat_wellformed_in_buf(l, r, units, buf);
-                return Some(self.alloc_str_settled(joined));
+                if llen == 0 || rlen == 0 || units <= eff_limit {
+                    if !l.wellformed || !r.wellformed {
+                        return None;
+                    }
+                    let total_bytes = l.bytes.len() + r.bytes.len();
+                    if total_bytes <= STR_INLINE_CAP {
+                        let joined = JsStr::concat_wellformed(l, r, units);
+                        return Some(self.alloc_str_settled(joined));
+                    }
+                    if total_bytes <= BYTE_POOL_MAX_CAP {
+                        let buf = self.take_byte_buf(total_bytes);
+                        let (HeapObj::Str(l), HeapObj::Str(r)) =
+                            (&self.objs[left as usize], &self.objs[right as usize])
+                        else {
+                            unreachable!()
+                        };
+                        let joined = JsStr::concat_wellformed_in_buf(l, r, units, buf);
+                        return Some(self.alloc_str_settled(joined));
+                    }
+                    let joined = JsStr::concat_wellformed(l, r, units);
+                    return Some(self.alloc_str_settled(joined));
+                }
+                Some(self.alloc_cons(left, right, units))
             }
-            let joined = JsStr::concat_wellformed(l, r, units);
-            return Some(self.alloc_str_settled(joined));
+            (HeapObj::Cons { len: llen, .. }, HeapObj::Str(r)) if small_cons => {
+                let llen = *llen;
+                let rlen = r.units();
+                if llen == 0 {
+                    return Some(if rlen == 0 { INTERN_EMPTY } else { right });
+                }
+                if rlen == 0 {
+                    return Some(left);
+                }
+                let units = llen.checked_add(rlen)?;
+                if units > max_units {
+                    return None;
+                }
+                Some(self.alloc_cons(left, right, units))
+            }
+            (HeapObj::Str(l), HeapObj::Cons { len: rlen, .. }) if small_cons => {
+                let llen = l.units();
+                let rlen = *rlen;
+                if llen == 0 {
+                    return Some(if rlen == 0 { INTERN_EMPTY } else { right });
+                }
+                if rlen == 0 {
+                    return Some(left);
+                }
+                let units = llen.checked_add(rlen)?;
+                if units > max_units {
+                    return None;
+                }
+                Some(self.alloc_cons(left, right, units))
+            }
+            (HeapObj::Cons { len: llen, .. }, HeapObj::Cons { len: rlen, .. }) if small_cons => {
+                let llen = *llen;
+                let rlen = *rlen;
+                if llen == 0 {
+                    return Some(if rlen == 0 { INTERN_EMPTY } else { right });
+                }
+                if rlen == 0 {
+                    return Some(left);
+                }
+                let units = llen.checked_add(rlen)?;
+                if units > max_units {
+                    return None;
+                }
+                Some(self.alloc_cons(left, right, units))
+            }
+            _ => None,
         }
-        Some(self.alloc_cons(left, right, units))
     }
 
     /// `left + tail` / `head + right` where the raw side is ASCII bytes (an

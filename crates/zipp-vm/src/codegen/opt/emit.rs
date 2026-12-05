@@ -119,6 +119,21 @@ struct Em<'a> {
     /// Per-block reachability to `Term::Return` in D3 mode; blocks with `false`
     /// are dead-end throw/bail paths that emit a single `jmp => d3_deopt`.
     d3_can_ret: Option<&'a [bool]>,
+    /// True when emitting a `D3Kind::CommitTailMut` entry (bit 0 set in `d3_table`).
+    d3_is_mut: bool,
+    /// Per-SSA-value flag: true when instruction `v` has zero deopting ops
+    /// reachable after it in the kept D3 CFG (so a `CommitTailMut` caller may
+    /// strip bit 0 and invoke another `CommitTailMut` callee directly).
+    d3_commit_tail: Option<&'a [bool]>,
+    /// True for the specific instruction currently being emitted when
+    /// `d3_commit_tail[v]` is set.
+    d3_cur_commit_tail: bool,
+    /// True when the D3 body contains a `Term::Switch` (e.g. state-machine
+    /// dispatchers) so cold non-entry switch-arm method misses use transient
+    /// deopt instead of permanently tainting the dispatcher closure.
+    d3_has_switch: bool,
+    /// True while emitting a non-entry block (`bi != 0`) of a `d3_has_switch` body.
+    d3_in_switch_arm: bool,
     /// Pre-scaled `Upvals::Vals` addressing mode pinned in `rbx` during D3 emission.
     d3_upval_mode: D3UpvalMode,
 }
@@ -3844,13 +3859,18 @@ impl Em<'_> {
                                     }
                                 }
                             }
+                            let method_miss = if self.d3_in_switch_arm && super::opt_d3_mut_tail_enabled() {
+                                self.d3_deopt_transient.unwrap_or(d3_deopt)
+                            } else {
+                                d3_deopt
+                            };
                             let resolve = self.emit_d3_method_resolve(
                                 ip,
                                 packed,
                                 obj_v,
                                 mega_ok,
                                 class_proven,
-                                d3_deopt,
+                                method_miss,
                                 None,
                             );
                             self.emit_d3_invoke_resolved(
@@ -3859,7 +3879,7 @@ impl Em<'_> {
                                 [args_v[0], args_v[1], args_v[2]],
                                 argc,
                                 false,
-                                d3_deopt,
+                                method_miss,
                             );
                             dynasm!(self.ops ; => method_done);
                             if i.rep != Rep::Void {
@@ -7292,6 +7312,58 @@ impl Em<'_> {
                         JIT_SLOW_FLAGS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
                     };
                     let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
+                    if let Some(miss) = d3_miss.filter(|_| !d3_add_t_is_int(f, b)) {
+                        let dst_reg = (i.rep != Rep::Void).then(|| self.dst_gpr(v));
+                        const GC_MASK: i8 =
+                            (crate::heap::JIT_SLOW_GC_REQUESTED | crate::heap::JIT_SLOW_GC_STRESS) as i8;
+                        dynasm!(self.ops
+                            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], GC_MASK
+                            ; jnz => miss
+                        );
+                        let ra = self.gpr(a, RDX);
+                        let rb = self.gpr(b, R11);
+                        dynasm!(self.ops
+                            ; mov rax, Rq(ra)
+                            ; shr rax, 48
+                            ; cmp eax, 0x7FFD
+                            ; jne => miss
+                            ; mov r10, Rq(rb)
+                            ; shr r10, 48
+                            ; cmp r10d, 0x7FFD
+                            ; jne => miss
+                        );
+                        self.save_vol();
+                        if ra == RDX && rb == 8 {
+                            // already in rdx, r8
+                        } else if ra == 8 && rb == RDX {
+                            dynasm!(self.ops ; xchg rdx, r8);
+                        } else if rb == RDX {
+                            dynasm!(self.ops ; mov r8, rdx ; mov rdx, Rq(ra));
+                        } else {
+                            if ra != RDX {
+                                dynasm!(self.ops ; mov rdx, Rq(ra));
+                            }
+                            if rb != 8 {
+                                dynasm!(self.ops ; mov r8, Rq(rb));
+                            }
+                        }
+                        dynasm!(self.ops
+                            ; mov rcx, rdi
+                            ; mov rax, QWORD crate::vm::jit_d3_str_concat as *const () as i64
+                            ; call rax
+                        );
+                        self.restore_vol();
+                        dynasm!(self.ops
+                            ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                            ; cmp rax, r10
+                            ; je => miss
+                        );
+                        if let Some((d, st)) = dst_reg {
+                            dynasm!(self.ops ; mov Rq(d), rax);
+                            self.done_gpr(d, st);
+                        }
+                        return;
+                    }
                     let miss = d3_miss.unwrap_or_else(|| self.ops.new_dynamic_label());
                     let done = d3_miss.is_none().then(|| self.ops.new_dynamic_label());
                     let dst_reg = (i.rep != Rep::Void).then(|| self.dst_gpr(v));
@@ -9796,6 +9868,107 @@ impl Em<'_> {
                 let (d, st) = self.dst_gpr(v);
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
+            }
+            Op::StringFromChar {
+                is_code_point,
+                callee,
+                arg,
+                ip,
+                inlined,
+            } => {
+                let s = i.fs.expect("StringFromChar has a frame state");
+                self.stress_check(s);
+                let heap = f.heap.expect("Tier O bodies have their helpers");
+                let want_bits = if is_code_point {
+                    heap.str_from_code_point_bits
+                } else {
+                    heap.str_from_char_code_bits
+                };
+                let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
+                let slow = if let Some(m) = d3_miss {
+                    m
+                } else if inlined {
+                    self.use_stub(Some(s))
+                } else {
+                    self.ops.new_dynamic_label()
+                };
+                let done = (d3_miss.is_none() && !inlined).then(|| self.ops.new_dynamic_label());
+                let callee_proven = matches!(
+                    f.insts[callee as usize].op,
+                    Op::ConstTagged(bits) if bits == want_bits
+                );
+                if !callee_proven {
+                    let rc = self.gpr(callee, RDX);
+                    dynasm!(self.ops
+                        ; mov r10, QWORD want_bits as i64
+                        ; cmp Rq(rc), r10
+                        ; jne => slow
+                    );
+                }
+                match self.rep(arg) {
+                    Rep::I32 => {
+                        let ra = self.gpr(arg, RAX);
+                        if ra != RAX {
+                            dynasm!(self.ops ; mov eax, Rd(ra));
+                        } else {
+                            dynasm!(self.ops ; mov eax, eax);
+                        }
+                        dynasm!(self.ops
+                            ; cmp eax, 127
+                            ; ja => slow
+                        );
+                    }
+                    Rep::F64 => {
+                        let xa = self.xmm(arg, X1);
+                        dynasm!(self.ops
+                            ; cvttsd2si eax, Rx(xa)
+                            ; cvtsi2sd xmm0, eax
+                            ; ucomisd xmm0, Rx(xa)
+                            ; jp => slow
+                            ; jne => slow
+                            ; cmp eax, 127
+                            ; ja => slow
+                        );
+                    }
+                    Rep::Tagged => {
+                        let ra = self.gpr(arg, RDX);
+                        dynasm!(self.ops
+                            ; mov rax, Rq(ra)
+                            ; mov r10, rax
+                            ; shr r10, 48
+                            ; cmp r10d, 0x7FF9
+                            ; jne => slow
+                            ; mov eax, eax
+                            ; cmp eax, 127
+                            ; ja => slow
+                        );
+                    }
+                    Rep::Bool | Rep::Raw | Rep::Void => {
+                        dynasm!(self.ops ; jmp => slow);
+                    }
+                }
+                dynasm!(self.ops
+                    ; mov r10, QWORD crate::codegen::HEAP_TAG as i64
+                    ; or rax, r10
+                );
+                if let Some(done) = done {
+                    dynasm!(self.ops ; => done);
+                    self.deferred_cold.push(ColdTask::CallOutFallback {
+                        lbl: slow,
+                        join: done,
+                        write_s: Some(s),
+                        helper: crate::vm::jit_static_fn_ic as *const () as u64,
+                        ip,
+                        packed: 0,
+                        argc: 0,
+                    });
+                    self.invalidate_window_state(s);
+                }
+                if i.rep != Rep::Void {
+                    let (d, st) = self.dst_gpr(v);
+                    dynasm!(self.ops ; mov Rq(d), rax);
+                    self.done_gpr(d, st);
+                }
             }
             Op::RegExpSpanLen { exec_v, k } => {
                 let s = i.fs.expect("RegExpSpanLen has a frame state");
@@ -13494,12 +13667,19 @@ impl Em<'_> {
     ) {
         use crate::vm::host_api::{JIT_D3_TAIL_BUDGET_OFFSET, JIT_SLOW_FLAGS_OFFSET};
         if self.d3_deopt.is_some() {
-            // Pure/D3 callers may replay on a later deopt, so reject
-            // commit-tail mutating D3 entries (bit 0 set).
-            dynasm!(self.ops
-                ; test r11b, 1
-                ; jnz => miss
-            );
+            if self.d3_is_mut && self.d3_cur_commit_tail && super::opt_d3_mut_tail_enabled() {
+                // Commit-tail D3 caller at a commit-tail call site (zero deopts
+                // reachable after this call): strip bit 0 to chain directly into
+                // pure or commit-tail mutating D3 callees.
+                dynasm!(self.ops ; and r11, -2);
+            } else {
+                // Pure/D3 callers (or non-commit-tail call sites) may replay on
+                // a later deopt, so reject commit-tail mutating D3 entries (bit 0).
+                dynasm!(self.ops
+                    ; test r11b, 1
+                    ; jnz => miss
+                );
+            }
         } else {
             // Windowed Tier O callers never replay a completed call; strip
             // bit 0 to invoke both pure and commit-tail mutating D3 callees.
@@ -14232,11 +14412,16 @@ impl Em<'_> {
             } else {
                 None
             };
+            self.d3_in_switch_arm = self.d3_has_switch && bi != 0;
             for &v in &b.insts {
                 if Some(v) != fuse && Some(v) != d3_tail_v {
+                    self.d3_cur_commit_tail =
+                        self.d3_commit_tail.is_some_and(|ct| ct[v as usize]);
                     self.inst(v);
+                    self.d3_cur_commit_tail = false;
                 }
             }
+            self.d3_in_switch_arm = false;
             if let Some(tv) = d3_tail_v {
                 self.emit_d3_tail_call(tv);
                 continue;
@@ -14807,7 +14992,8 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::HasProp { .. }
         | Op::LenOf { .. }
         | Op::RegExpLitProbe { .. }
-        | Op::ToNum { .. } => true,
+        | Op::ToNum { .. }
+        | Op::StringFromChar { .. } => true,
         Op::GetPriv { ip, .. } => f
             .heap
             .and_then(|h| h.priv_lanes)
@@ -14866,19 +15052,25 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
     }
 }
 
+fn d3_add_t_is_int(f: &Func, b: V) -> bool {
+    match f.insts[b as usize].op {
+        Op::Box(u) => f.insts[u as usize].rep == Rep::I32,
+        Op::ConstTagged(bits) => Value::from_bits(bits).is_int(),
+        _ => false,
+    }
+}
+
 fn d3_add_t_ok(f: &Func, a: V, b: V) -> bool {
     #[cfg(not(feature = "safe-sandbox"))]
     {
-        let a_ok = match f.insts[a as usize].op {
-            Op::ConstTagged(bits) => Value::from_bits(bits).is_heap(),
-            _ => true,
-        };
-        let b_is_int = match f.insts[b as usize].op {
-            Op::Box(u) => f.insts[u as usize].rep == Rep::I32,
-            Op::ConstTagged(bits) => Value::from_bits(bits).is_int(),
-            _ => false,
-        };
-        a_ok && b_is_int
+        if d3_add_t_is_int(f, b) {
+            match f.insts[a as usize].op {
+                Op::ConstTagged(bits) => Value::from_bits(bits).is_heap(),
+                _ => true,
+            }
+        } else {
+            super::opt_d3_mut_tail_enabled()
+        }
     }
     #[cfg(feature = "safe-sandbox")]
     {
@@ -15247,13 +15439,251 @@ pub(super) fn d3_ops_eligible_for_commit_tail(f: &Func) -> bool {
     has_mut
 }
 
-fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>) {
+fn d3_inst_may_deopt(f: &Func, v: V) -> bool {
+    let inst = &f.insts[v as usize];
+    inst.fs.is_some() || !d3_op_never_deopts(&inst.op)
+}
+
+fn d3_succ_deopts(term: &Term, can_deopt: &[bool]) -> bool {
+    match term {
+        Term::Jump(t) => can_deopt[*t as usize],
+        Term::Branch { t, f, .. } => can_deopt[*t as usize] || can_deopt[*f as usize],
+        Term::Switch { targets, default, .. } => {
+            can_deopt[*default as usize]
+                || targets.iter().flatten().any(|&t| can_deopt[t as usize])
+        }
+        Term::Return(_) | Term::Exit => false,
+    }
+}
+
+fn d3_compute_can_deopt(f: &Func, kept: &[bool]) -> Vec<bool> {
+    let nb = f.blocks.len();
+    let mut can_deopt: Vec<bool> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| !kept[bi] || b.insts.iter().any(|&v| d3_inst_may_deopt(f, v)))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..nb).rev() {
+            if !can_deopt[b] && d3_succ_deopts(&f.blocks[b].term, &can_deopt) {
+                can_deopt[b] = true;
+                changed = true;
+            }
+        }
+    }
+    can_deopt
+}
+
+fn d3_commit_tail_ops_ok(f: &Func, kept: &[bool], can_deopt: &[bool]) -> bool {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept[bi] {
+            continue;
+        }
+        if let Some(pos) = b
+            .insts
+            .iter()
+            .position(|&v| d3_is_mut_op(f, &f.insts[v as usize].op))
+        {
+            if b.insts[pos + 1..].iter().any(|&v| d3_inst_may_deopt(f, v))
+                || d3_succ_deopts(&b.term, can_deopt)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn d3_callout_calls_mut(f: &Func, op: &Op) -> bool {
+    if f.d3_mut_callees.is_empty() {
+        return false;
+    }
+    let Op::CallOut { ip, lane, .. } = op else {
+        return false;
+    };
+    match lane {
+        CallLane::Method { intr: None, .. } => {
+            if f.class_read
+                .get(ip)
+                .is_some_and(|cl| f.d3_mut_callees.contains(&cl.fid))
+            {
+                return true;
+            }
+            if let Some(cs) = f.cross.get(ip) {
+                if cs
+                    .cross3m
+                    .is_some_and(|m| f.d3_mut_callees.contains(&m.fid))
+                    || cs
+                        .cross3
+                        .iter()
+                        .any(|arm| f.d3_mut_callees.contains(&arm.fid))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        CallLane::Plain { .. } => f.cross.get(ip).is_some_and(|cs| {
+            cs.cross3
+                .iter()
+                .any(|arm| f.d3_mut_callees.contains(&arm.fid))
+        }),
+        _ => false,
+    }
+}
+
+fn d3_has_commit_tail_mut_callee(f: &Func, kept: &[bool]) -> bool {
+    if f.d3_mut_callees.is_empty() {
+        return false;
+    }
+    let can_deopt = d3_compute_can_deopt(f, kept);
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !kept[bi] || d3_succ_deopts(&b.term, &can_deopt) {
+            continue;
+        }
+        for (pos, &v) in b.insts.iter().enumerate() {
+            if d3_callout_calls_mut(f, &f.insts[v as usize].op)
+                && !b.insts[pos + 1..].iter().any(|&u| d3_inst_may_deopt(f, u))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Partial fast-path `CommitTailMut` D3 reachability: keep blocks whose ops
+/// are `d3_op_ok || d3_is_mut_op` (excluding known-non-D3 `d3_probe: false`
+/// calls and blocks that mutate before a later deopting op), intersect
+/// forward/backward reachability (no back-edges), require at least one kept
+/// `d3_is_mut_op`, and verify no deopting or pruned block is reachable after
+/// any mutating op.
+fn d3_partial_commit_tail_blocks(f: &Func) -> Option<Vec<bool>> {
+    if !super::opt_d3_mut_tail_enabled() {
+        return None;
+    }
+    let nb = f.blocks.len();
+    if f.insts.len() > 256 || nb > 64 {
+        return None;
+    }
+    let keep: Vec<bool> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            let mut saw_mut = false;
+            for &v in &b.insts {
+                let op = &f.insts[v as usize].op;
+                if matches!(
+                    op,
+                    Op::CallOut {
+                        lane: CallLane::Plain { d3_probe: false, .. }
+                            | CallLane::Method { intr: None, d3_probe: false, .. },
+                        ..
+                    }
+                ) {
+                    return false;
+                }
+                if saw_mut && d3_inst_may_deopt(f, v) {
+                    return false;
+                }
+                if d3_is_mut_op(f, op) {
+                    saw_mut = true;
+                } else if !d3_op_ok(f, op) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    if !keep[0] {
+        return None;
+    }
+    let mut can_ret: Vec<bool> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| keep[bi] && matches!(b.term, Term::Return(_)))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..nb).rev() {
+            if keep[b]
+                && !can_ret[b]
+                && f.blocks[b]
+                    .term
+                    .succs()
+                    .into_iter()
+                    .any(|s| can_ret[s as usize])
+            {
+                can_ret[b] = true;
+                changed = true;
+            }
+        }
+    }
+    if !can_ret[0] {
+        return None;
+    }
+    let mut reach = vec![false; nb];
+    reach[0] = true;
+    for b in 0..nb {
+        if !reach[b] {
+            continue;
+        }
+        for s in f.blocks[b].term.succs() {
+            let su = s as usize;
+            if su <= b {
+                return None;
+            }
+            if can_ret[su] {
+                reach[su] = true;
+            }
+        }
+    }
+    let live: Vec<bool> = (0..nb).map(|b| can_ret[b] && reach[b]).collect();
+    let live_blocks = live.iter().filter(|&&ok| ok).count();
+    let live_insts: usize = live
+        .iter()
+        .enumerate()
+        .filter(|&(_, &ok)| ok)
+        .map(|(bi, _)| f.blocks[bi].insts.len())
+        .sum();
+    if live_blocks > 20 || live_insts > 64 {
+        return None;
+    }
+    if !live
+        .iter()
+        .enumerate()
+        .any(|(bi, &ok)| ok && matches!(f.blocks[bi].term, Term::Return(_)))
+    {
+        return None;
+    }
+    let has_mut = live.iter().enumerate().any(|(bi, &ok)| {
+        ok && f.blocks[bi]
+            .insts
+            .iter()
+            .any(|&v| d3_is_mut_op(f, &f.insts[v as usize].op))
+    });
+    if !has_mut {
+        return None;
+    }
+    let can_deopt = d3_compute_can_deopt(f, &live);
+    if !d3_commit_tail_ops_ok(f, &live, &can_deopt) {
+        return None;
+    }
+    Some(live)
+}
+
+fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool) {
     if !f.d3_proto_ok || f.param_count > 3 || f.blocks.is_empty() {
-        return (D3Kind::None, Vec::new());
+        return (D3Kind::None, Vec::new(), false);
     }
     let can_ret = d3_can_return_blocks(f);
     if !can_ret[0] {
-        return (D3Kind::None, Vec::new());
+        return (D3Kind::None, Vec::new(), false);
     }
     let is_mut_op = |op: &Op| d3_is_mut_op(f, op);
     let mut has_store_slot = false;
@@ -15279,79 +15709,42 @@ fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>) {
         }
     }
     if !has_unsupported && !has_store_slot {
-        return (D3Kind::Pure, can_ret);
+        if has_callout
+            && super::opt_d3_mut_tail_enabled()
+            && d3_has_commit_tail_mut_callee(f, &can_ret)
+        {
+            return (D3Kind::CommitTailMut, can_ret, false);
+        }
+        return (D3Kind::Pure, can_ret, false);
     }
     if !has_unsupported && has_store_slot {
-        let nb = f.blocks.len();
-        let inst_may_deopt = |v: V| -> bool {
-            let inst = &f.insts[v as usize];
-            inst.fs.is_some() || !d3_op_never_deopts(&inst.op)
-        };
-        let mut can_deopt: Vec<bool> = f
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(bi, b)| !can_ret[bi] || b.insts.iter().any(|&v| inst_may_deopt(v)))
-            .collect();
-        let succ_deopts = |term: &Term, can_deopt: &[bool]| -> bool {
-            match term {
-                Term::Jump(t) => can_deopt[*t as usize],
-                Term::Branch { t, f, .. } => can_deopt[*t as usize] || can_deopt[*f as usize],
-                Term::Switch { targets, default, .. } => {
-                    can_deopt[*default as usize]
-                        || targets.iter().flatten().any(|&t| can_deopt[t as usize])
-                }
-                Term::Return(_) | Term::Exit => false,
-            }
-        };
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for b in (0..nb).rev() {
-                if !can_deopt[b] && succ_deopts(&f.blocks[b].term, &can_deopt) {
-                    can_deopt[b] = true;
-                    changed = true;
-                }
-            }
-        }
-        let mut commit_tail_ok = true;
-        for (bi, b) in f.blocks.iter().enumerate() {
-            if !can_ret[bi] {
-                continue;
-            }
-            if let Some(pos) = b
-                .insts
-                .iter()
-                .position(|&v| is_mut_op(&f.insts[v as usize].op))
-            {
-                if b.insts[pos + 1..].iter().any(|&v| inst_may_deopt(v))
-                    || succ_deopts(&b.term, &can_deopt)
-                {
-                    commit_tail_ok = false;
-                    break;
-                }
-            }
-        }
-        if commit_tail_ok {
+        let can_deopt = d3_compute_can_deopt(f, &can_ret);
+        if d3_commit_tail_ops_ok(f, &can_ret, &can_deopt) {
             // If a commit-tail mutating body also has cold JS calls (e.g.
             // tokenizer `stateText` calling `this.cbs.ontext` on `<`), any
             // non-D3 call would permanently taint `JIT_D3_TAINTED` on its
             // first hit. Prefer a call-free pure fast path when one exists!
             if has_callout {
                 if let Some(fast) = d3_partial_pure_blocks(f, false) {
-                    return (D3Kind::PartialPure, fast);
+                    return (D3Kind::PartialPure, fast, true);
                 }
             }
-            return (D3Kind::CommitTailMut, can_ret);
+            return (D3Kind::CommitTailMut, can_ret, false);
         }
     }
     if let Some(fast) = d3_partial_pure_blocks(f, false) {
-        return (D3Kind::PartialPure, fast);
+        return (D3Kind::PartialPure, fast, true);
+    }
+    if let Some(fast) = d3_partial_commit_tail_blocks(f) {
+        return (D3Kind::CommitTailMut, fast, true);
     }
     if let Some(fast) = d3_partial_pure_blocks(f, true) {
-        return (D3Kind::PartialPure, fast);
+        if super::opt_d3_mut_tail_enabled() && d3_has_commit_tail_mut_callee(f, &fast) {
+            return (D3Kind::CommitTailMut, fast, true);
+        }
+        return (D3Kind::PartialPure, fast, true);
     }
-    (D3Kind::None, Vec::new())
+    (D3Kind::None, Vec::new(), false)
 }
 
 pub(crate) fn d3_reject_reason(f: &Func) -> String {
@@ -15403,7 +15796,7 @@ pub(crate) fn d3_reject_reason(f: &Func) -> String {
     "disabled".to_string()
 }
 
-fn d3_op_makes_call(op: &Op) -> bool {
+fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
     matches!(
         op,
         Op::CallOut { .. }
@@ -15452,7 +15845,7 @@ fn d3_op_makes_call(op: &Op) -> bool {
             | Op::MathCall1(..)
             | Op::MathCall2(..)
             | Op::CmpT(..)
-    )
+    ) || matches!(op, Op::AddT(_, b) if !d3_add_t_is_int(f, *b))
 }
 
 fn d3_makes_any_call(f: &Func, can_ret: &[bool]) -> bool {
@@ -15460,7 +15853,7 @@ fn d3_makes_any_call(f: &Func, can_ret: &[bool]) -> bool {
         .iter()
         .enumerate()
         .filter(|&(bi, _)| can_ret[bi])
-        .any(|(_, b)| b.insts.iter().any(|&v| d3_op_makes_call(&f.insts[v as usize].op)))
+        .any(|(_, b)| b.insts.iter().any(|&v| d3_op_makes_call(f, &f.insts[v as usize].op)))
 }
 
 /// Allocate `bytes` on `rsp` in a Tier O prologue, probing each 4 KiB page
@@ -15696,6 +16089,11 @@ pub(crate) fn emit(
         d3_partial_deopt: None,
         d3_partial_slot: None,
         d3_can_ret: None,
+        d3_is_mut: false,
+        d3_commit_tail: None,
+        d3_cur_commit_tail: false,
+        d3_has_switch: false,
+        d3_in_switch_arm: false,
         d3_upval_mode: D3UpvalMode::None,
     };
     em.emit_all_blocks(&block_labels, &uses);
@@ -15806,10 +16204,10 @@ pub(crate) fn emit(
     );
     // ── D3 direct Tier-O-to-Tier-O register-call entry (`d3_fast_entry`) ──
     let mut ops = em.ops;
-    let (d3_kind, d3_can_ret) = if super::opt_d3_enabled() {
+    let (d3_kind, d3_can_ret, d3_is_partial) = if super::opt_d3_enabled() {
         d3_eligibility(f)
     } else {
-        (D3Kind::None, Vec::new())
+        (D3Kind::None, Vec::new(), false)
     };
     let d3_offset = if d3_kind != D3Kind::None {
         use crate::vm::host_api::{
@@ -15833,11 +16231,36 @@ pub(crate) fn emit(
         let d3_self_tail_loop = (d3_kind == D3Kind::Pure && super::opt_d3_self_tail_enabled())
             .then(|| ops.new_dynamic_label());
         let d3_self_param_entry = ops.new_dynamic_label();
-        let d3_partial_disarm = d3_kind == D3Kind::PartialPure
+        let d3_partial_disarm = d3_is_partial
             && !stress
             && (f.func_id as u64) * 8 <= i32::MAX as u64;
         let d3_partial_deopt = d3_partial_disarm.then(|| ops.new_dynamic_label());
         let d3_partial_slot = d3_partial_disarm.then_some((f.func_id & 255) as u8);
+        let d3_is_mut = d3_kind == D3Kind::CommitTailMut;
+        let d3_commit_tail_flags: Vec<bool> = if d3_is_mut && super::opt_d3_mut_tail_enabled() {
+            let can_deopt = d3_compute_can_deopt(f, &d3_can_ret);
+            let mut flags = vec![false; f.insts.len()];
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if !d3_can_ret[bi] || d3_succ_deopts(&b.term, &can_deopt) {
+                    continue;
+                }
+                for (pos, &v) in b.insts.iter().enumerate() {
+                    if matches!(f.insts[v as usize].op, Op::CallOut { .. })
+                        && !b.insts[pos + 1..].iter().any(|&u| d3_inst_may_deopt(f, u))
+                    {
+                        flags[v as usize] = true;
+                    }
+                }
+            }
+            flags
+        } else {
+            Vec::new()
+        };
+        let d3_has_switch = f
+            .blocks
+            .iter()
+            .enumerate()
+            .any(|(bi, b)| d3_can_ret[bi] && matches!(b.term, Term::Switch { .. }));
         let d3_epilogue = ops.new_dynamic_label();
         let d3_live_any = |pred: &dyn Fn(&Op) -> bool| {
             f.blocks
@@ -15869,8 +16292,8 @@ pub(crate) fn emit(
             && d3_live_any(&|op| {
                 !matches!(
                     op,
-                    Op::MakeClosure { .. } | Op::Literal { .. } | Op::NewArrayLit { .. }
-                ) && d3_op_makes_call(op)
+                    Op::MakeClosure { .. } | Op::Literal { .. } | Op::NewArrayLit { .. } | Op::AddT(..)
+                ) && d3_op_makes_call(f, op)
             });
         let d3_use_taint = d3_has_js_calls || d3_has_non_alloc_call;
         let d3_deopt_pre_depth = if d3_use_taint {
@@ -16175,6 +16598,11 @@ pub(crate) fn emit(
             d3_partial_deopt,
             d3_partial_slot,
             d3_can_ret: Some(&d3_can_ret),
+            d3_is_mut,
+            d3_commit_tail: (!d3_commit_tail_flags.is_empty()).then_some(&d3_commit_tail_flags),
+            d3_cur_commit_tail: false,
+            d3_has_switch,
+            d3_in_switch_arm: false,
             d3_upval_mode,
         };
         // Parallel move incoming register parameters `(rdx, r8, r9, r10)` into
@@ -16252,11 +16680,16 @@ pub(crate) fn emit(
             let tbl_raw_off = crate::vm::host_api::JIT_D3_TABLE_RAW_OFFSET as i32;
             let entry_off = (f.func_id as i32) * 8;
             let store_streak = d3_em.ops.new_dynamic_label();
+            let disarm_streak: i32 = if d3_is_mut && super::opt_d3_mut_tail_enabled() {
+                128
+            } else {
+                12
+            };
             dynasm!(d3_em.ops
                 ; => pdeopt
                 ; movzx eax, BYTE [rdi + streak_off]
                 ; inc eax
-                ; cmp eax, 12
+                ; cmp eax, disarm_streak
                 ; jb => store_streak
                 ; xor eax, eax
                 ; mov r10, [rdi + tbl_raw_off]
