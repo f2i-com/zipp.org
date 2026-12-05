@@ -4190,6 +4190,21 @@ env_off_switch! {
     fn direct_ic_miss_enabled() = "ZIPP_NO_DIRECT_IC_MISS"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_CTOR_SLOW_MASK=1`: restore the unmasked `JIT_SLOW_FLAGS_OFFSET`
+    /// check in `<stub:super_ctor>` and `<stub:new_class>` (same-binary A/B).
+    #[inline]
+    fn ctor_slow_mask_enabled() = "ZIPP_NO_CTOR_SLOW_MASK"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_SUPER_CTOR_SINGLE_HOP=1`: keep static `chain_epoch` and unmasked
+    /// `VERSION_GUARD` checks on single-hop `SuperCtorPlan`s in `<stub:super_ctor>`
+    /// (same-binary A/B).
+    #[inline]
+    fn super_ctor_single_hop_enabled() = "ZIPP_NO_SUPER_CTOR_SINGLE_HOP"
+}
+
 env_on_switch! {
     /// Test/diagnostic lever: compile every eligible property site in direct-miss
     /// form from its first native body. The helper still performs every live heap,
@@ -8433,8 +8448,9 @@ mod kernels;
 pub(crate) mod meter;
 mod opt;
 pub(crate) use opt::{
-    admits as opt_admits, opt_builtin_const_prop_enabled, opt_closure_inline_enabled,
-    opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled, opt_keyed_harvest_enabled,
+    admits as opt_admits, opt_builtin_const_prop_enabled, opt_call_computed_stub_enabled,
+    opt_closure_inline_enabled, opt_d3_mut_tail_enabled, opt_has_prop_inline_enabled,
+    opt_keyed_harvest_enabled,
     opt_str_from_char_enabled, plan_callee_ids as opt_plan_callee_ids,
     plan_nested_sites as opt_plan_nested_sites, HasPropPlan, HasPropWay, KeyedGetPlan, OptCallee,
     OptCallees,

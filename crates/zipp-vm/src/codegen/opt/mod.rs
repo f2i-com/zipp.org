@@ -513,6 +513,19 @@ pub(crate) fn opt_captured_coll_stub_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_CALL_COMPUTED_STUB=1`: disable Tier O zero-FFI
+    /// `<stub:keyed_get_pure>` + `<stub:cross3_dyn>` fast path for
+    /// `Instr::CallMethodComputed` (`obj[key](args...)`) and its `keyed_slot_memo`
+    /// seeding (same-binary A/B).
+    fn opt_call_computed_stub_on() = "ZIPP_NO_OPT_CALL_COMPUTED_STUB"
+}
+
+#[inline]
+pub(crate) fn opt_call_computed_stub_enabled() -> bool {
+    opt_call_computed_stub_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"

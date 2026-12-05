@@ -305,6 +305,14 @@ pub(crate) enum CallLane {
         name: u32,
         is_last_index: bool,
     },
+    /// `CallMethodComputed` (`obj[key](args...)`): zero-FFI `<stub:keyed_get_pure>`
+    /// + `<stub:cross3_dyn>` fast path ahead of `jit_call_method_computed_dense`.
+    Computed {
+        obj: u16,
+        key: u16,
+        arg_base: u16,
+        dst: u16,
+    },
 }
 
 /// Execution mode for `Op::RegExpMethod` (`Exec` / `Match`), refined by `hoist::optimize_regexp_exec`.
@@ -1312,7 +1320,7 @@ impl Op {
             | Op::IterProbe
             | Op::ReadD3EvictGen
             | Op::CallOut {
-                lane: CallLane::None,
+                lane: CallLane::None | CallLane::Computed { .. },
                 ..
             }
             | Op::NewLane { .. }
@@ -1555,7 +1563,7 @@ impl Op {
             | Op::IterProbe
             | Op::ReadD3EvictGen
             | Op::CallOut {
-                lane: CallLane::None,
+                lane: CallLane::None | CallLane::Computed { .. },
                 ..
             }
             | Op::NewLane { .. }
@@ -7860,7 +7868,12 @@ fn translate(
                     ip: ip as u32,
                     packed: ((obj as u64) << 32) | ((key as u64) << 16) | arg_base as u64,
                     argc,
-                    lane: CallLane::None,
+                    lane: CallLane::Computed {
+                        obj,
+                        key,
+                        arg_base,
+                        dst,
+                    },
                 },
                 Rep::Tagged,
                 Some(s),

@@ -917,6 +917,11 @@ impl Em<'_> {
             CallLane::None => return None,
             CallLane::Plain { dst, .. } if arms || dyn_ok => dst,
             CallLane::Method { dst, .. } if own.is_some() || has_method_lane => dst,
+            CallLane::Computed { dst, .. }
+                if dyn_ok && super::opt_call_computed_stub_enabled() =>
+            {
+                dst
+            }
             _ => return None,
         };
         let cross_done = self.ops.new_dynamic_label();
@@ -1170,6 +1175,41 @@ impl Em<'_> {
                     }
                     dynasm!(self.ops ; => lookup_miss);
                 }
+            }
+            CallLane::Computed {
+                obj,
+                key,
+                arg_base,
+                dst,
+            } => {
+                let lookup_miss = self.ops.new_dynamic_label();
+                let keyed_stub = self.shared.keyed_get_pure as i64;
+                let dyn_stub = self.shared.cross3_dyn as i64;
+                let reg_hi = self.reg_hi();
+                let sd3 = if skip_d3 { 0x400 } else { 0 };
+                dynasm!(self.ops
+                    ; mov rdx, [rbx + 8 * obj as i32]
+                    ; mov r8, [rbx + 8 * key as i32]
+                    ; mov r10, QWORD keyed_stub
+                    ; call r10
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => lookup_miss
+                    ; mov rdx, [rbx + 8 * obj as i32]
+                    ; lea r8, [rbx + 8 * arg_base as i32]
+                    ; mov ecx, (reg_hi | 0x100 | sd3 | argc as i32)
+                    ; mov r10, QWORD dyn_stub
+                    ; call r10
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => lookup_miss
+                    ; mov r10, QWORD crate::codegen::CALL_THREW as i64
+                    ; cmp rax, r10
+                    ; je => bail
+                    ; mov [rbx + 8 * dst as i32], rax
+                    ; jmp => cross_done
+                    ; => lookup_miss
+                );
             }
             CallLane::None | CallLane::Prop { .. } | CallLane::SetProp { .. } => unreachable!(),
         }
@@ -3967,7 +4007,7 @@ impl Em<'_> {
                             }
                             return;
                         }
-                        CallLane::None | CallLane::SetProp { .. } => unreachable!("non-D3 CallLane in d3_mode"),
+                        CallLane::None | CallLane::SetProp { .. } | CallLane::Computed { .. } => unreachable!("non-D3 CallLane in d3_mode"),
                     }
                 }
                 let s = i.fs.expect("a call-out has a frame state");
@@ -16684,6 +16724,7 @@ pub(crate) fn d3_reject_reason(f: &Func) -> String {
                     }
                     Op::CallOut { argc, lane: CallLane::Method { intr, .. }, .. } => format!("CallMethod(argc={argc},intr={intr:?})"),
                     Op::CallOut { lane: CallLane::SetProp { .. }, .. } => "CallSetProp".to_string(),
+                    Op::CallOut { lane: CallLane::Computed { .. }, .. } => "CallComputed".to_string(),
                     Op::CallOut { lane: CallLane::None, .. } => "CallNone".to_string(),
                     other => {
                         let s = format!("{other:?}");

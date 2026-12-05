@@ -1694,7 +1694,7 @@ impl<'p> Vm<'p> {
                         pos.and_then(|i| {
                             if !m.attr_at(i).accessor {
                                 let v = m.val_at(i);
-                                (!v.is_uninitialized()).then_some(v)
+                                (!v.is_uninitialized()).then_some((v, i))
                             } else {
                                 None
                             }
@@ -1706,7 +1706,12 @@ impl<'p> Vm<'p> {
                 _ => None,
             };
             match found {
-                Some(v) => v,
+                Some((v, slot)) => {
+                    if crate::codegen::opt_call_computed_stub_enabled() && self.ic_obj_ok(recv_idx) {
+                        self.keyed_memo_put(recv_idx, kidx, slot);
+                    }
+                    v
+                }
                 None => return SELF_CALL_DEOPT,
             }
         } else {

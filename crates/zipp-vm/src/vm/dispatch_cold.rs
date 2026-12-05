@@ -6599,14 +6599,25 @@ impl<'p> Vm<'p> {
                     let Some((_, entry)) = self.resolve_ctor_chain_cached(parent_ci) else {
                         continue;
                     };
+                    let single_hop_opt = crate::codegen::super_ctor_single_hop_enabled();
+                    let plan_ver = if single_hop_opt {
+                        entry.start_ver & !crate::heap::VERSION_GUARD
+                    } else {
+                        entry.start_ver
+                    };
                     if entry.kind == 0 {
+                        let single_hop = single_hop_opt
+                            && matches!(
+                                self.heap.get(parent_ci),
+                                HeapObj::Class(pc) if pc.parent.is_none()
+                            );
                         let plan = Box::leak(Box::new(crate::codegen::SuperCtorPlan {
                             parent_bits: Value::heap(parent_ci).bits(),
                             target_val_bits: Value::UNDEFINED.bits(),
                             ctor_fn_bits: Value::UNDEFINED.bits(),
                             parent_idx: parent_ci,
-                            parent_ver: entry.start_ver,
-                            chain_epoch: entry.chain_epoch,
+                            parent_ver: plan_ver,
+                            chain_epoch: if single_hop { 0 } else { entry.chain_epoch },
                             parent_fid: 0,
                             parent_closure: u32::MAX,
                             parent_callee_idx: 0,
@@ -6639,13 +6650,15 @@ impl<'p> Vm<'p> {
                     } else if !self.ctor_body_framefree(parent_fid) {
                         continue;
                     }
+                    let single_hop = single_hop_opt
+                        && entry.target_val == Value::heap(parent_ci);
                     let plan = Box::leak(Box::new(crate::codegen::SuperCtorPlan {
                         parent_bits: Value::heap(parent_ci).bits(),
                         target_val_bits: entry.target_val.bits(),
                         ctor_fn_bits: entry.ctor_fn.bits(),
                         parent_idx: parent_ci,
-                        parent_ver: entry.start_ver,
-                        chain_epoch: entry.chain_epoch,
+                        parent_ver: plan_ver,
+                        chain_epoch: if single_hop { 0 } else { entry.chain_epoch },
                         parent_fid,
                         parent_closure: entry.closure,
                         parent_callee_idx: entry.ctor_fn.heap_index(),

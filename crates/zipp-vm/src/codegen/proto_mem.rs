@@ -16271,20 +16271,50 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
     let slow_bail = ops.new_dynamic_label();
     let bail_call = ops.new_dynamic_label();
 
+    let epoch_ok = ops.new_dynamic_label();
     dynasm!(ops
         ; => stub
         // 1. Pre-frame guards (pure prefix: any miss returns SELF_CALL_DEOPT with zero mutations).
         ; cmp rax, [rdx]
         ; jne => fast_decline
         ; mov eax, DWORD [rdx + 32]
+    );
+    if crate::codegen::super_ctor_single_hop_enabled() {
+        dynasm!(ops
+            ; test eax, eax
+            ; jz => epoch_ok
+        );
+    }
+    dynasm!(ops
         ; cmp eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
         ; jne => fast_decline
+        ; => epoch_ok
         ; mov r10d, DWORD [rdx + 24]
         ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; mov eax, DWORD [rdx + 28]
-        ; cmp DWORD [r11 + r10 * 4], eax
-        ; jne => fast_decline
+    );
+    if crate::codegen::super_ctor_single_hop_enabled() {
+        dynasm!(ops
+            ; mov r10d, DWORD [r11 + r10 * 4]
+            ; and r10d, (!crate::heap::VERSION_GUARD) as i32
+            ; cmp r10d, eax
+            ; jne => fast_decline
+        );
+    } else {
+        dynasm!(ops
+            ; cmp DWORD [r11 + r10 * 4], eax
+            ; jne => fast_decline
+        );
+    }
+    dynasm!(ops
         ; movzx eax, BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32]
+    );
+    if crate::codegen::ctor_slow_mask_enabled() {
+        dynasm!(ops
+            ; and eax, crate::heap::JIT_SLOW_CALL_MASK as i32
+        );
+    }
+    dynasm!(ops
         ; or al, BYTE [rdi + JIT_PENDING_CTOR_PROTO_NE_OFFSET as i32]
         ; jnz => fast_decline
         ; cmp QWORD [rdi + JIT_THIS_TDZ_LEN_OFFSET as i32], 0
@@ -16680,6 +16710,13 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; cmp DWORD [r11 + r9 * 4], r10d
             ; jne => fast_decline
             ; movzx r10d, BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32]
+        );
+        if crate::codegen::ctor_slow_mask_enabled() {
+            dynasm!(ops
+                ; and r10d, crate::heap::JIT_SLOW_CALL_MASK as i32
+            );
+        }
+        dynasm!(ops
             ; or r10b, BYTE [rdi + JIT_PENDING_CTOR_PROTO_NE_OFFSET as i32]
             ; jnz => fast_decline
             ; cmp QWORD [rdi + JIT_THIS_TDZ_LEN_OFFSET as i32], 0
