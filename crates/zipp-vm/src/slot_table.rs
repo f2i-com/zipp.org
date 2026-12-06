@@ -67,8 +67,13 @@ pub(crate) const EMPTY: u32 = u32::MAX;
 /// touched one slot in each of ten thousand pages would retain 40 MiB of index
 /// forever; with it, the index tracks live entries.
 struct Page {
-    pos: Box<[u32]>,
+    pos: Box<[u32; PAGE_LEN]>,
     used: u32,
+    /// Coarse 1-bit-per-16-slot presence bitmap for this 1024-slot page
+    /// (bit `(k >> 4) & 63`). Rejects sparse negative probes without chasing
+    /// `pos` into a 4 KiB heap page; thin `Box<[u32; PAGE_LEN]>` keeps
+    /// `size_of::<Option<Page>>()` at 24 bytes and removes runtime bounds checks.
+    bloom: u64,
 }
 
 /// `FLAT` swaps the paged index for a flat one, four bytes for each slot up
@@ -90,7 +95,7 @@ pub(crate) struct SlotTable<V, const FLAT: bool = false> {
     /// Up to 32 recycled all-`EMPTY` 4 KiB pages kept warm across minor GC cycles
     /// so bursty scattered tables (`regexp_result_props`, `collection_index`) avoid
     /// repeated `mi_malloc(4096)` + `memset(4096)` + `mi_free` thrashing.
-    free_pages: Vec<Box<[u32]>>,
+    free_pages: Vec<Box<[u32; PAGE_LEN]>>,
     /// Keys newly inserted since the last collection's prune. A minor GC only
     /// frees young slots (allocated since the last collection), so any key not
     /// in this log is old and cannot be in the minor's freed set.
@@ -243,6 +248,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
                 page.used += 1;
             }
             *cell = p;
+            page.bloom |= 1u64 << ((k >> 4) & 63);
             return;
         }
         self.set_pos_alloc_page(pi, k, p);
@@ -256,16 +262,22 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         }
         let free = &mut self.free_pages;
         let page = self.pages[pi].get_or_insert_with(|| Page {
-            pos: free
-                .pop()
-                .unwrap_or_else(|| vec![EMPTY; PAGE_LEN].into_boxed_slice()),
+            pos: free.pop().unwrap_or_else(|| {
+                vec![EMPTY; PAGE_LEN]
+                    .into_boxed_slice()
+                    .try_into()
+                    .ok()
+                    .expect("page slice length matches PAGE_LEN")
+            }),
             used: 0,
+            bloom: 0,
         });
         let cell = &mut page.pos[(k & PAGE_MASK) as usize];
         if *cell == EMPTY {
             page.used += 1;
         }
         *cell = p;
+        page.bloom |= 1u64 << ((k >> 4) & 63);
     }
 
     fn clear_pos(&mut self, k: u32) {
@@ -354,6 +366,47 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         }
         match self.pages.get((k >> PAGE_BITS) as usize) {
             Some(Some(page)) => page.pos[(k & PAGE_MASK) as usize] != EMPTY,
+            _ => false,
+        }
+    }
+
+    /// Coarse 16-slot-bucket presence test for paged (`!FLAT`) tables without
+    /// touching the 4 KiB `page.pos` heap allocation.
+    #[inline(always)]
+    pub(crate) fn has_page_bloom(&self, k: u32) -> bool {
+        if FLAT {
+            return self.has_coarse(k);
+        }
+        match self.pages.get((k >> PAGE_BITS) as usize) {
+            Some(Some(page)) => {
+                let hit = (page.bloom >> ((k >> 4) & 63)) & 1 != 0;
+                if !hit {
+                    debug_assert_eq!(page.pos[(k & PAGE_MASK) as usize], EMPTY);
+                }
+                hit
+            }
+            _ => false,
+        }
+    }
+
+    /// Like [`Self::has`], but rejects sparse negative probes via the inline
+    /// 16-slot-bucket `Page::bloom` bitmap before touching the 4 KiB `page.pos`
+    /// heap buffer. Kept separate from [`Self::has`] so call-site feature
+    /// gating does not inline a switch check across hundreds of callers.
+    #[inline(always)]
+    pub(crate) fn has_bloom(&self, k: u32) -> bool {
+        if FLAT {
+            return self.has_coarse(k)
+                && self.flat.get(k as usize).is_some_and(|&p| p != EMPTY);
+        }
+        match self.pages.get((k >> PAGE_BITS) as usize) {
+            Some(Some(page)) => {
+                if (page.bloom >> ((k >> 4) & 63)) & 1 == 0 {
+                    debug_assert_eq!(page.pos[(k & PAGE_MASK) as usize], EMPTY);
+                    return false;
+                }
+                page.pos[(k & PAGE_MASK) as usize] != EMPTY
+            }
             _ => false,
         }
     }
@@ -458,6 +511,15 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
             self.bloom.fill(0);
             for &k in &self.keys {
                 self.bloom[(k >> 10) as usize] |= 1u64 << ((k >> 4) & 63);
+            }
+        } else {
+            for page in self.pages.iter_mut().flatten() {
+                page.bloom = 0;
+            }
+            for &k in &self.keys {
+                if let Some(Some(page)) = self.pages.get_mut((k >> PAGE_BITS) as usize) {
+                    page.bloom |= 1u64 << ((k >> 4) & 63);
+                }
             }
         }
         self.fresh_keys.clear();

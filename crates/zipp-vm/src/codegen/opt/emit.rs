@@ -13845,6 +13845,14 @@ impl Em<'_> {
             dynasm!(self.ops
                 ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_REALM_GLOBALS as i8
                 ; jnz => slow
+            );
+            if first_plain_absent.is_none() && crate::vm::class_reproto_latch_enabled() {
+                dynasm!(self.ops
+                    ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CLASS_REPROTO as i8
+                    ; jz => proto_ok
+                );
+            }
+            dynasm!(self.ops
                 ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
                 ; jae => proto_ok
                 ; mov r11, [rdi + JIT_PROTO_RAW_OFFSET as i32]

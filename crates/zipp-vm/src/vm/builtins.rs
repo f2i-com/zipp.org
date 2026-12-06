@@ -2359,13 +2359,16 @@ impl<'p> Vm<'p> {
                 true
             } else {
                 !matches!(own, "slice" | "concat")
-                    && (self.arr_props.is_empty() || !self.arr_props.has(idx))
-                    && (self.proto_of.is_empty()
-                        || matches!(
-                            self.proto_of.raw_bits(idx),
-                            0
-                        )
-                        || self.proto_of.raw_bits(idx) == Value::heap(self.arr_proto).bits())
+                    && (self.arr_props.is_empty()
+                        || !if crate::vm::slot_page_bloom_enabled() {
+                            self.arr_props.has_bloom(idx)
+                        } else {
+                            self.arr_props.has(idx)
+                        })
+                    && (self.proto_of.is_empty() || {
+                        let pbits = self.proto_of.raw_bits(idx);
+                        pbits == 0 || pbits == Value::heap(self.arr_proto).bits()
+                    })
             };
             if direct_ok {
                 builtin_stats_count(self, recv, own);

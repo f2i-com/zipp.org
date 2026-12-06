@@ -1510,7 +1510,13 @@ impl<'p> Vm<'p> {
         // subclassing `Array`) still qualifies when the prototype chain reaches
         // `holder` through plain objects with no `@@iterator` override.
         if slot != 3 {
-            if !self.arr_props.is_empty() && self.arr_props.has(idx) {
+            let has_arr_prop = !self.arr_props.is_empty()
+                && if crate::vm::slot_page_bloom_enabled() {
+                    self.arr_props.has_bloom(idx)
+                } else {
+                    self.arr_props.has(idx)
+                };
+            if has_arr_prop {
                 if let Some(m) = self.arr_props.get(&idx) {
                     if m.pos("@@iterator").is_some()
                         || (closes && m.pos("return").is_some())

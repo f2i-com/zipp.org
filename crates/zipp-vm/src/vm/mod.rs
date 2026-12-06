@@ -254,6 +254,20 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_CLASS_REPROTO_LATCH=1`: disable the monotonic
+    /// `JIT_SLOW_CLASS_REPROTO` latch that skips `proto_of` probes on class
+    /// instances while no class instance has received an explicit prototype
+    /// (same-binary A/B).
+    fn class_reproto_latch_enabled() = "ZIPP_NO_CLASS_REPROTO_LATCH"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_SLOT_PAGE_BLOOM=1`: disable the inline 64-bit 16-slot-bucket
+    /// presence bitmap inside paged `SlotTable::Page` headers (same-binary A/B).
+    fn slot_page_bloom_enabled() = "ZIPP_NO_SLOT_PAGE_BLOOM"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ZERO_ALLOC_INTRINSIC_HAS=1`: bypass zero-allocation
     /// `callable_intrinsic_value` ("name") and borrowed-key `has_property`
     /// exotic/class/TypedArray arms (same-binary A/B).

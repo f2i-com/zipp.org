@@ -376,6 +376,7 @@ impl<'p> Vm<'p> {
         if let Some(p) = over {
             if result.is_heap() {
                 self.heap.clear_leaf(result.heap_index());
+                self.note_class_instance_reproto(result.heap_index());
                 self.note_regexp_custom_proto(result.heap_index());
                 self.proto_of.insert(result.heap_index(), p);
             }

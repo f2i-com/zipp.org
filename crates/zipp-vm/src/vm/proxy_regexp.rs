@@ -1379,6 +1379,14 @@ env_off_switch! {
     fn regexp_pristine_latch_enabled() = "ZIPP_NO_REGEXP_PRISTINE_LATCH"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_REGEXP_REPLACE_OK_INLINE=1`: force
+    /// `Vm::regexp_replace_fast_ok_checked` through an out-of-line call instead
+    /// of inlining its compact warm fast path into `jit_str_replace_direct_reg`
+    /// (same-binary A/B).
+    fn regexp_replace_ok_inline_enabled() = "ZIPP_NO_REGEXP_REPLACE_OK_INLINE"
+}
+
 /// `ZIPP_NO_MATCHALL_BATCH=1` disables the fused matchAll DRAIN (one
 /// host-side scan serving up to [`MATCHALL_BATCH_CAP`] steps): every fused
 /// step goes back to the one-shot B124 slim exec, re-paying the per-step
@@ -1777,7 +1785,7 @@ impl<'p> Vm<'p> {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn regexp_proto_fast_slots_get(&self, m: &ObjMap) -> Option<RegexpProtoFastSlots> {
         let sh = m.shape();
         if sh == crate::shape::DICT {
@@ -1854,11 +1862,39 @@ impl<'p> Vm<'p> {
         self.regexp_replace_fast_ok_checked(re, has_own)
     }
 
-    /// Like [`Self::regexp_replace_fast_ok`], reusing a caller-supplied
-    /// `arr_props.has(re)` result so `jit_str_replace_direct_reg` doesn't probe
-    /// `arr_props` twice.
-    #[inline]
-    pub(crate) fn regexp_replace_fast_ok_checked(&self, re: u32, has_own: bool) -> bool {
+    #[cold]
+    #[inline(never)]
+    fn regexp_replace_own_ok_cold(&self, re: u32) -> bool {
+        if let Some(m) = self.arr_props.get(&re) {
+            if m.pos("exec").is_some()
+                || m.pos("flags").is_some()
+                || m.pos("@@replace").is_some()
+                || Self::FLAG_ACCESSORS
+                    .iter()
+                    .any(|(name, _)| m.pos(name).is_some())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn regexp_replace_proto_slow(&self, m: &ObjMap) -> bool {
+        let intrinsic = |k: &str, id: u16| self.regexp_proto_slot_is_intrinsic(m, k, false, id);
+        let accessor =
+            |name: &str, want: u16| self.regexp_proto_slot_is_intrinsic(m, name, true, want);
+        intrinsic("exec", native::REGEXP_EXEC)
+            && intrinsic("@@replace", native::REGEXP_SYM_REPLACE)
+            && accessor("flags", native::REGEXP_GET_FLAGS)
+            && Self::FLAG_ACCESSORS
+                .iter()
+                .all(|(name, want)| accessor(name, *want))
+    }
+
+    #[inline(always)]
+    fn regexp_replace_fast_ok_core(&self, re: u32, has_own: bool) -> bool {
         let pbits = if regexp_pristine_latch_enabled() && (self.regexp_custom_state & 1) == 0 {
             debug_assert_eq!(
                 self.proto_of.raw_bits(re),
@@ -1877,18 +1913,8 @@ impl<'p> Vm<'p> {
                 return false;
             }
         }
-        if has_own {
-            if let Some(m) = self.arr_props.get(&re) {
-                if m.pos("exec").is_some()
-                    || m.pos("flags").is_some()
-                    || m.pos("@@replace").is_some()
-                    || Self::FLAG_ACCESSORS
-                        .iter()
-                        .any(|(name, _)| m.pos(name).is_some())
-                {
-                    return false;
-                }
-            }
+        if has_own && !self.regexp_replace_own_ok_cold(re) {
+            return false;
         }
         // The fast path starts matching at 0 and does not write `lastIndex`
         // back, which is only unobservable for a NON-sticky pattern whose
@@ -1942,20 +1968,27 @@ impl<'p> Vm<'p> {
                         return true;
                     }
                 }
-                let intrinsic =
-                    |k: &str, id: u16| self.regexp_proto_slot_is_intrinsic(m, k, false, id);
-                let accessor = |name: &str, want: u16| {
-                    self.regexp_proto_slot_is_intrinsic(m, name, true, want)
-                };
-                intrinsic("exec", native::REGEXP_EXEC)
-                    && intrinsic("@@replace", native::REGEXP_SYM_REPLACE)
-                    && accessor("flags", native::REGEXP_GET_FLAGS)
-                    && Self::FLAG_ACCESSORS
-                        .iter()
-                        .all(|(name, want)| accessor(name, *want))
+                self.regexp_replace_proto_slow(m)
             }
             _ => false,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn regexp_replace_fast_ok_checked_ool(&self, re: u32, has_own: bool) -> bool {
+        self.regexp_replace_fast_ok_core(re, has_own)
+    }
+
+    /// Like [`Self::regexp_replace_fast_ok`], reusing a caller-supplied
+    /// `arr_props.has(re)` result so `jit_str_replace_direct_reg` doesn't probe
+    /// `arr_props` twice.
+    #[inline(always)]
+    pub(crate) fn regexp_replace_fast_ok_checked(&self, re: u32, has_own: bool) -> bool {
+        if !regexp_replace_ok_inline_enabled() {
+            return self.regexp_replace_fast_ok_checked_ool(re, has_own);
+        }
+        self.regexp_replace_fast_ok_core(re, has_own)
     }
 
     /// UNOBSERVABLE for `"s".split(re)` to invoke the internal splitter instead

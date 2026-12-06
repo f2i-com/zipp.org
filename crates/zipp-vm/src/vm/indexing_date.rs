@@ -453,7 +453,7 @@ impl<'p> Vm<'p> {
                     && self.heap.version_of(mir.fid & 0x7FFF_FFFF) == e.slot
                     && self.class_proto_epoch == e.over
                     && self.heap.chain_epoch == e.epoch
-                    && !self.proto_of.has(oidx)
+                    && !self.class_inst_has_proto(oidx)
                 {
                     return Some(e.flags & KSM_CLASS_PRESENT != 0);
                 }

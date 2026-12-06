@@ -12837,6 +12837,7 @@ pub(crate) fn emit_keyed_memo_has_stub(
     let dict_path = ops.new_dynamic_label();
     let shaped_absent = ops.new_dynamic_label();
     let shaped_class_has = ops.new_dynamic_label();
+    let class_has_proto_ok = ops.new_dynamic_label();
     let dict_absent = ops.new_dynamic_label();
     let absent_default_proto = ops.new_dynamic_label();
     let check_oidx_proto_default = ops.new_dynamic_label();
@@ -12927,13 +12928,21 @@ pub(crate) fn emit_keyed_memo_has_stub(
         ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
         ; cmp eax, DWORD [r9 + 28]
         ; jne => slow
+    );
+    if crate::vm::class_reproto_latch_enabled() {
+        dynasm!(ops
+            ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CLASS_REPROTO as i8
+            ; jz => class_has_proto_ok
+        );
+    }
+    dynasm!(ops
         ; mov eax, r8d
         ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
-        ; jae > class_has_proto_ok
+        ; jae => class_has_proto_ok
         ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
         ; cmp QWORD [r10 + rax * 8], 0
         ; jne => slow
-        ; class_has_proto_ok:
+        ; => class_has_proto_ok
         ; test ecx, KSM_CLASS_PRESENT as i32
         ; jz => ret_false
         ; mov rax, QWORD Value::TRUE.bits() as i64

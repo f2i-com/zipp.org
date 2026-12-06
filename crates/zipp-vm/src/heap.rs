@@ -13538,7 +13538,7 @@ pub const INTERN_PREFIX_EXTRA: u32 = INTERN_PAD2_COUNT;
 /// prefix, the pad2 table contains multi-character `Str`s.
 pub const INTERN_PINNED_END: u32 = INTERN_PAD2_END;
 
-/// Bit positions inside [`HeapHot::jit_slow_flags`], packing the 7 rare JIT
+/// Bit positions inside [`HeapHot::jit_slow_flags`], packing the 8 rare JIT
 /// slow-path guards into a single byte in the hot mirror cache line.
 pub(crate) const JIT_SLOW_GC_REQUESTED: u8 = 1 << 0;
 pub(crate) const JIT_SLOW_GC_STRESS: u8 = 1 << 1;
@@ -13550,6 +13550,11 @@ pub(crate) const JIT_SLOW_REALM_GLOBALS: u8 = 1 << 4;
 pub(crate) const JIT_SLOW_TRUTHY_HEAP: u8 = 1 << 5;
 #[allow(dead_code)]
 pub(crate) const JIT_SLOW_DEFERRED_NS: u8 = 1 << 6;
+/// Monotonic latch set once any `HeapObj::Object` with `class.is_some()` gets
+/// an explicit `proto_of` entry (`Object.setPrototypeOf`, foreign `new.target`,
+/// or cross-realm adoption). While 0, class-instance lookups skip `proto_of`.
+#[allow(dead_code)]
+pub(crate) const JIT_SLOW_CLASS_REPROTO: u8 = 1 << 7;
 /// Mask of the 5 call-gate flags (`GC_REQUESTED | GC_STRESS | OBJ_REALM | EVAL_SCOPE | REALM_GLOBALS`),
 /// excluding `JIT_SLOW_TRUTHY_HEAP` (set by any non-interned empty string / `0n`) and `JIT_SLOW_DEFERRED_NS`.
 #[allow(dead_code)]

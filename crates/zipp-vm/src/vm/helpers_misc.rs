@@ -15143,7 +15143,7 @@ fn jit_class_read_fill(vm: &mut Vm, obj: Value, key: &str, site_idx: u32, func: 
             // (guarded by `class_proto_epoch` + `class_ver` + `Heap::chain_epoch`).
             // Exclude `"constructor"`: an unmaterialized class prototype still owns its
             // own `constructor` back-reference, which `class_instance_live_proto` skips.
-            if !vm.proto_of.has(idx) && !key.starts_with('#') && key != "constructor" {
+            if !vm.class_inst_has_proto(idx) && !key.starts_with('#') && key != "constructor" {
                 let mut cur = class;
                 let mut pure_chain = true;
                 loop {
@@ -15631,7 +15631,11 @@ pub(crate) extern "win64" fn jit_add_run_prove(vm: *mut core::ffi::c_void, obj_b
         },
         _ => return 0,
     };
-    if idx == vm.obj_proto || !vm.deferred_ns_state.is_empty() || !vm.ic_obj_ok(idx) || vm.proto_of.has(idx) {
+    if idx == vm.obj_proto
+        || !vm.deferred_ns_state.is_empty()
+        || !vm.ic_obj_ok(idx)
+        || vm.class_inst_has_proto(idx)
+    {
         return 0;
     }
     let fid = crate::heap::class_mirror_fid(class);
@@ -16198,7 +16202,7 @@ fn jit_add_way_hit(
             let ok = if w.class == u32::MAX {
                 add_way_proto(vm, idx) == w.proto
             } else {
-                !vm.proto_of.has(idx)
+                !vm.class_inst_has_proto(idx)
                     && vm.heap.version_of(w.class) == w.class_ver
                     && vm.class_proto_epoch == w.epoch
             };
@@ -16230,7 +16234,7 @@ fn jit_add_way_hit(
             return None;
         }
         let (is_class, owner) = if let Some(c) = cls_opt {
-            if vm.proto_of.has(idx) {
+            if vm.class_inst_has_proto(idx) {
                 return None;
             }
             (true, c)
@@ -16507,6 +16511,27 @@ pub(crate) extern "win64" fn jit_set_prop_miss(
             }
         }
     }
+    jit_set_prop_miss_cold(
+        vm, obj_bits, val_bits, func_id, name_idx, site_idx, idx, key_id, mir,
+    )
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn jit_set_prop_miss_cold(
+    vm: &mut Vm,
+    obj_bits: u64,
+    val_bits: u64,
+    func_id: u32,
+    name_idx: u32,
+    site_idx: u32,
+    idx: u32,
+    key_id: u32,
+    mir: crate::heap::HotMirror,
+) -> u64 {
+    let key = &vm.func(func_id as usize).string_constants[name_idx as usize];
     // Store-side shape memo. The memo contains only `(site, shape) -> slot`;
     // every use re-reads the LIVE object, exact key and descriptor before the
     // write. A delete/redefine drops the object to DICT, an append transitions

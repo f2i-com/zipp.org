@@ -2079,7 +2079,7 @@ impl<'p> Vm<'p> {
             }
             if let Some(cidx) = m.class {
                 saw_class = true;
-                if depth == 0 && !m.is_ctor && !self.proto_of.has(cur) {
+                if depth == 0 && !m.is_ctor && !self.class_inst_has_proto(cur) {
                     recv_clean_class = true;
                 }
                 let next = match self.class_member_lookup(cur, cidx, key) {

@@ -1553,6 +1553,7 @@ impl<'p> Vm<'p> {
             .and_then(|m| m.get(&main_proto))
         {
             self.heap.clear_leaf(idx);
+            self.note_class_instance_reproto(idx);
             self.note_regexp_custom_proto(idx);
             self.proto_of.insert(idx, Value::heap(home));
             self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, realm);
@@ -1607,6 +1608,7 @@ impl<'p> Vm<'p> {
         };
         if let Some(&rp) = self.realms.get(r as usize).and_then(|m| m.get(&main_proto)) {
             self.heap.clear_leaf(idx);
+            self.note_class_instance_reproto(idx);
             self.note_regexp_custom_proto(idx);
             self.proto_of.insert(idx, Value::heap(rp));
         }
@@ -1757,6 +1759,7 @@ impl<'p> Vm<'p> {
             _ => return,
         };
         if let Some(&rp) = self.realms.get(r as usize).and_then(|m| m.get(&main_p)) {
+            self.note_class_instance_reproto(idx);
             self.note_regexp_custom_proto(idx);
             self.proto_of.insert(idx, Value::heap(rp));
             self.obj_realm.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_OBJ_REALM, idx, r);

@@ -2897,11 +2897,12 @@ impl Vm<'_> {
 
         // Directed side-table edges traced conditionally from reachable holders.
         let use_bloom = crate::vm::gc_trace_side_bloom_enabled();
+        let use_pbl = crate::vm::slot_page_bloom_enabled();
         let obj = self.heap.get(idx);
         match obj {
             HeapObj::Object(_) => {}
             HeapObj::Array(_) => {
-                if !self.arr_props.is_empty() {
+                if !self.arr_props.is_empty() && (!use_pbl || self.arr_props.has_page_bloom(idx)) {
                     if let Some(m) = self.arr_props.get(&idx) {
                         m_objmap!(m);
                     }
@@ -2922,7 +2923,7 @@ impl Vm<'_> {
             | HeapObj::NativeClosure { .. }
             | HeapObj::Bound { .. }
             | HeapObj::Wrapped { .. } => {
-                if !self.fn_props.is_empty() {
+                if !self.fn_props.is_empty() && (!use_pbl || self.fn_props.has_page_bloom(idx)) {
                     if let Some(m) = self.fn_props.get(&idx) {
                         m_objmap!(m);
                     }

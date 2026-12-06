@@ -1423,7 +1423,7 @@ impl<'p> Vm<'p> {
         // non-reprototyped instances of a `reproto_instances` class remain 100%
         // cacheable in `class_member_cache`.
         if public {
-            if let Some(p) = self.proto_of.get_copied(inst) {
+            if let Some(p) = self.class_inst_proto_copied(inst) {
                 return ClassLookup::Live(p);
             }
         }
@@ -1598,7 +1598,7 @@ impl<'p> Vm<'p> {
     /// else where the class chain leaves the classes. `&self`: nothing is
     /// materialized here.
     pub(crate) fn class_instance_live_proto(&self, inst: u32, class: u32) -> Value {
-        if let Some(p) = self.proto_of.get_copied(inst) {
+        if let Some(p) = self.class_inst_proto_copied(inst) {
             return p;
         }
         let mut cur = class;
@@ -1719,6 +1719,38 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// Fast `proto_of.has(idx)` for a proven class instance (`m.class.is_some()`),
+    /// short-circuited by the monotonic `JIT_SLOW_CLASS_REPROTO` latch.
+    #[inline(always)]
+    pub(crate) fn class_inst_has_proto(&self, idx: u32) -> bool {
+        if crate::vm::class_reproto_latch_enabled()
+            && (self.heap.hot.jit_slow_flags & crate::heap::JIT_SLOW_CLASS_REPROTO) == 0
+        {
+            debug_assert!(
+                !self.proto_of.has(idx),
+                "missed note_class_instance_reproto for slot {idx}"
+            );
+            return false;
+        }
+        self.proto_of.has(idx)
+    }
+
+    /// Fast `proto_of.get_copied(idx)` for a proven class instance
+    /// (`m.class.is_some()`), short-circuited by `JIT_SLOW_CLASS_REPROTO`.
+    #[inline(always)]
+    pub(crate) fn class_inst_proto_copied(&self, idx: u32) -> Option<Value> {
+        if crate::vm::class_reproto_latch_enabled()
+            && (self.heap.hot.jit_slow_flags & crate::heap::JIT_SLOW_CLASS_REPROTO) == 0
+        {
+            debug_assert!(
+                !self.proto_of.has(idx),
+                "missed note_class_instance_reproto for slot {idx}"
+            );
+            return None;
+        }
+        self.proto_of.get_copied(idx)
+    }
+
     /// Object `obj_idx` is getting an explicit `[[Prototype]]`. For a class
     /// instance, flag its class (`ClassData::reproto_instances`, sticky) so its
     /// instances' lookups consult `proto_of` before the member tables.
@@ -1730,6 +1762,8 @@ impl<'p> Vm<'p> {
         let Some(class) = class else {
             return;
         };
+        self.heap
+            .set_jit_slow_flag(crate::heap::JIT_SLOW_CLASS_REPROTO, true);
         let flipped = match self.heap.get_mut(class) {
             HeapObj::Class(c) if !c.reproto_instances => {
                 c.reproto_instances = true;
