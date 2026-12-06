@@ -2003,11 +2003,14 @@ impl<'p> Vm<'p> {
     /// `RegExp.prototype` or on a subclass, so the result depended on the call
     /// shape: `"xay".split(re)` ignored the override that
     /// `String.prototype.split.call("xay", re)` honoured.
-    /// Latch bit 0 of `regexp_custom_state` if `idx` is a `HeapObj::RegExp`.
+    /// Latch `regexp_custom_state` bit 0 (for `RegExp`) and `fn_custom_proto`
+    /// (for `Func`/`Closure`) when `idx` receives a `proto_of` entry.
     #[inline(always)]
     pub(crate) fn note_regexp_custom_proto(&mut self, idx: u32) {
-        if matches!(self.heap.get(idx), HeapObj::RegExp(_)) {
-            self.regexp_custom_state |= 1;
+        match self.heap.get(idx) {
+            HeapObj::RegExp(_) => self.regexp_custom_state |= 1,
+            HeapObj::Func(_) | HeapObj::Closure { .. } => self.fn_custom_proto = 1,
+            _ => {}
         }
     }
 

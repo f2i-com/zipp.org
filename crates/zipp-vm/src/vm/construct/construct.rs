@@ -1827,7 +1827,10 @@ impl<'p> Vm<'p> {
             }
             if sub_proto.is_heap() {
                 self.heap.clear_leaf(oidx);
+                self.fn_custom_proto = 1;
                 self.proto_of.insert(oidx, sub_proto);
+            } else if self.proto_of.has(oidx) {
+                self.fn_custom_proto = 1;
             }
             return Ok(true);
         }

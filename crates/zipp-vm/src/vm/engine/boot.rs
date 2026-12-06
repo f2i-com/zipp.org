@@ -845,6 +845,7 @@ impl<'p> Vm<'p> {
             regexp_ctor: 0,
             regexp_string_iter_proto: 0,
             regexp_custom_state: 0,
+            fn_custom_proto: 0,
             ta_base_ctor: 0,
             ta_base_proto: 0,
             ta_ctors: [0; 12],

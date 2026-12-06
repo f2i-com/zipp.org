@@ -21919,6 +21919,14 @@ impl Heap {
         self.versions[idx as usize].set(v | VERSION_FN_PROPS);
     }
 
+    /// True if slot `idx` has been marked via [`Self::mark_has_side_props`]
+    /// since its current occupant was allocated (false guarantees absent from
+    /// `Vm::fn_props`).
+    #[inline(always)]
+    pub(crate) fn has_side_props(&self, idx: u32) -> bool {
+        self.versions[idx as usize].get() & VERSION_FN_PROPS != 0
+    }
+
     /// One step of slot `idx`'s version when its occupant goes (freed or
     /// replaced): the next occupant starts unguarded and with no side-props bit.
     #[inline(always)]
@@ -22851,17 +22859,62 @@ impl Heap {
     /// Iterative, not recursive: a `s += x` loop builds a left-leaning rope that
     /// can be thousands of nodes deep, which would overflow the stack.
     pub fn write_wtf8(&self, idx: u32, out: &mut Vec<u8>) {
-        // Explicit stack; push the right child then the left so the left is
-        // popped (appended) first — preserving left-to-right concatenation.
-        let mut stack = vec![idx];
-        while let Some(n) = stack.pop() {
-            match self.get(n) {
-                HeapObj::Str(s) => wtf8_push(out, s.as_bytes()),
-                HeapObj::Cons { left, right, .. } => {
-                    stack.push(*right);
-                    stack.push(*left);
+        if !crate::vm::flatten_byte_pool_enabled() {
+            // Explicit stack; push the right child then the left so the left is
+            // popped (appended) first — preserving left-to-right concatenation.
+            let mut stack = vec![idx];
+            while let Some(n) = stack.pop() {
+                match self.get(n) {
+                    HeapObj::Str(s) => wtf8_push(out, s.as_bytes()),
+                    HeapObj::Cons { left, right, .. } => {
+                        stack.push(*right);
+                        stack.push(*left);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            return;
+        }
+        // Tail-iterate down left children using an inline 64-slot right-child
+        // stack (`small`), spilling to `spill` only for ropes deeper than 64
+        // right pushes. Strict LIFO: `small` lies strictly below `spill`.
+        let mut small = [0u32; 64];
+        let mut sp = 0usize;
+        let mut spill: Vec<u32> = Vec::new();
+        let mut cur = idx;
+        loop {
+            match self.get(cur) {
+                HeapObj::Str(s) => {
+                    wtf8_push(out, s.as_bytes());
+                    if let Some(n) = spill.pop() {
+                        cur = n;
+                    } else if sp > 0 {
+                        sp -= 1;
+                        cur = small[sp];
+                    } else {
+                        break;
+                    }
+                }
+                HeapObj::Cons { left, right, .. } => {
+                    let (l, r) = (*left, *right);
+                    if sp < small.len() && spill.is_empty() {
+                        small[sp] = r;
+                        sp += 1;
+                    } else {
+                        spill.push(r);
+                    }
+                    cur = l;
+                }
+                _ => {
+                    if let Some(n) = spill.pop() {
+                        cur = n;
+                    } else if sp > 0 {
+                        sp -= 1;
+                        cur = small[sp];
+                    } else {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -23038,7 +23091,11 @@ impl Heap {
             HeapObj::Cons { len, .. } => *len,
             _ => return,
         };
-        let mut out = Vec::with_capacity(len);
+        let mut out = if crate::vm::flatten_byte_pool_enabled() {
+            self.take_byte_buf(len)
+        } else {
+            Vec::with_capacity(len)
+        };
         self.write_wtf8(idx, &mut out);
         self.objs[idx as usize] = HeapObj::Str(JsStr::from_wtf8(out));
         #[cfg(feature = "jit")]

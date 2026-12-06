@@ -1412,6 +1412,7 @@ impl<'p> Vm<'p> {
                 || matches!(self.heap.get(oi), HeapObj::Closure { func, .. } if *func == fid)
         );
         let fp_info = self.func(fid as usize);
+        let side_guard = crate::vm::fn_prop_side_guard_enabled();
         if fp_info.is_async
             || fp_info.is_generator
             || self.active_realm.is_some()
@@ -1422,44 +1423,71 @@ impl<'p> Vm<'p> {
                 key,
                 "__proto__" | "prototype" | "name" | "length" | "caller" | "arguments"
             )
-            || self.proto_of.has(oi)
-            || (!self.arr_props.is_empty() && self.arr_props.has(oi))
+            || if side_guard && self.fn_custom_proto == 0 {
+                debug_assert!(
+                    !self.proto_of.has(oi),
+                    "missed fn_custom_proto latch for slot {oi}"
+                );
+                false
+            } else {
+                self.proto_of.has(oi)
+            }
+            || (!self.arr_props.is_empty()
+                && if side_guard {
+                    self.arr_props.has_bloom(oi)
+                } else {
+                    self.arr_props.has(oi)
+                })
             || !self.fn_proto_chain_clean()
         {
             return None;
         }
-        if let Some(m) = self.fn_props.get_mut(&oi) {
-            if let Some(pos) = m.pos(key) {
-                let a = m.attr_at(pos);
-                if !a.accessor && a.writable {
-                    m.set_val_at(pos, val);
-                    let vals_ptr = m.vals_ptr_raw() as u64;
-                    self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
-                    return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
+        let maybe_has_fn_props = if side_guard {
+            let f = self.heap.has_side_props(oi);
+            if !f {
+                debug_assert!(
+                    !self.fn_props.has(oi),
+                    "missed mark_has_side_props for fn_props slot {oi}"
+                );
+            }
+            f
+        } else {
+            true
+        };
+        if maybe_has_fn_props {
+            if let Some(m) = self.fn_props.get_mut(&oi) {
+                if let Some(pos) = m.pos(key) {
+                    let a = m.attr_at(pos);
+                    if !a.accessor && a.writable {
+                        m.set_val_at(pos, val);
+                        let vals_ptr = m.vals_ptr_raw() as u64;
+                        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                        return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
+                    }
+                    return None;
                 }
-                return None;
-            }
-            let pos = m.slot_len();
-            m.push_data(key.to_string(), val);
-            let vals_ptr = m.vals_ptr_raw() as u64;
-            self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
-            match key {
-                "call" => self.fn_props_has_call = 1,
-                "apply" => self.fn_props_has_apply = 1,
-                "bind" => self.fn_props_has_bind = 1,
-                _ => {}
-            }
-            if crate::vm::mega_set_fn_guard_enabled() {
-                #[cfg(feature = "jit")]
-                {
-                    debug_assert_eq!(self.heap.hot_mirror_of(oi).shape, crate::shape::DICT);
-                    debug_assert_eq!(self.heap.hot_mirror_of(oi).vals, 0);
+                let pos = m.slot_len();
+                m.push_data(key.to_string(), val);
+                let vals_ptr = m.vals_ptr_raw() as u64;
+                self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+                match key {
+                    "call" => self.fn_props_has_call = 1,
+                    "apply" => self.fn_props_has_apply = 1,
+                    "bind" => self.fn_props_has_bind = 1,
+                    _ => {}
                 }
-                self.heap.version_step(oi);
-            } else {
-                self.heap.bump_version(oi);
+                if crate::vm::mega_set_fn_guard_enabled() {
+                    #[cfg(feature = "jit")]
+                    {
+                        debug_assert_eq!(self.heap.hot_mirror_of(oi).shape, crate::shape::DICT);
+                        debug_assert_eq!(self.heap.hot_mirror_of(oi).vals, 0);
+                    }
+                    self.heap.version_step(oi);
+                } else {
+                    self.heap.bump_version(oi);
+                }
+                return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
             }
-            return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
         }
         #[cfg(not(feature = "safe-sandbox"))]
         let map = {

@@ -268,6 +268,28 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_FN_PROP_SIDE_GUARD=1`: disable the `fn_custom_proto` latch,
+    /// `arr_props.has_bloom`, and `VERSION_FN_PROPS` short-circuit in
+    /// `Vm::set_fn_prop_plain_fast_fid` (same-binary A/B).
+    fn fn_prop_side_guard_enabled() = "ZIPP_NO_FN_PROP_SIDE_GUARD"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_FLATTEN_BYTE_POOL=1`: disable `take_byte_buf` pooling in
+    /// `Heap::flatten_cold` and the inline 64-entry traversal stack in
+    /// `Heap::write_wtf8` (same-binary A/B).
+    fn flatten_byte_pool_enabled() = "ZIPP_NO_FLATTEN_BYTE_POOL"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_KEYED_HAS_SKIP_NON_OBJ=1`: disable the `mir.vals == 0`
+    /// non-`Object` guard before probing `keyed_slot_memo` in `keyed_memo_has`
+    /// (same-binary A/B).
+    #[cfg_attr(not(all(feature = "jit", not(feature = "safe-sandbox"))), allow(dead_code))]
+    fn keyed_has_skip_non_obj_enabled() = "ZIPP_NO_KEYED_HAS_SKIP_NON_OBJ"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ZERO_ALLOC_INTRINSIC_HAS=1`: bypass zero-allocation
     /// `callable_intrinsic_value` ("name") and borrowed-key `has_property`
     /// exotic/class/TypedArray arms (same-binary A/B).
@@ -4219,6 +4241,10 @@ pub struct Vm<'p> {
     /// When 0 (virtually all JS programs), regex fast-ok guards skip both the
     /// 1.4 MB `proto_of` lookup and the 2-level paged `arr_props` lookup.
     regexp_custom_state: u8,
+    /// Monotonic latch set once any `HeapObj::Func` or `HeapObj::Closure`
+    /// receives an explicit `proto_of` entry (sits in the padding byte right
+    /// after `regexp_custom_state`, zero extra `Vm` size).
+    fn_custom_proto: u8,
     /// The `%TypedArray%` intrinsic (abstract base ctor) + its prototype, the 11
     /// concrete TypedArray ctors + their prototypes (indexed by `kind`), and the
     /// `ArrayBuffer`/`DataView` ctors + prototypes. 0 until setup.

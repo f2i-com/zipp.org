@@ -465,6 +465,12 @@ impl<'p> Vm<'p> {
                 if self.heap.arr_mirror_live(oidx) {
                     return None;
                 }
+                if mir.vals == 0
+                    && crate::vm::keyed_has_skip_non_obj_enabled()
+                    && !matches!(self.heap.get(oidx), HeapObj::Object(_))
+                {
+                    return None;
+                }
                 let e = self.keyed_slot_memo[keyed_memo_index(oidx, kidx)];
                 if e.owner == oidx
                     && e.key == kidx

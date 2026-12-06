@@ -652,8 +652,17 @@ impl PropsTable {
 
     #[inline]
     pub(crate) fn get_mut(&mut self, k: &u32) -> Option<&mut crate::heap::ObjMap> {
-        self.note(*k);
-        self.table.get_mut(k)
+        let found = self.table.get_mut(k)?;
+        let key = *k;
+        if !self.touched_overflow && self.touched.last() != Some(&key) {
+            if self.touched.len() < TOUCHED_MAX {
+                self.touched.push(key);
+            } else {
+                self.touched_overflow = true;
+                self.touched = Vec::new();
+            }
+        }
+        Some(found)
     }
 
     #[inline]
