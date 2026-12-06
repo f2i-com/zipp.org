@@ -789,7 +789,7 @@ pub(crate) fn compile(
     class_read: &ClassReadPlan,
     callees: &OptCallees,
     env: &Env,
-) -> Option<(JitFn, u64, rustc_hash::FxHashSet<u32>, Vec<u32>)> {
+) -> Option<(JitFn, u64, u8, rustc_hash::FxHashSet<u32>, Vec<u32>)> {
     if stress_every() != 0 && STRESS_COUNTDOWN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         STRESS_COUNTDOWN.store(stress_every(), std::sync::atomic::Ordering::Relaxed);
     }
@@ -889,7 +889,7 @@ pub(crate) fn compile(
         }
     }
     let alloc = alloc::allocate(&func, None);
-    let (f, d3_entry) = emit::emit(&func, &alloc, env.prop_key_ids, &env.shared_stubs)?;
+    let (f, d3_entry, d3_arg_mask) = emit::emit(&func, &alloc, env.prop_key_ids, &env.shared_stubs)?;
     // The reads built knowing nothing of their receivers: the ones a replan
     // may build better (`Jit::opt_slow_read_due`).
     let opt_slow_helper = crate::vm::jit_opt_get_prop_slow as *const () as u64;
@@ -926,7 +926,7 @@ pub(crate) fn compile(
             func.inlined,
         );
     }
-    Some((f, d3_entry, plain, func.inlined_callees))
+    Some((f, d3_entry, d3_arg_mask, plain, func.inlined_callees))
 }
 
 impl super::Jit {

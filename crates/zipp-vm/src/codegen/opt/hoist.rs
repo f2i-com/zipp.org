@@ -3808,6 +3808,11 @@ pub(crate) fn optimize_regexp_exec(
         any_spans = true;
     }
 
+    #[cfg(not(feature = "safe-sandbox"))]
+    if crate::vm::str_slice_match_fuse_enabled() && fuse_str_slice_match(f, proto) {
+        any_spans = true;
+    }
+
     if any_spans {
         let mut fs_live = vec![false; f.states.len()];
         for blk in &f.blocks {
@@ -3825,6 +3830,235 @@ pub(crate) fn optimize_regexp_exec(
             }
         }
     }
+}
+
+/// Fuse single-use `str.slice(start).match(re)` (when `.match(re)` is already
+/// `RegExpExecMode::Spans` or `BoolOnly`) directly into `Op::RegExpMethod` with
+/// `this_ssa = str`, `callee_v = slice_callee`, `arg1_v = Some(start)`, and
+/// `ip`/`fs` moved back to the `slice` call so any guard decline replays
+/// `str.slice(start)` with zero observable effects.
+#[cfg(not(feature = "safe-sandbox"))]
+fn fuse_str_slice_match(f: &mut Func, proto: &crate::bytecode::FuncProto) -> bool {
+    use crate::bytecode::RegExpMethod as R;
+    let has_cand = f.blocks.iter().any(|blk| {
+        blk.insts.iter().any(|&v| {
+            matches!(
+                f.insts[v as usize].op,
+                Op::RegExpMethod {
+                    op: R::Match,
+                    exec_mode: RegExpExecMode::Spans { .. } | RegExpExecMode::BoolOnly,
+                    arg0_v: Some(_),
+                    arg1_v: None,
+                    argc: 1,
+                    ..
+                }
+            )
+        })
+    });
+    if !has_cand {
+        return false;
+    }
+    let nv = f.insts.len();
+    let mut use_cnt = vec![0u32; nv];
+    let mut in_term_or_phi = vec![false; nv];
+    let mut in_entry = vec![false; nv];
+    let mut fs_users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nv];
+
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for (pos, &v) in blk.insts.iter().enumerate() {
+            let inst = &f.insts[v as usize];
+            inst.op.for_each_operand(|u| use_cnt[u as usize] += 1);
+            if let Op::Phi(ins) = &inst.op {
+                for &u in ins {
+                    use_cnt[u as usize] += 1;
+                    in_term_or_phi[u as usize] = true;
+                }
+            }
+            if let Some(sid) = inst.fs {
+                let st = &f.states[sid as usize];
+                for &(_, u) in &st.regs {
+                    fs_users[u as usize].push((bi, pos));
+                }
+                if !st.virt_cells.is_empty() || !st.virt_closures.is_empty() {
+                    // Conservative: skip if scalarized cells/closures appear in a FrameState.
+                    for &(_, u) in &st.regs {
+                        fs_users[u as usize].push((usize::MAX, usize::MAX));
+                    }
+                }
+            }
+        }
+        match blk.term {
+            Term::Branch { cond, .. } => in_term_or_phi[cond as usize] = true,
+            Term::Switch { val, .. } | Term::Return(val) => in_term_or_phi[val as usize] = true,
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &blk.entry_state {
+            for &(_, u) in regs {
+                in_entry[u as usize] = true;
+            }
+        }
+    }
+
+    let mut changed = false;
+    let mut deleted: FxHashSet<V> = FxHashSet::default();
+    for bi in 0..f.blocks.len() {
+        let len = f.blocks[bi].insts.len();
+        for ev_pos in 0..len {
+            let ev = f.blocks[bi].insts[ev_pos];
+            let Op::RegExpMethod {
+                op: R::Match,
+                exec_mode: RegExpExecMode::Spans { .. } | RegExpExecMode::BoolOnly,
+                callee_v: match_prop_v,
+                this_ssa: slice_v,
+                arg0_v: Some(re_v),
+                arg1_v: None,
+                argc: 1,
+                ..
+            } = f.insts[ev as usize].op
+            else {
+                continue;
+            };
+            if deleted.contains(&slice_v) || deleted.contains(&match_prop_v) {
+                continue;
+            }
+            if use_cnt[slice_v as usize] != 2
+                || use_cnt[match_prop_v as usize] != 1
+                || in_term_or_phi[slice_v as usize]
+                || in_term_or_phi[match_prop_v as usize]
+                || in_entry[slice_v as usize]
+                || in_entry[match_prop_v as usize]
+            {
+                continue;
+            }
+            let Op::CallOut {
+                lane: CallLane::Prop { obj_v: mp_obj, name: mp_name, .. },
+                ..
+            } = f.insts[match_prop_v as usize].op
+            else {
+                continue;
+            };
+            if mp_obj != slice_v
+                || proto
+                    .string_constants
+                    .get(mp_name as usize)
+                    .map(String::as_str)
+                    != Some("match")
+            {
+                continue;
+            }
+            let Op::CallOut {
+                ip: slice_ip,
+                argc: 1,
+                lane:
+                    CallLane::Plain {
+                        callee_v: slice_callee_v,
+                        this_v: Some(orig_s_v),
+                        args_v: [Some(start_v), None, None],
+                        ..
+                    },
+                ..
+            } = f.insts[slice_v as usize].op
+            else {
+                continue;
+            };
+            let Some(slice_fs) = f.insts[slice_v as usize].fs else {
+                continue;
+            };
+            let Op::CallOut {
+                lane: CallLane::Prop { obj_v: sc_obj, name: sc_name, .. },
+                ..
+            } = f.insts[slice_callee_v as usize].op
+            else {
+                continue;
+            };
+            if sc_obj != orig_s_v
+                || proto
+                    .string_constants
+                    .get(sc_name as usize)
+                    .map(String::as_str)
+                    != Some("slice")
+            {
+                continue;
+            }
+            if f.insts[orig_s_v as usize].rep != Rep::Tagged
+                || f.insts[re_v as usize].rep != Rep::Tagged
+                || f.insts[slice_callee_v as usize].rep != Rep::Tagged
+                || !matches!(
+                    f.insts[start_v as usize].rep,
+                    Rep::Tagged | Rep::I32 | Rep::F64
+                )
+            {
+                continue;
+            }
+            let Some(slice_pos) = f.blocks[bi].insts[..ev_pos]
+                .iter()
+                .position(|&x| x == slice_v)
+            else {
+                continue;
+            };
+            let Some(mp_pos) = f.blocks[bi].insts[slice_pos + 1..ev_pos]
+                .iter()
+                .position(|&x| x == match_prop_v)
+                .map(|o| slice_pos + 1 + o)
+            else {
+                continue;
+            };
+            // Ensure neither `slice_v` nor `match_prop_v` is observed by any
+            // FrameState outside the fused `(slice_pos..=ev_pos)` window.
+            let slice_fs_ok = fs_users[slice_v as usize]
+                .iter()
+                .all(|&(b, p)| b == bi && p > slice_pos && p <= ev_pos);
+            let mp_fs_ok = fs_users[match_prop_v as usize]
+                .iter()
+                .all(|&(b, p)| b == bi && p > mp_pos && p <= ev_pos);
+            if !slice_fs_ok || !mp_fs_ok {
+                continue;
+            }
+            // Ensure every instruction between `slice_v` and `ev` (besides
+            // `match_prop_v`) is pure, non-throwing, and independent of them.
+            let mid_ok = f.blocks[bi].insts[slice_pos + 1..ev_pos]
+                .iter()
+                .all(|&mv| {
+                    mv == match_prop_v
+                        || matches!(
+                            f.insts[mv as usize].op,
+                            Op::ConstI32(_)
+                                | Op::ConstF64(_)
+                                | Op::ConstBool(_)
+                                | Op::ConstTagged(_)
+                                | Op::Param(_)
+                                | Op::UpvalGet(_)
+                                | Op::RegExpLitProbe { .. }
+                        )
+                });
+            if !mid_ok {
+                continue;
+            }
+            if let Op::RegExpMethod {
+                callee_v,
+                this_ssa,
+                arg1_v,
+                ip,
+                ..
+            } = &mut f.insts[ev as usize].op
+            {
+                *this_ssa = orig_s_v;
+                *callee_v = slice_callee_v;
+                *arg1_v = Some(start_v);
+                *ip = slice_ip;
+            }
+            f.insts[ev as usize].fs = Some(slice_fs);
+            deleted.insert(slice_v);
+            deleted.insert(match_prop_v);
+            changed = true;
+        }
+    }
+    if changed {
+        for blk in &mut f.blocks {
+            blk.insts.retain(|v| !deleted.contains(v));
+        }
+    }
+    changed
 }
 
 /// Fuse single-use `Op::TaggedToF64(Op::GetIndex { ta: Some(_), keyed: None,

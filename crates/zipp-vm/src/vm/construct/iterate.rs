@@ -727,7 +727,15 @@ impl<'p> Vm<'p> {
         Ok(Value::heap(idx))
     }
 
+    #[inline]
     pub(crate) fn is_callable(&self, mut v: Value) -> bool {
+        #[cfg(feature = "jit")]
+        if crate::vm::array_cb_fast_path_enabled()
+            && v.is_heap()
+            && self.heap.hot_mirror_of(v.heap_index()).fid < crate::heap::FID_MIRROR_FUNC_MAX
+        {
+            return true;
+        }
         loop {
             // An [[IsHTMLDDA]] exotic (`document.all`) is callable (returns undefined).
             if v.is_heap() && self.is_htmldda_index(v.heap_index()) {

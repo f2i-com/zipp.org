@@ -4481,6 +4481,10 @@ pub struct Jit {
     /// Direct Tier-O-to-Tier-O register-call entry pointers, indexed by `func_id`
     /// (`0` = no D3 entry). Cleared on every eviction or non-Tier-O recompile.
     pub(crate) d3_table: Vec<u64>,
+    /// Bitmask of positional JS arguments read by `func_id`'s D3 body
+    /// (`bit 0` = arg 0 / `Param(1)`, `bit 1` = arg 1 / `Param(2)`, `bit 2` = arg 2 / `Param(3)`).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) d3_arg_mask: Vec<u8>,
     /// Cache-line-co-located raw bases, lengths, and native `call_depth` for
     /// D3 and CROSS3 native call probes.
     pub(crate) hot: JitHotTables,
@@ -5876,6 +5880,10 @@ impl Jit {
                     self.hot.d3_evict_gen = self.hot.d3_evict_gen.wrapping_add(1);
                 }
             }
+            #[cfg(not(feature = "safe-sandbox"))]
+            if let Some(m) = self.d3_arg_mask.get_mut(i) {
+                *m = 0b111;
+            }
             return;
         }
         if self.d3_table.len() <= i {
@@ -5892,6 +5900,21 @@ impl Jit {
         // callers compiled earlier (e.g. `or(a, b)` trees) re-engage D3.
         self.d3_tainted.0.fill(0);
         self.d3_partial_streak.0.fill(0);
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) fn set_d3_arg_mask(&mut self, func_id: u32, mask: u8) {
+        let i = func_id as usize;
+        if self.d3_arg_mask.len() <= i {
+            self.d3_arg_mask.resize(i + 1, 0b111);
+        }
+        self.d3_arg_mask[i] = mask;
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    pub(crate) fn d3_arg_mask_of(&self, func_id: u32) -> u8 {
+        self.d3_arg_mask.get(func_id as usize).copied().unwrap_or(0b111)
     }
 
     #[inline]
@@ -6197,7 +6220,7 @@ impl Jit {
                     route_epoch,
                     opt_non_d3: &self.opt_non_d3,
                 };
-                if let Some((f, d3_entry, plain, inlined_callees)) =
+                if let Some((f, d3_entry, _d3_arg_mask, plain, inlined_callees)) =
                     opt::compile(proto, func_id, prop_shape, cross_plan, class_read, opt_callees, &env)
                 {
                     self.opt_plain_reads.insert(func_id, plain);
@@ -6292,6 +6315,8 @@ impl Jit {
                             .is_some_and(|r| (r.dyn_flags & CROSS_DYN_OK) != 0)
                     {
                         self.set_d3_entry(func_id, d3_entry);
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        self.set_d3_arg_mask(func_id, _d3_arg_mask);
                         self.opt_non_d3.remove(&func_id);
                     } else {
                         self.opt_non_d3.insert(func_id);

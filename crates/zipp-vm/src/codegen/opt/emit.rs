@@ -10088,6 +10088,83 @@ impl Em<'_> {
                     return;
                 }
                 let s = i.fs.expect("RegExpMethod has a frame state");
+                #[cfg(not(feature = "safe-sandbox"))]
+                if let (R::Match, 1, Some(a0), Some(start_v)) = (op, argc, arg0_v, arg1_v) {
+                    let slice_req_masks: Option<u64> = match exec_mode {
+                        RegExpExecMode::Spans {
+                            req_len_mask,
+                            req_num_mask,
+                            req_str_mask,
+                            allow_named,
+                            require_arr_iter,
+                        } => Some(
+                            (req_len_mask as u64)
+                                | ((req_num_mask as u64) << 16)
+                                | ((req_str_mask as u64) << 32)
+                                | (u64::from(allow_named) << 48)
+                                | (u64::from(require_arr_iter) << 49),
+                        ),
+                        RegExpExecMode::BoolOnly => None,
+                        RegExpExecMode::Normal => unreachable!("slice_from fusion only rewrites Spans/BoolOnly"),
+                    };
+                    self.stress_check(s);
+                    let deopt = self.use_stub(Some(s));
+                    let rt = self.gpr(this_ssa, RDX);
+                    dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
+                    let ra = self.gpr(a0, RDX);
+                    dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    let rc = self.gpr(callee_v, RDX);
+                    dynasm!(self.ops ; mov [rsp + 32], Rq(rc));
+                    match self.rep(start_v) {
+                        Rep::Tagged => {
+                            let rs = self.gpr(start_v, RAX);
+                            dynasm!(self.ops ; mov r8, Rq(rs));
+                        }
+                        Rep::I32 => {
+                            let rs = self.gpr(start_v, RAX);
+                            dynasm!(self.ops
+                                ; mov eax, Rd(rs)
+                                ; mov r10, QWORD Value::int(0).bits() as i64
+                                ; or rax, r10
+                                ; mov r8, rax
+                            );
+                        }
+                        Rep::F64 => {
+                            let xs = self.xmm(start_v, X1);
+                            dynasm!(self.ops
+                                ; movq rax, Rx(xs)
+                                ; mov r10, QWORD Value::num(f64::NAN).bits() as i64
+                                ; ucomisd Rx(xs), Rx(xs)
+                                ; cmovp rax, r10
+                                ; mov r8, rax
+                            );
+                        }
+                        _ => unreachable!("slice_from fusion guards start_v rep"),
+                    }
+                    let helper_ptr = if let Some(req_masks) = slice_req_masks {
+                        dynasm!(self.ops
+                            ; mov r10, QWORD req_masks as i64
+                            ; mov [rsp + 40], r10
+                        );
+                        crate::vm::jit_str_slice_match_spans as *const () as i64
+                    } else {
+                        crate::vm::jit_str_slice_match_bool as *const () as i64
+                    };
+                    dynasm!(self.ops
+                        ; mov r9, [rsp + 8]
+                        ; mov rdx, [rsp + 0]
+                        ; mov rcx, rdi
+                        ; mov rax, QWORD helper_ptr
+                        ; call rax
+                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                        ; cmp rax, r10
+                        ; je => deopt
+                    );
+                    let (d, st) = self.dst_gpr(v);
+                    dynasm!(self.ops ; mov Rq(d), rax);
+                    self.done_gpr(d, st);
+                    return;
+                }
                 if let (
                     R::Exec | R::Match,
                     RegExpExecMode::Spans {
@@ -16864,7 +16941,7 @@ pub(crate) fn emit(
     a: &Alloc,
     prop_key_ids: &[u32],
     shared: &super::super::proto_mem::SharedStubAddrs,
-) -> Option<(JitFn, u64)> {
+) -> Option<(JitFn, u64, u8)> {
     let mut ops = crate::codegen::new_x64_asm();
     let block_labels: Vec<DynamicLabel> = f.blocks.iter().map(|_| ops.new_dynamic_label()).collect();
     let stubs: Vec<DynamicLabel> = f.states.iter().map(|_| ops.new_dynamic_label()).collect();
@@ -17324,6 +17401,19 @@ pub(crate) fn emit(
             .insts
             .iter()
             .any(|&v| matches!(f.insts[v as usize].op, Op::Param(0)) && d3_uses[v as usize] > 0);
+        let mut d3_arg_mask_local = 0u8;
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !d3_can_ret[bi] {
+                continue;
+            }
+            for &v in &b.insts {
+                if let Op::Param(k) = f.insts[v as usize].op {
+                    if (1..=3).contains(&k) && d3_uses[v as usize] > 0 {
+                        d3_arg_mask_local |= 1u8 << (k - 1);
+                    }
+                }
+            }
+        }
         let mut d3_gpr_saves: Vec<u8> = Vec::new();
         let mut d3_xmm_saves: Vec<u8> = Vec::new();
         let (mut d3_uses_r8, mut d3_uses_r9, mut d3_uses_x4, mut d3_uses_x5) = (false, false, false, false);
@@ -17877,20 +17967,24 @@ pub(crate) fn emit(
             );
         }
         ops = d3_em.ops;
-        Some(d3_off)
+        Some((d3_off, d3_arg_mask_local))
     } else {
         None
     };
     let buf = crate::codegen::finalize_code(ops)?;
     let entry = buf.ptr(dynasmrt::AssemblyOffset(0));
-    let d3_entry = d3_offset.map_or(0, |off| {
-        let addr = buf.ptr(off) as u64;
-        if d3_kind == D3Kind::CommitTailMut {
-            addr | 1
-        } else {
-            addr
+    let (d3_entry, d3_arg_mask) = match d3_offset {
+        Some((off, mask)) => {
+            let addr = buf.ptr(off) as u64;
+            let tagged = if d3_kind == D3Kind::CommitTailMut {
+                addr | 1
+            } else {
+                addr
+            };
+            (tagged, mask)
         }
-    });
+        None => (0, 0b111),
+    };
     // `ZIPP_OPT_DUMP=<dir>`: the body's bytes, for a disassembler.
     if let Some(dir) = crate::env_var_os("ZIPP_OPT_DUMP") {
         let path = std::path::Path::new(&dir).join(format!("opt_fn{}.bin", f.func_id));
@@ -17905,5 +17999,6 @@ pub(crate) fn emit(
             osr_heads: Box::new([]),
         },
         d3_entry,
+        d3_arg_mask,
     ))
 }

@@ -913,6 +913,8 @@ impl<'p> Vm<'p> {
             closure_new_target: crate::slot_table::SlotTable::default(),
             finalize_shapes: rustc_hash::FxHashMap::default(),
             finalize_memo: [(u32::MAX, u16::MAX, 0); crate::vm::natives::FINALIZE_MEMO_SLOTS],
+            #[cfg(not(feature = "safe-sandbox"))]
+            species_witness: core::cell::Cell::new(crate::vm::ArraySpeciesWitness::default()),
             species_memo: core::cell::Cell::new((u32::MAX, 0, u32::MAX, 0, 0)),
             spreadable_memo: core::cell::Cell::new((u32::MAX, u32::MAX)),
             obj_proto_add_clear_ver: core::cell::Cell::new(u32::MAX),
@@ -1102,6 +1104,8 @@ impl<'p> Vm<'p> {
             array_iter_witness: Default::default(),
             array_subproto_iter_memo: Default::default(),
             regexp_proto_slots: Default::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            str_match_slot_memo: std::cell::Cell::new((u32::MAX, 0)),
             throw_type_error: Value::UNDEFINED,
             iterator_ctor: 0,
             dollar262: 0,

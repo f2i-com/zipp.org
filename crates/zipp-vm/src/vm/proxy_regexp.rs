@@ -4910,6 +4910,10 @@ impl<'p> Vm<'p> {
                 lazy.subj = input_val;
                 lazy.subj_idx = s_idx;
                 lazy.ascii = ascii;
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                    lazy.input_start = 0;
+                }
                 lazy.ranges[0] = Some((mstart as u32, mend as u32));
                 lazy.ranges[2] = Some((0, mstart as u32));
                 lazy.ranges[3] = Some((mend as u32, subj_units as u32));
@@ -4962,6 +4966,8 @@ impl<'p> Vm<'p> {
                     ranges,
                     ascii,
                     has_caps,
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    input_start: 0,
                 });
             }
         } else {
@@ -5040,6 +5046,7 @@ impl<'p> Vm<'p> {
                 lazy.subj = input_val;
                 lazy.subj_idx = s_idx;
                 lazy.ascii = ascii;
+                lazy.input_start = 0;
                 lazy.ranges[0] = Some((mstart as u32, mend as u32));
                 lazy.ranges[2] = Some((0, mstart as u32));
                 lazy.ranges[3] = Some((mend as u32, subj_units as u32));
@@ -5073,6 +5080,7 @@ impl<'p> Vm<'p> {
             lazy.subj = input_val;
             lazy.subj_idx = s_idx;
             lazy.ascii = ascii;
+            lazy.input_start = 0;
             lazy.ranges[0] = Some((mstart as u32, mend as u32));
             lazy.ranges[2] = Some((0, mstart as u32));
             lazy.ranges[3] = Some((mend as u32, subj_units as u32));
@@ -5093,6 +5101,7 @@ impl<'p> Vm<'p> {
             ranges,
             ascii,
             has_caps: false,
+            input_start: 0,
         });
     }
 
@@ -5134,6 +5143,7 @@ impl<'p> Vm<'p> {
             lazy.subj = input_val;
             lazy.subj_idx = s_idx;
             lazy.ascii = ascii;
+            lazy.input_start = 0;
             lazy.ranges[0] = Some((mstart as u32, mend as u32));
             lazy.ranges[1] = last_paren;
             lazy.ranges[2] = Some((0, mstart as u32));
@@ -5165,7 +5175,72 @@ impl<'p> Vm<'p> {
             ranges,
             ascii,
             has_caps: true,
+            input_start: 0,
         });
+    }
+
+    /// Deferred Annex B statics for a fused `str.slice(slice_start).match(re)`
+    /// ASCII match (`slice_start > 0`). All offsets (`mstart`, `mend`, `caps`)
+    /// are absolute byte indices inside `s_idx`, while `RegExp.input` is
+    /// deferred (`regexp_last[0] = Value::UNDEFINED`, `lazy.input_start = slice_start`).
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn regexp_record_statics_sliced_ascii(
+        &mut self,
+        orig_val: Value,
+        s_idx: u32,
+        slice_start: u32,
+        mstart: usize,
+        mend: usize,
+        caps: &[Option<std::ops::Range<usize>>],
+        subj_units: usize,
+    ) {
+        if slice_start == 0 {
+            self.regexp_record_statics_caps(orig_val, s_idx, mstart, mend, caps, subj_units, true);
+            return;
+        }
+        if self.regexp_last.len() == 14 {
+            self.regexp_last[0] = Value::UNDEFINED;
+        } else {
+            self.regexp_last.clear();
+            self.regexp_last.resize(14, Value::UNDEFINED);
+        }
+        let has_caps = !caps.is_empty();
+        let n = caps.len().min(9);
+        let last_paren = if has_caps {
+            caps.last()
+                .and_then(|c| c.as_ref())
+                .map(|r| (slice_start + r.start as u32, slice_start + r.end as u32))
+        } else {
+            None
+        };
+        let lazy = self.regexp_last_lazy.get_or_insert(RegexpLastLazy {
+            subj: orig_val,
+            subj_idx: s_idx,
+            ranges: [None; 13],
+            ascii: true,
+            has_caps: false,
+            input_start: slice_start,
+        });
+        let had_caps = lazy.has_caps;
+        lazy.subj = orig_val;
+        lazy.subj_idx = s_idx;
+        lazy.ascii = true;
+        lazy.input_start = slice_start;
+        lazy.ranges[0] = Some((mstart as u32, mend as u32));
+        lazy.ranges[1] = last_paren;
+        lazy.ranges[2] = Some((slice_start, mstart as u32));
+        lazy.ranges[3] = Some((mend as u32, subj_units as u32));
+        for i in 0..n {
+            lazy.ranges[4 + i] = caps[i]
+                .as_ref()
+                .map(|r| (slice_start + r.start as u32, slice_start + r.end as u32));
+        }
+        if had_caps && n < 9 {
+            lazy.ranges[4 + n..13].fill(None);
+        }
+        lazy.has_caps = has_caps;
     }
 
     /// Build the RegExpBuiltinExec result array for successful match `m`:
@@ -5785,6 +5860,8 @@ impl<'p> Vm<'p> {
         let subj = lazy.subj;
         let ranges = lazy.ranges;
         let ascii = lazy.ascii;
+        #[cfg(not(feature = "safe-sandbox"))]
+        let input_start = lazy.input_start;
         // A non-ASCII subject is decoded to UTF-16 once for all thirteen
         // slices — the text `exec` matched against, whose unit offsets the
         // ranges index. The hardened profile charges the decode buffer as
@@ -5874,6 +5951,14 @@ impl<'p> Vm<'p> {
                 None => self.alloc_str(String::new()),
             };
             self.regexp_last[1 + i] = value;
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if input_start != 0 && ascii && self.regexp_last[0] == Value::UNDEFINED {
+            let subj_len = match self.heap.get(subj_idx) {
+                HeapObj::Str(js) => js.as_bytes().len(),
+                _ => 0,
+            };
+            self.regexp_last[0] = self.ascii_slice_value(subj_idx, input_start as usize..subj_len);
         }
         self.regexp_last_lazy = None;
         Ok(())
@@ -6500,7 +6585,15 @@ impl<'p> Vm<'p> {
         let ngroups = self.exec_spans.ngroups as usize;
         let s_idx = self.exec_spans.s_idx;
         let re_idx = self.exec_spans.re_idx;
-        let input_val = self.exec_spans.subject;
+        let input_val = if valid == 1 && self.exec_spans.slice_start != 0 {
+            let subj_len = match self.heap.get(s_idx) {
+                HeapObj::Str(js) => js.as_bytes().len(),
+                _ => 0,
+            };
+            self.ascii_slice_value(s_idx, self.exec_spans.slice_start as usize..subj_len)
+        } else {
+            self.exec_spans.subject
+        };
         let has_named = self.exec_spans.has_named != 0;
         let spans = self.exec_spans.spans;
         let mstart = spans[0] as usize;
@@ -7670,6 +7763,7 @@ impl<'p> Vm<'p> {
                 self.exec_spans.match_index_u16 = mstart;
                 self.exec_spans.subject = string;
                 self.exec_spans.materialized = Value::UNDEFINED;
+                self.exec_spans.slice_start = 0;
                 self.exec_spans.valid = 1;
                 if mstart == mend {
                     self.set_regexp_last_index(regexp, mend as u64 + 1);
@@ -7757,10 +7851,16 @@ impl<'p> Vm<'p> {
             ranges: [None; 13],
             ascii: true,
             has_caps: false,
+            #[cfg(not(feature = "safe-sandbox"))]
+            input_start: 0,
         });
         lazy.subj = input_val;
         lazy.subj_idx = s_idx;
         lazy.ascii = true;
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            lazy.input_start = 0;
+        }
         lazy.ranges[0] = Some((mstart, mend));
         lazy.ranges[1] = last_paren;
         lazy.ranges[2] = Some((0, mstart));
@@ -9394,6 +9494,15 @@ impl<'p> Vm<'p> {
             }
             vm.ascii_slice_value(s_idx, st..en)
         }
+        let arg_mask = if crate::vm::replace_double_scan_enabled() {
+            let fid = self.heap.hot_mirror_of(cb_idx).fid;
+            self.jit.d3_arg_mask_of(fid)
+        } else {
+            0b111
+        };
+        let need_whole = (arg_mask & 1) != 0;
+        let need_arg1 = (arg_mask & 2) != 0;
+        let need_arg2 = (arg_mask & 4) != 0;
         while mi < n_matches {
             if self.heap.gc_requested {
                 ok = false;
@@ -9406,44 +9515,63 @@ impl<'p> Vm<'p> {
                 mi += 1;
                 continue;
             }
-            let whole = slice_ascii_inline(self, s_idx, st, en);
+            let whole = if need_whole {
+                slice_ascii_inline(self, s_idx, st, en)
+            } else {
+                Value::UNDEFINED
+            };
             let off_val = if st <= i32::MAX as usize {
                 Value::int(st as i32)
             } else {
                 Value::num(st as f64)
             };
             let (arg1, arg2) = match ngroups {
-                0 => (off_val, Value::heap(s_idx)),
+                0 => (
+                    if need_arg1 { off_val } else { Value::UNDEFINED },
+                    if need_arg2 { Value::heap(s_idx) } else { Value::UNDEFINED },
+                ),
                 1 => {
-                    let cs = flat[base + 2];
-                    let ce = flat[base + 3];
-                    let c0 = if cs == u32::MAX {
+                    let c0 = if !need_arg1 {
                         Value::UNDEFINED
-                    } else if cs as usize == st && ce as usize == en {
-                        whole
                     } else {
-                        slice_ascii_inline(self, s_idx, cs as usize, ce as usize)
+                        let cs = flat[base + 2];
+                        let ce = flat[base + 3];
+                        if cs == u32::MAX {
+                            Value::UNDEFINED
+                        } else if need_whole && cs as usize == st && ce as usize == en {
+                            whole
+                        } else {
+                            slice_ascii_inline(self, s_idx, cs as usize, ce as usize)
+                        }
                     };
-                    (c0, off_val)
+                    (c0, if need_arg2 { off_val } else { Value::UNDEFINED })
                 }
                 _ => {
-                    let cs0 = flat[base + 2];
-                    let ce0 = flat[base + 3];
-                    let c0 = if cs0 == u32::MAX {
+                    let c0 = if !need_arg1 {
                         Value::UNDEFINED
-                    } else if cs0 as usize == st && ce0 as usize == en {
-                        whole
                     } else {
-                        slice_ascii_inline(self, s_idx, cs0 as usize, ce0 as usize)
+                        let cs0 = flat[base + 2];
+                        let ce0 = flat[base + 3];
+                        if cs0 == u32::MAX {
+                            Value::UNDEFINED
+                        } else if need_whole && cs0 as usize == st && ce0 as usize == en {
+                            whole
+                        } else {
+                            slice_ascii_inline(self, s_idx, cs0 as usize, ce0 as usize)
+                        }
                     };
-                    let cs1 = flat[base + 4];
-                    let ce1 = flat[base + 5];
-                    let c1 = if cs1 == u32::MAX {
+                    let c1 = if !need_arg2 {
                         Value::UNDEFINED
-                    } else if cs1 as usize == st && ce1 as usize == en {
-                        whole
                     } else {
-                        slice_ascii_inline(self, s_idx, cs1 as usize, ce1 as usize)
+                        let cs1 = flat[base + 4];
+                        let ce1 = flat[base + 5];
+                        if cs1 == u32::MAX {
+                            Value::UNDEFINED
+                        } else if need_whole && cs1 as usize == st && ce1 as usize == en {
+                            whole
+                        } else {
+                            slice_ascii_inline(self, s_idx, cs1 as usize, ce1 as usize)
+                        }
                     };
                     (c0, c1)
                 }
@@ -9638,12 +9766,45 @@ impl<'p> Vm<'p> {
         }
     }
 
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn regex_replace_ascii_str_pre(
+        &mut self,
+        s_idx: u32,
+        re: u32,
+        repl: Value,
+        global: bool,
+        known_first: Option<(bool, Option<(usize, usize)>)>,
+    ) -> Result<Value, Thrown> {
+        self.regex_replace_ascii_inner(s_idx, re, repl, global, Some(known_first))
+    }
+
     fn regex_replace_ascii(
         &mut self,
         s_idx: u32,
         re: u32,
         repl: Value,
         global: bool,
+    ) -> Result<Value, Thrown> {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            self.regex_replace_ascii_inner(s_idx, re, repl, global, None)
+        }
+        #[cfg(feature = "safe-sandbox")]
+        {
+            self.regex_replace_ascii_inner(s_idx, re, repl, global)
+        }
+    }
+
+    fn regex_replace_ascii_inner(
+        &mut self,
+        s_idx: u32,
+        re: u32,
+        repl: Value,
+        global: bool,
+        #[cfg(not(feature = "safe-sandbox"))] known_str_first: Option<
+            Option<(bool, Option<(usize, usize)>)>,
+        >,
     ) -> Result<Value, Thrown> {
         let subj_len_hint = match self.heap.get(s_idx) {
             HeapObj::Str(js) => js.as_bytes().len(),
@@ -9691,7 +9852,7 @@ impl<'p> Vm<'p> {
             // functions, so proving 0 matches via `pure_literal_finder`, `ascii_plan`,
             // or `ascii_prefilter` returns `s_idx` immediately without touching `regress`.
             let repl_fast = crate::vm::regex_replace_fast_enabled();
-            let repl_is_callable = self.is_callable(repl);
+            let repl_is_callable = known_str_first.is_none() && self.is_callable(repl);
             if repl_is_callable {
                 let no_match = match (self.heap.get(s_idx), self.heap.get(re)) {
                     (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
@@ -9730,7 +9891,10 @@ impl<'p> Vm<'p> {
                     self.heap.flatten(repl_idx);
                 }
                 if matches!(self.heap.get(repl_idx), HeapObj::Str(_)) {
-                    let pre_fast_first: Option<(bool, Option<(usize, usize)>)> = if repl_fast {
+                    let pre_fast_first: Option<(bool, Option<(usize, usize)>)> =
+                        if let Some(pre) = known_str_first {
+                            pre
+                        } else if repl_fast {
                         match (self.heap.get(s_idx), self.heap.get(re)) {
                             (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
                                 let subj_b = sj.as_bytes();

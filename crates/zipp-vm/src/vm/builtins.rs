@@ -2385,7 +2385,7 @@ impl<'p> Vm<'p> {
                 };
                 return if is_arr {
                     if let Some(lane) = self.array_cb_lane(idx, own) {
-                        return self.array_cb_run(idx, lane, args);
+                        return self.array_cb_run_plain(idx, lane, args);
                     }
                     // `stack.unshift(names[i])`: the dense mutators a plain
                     // call reaches through `jit_array_mutate`.

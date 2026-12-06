@@ -2567,6 +2567,244 @@ unsafe fn gemv_load_bias(bias_ptr: *const u8, bias_kind: u32, r: usize) -> f64 {
     }
 }
 
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn gemv_tile4x4_add_xc(
+    acc: core::arch::x86_64::__m256d,
+    base: *const f32,
+    cols: usize,
+    xc0: core::arch::x86_64::__m256d,
+    xc1: core::arch::x86_64::__m256d,
+    xc2: core::arch::x86_64::__m256d,
+    xc3: core::arch::x86_64::__m256d,
+) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::*;
+    let a0 = unsafe { _mm_loadu_ps(base) };
+    let a1 = unsafe { _mm_loadu_ps(base.add(cols)) };
+    let a2 = unsafe { _mm_loadu_ps(base.add(cols * 2)) };
+    let a3 = unsafe { _mm_loadu_ps(base.add(cols * 3)) };
+    let t0 = _mm_unpacklo_ps(a0, a1);
+    let t1 = _mm_unpacklo_ps(a2, a3);
+    let t2 = _mm_unpackhi_ps(a0, a1);
+    let t3 = _mm_unpackhi_ps(a2, a3);
+    let acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movelh_ps(t0, t1)), xc0));
+    let acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(t1, t0)), xc1));
+    let acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movelh_ps(t2, t3)), xc2));
+    _mm256_add_pd(acc, _mm256_mul_pd(_mm256_cvtps_pd(_mm_movehl_ps(t3, t2)), xc3))
+}
+
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn gemv_tile4x1_add_f64(
+    acc: core::arch::x86_64::__m256d,
+    base: *const f32,
+    cols: usize,
+    xc: core::arch::x86_64::__m256d,
+) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::*;
+    let v = unsafe { _mm_set_ps(*base.add(cols * 3), *base.add(cols * 2), *base.add(cols), *base) };
+    _mm256_add_pd(acc, _mm256_mul_pd(_mm256_cvtps_pd(v), xc))
+}
+
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn gemv_load_bias4(bias_ptr: *const u8, bias_kind: u32, r: usize) -> core::arch::x86_64::__m256d {
+    unsafe {
+        core::arch::x86_64::_mm256_set_pd(
+            gemv_load_bias(bias_ptr, bias_kind, r + 3),
+            gemv_load_bias(bias_ptr, bias_kind, r + 2),
+            gemv_load_bias(bias_ptr, bias_kind, r + 1),
+            gemv_load_bias(bias_ptr, bias_kind, r),
+        )
+    }
+}
+
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn gemv_widen_x(x_ptr: *const f32, dst: *mut f64, len: usize) {
+    use core::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let v = _mm_loadu_ps(x_ptr.add(i));
+            _mm256_storeu_pd(dst.add(i), _mm256_cvtps_pd(v));
+        }
+        i += 4;
+    }
+    while i < len {
+        unsafe {
+            *dst.add(i) = *x_ptr.add(i) as f64;
+        }
+        i += 1;
+    }
+}
+
+/// 24/16/8-row × 4-col transposed AVX GEMV with uninitialized pre-widened
+/// `x_f64` stack buffer and in-register `xc0..xc3` broadcasts (zero stack
+/// memset, zero YMM spills). Keeps 6 (or 4) independent `__m256d` `vaddpd`
+/// chains in flight while preserving strict `vmulpd` + `vaddpd` (never FMA)
+/// in exact left-to-right column order (100% bit-for-bit IEEE-754 identical).
+#[target_feature(enable = "avx")]
+unsafe fn gemv_f32_avx_wide(
+    w_ptr: *const f32,
+    x_ptr: *const f32,
+    out_ptr: *mut f32,
+    bias_ptr: *const u8,
+    n_rows: usize,
+    cols: usize,
+    bias_kind: u32,
+) {
+    use core::arch::x86_64::*;
+    const X_CHUNK: usize = 256;
+    if n_rows < 16 || cols < 4 {
+        unsafe {
+            gemv_f32_avx(w_ptr, x_ptr, out_ptr, bias_ptr, n_rows, cols, bias_kind);
+        }
+        return;
+    }
+    let mut x_buf = core::mem::MaybeUninit::<[f64; X_CHUNK]>::uninit();
+    let x_buf_ptr = x_buf.as_mut_ptr() as *mut f64;
+    let pre_widened = cols <= X_CHUNK;
+    if pre_widened {
+        unsafe { gemv_widen_x(x_ptr, x_buf_ptr, cols) };
+    }
+    let row4 = cols * 4;
+    let mut r = 0usize;
+    // Prefer 24-row (6 accumulators) when `n_rows >= 24` and leaving a multiple of 16 or 0,
+    // so 96 = 4×24 (zero tail), 64 = 4×16 (zero tail), 32 = 2×16 (zero tail).
+    while r + 24 <= n_rows && (n_rows - r) != 32 && (n_rows - r) != 64 {
+        let mut a0 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r) };
+        let mut a1 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r + 4) };
+        let mut a2 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r + 8) };
+        let mut a3 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r + 12) };
+        let mut a4 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r + 16) };
+        let mut a5 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r + 20) };
+        let w_base = unsafe { w_ptr.add(r * cols) };
+        let mut c0 = 0usize;
+        while c0 < cols {
+            let chunk = (cols - c0).min(X_CHUNK);
+            if !pre_widened {
+                unsafe { gemv_widen_x(x_ptr.add(c0), x_buf_ptr, chunk) };
+            }
+            let xp_base = x_buf_ptr as *const f64;
+            let mut k = 0usize;
+            while k + 4 <= chunk {
+                let xp = unsafe { xp_base.add(k) };
+                let xc0 = unsafe { _mm256_broadcast_sd(&*xp) };
+                let xc1 = unsafe { _mm256_broadcast_sd(&*xp.add(1)) };
+                let xc2 = unsafe { _mm256_broadcast_sd(&*xp.add(2)) };
+                let xc3 = unsafe { _mm256_broadcast_sd(&*xp.add(3)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile4x4_add_xc(a0, p, cols, xc0, xc1, xc2, xc3);
+                    a1 = gemv_tile4x4_add_xc(a1, p.add(row4), cols, xc0, xc1, xc2, xc3);
+                    a2 = gemv_tile4x4_add_xc(a2, p.add(row4 * 2), cols, xc0, xc1, xc2, xc3);
+                    a3 = gemv_tile4x4_add_xc(a3, p.add(row4 * 3), cols, xc0, xc1, xc2, xc3);
+                    a4 = gemv_tile4x4_add_xc(a4, p.add(row4 * 4), cols, xc0, xc1, xc2, xc3);
+                    a5 = gemv_tile4x4_add_xc(a5, p.add(row4 * 5), cols, xc0, xc1, xc2, xc3);
+                }
+                k += 4;
+            }
+            while k < chunk {
+                let xc = unsafe { _mm256_broadcast_sd(&*xp_base.add(k)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile4x1_add_f64(a0, p, cols, xc);
+                    a1 = gemv_tile4x1_add_f64(a1, p.add(row4), cols, xc);
+                    a2 = gemv_tile4x1_add_f64(a2, p.add(row4 * 2), cols, xc);
+                    a3 = gemv_tile4x1_add_f64(a3, p.add(row4 * 3), cols, xc);
+                    a4 = gemv_tile4x1_add_f64(a4, p.add(row4 * 4), cols, xc);
+                    a5 = gemv_tile4x1_add_f64(a5, p.add(row4 * 5), cols, xc);
+                }
+                k += 1;
+            }
+            c0 += chunk;
+        }
+        unsafe {
+            _mm_storeu_ps(out_ptr.add(r), _mm256_cvtpd_ps(a0));
+            _mm_storeu_ps(out_ptr.add(r + 4), _mm256_cvtpd_ps(a1));
+            _mm_storeu_ps(out_ptr.add(r + 8), _mm256_cvtpd_ps(a2));
+            _mm_storeu_ps(out_ptr.add(r + 12), _mm256_cvtpd_ps(a3));
+            _mm_storeu_ps(out_ptr.add(r + 16), _mm256_cvtpd_ps(a4));
+            _mm_storeu_ps(out_ptr.add(r + 20), _mm256_cvtpd_ps(a5));
+        }
+        r += 24;
+    }
+    while r + 16 <= n_rows {
+        let mut a0 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r) };
+        let mut a1 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r + 4) };
+        let mut a2 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r + 8) };
+        let mut a3 = unsafe { gemv_load_bias4(bias_ptr, bias_kind, r + 12) };
+        let w_base = unsafe { w_ptr.add(r * cols) };
+        let mut c0 = 0usize;
+        while c0 < cols {
+            let chunk = (cols - c0).min(X_CHUNK);
+            if !pre_widened {
+                unsafe { gemv_widen_x(x_ptr.add(c0), x_buf_ptr, chunk) };
+            }
+            let xp_base = x_buf_ptr as *const f64;
+            let mut k = 0usize;
+            while k + 4 <= chunk {
+                let xp = unsafe { xp_base.add(k) };
+                let xc0 = unsafe { _mm256_broadcast_sd(&*xp) };
+                let xc1 = unsafe { _mm256_broadcast_sd(&*xp.add(1)) };
+                let xc2 = unsafe { _mm256_broadcast_sd(&*xp.add(2)) };
+                let xc3 = unsafe { _mm256_broadcast_sd(&*xp.add(3)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile4x4_add_xc(a0, p, cols, xc0, xc1, xc2, xc3);
+                    a1 = gemv_tile4x4_add_xc(a1, p.add(row4), cols, xc0, xc1, xc2, xc3);
+                    a2 = gemv_tile4x4_add_xc(a2, p.add(row4 * 2), cols, xc0, xc1, xc2, xc3);
+                    a3 = gemv_tile4x4_add_xc(a3, p.add(row4 * 3), cols, xc0, xc1, xc2, xc3);
+                }
+                k += 4;
+            }
+            while k < chunk {
+                let xc = unsafe { _mm256_broadcast_sd(&*xp_base.add(k)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile4x1_add_f64(a0, p, cols, xc);
+                    a1 = gemv_tile4x1_add_f64(a1, p.add(row4), cols, xc);
+                    a2 = gemv_tile4x1_add_f64(a2, p.add(row4 * 2), cols, xc);
+                    a3 = gemv_tile4x1_add_f64(a3, p.add(row4 * 3), cols, xc);
+                }
+                k += 1;
+            }
+            c0 += chunk;
+        }
+        unsafe {
+            _mm_storeu_ps(out_ptr.add(r), _mm256_cvtpd_ps(a0));
+            _mm_storeu_ps(out_ptr.add(r + 4), _mm256_cvtpd_ps(a1));
+            _mm_storeu_ps(out_ptr.add(r + 8), _mm256_cvtpd_ps(a2));
+            _mm_storeu_ps(out_ptr.add(r + 12), _mm256_cvtpd_ps(a3));
+        }
+        r += 16;
+    }
+    if r < n_rows {
+        let bias_stride = match bias_kind {
+            1 | 8 => 8usize,
+            7 => 4usize,
+            _ => 0usize,
+        };
+        let bias_tail = if bias_stride == 0 {
+            bias_ptr
+        } else {
+            unsafe { bias_ptr.add(r * bias_stride) }
+        };
+        unsafe {
+            gemv_f32_avx(
+                w_ptr.add(r * cols),
+                x_ptr,
+                out_ptr.add(r),
+                bias_tail,
+                n_rows - r,
+                cols,
+                bias_kind,
+            );
+        }
+    }
+}
+
 /// 8-row × 4-col transposed AVX GEMV (`out[r] = bias[r] + sum_c (f64)W[r,c] * (f64)x[c]`).
 /// Uses strict `vmulpd` + `vaddpd` (never FMA) in exact left-to-right column order
 /// so every output element is 100% bit-for-bit IEEE-754 identical to the scalar JS loop.
@@ -2817,15 +3055,27 @@ extern "win64" fn jit_ta_gemv_f32(args: *const TaGemvArgs) -> u64 {
     };
     unsafe {
         if avx {
-            gemv_f32_avx(
-                a.w_ptr,
-                a.x_ptr,
-                a.out_ptr,
-                a.bias_ptr,
-                n_rows,
-                cols,
-                a.bias_kind,
-            );
+            if crate::vm::gemv_wide_avx_enabled() {
+                gemv_f32_avx_wide(
+                    a.w_ptr,
+                    a.x_ptr,
+                    a.out_ptr,
+                    a.bias_ptr,
+                    n_rows,
+                    cols,
+                    a.bias_kind,
+                );
+            } else {
+                gemv_f32_avx(
+                    a.w_ptr,
+                    a.x_ptr,
+                    a.out_ptr,
+                    a.bias_ptr,
+                    n_rows,
+                    cols,
+                    a.bias_kind,
+                );
+            }
         } else {
             gemv_f32_sse2(
                 a.w_ptr,

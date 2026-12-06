@@ -1367,6 +1367,27 @@ impl<'p> Vm<'p> {
         mode: EachMode,
         this_arg: Value,
     ) -> Result<Option<Value>, Thrown> {
+        self.array_each_inner(idx, cb, mode, this_arg, false)
+    }
+
+    pub(crate) fn array_each_plain(
+        &mut self,
+        idx: u32,
+        cb: Value,
+        mode: EachMode,
+        this_arg: Value,
+    ) -> Result<Option<Value>, Thrown> {
+        self.array_each_inner(idx, cb, mode, this_arg, crate::vm::array_cb_fast_path_enabled())
+    }
+
+    fn array_each_inner(
+        &mut self,
+        idx: u32,
+        cb: Value,
+        mode: EachMode,
+        this_arg: Value,
+        plain_proto: bool,
+    ) -> Result<Option<Value>, Thrown> {
         // IsCallable(callback) precedes iteration: map/filter/forEach on an EMPTY
         // array with a non-callable callback must still throw TypeError.
         if !self.is_callable(cb) {
@@ -1411,10 +1432,19 @@ impl<'p> Vm<'p> {
                 } else {
                     0
                 };
-                if self.array_species_is_default(receiver) {
+                let default_species = if plain_proto {
+                    self.array_species_proto_is_default()
+                } else {
+                    self.array_species_is_default(receiver)
+                };
+                if default_species {
                     (None, None)
-                } else if let Some(sp) = self.array_clean_subclass_species_proto(receiver, slen) {
-                    (None, Some(sp))
+                } else if !plain_proto {
+                    if let Some(sp) = self.array_clean_subclass_species_proto(receiver, slen) {
+                        (None, Some(sp))
+                    } else {
+                        (self.array_species_create(receiver, slen)?, None)
+                    }
                 } else {
                     (self.array_species_create(receiver, slen)?, None)
                 }
@@ -1716,6 +1746,18 @@ impl<'p> Vm<'p> {
                         EachMode::ForEach => {}
                     }
                     i += 1;
+                }
+                if crate::vm::array_cb_fast_path_enabled() && i == snapshot_len {
+                    return Ok(Some(match mode {
+                        EachMode::ForEach => Value::UNDEFINED,
+                        EachMode::Map | EachMode::Filter => {
+                            let arr = self.alloc_array_current_realm(out);
+                            if let Some(sp) = species_sub_proto {
+                                self.proto_of.insert(arr.heap_index(), sp);
+                            }
+                            arr
+                        }
+                    }));
                 }
                 start = i;
             }
@@ -2092,6 +2134,7 @@ impl<'p> Vm<'p> {
     /// `filter`, `splice` and `concat` read both by name and called the
     /// getter: a recursion through `f(...rest.slice(0, 3))` spent a fifth of
     /// its time there.
+    #[inline]
     pub(crate) fn array_species_is_default(&self, original: Value) -> bool {
         if !original.is_heap() || self.arr_proto == 0 || self.array_ctor == 0 {
             return false;
@@ -2103,12 +2146,41 @@ impl<'p> Vm<'p> {
         {
             return false;
         }
+        self.array_species_proto_is_default()
+    }
+
+    /// Prototype/constructor half of [`Self::array_species_is_default`] when the
+    /// caller already proved the receiver is a plain `HeapObj::Array` with no own
+    /// `arr_props` and `[[Prototype]] === %Array.prototype%`.
+    #[inline]
+    pub(crate) fn array_species_proto_is_default(&self) -> bool {
+        if self.arr_proto == 0 || self.array_ctor == 0 {
+            return false;
+        }
+        let (ap_ver, ctor_ver) = (
+            self.heap.version_of(self.arr_proto),
+            self.heap.version_of(self.array_ctor),
+        );
+        #[cfg(not(feature = "safe-sandbox"))]
+        if crate::vm::array_cb_fast_path_enabled() {
+            // SAFETY: single-threaded VM; witness pointers belong to `arr_proto`
+            // and `array_ctor` pinned below `gc_floor`, whose value columns cannot
+            // move or change data/accessor kind while their heap versions stand.
+            let w = unsafe { &*self.species_witness.as_ptr() };
+            if w.ctor_slot_ptr != 0
+                && w.ap_ver == ap_ver
+                && w.ctor_ver == ctor_ver
+                && unsafe { *(w.ctor_slot_ptr as *const u64) } == Value::heap(self.array_ctor).bits()
+                && unsafe { *(w.species_slot_ptr as *const u64) } == w.species_bits
+            {
+                return true;
+            }
+        }
         let (HeapObj::Object(ap), HeapObj::Object(ctor)) =
             (self.heap.get(self.arr_proto), self.heap.get(self.array_ctor))
         else {
             return false;
         };
-        let (ap_ver, ctor_ver) = (self.heap.version_of(self.arr_proto), self.heap.version_of(self.array_ctor));
         let (mv, ms, cv, cs, getter) = self.species_memo.get();
         if mv == ap_ver && cv == ctor_ver {
             // The slots are where the last full check found them; their
@@ -2116,11 +2188,29 @@ impl<'p> Vm<'p> {
             // version), and the getter is still the SPECIES_GET native.
             let (ms, cs) = (ms as usize, cs as usize);
             let g = Value::from_bits(getter);
-            return ap.val_get_ref(ms).is_some_and(|v| *v == Value::heap(self.array_ctor))
+            let ok = ap.val_get_ref(ms).is_some_and(|v| *v == Value::heap(self.array_ctor))
                 && !ap.is_accessor_at(ms)
                 && ctor.val_get_ref(cs).is_some_and(|v| v.bits() == getter)
                 && ctor.is_accessor_at(cs)
                 && matches!(self.heap.get(g.heap_index()), HeapObj::Native(id) if *id == native::SPECIES_GET);
+            #[cfg(not(feature = "safe-sandbox"))]
+            if ok
+                && crate::vm::array_cb_fast_path_enabled()
+                && self.gc_floor != 0
+                && self.arr_proto < self.gc_floor
+                && self.array_ctor < self.gc_floor
+                && g.heap_index() < self.gc_floor
+            {
+                let sz = core::mem::size_of::<Value>();
+                self.species_witness.set(crate::vm::ArraySpeciesWitness {
+                    ap_ver,
+                    ctor_ver,
+                    ctor_slot_ptr: ap.vals_ptr_raw() as usize + ms * sz,
+                    species_slot_ptr: ctor.vals_ptr_raw() as usize + cs * sz,
+                    species_bits: getter,
+                });
+            }
+            return ok;
         }
         let Some(ms) = ap.pos("constructor").filter(|&slot| {
             !ap.attr_at(slot).accessor && ap.val_at(slot) == Value::heap(self.array_ctor)
@@ -2135,7 +2225,24 @@ impl<'p> Vm<'p> {
         }) else {
             return false;
         };
-        self.species_memo.set((ap_ver, ms as u32, ctor_ver, cs as u32, ctor.val_at(cs).bits()));
+        let g = ctor.val_at(cs);
+        self.species_memo.set((ap_ver, ms as u32, ctor_ver, cs as u32, g.bits()));
+        #[cfg(not(feature = "safe-sandbox"))]
+        if crate::vm::array_cb_fast_path_enabled()
+            && self.gc_floor != 0
+            && self.arr_proto < self.gc_floor
+            && self.array_ctor < self.gc_floor
+            && g.heap_index() < self.gc_floor
+        {
+            let sz = core::mem::size_of::<Value>();
+            self.species_witness.set(crate::vm::ArraySpeciesWitness {
+                ap_ver,
+                ctor_ver,
+                ctor_slot_ptr: ap.vals_ptr_raw() as usize + ms * sz,
+                species_slot_ptr: ctor.vals_ptr_raw() as usize + cs * sz,
+                species_bits: g.bits(),
+            });
+        }
         true
     }
 
@@ -3793,6 +3900,19 @@ impl<'p> Vm<'p> {
     /// `array_cb_lane`'s driver, called last by the function that asked: its
     /// result is written where that function's caller reads it.
     #[inline(always)]
+    pub(crate) fn array_cb_run_plain(&mut self, idx: u32, lane: CbLane, args: &[Value]) -> Result<Option<Value>, Thrown> {
+        match lane {
+            CbLane::Scan(kind) => self.array_scan(idx, kind, args),
+            CbLane::Each(mode) => self.array_each_plain(
+                idx,
+                args.first().copied().unwrap_or(Value::UNDEFINED),
+                mode,
+                args.get(1).copied().unwrap_or(Value::UNDEFINED),
+            ),
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn array_cb_run(&mut self, idx: u32, lane: CbLane, args: &[Value]) -> Result<Option<Value>, Thrown> {
         match lane {
             CbLane::Scan(kind) => self.array_scan(idx, kind, args),
@@ -5316,6 +5436,9 @@ impl<'p> Vm<'p> {
                             }
                             acc = Value::from_bits(r_bits);
                             i += 1;
+                        }
+                        if crate::vm::array_cb_fast_path_enabled() && i == snapshot_len {
+                            return Ok(Some(acc));
                         }
                         start = i;
                     }

@@ -204,6 +204,35 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_GEMV_WIDE_AVX=1`: fall back to the 8-row AVX GEMV kernel in
+    /// `jit_ta_gemv_f32` instead of the 32/16-row pre-widened kernel (same-binary A/B).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn gemv_wide_avx_enabled() = "ZIPP_NO_GEMV_WIDE_AVX"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_STR_SLICE_MATCH_FUSE=1`: disable Tier O single-use
+    /// `str.slice(start).match(re)` span/bool fusion (same-binary A/B).
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn str_slice_match_fuse_enabled() = "ZIPP_NO_STR_SLICE_MATCH_FUSE"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_REPLACE_DOUBLE_SCAN=1`: disable passing the initial fast match from
+    /// `jit_str_replace_direct_reg` into `regex_replace_ascii` and skipping unused
+    /// match/capture allocations in `try_regex_replace_ascii_d3_pure` (same-binary A/B).
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn replace_double_scan_enabled() = "ZIPP_NO_REPLACE_DOUBLE_SCAN"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_ARRAY_CB_FAST_PATH=1`: disable `ArraySpeciesWitness`, the
+    /// hot-mirror `is_callable` fast path, and the D3 completion early return in
+    /// `array_each` (same-binary A/B).
+    fn array_cb_fast_path_enabled() = "ZIPP_NO_ARRAY_CB_FAST_PATH"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ZERO_ALLOC_INTRINSIC_HAS=1`: bypass zero-allocation
     /// `callable_intrinsic_value` ("name") and borrowed-key `has_property`
     /// exotic/class/TypedArray arms (same-binary A/B).
@@ -1614,6 +1643,16 @@ pub(crate) enum ModuleRequestPhase {
 /// `RegExp.leftContext` read still has to slice. `subj_idx` is its heap index (the
 /// form `ascii_slice_value` takes). `None` in `ranges` is the empty string, which
 /// is what the eager form pushed for a non-participating capture.
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ArraySpeciesWitness {
+    pub(crate) ap_ver: u32,
+    pub(crate) ctor_ver: u32,
+    pub(crate) ctor_slot_ptr: usize,
+    pub(crate) species_slot_ptr: usize,
+    pub(crate) species_bits: u64,
+}
+
 pub(crate) struct RegexpLastLazy {
     pub subj: Value,
     pub subj_idx: u32,
@@ -1634,6 +1673,11 @@ pub(crate) struct RegexpLastLazy {
     /// True when any capture range (`ranges[1]` or `ranges[4..13]`) may be
     /// `Some`, so a subsequent zero-capture match knows whether to clear them.
     pub has_caps: bool,
+    /// Starting byte offset within `subj` for fused `str.slice(start).match(re)`
+    /// ASCII matches (`0` for whole-string matches). When non-zero, `regexp_last[0]`
+    /// holds `Value::UNDEFINED` until materialised (unless overwritten by `RegExp.input = x`).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub input_start: u32,
 }
 
 /// The standard named properties of a pristine RegExp match-result Array.
@@ -4646,6 +4690,11 @@ pub struct Vm<'p> {
     /// version, its @@species slot, the default getter's bits); a version of
     /// `u32::MAX` is empty. A version guards a slot's position, never its
     /// value: the values are re-read on every hit.
+    /// Direct slot-pointer witness for `Vm::array_species_proto_is_default`:
+    /// pins `%Array.prototype%.constructor` and `%Array%[@@species]` while both
+    /// objects and the intrinsic `SPECIES_GET` native live below `gc_floor`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    species_witness: core::cell::Cell<ArraySpeciesWitness>,
     species_memo: core::cell::Cell<(u32, u32, u32, u32, u64)>,
     /// The versions of %Array.prototype% and %Object.prototype% at which
     /// neither held `@@isConcatSpreadable` (`array_spreadable_by_default`);
@@ -5091,6 +5140,10 @@ pub struct Vm<'p> {
     /// The slots of `exec` and `test` in %RegExp.prototype%'s map where
     /// `Vm::regexp_proto_pos` last found them, rechecked by key on every use.
     regexp_proto_slots: [std::cell::Cell<u32>; 2],
+    /// Memoized `(version_of(str_proto), match_slot)` for fast intrinsic
+    /// `String.prototype.match` verification in fused `str.slice(start).match(re)`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    str_match_slot_memo: std::cell::Cell<(u32, u32)>,
     /// The single canonical %ThrowTypeError% intrinsic — shared by
     /// Function.prototype.{caller,arguments} and a strict (unmapped) arguments
     /// object's `callee` poison-pill, so all references compare `===`.
@@ -5589,6 +5642,9 @@ pub(crate) struct ExecSpansCache {
     pub(crate) match_index_u16: u32,
     pub(crate) subject: Value,
     pub(crate) materialized: Value,
+    /// Starting byte offset inside `subject` for fused `str.slice(start).match(re)`
+    /// (`0` for whole-string matches).
+    pub(crate) slice_start: u32,
 }
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -5603,6 +5659,7 @@ impl ExecSpansCache {
         match_index_u16: 0,
         subject: Value::UNDEFINED,
         materialized: Value::UNDEFINED,
+        slice_start: 0,
     };
 }
 

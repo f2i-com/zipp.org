@@ -159,7 +159,11 @@ impl<'p> Vm<'p> {
                 // $1..$9) may be deferred ranges after an ASCII match — build them
                 // now. Only slot 0 (`input`) is always already materialised; slot 1
                 // joined the deferred set in B71.
-                if slot >= 1 {
+                #[cfg(not(feature = "safe-sandbox"))]
+                let lazy_input = self.regexp_last.first().copied() == Some(Value::UNDEFINED);
+                #[cfg(feature = "safe-sandbox")]
+                let lazy_input = false;
+                if slot >= 1 || lazy_input {
                     self.regexp_last_materialise()?;
                 }
                 match self.regexp_last.get(slot).copied() {
