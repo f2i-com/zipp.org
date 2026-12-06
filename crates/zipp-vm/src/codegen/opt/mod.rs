@@ -581,6 +581,20 @@ pub(crate) fn opt_matchall_count_fuse_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_MATCH_COUNT_FUSE=1`: disable Tier-O fusion of
+    /// `(str.match(re) ?? []).length` and `(str.match(re) || []).length`
+    /// into `RegExpExecMode::CountOnly` (`jit_str_match_count_reg`) (same-binary A/B).
+    #[cfg_attr(feature = "safe-sandbox", allow(dead_code))]
+    fn opt_match_count_fuse_on() = "ZIPP_NO_OPT_MATCH_COUNT_FUSE"
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+#[inline]
+pub(crate) fn opt_match_count_fuse_enabled() -> bool {
+    opt_match_count_fuse_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_POLY_FALSE_THREAD=1`: disable fast-way-only edge threading
     /// of consecutive identical `GetPropPoly`/`GetPropShape` + `StrictEqBits`
     /// branch checks in Tier O (same-binary A/B).
@@ -910,6 +924,10 @@ pub(crate) fn compile(
         print_ir(&func, "built");
     }
     hoist::optimize(&mut func);
+    #[cfg(not(feature = "safe-sandbox"))]
+    if opt_match_count_fuse_enabled() {
+        hoist::fuse_match_count(&mut func, env.generic);
+    }
     if show_ir {
         print_ir(&func, "optimised");
     }

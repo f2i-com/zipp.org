@@ -370,6 +370,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_TIERC_YIELD_ROUTE_EPOCH=1`: keep requiring `global_route_epoch == 0`
+    /// on Tier C direct `yield_entry` transitions even when the target region
+    /// executes no global loads or stores (same-binary A/B).
+    fn tierc_yield_route_epoch_enabled() = "ZIPP_NO_TIERC_YIELD_ROUTE_EPOCH"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_TIERC_DV_LANE=1`: a Tier C DataView accessor call takes the
     /// general method route, as before `jit_dv_method_call`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -5112,13 +5119,31 @@ pub(crate) fn compile_proto_mem(
                 let slow_call = ops.new_dynamic_label();
                 let after_helper = ops.new_dynamic_label();
                 let bail_helper = crate::vm::jit_tierc_region_bail as *const () as usize;
+                let region_has_globals = !tierc_yield_route_epoch_enabled()
+                    || (dt.end as usize) >= proto.code.len()
+                    || proto.code[dt.start as usize..=dt.end as usize].iter().any(|ins| {
+                        matches!(
+                            ins,
+                            Instr::LoadGlobal { .. }
+                                | Instr::LoadGlobalOrUndefined { .. }
+                                | Instr::StoreGlobal { .. }
+                                | Instr::StoreGlobalStrict { .. }
+                                | Instr::StoreGlobalResolved { .. }
+                        )
+                    });
                 dynasm!(ops
                     ; cmp BYTE [rdi + crate::vm::host_api::JIT_ENABLED_OFFSET as i32], 0
                     ; je => not_run
                     ; cmp DWORD [rdi + crate::vm::JIT_RECURSE_DEPTH_OFFSET as i32], 0
                     ; jne => not_run
-                    ; cmp DWORD [rdi + crate::vm::host_api::JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], 0
-                    ; jne => slow_call
+                );
+                if region_has_globals {
+                    dynasm!(ops
+                        ; cmp DWORD [rdi + crate::vm::host_api::JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], 0
+                        ; jne => slow_call
+                    );
+                }
+                dynasm!(ops
                     ; mov rax, QWORD dt.direct_ok as i64
                     ; cmp BYTE [rax], 1
                     ; jne => slow_call

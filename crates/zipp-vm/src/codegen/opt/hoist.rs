@@ -3425,6 +3425,346 @@ fn fuse_matchall_count(f: &mut Func, is_generic: &impl Fn(u32) -> bool) {
     }
 }
 
+/// 26D: Fuse `(str.match(re) ?? []).length` and `(str.match(re) || []).length`
+/// when `str.match(re)`, the fallback `[]`, and the merged `Phi` never escape
+/// past `.length`, into `RegExpMethod { op: Match, exec_mode: CountOnly }`
+/// (`jit_str_match_count_reg`). Non-global, sticky, non-ASCII, or non-pristine
+/// calls return `SELF_CALL_DEOPT` before mutating `re.lastIndex` and deopt to
+/// the original `match` bytecode IP.
+#[cfg(not(feature = "safe-sandbox"))]
+pub(crate) fn fuse_match_count(f: &mut Func, generic: Option<&FxHashSet<u32>>) {
+    use crate::bytecode::RegExpMethod as R;
+    const UNDEF_BITS: u64 = crate::value::Value::UNDEFINED.bits();
+    const NULL_BITS: u64 = crate::value::Value::NULL.bits();
+    if f.blocks.is_empty()
+        || f.insts.len() < 4
+        || generic.is_some_and(|g| g.contains(&super::build::ALL_SITES))
+    {
+        return;
+    }
+    let is_generic = |ip: u32| generic.is_some_and(|g| g.contains(&ip));
+
+    struct MatchCountSite {
+        b_match: usize,
+        b_mid: Option<usize>,
+        b_empty: usize,
+        b_join: usize,
+        v_m: V,
+        v_c1: V,
+        v_c2: Option<V>,
+        v_empty: V,
+        v_phi: V,
+        v_len: V,
+    }
+
+    let mut sites: Vec<MatchCountSite> = Vec::new();
+    let mut touched_blocks: FxHashSet<usize> = FxHashSet::default();
+    let nb = f.blocks.len();
+
+    for bi in 0..nb {
+        if touched_blocks.contains(&bi) {
+            continue;
+        }
+        let b = &f.blocks[bi];
+        if b.insts.len() < 2 {
+            continue;
+        }
+        let v_m = b.insts[b.insts.len() - 2];
+        let v_c1 = b.insts[b.insts.len() - 1];
+        let Op::RegExpMethod {
+            op: R::Match,
+            exec_mode: RegExpExecMode::Normal,
+            argc: 1,
+            arg0_v: Some(_),
+            arg1_v: None,
+            ip,
+            ..
+        } = f.insts[v_m as usize].op
+        else {
+            continue;
+        };
+        if is_generic(ip) || f.insts[v_m as usize].fs.is_none() {
+            continue;
+        }
+        let Term::Branch { cond, t, f: fb } = b.term else {
+            continue;
+        };
+        if cond != v_c1 {
+            continue;
+        }
+        let (t, fb) = (t as usize, fb as usize);
+
+        // Identify either:
+        // (a) 2-block StrictEqBits null/undefined check (`??`), or
+        // (b) 1-block IsNullish (`??`) or TaggedTruthy (`||`).
+        let (b_mid, v_c2, b_empty, b_join, non_null_pred) = match f.insts[v_c1 as usize].op {
+            Op::StrictEqBits(eq1, a1, bits1)
+                if a1 == v_m && (bits1 == UNDEF_BITS || bits1 == NULL_BITS) =>
+            {
+                let (e_blk, m_blk) = if eq1 { (t, fb) } else { (fb, t) };
+                if m_blk == bi || e_blk == bi || m_blk == e_blk || touched_blocks.contains(&m_blk) {
+                    continue;
+                }
+                let mb = &f.blocks[m_blk];
+                if mb.preds.as_slice() != [bi as u32] || mb.insts.len() != 1 {
+                    continue;
+                }
+                let vc2 = mb.insts[0];
+                let want_bits2 = if bits1 == UNDEF_BITS {
+                    NULL_BITS
+                } else {
+                    UNDEF_BITS
+                };
+                let Op::StrictEqBits(eq2, a2, bits2) = f.insts[vc2 as usize].op else {
+                    continue;
+                };
+                if a2 != v_m || bits2 != want_bits2 {
+                    continue;
+                }
+                let Term::Branch {
+                    cond: c2,
+                    t: t2,
+                    f: f2,
+                } = mb.term
+                else {
+                    continue;
+                };
+                if c2 != vc2 {
+                    continue;
+                }
+                let (e2, j_blk) = if eq2 {
+                    (t2 as usize, f2 as usize)
+                } else {
+                    (f2 as usize, t2 as usize)
+                };
+                if e2 != e_blk {
+                    continue;
+                }
+                let eb = &f.blocks[e_blk];
+                if eb.preds.len() != 2
+                    || !eb.preds.contains(&(bi as u32))
+                    || !eb.preds.contains(&(m_blk as u32))
+                {
+                    continue;
+                }
+                (Some(m_blk), Some(vc2), e_blk, j_blk, m_blk as u32)
+            }
+            Op::IsNullish { is_ne, a, .. } if a == v_m => {
+                let (j_blk, e_blk) = if is_ne { (t, fb) } else { (fb, t) };
+                if e_blk == bi || f.blocks[e_blk].preds.as_slice() != [bi as u32] {
+                    continue;
+                }
+                (None, None, e_blk, j_blk, bi as u32)
+            }
+            Op::TaggedTruthy(a) if a == v_m => {
+                let (j_blk, e_blk) = (t, fb);
+                if e_blk == bi || f.blocks[e_blk].preds.as_slice() != [bi as u32] {
+                    continue;
+                }
+                (None, None, e_blk, j_blk, bi as u32)
+            }
+            _ => continue,
+        };
+
+        if b_join == bi
+            || b_join == b_empty
+            || b_mid == Some(b_join)
+            || touched_blocks.contains(&b_empty)
+            || touched_blocks.contains(&b_join)
+        {
+            continue;
+        }
+        let eb = &f.blocks[b_empty];
+        if eb.insts.len() != 1 || !matches!(eb.term, Term::Jump(j) if j == b_join as u32) {
+            continue;
+        }
+        let v_empty = eb.insts[0];
+        let empty_arr_ok = matches!(
+            &f.insts[v_empty as usize].op,
+            Op::NewArrayLit { vals, .. } if vals.is_empty()
+        );
+        if !empty_arr_ok {
+            continue;
+        }
+        let jb = &f.blocks[b_join];
+        if jb.preds.len() != 2 || jb.insts.len() < 2 {
+            continue;
+        }
+        let Some(m_pos) = jb.preds.iter().position(|&p| p == non_null_pred) else {
+            continue;
+        };
+        let Some(e_pos) = jb.preds.iter().position(|&p| p == b_empty as u32) else {
+            continue;
+        };
+        if m_pos == e_pos {
+            continue;
+        }
+        let v_phi = jb.insts[0];
+        let Op::Phi(ref ins) = f.insts[v_phi as usize].op else {
+            continue;
+        };
+        if ins.len() != 2 || ins[m_pos] != v_m || ins[e_pos] != v_empty {
+            continue;
+        }
+        if jb.insts[1..]
+            .iter()
+            .any(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+        {
+            continue;
+        }
+        let v_len = jb.insts[1];
+        let len_ok = matches!(
+            f.insts[v_len as usize].op,
+            Op::Length { obj, .. } if obj == v_phi
+        ) && matches!(f.insts[v_len as usize].rep, Rep::I32 | Rep::Tagged);
+        if !len_ok {
+            continue;
+        }
+
+        let is_dead = |u: V| {
+            u == v_m || u == v_c1 || v_c2 == Some(u) || u == v_empty || u == v_phi
+        };
+        let is_dead_inst = |iv: V| {
+            iv == v_c1 || v_c2 == Some(iv) || iv == v_empty || iv == v_phi || iv == v_len
+        };
+        let mut escapes = false;
+        'check: for (obi, ob) in f.blocks.iter().enumerate() {
+            for &iv in &ob.insts {
+                if is_dead_inst(iv) {
+                    continue;
+                }
+                let inst = &f.insts[iv as usize];
+                match &inst.op {
+                    Op::Phi(pins) => {
+                        if pins.iter().any(|&u| is_dead(u)) {
+                            escapes = true;
+                            break 'check;
+                        }
+                    }
+                    op => {
+                        op.for_each_operand(|u| {
+                            if is_dead(u) {
+                                escapes = true;
+                            }
+                        });
+                        if escapes {
+                            break 'check;
+                        }
+                    }
+                }
+                if let Some(sid) = inst.fs {
+                    f.states[sid as usize].for_each_val(|u| {
+                        if is_dead(u) {
+                            escapes = true;
+                        }
+                    });
+                    if escapes {
+                        break 'check;
+                    }
+                }
+            }
+            if obi != bi && Some(obi) != b_mid {
+                match ob.term {
+                    Term::Branch { cond: u, .. }
+                    | Term::Switch { val: u, .. }
+                    | Term::Return(u)
+                        if is_dead(u) =>
+                    {
+                        escapes = true;
+                        break 'check;
+                    }
+                    _ => {}
+                }
+            }
+            if Some(obi) != b_mid && obi != b_empty {
+                if let Some((_, ref regs)) = ob.entry_state {
+                    if regs.iter().any(|&(_, u)| is_dead(u)) {
+                        escapes = true;
+                        break 'check;
+                    }
+                }
+            }
+        }
+        if !escapes {
+            touched_blocks.insert(bi);
+            if let Some(m) = b_mid {
+                touched_blocks.insert(m);
+            }
+            touched_blocks.insert(b_empty);
+            touched_blocks.insert(b_join);
+            sites.push(MatchCountSite {
+                b_match: bi,
+                b_mid,
+                b_empty,
+                b_join,
+                v_m,
+                v_c1,
+                v_c2,
+                v_empty,
+                v_phi,
+                v_len,
+            });
+        }
+    }
+
+    if sites.is_empty() {
+        return;
+    }
+    let mut repl: FxHashMap<V, V> = FxHashMap::default();
+    for s in &sites {
+        let len_rep = f.insts[s.v_len as usize].rep;
+        if let Op::RegExpMethod { exec_mode, .. } = &mut f.insts[s.v_m as usize].op {
+            *exec_mode = RegExpExecMode::CountOnly;
+        }
+        f.insts[s.v_m as usize].rep = len_rep;
+        f.blocks[s.b_match].insts.retain(|&iv| iv != s.v_c1);
+        f.blocks[s.b_match].term = Term::Jump(s.b_join as u32);
+        if let Some(m) = s.b_mid {
+            f.blocks[m].insts.clear();
+            f.blocks[m].preds.clear();
+            f.blocks[m].entry_state = None;
+            f.blocks[m].term = Term::Exit;
+        }
+        f.blocks[s.b_empty].insts.clear();
+        f.blocks[s.b_empty].preds.clear();
+        f.blocks[s.b_empty].entry_state = None;
+        f.blocks[s.b_empty].term = Term::Exit;
+        f.blocks[s.b_join]
+            .insts
+            .retain(|&iv| iv != s.v_phi && iv != s.v_len);
+        f.blocks[s.b_join].preds = vec![s.b_match as u32];
+        let _ = (s.v_c2, s.v_empty);
+        repl.insert(s.v_len, s.v_m);
+    }
+    let map_v = |u: V| repl.get(&u).copied().unwrap_or(u);
+    for b in &mut f.blocks {
+        for &iv in &b.insts {
+            match &mut f.insts[iv as usize].op {
+                Op::Phi(ins) => {
+                    for u in ins.iter_mut() {
+                        *u = map_v(*u);
+                    }
+                }
+                op => op.map_operands(map_v),
+            }
+        }
+        match &mut b.term {
+            Term::Branch { cond: u, .. }
+            | Term::Switch { val: u, .. }
+            | Term::Return(u) => *u = map_v(*u),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, ref mut regs)) = b.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = map_v(*u);
+            }
+        }
+    }
+    for st in &mut f.states {
+        st.for_each_val_mut(|u| *u = map_v(*u));
+    }
+}
+
 /// Escape-free `RegExp.prototype.exec` & `String.prototype.match` specialization:
 /// - **Level 1 (`BoolOnly`)**: when an `exec`/`match` result is only tested for nullness/truthiness
 ///   and never appears in a `FrameState` or `Phi`, route through the zero-alloc, zero-`write_state`

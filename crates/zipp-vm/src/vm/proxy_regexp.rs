@@ -7913,6 +7913,138 @@ impl<'p> Vm<'p> {
         i32::try_from(total).ok()
     }
 
+    /// Zero-allocation match counter for fused `(str.match(re) ?? []).length`
+    /// and `(str.match(re) || []).length` on pristine ASCII global non-sticky
+    /// `RegExp`s. Leaves `re.lastIndex = 0` and records legacy `RegExp` statics
+    /// for the last match (leaving statics untouched on 0 matches). Returns
+    /// `None` before mutating `lastIndex` whenever any guard declines.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn regexp_match_count_direct(&mut self, re_idx: u32, recv: Value) -> Option<i32> {
+        if !regexp_match_fast_enabled() || !recv.is_heap() {
+            return None;
+        }
+        let s_idx = recv.heap_index();
+        if matches!(self.heap.get(s_idx), HeapObj::Cons { .. }) {
+            self.heap.flatten(s_idx);
+        }
+        let subj_units = match self.heap.get(s_idx) {
+            HeapObj::Str(js) if js.is_ascii() => js.as_bytes().len(),
+            _ => return None,
+        };
+        if subj_units >= i32::MAX as usize || !self.regexp_match_proto_ok(re_idx) {
+            return None;
+        }
+        let (cb, twin_missing, ncaps_pat) = match self.heap.get(re_idx) {
+            HeapObj::RegExp(re) => (
+                re.core.flag_bits,
+                re.core.ascii_twin.get().is_none(),
+                re.regex.capture_count(),
+            ),
+            _ => return None,
+        };
+        if cb & ITFB_GLOBAL == 0 || cb & (ITFB_STICKY | ITFB_INDICES) != 0 || ncaps_pat > 8 {
+            return None;
+        }
+        if twin_missing && twin_at_create_enabled() {
+            self.ensure_regexp_ascii_twin(re_idx);
+        }
+        let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::RegexExec);
+        let mut total: usize = 0;
+        let mut last_match: Option<(usize, usize, usize, [Option<std::ops::Range<usize>>; 8])> =
+            None;
+        let mut used_lit = false;
+        if ncaps_pat == 0 {
+            if let (HeapObj::RegExp(re), HeapObj::Str(js)) =
+                (self.heap.get(re_idx), self.heap.get(s_idx))
+            {
+                if let Some(lit) = re.core.pure_literal_finder() {
+                    let hay = js.as_bytes();
+                    let nlen = lit.utf16_len;
+                    let mut last_pos = 0usize;
+                    let mut pos = 0usize;
+                    while pos <= hay.len() {
+                        let Some(off) = lit.finder.find(&hay[pos..]) else {
+                            break;
+                        };
+                        let start = pos + off;
+                        total += 1;
+                        last_pos = start;
+                        pos = start + nlen.max(1);
+                    }
+                    if total > 0 {
+                        last_match = Some((last_pos, last_pos + nlen, 0, [const { None }; 8]));
+                    }
+                    used_lit = true;
+                }
+            }
+        }
+        if !used_lit {
+            const COUNT_CHUNK_CAP: usize = 64;
+            let mut li: usize = 0;
+            let mut too_many_caps = false;
+            let subj: &str = match self.heap.get(s_idx) {
+                HeapObj::Str(js) => js.as_str_wf(),
+                _ => return None,
+            };
+            let re = match self.heap.get(re_idx) {
+                HeapObj::RegExp(re) => match re.ascii_twin.get() {
+                    Some(Some(twin)) => &**twin,
+                    _ => &*re.regex,
+                },
+                _ => return None,
+            };
+            loop {
+                let mut chunk_hits: usize = 0;
+                let mut lmstart = 0usize;
+                let mut lmend = 0usize;
+                let mut ncaps = 0usize;
+                let mut lcaps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+                let exhausted = re.scan_ascii(subj, li, COUNT_CHUNK_CAP, &mut |r, caps| {
+                    if caps.len() > 8 {
+                        too_many_caps = true;
+                        return;
+                    }
+                    chunk_hits += 1;
+                    lmstart = r.start;
+                    lmend = r.end;
+                    ncaps = caps.len();
+                    for (g, c) in caps.iter().enumerate() {
+                        lcaps[g] = c.clone();
+                    }
+                });
+                if too_many_caps {
+                    return None;
+                }
+                if chunk_hits > 0 {
+                    total += chunk_hits;
+                    last_match = Some((lmstart, lmend, ncaps, lcaps));
+                    li = lmend + usize::from(lmstart == lmend);
+                }
+                if exhausted || chunk_hits == 0 || li > subj_units {
+                    break;
+                }
+            }
+        }
+        let count_i32 = i32::try_from(total).ok()?;
+        // `regexp_match_proto_ok` already verified `!regexp_has_own_props(re_idx)`,
+        // so `lastIndex` is a plain writable internal field.
+        self.heap.set_regexp_last_index(re_idx, Value::int(0));
+        rxstats::count_step_fused();
+        if let Some((lmstart, lmend, ncaps, lcaps)) = last_match {
+            let _gc = self.gc_lock_guard();
+            self.regexp_record_statics_caps(
+                recv,
+                s_idx,
+                lmstart,
+                lmend,
+                &lcaps[..ncaps],
+                subj_units,
+                true,
+            );
+        }
+        Some(count_i32)
+    }
+
     /// Pure guard for the source `GetIterator` at the exact scalar outer-loop
     /// IP. A miss has executed no getter/call and therefore resumes that same
     /// bytecode; a hit is identity because the live @@iterator is ITER_SELF.

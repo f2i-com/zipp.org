@@ -10290,7 +10290,14 @@ impl Em<'_> {
                 }
                 let s = i.fs.expect("RegExpMethod has a frame state");
                 #[cfg(not(feature = "safe-sandbox"))]
-                if let (R::MatchAll, RegExpExecMode::CountOnly, Some(a0)) = (op, exec_mode, arg0_v) {
+                if let (R::MatchAll | R::Match, RegExpExecMode::CountOnly, Some(a0)) =
+                    (op, exec_mode, arg0_v)
+                {
+                    let count_helper: i64 = if matches!(op, R::Match) {
+                        crate::vm::jit_str_match_count_reg as *const () as i64
+                    } else {
+                        crate::vm::jit_str_matchall_count_reg as *const () as i64
+                    };
                     self.stress_check(s);
                     let deopt = self.use_stub(Some(s));
                     let rt = self.gpr(this_ssa, RDX);
@@ -10303,7 +10310,7 @@ impl Em<'_> {
                         ; mov r8, [rsp + 8]
                         ; mov rdx, [rsp + 0]
                         ; mov rcx, rdi
-                        ; mov rax, QWORD crate::vm::jit_str_matchall_count_reg as *const () as i64
+                        ; mov rax, QWORD count_helper
                         ; call rax
                         ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
                         ; cmp rax, r10

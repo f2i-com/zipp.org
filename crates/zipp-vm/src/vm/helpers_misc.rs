@@ -9424,6 +9424,44 @@ pub(crate) extern "win64" fn jit_str_matchall_count_reg(
     SELF_CALL_DEOPT
 }
 
+/// Register-arg zero-allocation fast path for fused `(str.match(re) ?? []).length`
+/// (and `|| []`): returns the raw non-negative match count (`0..=i32::MAX`) on
+/// pristine ASCII global non-sticky `RegExp.prototype[@@match]`, leaving
+/// `re.lastIndex = 0` and updating legacy `RegExp` statics on match, or
+/// returns `SELF_CALL_DEOPT` with zero observable effects.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_match_count_reg(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    re_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    if !string_regexp_call_direct_enabled() {
+        return SELF_CALL_DEOPT;
+    }
+    // SAFETY: `vm` is valid for the duration of the JIT call; `regexp_match_count_direct`
+    // never invokes user JS or runs a GC cycle.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let recv = Value::from_bits(recv_bits);
+    let re_val = Value::from_bits(re_bits);
+    if !vm.captured_regexp_method_is_intrinsic(
+        crate::bytecode::RegExpMethod::Match,
+        Value::from_bits(callee_bits),
+    ) {
+        return SELF_CALL_DEOPT;
+    }
+    let Some(re) = vm.as_regexp(re_val) else {
+        return SELF_CALL_DEOPT;
+    };
+    if let Some(count) = vm.regexp_match_count_direct(re, recv) {
+        super::builtins::builtin_stats_count(vm, recv, "match");
+        super::proxy_regexp::rxstats::count_string_call_direct_hit(false, true);
+        return count as u32 as u64;
+    }
+    SELF_CALL_DEOPT
+}
+
 /// Register-arg zero-`write_state` fast path for `str.replace(re, repl)` (`argc == 2`):
 /// handles primitive string replacements (never runs JS, never polls GC) and
 /// callable replacers with proven 0-match on ASCII subjects; declines matching
