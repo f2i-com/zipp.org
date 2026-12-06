@@ -369,6 +369,14 @@ env_off_switch! {
     fn spread_array_fast_enabled() = "ZIPP_NO_SPREAD_ARRAY_FAST"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// `ZIPP_NO_SPLIT_SINGLE_READY=1`: allocate 1-element no-match `split`
+    /// results via `take_arr_buf` + `alloc_array_settled` instead of
+    /// `alloc_array_single_thin` (same-binary A/B).
+    fn split_single_ready_enabled() = "ZIPP_NO_SPLIT_SINGLE_READY"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys

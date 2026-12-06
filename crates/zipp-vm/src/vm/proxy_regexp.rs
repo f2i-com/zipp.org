@@ -3754,6 +3754,10 @@ impl<'p> Vm<'p> {
                     &heap_spans
                 };
                 self.preflight_native_iteration_work(spans.len() as u64 + 1)?;
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                if spans.is_empty() && crate::vm::split_single_ready_enabled() {
+                    return Ok(Some(Value::heap(self.heap.alloc_array_single_thin(input))));
+                }
                 let est = if spans.is_empty() {
                     1
                 } else if hit_lim {
@@ -3848,6 +3852,13 @@ impl<'p> Vm<'p> {
                 } else {
                     &heap_spans
                 };
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                if pieces.is_empty() && !hit_lim && p == 0 && crate::vm::split_single_ready_enabled() {
+                    if let Some((ms, me)) = last_match {
+                        self.regexp_record_statics_literal(input, s_idx, ms, me, ascii_units, true);
+                    }
+                    return Ok(Some(Value::heap(self.heap.alloc_array_single_thin(input))));
+                }
                 let est = if hit_lim { pieces.len() } else { pieces.len() + 1 };
                 let mut a: Vec<Value> = if est <= crate::heap::ARR_POOL_MAX_CAP {
                     self.heap.take_arr_buf(est)
