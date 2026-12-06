@@ -319,13 +319,32 @@ pub(crate) fn plan_nested_sites(
     proto: &FuncProto,
     cross_plan: &CrossCallPlan,
     class_read: &ClassReadPlan,
+    const_props: &FxHashMap<usize, (u32, u32, u64)>,
+    const_global_fids: &FxHashMap<u64, u32>,
     self_fid: u32,
     top_fid: u32,
 ) -> (FxHashMap<usize, build::Site>, Vec<u32>) {
     use crate::bytecode::Instr;
     let empty_getters = ClassReadPlan::default();
     let empty_poly = super::ClassPolyPlan::default();
-    let planned = plan_sites(proto, self_fid, cross_plan, class_read, &empty_getters, &empty_poly, &empty_poly);
+    let mut planned = plan_sites(proto, self_fid, cross_plan, class_read, &empty_getters, &empty_poly, &empty_poly);
+    for (&ip, &(_, _, bits)) in const_props {
+        if planned.contains_key(&ip) {
+            continue;
+        }
+        if matches!(proto.code.get(ip), Some(Instr::CallMethod { .. })) {
+            if let Some(&fid) = const_global_fids.get(&bits) {
+                planned.insert(
+                    ip,
+                    build::Site::Method {
+                        shape: crate::shape::DICT,
+                        slot: 0,
+                        fid,
+                    },
+                );
+            }
+        }
+    }
     let mut sites = FxHashMap::default();
     let mut sub_fids = Vec::new();
     for (ip, site) in planned {
@@ -875,7 +894,7 @@ pub(crate) fn compile(
     if stress_every() != 0 && STRESS_COUNTDOWN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         STRESS_COUNTDOWN.store(stress_every(), std::sync::atomic::Ordering::Relaxed);
     }
-    let sites = plan_sites(
+    let mut sites = plan_sites(
         proto,
         func_id,
         cross_plan,
@@ -884,6 +903,38 @@ pub(crate) fn compile(
         &callees.poly_getters,
         &callees.poly_methods,
     );
+    for (&ip, &(_, _, bits)) in &callees.const_props {
+        let Some(&fid) = callees.const_global_fids.get(&bits) else {
+            continue;
+        };
+        if fid == func_id {
+            continue;
+        }
+        match proto.code.get(ip) {
+            Some(crate::bytecode::Instr::CallMethod { .. }) if !sites.contains_key(&ip) => {
+                sites.insert(
+                    ip,
+                    build::Site::Method {
+                        shape: crate::shape::DICT,
+                        slot: 0,
+                        fid,
+                    },
+                );
+            }
+            Some(&crate::bytecode::Instr::GetProp { dst, .. }) => {
+                let lim = (ip + 8).min(proto.code.len().saturating_sub(1));
+                for j in (ip + 1)..=lim {
+                    if let crate::bytecode::Instr::CallWithThis { callee, .. } = proto.code[j] {
+                        if callee == dst && !sites.contains_key(&j) {
+                            sites.insert(j, build::Site::Call { fid });
+                        }
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let new_lanes: FxHashMap<usize, &'static super::NewLanePlan> =
         cross_plan.iter().filter_map(|(&ip, s)| s.new_lane.map(|l| (ip, l))).collect();
     let inputs = build::Inputs {

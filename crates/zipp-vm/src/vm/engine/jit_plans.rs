@@ -2160,6 +2160,12 @@ impl<'p> Vm<'p> {
                 }
             }
         }
+        let active_frame = self
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.func == func_id);
+        let active_frame_base = active_frame.map(|f| f.base);
         let active_upvals: Option<Vec<Value>> = self
             .frames
             .iter()
@@ -2199,6 +2205,8 @@ impl<'p> Vm<'p> {
                     || oidx == object_ctor_watch
                     || oidx == number_ctor_watch)
         };
+        let allow_fn_tables =
+            crate::vm::opt_const_prop_func_enabled() && self.realm_global_objs.is_empty();
         let can_watch_more = self.const_watched_objs.len() < MAX_CONST_WATCHED;
         let watched_idx = |v: Value| -> Option<u32> {
             if !v.is_heap() {
@@ -2231,6 +2239,7 @@ impl<'p> Vm<'p> {
             if slen == 0 || slen > 256 {
                 return None;
             }
+            let mut fn_slots = 0usize;
             for s in 0..slen {
                 if m.is_hole(s) {
                     continue;
@@ -2242,42 +2251,216 @@ impl<'p> Vm<'p> {
                 if sv.is_uninitialized() {
                     return None;
                 }
-                if sv.is_heap() && !matches!(self.heap.get(sv.heap_index()), HeapObj::Str(_)) {
-                    return None;
+                if sv.is_heap() {
+                    match self.heap.get(sv.heap_index()) {
+                        HeapObj::Str(_) => {}
+                        HeapObj::Func(_) | HeapObj::Closure { .. } | HeapObj::Native(_)
+                            if allow_fn_tables =>
+                        {
+                            fn_slots += 1;
+                        }
+                        _ => return None,
+                    }
                 }
+            }
+            if fn_slots > 0 && (fn_slots < 3 || !(4..=256).contains(&slen)) {
+                return None;
             }
             Some(oidx)
         };
+        let const_fn_safe = |pv: Value| -> bool {
+            if !allow_fn_tables || !pv.is_heap() {
+                return false;
+            }
+            let (fid, is_closure) = match self.heap.get(pv.heap_index()) {
+                HeapObj::Func(fid) => (*fid, false),
+                HeapObj::Closure { func, .. } => (*func, true),
+                _ => return false,
+            };
+            if fid >= crate::heap::FID_MIRROR_FUNC_MAX
+                || !(self.is_main_func(fid) || self.loader_module_func(fid))
+            {
+                return false;
+            }
+            let ccode = &self.func(fid as usize).code;
+            if ccode.iter().any(|ci| matches!(ci, Instr::LoadCallee { .. })) {
+                return false;
+            }
+            if !is_closure {
+                return true;
+            }
+            // For closures, require every `CalleeUpvalGet`/`CalleeUpvalSet`
+            // (including nested `MakeClosure`/`MakeArrow` upvalue capture) to
+            // occur before any instruction that can run JS, mutate `oidx`, or
+            // trigger GC, with no back-edge from past `last` into `0..=last`,
+            // so `obj` guarantees the closure stays rooted without extra GC roots.
+            let Some(last) = ccode.iter().rposition(|ci| {
+                matches!(
+                    ci,
+                    Instr::UpvalGet { .. }
+                        | Instr::UpvalSet { .. }
+                        | Instr::MakeClosure { .. }
+                        | Instr::MakeArrow { .. }
+                )
+            }) else {
+                return true;
+            };
+            let prefix_pure = ccode[..last].iter().all(|ci| {
+                matches!(
+                    ci,
+                    Instr::Move { .. }
+                        | Instr::LoadInt { .. }
+                        | Instr::LoadConst { .. }
+                        | Instr::LoadBool { .. }
+                        | Instr::LoadNull { .. }
+                        | Instr::LoadUndefined { .. }
+                        | Instr::LoadGlobal { .. }
+                        | Instr::LoadGlobalOrUndefined { .. }
+                        | Instr::UpvalGet { .. }
+                        | Instr::Eq { .. }
+                        | Instr::Ne { .. }
+                        | Instr::Not { .. }
+                        | Instr::TypeOf { .. }
+                        | Instr::Jump { .. }
+                        | Instr::JumpIfFalse { .. }
+                        | Instr::JumpIfTrue { .. }
+                        | Instr::JumpIfNotLt { .. }
+                        | Instr::JumpIfNotLe { .. }
+                )
+            });
+            if !prefix_pure {
+                return false;
+            }
+            !ccode[last..].iter().any(|ci| {
+                crate::codegen::bytecode_control_target(ci)
+                    .is_some_and(|t| (t as usize) <= last)
+            })
+        };
         let mut pending: Vec<(usize, u32, u64)> = Vec::new();
         let mut reg_watched: Vec<Option<u32>> = vec![None; nregs];
+        // Observed runtime values for straight-line registers, used only when
+        // `allow_fn_tables` is set to follow 1-hop adapter properties such as
+        // `options.adapter.isTag(el)` / `this.treeAdapter.xxx(el)` and
+        // already-watched parameter objects. Runtime soundness is always
+        // enforced by `Op::GuardConstObj(v, oidx, ver)`.
+        let mut reg_val_hint: Vec<Option<Value>> = vec![None; nregs];
+        let mut write_count: Vec<u16> = Vec::new();
+        let mut sticky_watched: Vec<Option<u32>> = Vec::new();
+        let mut sticky_hint: Vec<Option<Value>> = Vec::new();
+        if allow_fn_tables {
+            write_count.resize(nregs, 0);
+            for ci in code {
+                if let Some(d) = crate::codegen::writes_reg(ci) {
+                    if (d as usize) < nregs {
+                        write_count[d as usize] = write_count[d as usize].saturating_add(1);
+                    }
+                }
+                match *ci {
+                    Instr::IterNext { done_dst, idx, .. } => {
+                        if (done_dst as usize) < nregs {
+                            write_count[done_dst as usize] =
+                                write_count[done_dst as usize].saturating_add(1);
+                        }
+                        if (idx as usize) < nregs {
+                            write_count[idx as usize] =
+                                write_count[idx as usize].saturating_add(1);
+                        }
+                    }
+                    Instr::PushHandler { catch_reg, .. } => {
+                        if (catch_reg as usize) < nregs {
+                            write_count[catch_reg as usize] =
+                                write_count[catch_reg as usize].saturating_add(1);
+                        }
+                    }
+                    Instr::PushFinally {
+                        kind_reg, val_reg, ..
+                    } => {
+                        if (kind_reg as usize) < nregs {
+                            write_count[kind_reg as usize] =
+                                write_count[kind_reg as usize].saturating_add(1);
+                        }
+                        if (val_reg as usize) < nregs {
+                            write_count[val_reg as usize] =
+                                write_count[val_reg as usize].saturating_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            sticky_watched.resize(nregs, None);
+            sticky_hint.resize(nregs, None);
+            if let Some(base) = active_frame_base {
+                let pmax = (proto.param_count as usize).min(nregs.saturating_sub(1));
+                for r in 0..=pmax {
+                    if let Some(v) = self.regs.get(base + r).copied() {
+                        let w = if v.is_heap()
+                            && self.const_watched_objs.contains(&v.heap_index())
+                        {
+                            Some(v.heap_index())
+                        } else {
+                            None
+                        };
+                        reg_val_hint[r] = Some(v);
+                        reg_watched[r] = w;
+                        if write_count[r] == 0 {
+                            sticky_hint[r] = Some(v);
+                            sticky_watched[r] = w;
+                        }
+                    }
+                }
+            }
+        }
+        let mut in_entry = true;
         for (ip, instr) in code.iter().enumerate() {
             if targeted[ip] {
-                reg_watched.fill(None);
+                if ip > 0 {
+                    in_entry = false;
+                }
+                if allow_fn_tables {
+                    reg_watched.copy_from_slice(&sticky_watched);
+                    reg_val_hint.copy_from_slice(&sticky_hint);
+                } else {
+                    reg_watched.fill(None);
+                    reg_val_hint.fill(None);
+                }
             }
             match *instr {
                 Instr::LoadGlobal { dst, idx } => {
-                    let w = self
-                        .globals
-                        .get(idx as usize)
-                        .copied()
-                        .and_then(watched_idx);
+                    let gv = self.globals.get(idx as usize).copied();
+                    let w = gv.and_then(watched_idx);
                     if (dst as usize) < nregs {
                         reg_watched[dst as usize] = w;
+                        reg_val_hint[dst as usize] = gv;
+                        if allow_fn_tables && in_entry && write_count[dst as usize] == 1 {
+                            sticky_watched[dst as usize] = w;
+                            sticky_hint[dst as usize] = gv;
+                        }
                     }
                 }
                 Instr::UpvalGet { dst, idx } => {
-                    let w = active_upvals
+                    let uv = active_upvals
                         .as_ref()
-                        .and_then(|uv| uv.get(idx as usize).copied())
-                        .and_then(watched_idx);
+                        .and_then(|u| u.get(idx as usize).copied());
+                    let w = uv.and_then(watched_idx);
                     if (dst as usize) < nregs {
                         reg_watched[dst as usize] = w;
+                        reg_val_hint[dst as usize] = uv;
+                        if allow_fn_tables && in_entry && write_count[dst as usize] == 1 {
+                            sticky_watched[dst as usize] = w;
+                            sticky_hint[dst as usize] = uv;
+                        }
                     }
                 }
                 Instr::Move { dst, src } => {
                     let w = reg_watched.get(src as usize).copied().flatten();
+                    let h = reg_val_hint.get(src as usize).copied().flatten();
                     if (dst as usize) < nregs {
                         reg_watched[dst as usize] = w;
+                        reg_val_hint[dst as usize] = h;
+                        if allow_fn_tables && in_entry && write_count[dst as usize] == 1 {
+                            sticky_watched[dst as usize] = w;
+                            sticky_hint[dst as usize] = h;
+                        }
                     }
                 }
                 Instr::GetProp { dst, obj, name } => {
@@ -2314,6 +2497,115 @@ impl<'p> Vm<'p> {
                                         }
                                     } else if !pv.is_uninitialized() && !pv.is_heap() {
                                         pending.push((ip, oidx, pv.bits()));
+                                    } else if const_fn_safe(pv) {
+                                        // Fold `GetProp` of a watched function only when `dst` is
+                                        // consumed exclusively as `callee` of an immediate
+                                        // untargeted `CallWithThis` overwriting `dst`, with only
+                                        // pure non-GC instructions in between (so `obj` roots `pv`
+                                        // until entry and `dst` cannot linger in later frame states).
+                                        let lim = (ip + 8).min(n.saturating_sub(1));
+                                        let mut ok_call = false;
+                                        for j in (ip + 1)..=lim {
+                                            if targeted[j] {
+                                                break;
+                                            }
+                                            match code[j] {
+                                                Instr::CallWithThis {
+                                                    callee,
+                                                    this_v,
+                                                    arg_base,
+                                                    argc,
+                                                    ..
+                                                } => {
+                                                    // Exact post-call deadness of `dst` (when
+                                                    // `cdst != dst`) is enforced in `opt/build.rs`
+                                                    // via `live_before[j + 1]`.
+                                                    if callee == dst
+                                                        && this_v != dst
+                                                        && !(dst >= arg_base
+                                                            && dst < arg_base.saturating_add(argc))
+                                                    {
+                                                        ok_call = true;
+                                                    }
+                                                    break;
+                                                }
+                                                Instr::Move { dst: md, src }
+                                                    if md != dst && md != obj && src != dst => {}
+                                                Instr::UpvalGet { dst: md, .. }
+                                                | Instr::LoadInt { dst: md, .. }
+                                                | Instr::LoadConst { dst: md, .. }
+                                                | Instr::LoadBool { dst: md, .. }
+                                                | Instr::LoadNull { dst: md }
+                                                | Instr::LoadUndefined { dst: md }
+                                                    if md != dst && md != obj => {}
+                                                _ => break,
+                                            }
+                                        }
+                                        if ok_call {
+                                            pending.push((ip, oidx, pv.bits()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let (next_w, next_h) = if allow_fn_tables {
+                        if let Some(ov) = reg_val_hint.get(obj as usize).copied().flatten() {
+                            if ov.is_heap() {
+                                if let (Some(key_str), HeapObj::Object(om)) = (
+                                    proto.string_constants.get(name as usize),
+                                    self.heap.get(ov.heap_index()),
+                                ) {
+                                    if let Some(slot) = om.pos(key_str.as_str()) {
+                                        if !om.is_accessor_at(slot) {
+                                            let sv = om.val_at(slot);
+                                            if sv.is_heap() {
+                                                (watched_idx(sv), Some(sv))
+                                            } else {
+                                                (None, None)
+                                            }
+                                        } else {
+                                            (None, None)
+                                        }
+                                    } else {
+                                        (None, None)
+                                    }
+                                } else {
+                                    (None, None)
+                                }
+                            } else {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    if (dst as usize) < nregs {
+                        reg_watched[dst as usize] = next_w;
+                        reg_val_hint[dst as usize] = next_h;
+                        if allow_fn_tables && in_entry && write_count[dst as usize] == 1 {
+                            sticky_watched[dst as usize] = next_w;
+                            sticky_hint[dst as usize] = next_h;
+                        }
+                    }
+                }
+                Instr::CallMethod { dst, obj, name, .. } => {
+                    if allow_fn_tables {
+                        if let Some(oidx) = reg_watched.get(obj as usize).copied().flatten() {
+                            if oidx != string_ctor_watch && !is_builtin_ctor_watch(oidx) {
+                                if let (Some(key_str), HeapObj::Object(m)) = (
+                                    proto.string_constants.get(name as usize),
+                                    self.heap.get(oidx),
+                                ) {
+                                    if let Some(slot) = m.pos(key_str.as_str()) {
+                                        if !m.is_accessor_at(slot) {
+                                            let pv = m.val_at(slot);
+                                            if const_fn_safe(pv) {
+                                                pending.push((ip, oidx, pv.bits()));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2321,6 +2613,7 @@ impl<'p> Vm<'p> {
                     }
                     if (dst as usize) < nregs {
                         reg_watched[dst as usize] = None;
+                        reg_val_hint[dst as usize] = None;
                     }
                 }
                 Instr::Jump { .. }
@@ -2332,34 +2625,47 @@ impl<'p> Vm<'p> {
                 | Instr::ReturnUndefined
                 | Instr::Throw { .. }
                 | Instr::JumpFinally { .. } => {
-                    reg_watched.fill(None);
+                    in_entry = false;
+                    if allow_fn_tables {
+                        reg_watched.copy_from_slice(&sticky_watched);
+                        reg_val_hint.copy_from_slice(&sticky_hint);
+                    } else {
+                        reg_watched.fill(None);
+                        reg_val_hint.fill(None);
+                    }
                 }
                 _ => {
                     if let Some(d) = crate::codegen::writes_reg(instr) {
                         if (d as usize) < nregs {
                             reg_watched[d as usize] = None;
+                            reg_val_hint[d as usize] = None;
                         }
                     }
                     match *instr {
                         Instr::IterNext { done_dst, idx, .. } => {
                             if (done_dst as usize) < nregs {
                                 reg_watched[done_dst as usize] = None;
+                                reg_val_hint[done_dst as usize] = None;
                             }
                             if (idx as usize) < nregs {
                                 reg_watched[idx as usize] = None;
+                                reg_val_hint[idx as usize] = None;
                             }
                         }
                         Instr::PushHandler { catch_reg, .. } => {
                             if (catch_reg as usize) < nregs {
                                 reg_watched[catch_reg as usize] = None;
+                                reg_val_hint[catch_reg as usize] = None;
                             }
                         }
                         Instr::PushFinally { kind_reg, val_reg, .. } => {
                             if (kind_reg as usize) < nregs {
                                 reg_watched[kind_reg as usize] = None;
+                                reg_val_hint[kind_reg as usize] = None;
                             }
                             if (val_reg as usize) < nregs {
                                 reg_watched[val_reg as usize] = None;
+                                reg_val_hint[val_reg as usize] = None;
                             }
                         }
                         _ => {}

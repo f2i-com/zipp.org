@@ -1338,74 +1338,182 @@ fn emit_ta_saxpy_loop_prefix(
         ; mov rax, [rsp + 0]
         ; mov rdx, [rsp + 8]
         ; mov rcx, [rsp + 16]
-        // Splat `scale` into 16-byte-aligned `[rsp + 0..16]`.
-        ; movsd [rsp + 0], Rx(scale_h)
-        ; movsd [rsp + 8], Rx(scale_h)
-        ; cmp rcx, 4
-        ; jb => tail
-        ; => loop4
     );
-    if m.out_kind == 7 && m.src_kind == 7 {
-        for pair in 0..2i32 {
-            let off = pair * 8;
-            dynasm!(ops
-                ; cvtps2pd xmm1, QWORD [rdx + off]
-                ; mulpd xmm1, [rsp + 0]
-                ; cvtps2pd xmm0, QWORD [rax + off]
-                ; addpd xmm0, xmm1
-                ; cvtpd2ps xmm0, xmm0
-                ; movsd QWORD [rax + off], xmm0
-            );
-        }
-    } else if m.out_kind == 8 && m.src_kind == 8 {
-        for pair in 0..2i32 {
-            let off = pair * 16;
-            dynasm!(ops
-                ; movupd xmm1, [rdx + off]
-                ; mulpd xmm1, [rsp + 0]
-                ; movupd xmm0, [rax + off]
-                ; addpd xmm0, xmm1
-                ; movupd [rax + off], xmm0
-            );
+    let use_saxpy_fast = crate::vm::saxpy_avx_enabled();
+    let has_avx = if use_saxpy_fast {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static HAS_AVX: AtomicU8 = AtomicU8::new(0);
+        match HAS_AVX.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let d = std::arch::is_x86_feature_detected!("avx");
+                HAS_AVX.store(if d { 2 } else { 1 }, Ordering::Relaxed);
+                d
+            }
         }
     } else {
-        for lane in 0..4i32 {
-            let oo = lane * s_out;
-            let os = lane * s_src;
-            if m.src_kind == 7 {
-                dynasm!(ops ; movss xmm1, [rdx + os] ; cvtss2sd xmm1, xmm1);
-            } else {
-                dynasm!(ops ; movsd xmm1, [rdx + os]);
+        false
+    };
+    if use_saxpy_fast
+        && has_avx
+        && ((m.out_kind == 7 && m.src_kind == 7) || (m.out_kind == 8 && m.src_kind == 8))
+    {
+        let avx_done = ops.new_dynamic_label();
+        dynasm!(ops
+            ; cmp rcx, 4
+            ; jb => tail
+            // Store `scale` as a single 8-byte write and broadcast via 8B→8B
+            // load (eliminating the two-8B-store -> 16B-load STLF stall).
+            // Save `scale` before saving `xmm2` in case `scale_h == 2`.
+            ; movsd [rsp + 16], Rx(scale_h)
+            ; movdqu [rsp + 0], xmm2
+            ; vbroadcastsd ymm2, QWORD [rsp + 16]
+        );
+        if m.out_kind == 7 && m.src_kind == 7 {
+            let loop8 = ops.new_dynamic_label();
+            let rem4 = ops.new_dynamic_label();
+            dynasm!(ops
+                ; cmp rcx, 8
+                ; jb => rem4
+                ; => loop8
+                ; vcvtps2pd ymm1, OWORD [rdx]
+                ; vmulpd ymm1, ymm1, ymm2
+                ; vcvtps2pd ymm0, OWORD [rax]
+                ; vaddpd ymm0, ymm0, ymm1
+                ; vcvtpd2ps xmm0, ymm0
+                ; vmovups OWORD [rax], xmm0
+                ; vcvtps2pd ymm1, OWORD [rdx + 16]
+                ; vmulpd ymm1, ymm1, ymm2
+                ; vcvtps2pd ymm0, OWORD [rax + 16]
+                ; vaddpd ymm0, ymm0, ymm1
+                ; vcvtpd2ps xmm0, ymm0
+                ; vmovups OWORD [rax + 16], xmm0
+                ; add rax, 32
+                ; add rdx, 32
+                ; sub rcx, 8
+                ; cmp rcx, 8
+                ; jae => loop8
+                ; => rem4
+                ; cmp rcx, 4
+                ; jb => avx_done
+                ; vcvtps2pd ymm1, OWORD [rdx]
+                ; vmulpd ymm1, ymm1, ymm2
+                ; vcvtps2pd ymm0, OWORD [rax]
+                ; vaddpd ymm0, ymm0, ymm1
+                ; vcvtpd2ps xmm0, ymm0
+                ; vmovups OWORD [rax], xmm0
+                ; add rax, 16
+                ; add rdx, 16
+                ; sub rcx, 4
+            );
+        } else {
+            dynasm!(ops
+                ; => loop4
+                ; vmovupd ymm1, YWORD [rdx]
+                ; vmulpd ymm1, ymm1, ymm2
+                ; vmovupd ymm0, YWORD [rax]
+                ; vaddpd ymm0, ymm0, ymm1
+                ; vmovupd YWORD [rax], ymm0
+                ; add rax, 32
+                ; add rdx, 32
+                ; sub rcx, 4
+                ; cmp rcx, 4
+                ; jae => loop4
+            );
+        }
+        dynasm!(ops
+            ; => avx_done
+            ; vzeroupper
+            ; movdqu xmm2, [rsp + 0]
+            ; => tail
+            ; test rcx, rcx
+            ; jz => done_saxpy
+            ; => loop1
+        );
+    } else {
+        if use_saxpy_fast {
+            // Single 16-byte splat store avoids the 2×8B -> 16B STLF stall.
+            dynasm!(ops
+                ; movsd xmm0, Rx(scale_h)
+                ; unpcklpd xmm0, xmm0
+                ; movdqu [rsp + 0], xmm0
+                ; cmp rcx, 4
+                ; jb => tail
+                ; => loop4
+            );
+        } else {
+            // Legacy splat `scale` into 16-byte-aligned `[rsp + 0..16]`.
+            dynasm!(ops
+                ; movsd [rsp + 0], Rx(scale_h)
+                ; movsd [rsp + 8], Rx(scale_h)
+                ; cmp rcx, 4
+                ; jb => tail
+                ; => loop4
+            );
+        }
+        if m.out_kind == 7 && m.src_kind == 7 {
+            for pair in 0..2i32 {
+                let off = pair * 8;
+                dynasm!(ops
+                    ; cvtps2pd xmm1, QWORD [rdx + off]
+                    ; mulpd xmm1, [rsp + 0]
+                    ; cvtps2pd xmm0, QWORD [rax + off]
+                    ; addpd xmm0, xmm1
+                    ; cvtpd2ps xmm0, xmm0
+                    ; movsd QWORD [rax + off], xmm0
+                );
             }
-            dynasm!(ops ; mulsd xmm1, Rx(scale_h));
-            if m.out_kind == 7 {
+        } else if m.out_kind == 8 && m.src_kind == 8 {
+            for pair in 0..2i32 {
+                let off = pair * 16;
                 dynasm!(ops
-                    ; movss xmm0, [rax + oo]
-                    ; cvtss2sd xmm0, xmm0
-                    ; addsd xmm0, xmm1
-                    ; cvtsd2ss xmm0, xmm0
-                    ; movss [rax + oo], xmm0
+                    ; movupd xmm1, [rdx + off]
+                    ; mulpd xmm1, [rsp + 0]
+                    ; movupd xmm0, [rax + off]
+                    ; addpd xmm0, xmm1
+                    ; movupd [rax + off], xmm0
                 );
-            } else {
-                dynasm!(ops
-                    ; movsd xmm0, [rax + oo]
-                    ; addsd xmm0, xmm1
-                    ; movsd [rax + oo], xmm0
-                );
+            }
+        } else {
+            for lane in 0..4i32 {
+                let oo = lane * s_out;
+                let os = lane * s_src;
+                if m.src_kind == 7 {
+                    dynasm!(ops ; movss xmm1, [rdx + os] ; cvtss2sd xmm1, xmm1);
+                } else {
+                    dynasm!(ops ; movsd xmm1, [rdx + os]);
+                }
+                dynasm!(ops ; mulsd xmm1, Rx(scale_h));
+                if m.out_kind == 7 {
+                    dynasm!(ops
+                        ; movss xmm0, [rax + oo]
+                        ; cvtss2sd xmm0, xmm0
+                        ; addsd xmm0, xmm1
+                        ; cvtsd2ss xmm0, xmm0
+                        ; movss [rax + oo], xmm0
+                    );
+                } else {
+                    dynasm!(ops
+                        ; movsd xmm0, [rax + oo]
+                        ; addsd xmm0, xmm1
+                        ; movsd [rax + oo], xmm0
+                    );
+                }
             }
         }
+        dynasm!(ops
+            ; add rax, 4 * s_out
+            ; add rdx, 4 * s_src
+            ; sub rcx, 4
+            ; cmp rcx, 4
+            ; jae => loop4
+            ; => tail
+            ; test rcx, rcx
+            ; jz => done_saxpy
+            ; => loop1
+        );
     }
-    dynasm!(ops
-        ; add rax, 4 * s_out
-        ; add rdx, 4 * s_src
-        ; sub rcx, 4
-        ; cmp rcx, 4
-        ; jae => loop4
-        ; => tail
-        ; test rcx, rcx
-        ; jz => done_saxpy
-        ; => loop1
-    );
     if m.src_kind == 7 {
         dynasm!(ops ; movss xmm1, [rdx] ; cvtss2sd xmm1, xmm1);
     } else {

@@ -3924,6 +3924,8 @@ struct Fn<'a> {
     /// Exact-int32 speculation blame key (`caller_ip | SPEC_I32_BIT`) propagated
     /// into inlined callees (`None` at top level or once `SPEC_I32_BIT` fired).
     i32_spec_blame: Option<u32>,
+    /// Exact bytecode liveness before each instruction (top-level only).
+    live_before: Option<&'a [Option<Bits>]>,
 }
 
 impl Fn<'_> {
@@ -5095,6 +5097,7 @@ fn build_with(
         const_key_texts: Some(inputs.const_key_texts),
         keyed_lits: Some(inputs.keyed_lits),
         i32_spec_blame: None,
+        live_before: Some(&live_before),
     };
     // A loop may jump back to bytecode ip 0. In that case the bytecode
     // entry is a loop header, not a unique predecessor-free entry block.
@@ -6335,6 +6338,32 @@ fn translate(
                 .const_props
                 .and_then(|m| m.get(&ip))
                 .filter(|_| !f.is_top || !f.generic(ip))
+                .filter(|&&(_, _, bits)| {
+                    if !f.const_global_fids.contains_key(&bits) {
+                        return true;
+                    }
+                    // For watched function/closure properties (`28C`), ensure `dst` is
+                    // overwritten by or dead immediately after its consuming `CallWithThis`,
+                    // so unrooted `ConstTagged(bits)` can never linger in a later frame state.
+                    let lim = (ip + 8).min(f.p.code.len().saturating_sub(1));
+                    for j in (ip + 1)..=lim {
+                        if let Instr::CallWithThis { dst: cdst, callee, .. } = f.p.code[j] {
+                            if callee != dst {
+                                return false;
+                            }
+                            if cdst == dst {
+                                return true;
+                            }
+                            return f.live_before.is_some_and(|lb| {
+                                j + 1 >= lb.len()
+                                    || !lb[j + 1]
+                                        .as_ref()
+                                        .is_some_and(|lv| lv.get(dst as usize))
+                            });
+                        }
+                    }
+                    false
+                })
             {
                 let o = b.tagged(defs[obj as usize]);
                 b.guard_const_obj(o, oidx, ver, s);
@@ -6679,19 +6708,37 @@ fn translate(
             match method_target {
                 Some((callee_info, Site::Method { shape, slot, fid })) => {
                     let o = b.tagged(defs[obj as usize]);
-                    let m = b.push_out(
-                        Op::GetPropShape {
-                            obj: o,
-                            shape,
-                            slot,
-                            slow: PropSlow::Deopt,
-                        },
-                        Rep::Tagged,
-                        Some(s),
-                    );
-                    b.push_out(Op::GuardFid { v: m, fid }, Rep::Void, Some(s));
-                    let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
-                    b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                    let const_fn = f
+                        .const_props
+                        .and_then(|cp| cp.get(&ip))
+                        .filter(|_| !f.is_top || !f.generic(ip))
+                        .copied()
+                        .filter(|&(_, _, bits)| f.const_global_fids.get(&bits) == Some(&fid));
+                    if let Some((oidx, ver, bits)) = const_fn {
+                        b.guard_const_obj(o, oidx, ver, s);
+                        let m = b.konst(Op::ConstTagged(bits), Rep::Tagged);
+                        let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                        b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                    } else if shape == crate::shape::DICT {
+                        if !f.is_top {
+                            return None;
+                        }
+                        b.push_out(make_top_method_slow(), Rep::Tagged, Some(s))
+                    } else {
+                        let m = b.push_out(
+                            Op::GetPropShape {
+                                obj: o,
+                                shape,
+                                slot,
+                                slow: PropSlow::Deopt,
+                            },
+                            Rep::Tagged,
+                            Some(s),
+                        );
+                        b.push_out(Op::GuardFid { v: m, fid }, Rep::Void, Some(s));
+                        let args: Vec<V> = (0..argc).map(|k| defs[(arg_base + k) as usize]).collect();
+                        b.inline_call(callee_info, fid, Some(m), o, &args, s, f.i32_spec_for_inline(ip), f.callees, f.inline_depth + 1)?
+                    }
                 }
                 Some((
                     callee_info,
@@ -6882,6 +6929,21 @@ fn translate(
                     b.push_out(fallback_op(), Rep::Tagged, Some(s))
                 }
             };
+            if callee != dst
+                && matches!(
+                    b.insts[defs[callee as usize] as usize].op,
+                    Op::ConstTagged(bits) if f.const_global_fids.contains_key(&bits)
+                )
+                && f.live_before.is_some_and(|lb| {
+                    ip + 1 >= lb.len()
+                        || !lb[ip + 1]
+                            .as_ref()
+                            .is_some_and(|lv| lv.get(callee as usize))
+                })
+            {
+                defs[callee as usize] =
+                    b.konst(Op::ConstTagged(Value::UNDEFINED.bits()), Rep::Tagged);
+            }
         }
         Instr::Jump { target } => return Some(Flow::Jump(target as usize)),
         Instr::JumpIfFalse { cond, target } | Instr::JumpIfTrue { cond, target } => {
@@ -8953,6 +9015,7 @@ impl Builder<'_> {
             const_globals,
             const_global_fids,
             i32_spec_blame,
+            live_before: None,
         };
         let mut fs = FsCtx {
             ip: 0,
@@ -9114,6 +9177,7 @@ impl Builder<'_> {
             const_globals,
             const_global_fids,
             i32_spec_blame,
+            live_before: None,
         };
         let mut fs = FsCtx {
             ip: 0,

@@ -6681,6 +6681,24 @@ impl<'p> Vm<'p> {
             .into_iter()
             .map(|fid| (fid, 0u8))
             .collect();
+            if crate::vm::opt_const_prop_func_enabled() {
+                for &(_, _, bits) in opt_callees.const_props.values() {
+                    let v = Value::from_bits(bits);
+                    if v.is_heap() {
+                        let fid = match self.heap.get(v.heap_index()) {
+                            HeapObj::Func(id) => Some(*id),
+                            HeapObj::Closure { func, .. } => Some(*func),
+                            _ => None,
+                        };
+                        if let Some(fid) = fid.filter(|&id| id < crate::heap::FID_MIRROR_FUNC_MAX) {
+                            opt_callees.const_global_fids.insert(bits, fid);
+                            if fid != func_id {
+                                queue.push((fid, 0u8));
+                            }
+                        }
+                    }
+                }
+            }
             while let Some((fid, depth)) = queue.pop() {
                 if opt_callees.bodies.contains_key(&fid) {
                     continue;
@@ -6706,6 +6724,23 @@ impl<'p> Vm<'p> {
                     let mut c_prop = self.build_prop_shape_plan(fid);
                     let c_strs = self.jit_build_const_strs(fid);
                     let c_const_props = self.build_const_prop_plan(fid);
+                    if crate::vm::opt_const_prop_func_enabled() {
+                        for &(_, _, bits) in c_const_props.values() {
+                            let v = Value::from_bits(bits);
+                            if v.is_heap() {
+                                let sfid = match self.heap.get(v.heap_index()) {
+                                    HeapObj::Func(id) => Some(*id),
+                                    HeapObj::Closure { func, .. } => Some(*func),
+                                    _ => None,
+                                };
+                                if let Some(sfid) =
+                                    sfid.filter(|&id| id < crate::heap::FID_MIRROR_FUNC_MAX)
+                                {
+                                    opt_callees.const_global_fids.insert(bits, sfid);
+                                }
+                            }
+                        }
+                    }
                     let c_prop_key_ids = self.build_prop_key_ids(fid);
                     let c_keyed_get = self.build_keyed_get_plan(fid);
                     let c_has_prop = self.build_has_prop_plan(fid, &c_strs);
@@ -6754,6 +6789,8 @@ impl<'p> Vm<'p> {
                             callee,
                             &c_cross,
                             &c_class_read,
+                            &c_const_props,
+                            &opt_callees.const_global_fids,
                             fid,
                             func_id,
                         );

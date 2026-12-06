@@ -223,6 +223,21 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_SAXPY_AVX=1`: fall back to the legacy SSE2 typed-array SAXPY loop
+    /// prefix in `emit_ta_saxpy_loop_prefix` (same-binary A/B).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn saxpy_avx_enabled() = "ZIPP_NO_SAXPY_AVX"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_CONST_PROP_FUNC=1`: disallow watching homogeneous function-table
+    /// / adapter objects (`Func`/`Closure`/`Native` slots, `fn_slots >= 3`) in
+    /// `build_const_prop_plan` for `GuardConstObj` devirtualization (same-binary A/B).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn opt_const_prop_func_enabled() = "ZIPP_NO_OPT_CONST_PROP_FUNC"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_STR_SLICE_MATCH_FUSE=1`: disable Tier O single-use
     /// `str.slice(start).match(re)` span/bool fusion (same-binary A/B).
     #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
