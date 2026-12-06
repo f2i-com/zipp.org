@@ -4407,7 +4407,12 @@ impl<'p> Vm<'p> {
                 return match found_lit {
                     None => {
                         if stateful {
-                            self.regexp_write_last_index(re_idx, Value::int(0))?;
+                            let already_zero = crate::heap::regex_prefilter_scan_enabled()
+                                && li_v == Value::int(0)
+                                && (self.arr_props.is_empty() || !self.arr_props.has(re_idx));
+                            if !already_zero {
+                                self.regexp_write_last_index(re_idx, Value::int(0))?;
+                            }
                         }
                         Ok(Value::NULL)
                     }
@@ -9240,6 +9245,399 @@ impl<'p> Vm<'p> {
     /// assembled from byte slices. Functional replacements still append their
     /// EXACT WTF-8 bytes (a replacer may return lone surrogates), so the
     /// output buffer stays WTF-8.
+    /// Direct zero-`write_state` `str.replace(re, fn)` fast path for flat ASCII
+    /// subjects and strictly pure D3 callbacks (`d3_cb_target_pure`). Because a
+    /// pure D3 body produces zero observable JS side effects, any mid-loop deopt,
+    /// non-string return, or GC request returns `None` with `re.lastIndex` and
+    /// `RegExp.$1..$9` untouched so the caller falls back cleanly.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn try_regex_replace_ascii_d3_pure(
+        &mut self,
+        s_idx: u32,
+        re: u32,
+        repl: Value,
+        global: bool,
+    ) -> Option<Value> {
+        let (bridge, d3_entry, cb_idx) = self.d3_cb_target_pure(repl)?;
+        let (subj_len, ngroups) = match (self.heap.get(s_idx), self.heap.get(re)) {
+            (HeapObj::Str(sj), HeapObj::RegExp(r))
+                if sj.is_ascii()
+                    && sj.as_bytes().len() <= u32::MAX as usize
+                    && r.regex.capture_count() <= 8
+                    && (!global || r.last_index == Value::int(0)) =>
+            {
+                (sj.as_bytes().len(), r.regex.capture_count())
+            }
+            _ => return None,
+        };
+        let stride = 2 + ngroups * 2;
+        let mut flat: Vec<u32> = std::mem::take(&mut self.matchall_flat_scratch);
+        flat.clear();
+        let mut cur_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+        let mut last_caps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+        let mut collected_fast = false;
+        if ngroups == 0 {
+            if let (HeapObj::Str(js), HeapObj::RegExp(r)) =
+                (self.heap.get(s_idx), self.heap.get(re))
+            {
+                let subj_b = js.as_bytes();
+                match r.core.ascii_dispatch_cached() {
+                    crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                        let nlen = lit.finder.needle().len();
+                        if nlen > 0 {
+                            collected_fast = true;
+                            let mut base = 0usize;
+                            while base < subj_b.len() {
+                                let Some(rel) = lit.finder.find(&subj_b[base..]) else {
+                                    break;
+                                };
+                                let st = base + rel;
+                                let en = st + nlen;
+                                flat.push(st as u32);
+                                flat.push(en as u32);
+                                if !global {
+                                    break;
+                                }
+                                base = en;
+                            }
+                        }
+                    }
+                    crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => {
+                        collected_fast = true;
+                        let mut base = 0usize;
+                        while base < subj_b.len() {
+                            match plan.find_next_checked(subj_b, base, false) {
+                                crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                    if en == st {
+                                        flat.clear();
+                                        collected_fast = false;
+                                        break;
+                                    }
+                                    flat.push(st as u32);
+                                    flat.push(en as u32);
+                                    if !global {
+                                        break;
+                                    }
+                                    base = en;
+                                }
+                                crate::heap::AsciiPlanMatch::Miss => break,
+                                crate::heap::AsciiPlanMatch::Fallback => {
+                                    flat.clear();
+                                    collected_fast = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !collected_fast {
+            self.ensure_regexp_ascii_twin_deferred(re, subj_len);
+            if let (HeapObj::Str(js), HeapObj::RegExp(r)) =
+                (self.heap.get(s_idx), self.heap.get(re))
+            {
+                let subj = js.as_str_wf();
+                let regex = match r.ascii_twin.get() {
+                    Some(Some(twin)) => &**twin,
+                    _ => &*r.regex,
+                };
+                regex.for_each_ascii_caps(subj, global, &mut cur_caps[..ngroups], |mr, caps| {
+                    flat.push(mr.start as u32);
+                    flat.push(mr.end as u32);
+                    for g in 0..ngroups {
+                        match &caps[g] {
+                            Some(cr) => {
+                                flat.push(cr.start as u32);
+                                flat.push(cr.end as u32);
+                            }
+                            None => {
+                                flat.push(u32::MAX);
+                                flat.push(u32::MAX);
+                            }
+                        }
+                        last_caps[g] = caps[g].clone();
+                    }
+                    true
+                });
+            }
+        }
+        if flat.is_empty() {
+            self.matchall_flat_scratch = flat;
+            return Some(Value::heap(s_idx));
+        }
+        let n_matches = flat.len() / stride;
+        let _gc = self.gc_lock_guard();
+        let mut stack_buf = [0u8; 64];
+        let mut stack_len = 0usize;
+        let mut heap_buf: Option<Vec<u8>> = if subj_len > 48 {
+            Some(self.heap.take_byte_buf(subj_len.saturating_add(16)))
+        } else {
+            None
+        };
+        let mut out_ascii = true;
+        let mut last = 0usize;
+        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+        let this_bits = Value::UNDEFINED.bits();
+        let mut mi = 0usize;
+        let mut ok = true;
+        #[inline(always)]
+        fn slice_ascii_inline(vm: &mut Vm, s_idx: u32, st: usize, en: usize) -> Value {
+            if st == en {
+                return Value::heap(crate::heap::INTERN_EMPTY);
+            }
+            if en - st == 1 {
+                if let HeapObj::Str(sj) = vm.heap.get(s_idx) {
+                    return Value::heap(sj.as_bytes()[st] as u32);
+                }
+            }
+            vm.ascii_slice_value(s_idx, st..en)
+        }
+        while mi < n_matches {
+            if self.heap.gc_requested {
+                ok = false;
+                break;
+            }
+            let base = mi * stride;
+            let st = flat[base] as usize;
+            let en = flat[base + 1] as usize;
+            if st < last {
+                mi += 1;
+                continue;
+            }
+            let whole = slice_ascii_inline(self, s_idx, st, en);
+            let off_val = if st <= i32::MAX as usize {
+                Value::int(st as i32)
+            } else {
+                Value::num(st as f64)
+            };
+            let (arg1, arg2) = match ngroups {
+                0 => (off_val, Value::heap(s_idx)),
+                1 => {
+                    let cs = flat[base + 2];
+                    let ce = flat[base + 3];
+                    let c0 = if cs == u32::MAX {
+                        Value::UNDEFINED
+                    } else if cs as usize == st && ce as usize == en {
+                        whole
+                    } else {
+                        slice_ascii_inline(self, s_idx, cs as usize, ce as usize)
+                    };
+                    (c0, off_val)
+                }
+                _ => {
+                    let cs0 = flat[base + 2];
+                    let ce0 = flat[base + 3];
+                    let c0 = if cs0 == u32::MAX {
+                        Value::UNDEFINED
+                    } else if cs0 as usize == st && ce0 as usize == en {
+                        whole
+                    } else {
+                        slice_ascii_inline(self, s_idx, cs0 as usize, ce0 as usize)
+                    };
+                    let cs1 = flat[base + 4];
+                    let ce1 = flat[base + 5];
+                    let c1 = if cs1 == u32::MAX {
+                        Value::UNDEFINED
+                    } else if cs1 as usize == st && ce1 as usize == en {
+                        whole
+                    } else {
+                        slice_ascii_inline(self, s_idx, cs1 as usize, ce1 as usize)
+                    };
+                    (c0, c1)
+                }
+            };
+            let r_bits = bridge(
+                d3_entry,
+                vm_ptr,
+                this_bits,
+                cb_idx,
+                whole.bits(),
+                arg1.bits(),
+                arg2.bits(),
+            );
+            if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                ok = false;
+                break;
+            }
+            let r = Value::from_bits(r_bits);
+            let rv_idx = if r.is_heap() {
+                let ri = r.heap_index();
+                match self.heap.get(ri) {
+                    HeapObj::Str(_) => ri,
+                    HeapObj::Cons { .. } => {
+                        self.heap.flatten(ri);
+                        ri
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                ok = false;
+                break;
+            };
+            let (gap, rlen, r_ascii) = match (self.heap.get(s_idx), self.heap.get(rv_idx)) {
+                (HeapObj::Str(_), HeapObj::Str(rj)) => {
+                    (st - last, rj.as_bytes().len(), rj.is_ascii())
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            if heap_buf.is_none() && r_ascii && stack_len + gap + rlen <= stack_buf.len() {
+                if let (HeapObj::Str(sj), HeapObj::Str(rj)) =
+                    (self.heap.get(s_idx), self.heap.get(rv_idx))
+                {
+                    if gap > 0 {
+                        stack_buf[stack_len..stack_len + gap]
+                            .copy_from_slice(&sj.as_bytes()[last..st]);
+                        stack_len += gap;
+                    }
+                    if rlen > 0 {
+                        stack_buf[stack_len..stack_len + rlen].copy_from_slice(rj.as_bytes());
+                        stack_len += rlen;
+                    }
+                }
+            } else {
+                if heap_buf.is_none() {
+                    let mut v = self
+                        .heap
+                        .take_byte_buf((subj_len + rlen + 16).max(stack_len + gap + rlen));
+                    v.extend_from_slice(&stack_buf[..stack_len]);
+                    heap_buf = Some(v);
+                }
+                let out = heap_buf.as_mut().unwrap();
+                if gap > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                    ok = false;
+                    break;
+                }
+                if let HeapObj::Str(sj) = self.heap.get(s_idx) {
+                    out.extend_from_slice(&sj.as_bytes()[last..st]);
+                }
+                if let HeapObj::Str(rj) = self.heap.get(rv_idx) {
+                    let rb = rj.as_bytes();
+                    if rb.len() > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                        ok = false;
+                        break;
+                    }
+                    if r_ascii {
+                        out.extend_from_slice(rb);
+                    } else {
+                        out_ascii = false;
+                        crate::heap::wtf8_push(out, rb);
+                    }
+                }
+            }
+            last = en;
+            mi += 1;
+        }
+        if !ok {
+            if let Some(out) = heap_buf {
+                self.heap.return_byte_buf(out);
+            }
+            self.matchall_flat_scratch = flat;
+            return None;
+        }
+        let tail_len = subj_len - last;
+        let last_base = (n_matches - 1) * stride;
+        let last_st = flat[last_base] as usize;
+        let last_en = flat[last_base + 1] as usize;
+        self.matchall_flat_scratch = flat;
+        if let Some(mut out) = heap_buf {
+            if tail_len > MAX_STRING_BYTES.saturating_sub(out.len()) {
+                self.heap.return_byte_buf(out);
+                return None;
+            }
+            if let HeapObj::Str(sj) = self.heap.get(s_idx) {
+                out.extend_from_slice(&sj.as_bytes()[last..]);
+            }
+            self.regexp_record_statics_caps(
+                Value::heap(s_idx),
+                s_idx,
+                last_st,
+                last_en,
+                &last_caps[..ngroups],
+                subj_len,
+                true,
+            );
+            let val = if out_ascii {
+                match out.len() {
+                    0 => {
+                        self.heap.return_byte_buf(out);
+                        Value::heap(crate::heap::INTERN_EMPTY)
+                    }
+                    1 => {
+                        let b = out[0] as u32;
+                        self.heap.return_byte_buf(out);
+                        Value::heap(b)
+                    }
+                    len if len <= crate::heap::STR_INLINE_CAP => {
+                        let js = crate::heap::JsStr::from_ascii_slice(&out);
+                        self.heap.return_byte_buf(out);
+                        Value::heap(self.heap.alloc_str_settled(js))
+                    }
+                    _ => Value::heap(self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(out))),
+                }
+            } else {
+                Value::heap(self.heap.alloc_str_settled(crate::heap::JsStr::from_wtf8(out)))
+            };
+            Some(val)
+        } else if stack_len + tail_len <= stack_buf.len() {
+            if tail_len > 0 {
+                if let HeapObj::Str(sj) = self.heap.get(s_idx) {
+                    stack_buf[stack_len..stack_len + tail_len]
+                        .copy_from_slice(&sj.as_bytes()[last..]);
+                    stack_len += tail_len;
+                }
+            }
+            self.regexp_record_statics_caps(
+                Value::heap(s_idx),
+                s_idx,
+                last_st,
+                last_en,
+                &last_caps[..ngroups],
+                subj_len,
+                true,
+            );
+            let sl = &stack_buf[..stack_len];
+            let val = match sl.len() {
+                0 => Value::heap(crate::heap::INTERN_EMPTY),
+                1 => Value::heap(sl[0] as u32),
+                len if len <= crate::heap::STR_INLINE_CAP => {
+                    Value::heap(self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii_slice(sl)))
+                }
+                _ => {
+                    let mut out = self.heap.take_byte_buf(sl.len());
+                    out.extend_from_slice(sl);
+                    Value::heap(self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(out)))
+                }
+            };
+            Some(val)
+        } else {
+            let mut out = self.heap.take_byte_buf(stack_len + tail_len);
+            out.extend_from_slice(&stack_buf[..stack_len]);
+            if let HeapObj::Str(sj) = self.heap.get(s_idx) {
+                out.extend_from_slice(&sj.as_bytes()[last..]);
+            }
+            self.regexp_record_statics_caps(
+                Value::heap(s_idx),
+                s_idx,
+                last_st,
+                last_en,
+                &last_caps[..ngroups],
+                subj_len,
+                true,
+            );
+            Some(Value::heap(
+                self.heap.alloc_str_settled(crate::heap::JsStr::from_ascii(out)),
+            ))
+        }
+    }
+
     fn regex_replace_ascii(
         &mut self,
         s_idx: u32,
@@ -9292,24 +9690,24 @@ impl<'p> Vm<'p> {
             // `str.replace(/[-:]([a-z])/g, fn)`): `ToString(repl)` is never called for
             // functions, so proving 0 matches via `pure_literal_finder`, `ascii_plan`,
             // or `ascii_prefilter` returns `s_idx` immediately without touching `regress`.
+            let repl_fast = crate::vm::regex_replace_fast_enabled();
             let repl_is_callable = self.is_callable(repl);
             if repl_is_callable {
                 let no_match = match (self.heap.get(s_idx), self.heap.get(re)) {
                     (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
                         let subj_b = sj.as_bytes();
-                        if let Some(lit) = r.core.pure_literal_finder() {
-                            lit.finder.find(subj_b).is_none()
-                        } else if r.regex.capture_count() == 0 {
-                            if let Some(plan) = r.core.ascii_plan_cached() {
-                                matches!(
-                                    plan.find_next_checked(subj_b, 0, false),
-                                    crate::heap::AsciiPlanMatch::Miss
-                                )
-                            } else {
-                                !r.core.ascii_prefilter_cached().may_match(subj_b, 0, false)
+                        match r.core.ascii_dispatch_cached() {
+                            crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                                lit.finder.find(subj_b).is_none()
                             }
-                        } else {
-                            !r.core.ascii_prefilter_cached().may_match(subj_b, 0, false)
+                            crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
+                                plan.find_next_checked(subj_b, 0, false),
+                                crate::heap::AsciiPlanMatch::Miss
+                            ),
+                            crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                                !pf.may_match(subj_b, 0, false)
+                            }
+                            crate::heap::RegExpAsciiDispatch::None => false,
                         }
                     }
                     _ => false,
@@ -9332,6 +9730,44 @@ impl<'p> Vm<'p> {
                     self.heap.flatten(repl_idx);
                 }
                 if matches!(self.heap.get(repl_idx), HeapObj::Str(_)) {
+                    let pre_fast_first: Option<(bool, Option<(usize, usize)>)> = if repl_fast {
+                        match (self.heap.get(s_idx), self.heap.get(re)) {
+                            (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
+                                let subj_b = sj.as_bytes();
+                                match r.core.ascii_dispatch_cached() {
+                                    crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => Some((
+                                        true,
+                                        lit.finder
+                                            .find(subj_b)
+                                            .map(|st| (st, st + lit.finder.needle().len())),
+                                    )),
+                                    crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => {
+                                        match plan.find_next_checked(subj_b, 0, false) {
+                                            crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                                Some((false, Some((st, en))))
+                                            }
+                                            crate::heap::AsciiPlanMatch::Miss => Some((false, None)),
+                                            crate::heap::AsciiPlanMatch::Fallback => None,
+                                        }
+                                    }
+                                    crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                                        if !pf.may_match(subj_b, 0, false) {
+                                            Some((false, None))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    crate::heap::RegExpAsciiDispatch::None => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if matches!(pre_fast_first, Some((_, None))) {
+                        return Ok(Value::heap(s_idx));
+                    }
                     let (repl_has_dollar, repl_has_named, repl_ascii) =
                         match self.heap.get(repl_idx) {
                             HeapObj::Str(rj) => {
@@ -9367,7 +9803,9 @@ impl<'p> Vm<'p> {
                         // and `RegExpAsciiPrefilter` negative-match skips:
                         // skips `regress::classicalbacktrack` and `ascii_twin` completely
                         // and takes a pooled byte buffer only when at least one match exists.
-                        let fast_first: Option<(bool, Option<(usize, usize)>)> =
+                        let fast_first: Option<(bool, Option<(usize, usize)>)> = if repl_fast {
+                            pre_fast_first
+                        } else {
                             match (self.heap.get(s_idx), self.heap.get(re)) {
                                 (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
                                     let subj_b = sj.as_bytes();
@@ -9409,7 +9847,8 @@ impl<'p> Vm<'p> {
                                     }
                                 }
                                 _ => None,
-                            };
+                            }
+                        };
                         if let Some((is_lit, fast_found)) = fast_first {
                             let Some((first_st, first_en)) = fast_found else {
                                 return Ok(Value::heap(s_idx));

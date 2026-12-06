@@ -409,6 +409,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_PARTIAL_WIDE=1`: keep call-free `d3_partial_pure_blocks`
+    /// capped at `<= 20` blocks / `<= 64` values instead of admitting loop-free
+    /// switch/state bodies up to `<= 56` blocks / `<= 160` values (same-binary A/B).
+    fn opt_d3_partial_wide_enabled() = "ZIPP_NO_OPT_D3_PARTIAL_WIDE"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_BUILTIN_CONST_PROP=1`: disable `GuardConstObj` static
     /// constant-prop folding on main-realm `Array`, `Object`, and `Number`
     /// constructors (`Array.isArray`, `Object.keys`, `Number.POSITIVE_INFINITY`,

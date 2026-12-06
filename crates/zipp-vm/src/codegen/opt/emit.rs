@@ -16062,7 +16062,22 @@ fn d3_partial_pure_blocks(f: &Func, allow_calls: bool) -> Option<Vec<bool>> {
     // orchestrators (`parse()`, 100+ op functions) usually take their mutating
     // body and would pay double entry overhead on transient D3 deopts.
     let nb = f.blocks.len();
-    if f.insts.len() > 64 || nb > 20 {
+    let widened = !allow_calls
+        && super::opt_d3_partial_wide_enabled()
+        && (f.insts.len() > 64 || nb > 20);
+    if widened {
+        if f.insts.len() > 160 || nb > 56 {
+            return None;
+        }
+        // Only widen for strictly acyclic bodies (e.g. token classifiers like
+        // `getQuality` or single-char tokenizer states), never loop orchestrators.
+        let has_loop = f.blocks.iter().enumerate().any(|(bi, b)| {
+            b.term.succs().into_iter().any(|s| s as usize <= bi)
+        });
+        if has_loop {
+            return None;
+        }
+    } else if f.insts.len() > 64 || nb > 20 {
         return None;
     }
     let keep: Vec<bool> = f

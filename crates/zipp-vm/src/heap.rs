@@ -3425,6 +3425,14 @@ env_off_switch! {
     fn pool_and_chain_fast_enabled() = "ZIPP_NO_POOL_AND_CHAIN_FAST"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_REGEX_PREFILTER_SCAN=1`: restrict `RegExpAsciiPrefilter` to atom 0
+    /// and always write `lastIndex = 0` on stateful `regexp_exec` misses
+    /// (same-binary A/B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn regex_prefilter_scan_enabled() = "ZIPP_NO_REGEX_PREFILTER_SCAN"
+}
+
 /// Where compiled code writes in a ready object's map. Enum payloads have no
 /// `offset_of!`, so these are read off a real map once.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -11830,6 +11838,12 @@ pub enum RegExpAsciiPrefilter {
     None,
     /// Every match at/after `pos` MUST begin with this exact byte.
     MustContainByte(u8),
+    /// Every match at/after `pos` MUST contain this exact byte somewhere in `hay[pos..]`.
+    MustContainAnywhere(u8),
+    /// Every match at/after `pos` MUST contain `lo` or `hi` somewhere in `hay[pos..]`.
+    MustContainAnywhereCi(u8, u8),
+    /// Every match at/after `pos` MUST contain this multi-byte literal somewhere in `hay[pos..]`.
+    MustContainLiteral(Box<memchr::memmem::Finder<'static>>),
     /// Every match at/after `pos` MUST begin with a byte in this 128-bit ASCII LUT.
     MustContainLut([u64; 2]),
     /// Non-multiline `^`: every match MUST start at `pos == 0` with `bytes`.
@@ -11851,6 +11865,15 @@ impl RegExpAsciiPrefilter {
                     memchr::memchr(*b, &hay[pos..]).is_some()
                 }
             }
+            RegExpAsciiPrefilter::MustContainAnywhere(b) => {
+                pos < hay.len() && memchr::memchr(*b, &hay[pos..]).is_some()
+            }
+            RegExpAsciiPrefilter::MustContainAnywhereCi(lo, hi) => {
+                pos < hay.len() && memchr::memchr2(*lo, *hi, &hay[pos..]).is_some()
+            }
+            RegExpAsciiPrefilter::MustContainLiteral(finder) => {
+                pos < hay.len() && finder.find(&hay[pos..]).is_some()
+            }
             RegExpAsciiPrefilter::MustContainLut(lut) => {
                 if pos >= hay.len() {
                     false
@@ -11866,6 +11889,283 @@ impl RegExpAsciiPrefilter {
                     && RegExpAsciiPlan::eq_slice(&hay[..bytes.len()], bytes, *ci)
             }
         }
+    }
+
+    #[inline]
+    fn ascii_byte_rarity(b: u8) -> u8 {
+        match b {
+            b' ' => 50,
+            b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' | b'l' | b'u' | b'd' | b'c'
+            | b'E' | b'T' | b'A' | b'O' | b'I' | b'N' | b'S' | b'R' | b'L' | b'U' | b'D' | b'C' => {
+                100
+            }
+            b'a'..=b'z' | b'A'..=b'Z' => 150,
+            b'0'..=b'9' => 180,
+            b'-' | b'_' | b'/' | b',' | b'.' => 210,
+            b'=' | b'+' | b'!' | b'?' | b'(' | b')' | b';' | b':' | b'\'' | b'"' => 235,
+            _ => 250,
+        }
+    }
+
+    /// Parse an optional greedy or lazy quantifier starting at `i`, returning
+    /// `(min, max, next_i)`, or `None` on ambiguous `{...}`.
+    fn skip_quant_min(bytes: &[u8], i: usize) -> Option<(u32, u32, usize)> {
+        let Some(&b) = bytes.get(i) else {
+            return Some((1, 1, i));
+        };
+        let (min, max, next) = match b {
+            b'+' => (1, u32::MAX, i + 1),
+            b'*' => (0, u32::MAX, i + 1),
+            b'?' => (0, 1, i + 1),
+            b'{' => {
+                let mut j = i + 1;
+                let mut min = 0u32;
+                let mut digits = 0usize;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    min = min.checked_mul(10)?.checked_add((bytes[j] - b'0') as u32)?;
+                    digits += 1;
+                    j += 1;
+                }
+                if digits == 0 {
+                    return None;
+                }
+                let max = match bytes.get(j) {
+                    Some(&b'}') => {
+                        j += 1;
+                        min
+                    }
+                    Some(&b',') => {
+                        j += 1;
+                        if bytes.get(j) == Some(&b'}') {
+                            j += 1;
+                            u32::MAX
+                        } else {
+                            let mut m = 0u32;
+                            let mut md = 0usize;
+                            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                                m = m.checked_mul(10)?.checked_add((bytes[j] - b'0') as u32)?;
+                                md += 1;
+                                j += 1;
+                            }
+                            if md == 0 || bytes.get(j) != Some(&b'}') || m < min {
+                                return None;
+                            }
+                            j += 1;
+                            m
+                        }
+                    }
+                    _ => return None,
+                };
+                (min, max, j)
+            }
+            _ => return Some((1, 1, i)),
+        };
+        let next = if bytes.get(next) == Some(&b'?') {
+            next + 1
+        } else {
+            next
+        };
+        Some((min, max, next))
+    }
+
+    /// Scan top-level concatenation atoms (no top-level `|`, non-`/v`), skipping
+    /// all parenthesized groups (`(...)`, `(?:...)`, lookarounds) and `[...]`
+    /// classes, to find the strongest required ASCII literal run (`!ci`, len >= 2)
+    /// or rarest required ASCII byte (`memchr` / `memchr2`).
+    fn scan_required_ascii(
+        source: &str,
+        ci: bool,
+        dot_all: bool,
+        unicode: bool,
+    ) -> (Vec<u8>, Option<(u8, u8)>, Option<(u8, u8, u8)>) {
+        let bytes = source.as_bytes();
+        let mut i = 0usize;
+        let mut cur_run: Vec<u8> = Vec::new();
+        let mut best_run: Vec<u8> = Vec::new();
+        let mut best_byte: Option<(u8, u8)> = None;
+        let mut best_ci: Option<(u8, u8, u8)> = None;
+        let flush_run = |cur: &mut Vec<u8>, best: &mut Vec<u8>| {
+            if cur.len() > best.len() {
+                best.clear();
+                best.extend_from_slice(cur);
+            }
+            cur.clear();
+        };
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'^' | b'$' => {
+                    flush_run(&mut cur_run, &mut best_run);
+                    i += 1;
+                }
+                b'(' => {
+                    flush_run(&mut cur_run, &mut best_run);
+                    let mut j = i + 1;
+                    let mut depth = 1u32;
+                    let mut in_class = false;
+                    while j < bytes.len() && depth > 0 {
+                        let c = bytes[j];
+                        if c == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if in_class {
+                            if c == b']' {
+                                in_class = false;
+                            }
+                        } else {
+                            match c {
+                                b'[' => in_class = true,
+                                b'(' => depth += 1,
+                                b')' => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        j += 1;
+                    }
+                    if depth != 0 {
+                        break;
+                    }
+                    let Some((_, _, after_q)) = Self::skip_quant_min(bytes, j) else {
+                        break;
+                    };
+                    i = after_q;
+                }
+                b'[' => {
+                    flush_run(&mut cur_run, &mut best_run);
+                    let mut j = i + 1;
+                    while j < bytes.len() {
+                        let c = bytes[j];
+                        if c == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if c == b']' {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j > bytes.len() || bytes.get(j.saturating_sub(1)) != Some(&b']') {
+                        break;
+                    }
+                    let Some((_, _, after_q)) = Self::skip_quant_min(bytes, j) else {
+                        break;
+                    };
+                    i = after_q;
+                }
+                b')' | b'|' => break,
+                b'\\' if matches!(bytes.get(i + 1), Some(b'b' | b'B')) => {
+                    flush_run(&mut cur_run, &mut best_run);
+                    i += 2;
+                }
+                _ => {
+                    if let Some((piece, ni)) =
+                        RegExpAsciiPlan::parse_single_atom(source, i, ci, dot_all, unicode)
+                    {
+                        let Some((min, max, after_q)) = Self::skip_quant_min(bytes, ni) else {
+                            flush_run(&mut cur_run, &mut best_run);
+                            break;
+                        };
+                        if min >= 1 {
+                            match piece {
+                                AsciiPiece::Byte(ch) if !ci || !ch.is_ascii_alphabetic() => {
+                                    let r = Self::ascii_byte_rarity(ch);
+                                    if best_byte.is_none_or(|(_, br)| r > br) {
+                                        best_byte = Some((ch, r));
+                                    }
+                                    if !ci && min == 1 && max == 1 {
+                                        cur_run.push(ch);
+                                    } else {
+                                        flush_run(&mut cur_run, &mut best_run);
+                                    }
+                                }
+                                AsciiPiece::Byte(ch) => {
+                                    flush_run(&mut cur_run, &mut best_run);
+                                    let lo = ch.to_ascii_lowercase();
+                                    // Under `/iu`, U+212A (Kelvin) folds to 'k' and U+017F
+                                    // (long s) folds to 's'; skip them so the prefilter stays
+                                    // exact even on non-ASCII UTF-8 subjects.
+                                    if !(unicode && matches!(lo, b'k' | b's')) {
+                                        let hi = ch.to_ascii_uppercase();
+                                        let r = Self::ascii_byte_rarity(lo);
+                                        if best_ci.is_none_or(|(_, _, br)| r > br) {
+                                            best_ci = Some((lo, hi, r));
+                                        }
+                                    }
+                                }
+                                AsciiPiece::Class(_) => {
+                                    flush_run(&mut cur_run, &mut best_run);
+                                }
+                            }
+                        } else {
+                            flush_run(&mut cur_run, &mut best_run);
+                        }
+                        i = after_q;
+                    } else {
+                        flush_run(&mut cur_run, &mut best_run);
+                        let atom_end = if b >= 0x80 {
+                            let Some(ch) = source[i..].chars().next() else {
+                                break;
+                            };
+                            i + ch.len_utf8()
+                        } else if b == b'\\' {
+                            let Some(&esc) = bytes.get(i + 1) else {
+                                break;
+                            };
+                            if matches!(esc, b'p' | b'P' | b'u')
+                                && bytes.get(i + 2) == Some(&b'{')
+                            {
+                                let Some(rel) = bytes[i + 3..].iter().position(|&c| c == b'}')
+                                else {
+                                    break;
+                                };
+                                i + 4 + rel
+                            } else if esc == b'k' && bytes.get(i + 2) == Some(&b'<') {
+                                let Some(rel) = bytes[i + 3..].iter().position(|&c| c == b'>')
+                                else {
+                                    break;
+                                };
+                                i + 4 + rel
+                            } else if esc == b'u'
+                                && i + 6 <= bytes.len()
+                                && bytes[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit())
+                            {
+                                i + 6
+                            } else if esc == b'x'
+                                && i + 4 <= bytes.len()
+                                && bytes[i + 2..i + 4].iter().all(|c| c.is_ascii_hexdigit())
+                            {
+                                i + 4
+                            } else if esc == b'c'
+                                && bytes.get(i + 2).is_some_and(|c| c.is_ascii_alphabetic())
+                            {
+                                i + 3
+                            } else if esc.is_ascii_digit() {
+                                let mut j = i + 2;
+                                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                                    j += 1;
+                                }
+                                j
+                            } else {
+                                let Some(ch) = source[i + 1..].chars().next() else {
+                                    break;
+                                };
+                                i + 1 + ch.len_utf8()
+                            }
+                        } else {
+                            break;
+                        };
+                        let Some((_, _, after_q)) = Self::skip_quant_min(bytes, atom_end) else {
+                            break;
+                        };
+                        i = after_q;
+                    }
+                }
+            }
+        }
+        flush_run(&mut cur_run, &mut best_run);
+        (best_run, best_byte, best_ci)
     }
 
     pub fn compile(source: &str, flags: &str) -> Self {
@@ -11941,9 +12241,13 @@ impl RegExpAsciiPrefilter {
                     }
                 }
             }
-            return RegExpAsciiPrefilter::None;
+            if !regex_prefilter_scan_enabled() {
+                return RegExpAsciiPrefilter::None;
+            }
         }
         // Case B: unanchored single concatenation — check required first consuming atom.
+        let mut fallback_lut: Option<[u64; 2]> = None;
+        let mut atom0_byte: Option<u8> = None;
         if let Some((piece, ni)) =
             RegExpAsciiPlan::parse_single_atom(source, 0, ci, dot_all, unicode)
         {
@@ -11951,17 +12255,51 @@ impl RegExpAsciiPrefilter {
                 if min >= 1 {
                     match piece {
                         AsciiPiece::Byte(b) if !ci || !b.is_ascii_alphabetic() => {
-                            return RegExpAsciiPrefilter::MustContainByte(b);
+                            if !regex_prefilter_scan_enabled() {
+                                return RegExpAsciiPrefilter::MustContainByte(b);
+                            }
+                            atom0_byte = Some(b);
                         }
                         other => {
                             let lut = other.to_lut(ci);
                             if lut != [0, 0] && lut != [!0u64, !0u64] {
-                                return RegExpAsciiPrefilter::MustContainLut(lut);
+                                if !regex_prefilter_scan_enabled() {
+                                    return RegExpAsciiPrefilter::MustContainLut(lut);
+                                }
+                                fallback_lut = Some(lut);
                             }
                         }
                     }
                 }
             }
+        }
+        // Case C: scan the full top-level concatenation for a required multi-byte
+        // literal (`memmem`) or rarest required ASCII byte (`memchr` / `memchr2`).
+        if regex_prefilter_scan_enabled() {
+            let (best_run, best_byte, best_ci) =
+                Self::scan_required_ascii(source, ci, dot_all, unicode);
+            if !ci && best_run.len() >= 2 {
+                return RegExpAsciiPrefilter::MustContainLiteral(Box::new(
+                    memchr::memmem::Finder::new(&best_run).into_owned(),
+                ));
+            }
+            if let Some(b0) = atom0_byte {
+                if let Some((b, r)) = best_byte {
+                    if b != b0 && r > Self::ascii_byte_rarity(b0) {
+                        return RegExpAsciiPrefilter::MustContainAnywhere(b);
+                    }
+                }
+                return RegExpAsciiPrefilter::MustContainByte(b0);
+            }
+            if let Some((b, _)) = best_byte {
+                return RegExpAsciiPrefilter::MustContainAnywhere(b);
+            }
+            if let Some((lo, hi, _)) = best_ci {
+                return RegExpAsciiPrefilter::MustContainAnywhereCi(lo, hi);
+            }
+        }
+        if let Some(lut) = fallback_lut {
+            return RegExpAsciiPrefilter::MustContainLut(lut);
         }
         RegExpAsciiPrefilter::None
     }

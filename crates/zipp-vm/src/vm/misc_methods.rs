@@ -872,6 +872,35 @@ impl<'p> Vm<'p> {
         Some((bridge, (d3_raw & !1) as usize, cb_idx))
     }
 
+    /// Strict pure variant of [`Self::d3_cb_target`] (`d3_raw & 1 == 0`): rejects
+    /// `d3-mut` bodies so multi-match drivers (`jit_str_replace_direct_reg`) can
+    /// bail cleanly on any mid-loop deopt with zero observable side effects.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn d3_cb_target_pure(
+        &self,
+        cb: Value,
+    ) -> Option<(
+        extern "win64" fn(
+            usize,
+            *mut core::ffi::c_void,
+            u64,
+            u32,
+            u64,
+            u64,
+            u64,
+        ) -> u64,
+        usize,
+        u32,
+    )> {
+        let (bridge, entry, cb_idx) = self.d3_cb_target(cb)?;
+        let fid = self.heap.hot_mirror_of(cb_idx).fid;
+        let d3_raw = *self.jit.d3_table.get(fid as usize)?;
+        if (d3_raw & 1) != 0 {
+            return None;
+        }
+        Some((bridge, entry, cb_idx))
+    }
+
     /// The callback handle and reused window for a builtin about to call
     /// `cb` once per element: `native_cb_entry`'s handle with its window made
     /// at the top of the register file, or `None` (and no window) when `cb`

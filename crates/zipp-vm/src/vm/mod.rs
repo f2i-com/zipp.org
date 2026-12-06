@@ -196,6 +196,14 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_REGEX_REPLACE_FAST=1`: disable unified `ascii_dispatch_cached`
+    /// early no-match short-circuiting and direct pure-D3 callable execution in
+    /// `jit_str_replace_direct_reg` / `regex_replace_ascii` (same-binary A/B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn regex_replace_fast_enabled() = "ZIPP_NO_REGEX_REPLACE_FAST"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ZERO_ALLOC_INTRINSIC_HAS=1`: bypass zero-allocation
     /// `callable_intrinsic_value` ("name") and borrowed-key `has_property`
     /// exotic/class/TypedArray arms (same-binary A/B).

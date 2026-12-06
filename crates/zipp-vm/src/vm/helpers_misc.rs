@@ -9054,6 +9054,41 @@ pub(crate) extern "win64" fn jit_str_replace_direct_reg(
                 vm.heap.get(re),
                 HeapObj::RegExp(r) if (r.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0
             );
+            #[cfg(not(feature = "safe-sandbox"))]
+            if crate::vm::regex_replace_fast_enabled() {
+                let quick_miss = match (vm.heap.get(s_idx), vm.heap.get(re)) {
+                    (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
+                        let subj_b = sj.as_bytes();
+                        let miss = match r.core.ascii_dispatch_cached() {
+                            crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                                lit.finder.find(subj_b).is_none()
+                            }
+                            crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
+                                plan.find_next_checked(subj_b, 0, false),
+                                crate::heap::AsciiPlanMatch::Miss
+                            ),
+                            crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                                !pf.may_match(subj_b, 0, false)
+                            }
+                            crate::heap::RegExpAsciiDispatch::None => false,
+                        };
+                        if miss {
+                            Some(global && r.last_index != Value::int(0))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(need_reset_li) = quick_miss {
+                    if need_reset_li {
+                        vm.heap.set_regexp_last_index(re, Value::int(0));
+                    }
+                    super::builtins::builtin_stats_count(vm, recv, "replace");
+                    super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+                    return Value::heap(s_idx).bits();
+                }
+            }
             super::builtins::builtin_stats_count(vm, recv, "replace");
             super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
             return match vm.regex_replace(s_idx, re, repl, global) {
@@ -9063,31 +9098,44 @@ pub(crate) extern "win64" fn jit_str_replace_direct_reg(
         }
         #[cfg(not(feature = "safe-sandbox"))]
         if vm.is_callable(repl) {
-            vm.heap.flatten(s_idx);
-            let no_match = match (vm.heap.get(s_idx), vm.heap.get(re)) {
+            if matches!(vm.heap.get(s_idx), HeapObj::Cons { .. }) {
+                vm.heap.flatten(s_idx);
+            }
+            let (no_match, global, need_reset_li) = match (vm.heap.get(s_idx), vm.heap.get(re)) {
                 (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
+                    let g = (r.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0;
                     let subj_b = sj.as_bytes();
-                    if let Some(lit) = r.core.pure_literal_finder() {
-                        lit.finder.find(subj_b).is_none()
-                    } else if r.regex.capture_count() == 0 {
-                        if let Some(plan) = r.core.ascii_plan_cached() {
-                            matches!(
-                                plan.find_next_checked(subj_b, 0, false),
-                                crate::heap::AsciiPlanMatch::Miss
-                            )
-                        } else {
-                            !r.core.ascii_prefilter_cached().may_match(subj_b, 0, false)
+                    let miss = match r.core.ascii_dispatch_cached() {
+                        crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                            lit.finder.find(subj_b).is_none()
                         }
-                    } else {
-                        !r.core.ascii_prefilter_cached().may_match(subj_b, 0, false)
-                    }
+                        crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
+                            plan.find_next_checked(subj_b, 0, false),
+                            crate::heap::AsciiPlanMatch::Miss
+                        ),
+                        crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                            !pf.may_match(subj_b, 0, false)
+                        }
+                        crate::heap::RegExpAsciiDispatch::None => false,
+                    };
+                    (miss, g, g && r.last_index != Value::int(0))
                 }
-                _ => false,
+                _ => (false, false, false),
             };
             if no_match {
+                if need_reset_li {
+                    vm.heap.set_regexp_last_index(re, Value::int(0));
+                }
                 super::builtins::builtin_stats_count(vm, recv, "replace");
                 super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
                 return Value::heap(s_idx).bits();
+            }
+            if crate::vm::regex_replace_fast_enabled() {
+                if let Some(v) = vm.try_regex_replace_ascii_d3_pure(s_idx, re, repl, global) {
+                    super::builtins::builtin_stats_count(vm, recv, "replace");
+                    super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+                    return v.bits();
+                }
             }
         }
         SELF_CALL_DEOPT
