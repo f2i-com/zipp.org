@@ -269,6 +269,9 @@ pub(crate) const JIT_PROTO_LEN_OFFSET: usize = core::mem::offset_of!(Vm<'static>
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_PROTO_COUNT_OFFSET: usize = core::mem::offset_of!(Vm<'static>, proto_of)
     + core::mem::offset_of!(crate::slot_table::ProtoTable, count);
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_PROTO_BLOOM_RAW_OFFSET: usize = core::mem::offset_of!(Vm<'static>, proto_of)
+    + core::mem::offset_of!(crate::slot_table::ProtoTable, bloom_raw);
 /// `Heap::chain_epoch` for inline stamped prototype-method guards (`emit_proto_read_guard`).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_CHAIN_EPOCH_OFFSET: usize = core::mem::offset_of!(Vm<'static>, heap)

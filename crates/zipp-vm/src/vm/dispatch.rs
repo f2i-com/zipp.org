@@ -5721,7 +5721,11 @@ impl<'p> Vm<'p> {
             // prototype) or a patched `next` spreads through the
             // protocol with the method already read.
             // Direct zero-wrapper drain for `[...str.matchAll(re)]`.
-            if !self.regexp_string_iters.is_empty() {
+            if !self.regexp_string_iters.is_empty()
+                && (!super::proxy_regexp::matchall_drain_fast_enabled()
+                    || (vv.is_heap()
+                        && matches!(self.heap.get(vv.heap_index()), HeapObj::Iterator { .. })))
+            {
                 if let Some(res) = self.regexp_string_iter_drain_to_vec(vv) {
                     let elems = res?;
                     if let HeapObj::Array(dst_items) = self.heap.get_mut(aidx) {

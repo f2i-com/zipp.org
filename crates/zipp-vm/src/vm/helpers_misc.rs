@@ -9427,7 +9427,13 @@ pub(crate) extern "win64" fn jit_str_replace_direct_reg(
         let Some(re) = vm.as_regexp(arg0) else {
             return SELF_CALL_DEOPT;
         };
-        if (!vm.arr_props.is_empty() && vm.arr_props.has(re)) || !vm.regexp_replace_fast_ok(re) {
+        if (!vm.arr_props.is_empty() && vm.arr_props.has(re))
+            || !if crate::vm::gc_trace_side_bloom_enabled() {
+                vm.regexp_replace_fast_ok_checked(re, false)
+            } else {
+                vm.regexp_replace_fast_ok(re)
+            }
+        {
             return SELF_CALL_DEOPT;
         }
         let primitive_string = repl.is_heap()

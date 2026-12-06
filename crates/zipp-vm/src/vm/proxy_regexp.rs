@@ -1364,6 +1364,13 @@ fn iter_subj_units_enabled() -> bool {
     }
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_MATCHALL_DRAIN_FAST=1`: disable memoized protocol check and
+    /// direct ASCII chunked batch drain in `regexp_string_iter_drain_to_vec`
+    /// (same-binary A/B).
+    fn matchall_drain_fast_enabled() = "ZIPP_NO_MATCHALL_DRAIN_FAST"
+}
+
 /// `ZIPP_NO_MATCHALL_BATCH=1` disables the fused matchAll DRAIN (one
 /// host-side scan serving up to [`MATCHALL_BATCH_CAP`] steps): every fused
 /// step goes back to the one-shot B124 slim exec, re-paying the per-step
@@ -1835,14 +1842,26 @@ impl<'p> Vm<'p> {
     /// full observable @@replace protocol.
     #[inline]
     pub(crate) fn regexp_replace_fast_ok(&self, re: u32) -> bool {
-        let pbits = self.proto_of.raw_bits(re);
+        let has_own = !self.arr_props.is_empty() && self.arr_props.has(re);
+        self.regexp_replace_fast_ok_checked(re, has_own)
+    }
+
+    /// Like [`Self::regexp_replace_fast_ok`], reusing a caller-supplied
+    /// `arr_props.has(re)` result so `jit_str_replace_direct_reg` doesn't probe
+    /// `arr_props` twice.
+    #[inline]
+    pub(crate) fn regexp_replace_fast_ok_checked(&self, re: u32, has_own: bool) -> bool {
+        let pbits = if !crate::vm::gc_trace_side_bloom_enabled() || self.proto_of.has_coarse(re) {
+            self.proto_of.raw_bits(re)
+        } else {
+            0
+        };
         if pbits != 0 {
             let p = Value::from_bits(pbits);
             if !p.is_heap() || p.heap_index() != self.regexp_proto {
                 return false;
             }
         }
-        let has_own = !self.arr_props.is_empty() && self.arr_props.has(re);
         if has_own {
             if let Some(m) = self.arr_props.get(&re) {
                 if m.pos("exec").is_some()
@@ -7376,11 +7395,50 @@ impl<'p> Vm<'p> {
             return None;
         }
         let it_idx = it.heap_index();
-        if !self.regexp_string_iters.contains_key(&it_idx) {
-            return None;
+        let &RegexpIterRec {
+            matcher: regexp,
+            subject: string,
+            subj_units,
+            fbits,
+            done,
+            ..
+        } = self.regexp_string_iters.get(&it_idx)?;
+        let fast = matchall_drain_fast_enabled();
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let proto_verified = fast
+            && self.regexp_string_iter_plain(it)
+            && self.regexp_iter_protocol_memo().is_some();
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        let proto_verified = false;
+        if !proto_verified {
+            self.regexp_string_iter_intrinsic_method(
+                it,
+                "@@iterator",
+                crate::vm::native::ITER_SELF,
+            )?;
+            self.regexp_string_iter_intrinsic_method(it, "next", crate::vm::native::ITER_NEXT)?;
         }
-        self.regexp_string_iter_intrinsic_method(it, "@@iterator", crate::vm::native::ITER_SELF)?;
-        self.regexp_string_iter_intrinsic_method(it, "next", crate::vm::native::ITER_NEXT)?;
+        if fast && done {
+            return Some(Ok(Vec::new()));
+        }
+        #[cfg(feature = "safe-sandbox")]
+        let _ = (regexp, string, subj_units, fbits);
+        #[cfg(not(feature = "safe-sandbox"))]
+        if fast
+            && (fbits & (ITFB_GLOBAL | ITFB_FUSED) == (ITFB_GLOBAL | ITFB_FUSED))
+            && (fbits & (ITFB_STICKY | ITFB_INDICES) == 0)
+            && subj_units < u32::MAX as usize
+            && matchall_step_enabled()
+            && slim_exec_enabled()
+            && matchall_batch_enabled()
+            && self.matchall_fast_from_slots()
+        {
+            if let Some(out) = self.regexp_string_iter_drain_ascii_fast(
+                it, it_idx, regexp, string, subj_units,
+            ) {
+                return Some(Ok(out));
+            }
+        }
         let root_base = self.host_result_roots.len();
         self.host_result_roots.push(it);
         let mut out: Vec<Value> = Vec::new();
@@ -7404,6 +7462,203 @@ impl<'p> Vm<'p> {
         }
         self.host_result_roots.truncate(root_base);
         Some(Ok(out))
+    }
+
+    /// Tight ASCII batch drain for `[...s.matchAll(re)]` / `Array.from(s.matchAll(re))`:
+    /// skips per-match `regexp_string_iters` / `matchall_batches` HashMap probes,
+    /// intermediate `lastIndex` writes, and redundant Annex-B statics updates
+    /// (writing `lastIndex = 0` and Annex-B statics once for the final match).
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn regexp_string_iter_drain_ascii_fast(
+        &mut self,
+        it: Value,
+        it_idx: u32,
+        regexp: u32,
+        string: Value,
+        subj_units: usize,
+    ) -> Option<Vec<Value>> {
+        let li_v = match self.heap.get(regexp) {
+            HeapObj::RegExp(re) if re.last_index.is_number() && !re.core.regex.has_named_groups() => {
+                re.last_index
+            }
+            _ => return None,
+        };
+        let mut li = {
+            let d = li_v.as_f64().trunc();
+            let d = if d.is_nan() { 0.0 } else { d };
+            d.max(0.0).min(((1u64 << 53) - 1) as f64) as usize
+        };
+        if li > u32::MAX as usize {
+            return None;
+        }
+        if let Some(dead) = self.matchall_batches.remove(&it_idx) {
+            let mut flat = dead.flat;
+            flat.clear();
+            self.matchall_flat_scratch = flat;
+        }
+        if li > subj_units {
+            rxstats::count_step_fused();
+            if let HeapObj::RegExp(re) = self.heap.get_mut(regexp) {
+                re.last_index = Value::int(0);
+            }
+            if let Some(e) = self.regexp_string_iters.get_mut(&it_idx) {
+                e.done = true;
+            }
+            return Some(Vec::new());
+        }
+        let s_idx = string.heap_index();
+        self.ensure_regexp_ascii_twin(regexp);
+        const DRAIN_CHUNK_CAP: usize = 64;
+        let root_base = self.host_result_roots.len();
+        self.host_result_roots.push(it);
+        let mut out: Vec<Value> = Vec::new();
+        let mut last_match: Option<(usize, usize, usize, [Option<std::ops::Range<usize>>; 8])> = None;
+        let compact = match_variant_enabled();
+        let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::RegexExec);
+        loop {
+            let mut flat = std::mem::take(&mut self.matchall_flat_scratch);
+            flat.clear();
+            let mut ncaps: usize = 0;
+            let exhausted = {
+                let subj: &str = match self.heap.get(s_idx) {
+                    HeapObj::Str(js) => js.as_str_wf(),
+                    _ => {
+                        self.matchall_flat_scratch = flat;
+                        self.host_result_roots.truncate(root_base);
+                        return None;
+                    }
+                };
+                let re = match self.heap.get(regexp) {
+                    HeapObj::RegExp(re) => match re.ascii_twin.get() {
+                        Some(Some(twin)) => &**twin,
+                        _ => &*re.regex,
+                    },
+                    _ => {
+                        self.matchall_flat_scratch = flat;
+                        self.host_result_roots.truncate(root_base);
+                        return None;
+                    }
+                };
+                re.scan_ascii(subj, li, DRAIN_CHUNK_CAP, &mut |r, caps| {
+                    ncaps = caps.len();
+                    flat.push(r.start as u32);
+                    flat.push(r.end as u32);
+                    for c in caps {
+                        match c {
+                            Some(c) => {
+                                flat.push(c.start as u32);
+                                flat.push(c.end as u32);
+                            }
+                            None => {
+                                flat.push(u32::MAX);
+                                flat.push(u32::MAX);
+                            }
+                        }
+                    }
+                })
+            };
+            if ncaps > 8 {
+                flat.clear();
+                self.matchall_flat_scratch = flat;
+                self.host_result_roots.truncate(root_base);
+                debug_assert!(out.is_empty(), "ncaps is constant across chunks");
+                return None;
+            }
+            let stride = 2 + 2 * ncaps;
+            let count = flat.len() / stride;
+            if count > 0 {
+                let _gc = self.gc_lock_guard();
+                if out.is_empty() {
+                    out = self.heap.take_arr_buf(count);
+                } else {
+                    out.reserve(count);
+                }
+                let chunk_start = out.len();
+                for m in 0..count {
+                    let base = m * stride;
+                    let mstart = flat[base] as usize;
+                    let mend = flat[base + 1] as usize;
+                    let whole = self.ascii_slice_value(s_idx, mstart..mend);
+                    let mut elems = self.heap.take_arr_buf(1 + ncaps);
+                    elems.push(whole);
+                    for g in 0..ncaps {
+                        let cs = flat[base + 2 + 2 * g];
+                        let ce = flat[base + 3 + 2 * g];
+                        let v = if cs == u32::MAX {
+                            Value::UNDEFINED
+                        } else {
+                            let (cs, ce) = (cs as usize, ce as usize);
+                            if cs == mstart && ce == mend {
+                                whole
+                            } else {
+                                self.ascii_slice_value(s_idx, cs..ce)
+                            }
+                        };
+                        elems.push(v);
+                    }
+                    let arr_idx = self.alloc_array_current_realm(elems).heap_index();
+                    debug_assert!(!self.arr_props.contains_key(&arr_idx));
+                    debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
+                    self.regexp_result_props.insert_fresh(
+                        arr_idx,
+                        RegexpResultProps {
+                            values: [
+                                Value::num(mstart as f64),
+                                string,
+                                Value::UNDEFINED,
+                                Value::UNDEFINED,
+                            ],
+                        },
+                    );
+                    rxstats::count_step_fused();
+                    rxstats::count_compact();
+                    if !compact {
+                        self.materialize_regexp_result_props(arr_idx);
+                    }
+                    out.push(Value::heap(arr_idx));
+                }
+                let lbase = (count - 1) * stride;
+                let lmstart = flat[lbase] as usize;
+                let lmend = flat[lbase + 1] as usize;
+                let mut lcaps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+                for g in 0..ncaps {
+                    let (cs, ce) = (flat[lbase + 2 + 2 * g], flat[lbase + 3 + 2 * g]);
+                    lcaps[g] = (cs != u32::MAX).then(|| cs as usize..ce as usize);
+                }
+                last_match = Some((lmstart, lmend, ncaps, lcaps));
+                li = lmend + usize::from(lmstart == lmend);
+                if !exhausted {
+                    self.host_result_roots.extend_from_slice(&out[chunk_start..]);
+                }
+            }
+            flat.clear();
+            self.matchall_flat_scratch = flat;
+            if exhausted || li > subj_units {
+                break;
+            }
+        }
+        rxstats::count_step_fused();
+        if let Some((lmstart, lmend, ncaps, lcaps)) = last_match {
+            let _gc = self.gc_lock_guard();
+            self.regexp_record_statics_caps(
+                string,
+                s_idx,
+                lmstart,
+                lmend,
+                &lcaps[..ncaps],
+                subj_units,
+                true,
+            );
+        }
+        debug_assert!(self.arr_props.get(&regexp).is_none());
+        if let HeapObj::RegExp(re) = self.heap.get_mut(regexp) {
+            re.last_index = Value::int(0);
+        }
+        if let Some(e) = self.regexp_string_iters.get_mut(&it_idx) {
+            e.done = true;
+        }
+        self.host_result_roots.truncate(root_base);
+        Some(out)
     }
 
     /// Pure guard for the source `GetIterator` at the exact scalar outer-loop

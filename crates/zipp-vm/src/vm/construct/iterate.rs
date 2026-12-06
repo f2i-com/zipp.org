@@ -2916,6 +2916,9 @@ impl<'p> Vm<'p> {
             && self.obj_realm.is_empty()
             && self.native_callee_realm.is_none()
             && !self.regexp_string_iters.is_empty()
+            && (!crate::vm::proxy_regexp::matchall_drain_fast_enabled()
+                || (src.is_heap()
+                    && matches!(self.heap.get(src.heap_index()), HeapObj::Iterator { .. })))
         {
             if let Some(res) = self.regexp_string_iter_drain_to_vec(src) {
                 let elems = res?;

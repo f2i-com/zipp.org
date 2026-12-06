@@ -719,7 +719,10 @@ pub(crate) fn emit_new_instance(
     dst: u16,
     miss: dynasmrt::DynamicLabel,
 ) {
-    use crate::vm::host_api::{JIT_PROTO_COUNT_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET};
+    use crate::vm::host_api::{
+        JIT_PROTO_BLOOM_RAW_OFFSET, JIT_PROTO_COUNT_OFFSET, JIT_PROTO_LEN_OFFSET,
+        JIT_PROTO_RAW_OFFSET,
+    };
     let n = lane.vals.len();
     let Some(class) = crate::heap::val_slab_class(n) else {
         unreachable!("the planner took a slab class's worth of stores")
@@ -734,6 +737,18 @@ pub(crate) fn emit_new_instance(
             ; mov [r8 + rax * 8], r9
             ; inc QWORD [rdi + JIT_PROTO_COUNT_OFFSET as i32]
         );
+        if crate::vm::gc_trace_side_bloom_enabled() {
+            dynasm!(ops
+                ; mov r8, [rdi + JIT_PROTO_BLOOM_RAW_OFFSET as i32]
+                ; mov r9d, eax
+                ; shr r9d, 10
+                ; mov r10, [r8 + r9 * 8]
+                ; mov r11d, eax
+                ; shr r11d, 4
+                ; bts r10, r11
+                ; mov [r8 + r9 * 8], r10
+            );
+        }
     }
     for (i, v) in lane.vals.iter().enumerate() {
         match *v {

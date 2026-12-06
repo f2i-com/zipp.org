@@ -557,6 +557,18 @@ pub(crate) fn opt_strict_eq_nonstr_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_MAKE_CLOSURE_REG=1`: disable direct register/memory
+    /// initialization of `Upvals::Vals` captures in fast `Op::MakeClosure`
+    /// (fall back to `OUT_AREA` stack staging) (same-binary A/B).
+    fn opt_d3_make_closure_reg_on() = "ZIPP_NO_OPT_D3_MAKE_CLOSURE_REG"
+}
+
+#[inline]
+pub(crate) fn opt_d3_make_closure_reg_enabled() -> bool {
+    opt_d3_make_closure_reg_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"

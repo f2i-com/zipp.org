@@ -245,6 +245,15 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_GC_TRACE_SIDE_BLOOM=1`: disable the 1-bit-per-16-slot L1D coarse
+    /// presence bitmaps on flat `SlotTable`s (`private_fields`,
+    /// `regexp_result_props`) and `ProtoTable` (`proto_of`), kind-filtering of
+    /// side-table probes in `Vm::trace_edges`, and redundant `arr_props.has`
+    /// elimination in `jit_str_replace_direct_reg` (same-binary A/B).
+    fn gc_trace_side_bloom_enabled() = "ZIPP_NO_GC_TRACE_SIDE_BLOOM"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ZERO_ALLOC_INTRINSIC_HAS=1`: bypass zero-allocation
     /// `callable_intrinsic_value` ("name") and borrowed-key `has_property`
     /// exotic/class/TypedArray arms (same-binary A/B).

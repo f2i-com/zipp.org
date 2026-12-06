@@ -2896,6 +2896,7 @@ impl Vm<'_> {
         }
 
         // Directed side-table edges traced conditionally from reachable holders.
+        let use_bloom = crate::vm::gc_trace_side_bloom_enabled();
         let obj = self.heap.get(idx);
         match obj {
             HeapObj::Object(_) => {}
@@ -2905,7 +2906,9 @@ impl Vm<'_> {
                         m_objmap!(m);
                     }
                 }
-                if !self.regexp_result_props.is_empty() {
+                if !self.regexp_result_props.is_empty()
+                    && (!use_bloom || self.regexp_result_props.has_coarse(idx))
+                {
                     if let Some(props) = self.regexp_result_props.get(&idx) {
                         for &v in &props.values {
                             m_val!(v);
@@ -2934,6 +2937,18 @@ impl Vm<'_> {
                         m_idx!(s);
                     }
                 }
+                if use_bloom {
+                    if !self.closure_home.is_empty() {
+                        if let Some(&home) = self.closure_home.get(&idx) {
+                            m_val!(home);
+                        }
+                    }
+                    if !self.closure_new_target.is_empty() {
+                        if let Some(&new_target) = self.closure_new_target.get(&idx) {
+                            m_val!(new_target);
+                        }
+                    }
+                }
             }
             HeapObj::Class(_) => {
                 if !self.fn_props.is_empty() {
@@ -2944,6 +2959,18 @@ impl Vm<'_> {
                 if !self.prototypes.is_empty() {
                     if let Some(&p) = self.prototypes.get(&idx) {
                         m_idx!(p);
+                    }
+                }
+                if use_bloom {
+                    if !self.closure_home.is_empty() {
+                        if let Some(&home) = self.closure_home.get(&idx) {
+                            m_val!(home);
+                        }
+                    }
+                    if !self.closure_new_target.is_empty() {
+                        if let Some(&new_target) = self.closure_new_target.get(&idx) {
+                            m_val!(new_target);
+                        }
                     }
                 }
             }
@@ -2970,7 +2997,11 @@ impl Vm<'_> {
             | HeapObj::Cons { .. }
             | HeapObj::Cell
             | HeapObj::BigInt(_)
-            | HeapObj::BigIntBig(_) => {}
+            | HeapObj::BigIntBig(_) => {
+                if use_bloom {
+                    return;
+                }
+            }
             _ => {
                 if !self.arr_props.is_empty() {
                     if let Some(m) = self.arr_props.get(&idx) {
@@ -2979,26 +3010,28 @@ impl Vm<'_> {
                 }
             }
         }
-        if !self.proto_of.is_empty() {
+        if !self.proto_of.is_empty() && (!use_bloom || self.proto_of.has_coarse(idx)) {
             if let Some(&proto) = self.proto_of.get(&idx) {
                 m_val!(proto);
             }
         }
-        if !self.private_fields.is_empty() {
+        if !self.private_fields.is_empty() && (!use_bloom || self.private_fields.has_coarse(idx)) {
             if let Some(fields) = self.private_fields.get(&idx) {
                 for &(_, _, v) in fields {
                     m_val!(v);
                 }
             }
         }
-        if !self.closure_home.is_empty() {
-            if let Some(&home) = self.closure_home.get(&idx) {
-                m_val!(home);
+        if !use_bloom {
+            if !self.closure_home.is_empty() {
+                if let Some(&home) = self.closure_home.get(&idx) {
+                    m_val!(home);
+                }
             }
-        }
-        if !self.closure_new_target.is_empty() {
-            if let Some(&new_target) = self.closure_new_target.get(&idx) {
-                m_val!(new_target);
+            if !self.closure_new_target.is_empty() {
+                if let Some(&new_target) = self.closure_new_target.get(&idx) {
+                    m_val!(new_target);
+                }
             }
         }
     }

@@ -1273,6 +1273,164 @@ env_off_switch! {
     fn pre_capture_val_upval_enabled() = "ZIPP_NO_PRE_CAPTURE_VAL_UPVAL"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_DEFER_FN_DECL_VAL=1`: disable deferring unreferenced top-level
+    /// `function` declarations past earlier `const` declarations so they can
+    /// capture those `const`s by direct value (`Upvals::Vals`) (same-binary A/B).
+    fn defer_fn_decl_val_enabled() = "ZIPP_NO_DEFER_FN_DECL_VAL"
+}
+
+/// Top-level `Stmt::FnDecl` indices in `body` whose materialization can safely
+/// be deferred from function entry to right before their earliest referencing
+/// top-level statement (`fn_idx -> emit_before_stmt_idx`), unlocking direct
+/// value capture (`Upvals::Vals`) of earlier top-level `const` bindings.
+///
+/// Only defers when the declaration's name is uniquely bound in `body`, not
+/// referenced by itself or any sibling top-level `FnDecl`, first referenced at
+/// some `first_use > 0`, and actually reads at least one captured top-level
+/// `const` declared strictly before `first_use`.
+pub fn deferred_fn_decls(
+    params_ast: Option<&Params>,
+    self_name: Option<&str>,
+    body: &[Stmt],
+    captured: &HashSet<String>,
+) -> rustc_hash::FxHashMap<usize, usize> {
+    let mut out = rustc_hash::FxHashMap::default();
+    if !defer_fn_decl_val_enabled()
+        || captured.is_empty()
+        || !params_ast.is_some_and(|p| p.simple)
+        || body.len() <= 1
+        || body.len() > 512
+    {
+        return out;
+    }
+    let has_fn = body.iter().any(|s| matches!(s, Stmt::FnDecl(f) if f.name.is_some()));
+    if !has_fn {
+        return out;
+    }
+    let pre_cap = pre_capture_val_upval_enabled();
+    let mut const_at: rustc_hash::FxHashMap<&str, usize> = rustc_hash::FxHashMap::default();
+    let mut tmp: Vec<&str> = Vec::new();
+    for (idx, s) in body.iter().enumerate() {
+        if let Stmt::VarDecl(d) = s {
+            if d.kind == VarKind::Const {
+                for decl in &d.decls {
+                    if decl.init.is_none() {
+                        continue;
+                    }
+                    if let Pattern::Ident(n) = &decl.id {
+                        let ns: &str = n;
+                        if captured.contains(ns) {
+                            const_at.entry(ns).or_insert(idx);
+                        }
+                    } else if pre_cap {
+                        tmp.clear();
+                        pattern_ident_strs(&decl.id, &mut tmp);
+                        for &ns in &tmp {
+                            if captured.contains(ns) {
+                                const_at.entry(ns).or_insert(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if const_at.is_empty() || body.iter().any(late_box_blocked) {
+        return out;
+    }
+    let mut counts: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::default();
+    let mut valid_lex: FxHashSet<&str> = FxHashSet::default();
+    if let Some(sn) = self_name {
+        *counts.entry(sn).or_insert(0) += 1;
+    }
+    if let Some(pa) = params_ast {
+        for item in &pa.items {
+            tmp.clear();
+            pattern_ident_strs(item, &mut tmp);
+            for &n in &tmp {
+                *counts.entry(n).or_insert(0) += 1;
+            }
+        }
+    }
+    count_own_decls_stmts(body, true, &mut counts, &mut valid_lex, &mut tmp);
+
+    // Collect every identifier referenced by any top-level `FnDecl`, and track
+    // each `FnDecl`'s candidate `const_at` hits.
+    let mut any_fn_refs: HashSet<String> = HashSet::default();
+    let mut fn_const_min: Vec<(usize, &str, usize)> = Vec::new();
+    for (fi, s) in body.iter().enumerate() {
+        let Stmt::FnDecl(f) = s else {
+            continue;
+        };
+        let mut min_ci = usize::MAX;
+        let hit = memo_for_each(f, (f.span.start, f.span.end), 0, |name| {
+            any_fn_refs.insert(name.to_string());
+            if let Some(&ci) = const_at.get(name) {
+                if ci < min_ci {
+                    min_ci = ci;
+                }
+            }
+            true
+        });
+        if !hit {
+            let mut fn_free = Names::default();
+            fn_node_free(f, &mut fn_free);
+            for name in fn_free {
+                let ns: &str = &name;
+                any_fn_refs.insert(ns.to_string());
+                if let Some(&ci) = const_at.get(ns) {
+                    if ci < min_ci {
+                        min_ci = ci;
+                    }
+                }
+            }
+        }
+        if let Some(fname) = f.name.as_deref() {
+            if min_ci < usize::MAX
+                && counts.get(fname).copied() == Some(1)
+                && self_name != Some(fname)
+                && !matches!(fname, "undefined" | "NaN" | "Infinity")
+            {
+                fn_const_min.push((fi, fname, min_ci));
+            }
+        }
+    }
+    fn_const_min.retain(|&(_, fname, _)| !any_fn_refs.contains(fname));
+    if fn_const_min.is_empty() {
+        return out;
+    }
+
+    // Find earliest non-`FnDecl` statement referencing each candidate `fname`.
+    let mut first_use: Vec<Option<usize>> = vec![None; fn_const_min.len()];
+    let mut remaining = fn_const_min.len();
+    let mut refs = Names::default();
+    for (si, s) in body.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        if matches!(s, Stmt::FnDecl(_)) {
+            continue;
+        }
+        refs.clear();
+        stmt_refs(s, &mut refs, false);
+        for (k, &(_, fname, _)) in fn_const_min.iter().enumerate() {
+            if first_use[k].is_none() && refs.contains(fname) {
+                first_use[k] = Some(si);
+                remaining -= 1;
+            }
+        }
+    }
+    for (k, &(fi, _, min_ci)) in fn_const_min.iter().enumerate() {
+        if let Some(fu) = first_use[k] {
+            if fu > 0 && min_ci < fu {
+                out.insert(fi, fu);
+            }
+        }
+    }
+    out
+}
+
 fn pattern_ident_strs<'a>(pat: &'a Pattern, out: &mut Vec<&'a str>) {
     match pat {
         Pattern::Ident(n) => out.push(&**n),
@@ -1638,6 +1796,7 @@ pub fn copy_box_names(
     params_ast: Option<&Params>,
     body: &[Stmt],
     captured: &HashSet<String>,
+    deferred_fns: &rustc_hash::FxHashMap<usize, usize>,
 ) -> HashSet<String> {
     if !params_ast.is_some_and(|p| p.simple) || body.len() > 512 || captured.is_empty() {
         return HashSet::default();
@@ -1739,16 +1898,16 @@ pub fn copy_box_names(
             }
         }
         if let Stmt::FnDecl(f) = s {
-            // Top-level hoisted `Stmt::FnDecl` runs at function entry AFTER
-            // simple parameters are bound and BEFORE any `const` declarations
-            // in `body` execute. So it may read immutable parameters (compiled
-            // through `func_decl_inner::prepare_child_captures` into
-            // `Upvals::Vals`), MUST NOT capture any `const_decl_at` target
-            // (still in TDZ at entry), and still marks writes/shadowing/nested
+            // Top-level hoisted `Stmt::FnDecl` runs at function entry (or at
+            // `emit_at` when deferred by `deferred_fn_decls`), AFTER simple
+            // parameters and any `const` declared at `ci < emit_at` are bound.
+            // Block any `const_decl_at` target with `ci >= emit_at` (still in
+            // TDZ when materialized), and still scan writes/shadowing/nested
             // blocked forms via `scan.function(f)`.
             if !const_decl_at.is_empty() {
+                let emit_at = deferred_fns.get(&idx).copied().unwrap_or(0);
                 let hit = memo_for_each(f, (f.span.start, f.span.end), 0, |name| {
-                    if const_decl_at.contains_key(name) {
+                    if const_decl_at.get(name).is_some_and(|&ci| ci >= emit_at) {
                         scan.mark(name);
                     }
                     !scan.done()
@@ -1758,7 +1917,7 @@ pub fn copy_box_names(
                     fn_node_free(f, &mut fn_free);
                     for name in fn_free {
                         let name: &str = &name;
-                        if const_decl_at.contains_key(name) {
+                        if const_decl_at.get(name).is_some_and(|&ci| ci >= emit_at) {
                             scan.mark(name);
                         }
                     }

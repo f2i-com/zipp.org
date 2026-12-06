@@ -102,6 +102,11 @@ pub(crate) struct SlotTable<V, const FLAT: bool = false> {
     /// the padding after `fresh_overflow` (zero extra size) so compiled code
     /// (`ThisCheck`) can guard an empty table in one byte load.
     pub(crate) nonempty: u8,
+    /// Coarse 1-bit-per-16-slot presence bitmap when `FLAT` (word `k >> 10`,
+    /// bit `(k >> 4) & 63`). Keeps sparse negative probes (`trace_edges` over
+    /// `private_fields` / `regexp_result_props`) in ~1–2 KiB of L1D instead of
+    /// touching the 4B/slot `flat` array. Unused (empty) when `!FLAT`.
+    bloom: Vec<u64>,
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
@@ -123,6 +128,7 @@ impl<V, const FLAT: bool> Default for SlotTable<V, FLAT> {
             fresh_keys: Vec::new(),
             fresh_overflow: false,
             nonempty: 0,
+            bloom: Vec::new(),
         }
     }
 }
@@ -158,11 +164,16 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
                     .saturating_add(self.fresh_keys.capacity())
                     .saturating_mul(std::mem::size_of::<u32>()),
             )
+            .saturating_add(
+                self.bloom
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
             .saturating_add(pages)
     }
 
     /// [`Self::resident_bytes`] of a flat table without the walk: a flat
-    /// table has no index pages, so its reserve is three capacities. For a
+    /// table has no index pages, so its reserve is four capacities. For a
     /// caller that wants the growth of one insertion, to the byte, at the
     /// cost of the insertion (`Vm::private_fields_admit_growth`).
     #[cfg(feature = "instrument")]
@@ -178,6 +189,11 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
                     .saturating_add(self.flat.capacity())
                     .saturating_add(self.fresh_keys.capacity())
                     .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.bloom
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
             )
     }
 
@@ -203,6 +219,10 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     #[inline(never)]
     fn flat_grow(&mut self, at: usize) {
         self.flat.resize(at + 1, EMPTY);
+        let want_bloom = (self.flat.len() + 1023) >> 10;
+        if want_bloom > self.bloom.len() {
+            self.bloom.resize(want_bloom, 0);
+        }
     }
 
     #[inline]
@@ -213,6 +233,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
                 self.flat_grow(at);
             }
             self.flat[at] = p;
+            self.bloom[(k >> 10) as usize] |= 1u64 << ((k >> 4) & 63);
             return;
         }
         let pi = (k >> PAGE_BITS) as usize;
@@ -302,6 +323,9 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         }
         if self.vals.is_empty() {
             self.nonempty = 0;
+            if FLAT {
+                self.bloom.fill(0);
+            }
         }
         v
     }
@@ -332,6 +356,18 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
             Some(Some(page)) => page.pos[(k & PAGE_MASK) as usize] != EMPTY,
             _ => false,
         }
+    }
+
+    /// Fast coarse 16-slot-bucket presence check for `FLAT` tables (zero false
+    /// negatives; returns `true` unconditionally when `!FLAT`).
+    #[inline(always)]
+    pub(crate) fn has_coarse(&self, k: u32) -> bool {
+        if !FLAT {
+            return true;
+        }
+        self.bloom
+            .get((k >> 10) as usize)
+            .is_some_and(|w| (w >> ((k >> 4) & 63)) & 1 != 0)
     }
 
     #[inline]
@@ -416,6 +452,12 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
                 let k = self.keys[i];
                 self.clear_pos(k);
                 on_drop(self.unlink(i));
+            }
+        }
+        if FLAT {
+            self.bloom.fill(0);
+            for &k in &self.keys {
+                self.bloom[(k >> 10) as usize] |= 1u64 << ((k >> 4) & 63);
             }
         }
         self.fresh_keys.clear();
@@ -814,6 +856,12 @@ pub(crate) struct ProtoTable {
     /// The log stopped at [`FRESH_MAX`] (a loop re-prototyping old objects
     /// without allocating): the next minor walks the whole table instead.
     fresh_overflow: bool,
+    /// Coarse 1-bit-per-16-slot presence bitmap parallel to `vals` (word
+    /// `k >> 10`, bit `(k >> 4) & 63`). Sized whenever `vals` grows so JIT
+    /// `emit_new_instance` can set bits directly via `bloom_raw`.
+    bloom: Vec<u64>,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) bloom_raw: u64,
 }
 
 /// Longest [`ProtoTable::fresh`] log kept (4 MB) before a minor walks the
@@ -848,10 +896,21 @@ impl ProtoTable {
         }
     }
 
+    /// Fast coarse 16-slot-bucket presence check (zero false negatives when
+    /// `emit_new_instance` maintains `bloom_raw`, i.e. while
+    /// `gc_trace_side_bloom_enabled()` is on).
+    #[inline(always)]
+    pub(crate) fn has_coarse(&self, k: u32) -> bool {
+        self.bloom
+            .get((k >> 10) as usize)
+            .is_some_and(|w| (w >> ((k >> 4) & 63)) & 1 != 0)
+    }
+
     pub(crate) fn resident_bytes(&self) -> usize {
         (self.vals.capacity().saturating_mul(std::mem::size_of::<crate::value::Value>()))
             .saturating_add(self.fresh.capacity().saturating_mul(std::mem::size_of::<u32>()))
             .saturating_add(self.fresh_keys.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(self.bloom.capacity().saturating_mul(std::mem::size_of::<u64>()))
     }
 
     #[inline]
@@ -886,10 +945,15 @@ impl ProtoTable {
             // Amortized: a table with an entry per object would otherwise
             // move at every doubling of nothing but `resize`'s own growth.
             self.vals.resize(at + 1, crate::value::Value::from_bits(Self::NO_ENTRY_BITS));
+            let want_bloom = (self.vals.len() + 1023) >> 10;
+            if want_bloom > self.bloom.len() {
+                self.bloom.resize(want_bloom, 0);
+            }
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             {
                 self.raw = self.vals.as_ptr() as u64;
                 self.raw_len = self.vals.len() as u64;
+                self.bloom_raw = self.bloom.as_ptr() as u64;
             }
         }
         if v.is_heap() && !self.fresh_overflow && self.fresh.last() != Some(&v.heap_index()) {
@@ -900,6 +964,7 @@ impl ProtoTable {
                 self.fresh = Vec::new();
             }
         }
+        self.bloom[(k >> 10) as usize] |= 1u64 << ((k >> 4) & 63);
         let old = std::mem::replace(&mut self.vals[at], v);
         if old.bits() == Self::NO_ENTRY_BITS {
             self.count += 1;
@@ -942,10 +1007,15 @@ impl ProtoTable {
 
     /// Keep the entries of the slots `keep` answers true for.
     pub(crate) fn retain<F: FnMut(&u32) -> bool>(&mut self, mut keep: F) {
+        self.bloom.fill(0);
         for (k, v) in self.vals.iter_mut().enumerate() {
-            if v.bits() != Self::NO_ENTRY_BITS && !keep(&(k as u32)) {
-                *v = crate::value::Value::from_bits(Self::NO_ENTRY_BITS);
-                self.count -= 1;
+            if v.bits() != Self::NO_ENTRY_BITS {
+                if keep(&(k as u32)) {
+                    self.bloom[k >> 10] |= 1u64 << ((k >> 4) & 63);
+                } else {
+                    *v = crate::value::Value::from_bits(Self::NO_ENTRY_BITS);
+                    self.count -= 1;
+                }
             }
         }
         self.rust_count = self.count;
@@ -970,6 +1040,7 @@ impl ProtoTable {
             self.rust_count = 0;
             self.fresh_keys.clear();
             self.fresh_keys_overflow = false;
+            self.bloom.fill(0);
             return;
         }
         let total_dead = freed.len() + ready.len();
@@ -987,6 +1058,9 @@ impl ProtoTable {
                 fresh.clear();
                 self.fresh_keys = fresh;
                 self.rust_count = self.count;
+                if self.count == 0 {
+                    self.bloom.fill(0);
+                }
                 return;
             }
         }
@@ -1014,6 +1088,9 @@ impl ProtoTable {
         self.fresh_keys.clear();
         self.fresh_keys_overflow = false;
         self.rust_count = self.count;
+        if self.count == 0 {
+            self.bloom.fill(0);
+        }
     }
 }
 

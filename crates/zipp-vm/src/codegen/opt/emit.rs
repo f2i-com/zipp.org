@@ -9229,6 +9229,106 @@ impl Em<'_> {
                     // (`[rsp + 0..48]`) using only scratch regs (`rax`/`rcx`/`r10`/`r11`).
                     let this_stage_off = (crate::heap::INLINE_VAL_UPVALS_CAP * 8) as i32;
                     let n = plan.upvalues.len();
+                    let direct_vals_ok = plan.is_vals
+                        && super::opt_d3_make_closure_reg_enabled()
+                        && plan.upvalues.iter().all(|src| match *src {
+                            UpvalSource::ParentLocalVal(reg) => captures
+                                .iter()
+                                .find_map(|&(r, v)| (r == reg).then_some(v))
+                                .is_some_and(|cv| self.rep(cv) == Rep::Tagged),
+                            UpvalSource::ParentUpvalVal(_) => {
+                                matches!(self.d3_upval_mode, D3UpvalMode::DirectPtr)
+                            }
+                            UpvalSource::ParentLocal(_) | UpvalSource::ParentUpval(_) => false,
+                        })
+                        && plan.this_reg.is_none_or(|tr| {
+                            captures
+                                .iter()
+                                .find_map(|&(r, v)| (r == tr).then_some(v))
+                                .is_some_and(|tv| self.rep(tv) == Rep::Tagged)
+                        });
+                    if direct_vals_ok {
+                        // Direct-write `Upvals::Vals` fast path: reuse `r10` (already holds
+                        // `ready_closures.next`) and write captures straight into the closure
+                        // slot with zero `OUT_AREA` stack staging or store-forwarding stalls.
+                        // Safe because `alloc::GPRS` never assigns `rax`/`rcx`/`rdx`/`r10`/`r11`
+                        // and `Rep::Tagged` / `DirectPtr` loads never clobber `rax`/`rdx`.
+                        dynasm!(self.ops
+                            ; lea rcx, [r10 + 4]
+                            ; mov [rdi + JIT_READY_CLOSURES_OFFSET as i32], rcx
+                            ; mov eax, DWORD [r10]
+                            ; mov rdx, rax
+                            ; shl rdx, 6
+                            ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                            ; mov DWORD [rdx + cl.func_off], plan.child as i32
+                            ; mov BYTE [rdx + cl.upvals_tag_off], cl.vals_tag as i8
+                            ; mov BYTE [rdx + cl.vals_len_off], n as i8
+                        );
+                        for (k, src) in plan.upvalues.iter().enumerate() {
+                            let val_off = cl.vals_off + (k * 8) as i32;
+                            match *src {
+                                UpvalSource::ParentLocalVal(reg) => {
+                                    let cv = captures
+                                        .iter()
+                                        .find_map(|&(r, v)| (r == reg).then_some(v))
+                                        .expect("ParentLocalVal present in captures");
+                                    if self.imm_boxed_bits(cv).is_none() {
+                                        if let Loc::Gpr(r) = self.a.loc[cv as usize] {
+                                            dynasm!(self.ops ; mov [rdx + val_off], Rq(r));
+                                            continue;
+                                        }
+                                    }
+                                    self.emit_d3_load_arg_non_f64(Some(cv), R11);
+                                    dynasm!(self.ops ; mov [rdx + val_off], r11);
+                                }
+                                UpvalSource::ParentUpvalVal(u) => {
+                                    self.emit_d3_load_upval_val(u, R11);
+                                    dynasm!(self.ops ; mov [rdx + val_off], r11);
+                                }
+                                UpvalSource::ParentLocal(_) | UpvalSource::ParentUpval(_) => {
+                                    unreachable!("Upvals::Vals plan only allows value sources")
+                                }
+                            }
+                        }
+                        if let Some(tr) = plan.this_reg {
+                            let tv = captures
+                                .iter()
+                                .find_map(|&(r, v)| (r == tr).then_some(v))
+                                .expect("this_reg present in captures");
+                            let r_this = if self.imm_boxed_bits(tv).is_none() {
+                                if let Loc::Gpr(r) = self.a.loc[tv as usize] {
+                                    r
+                                } else {
+                                    self.emit_d3_load_arg_non_f64(Some(tv), R11);
+                                    R11
+                                }
+                            } else {
+                                self.emit_d3_load_arg_non_f64(Some(tv), R11);
+                                R11
+                            };
+                            dynasm!(self.ops
+                                ; mov [rdx + cl.this_off], Rq(r_this)
+                                ; mov rcx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                                ; mov [rcx + rax * 8], Rq(r_this)
+                            );
+                        }
+                        dynasm!(self.ops
+                            ; mov rcx, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                            ; mov r10, rax
+                            ; shl r10, 4
+                            ; mov DWORD [rcx + r10 + JIT_HOT_FID_OFF as i32], plan.child as i32
+                            ; mov r11, QWORD UPVAL_MIRROR_PACKED_BIT as i64
+                            ; or r11, rax
+                            ; mov rcx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                            ; mov [rcx + rax * 8], r11
+                            ; mov r11, QWORD Value::heap(0).bits() as i64
+                            ; or rax, r11
+                        );
+                        let (d, st) = self.dst_gpr(v);
+                        dynasm!(self.ops ; mov Rq(d), rax);
+                        self.done_gpr(d, st);
+                        return;
+                    }
                     if plan.is_vals {
                         for (k, src) in plan.upvalues.iter().enumerate() {
                             let off = (k * 8) as i32;
