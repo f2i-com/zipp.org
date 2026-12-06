@@ -5,6 +5,13 @@
 #![allow(unused_imports)]
 use super::*;
 
+env_off_switch! {
+    /// `ZIPP_NO_ENUM_KEYS_POOL=1`: skip the empty-shape shortcut and pooled
+    /// `Heap::take_arr_from_slice` backing buffer in `object_enum_own`
+    /// (same-binary A/B).
+    fn enum_keys_pool_enabled() = "ZIPP_NO_ENUM_KEYS_POOL"
+}
+
 /// `ZIPP_NO_ENUM_HOIST=1` restores the per-dense-slot `array_index_override`
 /// probe that `object_enum_own` used to pay. See the comment at its call site
 /// for why hoisting it is sound; this exists purely so the change is A/B-able
@@ -81,8 +88,21 @@ impl<'p> Vm<'p> {
         // `Object.keys` of a shaped plain object: its shape's cached list.
         // (No getter, trap or namespace check can apply to such an object.)
         if matches!(what, EnumWhat::Keys) && obj.is_heap() && self.shaped_plain_object(obj.heap_index()) {
+            let oidx = obj.heap_index();
+            if enum_keys_pool_enabled() {
+                if let HeapObj::Object(m) = self.heap.get(oidx) {
+                    let shape = m.shape();
+                    if shape == crate::shape::EMPTY {
+                        return Ok(self.alloc_array_current_realm(Vec::new()));
+                    }
+                    if let Some(Some(keys)) = self.enum_key_cache.get(shape as usize) {
+                        let out = self.heap.take_arr_from_slice(keys);
+                        return Ok(self.alloc_array_current_realm(out));
+                    }
+                }
+            }
             let mut out = Vec::new();
-            if self.shaped_own_enum_keys(obj.heap_index(), &mut out) {
+            if self.shaped_own_enum_keys(oidx, &mut out) {
                 return Ok(self.alloc_array_current_realm(out));
             }
         }

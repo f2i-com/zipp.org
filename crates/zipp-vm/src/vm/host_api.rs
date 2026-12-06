@@ -618,6 +618,18 @@ pub(crate) const JIT_ARRAY_CTOR_BITS_OFFSET: usize =
 pub(crate) const JIT_ARRAY_IS_ARRAY_BITS_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, array_is_array_bits);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_STRING_CTOR_IDX_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, global_fn_intrinsics)
+        + crate::bytecode::GlobalFn::String.index() * core::mem::size_of::<u32>();
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_NUMBER_CTOR_IDX_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, global_fn_intrinsics)
+        + crate::bytecode::GlobalFn::Number.index() * core::mem::size_of::<u32>();
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_BOOLEAN_CTOR_IDX_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, global_fn_intrinsics)
+        + crate::bytecode::GlobalFn::Boolean.index() * core::mem::size_of::<u32>();
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_OBJ_PROTO_IDX_OFFSET: usize =
     core::mem::offset_of!(Vm<'static>, obj_proto);
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

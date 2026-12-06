@@ -188,6 +188,14 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_CROSS_BUILTIN_FAST=1`: disable the zero-FFI `String`/`Number`/`Boolean`
+    /// identity fast path in `<stub:cross3_dyn>` and the read-only `IC_MISS_LIMIT`
+    /// guard in `ic_note_uncached_callee` (same-binary A/B).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn cross_builtin_fast_enabled() = "ZIPP_NO_CROSS_BUILTIN_FAST"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ZERO_ALLOC_INTRINSIC_HAS=1`: bypass zero-allocation
     /// `callable_intrinsic_value` ("name") and borrowed-key `has_property`
     /// exotic/class/TypedArray arms (same-binary A/B).
@@ -4002,7 +4010,8 @@ pub struct Vm<'p> {
     object_ctor: u32,
     /// Exact main-realm identities for the guarded `GlobalFn` bytecode, indexed
     /// by `GlobalFn::index()`. A fixed table keeps the hot guard hash-free.
-    global_fn_intrinsics: [u32; crate::bytecode::GlobalFn::COUNT],
+    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) global_fn_intrinsics: [u32; crate::bytecode::GlobalFn::COUNT],
     /// Exact main-realm identities for captured `RegExpMethod` calls. Unlike a
     /// live prototype-slot proof these remain valid when an argument mutates
     /// the property after EvaluateCall has already captured its old value.

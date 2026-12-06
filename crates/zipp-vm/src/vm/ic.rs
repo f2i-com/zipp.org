@@ -1754,6 +1754,14 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
     pub(crate) fn ic_note_uncached_callee(&mut self, func_id: u32, ip: usize) {
+        if crate::vm::cross_builtin_fast_enabled()
+            && self
+                .ic_cell(func_id, ip)
+                .and_then(|c| c.site_ref())
+                .is_some_and(|s| s.misses >= IC_MISS_LIMIT)
+        {
+            return;
+        }
         if let Some(site) = self.ic_site_mut(func_id, ip) {
             if site.misses < IC_MISS_LIMIT {
                 site.misses += 1;

@@ -14340,17 +14340,18 @@ pub(crate) fn emit_cross3_dyn_stub(
         CROSS_DYN_WIDE_ZERO,
     };
     use crate::vm::host_api::{
-        JIT_ACTIVATION_OFFSET, JIT_CALL_DEPTH_OFFSET, JIT_CROSS_TABLE_LEN_OFFSET,
-        JIT_CROSS_TABLE_RAW_OFFSET, JIT_EVAL_SCOPE_NONEMPTY_OFFSET, JIT_FN_APPLY_NATIVE_BITS_OFFSET,
-        JIT_FN_CALL_NATIVE_BITS_OFFSET, JIT_GC_REQUESTED_OFFSET, JIT_GC_STRESS_OFFSET,
-        JIT_GLOBAL_ROUTE_EPOCH_OFFSET, JIT_GLOBAL_THIS_BITS_OFFSET, JIT_HOT_FID_OFF,
-        JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_REALM_NONEMPTY_OFFSET,
-        JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_REGS_HW_OFFSET, JIT_REGS_LEN_OFFSET,
-        JIT_REGS_PTR_OFFSET, JIT_ROOT_DEPTH_OFFSET, JIT_ROOT_SLOTS_OFFSET,
-        JIT_THIS_MIRROR_RAW_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET,
+        JIT_ACTIVATION_OFFSET, JIT_BOOLEAN_CTOR_IDX_OFFSET, JIT_CALL_DEPTH_OFFSET,
+        JIT_CROSS_TABLE_LEN_OFFSET, JIT_CROSS_TABLE_RAW_OFFSET, JIT_EVAL_SCOPE_NONEMPTY_OFFSET,
+        JIT_FN_APPLY_NATIVE_BITS_OFFSET, JIT_FN_CALL_NATIVE_BITS_OFFSET, JIT_GC_REQUESTED_OFFSET,
+        JIT_GC_STRESS_OFFSET, JIT_GLOBAL_ROUTE_EPOCH_OFFSET, JIT_GLOBAL_THIS_BITS_OFFSET,
+        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_NUMBER_CTOR_IDX_OFFSET,
+        JIT_OBJ_REALM_NONEMPTY_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_REGS_HW_OFFSET,
+        JIT_REGS_LEN_OFFSET, JIT_REGS_PTR_OFFSET, JIT_ROOT_DEPTH_OFFSET, JIT_ROOT_SLOTS_OFFSET,
+        JIT_STRING_CTOR_IDX_OFFSET, JIT_THIS_MIRROR_RAW_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET,
     };
     let fast_decline = ops.new_dynamic_label();
     let not_direct_fn = ops.new_dynamic_label();
+    let check_builtin_plain = ops.new_dynamic_label();
     let direct_fn_ok = ops.new_dynamic_label();
     let stub_direct_only = ops.new_dynamic_label();
     let check_fn_apply = ops.new_dynamic_label();
@@ -14893,7 +14894,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         // native): unwrap `this` as the target function and re-enter via
         // `stub_direct_only` (single unwrap: prevents self-apply cycles).
         ; test ecx, 0x100
-        ; jz => fast_decline
+        ; jz => check_builtin_plain
         ; cmp rax, [rdi + JIT_FN_CALL_NATIVE_BITS_OFFSET as i32]
         ; jne => check_fn_apply
         ; mov rax, rdx
@@ -14953,7 +14954,92 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; cmp r9d, DWORD [rdi + JIT_CROSS_TABLE_LEN_OFFSET as i32]
         ; jae => fast_decline
         ; jmp => direct_fn_ok
+    );
+    if crate::vm::cross_builtin_fast_enabled() {
+        let check_num_ctor = ops.new_dynamic_label();
+        let check_bool_ctor = ops.new_dynamic_label();
+        let ret_str_empty = ops.new_dynamic_label();
+        let ret_num_zero = ops.new_dynamic_label();
+        let ret_bool_false = ops.new_dynamic_label();
+        let ret_arg0 = ops.new_dynamic_label();
+        dynasm!(ops
+            // Zero-FFI identity fast path for plain `String(s)`, `Number(n)`,
+            // `Boolean(b)` calls (including captured aliases like `const $String = String`).
+            // Only reached when `callee` is NOT a compiled JS function and `!has_this`.
+            ; => check_builtin_plain
+            ; test r10d, r10d
+            ; jz => fast_decline
+            ; cmp r10d, DWORD [rdi + JIT_STRING_CTOR_IDX_OFFSET as i32]
+            ; jne => check_num_ctor
+            ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
+            ; jnz => fast_decline
+            ; cmp DWORD [rdi + depth], crate::vm::native_call_cap() as i32
+            ; jae => fast_decline
+            ; test cl, cl
+            ; jz => ret_str_empty
+            ; mov rax, [r8]
+            ; mov r9, rax
+            ; shr r9, 48
+            ; cmp r9d, TAG_HEAP_HI as i32
+            ; jne => fast_decline
+            ; mov r9d, eax
+            ; cmp r9d, crate::heap::INTERN_EMPTY as i32
+            ; je => ret_arg0
+            ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+            ; lea r11, [r11 + r9 * 8]
+            ; cmp DWORD [r11 + r9 * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
+            ; jne => fast_decline
+            ; => ret_arg0
+            ; ret
+            ; => ret_str_empty
+            ; mov rax, QWORD crate::value::Value::heap(crate::heap::INTERN_EMPTY).bits() as i64
+            ; ret
 
+            ; => check_num_ctor
+            ; cmp r10d, DWORD [rdi + JIT_NUMBER_CTOR_IDX_OFFSET as i32]
+            ; jne => check_bool_ctor
+            ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
+            ; jnz => fast_decline
+            ; cmp DWORD [rdi + depth], crate::vm::native_call_cap() as i32
+            ; jae => fast_decline
+            ; test cl, cl
+            ; jz => ret_num_zero
+            ; mov rax, [r8]
+            ; mov r9, rax
+            ; shr r9, 48
+            ; sub r9d, 0x7FFA
+            ; cmp r9d, 5
+            ; jbe => fast_decline
+            ; ret
+            ; => ret_num_zero
+            ; mov rax, QWORD crate::value::Value::int(0).bits() as i64
+            ; ret
+
+            ; => check_bool_ctor
+            ; cmp r10d, DWORD [rdi + JIT_BOOLEAN_CTOR_IDX_OFFSET as i32]
+            ; jne => fast_decline
+            ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
+            ; jnz => fast_decline
+            ; cmp DWORD [rdi + depth], crate::vm::native_call_cap() as i32
+            ; jae => fast_decline
+            ; test cl, cl
+            ; jz => ret_bool_false
+            ; mov rax, [r8]
+            ; mov r9, rax
+            ; shr r9, 48
+            ; cmp r9d, 0x7FFA
+            ; jne => fast_decline
+            ; ret
+            ; => ret_bool_false
+            ; mov rax, QWORD crate::value::Value::bool(false).bits() as i64
+            ; ret
+        );
+    } else {
+        dynasm!(ops
+            ; => check_builtin_plain
+        );
+    }
+    dynasm!(ops
         ; => fast_decline
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
         ; ret
