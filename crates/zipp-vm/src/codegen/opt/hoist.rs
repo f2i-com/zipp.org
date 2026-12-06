@@ -7227,6 +7227,27 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
     if push_slot_ptr == 0 || pop_slot_ptr == 0 {
         return;
     }
+    // Fast early-out before allocating `op_uses`/`fs_refs` vectors (~99.8% of Tier-O bodies).
+    let has_arr_lit = f
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, Op::NewArrayLit { .. }));
+    let has_pop = has_arr_lit
+        && f.insts.iter().any(|i| {
+            matches!(
+                i.op,
+                Op::CallOut {
+                    lane: CallLane::Method {
+                        intr: Some(MethodIntr::Pop),
+                        ..
+                    },
+                    ..
+                }
+            )
+        });
+    if !has_pop {
+        return;
+    }
 
     let n_vals = f.insts.len();
     // Collect exact non-FrameState uses (`v -> Vec<(block, pos, user_v_or_none_for_term)>`)
@@ -7953,5 +7974,127 @@ pub(crate) fn scalarize_stack_lits(f: &mut Func) {
             next.push(v);
         }
         b.insts = next;
+    }
+}
+
+/// Step 29A (`ZIPP_NO_OPT_PURE_FACTORY_MEMO`): redirect non-escaping, call-only
+/// 1-arg `Op::CallOut` sites whose target was statically proven to be a pure
+/// closure factory (`pure_factory_ips`) to `jit_call_pure_factory_memo`.
+#[cfg(not(feature = "safe-sandbox"))]
+pub(crate) fn rewrite_pure_factory_calls(
+    f: &mut Func,
+    pure_factory_ips: &rustc_hash::FxHashSet<usize>,
+) {
+    use super::build::MethodIntr;
+    let cross_helper = crate::vm::jit_call_ic_cross as *const () as u64;
+    let memo_helper = crate::vm::jit_call_pure_factory_memo as *const () as u64;
+    let mut cands: Vec<V> = Vec::new();
+    for b in &f.blocks {
+        for &v in &b.insts {
+            if let Op::CallOut {
+                helper,
+                ip,
+                argc: 1,
+                lane: CallLane::Plain { this: None, .. },
+                ..
+            } = f.insts[v as usize].op
+            {
+                if helper == cross_helper && pure_factory_ips.contains(&(ip as usize)) {
+                    cands.push(v);
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+    let n_vals = f.insts.len();
+    let mut uses: Vec<Vec<Option<V>>> = vec![Vec::new(); n_vals];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            f.insts[v as usize].op.for_each_operand(|u| {
+                if (u as usize) < n_vals {
+                    uses[u as usize].push(Some(v));
+                }
+            });
+            if let Op::Phi(ref ins) = f.insts[v as usize].op {
+                for &u in ins {
+                    if (u as usize) < n_vals {
+                        uses[u as usize].push(Some(v));
+                    }
+                }
+            }
+        }
+        match b.term {
+            Term::Branch { cond, .. } if (cond as usize) < n_vals => {
+                uses[cond as usize].push(None);
+            }
+            Term::Return(rv) if (rv as usize) < n_vals => {
+                uses[rv as usize].push(None);
+            }
+            Term::Switch { val, .. } if (val as usize) < n_vals => {
+                uses[val as usize].push(None);
+            }
+            _ => {}
+        }
+    }
+    for cv in cands {
+        let mut work = vec![cv];
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut call_only = true;
+        while let Some(cur) = work.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for &user in &uses[cur as usize] {
+                let Some(uv) = user else {
+                    call_only = false;
+                    break;
+                };
+                match f.insts[uv as usize].op {
+                    Op::Phi(_) => work.push(uv),
+                    Op::CallOut {
+                        lane:
+                            CallLane::Plain {
+                                callee_v,
+                                this_v,
+                                args_v,
+                                ..
+                            },
+                        ..
+                    } if callee_v == cur
+                        && this_v != Some(cur)
+                        && !args_v.contains(&Some(cur)) => {}
+                    Op::CallOut {
+                        lane:
+                            CallLane::Method {
+                                obj_v,
+                                args_v,
+                                intr: Some(MethodIntr::FnCall(_) | MethodIntr::FnApplyRest(_)),
+                                ..
+                            },
+                        ..
+                    } if obj_v == cur && !args_v.contains(&Some(cur)) => {}
+                    _ => {
+                        call_only = false;
+                        break;
+                    }
+                }
+            }
+            if !call_only {
+                break;
+            }
+        }
+        if call_only {
+            if let Op::CallOut {
+                ref mut helper,
+                ref mut lane,
+                ..
+            } = f.insts[cv as usize].op
+            {
+                *helper = memo_helper;
+                *lane = CallLane::None;
+            }
+        }
     }
 }

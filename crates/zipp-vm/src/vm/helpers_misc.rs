@@ -1730,6 +1730,137 @@ pub(crate) extern "win64" fn jit_call_ic_cross(
     })
 }
 
+/// Content-keyed memo wrapper around [`jit_call_ic_cross`] for non-escaping,
+/// call-only 1-arg calls to statically verified pure closure factories (`Step 29A`,
+/// `ZIPP_NO_OPT_PURE_FACTORY_MEMO`).
+///
+/// Only caches plain dense `HeapObj::Array` arguments (`len <= 128`, no holes,
+/// no `arr_props`, default prototype) whose elements are primitives or `Str`s,
+/// when `Function.prototype` / `Array.prototype` / `Object.prototype` and every
+/// referenced global slot match the proof snapshot. Cache entries are rooted
+/// across minor GC and dropped on every major GC (zero permanent retention).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_call_pure_factory_memo(
+    vm_ptr: *mut core::ffi::c_void,
+    caller_base_ptr: *const u64,
+    packed_fip: u64,
+    packed_args: u64,
+    argc: u32,
+) -> u64 {
+    const MAX_MEMO_ENTRIES: usize = 16;
+    const MAX_ARRAY_LEN: usize = 128;
+    catch_effectful_jit_u64(|| {
+    if argc != 1 || !crate::vm::opt_pure_factory_memo_enabled() {
+        return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+    }
+    let callee_reg = (packed_args >> 16) as u16 as usize;
+    let arg_base = packed_args as u16 as usize;
+    let (fid, arg_idx, snap): (u32, u32, Box<[u64]>) = unsafe {
+        let vm = &mut *(vm_ptr as *mut Vm);
+        if !vm.realm_global_objs.is_empty() || !vm.fn_proto_chain_clean() {
+            return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+        }
+        let callee = Value::from_bits(*caller_base_ptr.add(callee_reg));
+        let arg = Value::from_bits(*caller_base_ptr.add(arg_base));
+        if !callee.is_heap() || !arg.is_heap() {
+            return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+        }
+        let HeapObj::Func(fid) = *vm.heap.get(callee.heap_index()) else {
+            return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+        };
+        if !vm.pure_factory_proof_live(fid) {
+            return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+        }
+        let arg_idx = arg.heap_index();
+        if !vm.heap.arr_mirror_live(arg_idx)
+            || vm.proto_of.get_copied(arg_idx).is_some()
+            || (!vm.arr_props.is_empty() && vm.arr_props.has(arg_idx))
+        {
+            return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+        }
+        let HeapObj::Array(items) = vm.heap.get(arg_idx) else {
+            return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+        };
+        if items.len() > MAX_ARRAY_LEN {
+            return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+        }
+        // Fast probe: prioritize same `(fid, arg_idx)` then equal-content slices.
+        if let Some(pos) = vm
+            .pure_factory_memo
+            .iter()
+            .position(|e| {
+                e.fid == fid
+                    && e.arg_idx == arg_idx
+                    && e.elems.len() == items.len()
+                    && e.elems
+                        .iter()
+                        .zip(items.iter())
+                        .all(|(&b, &v)| b == v.bits())
+            })
+            .or_else(|| {
+                vm.pure_factory_memo.iter().position(|e| {
+                    e.fid == fid
+                        && e.elems.len() == items.len()
+                        && e.elems
+                            .iter()
+                            .zip(items.iter())
+                            .all(|(&b, &v)| b == v.bits())
+                })
+            })
+        {
+            let res = vm.pure_factory_memo[pos].result.bits();
+            if pos > 0 {
+                vm.pure_factory_memo.swap(0, pos);
+            }
+            return res;
+        }
+        // Miss: only cache arrays whose elements are all non-hole primitives or `Str`s.
+        let all_prim_or_str = items.iter().all(|&v| {
+            !v.is_hole()
+                && !v.is_uninitialized()
+                && (!v.is_heap() || matches!(vm.heap.get(v.heap_index()), HeapObj::Str(_)))
+        });
+        if !all_prim_or_str {
+            return jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+        }
+        let snap: Box<[u64]> = items.iter().map(|v| v.bits()).collect();
+        (fid, arg_idx, snap)
+    };
+    let r = jit_call_ic_cross(vm_ptr, caller_base_ptr, packed_fip, packed_args, argc);
+    if r == crate::codegen::SELF_CALL_DEOPT || r == crate::codegen::CALL_THREW {
+        return r;
+    }
+    unsafe {
+        let vm = &mut *(vm_ptr as *mut Vm);
+        let rv = Value::from_bits(r);
+        if rv.is_heap()
+            && matches!(
+                vm.heap.get(rv.heap_index()),
+                HeapObj::Closure { .. } | HeapObj::Func(_)
+            )
+            && (vm.heap.version_of(rv.heap_index()) & crate::heap::VERSION_FN_PROPS) == 0
+            && vm.realm_global_objs.is_empty()
+            && vm.fn_proto_chain_clean()
+            && vm.pure_factory_info_matches(fid)
+        {
+            if vm.pure_factory_memo.len() >= MAX_MEMO_ENTRIES {
+                vm.pure_factory_memo.pop();
+            }
+            vm.pure_factory_memo.insert(
+                0,
+                crate::vm::PureFactoryEntry {
+                    fid,
+                    arg_idx,
+                    elems: snap,
+                    result: rv,
+                },
+            );
+        }
+    }
+    r
+    })
+}
+
 /// Win64 helper for a Tier C generic op's first double (`ArithFb::Notify`,
 /// `Jit::note_first_double`): no allocation and no user code.
 ///

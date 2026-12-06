@@ -6926,6 +6926,45 @@ impl<'p> Vm<'p> {
                 }
             }
         }
+        if self.jit.opt_compiles_now(func_id)
+            && crate::vm::opt_pure_factory_memo_enabled()
+            && self.realm_global_objs.is_empty()
+        {
+            let proto = self.func(func_id as usize);
+            let no_handlers = proto.eval_sites.is_empty()
+                && !proto.code.iter().any(|ci| {
+                    matches!(ci, Instr::PushHandler { .. } | Instr::PushFinally { .. })
+                });
+            if no_handlers {
+                let mut cand_ips: Vec<(usize, u32)> = Vec::new();
+                for (ip, ci) in proto.code.iter().enumerate() {
+                    if let Instr::Call { dst, argc: 1, .. } = *ci {
+                        let returns_dst = proto.code.iter().any(|other| {
+                            matches!(
+                                *other,
+                                Instr::Return { src } | Instr::Throw { src } if src == dst
+                            )
+                        });
+                        if returns_dst {
+                            continue;
+                        }
+                        if let Some(site) = cross_plan.get(&ip) {
+                            for arm in site.cross3.iter() {
+                                if arm.fid != func_id {
+                                    cand_ips.push((ip, arm.fid));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (ip, cfid) in cand_ips {
+                    if self.verify_pure_closure_factory(cfid) {
+                        opt_callees.pure_factory_ips.insert(ip);
+                    }
+                }
+            }
+        }
         opt_callees
     }
 

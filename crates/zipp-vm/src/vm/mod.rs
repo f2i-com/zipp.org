@@ -238,6 +238,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_PURE_FACTORY_MEMO=1`: disable Tier-O memoization of
+    /// non-escaping call-only 1-arg pure closure-factory calls (same-binary A/B).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn opt_pure_factory_memo_enabled() = "ZIPP_NO_OPT_PURE_FACTORY_MEMO"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_STR_SLICE_MATCH_FUSE=1`: disable Tier O single-use
     /// `str.slice(start).match(re)` span/bool fusion (same-binary A/B).
     #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
@@ -3818,6 +3825,15 @@ pub struct Vm<'p> {
     /// excluded from future `build_const_prop_plan` auto-watching.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     const_watched_invalidated: crate::slot_table::YoungTrackSet,
+    /// Cached static purity proofs for 1-arg pure closure factories (`fid -> info`),
+    /// cleared on every major GC so no global/prototype state or heap slot pins permanently.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) pure_factory_info: rustc_hash::FxHashMap<u32, Option<PureFactoryInfo>>,
+    /// Bounded (16-entry) content-keyed memo cache for non-escaping call-only
+    /// 1-arg pure closure-factory calls (`29A`), rooted across minor GC and
+    /// cleared on every major GC.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) pure_factory_memo: Vec<PureFactoryEntry>,
     /// A built-in constructor object's `name` as created ([[InitialName]]),
     /// captured just before the first redefinition or deletion of its own
     /// `name` so `Function.prototype.toString` keeps rendering a well-formed
@@ -5817,6 +5833,26 @@ pub(crate) use helpers_misc::jit_super_ctor_fetch;
 pub(crate) use helpers_misc::jit_super_ctor_ic;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use helpers_misc::jit_math_bare_is_intrinsic;
+/// Verified global/prototype snapshot guarding a statically pure 1-arg
+/// closure factory (`Step 29A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) struct PureFactoryInfo {
+    pub(crate) deps: Box<[(u32, u64)]>,
+    pub(crate) route_epoch: u32,
+    pub(crate) arr_proto_ver: u32,
+    pub(crate) obj_proto_ver: u32,
+}
+
+/// One memoized `(fid, dense prim/str array elements) -> closure` result for
+/// a non-escaping call-only factory site (`Step 29A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) struct PureFactoryEntry {
+    pub(crate) fid: u32,
+    pub(crate) arg_idx: u32,
+    pub(crate) elems: Box<[u64]>,
+    pub(crate) result: Value,
+}
+
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) use helpers_misc::jit_shape_set_barrier;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

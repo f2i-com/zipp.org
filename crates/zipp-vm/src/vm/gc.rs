@@ -923,6 +923,22 @@ impl Vm<'_> {
                 root_val!(v);
             }
             self.jit_const_strings_old = self.jit_const_strings.len();
+            if minor {
+                for e in &self.pure_factory_memo {
+                    root_val!(e.result);
+                    for &bits in &e.elems {
+                        root_val!(Value::from_bits(bits));
+                    }
+                }
+                for info in self.pure_factory_info.values().flatten() {
+                    for &(_, bits) in &info.deps {
+                        root_val!(Value::from_bits(bits));
+                    }
+                }
+            } else {
+                self.pure_factory_memo.clear();
+                self.pure_factory_info.clear();
+            }
         }
         // Frame-free Tier-C activations have no `Frame` entry. Trace exact
         // closure/callee identities for the current activation AND every

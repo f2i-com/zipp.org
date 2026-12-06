@@ -668,6 +668,10 @@ impl<'p> Vm<'p> {
             const_watched_objs: Default::default(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             const_watched_invalidated: Default::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            pure_factory_info: Default::default(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            pure_factory_memo: Vec::new(),
             ctor_initial_name: Default::default(),
             proto_of: crate::slot_table::ProtoTable::default(),
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]

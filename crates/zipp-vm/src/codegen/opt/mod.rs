@@ -170,6 +170,9 @@ pub(crate) struct OptCallees<'a> {
     /// bytecode op (`SetProp`/`SetIndex`/`UpvalSet`), so pure callers invoking
     /// them at commit-tail positions promote to `D3Kind::CommitTailMut`.
     pub(crate) mut_callees: rustc_hash::FxHashSet<u32>,
+    /// Top-level 1-arg `Instr::Call` sites whose target passed
+    /// `Vm::verify_pure_closure_factory` (`Step 29A`).
+    pub(crate) pure_factory_ips: rustc_hash::FxHashSet<usize>,
 }
 
 /// The call sites with one or more plain user-function callees: a `CallMethod`
@@ -990,6 +993,10 @@ pub(crate) fn compile(
     #[cfg(not(feature = "safe-sandbox"))]
     if opt_stack_lit_sroa_enabled() {
         hoist::scalarize_stack_lits(&mut func);
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    if crate::vm::opt_pure_factory_memo_enabled() && !callees.pure_factory_ips.is_empty() {
+        hoist::rewrite_pure_factory_calls(&mut func, &callees.pure_factory_ips);
     }
     if show_ir {
         print_ir(&func, "optimised");

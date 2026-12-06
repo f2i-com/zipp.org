@@ -2690,6 +2690,829 @@ impl<'p> Vm<'p> {
         out
     }
 
+    /// Check whether an already-recorded `pure_factory_info[fid]` still matches
+    /// live globals, `global_route_epoch`, `Array.prototype`, and `Object.prototype`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn pure_factory_info_matches(&self, fid: u32) -> bool {
+        let Some(Some(info)) = self.pure_factory_info.get(&fid) else {
+            return false;
+        };
+        info.route_epoch == self.global_route_epoch
+            && info.arr_proto_ver == self.heap.version_of(self.arr_proto)
+            && info.obj_proto_ver == self.heap.version_of(self.obj_proto)
+            && info.deps.iter().all(|&(g, b)| {
+                self.globals
+                    .get(g as usize)
+                    .is_some_and(|v| v.bits() == b)
+            })
+    }
+
+    /// Check (and lazily re-verify after major GC) whether `fid` is a live pure
+    /// 1-arg closure factory whose global/prototype dependencies still hold.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn pure_factory_proof_live(&mut self, fid: u32) -> bool {
+        if self.pure_factory_info.contains_key(&fid) {
+            if self.pure_factory_info_matches(fid) {
+                return true;
+            }
+            // A global or prototype changed after verification: purge cached results for `fid`.
+            self.pure_factory_memo.retain(|e| e.fid != fid);
+            return false;
+        }
+        self.verify_pure_closure_factory(fid)
+    }
+
+    /// Statically verify that `root_fid` is a strict, pure 1-arg closure factory
+    /// over dense primitive/`Str` arrays (Step 29A):
+    /// - No mutations of globals, upvalues, object properties, or external arrays
+    ///   (only `SetIndex` into freshly allocated single-def local `NewArray`s
+    ///   strictly before any `MakeClosure` captures them).
+    /// - Every returned/captured closure is strict, uses `Upvals::Vals` (no cells
+    ///   or `UpvalSet`), has no `LoadCallee` / `arguments`, never mutates or leaks
+    ///   a captured local array, and only invokes captured function values.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn verify_pure_closure_factory(&mut self, root_fid: u32) -> bool {
+        if let Some(entry) = self.pure_factory_info.get(&root_fid) {
+            return entry.is_some() && self.pure_factory_info_matches(root_fid);
+        }
+        let ok = self.compute_pure_closure_factory(root_fid);
+        let res = ok.is_some();
+        self.pure_factory_info.insert(root_fid, ok);
+        res
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn compute_pure_closure_factory(&self, root_fid: u32) -> Option<crate::vm::PureFactoryInfo> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ArgKind {
+            ArrOrPrim,
+            PrimOrStr,
+            Fn,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RegKind {
+            Unknown,
+            Param(ArgKind),
+            Int,
+            PrimOrStr,
+            LocalArr(u16),
+            FnVal,
+            GlobalFn(u32),
+            ErrorCtor,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Taint {
+            None,
+            Arr,
+            Fn,
+            CallProp,
+        }
+
+        if !self.realm_global_objs.is_empty()
+            || self.arr_proto == 0
+            || self.fn_proto == 0
+            || self.obj_proto == 0
+            || !self.fn_proto_chain_clean()
+        {
+            return None;
+        }
+        let proto_no_digit_keys = |pidx: u32| -> bool {
+            if !self.arr_props.is_empty() && self.arr_props.has(pidx) {
+                return false;
+            }
+            let HeapObj::Object(m) = self.heap.get(pidx) else {
+                return false;
+            };
+            !m.slots().any(|s| {
+                m.key_at(s)
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_digit())
+            })
+        };
+        if !proto_no_digit_keys(self.arr_proto) || !proto_no_digit_keys(self.obj_proto) {
+            return None;
+        }
+        if let Some(ap_parent) = self.proto_of.get_copied(self.arr_proto) {
+            if ap_parent != Value::heap(self.obj_proto) {
+                return None;
+            }
+        }
+        let mut deps: Vec<(u32, u64)> = Vec::new();
+        let mut record_dep = |gidx: u32, bits: u64| -> bool {
+            if let Some(&(_, prev)) = deps.iter().find(|&&(g, _)| g == gidx) {
+                return prev == bits;
+            }
+            if deps.len() >= 16 {
+                return false;
+            }
+            deps.push((gidx, bits));
+            true
+        };
+
+        let mut fac_queue: Vec<(u32, ArgKind)> = vec![(root_fid, ArgKind::ArrOrPrim)];
+        let mut fac_seen: Vec<(u32, ArgKind)> = Vec::new();
+        let mut pred_queue: Vec<(u32, u32, u32)> = Vec::new();
+        let mut pred_seen: Vec<(u32, u32, u32)> = Vec::new();
+
+        while let Some((fid, arg_kind)) = fac_queue.pop() {
+            if fac_seen.contains(&(fid, arg_kind)) {
+                continue;
+            }
+            if fac_seen.len() >= 12
+                || fid >= crate::heap::FID_MIRROR_FUNC_MAX
+                || !(self.is_main_func(fid) || self.loader_module_func(fid))
+            {
+                return None;
+            }
+            fac_seen.push((fid, arg_kind));
+            let sf = self.func(fid as usize);
+            let code = &sf.code;
+            let n = code.len();
+            let nregs = sf.reg_count as usize;
+            if !sf.is_strict
+                || sf.is_generator
+                || sf.is_async
+                || sf.param_count == 0
+                || sf.param_count > 2
+                || sf.rest_reg.is_some()
+                || sf.arguments_reg.is_some()
+                || !sf.eval_sites.is_empty()
+                || !sf.upvalues.is_empty()
+                || n == 0
+                || n > 128
+                || nregs < 2
+            {
+                return None;
+            }
+            let mut targeted = vec![false; n];
+            let mut write_count = vec![0u16; nregs];
+            let mut last_set_idx: Vec<Option<usize>> = vec![None; nregs];
+            let mut has_only_int_writes = vec![true; nregs];
+            let mut ever_written_int = vec![false; nregs];
+            let dst_of = |ci: &Instr| -> Option<u16> {
+                crate::codegen::writes_reg(ci).or(match *ci {
+                    Instr::NewArray { dst, .. }
+                    | Instr::MakeClosure { dst, .. }
+                    | Instr::MakeArrow { dst, .. }
+                    | Instr::New { dst, .. }
+                    | Instr::LoadBool { dst, .. }
+                    | Instr::LoadNull { dst }
+                    | Instr::LoadUndefined { dst }
+                    | Instr::LoadGlobalOrUndefined { dst, .. }
+                    | Instr::TypeOf { dst, .. }
+                    | Instr::TypeOfIs { dst, .. }
+                    | Instr::Not { dst, .. }
+                    | Instr::UpvalGet { dst, .. } => Some(dst),
+                    _ => None,
+                })
+            };
+            for (ip, ci) in code.iter().enumerate() {
+                if let Some(t) = crate::codegen::bytecode_control_target(ci) {
+                    if (t as usize) < n {
+                        targeted[t as usize] = true;
+                    }
+                }
+                if let Some(d) = dst_of(ci) {
+                    let du = d as usize;
+                    if du < nregs {
+                        write_count[du] = write_count[du].saturating_add(1);
+                        match *ci {
+                            Instr::LoadInt { .. } => ever_written_int[du] = true,
+                            Instr::AddInt { a, .. } if a == d => ever_written_int[du] = true,
+                            _ => has_only_int_writes[du] = false,
+                        }
+                    }
+                }
+                if let Instr::SetIndex { obj, .. } = *ci {
+                    if (obj as usize) < nregs {
+                        last_set_idx[obj as usize] = Some(ip);
+                    }
+                }
+            }
+            if write_count[1] != 0 {
+                return None;
+            }
+            let int_only_reg: Vec<bool> = (0..nregs)
+                .map(|r| r != 0 && r != 1 && ever_written_int[r] && has_only_int_writes[r])
+                .collect();
+            let mut arr_def_once = vec![false; nregs];
+            for (ip, ci) in code.iter().enumerate() {
+                if ip > 0 && targeted[ip] {
+                    break;
+                }
+                if let Instr::NewArray { dst, argc: 0, .. } = *ci {
+                    if (dst as usize) < nregs && write_count[dst as usize] == 1 {
+                        arr_def_once[dst as usize] = true;
+                    }
+                }
+                if matches!(
+                    ci,
+                    Instr::Jump { .. }
+                        | Instr::JumpIfFalse { .. }
+                        | Instr::JumpIfTrue { .. }
+                        | Instr::JumpIfNotLt { .. }
+                        | Instr::JumpIfNotLe { .. }
+                        | Instr::Return { .. }
+                        | Instr::ReturnUndefined
+                        | Instr::Throw { .. }
+                ) {
+                    break;
+                }
+            }
+            let mut sticky = vec![RegKind::Unknown; nregs];
+            sticky[1] = RegKind::Param(arg_kind);
+            for r in 0..nregs {
+                if int_only_reg[r] {
+                    sticky[r] = RegKind::Int;
+                }
+            }
+            let mut rk = sticky.clone();
+            let mut in_entry = true;
+            // Tracks `typeof reg === "string" | "function"` straight-line narrowing
+            // right after `TypeOfIs { dst: c, a: reg, code, neg: false }; JumpIfFalse { cond: c, target }`.
+            let mut last_typeof: Option<(u16, u16, ArgKind)> = None;
+            let mut narrow_until: Option<(usize, u16, ArgKind)> = None;
+            let eff_kind = |r: u16, rk: &[RegKind], narrow: Option<(usize, u16, ArgKind)>, ip: usize| -> RegKind {
+                if let Some((end, nr, ak)) = narrow {
+                    if ip < end && r == nr {
+                        return RegKind::Param(ak);
+                    }
+                }
+                rk.get(r as usize).copied().unwrap_or(RegKind::Unknown)
+            };
+
+            for (ip, ci) in code.iter().enumerate() {
+                if targeted[ip] {
+                    if ip > 0 {
+                        in_entry = false;
+                    }
+                    rk.copy_from_slice(&sticky);
+                    last_typeof = None;
+                    if narrow_until.is_some_and(|(end, _, _)| ip >= end) {
+                        narrow_until = None;
+                    }
+                }
+                let prev_typeof = last_typeof.take();
+                let set_rk = |d: u16, k: RegKind, rk: &mut [RegKind], sticky: &mut [RegKind]| {
+                    let du = d as usize;
+                    if du < nregs {
+                        rk[du] = k;
+                        if in_entry && write_count[du] == 1 {
+                            sticky[du] = k;
+                        }
+                    }
+                };
+                match *ci {
+                    Instr::Move { dst, src } => {
+                        let k = eff_kind(src, &rk, narrow_until, ip);
+                        set_rk(dst, k, &mut rk, &mut sticky);
+                    }
+                    Instr::LoadInt { dst, .. } => set_rk(dst, RegKind::Int, &mut rk, &mut sticky),
+                    Instr::LoadConst { dst, .. }
+                    | Instr::LoadBool { dst, .. }
+                    | Instr::LoadNull { dst }
+                    | Instr::LoadUndefined { dst }
+                    | Instr::TypeOf { dst, .. }
+                    | Instr::Not { dst, .. }
+                    | Instr::Eq { dst, .. }
+                    | Instr::Ne { dst, .. } => {
+                        set_rk(dst, RegKind::PrimOrStr, &mut rk, &mut sticky);
+                    }
+                    Instr::TypeOfIs { dst, a, code: tc, neg } => {
+                        set_rk(dst, RegKind::PrimOrStr, &mut rk, &mut sticky);
+                        if !neg {
+                            match crate::bytecode::TYPEOF_NAMES.get(tc as usize).copied() {
+                                Some("string") => last_typeof = Some((dst, a, ArgKind::PrimOrStr)),
+                                Some("object") => last_typeof = Some((dst, a, ArgKind::ArrOrPrim)),
+                                Some("function") => last_typeof = Some((dst, a, ArgKind::Fn)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Instr::Lt { dst, a, b }
+                    | Instr::Le { dst, a, b }
+                    | Instr::Gt { dst, a, b }
+                    | Instr::Ge { dst, a, b } => {
+                        let ok = |r: u16| {
+                            int_only_reg.get(r as usize).copied().unwrap_or(false)
+                                || matches!(
+                                    eff_kind(r, &rk, narrow_until, ip),
+                                    RegKind::Int | RegKind::PrimOrStr | RegKind::Param(ArgKind::PrimOrStr)
+                                )
+                        };
+                        if !ok(a) || !ok(b) {
+                            return None;
+                        }
+                        set_rk(dst, RegKind::PrimOrStr, &mut rk, &mut sticky);
+                    }
+                    Instr::AddInt { dst, a, .. } => {
+                        let a_int = int_only_reg.get(a as usize).copied().unwrap_or(false)
+                            || rk.get(a as usize).copied() == Some(RegKind::Int);
+                        if !a_int {
+                            return None;
+                        }
+                        set_rk(dst, RegKind::Int, &mut rk, &mut sticky);
+                    }
+                    Instr::Add { dst, a, b } => {
+                        let is_i = |r: u16| {
+                            int_only_reg.get(r as usize).copied().unwrap_or(false)
+                                || rk.get(r as usize).copied() == Some(RegKind::Int)
+                        };
+                        if !is_i(a) || !is_i(b) {
+                            return None;
+                        }
+                        set_rk(dst, RegKind::Int, &mut rk, &mut sticky);
+                    }
+                    Instr::JumpIfFalse { cond, target } => {
+                        in_entry = false;
+                        let tu = target as usize;
+                        if let Some((cd, ar, ak)) = prev_typeof {
+                            if cd == cond && tu > ip + 1 {
+                                narrow_until = Some((tu, ar, ak));
+                            }
+                        }
+                    }
+                    Instr::Jump { .. } | Instr::JumpIfTrue { .. } => {
+                        in_entry = false;
+                        narrow_until = None;
+                    }
+                    Instr::JumpIfNotLt { a, b, .. } | Instr::JumpIfNotLe { a, b, .. } => {
+                        let is_i = |r: u16| {
+                            int_only_reg.get(r as usize).copied().unwrap_or(false)
+                                || rk.get(r as usize).copied() == Some(RegKind::Int)
+                        };
+                        if !is_i(a) || !is_i(b) {
+                            return None;
+                        }
+                        in_entry = false;
+                        narrow_until = None;
+                    }
+                    Instr::NewArray { dst, argc: 0, .. } => {
+                        if !arr_def_once.get(dst as usize).copied().unwrap_or(false) {
+                            return None;
+                        }
+                        set_rk(dst, RegKind::LocalArr(dst), &mut rk, &mut sticky);
+                    }
+                    Instr::GetProp { dst, obj, name } => {
+                        if sf.string_constants.get(name as usize).map(|s| s.as_str()) != Some("length") {
+                            return None;
+                        }
+                        if !matches!(
+                            rk.get(obj as usize).copied(),
+                            Some(RegKind::Param(ArgKind::ArrOrPrim) | RegKind::LocalArr(_))
+                        ) {
+                            return None;
+                        }
+                        set_rk(dst, RegKind::Int, &mut rk, &mut sticky);
+                    }
+                    Instr::GetIndex { dst, obj, key } => {
+                        let key_int = int_only_reg.get(key as usize).copied().unwrap_or(false)
+                            || rk.get(key as usize).copied() == Some(RegKind::Int);
+                        if !key_int
+                            || !matches!(
+                                rk.get(obj as usize).copied(),
+                                Some(RegKind::Param(ArgKind::ArrOrPrim))
+                            )
+                        {
+                            return None;
+                        }
+                        // At runtime only dense prim/Str arrays enter the memo cache.
+                        set_rk(dst, RegKind::PrimOrStr, &mut rk, &mut sticky);
+                    }
+                    Instr::SetIndex { obj, key, val } => {
+                        let key_int = int_only_reg.get(key as usize).copied().unwrap_or(false)
+                            || rk.get(key as usize).copied() == Some(RegKind::Int);
+                        if !key_int || !arr_def_once.get(obj as usize).copied().unwrap_or(false) {
+                            return None;
+                        }
+                        match eff_kind(val, &rk, narrow_until, ip) {
+                            RegKind::FnVal | RegKind::PrimOrStr | RegKind::Int => {}
+                            RegKind::GlobalFn(tf) => pred_queue.push((tf, 0, 0)),
+                            _ => return None,
+                        }
+                    }
+                    Instr::LoadGlobal { dst, idx } | Instr::LoadGlobalOrUndefined { dst, idx } => {
+                        if !self.global_slot_directly_routable(idx) {
+                            return None;
+                        }
+                        let v = *self.globals.get(idx as usize)?;
+                        if v.is_uninitialized() || !record_dep(idx, v.bits()) {
+                            return None;
+                        }
+                        let k = if !v.is_heap() {
+                            RegKind::PrimOrStr
+                        } else {
+                            match *self.heap.get(v.heap_index()) {
+                                HeapObj::Str(_) => RegKind::PrimOrStr,
+                                HeapObj::Func(tf)
+                                    if tf < crate::heap::FID_MIRROR_FUNC_MAX
+                                        && (self.is_main_func(tf) || self.loader_module_func(tf)) =>
+                                {
+                                    RegKind::GlobalFn(tf)
+                                }
+                                _ => {
+                                    // Allow constructor global used solely in `throw new Error(...)`.
+                                    let is_err_throw = code.get(ip + 1..=(ip + 4).min(n - 1)).is_some_and(|w| {
+                                        w.windows(2).any(|pair| matches!(
+                                            pair,
+                                            [Instr::New { dst: nd, callee, .. }, Instr::Throw { src }]
+                                                if *callee == dst && *src == *nd
+                                        ))
+                                    });
+                                    if is_err_throw {
+                                        RegKind::ErrorCtor
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                            }
+                        };
+                        set_rk(dst, k, &mut rk, &mut sticky);
+                    }
+                    Instr::New { dst, callee, .. } => {
+                        if rk.get(callee as usize).copied() != Some(RegKind::ErrorCtor)
+                            || !matches!(code.get(ip + 1), Some(Instr::Throw { src }) if *src == dst)
+                        {
+                            return None;
+                        }
+                        set_rk(dst, RegKind::Unknown, &mut rk, &mut sticky);
+                    }
+                    Instr::Throw { .. } => {
+                        in_entry = false;
+                        narrow_until = None;
+                    }
+                    Instr::Call {
+                        dst,
+                        callee,
+                        arg_base,
+                        argc: 1,
+                        ..
+                    } => {
+                        let Some(RegKind::GlobalFn(tf)) = rk.get(callee as usize).copied() else {
+                            return None;
+                        };
+                        let child_ak = match eff_kind(arg_base, &rk, narrow_until, ip) {
+                            RegKind::Param(ak) => ak,
+                            RegKind::PrimOrStr | RegKind::Int => ArgKind::PrimOrStr,
+                            RegKind::FnVal => ArgKind::Fn,
+                            RegKind::GlobalFn(gf) => {
+                                pred_queue.push((gf, 0, 0));
+                                ArgKind::Fn
+                            }
+                            _ => return None,
+                        };
+                        fac_queue.push((tf, child_ak));
+                        set_rk(dst, RegKind::FnVal, &mut rk, &mut sticky);
+                    }
+                    Instr::TailCall {
+                        callee,
+                        arg_base,
+                        argc: 1,
+                        ..
+                    } => {
+                        let Some(RegKind::GlobalFn(tf)) = rk.get(callee as usize).copied() else {
+                            return None;
+                        };
+                        let child_ak = match eff_kind(arg_base, &rk, narrow_until, ip) {
+                            RegKind::Param(ak) => ak,
+                            RegKind::PrimOrStr | RegKind::Int => ArgKind::PrimOrStr,
+                            RegKind::FnVal => ArgKind::Fn,
+                            RegKind::GlobalFn(gf) => {
+                                pred_queue.push((gf, 0, 0));
+                                ArgKind::Fn
+                            }
+                            _ => return None,
+                        };
+                        fac_queue.push((tf, child_ak));
+                        in_entry = false;
+                        // Keep `narrow_until` live when followed by the compiler's paired
+                        // fallback `Call` right after `TailCall`.
+                        if !matches!(code.get(ip + 1), Some(Instr::Call { .. })) {
+                            narrow_until = None;
+                        }
+                    }
+                    Instr::MakeClosure { dst, func_id: cfid }
+                    | Instr::MakeArrow { dst, func_id: cfid, .. } => {
+                        if cfid >= crate::heap::FID_MIRROR_FUNC_MAX
+                            || !(self.is_main_func(cfid) || self.loader_module_func(cfid))
+                        {
+                            return None;
+                        }
+                        let cf = self.func(cfid as usize);
+                        if (!cf.upvalues.is_empty() && !cf.upvalues_are_vals())
+                            || cf.upvalues.len() > 32
+                        {
+                            return None;
+                        }
+                        let mut arr_mask = 0u32;
+                        let mut fn_mask = 0u32;
+                        for (u, src) in cf.upvalues.iter().enumerate() {
+                            let crate::bytecode::UpvalSource::ParentLocalVal(r) = *src else {
+                                return None;
+                            };
+                            if arr_def_once.get(r as usize).copied().unwrap_or(false) {
+                                if let Some(ls) = last_set_idx[r as usize] {
+                                    if ls >= ip
+                                        || code[ip..].iter().any(|ji| {
+                                            crate::codegen::bytecode_control_target(ji)
+                                                .is_some_and(|t| (t as usize) <= ls)
+                                        })
+                                    {
+                                        return None;
+                                    }
+                                }
+                                arr_mask |= 1u32 << u;
+                            } else {
+                                match eff_kind(r, &rk, narrow_until, ip) {
+                                    RegKind::FnVal | RegKind::Param(ArgKind::Fn) => {
+                                        fn_mask |= 1u32 << u;
+                                    }
+                                    RegKind::GlobalFn(gf) => {
+                                        pred_queue.push((gf, 0, 0));
+                                        fn_mask |= 1u32 << u;
+                                    }
+                                    RegKind::PrimOrStr
+                                    | RegKind::Int
+                                    | RegKind::Param(ArgKind::PrimOrStr) => {}
+                                    _ => return None,
+                                }
+                            }
+                        }
+                        pred_queue.push((cfid, arr_mask, fn_mask));
+                        set_rk(dst, RegKind::FnVal, &mut rk, &mut sticky);
+                    }
+                    Instr::Return { src } => {
+                        match eff_kind(src, &rk, narrow_until, ip) {
+                            RegKind::FnVal => {}
+                            RegKind::GlobalFn(tf) => pred_queue.push((tf, 0, 0)),
+                            _ => return None,
+                        }
+                        in_entry = false;
+                        narrow_until = None;
+                    }
+                    Instr::ReturnUndefined => {
+                        let unreachable_tail = ip + 1 == n
+                            && !targeted[ip]
+                            && ip > 0
+                            && matches!(
+                                code[ip - 1],
+                                Instr::Return { .. } | Instr::Throw { .. } | Instr::Jump { .. }
+                            );
+                        if !unreachable_tail {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        // Verify every captured/returned predicate closure is stateless w.r.t.
+        // its captured values and never exposes closure/local-array identity.
+        while let Some((pfid, arr_mask, fn_mask)) = pred_queue.pop() {
+            if pred_seen.contains(&(pfid, arr_mask, fn_mask)) {
+                continue;
+            }
+            if pred_seen.len() >= 16
+                || pfid >= crate::heap::FID_MIRROR_FUNC_MAX
+                || !(self.is_main_func(pfid) || self.loader_module_func(pfid))
+            {
+                return None;
+            }
+            pred_seen.push((pfid, arr_mask, fn_mask));
+            let pf = self.func(pfid as usize);
+            if !pf.is_strict
+                || pf.is_generator
+                || pf.is_async
+                || pf.arguments_reg.is_some()
+                || !pf.eval_sites.is_empty()
+                || (!pf.upvalues.is_empty() && !pf.upvalues_are_vals())
+                || pf.code.len() > 128
+            {
+                return None;
+            }
+            if pf.code.iter().any(|ci| {
+                matches!(
+                    ci,
+                    Instr::LoadCallee { .. }
+                        | Instr::UpvalSet { .. }
+                        | Instr::MakeCell { .. }
+                        | Instr::MakeClosure { .. }
+                        | Instr::MakeArrow { .. }
+                        | Instr::PushHandler { .. }
+                        | Instr::PushFinally { .. }
+                )
+            }) {
+                return None;
+            }
+            if arr_mask == 0 && fn_mask == 0 {
+                continue;
+            }
+            let nregs = pf.reg_count as usize;
+            let mut taint = vec![Taint::None; nregs];
+            let join = |slot: &mut Taint, t: Taint, changed: &mut bool| -> bool {
+                if t == Taint::None || *slot == t {
+                    true
+                } else if *slot == Taint::None {
+                    *slot = t;
+                    *changed = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            let range_clean = |taint: &[Taint], base: u16, argc: u16| -> bool {
+                (0..argc).all(|k| {
+                    taint
+                        .get(base.saturating_add(k) as usize)
+                        .copied()
+                        .unwrap_or(Taint::None)
+                        == Taint::None
+                })
+            };
+            let is_clean = |taint: &[Taint], r: u16| -> bool {
+                taint.get(r as usize).copied().unwrap_or(Taint::None) == Taint::None
+            };
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for ci in &pf.code {
+                    match *ci {
+                        Instr::UpvalGet { dst, idx } => {
+                            let u = idx as u32;
+                            let t = if u < 32 && (arr_mask & (1u32 << u)) != 0 {
+                                Taint::Arr
+                            } else if u < 32 && (fn_mask & (1u32 << u)) != 0 {
+                                Taint::Fn
+                            } else {
+                                Taint::None
+                            };
+                            if (dst as usize) < nregs && !join(&mut taint[dst as usize], t, &mut changed) {
+                                return None;
+                            }
+                        }
+                        Instr::Move { dst, src } => {
+                            let t = taint.get(src as usize).copied().unwrap_or(Taint::None);
+                            if (dst as usize) < nregs && !join(&mut taint[dst as usize], t, &mut changed) {
+                                return None;
+                            }
+                        }
+                        Instr::GetProp { dst, obj, name } => {
+                            let ot = taint.get(obj as usize).copied().unwrap_or(Taint::None);
+                            let k = pf.string_constants.get(name as usize).map(|s| s.as_str());
+                            match ot {
+                                Taint::None => {}
+                                Taint::Arr if k == Some("length") => {}
+                                Taint::Fn if matches!(k, Some("call" | "apply")) => {
+                                    if (dst as usize) < nregs
+                                        && !join(&mut taint[dst as usize], Taint::CallProp, &mut changed)
+                                    {
+                                        return None;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        Instr::GetIndex { dst, obj, key } => {
+                            if !is_clean(&taint, key) {
+                                return None;
+                            }
+                            match taint.get(obj as usize).copied().unwrap_or(Taint::None) {
+                                Taint::None => {}
+                                Taint::Arr => {
+                                    if (dst as usize) < nregs
+                                        && !join(&mut taint[dst as usize], Taint::Fn, &mut changed)
+                                    {
+                                        return None;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        Instr::Call {
+                            callee,
+                            arg_base,
+                            argc,
+                            ..
+                        }
+                        | Instr::TailCall {
+                            callee,
+                            arg_base,
+                            argc,
+                            ..
+                        } => {
+                            let ct = taint.get(callee as usize).copied().unwrap_or(Taint::None);
+                            if !matches!(ct, Taint::None | Taint::Fn)
+                                || !range_clean(&taint, arg_base, argc)
+                            {
+                                return None;
+                            }
+                        }
+                        Instr::CallMethod {
+                            obj,
+                            name,
+                            arg_base,
+                            argc,
+                            ..
+                        } => {
+                            let ot = taint.get(obj as usize).copied().unwrap_or(Taint::None);
+                            let k = pf.string_constants.get(name as usize).map(|s| s.as_str());
+                            let ok_obj = ot == Taint::None
+                                || (ot == Taint::Fn && matches!(k, Some("call" | "apply")));
+                            if !ok_obj || !range_clean(&taint, arg_base, argc) {
+                                return None;
+                            }
+                        }
+                        Instr::CallWithThis {
+                            callee,
+                            this_v,
+                            arg_base,
+                            argc,
+                            ..
+                        } => {
+                            let ct = taint.get(callee as usize).copied().unwrap_or(Taint::None);
+                            let tt = taint.get(this_v as usize).copied().unwrap_or(Taint::None);
+                            let ok_pair = (ct == Taint::None && tt == Taint::None)
+                                || (ct == Taint::CallProp && tt == Taint::Fn)
+                                || (ct == Taint::Fn && tt == Taint::None);
+                            if !ok_pair || !range_clean(&taint, arg_base, argc) {
+                                return None;
+                            }
+                        }
+                        Instr::LoadInt { .. }
+                        | Instr::LoadConst { .. }
+                        | Instr::LoadBool { .. }
+                        | Instr::LoadNull { .. }
+                        | Instr::LoadUndefined { .. }
+                        | Instr::LoadGlobal { .. }
+                        | Instr::LoadGlobalOrUndefined { .. }
+                        | Instr::Jump { .. }
+                        | Instr::ReturnUndefined => {}
+                        Instr::JumpIfFalse { cond, .. } | Instr::JumpIfTrue { cond, .. } => {
+                            if !is_clean(&taint, cond) {
+                                return None;
+                            }
+                        }
+                        Instr::Return { src } | Instr::Throw { src } => {
+                            if !is_clean(&taint, src) {
+                                return None;
+                            }
+                        }
+                        Instr::AddInt { a, .. }
+                        | Instr::Not { a, .. }
+                        | Instr::TypeOf { a, .. }
+                        | Instr::TypeOfIs { a, .. } => {
+                            if !is_clean(&taint, a) {
+                                return None;
+                            }
+                        }
+                        Instr::Eq { a, b, .. }
+                        | Instr::Ne { a, b, .. }
+                        | Instr::LooseEq { a, b, .. }
+                        | Instr::LooseNe { a, b, .. }
+                        | Instr::Lt { a, b, .. }
+                        | Instr::Le { a, b, .. }
+                        | Instr::Gt { a, b, .. }
+                        | Instr::Ge { a, b, .. }
+                        | Instr::JumpIfNotLt { a, b, .. }
+                        | Instr::JumpIfNotLe { a, b, .. }
+                        | Instr::Add { a, b, .. } => {
+                            if !is_clean(&taint, a) || !is_clean(&taint, b) {
+                                return None;
+                            }
+                        }
+                        Instr::HasProp { key, obj, .. } => {
+                            if !is_clean(&taint, key) || !is_clean(&taint, obj) {
+                                return None;
+                            }
+                        }
+                        Instr::GlobalFn {
+                            callee,
+                            arg_base,
+                            argc,
+                            ..
+                        } => {
+                            if !is_clean(&taint, callee) || !range_clean(&taint, arg_base, argc) {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+
+        Some(crate::vm::PureFactoryInfo {
+            deps: deps.into_boxed_slice(),
+            route_epoch: self.global_route_epoch,
+            arr_proto_ver: self.heap.version_of(self.arr_proto),
+            obj_proto_ver: self.heap.version_of(self.obj_proto),
+        })
+    }
+
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) fn build_callable_make_plan(
         &mut self,
