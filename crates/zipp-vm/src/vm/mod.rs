@@ -340,6 +340,14 @@ env_off_switch! {
     fn d3_getter_warm_enabled() = "ZIPP_NO_D3_GETTER_WARM"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_JIT_NEW_REGEXP_CTOR=1`: route `new RegExp(...)` via
+    /// `jit_region_new_impl` through generic `Vm::construct` instead of the
+    /// direct `new_regexp_value` fast path (same-binary A/B).
+    fn jit_new_regexp_ctor_enabled() = "ZIPP_NO_JIT_NEW_REGEXP_CTOR"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys

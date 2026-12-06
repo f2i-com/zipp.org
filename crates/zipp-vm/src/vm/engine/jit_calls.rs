@@ -1805,6 +1805,36 @@ impl<'p> Vm<'p> {
                         return bits;
                     }
                 }
+                HeapObj::Object(m)
+                    if m.is_ctor
+                        && argc <= 2
+                        && ci == self.regexp_ctor
+                        && ci != 0
+                        && self.regexp_proto != 0
+                        && self.obj_realm.is_empty()
+                        && crate::vm::jit_new_regexp_ctor_enabled() =>
+                {
+                    let a0 = if argc >= 1 {
+                        self.get(base, arg_base)
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let a1 = if argc >= 2 {
+                        self.get(base, arg_base + 1)
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    self.jit.hot.call_depth += 1;
+                    let site =
+                        std::mem::replace(&mut self.jit_new_site, (packed_fip, self.frames.len()));
+                    let r = self.new_regexp_value(a0, a1, true);
+                    self.jit_new_site = site;
+                    self.jit.hot.call_depth -= 1;
+                    return match r {
+                        Ok(v) => v.bits(),
+                        Err(t) => self.jit_thrown_to_sentinel(t),
+                    };
+                }
                 HeapObj::Object(m) if m.is_ctor && argc == 0 && self.obj_realm.is_empty() && ci != 0 => {
                     if ci == self.map_ctor {
                         if self.heap.gc_requested() {

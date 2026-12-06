@@ -49,6 +49,9 @@ pub(crate) fn optimize(f: &mut Func) {
     }
     dom_gvn(f);
     simplify_phis(f);
+    if implied_struct_branch_enabled() && fold_implied_branches(f) {
+        simplify_phis(f);
+    }
     fold_branch_bool_uses(f);
     simplify_phis(f);
     specialize_singleton_array_phi(f);
@@ -628,6 +631,352 @@ env_off_switch! {
     fn implied_branch_fold_enabled() = "ZIPP_NO_OPT_IMPLIED_BRANCH"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_IMPLIED_STRUCT_BRANCH=1`: restrict `fold_implied_branches`
+    /// to identical SSA condition IDs only (disables structural equivalence,
+    /// mutual exclusion, empty-diamond collapse, and the post-`dom_gvn` pass).
+    fn implied_struct_branch_enabled() = "ZIPP_NO_OPT_IMPLIED_STRUCT_BRANCH"
+}
+
+#[inline]
+fn unwrap_not_b(f: &Func, mut v: V, mut flip: bool) -> (V, bool) {
+    let mut steps = 0u8;
+    while steps < 8 {
+        if let Op::NotB(inner) = f.insts[v as usize].op {
+            v = inner;
+            flip = !flip;
+            steps += 1;
+        } else {
+            break;
+        }
+    }
+    (v, flip)
+}
+
+#[inline]
+fn bits_strictly_disjoint(b1: u64, b2: u64) -> bool {
+    if b1 == b2 {
+        return false;
+    }
+    let v1 = Value::from_bits(b1);
+    let v2 = Value::from_bits(b2);
+    let p1 = v1.is_null() || v1.is_undefined() || v1.is_bool();
+    let p2 = v2.is_null() || v2.is_undefined() || v2.is_bool();
+    if p1 && p2 {
+        return true;
+    }
+    if (p1 && v2.is_number()) || (p2 && v1.is_number()) {
+        return true;
+    }
+    if v1.is_int() && v2.is_int() {
+        return v1.as_int() != v2.as_int();
+    }
+    false
+}
+
+/// If knowing `known_cond == known_val` statically determines `query_cond`,
+/// returns `Some(query_val)`. Covers pure immutable JS predicates without
+/// sharing boolean SSA defs across blocks (preserving single-use branch fusion).
+fn branch_fact_implies(f: &Func, known_cond: V, known_val: bool, query_cond: V) -> Option<bool> {
+    if known_cond == query_cond {
+        return Some(known_val);
+    }
+    let (k, kval) = unwrap_not_b(f, known_cond, known_val);
+    let (q, qflip) = unwrap_not_b(f, query_cond, false);
+    if k == q {
+        return Some(kval ^ qflip);
+    }
+    let res = match (&f.insts[k as usize].op, &f.insts[q as usize].op) {
+        (
+            Op::StrictEqAtom {
+                eq: e1,
+                a: a1,
+                atom_bits: b1,
+                ..
+            },
+            Op::StrictEqAtom {
+                eq: e2,
+                a: a2,
+                atom_bits: b2,
+                ..
+            },
+        ) if a1 == a2 => {
+            let eq_b1 = if *e1 { kval } else { !kval };
+            if b1 == b2 {
+                Some(if *e2 { eq_b1 } else { !eq_b1 })
+            } else if eq_b1 {
+                Some(!*e2)
+            } else {
+                None
+            }
+        }
+        (Op::StrictEqBits(e1, a1, b1), Op::StrictEqBits(e2, a2, b2)) if a1 == a2 => {
+            let eq_b1 = if *e1 { kval } else { !kval };
+            if b1 == b2 {
+                Some(if *e2 { eq_b1 } else { !eq_b1 })
+            } else if eq_b1 && bits_strictly_disjoint(*b1, *b2) {
+                Some(!*e2)
+            } else {
+                None
+            }
+        }
+        (Op::StrictEqAtom { eq: e1, a: a1, .. }, Op::StrictEqBits(e2, a2, b2)) if a1 == a2 => {
+            let is_str = if *e1 { kval } else { !kval };
+            if is_str && !Value::from_bits(*b2).is_heap() {
+                Some(!*e2)
+            } else {
+                None
+            }
+        }
+        (Op::StrictEqBits(e1, a1, b1), Op::StrictEqAtom { eq: e2, a: a2, .. }) if a1 == a2 => {
+            let eq_b1 = if *e1 { kval } else { !kval };
+            if eq_b1 && !Value::from_bits(*b1).is_heap() {
+                Some(!*e2)
+            } else {
+                None
+            }
+        }
+        (Op::IsNullish { is_ne: n1, a: a1, .. }, Op::IsNullish { is_ne: n2, a: a2, .. })
+            if a1 == a2 =>
+        {
+            Some(if n1 == n2 { kval } else { !kval })
+        }
+        (Op::IsNullish { is_ne: n1, a: a1, .. }, Op::StrictEqBits(e2, a2, b2)) if a1 == a2 => {
+            let is_nullish = if *n1 { !kval } else { kval };
+            let v2 = Value::from_bits(*b2);
+            if !is_nullish && (v2.is_null() || v2.is_undefined()) {
+                Some(!*e2)
+            } else {
+                None
+            }
+        }
+        (Op::StrictEqBits(e1, a1, b1), Op::IsNullish { is_ne: n2, a: a2, .. }) if a1 == a2 => {
+            let eq_b1 = if *e1 { kval } else { !kval };
+            let v1 = Value::from_bits(*b1);
+            if eq_b1 && (v1.is_null() || v1.is_undefined()) {
+                Some(!*n2)
+            } else {
+                None
+            }
+        }
+        (Op::StrictEqH(e1, x1, y1), Op::StrictEqH(e2, x2, y2))
+            if (x1 == x2 && y1 == y2) || (x1 == y2 && y1 == x2) =>
+        {
+            Some(if e1 == e2 { kval } else { !kval })
+        }
+        (
+            Op::StrictEqId {
+                eq: e1,
+                a: x1,
+                b: y1,
+                ..
+            },
+            Op::StrictEqId {
+                eq: e2,
+                a: x2,
+                b: y2,
+                ..
+            },
+        ) if (x1 == x2 && y1 == y2) || (x1 == y2 && y1 == x2) => {
+            Some(if e1 == e2 { kval } else { !kval })
+        }
+        (
+            Op::TypeOfIs {
+                a: a1,
+                code: c1,
+                neg: n1,
+            },
+            Op::TypeOfIs {
+                a: a2,
+                code: c2,
+                neg: n2,
+            },
+        ) if a1 == a2 => {
+            let is_c1 = if *n1 { !kval } else { kval };
+            if c1 == c2 {
+                Some(if *n2 { !is_c1 } else { is_c1 })
+            } else if is_c1 {
+                Some(*n2)
+            } else {
+                None
+            }
+        }
+        (Op::CmpI(c1, x1, y1), Op::CmpI(c2, x2, y2)) if x1 == x2 && y1 == y2 => {
+            if c1 == c2 {
+                Some(kval)
+            } else if *c1 == invert_int_cmp(*c2) {
+                Some(!kval)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    res.map(|r| r ^ qflip)
+}
+
+/// Remove predecessor `pred` (and its matching phi input slot) from `target`.
+fn remove_pred_and_phi_slot(f: &mut Func, target: B, pred: B) {
+    if let Some(pidx) = f.blocks[target as usize]
+        .preds
+        .iter()
+        .position(|&q| q == pred)
+    {
+        f.blocks[target as usize].preds.remove(pidx);
+        let phis: Vec<V> = f.blocks[target as usize]
+            .insts
+            .iter()
+            .copied()
+            .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+            .collect();
+        for phi in phis {
+            if let Op::Phi(ins) = &mut f.insts[phi as usize].op {
+                ins.remove(pidx);
+            }
+        }
+    }
+}
+
+/// Collapse `branch cond ? t : f` where both arms reach the same target block
+/// (directly or through a single-pred empty `jump` block created by branch
+/// folding) with identical incoming `Phi` operands on both edges.
+fn collapse_trivial_branch_diamonds(f: &mut Func) -> bool {
+    let mut collapsed = false;
+    let resolve_edge = |f: &Func, arm: B, from: B| -> (B, B, bool) {
+        let ab = &f.blocks[arm as usize];
+        if arm != from
+            && ab.insts.is_empty()
+            && ab.entry_state.is_none()
+            && ab.preds.len() == 1
+            && ab.preds[0] == from
+        {
+            if let Term::Jump(tgt) = ab.term {
+                if tgt != arm && tgt != from {
+                    return (tgt, arm, true);
+                }
+            }
+        }
+        (arm, from, false)
+    };
+    loop {
+        let mut progress = false;
+        let nb = f.blocks.len();
+        for b in 0..nb {
+            let Term::Branch { t, f: fb, .. } = f.blocks[b].term else {
+                continue;
+            };
+            let bb = b as B;
+            if t == fb {
+                // Degenerate identical-arm branch: keep one edge.
+                let mut dup_idx = None;
+                let mut seen = false;
+                for (i, &p) in f.blocks[t as usize].preds.iter().enumerate() {
+                    if p == bb {
+                        if seen {
+                            dup_idx = Some(i);
+                            break;
+                        }
+                        seen = true;
+                    }
+                }
+                if let Some(rm) = dup_idx {
+                    let keep = f.blocks[t as usize]
+                        .preds
+                        .iter()
+                        .position(|&p| p == bb)
+                        .expect("seen");
+                    let phis_match = f.blocks[t as usize]
+                        .insts
+                        .iter()
+                        .copied()
+                        .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                        .all(|phi| match &f.insts[phi as usize].op {
+                            Op::Phi(ins) => ins[keep] == ins[rm],
+                            _ => true,
+                        });
+                    if phis_match {
+                        f.blocks[t as usize].preds.remove(rm);
+                        let phis: Vec<V> = f.blocks[t as usize]
+                            .insts
+                            .iter()
+                            .copied()
+                            .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                            .collect();
+                        for phi in phis {
+                            if let Op::Phi(ins) = &mut f.insts[phi as usize].op {
+                                ins.remove(rm);
+                            }
+                        }
+                        f.blocks[b].term = Term::Jump(t);
+                        progress = true;
+                        collapsed = true;
+                    }
+                }
+                continue;
+            }
+            let (tt, t_pred, t_via_empty) = resolve_edge(f, t, bb);
+            let (ft, f_pred, f_via_empty) = resolve_edge(f, fb, bb);
+            if tt != ft || (!t_via_empty && !f_via_empty) || t_pred == f_pred {
+                continue;
+            }
+            let preds = &f.blocks[tt as usize].preds;
+            let (Some(ti), Some(fi)) = (
+                preds.iter().position(|&p| p == t_pred),
+                preds.iter().position(|&p| p == f_pred),
+            ) else {
+                continue;
+            };
+            let phis_match = f.blocks[tt as usize]
+                .insts
+                .iter()
+                .copied()
+                .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                .all(|phi| match &f.insts[phi as usize].op {
+                    Op::Phi(ins) => ins[ti] == ins[fi],
+                    _ => true,
+                });
+            if !phis_match {
+                continue;
+            }
+            // Drop one of the two edges (preferring to remove an empty trampoline
+            // and keep direct edge `bb -> tt` when one exists).
+            if t_via_empty && !f_via_empty {
+                remove_pred_and_phi_slot(f, tt, t_pred);
+                f.blocks[t_pred as usize].preds.clear();
+                f.blocks[t_pred as usize].term = Term::Exit;
+                f.blocks[b].term = Term::Jump(tt);
+            } else if f_via_empty && !t_via_empty {
+                remove_pred_and_phi_slot(f, tt, f_pred);
+                f.blocks[f_pred as usize].preds.clear();
+                f.blocks[f_pred as usize].term = Term::Exit;
+                f.blocks[b].term = Term::Jump(tt);
+            } else {
+                // Both arms go through empty single-pred jumps: drop `f_pred` and
+                // rewrite `t_pred`'s slot in `tt.preds` to `bb`.
+                remove_pred_and_phi_slot(f, tt, f_pred);
+                if let Some(slot) = f.blocks[tt as usize]
+                    .preds
+                    .iter_mut()
+                    .find(|p| **p == t_pred)
+                {
+                    *slot = bb;
+                }
+                f.blocks[t_pred as usize].preds.clear();
+                f.blocks[t_pred as usize].term = Term::Exit;
+                f.blocks[f_pred as usize].preds.clear();
+                f.blocks[f_pred as usize].term = Term::Exit;
+                f.blocks[b].term = Term::Jump(tt);
+            }
+            progress = true;
+            collapsed = true;
+        }
+        if !progress {
+            break;
+        }
+    }
+    collapsed
+}
+
 /// Fold a branch on a condition that a dominating branch decided.
 ///
 /// `if (this.decodeEntities) { ... }` inlined under the caller's own test
@@ -669,22 +1018,17 @@ fn fold_implied_branches(f: &mut Func) -> bool {
         }
         if let Term::Branch { cond, t, f: fb } = f.blocks[b].term {
             if t != fb {
-                if let Some(&(_, val)) = known.iter().find(|&&(c, _)| c == cond) {
+                let use_struct = implied_struct_branch_enabled();
+                let decided = if use_struct {
+                    known
+                        .iter()
+                        .find_map(|&(c, kv)| branch_fact_implies(f, c, kv, cond))
+                } else {
+                    known.iter().find(|&&(c, _)| c == cond).map(|&(_, v)| v)
+                };
+                if let Some(val) = decided {
                     let (taken, untaken) = if val { (t, fb) } else { (fb, t) };
-                    if let Some(pidx) = f.blocks[untaken as usize].preds.iter().position(|&q| q as usize == b) {
-                        f.blocks[untaken as usize].preds.remove(pidx);
-                        let phis: Vec<V> = f.blocks[untaken as usize]
-                            .insts
-                            .iter()
-                            .copied()
-                            .take_while(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
-                            .collect();
-                        for phi in phis {
-                            if let Op::Phi(ins) = &mut f.insts[phi as usize].op {
-                                ins.remove(pidx);
-                            }
-                        }
-                    }
+                    remove_pred_and_phi_slot(f, untaken, b as B);
                     f.blocks[b].term = Term::Jump(taken);
                     changed = true;
                 }
@@ -696,6 +1040,13 @@ fn fold_implied_branches(f: &mut Func) -> bool {
     }
     if changed {
         rebuild_rpo(f);
+        if implied_struct_branch_enabled() {
+            dce_pure(f);
+            if collapse_trivial_branch_diamonds(f) {
+                rebuild_rpo(f);
+                dce_pure(f);
+            }
+        }
     }
     changed
 }
@@ -775,6 +1126,9 @@ fn dce_pure(f: &mut Func) {
                         | Op::TaggedTruthy(_)
                         | Op::IsAtomOrPrim(_)
                         | Op::IsFid { .. }
+                        | Op::IsClassPoly { .. }
+                        | Op::StrictEqH(..)
+                        | Op::IsNullish { .. }
                         | Op::TypeOfIs { .. }
                         | Op::MathF1(..)
                         | Op::LoadSlot { .. }
