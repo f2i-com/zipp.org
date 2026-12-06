@@ -2449,6 +2449,7 @@ impl Vm<'_> {
                     }
                     _ => false,
                 };
+            let mut wm_dropped = false;
             if (!indexed && !large_unindexed) || pos == usize::MAX {
                 full_scanned.insert(raw_idx);
                 match self.heap.get_mut(raw_idx) {
@@ -2458,6 +2459,7 @@ impl Vm<'_> {
                                 dead_indexed.push((raw_idx, keys[p], p));
                                 keys[p] = Value::HOLE;
                                 vals[p] = Value::UNDEFINED;
+                                wm_dropped = true;
                             }
                         }
                     }
@@ -2470,8 +2472,9 @@ impl Vm<'_> {
                         }
                     }
                     HeapObj::WeakMap { keys, vals } => {
+                        let old_len = keys.len();
                         let mut write = 0usize;
-                        for read in 0..keys.len() {
+                        for read in 0..old_len {
                             let key = keys[read];
                             if key.is_heap() && !dead(key) {
                                 if write != read {
@@ -2481,8 +2484,11 @@ impl Vm<'_> {
                                 write += 1;
                             }
                         }
-                        keys.truncate(write);
-                        vals.truncate(write);
+                        if write != old_len {
+                            keys.truncate(write);
+                            vals.truncate(write);
+                            wm_dropped = true;
+                        }
                     }
                     HeapObj::WeakSet(items) => {
                         items.retain(|&value| value.is_heap() && !dead(value));
@@ -2498,6 +2504,7 @@ impl Vm<'_> {
                             }
                             keys[pos] = Value::HOLE;
                             vals[pos] = Value::UNDEFINED;
+                            wm_dropped = true;
                         }
                     }
                     HeapObj::WeakSet(items) => {
@@ -2510,6 +2517,11 @@ impl Vm<'_> {
                     }
                     _ => {}
                 }
+            }
+            if wm_dropped {
+                // Invalidate `coll_lookup_memo` entries for swept young keys
+                // before their heap slots can be recycled into new objects.
+                self.heap.version_step(raw_idx);
             }
         }
 

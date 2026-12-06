@@ -5699,6 +5699,19 @@ impl<'p> Vm<'p> {
         // old→young store. Old holder ⇒ one card per epoch.
         self.heap.write_barrier(aidx);
         if spread {
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if vv.is_heap() && crate::vm::spread_array_fast_enabled() {
+                let sidx = vv.heap_index();
+                if sidx != aidx
+                    && self.heap.arr_mirror_live(sidx)
+                    && self.proto_of.raw_bits(sidx) == 0
+                    && (self.arr_props.is_empty() || !self.arr_props.has_bloom(sidx))
+                    && self.builtin_array_iter_pristine()
+                    && self.heap.array_extend_from_array(aidx, sidx)
+                {
+                    return Ok(());
+                }
+            }
             // Spreading a LIVE-mapped arguments object: refresh
             // its dense slots from the formals first (the array
             // fast path below clones the dense store directly).

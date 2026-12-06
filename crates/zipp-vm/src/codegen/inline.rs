@@ -170,11 +170,11 @@ pub(crate) fn emit_coll_lookup_proved(
     general: dynasmrt::DynamicLabel,
     coll_lookup_stub: Option<usize>,
 ) -> bool {
-    use crate::heap::{FID_MIRROR_MAP, FID_MIRROR_SET};
+    use crate::heap::{FID_MIRROR_MAP, FID_MIRROR_SET, FID_MIRROR_WEAKMAP};
     use crate::vm::host_api::{
         JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_MAP_PROTO_IDX_OFFSET, JIT_PROTO_LEN_OFFSET,
         JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SET_PROTO_IDX_OFFSET,
-        JIT_VERSIONS_RAW_OFFSET,
+        JIT_VERSIONS_RAW_OFFSET, JIT_WEAKMAP_PROTO_IDX_OFFSET,
     };
     // (the kind's mirror tag, where the VM keeps its prototype's index, its
     // row and the method's column in the compile's slot table, the boot
@@ -182,7 +182,22 @@ pub(crate) fn emit_coll_lookup_proved(
     type Arm = (u32, usize, usize, usize, u64, i32);
     const NONE: Arm = (0, 0, 0, 0, 0, 0);
     let arms: [Arm; 2] = if is_get {
-        [(FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, 0, heap.coll_boot_bits[0], 0), NONE]
+        let wm_arm = if crate::vm::weakmap_get_memo_enabled() {
+            (
+                FID_MIRROR_WEAKMAP,
+                JIT_WEAKMAP_PROTO_IDX_OFFSET,
+                2,
+                0,
+                heap.coll_boot_bits[7],
+                3,
+            )
+        } else {
+            NONE
+        };
+        [
+            (FID_MIRROR_MAP, JIT_MAP_PROTO_IDX_OFFSET, 0, 0, heap.coll_boot_bits[0], 0),
+            wm_arm,
+        ]
     } else {
         [
             (FID_MIRROR_SET, JIT_SET_PROTO_IDX_OFFSET, 1, 1, heap.coll_boot_bits[2], 2),

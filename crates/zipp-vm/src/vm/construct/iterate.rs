@@ -1608,7 +1608,12 @@ impl<'p> Vm<'p> {
         }
         let ok = self.iter_holder_pristine(slot, holder, default, closes);
         #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
-        if ok && slot == 0 && closes {
+        if ok
+            && slot == 0
+            && (closes
+                || (crate::vm::spread_array_fast_enabled()
+                    && self.iter_holder_pristine(0, holder, default, true)))
+        {
             self.record_array_iter_witness();
         }
         ok
@@ -2862,10 +2867,19 @@ impl<'p> Vm<'p> {
             ));
         }
         let mapping = mapfn != Value::UNDEFINED;
-        let arr_proto_here = self.native_home(self.arr_proto);
-        let is_array_global = this_ctor.is_heap()
-            && matches!(self.heap.get(this_ctor.heap_index()), HeapObj::Object(m)
-                if m.get("prototype").is_some_and(|p| p.is_heap() && p.heap_index() == arr_proto_here));
+        let is_array_global = if crate::vm::spread_array_fast_enabled()
+            && self.array_ctor != 0
+            && self.native_callee_realm.is_none()
+            && this_ctor.is_heap()
+            && this_ctor.heap_index() == self.array_ctor
+        {
+            true
+        } else {
+            let arr_proto_here = self.native_home(self.arr_proto);
+            this_ctor.is_heap()
+                && matches!(self.heap.get(this_ctor.heap_index()), HeapObj::Object(m)
+                    if m.get("prototype").is_some_and(|p| p.is_heap() && p.heap_index() == arr_proto_here))
+        };
         let custom_ctor = !is_array_global && self.is_constructor(this_ctor);
         // Fast unmapped shallow-clone for plain dense Arrays (including DOM
         // Array subclasses like `NodeList`/`NamedNodeMap` whose `@@iterator`

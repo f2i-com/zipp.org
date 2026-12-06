@@ -16367,6 +16367,28 @@ impl Heap {
         ObjMap::side_table_single_planned_with_attr(val, attr, plan)
     }
 
+    /// Allocate a settled 1-element dense Array, reusing a recycled young
+    /// `ready_arrays` slot when available to skip `arr_pool` pop/push and
+    /// `alloc_array_settled`.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) fn alloc_array_single_thin(&mut self, v: Value) -> u32 {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if READY_ARRAY_CAP >= 1 {
+            if let Some(dst) = self.ready_arrays_take() {
+                let di = dst as usize;
+                if let HeapObj::Array(d) = &mut self.objs[di] {
+                    d.push(v);
+                    self.arr_mirror[di] = [d.as_ptr() as u64, 1];
+                }
+                return dst;
+            }
+        }
+        let mut buf = self.take_arr_buf(1);
+        buf.push(v);
+        self.alloc_array_settled(buf)
+    }
+
     /// Fast in-place `{ ...src }` copy into an empty plain target object `dst`,
     /// keeping `dst` on `ValStore::Slab` (zero `Vec::to_vec` malloc when `n` fits
     /// a slab class) and preserving `PropKeys::Planned` and shape.

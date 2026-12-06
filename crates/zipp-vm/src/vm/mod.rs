@@ -348,6 +348,27 @@ env_off_switch! {
     fn jit_new_regexp_ctor_enabled() = "ZIPP_NO_JIT_NEW_REGEXP_CTOR"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_WEAKMAP_GET_MEMO=1`: disable `op = 3` `WeakMap.prototype.get`
+    /// routing through the 2-way inline `coll_lookup_memo` stub (same-binary A/B).
+    fn weakmap_get_memo_enabled() = "ZIPP_NO_WEAKMAP_GET_MEMO"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_ARRAY_ARM_PLAIN_FAST=1`: disable `array_arm_method` plain-proto
+    /// dispatch, `arr_mirror_live` `array_cb_lane` fast check, and 1-element
+    /// `ready_arrays` D3 `Array.prototype.map` lane (same-binary A/B).
+    fn array_arm_plain_fast_enabled() = "ZIPP_NO_ARRAY_ARM_PLAIN_FAST"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_SPREAD_ARRAY_FAST=1`: disable direct dense-Array spread in
+    /// `array_append_op`, non-closing `array_iter_witness` recording, and
+    /// `array_ctor` identity fast check in `Array.from` (same-binary A/B).
+    fn spread_array_fast_enabled() = "ZIPP_NO_SPREAD_ARRAY_FAST"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys

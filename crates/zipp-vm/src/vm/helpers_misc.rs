@@ -920,7 +920,20 @@ pub(crate) extern "win64" fn jit_coll_lookup_direct(
             return crate::codegen::SELF_CALL_DEOPT;
         }
         return match (vm.heap.get(idx), op) {
-            (HeapObj::WeakMap { .. }, 3) => vm.weak_lookup_proven_fast(idx, key, 0),
+            (HeapObj::WeakMap { .. }, 3) => {
+                let ans = vm.weak_lookup_proven_fast(idx, key, 0);
+                if crate::vm::coll_lookup_memo_enabled()
+                    && crate::vm::weakmap_get_memo_enabled()
+                    && idx < (1 << 30)
+                    && key.is_heap()
+                {
+                    let kidx = key.heap_index();
+                    if (kidx as usize) < vm.heap.len() && vm.heap.hot_mirror_of(kidx).vals != 0 {
+                        coll_lookup_memo_put(vm, idx, 3, key_bits, 0, ans);
+                    }
+                }
+                ans
+            }
             (HeapObj::WeakMap { .. }, 4) => vm.weak_lookup_proven_fast(idx, key, 1),
             (HeapObj::WeakSet(_), 5) => vm.weak_lookup_proven_fast(idx, key, 2),
             _ => crate::codegen::SELF_CALL_DEOPT,

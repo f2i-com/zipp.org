@@ -2615,17 +2615,26 @@ impl<'p> Vm<'p> {
         // %Array.prototype% — a subclass instance, a replaced or null
         // [[Prototype]] resolves `name` elsewhere (the own-shadow
         // half is the caller's, as for the collection proof).
-        if !self.array_method_is_intrinsic(name)
-            || (!self.proto_of.is_empty()
+        let plain_fast = crate::vm::array_arm_plain_fast_enabled();
+        let bad_proto = if plain_fast {
+            let raw = self.proto_of.raw_bits(idx);
+            raw != 0 && raw != Value::heap(self.arr_proto).bits()
+        } else {
+            !self.proto_of.is_empty()
                 && self
                     .proto_of
                     .get(&idx)
-                    .is_some_and(|&actual| actual != Value::heap(self.arr_proto)))
-        {
+                    .is_some_and(|&actual| actual != Value::heap(self.arr_proto))
+        };
+        if !self.array_method_is_intrinsic(name) || bad_proto {
             return Ok(None);
         }
         if let Some(lane) = self.array_cb_lane(idx, name) {
-            return self.array_cb_run(idx, lane, args);
+            return if plain_fast {
+                self.array_cb_run_plain(idx, lane, args)
+            } else {
+                self.array_cb_run(idx, lane, args)
+            };
         }
         self.array_method(idx, name, args)
     }
@@ -5705,6 +5714,9 @@ impl<'p> Vm<'p> {
                         }
                     }
                     let pushed_pos = self.heap.map_push_kv(idx, a0, val);
+                    if pushed_pos.is_some() {
+                        self.heap.version_step(idx);
+                    }
                     if compacted {
                         self.weak_young_entries.push((idx, usize::MAX));
                     } else if let Some(p) = pushed_pos {
@@ -5730,6 +5742,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 if let Some(p) = touched_pos {
+                    self.heap.version_step(idx);
                     self.weak_young_entries.push((idx, p));
                 }
                 if let Some(p) = pushed {
@@ -5785,6 +5798,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 if let Some(p) = touched_pos {
+                    self.heap.version_step(idx);
                     self.weak_young_entries.push((idx, p));
                 }
                 if let Some(p) = pushed {

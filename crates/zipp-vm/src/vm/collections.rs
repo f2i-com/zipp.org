@@ -1349,6 +1349,7 @@ impl<'p> Vm<'p> {
                 let Some(pos) = heap.map_push_kv(idx, key, val) else {
                     return this.bits();
                 };
+                heap.version_step(idx);
                 if compacted {
                     weak_young_entries.push((idx, usize::MAX));
                 } else if heap.is_young(kidx)
@@ -1392,6 +1393,7 @@ impl<'p> Vm<'p> {
                         if let HeapObj::WeakMap { vals, .. } = heap.get_mut(idx) {
                             vals[pos] = val;
                         }
+                        heap.version_step(idx);
                         if heap.is_young(kidx) || (val.is_heap() && heap.is_young(val.heap_index())) {
                             weak_young_entries.push((idx, pos));
                         }
@@ -1400,6 +1402,7 @@ impl<'p> Vm<'p> {
                         let Some(pos) = heap.map_push_kv(idx, key, val) else {
                             return this.bits();
                         };
+                        heap.version_step(idx);
                         let was_empty = ix.table[insert_slot].1 == META_EMPTY;
                         if was_empty && (ix.used + 1) * 2 >= ix.table.len() {
                             ix.grow();
@@ -1448,6 +1451,7 @@ impl<'p> Vm<'p> {
                 collection_index.insert(idx, ix);
             }
             if let Some(p) = touched_pos {
+                heap.version_step(idx);
                 if heap.is_young(kidx) || (val.is_heap() && heap.is_young(val.heap_index())) {
                     weak_young_entries.push((idx, p));
                 }
@@ -1478,6 +1482,7 @@ impl<'p> Vm<'p> {
                 self.heap.set_weak_key(key.heap_index());
             }
             if let Some(p) = touched_pos {
+                self.heap.version_step(idx);
                 self.weak_young_entries.push((idx, p));
             }
             if let Some(p) = pushed {
@@ -1947,27 +1952,37 @@ impl<'p> Vm<'p> {
     /// their places: [`Vm::weak_coll_compact_if_sparse`] drops them in bulk.
     pub(crate) fn weak_coll_delete(&mut self, idx: u32, pos: usize, key: Value) {
         if !self.collection_index.contains_key(&idx) {
+            let mut is_wm = false;
             match self.heap.get_mut(idx) {
                 HeapObj::WeakMap { keys, vals } => {
                     keys.remove(pos);
                     vals.remove(pos);
+                    is_wm = true;
                 }
                 HeapObj::WeakSet(items) => {
                     items.remove(pos);
                 }
                 _ => {}
             }
+            if is_wm {
+                self.heap.version_step(idx);
+            }
             // Positions shifted; mark container for full scan on the next minor.
             self.weak_young_entries.push((idx, usize::MAX));
             return;
         }
+        let mut is_wm = false;
         match self.heap.get_mut(idx) {
             HeapObj::WeakMap { keys, vals } => {
                 keys[pos] = Value::HOLE;
                 vals[pos] = Value::UNDEFINED;
+                is_wm = true;
             }
             HeapObj::WeakSet(items) => items[pos] = Value::HOLE,
             _ => return,
+        }
+        if is_wm {
+            self.heap.version_step(idx);
         }
         self.weak_coll_index_remove(idx, key, pos);
         self.weak_coll_compact_if_sparse(idx);

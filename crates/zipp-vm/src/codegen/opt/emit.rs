@@ -3507,9 +3507,13 @@ impl Em<'_> {
                                                 {
                                                     if let Some(h) = self.f.heap.as_ref() {
                                                         match op {
-                                                            cop::GET if h.coll_boot_bits[0] != 0 => {
-                                                                [Some((h.coll_boot_bits[0], 0)), None]
-                                                            }
+                                                            cop::GET => [
+                                                                (h.coll_boot_bits[0] != 0)
+                                                                    .then_some((h.coll_boot_bits[0], 0)),
+                                                                (crate::vm::weakmap_get_memo_enabled()
+                                                                    && h.coll_boot_bits[7] != 0)
+                                                                    .then_some((h.coll_boot_bits[7], 3)),
+                                                            ],
                                                             cop::HAS => [
                                                                 (h.coll_boot_bits[2] != 0)
                                                                     .then_some((h.coll_boot_bits[2], 2)),
@@ -4857,9 +4861,13 @@ impl Em<'_> {
                             let coll_pairs: [Option<(u64, i32)>; 2] =
                                 match (self.f.captured.get(&ip), self.f.heap.as_ref()) {
                                     (Some(&CapturedLane::Proved { op }), Some(h)) => match op {
-                                        cop::GET if h.coll_boot_bits[0] != 0 => {
-                                            [Some((h.coll_boot_bits[0], 0)), None]
-                                        }
+                                        cop::GET => [
+                                            (h.coll_boot_bits[0] != 0)
+                                                .then_some((h.coll_boot_bits[0], 0)),
+                                            (crate::vm::weakmap_get_memo_enabled()
+                                                && h.coll_boot_bits[7] != 0)
+                                                .then_some((h.coll_boot_bits[7], 3)),
+                                        ],
                                         cop::HAS => [
                                             (h.coll_boot_bits[2] != 0)
                                                 .then_some((h.coll_boot_bits[2], 2)),

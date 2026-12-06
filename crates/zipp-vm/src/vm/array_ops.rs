@@ -1509,6 +1509,44 @@ impl<'p> Vm<'p> {
                 return Ok(Some(arr));
             }
         }
+        // Single-element D3 fast lane for `Array.prototype.map` (e.g. `css-select`
+        // `sortRules` mapping 1-token subselectors): runs the sole callback before
+        // pulling an `arr_pool` buffer and stores straight into `ready_arrays`.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let mut single_d3_deopted = false;
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if snapshot_len == 1
+            && matches!(mode, EachMode::Map)
+            && species_target.is_none()
+            && species_sub_proto.is_none()
+            && self.native_callee_realm.is_none()
+            && !self.heap.gc_requested
+            && crate::vm::array_arm_plain_fast_enabled()
+        {
+            if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                let first_elem = match self.heap.get(idx) {
+                    HeapObj::Array(items) => items.first().copied().filter(|e| !e.is_hole()),
+                    _ => None,
+                };
+                if let Some(elem) = first_elem {
+                    let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                    let r_bits = bridge(
+                        d3_entry,
+                        vm_ptr,
+                        this_arg.bits(),
+                        cb_idx,
+                        elem.bits(),
+                        Value::int(0).bits(),
+                        receiver.bits(),
+                    );
+                    if r_bits != crate::codegen::SELF_CALL_DEOPT {
+                        let arr = self.heap.alloc_array_single_thin(Value::from_bits(r_bits));
+                        return Ok(Some(Value::heap(arr)));
+                    }
+                    single_d3_deopted = true;
+                }
+            }
+        }
         // The fused kernels inline the callback over (element, index) only and run
         // with `this`=undefined, so they cannot honour a thisArg, a 3rd "array"
         // parameter, or `arguments`. Disable them when the callback could observe
@@ -1706,7 +1744,11 @@ impl<'p> Vm<'p> {
         // unlock/re-rooting. On any deopt (`SELF_CALL_DEOPT`), GC request, or hole,
         // stops cleanly at `start = i` and lets the windowed tail finish `[i, len)`.
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        if start < snapshot_len && species_target.is_none() && snapshot_len <= i32::MAX as usize {
+        if !single_d3_deopted
+            && start < snapshot_len
+            && species_target.is_none()
+            && snapshot_len <= i32::MAX as usize
+        {
             if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
                 let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
                 let this_bits = this_arg.bits();
@@ -3886,8 +3928,21 @@ impl<'p> Vm<'p> {
             "forEach" => CbLane::Each(EachMode::ForEach),
             _ => CbLane::Scan(ScanKind::of(name)?),
         };
-        if !array_cb_lane_enabled()
-            || !matches!(self.heap.get(idx), HeapObj::Array(_))
+        if !array_cb_lane_enabled() {
+            return None;
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if crate::vm::array_arm_plain_fast_enabled() && self.heap.arr_mirror_live(idx) {
+            if (!self.arr_props.is_empty()
+                && self.arr_props.has_bloom(idx)
+                && self.arr_props.contains_key(&idx))
+                || self.array_has_holes(idx)
+            {
+                return None;
+            }
+            return Some(lane);
+        }
+        if !matches!(self.heap.get(idx), HeapObj::Array(_))
             || self.arr_props.contains_key(&idx)
             || self.array_is_virtual(idx)
             || self.array_has_holes(idx)
