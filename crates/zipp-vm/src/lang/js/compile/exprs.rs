@@ -1574,6 +1574,34 @@ impl<'a> FnCompiler<'a> {
         // With a `...spread` element the final length is dynamic, so build the
         // array incrementally via ArrayAppend instead of the fixed-block NewArray.
         if incremental {
+            // Single-spread array literal `[...s]`: `ArrayCreate(0)` is pure
+            // and unobservable, so evaluate `s` first. This avoids allocating
+            // a dead `[]` when `s` throws and places `NewArray` directly
+            // before `ArrayAppend` so Tier O can fuse `[...s.matchAll(r)].length`
+            // with deopt resuming straight at `matchAll`.
+            if elems.len() == 1 {
+                if let Some(ast::ArrayElem::Spread(s)) = &elems[0] {
+                    let save = self.next_reg;
+                    let mut v = self.expr(s)?;
+                    if v == dst {
+                        let tmp = self.temp();
+                        self.emit(Instr::Move { dst: tmp, src: v });
+                        v = tmp;
+                    }
+                    self.emit(Instr::NewArray {
+                        dst,
+                        arg_base: self.next_reg,
+                        argc: 0,
+                    });
+                    self.emit(Instr::ArrayAppend {
+                        arr: dst,
+                        val: v,
+                        spread: true,
+                    });
+                    self.set_next_reg(save);
+                    return Ok(dst);
+                }
+            }
             self.emit(Instr::NewArray {
                 dst,
                 arg_base: self.next_reg,

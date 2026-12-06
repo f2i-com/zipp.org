@@ -141,6 +141,11 @@ struct Em<'a> {
     /// `[+0..+4] = obj_idx (i32, -1 when unexecuted)`, `[+8..+16] = old_val (u64)`.
     d3_undo_stores: &'a [(V, u32)],
     d3_undo_base: i32,
+    /// When fast-way-only `GetPropPoly`/`GetPropShape` branch edge threading is
+    /// active for the immediately following fused `StrictEqBits`, slow-path cold
+    /// tasks jump here instead of `done` so side-effecting getters still execute
+    /// the un-bypassed successor block.
+    poly_slow_done: Option<DynamicLabel>,
 }
 
 enum ColdTask {
@@ -258,6 +263,16 @@ enum ColdTask {
         callee_ip: u32,
         name: u32,
         ways_len: u8,
+    },
+    StrictEqBitsBranch {
+        lbl: DynamicLabel,
+        a: V,
+        bits: u64,
+        eq: bool,
+        d: u8,
+        st: Option<i32>,
+        lt: DynamicLabel,
+        lf: DynamicLabel,
     },
     SetPropSlow {
         lbl: DynamicLabel,
@@ -6474,13 +6489,14 @@ impl Em<'_> {
                     PropSlow::Deopt => {}
                     PropSlow::Top { ip, packed } => {
                         let done = self.ops.new_dynamic_label();
+                        let slow_done = self.poly_slow_done.take().unwrap_or(done);
                         dynasm!(self.ops ; => done);
                         if let Some(d3_deopt) = self.d3_deopt {
                             let name = (packed >> 32) as u32;
                             let key_id = self.prop_key_id(name);
                             self.deferred_cold.push(ColdTask::InlineMegaGetPropSlow {
                                 lbl: miss,
-                                done,
+                                done: slow_done,
                                 obj,
                                 d,
                                 stub: d3_deopt,
@@ -6497,7 +6513,7 @@ impl Em<'_> {
                             let s = i.fs.expect("a read has a frame state");
                             self.deferred_cold.push(ColdTask::GetPropSlow {
                                 lbl: miss,
-                                done,
+                                done: slow_done,
                                 obj,
                                 d,
                                 s,
@@ -6516,10 +6532,11 @@ impl Em<'_> {
                     } => {
                         let stub = self.use_stub(fs);
                         let done = self.ops.new_dynamic_label();
+                        let slow_done = self.poly_slow_done.take().unwrap_or(done);
                         dynasm!(self.ops ; => done);
                         self.deferred_cold.push(ColdTask::InlineMegaGetPropSlow {
                             lbl: miss,
-                            done,
+                            done: slow_done,
                             obj,
                             d,
                             stub,
@@ -6663,13 +6680,14 @@ impl Em<'_> {
                     PropSlow::Deopt => {}
                     PropSlow::Top { ip, packed } => {
                         let done = self.ops.new_dynamic_label();
+                        let slow_done = self.poly_slow_done.take().unwrap_or(done);
                         dynasm!(self.ops ; => done);
                         if let Some(d3_deopt) = self.d3_deopt {
                             let name = (packed >> 32) as u32;
                             let key_id = self.prop_key_id(name);
                             self.deferred_cold.push(ColdTask::InlineMegaGetPropSlow {
                                 lbl: miss,
-                                done,
+                                done: slow_done,
                                 obj,
                                 d,
                                 stub: d3_deopt,
@@ -6686,7 +6704,7 @@ impl Em<'_> {
                             let s = i.fs.expect("a read has a frame state");
                             self.deferred_cold.push(ColdTask::GetPropSlow {
                                 lbl: miss,
-                                done,
+                                done: slow_done,
                                 obj,
                                 d,
                                 s,
@@ -6705,10 +6723,11 @@ impl Em<'_> {
                     } => {
                         let stub = self.use_stub(fs);
                         let done = self.ops.new_dynamic_label();
+                        let slow_done = self.poly_slow_done.take().unwrap_or(done);
                         dynasm!(self.ops ; => done);
                         self.deferred_cold.push(ColdTask::InlineMegaGetPropSlow {
                             lbl: miss,
-                            done,
+                            done: slow_done,
                             obj,
                             d,
                             stub,
@@ -7355,6 +7374,7 @@ impl Em<'_> {
                     }
                 }
                 dynasm!(self.ops ; => done);
+                let slow_done = self.poly_slow_done.take().unwrap_or(done);
                 let ways_len = ways.len().min(255) as u8;
                 match slow {
                     PropSlow::Deopt => {}
@@ -7364,7 +7384,7 @@ impl Em<'_> {
                             let key_id = self.prop_key_id(name);
                             self.deferred_cold.push(ColdTask::InlineMegaGetPropSlow {
                                 lbl: miss,
-                                done,
+                                done: slow_done,
                                 obj,
                                 d,
                                 stub: d3_deopt,
@@ -7380,7 +7400,7 @@ impl Em<'_> {
                         } else {
                             self.deferred_cold.push(ColdTask::GetPropSlow {
                                 lbl: miss,
-                                done,
+                                done: slow_done,
                                 obj,
                                 d,
                                 s,
@@ -7400,7 +7420,7 @@ impl Em<'_> {
                         let stub = self.use_stub(fs);
                         self.deferred_cold.push(ColdTask::InlineMegaGetPropSlow {
                             lbl: miss,
-                            done,
+                            done: slow_done,
                             obj,
                             d,
                             stub,
@@ -10270,6 +10290,40 @@ impl Em<'_> {
                 }
                 let s = i.fs.expect("RegExpMethod has a frame state");
                 #[cfg(not(feature = "safe-sandbox"))]
+                if let (R::MatchAll, RegExpExecMode::CountOnly, Some(a0)) = (op, exec_mode, arg0_v) {
+                    self.stress_check(s);
+                    let deopt = self.use_stub(Some(s));
+                    let rt = self.gpr(this_ssa, RDX);
+                    dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
+                    let ra = self.gpr(a0, RDX);
+                    dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    let rc = self.gpr(callee_v, RDX);
+                    dynasm!(self.ops
+                        ; mov r9, Rq(rc)
+                        ; mov r8, [rsp + 8]
+                        ; mov rdx, [rsp + 0]
+                        ; mov rcx, rdi
+                        ; mov rax, QWORD crate::vm::jit_str_matchall_count_reg as *const () as i64
+                        ; call rax
+                        ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                        ; cmp rax, r10
+                        ; je => deopt
+                    );
+                    let (d, st) = self.dst_gpr(v);
+                    if i.rep == Rep::I32 {
+                        dynasm!(self.ops ; mov Rd(d), eax);
+                    } else {
+                        let int_tag = Value::int(0).bits() as i64;
+                        dynasm!(self.ops
+                            ; mov r10, QWORD int_tag
+                            ; or rax, r10
+                            ; mov Rq(d), rax
+                        );
+                    }
+                    self.done_gpr(d, st);
+                    return;
+                }
+                #[cfg(not(feature = "safe-sandbox"))]
                 if let (R::Match, 1, Some(a0), Some(start_v)) = (op, argc, arg0_v, arg1_v) {
                     let slice_req_masks: Option<u64> = match exec_mode {
                         RegExpExecMode::Spans {
@@ -10286,7 +10340,7 @@ impl Em<'_> {
                                 | (u64::from(require_arr_iter) << 49),
                         ),
                         RegExpExecMode::BoolOnly => None,
-                        RegExpExecMode::Normal => unreachable!("slice_from fusion only rewrites Spans/BoolOnly"),
+                        RegExpExecMode::Normal | RegExpExecMode::CountOnly => unreachable!("slice_from fusion only rewrites Spans/BoolOnly"),
                     };
                     self.stress_check(s);
                     let deopt = self.use_stub(Some(s));
@@ -11631,6 +11685,25 @@ impl Em<'_> {
                         ; jnz => eq_lbl
                         ; jmp => ne_lbl
                     );
+                }
+            }
+            ColdTask::StrictEqBitsBranch {
+                lbl,
+                a,
+                bits,
+                eq,
+                d,
+                st,
+                lt,
+                lf,
+            } => {
+                dynasm!(self.ops ; => lbl);
+                self.done_gpr(d, st);
+                self.compare_primitive_const(a, bits);
+                if eq {
+                    dynasm!(self.ops ; je => lt ; jmp => lf);
+                } else {
+                    dynasm!(self.ops ; jne => lt ; jmp => lf);
                 }
             }
             ColdTask::StrictEqIdSlow {
@@ -15435,12 +15508,188 @@ impl Em<'_> {
             } else {
                 None
             };
+            // 23C: fast-way-only edge threading for consecutive identical
+            // `GetPropPoly`/`GetPropShape` + `StrictEqBits` branch tests (e.g.
+            // `node.nodeType === 1` false edge in `querySelectorAll`). When
+            // `gp1` hits a pure own-data fast way, bypass the redundant check
+            // in `mid`; on a `slow` hit (getter/dict/proxy), branch via
+            // `slow_done` to the un-bypassed `(lt, lf)` so getters still fire.
+            let poly_thread: Option<(V, Option<usize>, Option<usize>, DynamicLabel)> =
+                if d3_tail_v.is_none() && super::opt_poly_false_thread_enabled() {
+                    if let (Some(c), &Term::Branch { t, f: fb, .. }) = (fuse, &b.term) {
+                        if let Op::StrictEqBits(eq1, gp1, bits1) = f.insts[c as usize].op {
+                            let is_prev =
+                                b.insts.len() >= 2 && b.insts[b.insts.len() - 2] == gp1;
+                            let slow_key = |slow: &PropSlow| -> u32 {
+                                match *slow {
+                                    PropSlow::Top { packed, .. } => {
+                                        self.prop_key_id((packed >> 32) as u32)
+                                    }
+                                    PropSlow::InlineMega { key_id, .. } => key_id,
+                                    PropSlow::Deopt => 0,
+                                }
+                            };
+                            let gp1_info = if is_prev {
+                                match &f.insts[gp1 as usize].op {
+                                    Op::GetPropPoly { obj, slow, .. }
+                                    | Op::GetPropShape { obj, slow, .. } => {
+                                        let k1 = slow_key(slow);
+                                        (k1 != 0).then_some((*obj, k1))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((o1, k1)) = gp1_info {
+                                let int_hi = Value::int(0).bits() >> 48;
+                                let distinct_bits = |a: u64, b: u64| -> bool {
+                                    if a == b {
+                                        return false;
+                                    }
+                                    let ta = a >> 48;
+                                    let tb = b >> 48;
+                                    let is_id = |tg: u64| {
+                                        tg == int_hi || (0x7FFA..=0x7FFC).contains(&tg)
+                                    };
+                                    is_id(ta) && is_id(tb)
+                                };
+                                let find_bypass = |mid: usize, want_eq: bool| -> Option<usize> {
+                                    if mid == bi || self.has_edge_moves(bi, mid) {
+                                        return None;
+                                    }
+                                    let mb = &f.blocks[mid];
+                                    if mb.insts.len() != 2 {
+                                        return None;
+                                    }
+                                    let gp2 = mb.insts[0];
+                                    let c2 = mb.insts[1];
+                                    let gp2_ok = match &f.insts[gp2 as usize].op {
+                                        Op::GetPropPoly { obj, slow, .. }
+                                        | Op::GetPropShape { obj, slow, .. } => {
+                                            *obj == o1 && slow_key(slow) == k1
+                                        }
+                                        _ => false,
+                                    };
+                                    if !gp2_ok {
+                                        return None;
+                                    }
+                                    let Op::StrictEqBits(eq2, a2, bits2) =
+                                        f.insts[c2 as usize].op
+                                    else {
+                                        return None;
+                                    };
+                                    if a2 != gp2 {
+                                        return None;
+                                    }
+                                    let Term::Branch {
+                                        cond: bc2,
+                                        t: mt,
+                                        f: mf,
+                                    } = mb.term
+                                    else {
+                                        return None;
+                                    };
+                                    if bc2 != c2 {
+                                        return None;
+                                    }
+                                    let known_c2 = if bits1 == bits2 {
+                                        want_eq == eq2
+                                    } else if want_eq && distinct_bits(bits1, bits2) {
+                                        !eq2
+                                    } else {
+                                        return None;
+                                    };
+                                    let bypass = if known_c2 { mt as usize } else { mf as usize };
+                                    if bypass == mid
+                                        || self.has_edge_moves(mid, bypass)
+                                        || f.blocks[bypass]
+                                            .insts
+                                            .iter()
+                                            .any(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                                    {
+                                        return None;
+                                    }
+                                    let is_mid_val = |u: V| u == gp2 || u == c2;
+                                    for (obi, ob) in f.blocks.iter().enumerate() {
+                                        if obi == mid {
+                                            continue;
+                                        }
+                                        for &iv in &ob.insts {
+                                            let mut used = false;
+                                            match &f.insts[iv as usize].op {
+                                                Op::Phi(ins) => {
+                                                    used = ins.iter().any(|&u| is_mid_val(u));
+                                                }
+                                                op => op.for_each_operand(|u| {
+                                                    if is_mid_val(u) {
+                                                        used = true;
+                                                    }
+                                                }),
+                                            }
+                                            if used {
+                                                return None;
+                                            }
+                                            if let Some(sid) = f.insts[iv as usize].fs {
+                                                f.states[sid as usize].for_each_val(|u| {
+                                                    if is_mid_val(u) {
+                                                        used = true;
+                                                    }
+                                                });
+                                                if used {
+                                                    return None;
+                                                }
+                                            }
+                                        }
+                                        match ob.term {
+                                            Term::Branch { cond: u, .. }
+                                            | Term::Switch { val: u, .. }
+                                            | Term::Return(u)
+                                                if is_mid_val(u) =>
+                                            {
+                                                return None;
+                                            }
+                                            _ => {}
+                                        }
+                                        if let Some((_, ref regs)) = ob.entry_state {
+                                            if regs.iter().any(|&(_, u)| is_mid_val(u)) {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                    Some(bypass)
+                                };
+                                let tb = find_bypass(t as usize, eq1);
+                                let fb_bp = find_bypass(fb as usize, !eq1);
+                                if tb.is_some() || fb_bp.is_some() {
+                                    Some((gp1, tb, fb_bp, self.ops.new_dynamic_label()))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             self.d3_in_switch_arm = self.d3_has_switch && bi != 0;
             for &v in &b.insts {
                 if Some(v) != fuse && Some(v) != d3_tail_v {
                     self.d3_cur_commit_tail =
                         self.d3_commit_tail.is_some_and(|ct| ct[v as usize]);
+                    if let Some((gp1, _, _, slow_done)) = poly_thread {
+                        if v == gp1 {
+                            self.poly_slow_done = Some(slow_done);
+                        }
+                    }
                     self.inst(v);
+                    debug_assert!(self.poly_slow_done.is_none());
                     self.d3_cur_commit_tail = false;
                 }
             }
@@ -15628,18 +15877,56 @@ impl Em<'_> {
                         });
                     }
                     &Op::StrictEqBits(eq, a, bits) => {
-                        self.compare_primitive_const(a, bits);
-                        if invert_fallthrough {
-                            if eq {
-                                dynasm!(self.ops ; je => lt);
+                        if let Some((gp1, t_bp, f_bp, slow_done)) = poly_thread {
+                            debug_assert_eq!(gp1, a);
+                            let (d, st) = self.dst_gpr(gp1);
+                            let fast_lt = t_bp.map_or(lt, |idx| block_labels[idx]);
+                            let fast_lf = f_bp.map_or(lf, |idx| block_labels[idx]);
+                            let eff_t = t_bp.unwrap_or(t_idx);
+                            let eff_f = f_bp.unwrap_or(f_idx);
+                            self.compare_primitive_const(a, bits);
+                            if !t_moves && !f_moves && eff_t == bi + 1 && eff_f != bi + 1 {
+                                if eq {
+                                    dynasm!(self.ops ; jne => fast_lf);
+                                } else {
+                                    dynasm!(self.ops ; je => fast_lf);
+                                }
+                            } else if !t_moves && !f_moves && eff_f == bi + 1 && eff_t != bi + 1 {
+                                if eq {
+                                    dynasm!(self.ops ; je => fast_lt);
+                                } else {
+                                    dynasm!(self.ops ; jne => fast_lt);
+                                }
+                            } else if eq {
+                                dynasm!(self.ops ; jne => fast_lf ; jmp => fast_lt);
                             } else {
-                                dynasm!(self.ops ; jne => lt);
+                                dynasm!(self.ops ; je => fast_lf ; jmp => fast_lt);
                             }
-                            inverted_emitted = true;
-                        } else if eq {
-                            dynasm!(self.ops ; jne => lf);
+                            self.deferred_cold.push(ColdTask::StrictEqBitsBranch {
+                                lbl: slow_done,
+                                a,
+                                bits,
+                                eq,
+                                d,
+                                st,
+                                lt,
+                                lf,
+                            });
+                            explicit_both = true;
                         } else {
-                            dynasm!(self.ops ; je => lf);
+                            self.compare_primitive_const(a, bits);
+                            if invert_fallthrough {
+                                if eq {
+                                    dynasm!(self.ops ; je => lt);
+                                } else {
+                                    dynasm!(self.ops ; jne => lt);
+                                }
+                                inverted_emitted = true;
+                            } else if eq {
+                                dynasm!(self.ops ; jne => lf);
+                            } else {
+                                dynasm!(self.ops ; je => lf);
+                            }
                         }
                     }
                     &Op::StrictEqAtom {
@@ -17369,6 +17656,7 @@ pub(crate) fn emit(
         d3_upval_mode: D3UpvalMode::None,
         d3_undo_stores: &[],
         d3_undo_base: 0,
+        poly_slow_done: None,
     };
     em.emit_all_blocks(&block_labels, &uses);
     // ── out-of-line cold paths ──
@@ -17908,6 +18196,7 @@ pub(crate) fn emit(
             d3_upval_mode,
             d3_undo_stores: &d3_undo_stores,
             d3_undo_base,
+            poly_slow_done: None,
         };
         // Parallel move incoming register parameters `(rdx, r8, r9, r10)` into
         // their allocated locations for all live `Op::Param(0..=3)` in block 0.

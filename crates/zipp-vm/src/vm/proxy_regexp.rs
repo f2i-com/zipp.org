@@ -1371,6 +1371,14 @@ env_off_switch! {
     fn matchall_drain_fast_enabled() = "ZIPP_NO_MATCHALL_DRAIN_FAST"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_REGEXP_PRISTINE_LATCH=1`: disable the 1-byte monotonic
+    /// `Vm::regexp_custom_state` latch that skips `proto_of` and `arr_props`
+    /// lookups on regex fast-ok guards while no `RegExp` has a custom
+    /// `[[Prototype]]` or own side-table property (same-binary A/B).
+    fn regexp_pristine_latch_enabled() = "ZIPP_NO_REGEXP_PRISTINE_LATCH"
+}
+
 /// `ZIPP_NO_MATCHALL_BATCH=1` disables the fused matchAll DRAIN (one
 /// host-side scan serving up to [`MATCHALL_BATCH_CAP`] steps): every fused
 /// step goes back to the one-shot B124 slim exec, re-paying the per-step
@@ -1842,7 +1850,7 @@ impl<'p> Vm<'p> {
     /// full observable @@replace protocol.
     #[inline]
     pub(crate) fn regexp_replace_fast_ok(&self, re: u32) -> bool {
-        let has_own = !self.arr_props.is_empty() && self.arr_props.has(re);
+        let has_own = self.regexp_has_own_props(re);
         self.regexp_replace_fast_ok_checked(re, has_own)
     }
 
@@ -1851,7 +1859,14 @@ impl<'p> Vm<'p> {
     /// `arr_props` twice.
     #[inline]
     pub(crate) fn regexp_replace_fast_ok_checked(&self, re: u32, has_own: bool) -> bool {
-        let pbits = if !crate::vm::gc_trace_side_bloom_enabled() || self.proto_of.has_coarse(re) {
+        let pbits = if regexp_pristine_latch_enabled() && (self.regexp_custom_state & 1) == 0 {
+            debug_assert_eq!(
+                self.proto_of.raw_bits(re),
+                0,
+                "missed note_regexp_custom_proto for slot {re}"
+            );
+            0
+        } else if !crate::vm::gc_trace_side_bloom_enabled() || self.proto_of.has_coarse(re) {
             self.proto_of.raw_bits(re)
         } else {
             0
@@ -1955,17 +1970,61 @@ impl<'p> Vm<'p> {
     /// `RegExp.prototype` or on a subclass, so the result depended on the call
     /// shape: `"xay".split(re)` ignored the override that
     /// `String.prototype.split.call("xay", re)` honoured.
+    /// Latch bit 0 of `regexp_custom_state` if `idx` is a `HeapObj::RegExp`.
+    #[inline(always)]
+    pub(crate) fn note_regexp_custom_proto(&mut self, idx: u32) {
+        if matches!(self.heap.get(idx), HeapObj::RegExp(_)) {
+            self.regexp_custom_state |= 1;
+        }
+    }
+
+    /// Latch bit 1 of `regexp_custom_state` if `idx` is a `HeapObj::RegExp`.
+    #[inline(always)]
+    pub(crate) fn note_regexp_own_prop(&mut self, idx: u32) {
+        if matches!(self.heap.get(idx), HeapObj::RegExp(_)) {
+            self.regexp_custom_state |= 2;
+        }
+    }
+
+    /// Exact `proto_of.raw_bits(re)` short-circuited by the monotonic
+    /// `regexp_custom_state` latch (zero false positives, zero `proto_of` touch).
+    #[inline(always)]
+    pub(crate) fn regexp_proto_raw_bits(&self, re: u32) -> u64 {
+        if regexp_pristine_latch_enabled() && (self.regexp_custom_state & 1) == 0 {
+            debug_assert_eq!(
+                self.proto_of.raw_bits(re),
+                0,
+                "missed note_regexp_custom_proto for slot {re}"
+            );
+            return 0;
+        }
+        self.proto_of.raw_bits(re)
+    }
+
+    /// Exact `arr_props.has(re)` short-circuited by the monotonic
+    /// `regexp_custom_state` latch (skips the 2-level paged `arr_props` lookup).
+    #[inline(always)]
+    pub(crate) fn regexp_has_own_props(&self, re: u32) -> bool {
+        if regexp_pristine_latch_enabled() && (self.regexp_custom_state & 2) == 0 {
+            debug_assert!(
+                !self.arr_props.has(re),
+                "missed note_regexp_own_prop for slot {re}"
+            );
+            return false;
+        }
+        !self.arr_props.is_empty() && self.arr_props.has(re)
+    }
+
     #[inline]
     pub(crate) fn regexp_split_fast_ok(&self, re: u32) -> bool {
-        let pbits = self.proto_of.raw_bits(re);
+        let pbits = self.regexp_proto_raw_bits(re);
         if pbits != 0 {
             let p = Value::from_bits(pbits);
             if !p.is_heap() || p.heap_index() != self.regexp_proto {
                 return false;
             }
         }
-        if !self.arr_props.is_empty()
-            && self.arr_props.has(re)
+        if self.regexp_has_own_props(re)
             && self
                 .arr_props
                 .get(&re)
@@ -2078,18 +2137,22 @@ impl<'p> Vm<'p> {
         if !fastok_memo_enabled() {
             return self.regexp_matchall_fast_ok(re);
         }
-        match self.proto_of.get_copied(re) {
-            None => {}
-            Some(p) if p.is_heap() && p.heap_index() == self.regexp_proto => {}
-            _ => return false,
+        let pbits = self.regexp_proto_raw_bits(re);
+        if pbits != 0 {
+            let p = Value::from_bits(pbits);
+            if !p.is_heap() || p.heap_index() != self.regexp_proto {
+                return false;
+            }
         }
-        if self.arr_props.get(&re).is_some_and(|m| {
-            m.pos("flags").is_some()
-                || m.pos("constructor").is_some()
-                || m.pos("exec").is_some()
-                || m.pos("@@matchAll").is_some()
-                || m.pos("@@match").is_some()
-        }) {
+        if self.regexp_has_own_props(re)
+            && self.arr_props.get(&re).is_some_and(|m| {
+                m.pos("flags").is_some()
+                    || m.pos("constructor").is_some()
+                    || m.pos("exec").is_some()
+                    || m.pos("@@matchAll").is_some()
+                    || m.pos("@@match").is_some()
+            })
+        {
             return false;
         }
         if self.regexp_ctor == 0 {
@@ -3026,14 +3089,14 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn regexp_match_proto_ok(&self, re: u32) -> bool {
-        let pbits = self.proto_of.raw_bits(re);
+        let pbits = self.regexp_proto_raw_bits(re);
         if pbits != 0 {
             let p = Value::from_bits(pbits);
             if !p.is_heap() || p.heap_index() != self.regexp_proto {
                 return false;
             }
         }
-        if !self.arr_props.is_empty() && self.arr_props.has(re) {
+        if self.regexp_has_own_props(re) {
             return false;
         }
         match self.heap.get(self.regexp_proto) {
@@ -6350,15 +6413,14 @@ impl<'p> Vm<'p> {
     /// the call, while the generic path this skips is the bulk of it.
     #[inline]
     pub(crate) fn regexp_method_is_intrinsic(&self, re: u32, name: &str, want: u16) -> bool {
-        let pbits = self.proto_of.raw_bits(re);
+        let pbits = self.regexp_proto_raw_bits(re);
         if pbits != 0 {
             let p = Value::from_bits(pbits);
             if !p.is_heap() || p.heap_index() != self.regexp_proto {
                 return false;
             }
         }
-        if !self.arr_props.is_empty()
-            && self.arr_props.has(re)
+        if self.regexp_has_own_props(re)
             && self.arr_props.get(&re).is_some_and(|m| m.pos(name).is_some())
         {
             return false;
@@ -6398,7 +6460,11 @@ impl<'p> Vm<'p> {
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline(always)]
     pub(crate) fn regexp_test_and_exec_intrinsic(&self, re: u32) -> bool {
-        if self.proto_of.raw_bits(re) == 0 && (self.arr_props.is_empty() || !self.arr_props.has(re)) {
+        if (regexp_pristine_latch_enabled() && self.regexp_custom_state == 0)
+            || (self.regexp_proto_raw_bits(re) == 0 && !self.regexp_has_own_props(re))
+        {
+            debug_assert_eq!(self.proto_of.raw_bits(re), 0);
+            debug_assert!(!self.arr_props.has(re));
             if let HeapObj::Object(m) = self.heap.get(self.regexp_proto) {
                 if let Some(c) = self.regexp_proto_fast_slots_warm(m) {
                     let vals = m.vals_slice();
@@ -6417,7 +6483,11 @@ impl<'p> Vm<'p> {
     pub(crate) fn regexp_exec_fast_ok(&self, re: u32) -> bool {
         // The usual instance (no [[Prototype]] override, nothing own) on
         // the warm slot memo is answered here; the rest is `_slow`'s.
-        if self.proto_of.raw_bits(re) == 0 && (self.arr_props.is_empty() || !self.arr_props.has(re)) {
+        if (regexp_pristine_latch_enabled() && self.regexp_custom_state == 0)
+            || (self.regexp_proto_raw_bits(re) == 0 && !self.regexp_has_own_props(re))
+        {
+            debug_assert_eq!(self.proto_of.raw_bits(re), 0);
+            debug_assert!(!self.arr_props.has(re));
             if let HeapObj::Object(m) = self.heap.get(self.regexp_proto) {
                 if let Some(c) = self.regexp_proto_fast_slots_warm(m) {
                     if m.vals_slice()
@@ -6434,7 +6504,7 @@ impl<'p> Vm<'p> {
 
     #[inline(never)]
     fn regexp_exec_fast_ok_slow(&self, re: u32) -> bool {
-        let pbits = self.proto_of.raw_bits(re);
+        let pbits = self.regexp_proto_raw_bits(re);
         if pbits != 0 {
             let p = Value::from_bits(pbits);
             if !p.is_heap() || p.heap_index() != self.regexp_proto {
@@ -7659,6 +7729,152 @@ impl<'p> Vm<'p> {
         }
         self.host_result_roots.truncate(root_base);
         Some(out)
+    }
+
+    /// Zero-allocation match count for fused `[...str.matchAll(re)].length`.
+    /// Verifies `re` is a pristine global non-sticky non-indices `RegExp`,
+    /// `%RegExp.prototype%[@@matchAll]` / `exec` / `@@match` / `flags` /
+    /// `constructor` / `%RegExp%[@@species]` and `%RegExpStringIteratorPrototype%`
+    /// are all unpatched intrinsics (in the main realm), scans flat ASCII `recv`
+    /// without cloning `re` or allocating an iterator / result arrays / captures,
+    /// leaves `re.lastIndex` untouched, and records Annex-B statics once for the
+    /// final match when `count > 0`. Returns `None` with zero observable effects
+    /// on any mismatch so the caller deopts to the full ES protocol.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn regexp_matchall_count_direct(&mut self, re_idx: u32, recv: Value) -> Option<i32> {
+        if !recv.is_heap() {
+            return None;
+        }
+        let s_idx = recv.heap_index();
+        if matches!(self.heap.get(s_idx), HeapObj::Cons { .. }) {
+            self.heap.flatten(s_idx);
+        }
+        let subj_units = match self.heap.get(s_idx) {
+            HeapObj::Str(js) if js.is_ascii() => js.as_bytes().len(),
+            _ => return None,
+        };
+        // Even an empty-width regex produces at most `subj_units + 1` matches.
+        if subj_units >= i32::MAX as usize {
+            return None;
+        }
+        // Reject any own property on `re_idx` (covers own `flags`, `exec`,
+        // `@@match`, `@@matchAll`, `constructor`, flag getters, `lastIndex`
+        // accessor/override in one probe).
+        if self.regexp_has_own_props(re_idx) {
+            return None;
+        }
+        // Verify `%RegExp.prototype%[@@matchAll]` is still intrinsic (not
+        // checked inside `regexp_matchall_fast_ok_cached`, which assumes
+        // `@@matchAll` has already been entered).
+        let sym_matchall_ok = match self.heap.get(self.regexp_proto) {
+            HeapObj::Object(m) => self.regexp_proto_fast_slots_get(m).is_some_and(|c| {
+                m.vals_slice()
+                    .get(c.matchall_slot as usize)
+                    .is_some_and(|v| v.bits() == c.matchall_bits)
+            }),
+            _ => false,
+        };
+        if !sym_matchall_ok {
+            return None;
+        }
+        if !self.regexp_matchall_fast_ok_cached(re_idx) {
+            return None;
+        }
+        if self.native_home(self.regexp_string_iter_proto) != self.regexp_string_iter_proto {
+            return None;
+        }
+        if self.regexp_iter_protocol_memo().is_none() {
+            return None;
+        }
+        let (cb, twin_missing, li_raw) = match self.heap.get(re_idx) {
+            HeapObj::RegExp(re) if re.last_index.is_number() => (
+                re.core.flag_bits,
+                re.core.ascii_twin.get().is_none(),
+                re.last_index,
+            ),
+            _ => return None,
+        };
+        if cb & ITFB_GLOBAL == 0 || cb & (ITFB_STICKY | ITFB_INDICES) != 0 {
+            return None;
+        }
+        let mut li = if li_raw.is_int() {
+            li_raw.as_int().max(0) as usize
+        } else {
+            let d = li_raw.as_f64().trunc();
+            let d = if d.is_nan() { 0.0 } else { d };
+            d.max(0.0).min(((1u64 << 53) - 1) as f64) as usize
+        };
+        if li > subj_units {
+            rxstats::count_step_fused();
+            return Some(0);
+        }
+        if twin_missing && twin_at_create_enabled() {
+            self.ensure_regexp_ascii_twin(re_idx);
+        }
+        const COUNT_CHUNK_CAP: usize = 64;
+        let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::RegexExec);
+        let mut total: usize = 0;
+        let mut last_match: Option<(usize, usize, usize, [Option<std::ops::Range<usize>>; 8])> =
+            None;
+        let mut too_many_caps = false;
+        {
+            let subj: &str = match self.heap.get(s_idx) {
+                HeapObj::Str(js) => js.as_str_wf(),
+                _ => return None,
+            };
+            let re = match self.heap.get(re_idx) {
+                HeapObj::RegExp(re) => match re.ascii_twin.get() {
+                    Some(Some(twin)) => &**twin,
+                    _ => &*re.regex,
+                },
+                _ => return None,
+            };
+            loop {
+                let mut chunk_hits: usize = 0;
+                let mut lmstart = 0usize;
+                let mut lmend = 0usize;
+                let mut ncaps = 0usize;
+                let mut lcaps: [Option<std::ops::Range<usize>>; 8] = [const { None }; 8];
+                let exhausted = re.scan_ascii(subj, li, COUNT_CHUNK_CAP, &mut |r, caps| {
+                    if caps.len() > 8 {
+                        too_many_caps = true;
+                        return;
+                    }
+                    chunk_hits += 1;
+                    lmstart = r.start;
+                    lmend = r.end;
+                    ncaps = caps.len();
+                    for (g, c) in caps.iter().enumerate() {
+                        lcaps[g] = c.clone();
+                    }
+                });
+                if too_many_caps {
+                    return None;
+                }
+                if chunk_hits > 0 {
+                    total += chunk_hits;
+                    last_match = Some((lmstart, lmend, ncaps, lcaps));
+                    li = lmend + usize::from(lmstart == lmend);
+                }
+                if exhausted || chunk_hits == 0 || li > subj_units {
+                    break;
+                }
+            }
+        }
+        rxstats::count_step_fused();
+        if let Some((lmstart, lmend, ncaps, lcaps)) = last_match {
+            let _gc = self.gc_lock_guard();
+            self.regexp_record_statics_caps(
+                recv,
+                s_idx,
+                lmstart,
+                lmend,
+                &lcaps[..ncaps],
+                subj_units,
+                true,
+            );
+        }
+        i32::try_from(total).ok()
     }
 
     /// Pure guard for the source `GetIterator` at the exact scalar outer-loop

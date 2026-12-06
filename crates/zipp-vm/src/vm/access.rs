@@ -2471,6 +2471,7 @@ impl<'p> Vm<'p> {
             {
                 return self.reject_write(key, strict);
             }
+            self.note_regexp_own_prop(idx);
             let added = self
                 .arr_props
                 .entry(idx)
@@ -2509,6 +2510,7 @@ impl<'p> Vm<'p> {
             {
                 return self.reject_write(key, strict);
             }
+            self.note_regexp_own_prop(idx);
             let added = self
                 .arr_props
                 .entry(idx)
@@ -2564,6 +2566,7 @@ impl<'p> Vm<'p> {
                     return self.reject_write(key, strict);
                 }
             }
+            self.note_regexp_own_prop(idx);
             let added = self
                 .arr_props
                 .entry(idx)

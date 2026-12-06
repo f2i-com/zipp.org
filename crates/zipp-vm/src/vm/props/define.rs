@@ -994,6 +994,7 @@ impl<'p> Vm<'p> {
                 }
             }
             3 => {
+                self.note_regexp_own_prop(idx);
                 self.arr_props
                     .entry(idx)
                     .or_insert_with(ObjMap::new_side_table)

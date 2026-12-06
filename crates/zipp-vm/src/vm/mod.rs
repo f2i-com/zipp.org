@@ -4196,6 +4196,15 @@ pub struct Vm<'p> {
     /// `%RegExpStringIteratorPrototype%` — the prototype of the iterator returned
     /// by `RegExp.prototype[Symbol.matchAll]` / `String.prototype.matchAll`.
     regexp_string_iter_proto: u32,
+    /// Monotonic latch for `HeapObj::RegExp` side-table overrides (sits on the
+    /// same cache line as `regexp_proto`):
+    /// - bit 0 (`1`): some `RegExp` received a `proto_of` entry (subclass,
+    ///   cross-realm, or `setPrototypeOf`).
+    /// - bit 1 (`2`): some `RegExp` received an `arr_props` entry (own property,
+    ///   descriptor override, or `preventExtensions`/`seal`/`freeze`).
+    /// When 0 (virtually all JS programs), regex fast-ok guards skip both the
+    /// 1.4 MB `proto_of` lookup and the 2-level paged `arr_props` lookup.
+    regexp_custom_state: u8,
     /// The `%TypedArray%` intrinsic (abstract base ctor) + its prototype, the 11
     /// concrete TypedArray ctors + their prototypes (indexed by `kind`), and the
     /// `ArrayBuffer`/`DataView` ctors + prototypes. 0 until setup.

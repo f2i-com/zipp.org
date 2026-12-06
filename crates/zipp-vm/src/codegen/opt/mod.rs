@@ -569,6 +569,30 @@ pub(crate) fn opt_d3_make_closure_reg_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_MATCHALL_COUNT_FUSE=1`: disable Tier-O fusion of
+    /// `[...str.matchAll(re)].length` into `RegExpExecMode::CountOnly`
+    /// (`jit_str_matchall_count_reg`) (same-binary A/B).
+    fn opt_matchall_count_fuse_on() = "ZIPP_NO_OPT_MATCHALL_COUNT_FUSE"
+}
+
+#[inline]
+pub(crate) fn opt_matchall_count_fuse_enabled() -> bool {
+    opt_matchall_count_fuse_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_POLY_FALSE_THREAD=1`: disable fast-way-only edge threading
+    /// of consecutive identical `GetPropPoly`/`GetPropShape` + `StrictEqBits`
+    /// branch checks in Tier O (same-binary A/B).
+    fn opt_poly_false_thread_on() = "ZIPP_NO_OPT_POLY_FALSE_THREAD"
+}
+
+#[inline]
+pub(crate) fn opt_poly_false_thread_enabled() -> bool {
+    opt_poly_false_thread_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"

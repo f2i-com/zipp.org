@@ -3233,6 +3233,198 @@ fn fold_branch_bool_uses(f: &mut Func) {
     }
 }
 
+/// Fuse `[...str.matchAll(re)].length` (compiled as consecutive `RegExpMethod(MatchAll)`
+/// -> `NewArrayLit([])` -> `ArrayAppend(spread=true)` -> `Length`) into a single
+/// `RegExpMethod { op: MatchAll, exec_mode: CountOnly }` returning the raw match
+/// count directly (`Rep::I32` or `Rep::Tagged`). On any guard failure, the helper
+/// returns `SELF_CALL_DEOPT` with zero observable effects and resumes at `MatchAll`.
+#[cfg(not(feature = "safe-sandbox"))]
+fn fuse_matchall_count(f: &mut Func, is_generic: &impl Fn(u32) -> bool) {
+    use crate::bytecode::RegExpMethod as R;
+    let append_helper = crate::vm::jit_array_append_ic as *const () as usize as u64;
+    let mut rewrites: Vec<(usize, V, V, V, V)> = Vec::new();
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let insts = &blk.insts;
+        if insts.len() < 4 {
+            continue;
+        }
+        let mut pos = 0;
+        while pos + 3 < insts.len() {
+            let v_ma = insts[pos];
+            let v_arr = insts[pos + 1];
+            let v_sp = insts[pos + 2];
+            let v_len = insts[pos + 3];
+            let ma_ok = match f.insts[v_ma as usize].op {
+                Op::RegExpMethod {
+                    op: R::MatchAll,
+                    exec_mode: RegExpExecMode::Normal,
+                    argc: 1,
+                    arg0_v: Some(a0),
+                    callee_v,
+                    this_ssa,
+                    ip,
+                    ..
+                } => {
+                    !is_generic(ip)
+                        && f.insts[v_ma as usize].fs.is_some()
+                        && f.insts[a0 as usize].rep == Rep::Tagged
+                        && f.insts[callee_v as usize].rep == Rep::Tagged
+                        && f.insts[this_ssa as usize].rep == Rep::Tagged
+                }
+                _ => false,
+            };
+            if !ma_ok {
+                pos += 1;
+                continue;
+            }
+            let arr_ok = matches!(
+                &f.insts[v_arr as usize].op,
+                Op::NewArrayLit { vals, .. } if vals.is_empty()
+            );
+            if !arr_ok {
+                pos += 1;
+                continue;
+            }
+            let sp_ok = match f.insts[v_sp as usize].op {
+                Op::CallOut {
+                    helper,
+                    packed,
+                    lane: CallLane::None,
+                    ..
+                } if helper == append_helper && (packed >> 32) == 1 => {
+                    let arr_reg = (packed & 0xFFFF) as u16;
+                    let val_reg = ((packed >> 16) & 0xFFFF) as u16;
+                    arr_reg != val_reg
+                        && f.insts[v_sp as usize].fs.is_some_and(|sid| {
+                            let regs = &f.states[sid as usize].regs;
+                            let a_match = regs.iter().any(|&(r, u)| r == arr_reg && u == v_arr);
+                            let v_match = regs.iter().any(|&(r, u)| r == val_reg && u == v_ma);
+                            a_match && v_match
+                        })
+                }
+                _ => false,
+            };
+            if !sp_ok {
+                pos += 1;
+                continue;
+            }
+            let len_ok = matches!(
+                f.insts[v_len as usize].op,
+                Op::Length { obj, .. } if obj == v_sp
+            ) && matches!(f.insts[v_len as usize].rep, Rep::I32 | Rep::Tagged);
+            if !len_ok {
+                pos += 1;
+                continue;
+            }
+            // Verify none of `v_ma`, `v_arr`, `v_sp` escapes into any instruction,
+            // terminator, entry_state, or FrameState outside `{v_arr, v_sp, v_len}`.
+            let is_dead_tmp = |u: V| u == v_ma || u == v_arr || u == v_sp;
+            let mut escapes = false;
+            'check: for b in &f.blocks {
+                for &iv in &b.insts {
+                    if iv == v_arr || iv == v_sp || iv == v_len {
+                        continue;
+                    }
+                    let inst = &f.insts[iv as usize];
+                    match &inst.op {
+                        Op::Phi(ins) => {
+                            if ins.iter().any(|&u| is_dead_tmp(u)) {
+                                escapes = true;
+                                break 'check;
+                            }
+                        }
+                        op => {
+                            op.for_each_operand(|u| {
+                                if is_dead_tmp(u) {
+                                    escapes = true;
+                                }
+                            });
+                            if escapes {
+                                break 'check;
+                            }
+                        }
+                    }
+                    if let Some(sid) = inst.fs {
+                        f.states[sid as usize].for_each_val(|u| {
+                            if is_dead_tmp(u) {
+                                escapes = true;
+                            }
+                        });
+                        if escapes {
+                            break 'check;
+                        }
+                    }
+                }
+                match b.term {
+                    Term::Branch { cond: u, .. }
+                    | Term::Switch { val: u, .. }
+                    | Term::Return(u)
+                        if is_dead_tmp(u) =>
+                    {
+                        escapes = true;
+                        break 'check;
+                    }
+                    _ => {}
+                }
+                if let Some((_, ref regs)) = b.entry_state {
+                    if regs.iter().any(|&(_, u)| is_dead_tmp(u)) {
+                        escapes = true;
+                        break 'check;
+                    }
+                }
+            }
+            if !escapes {
+                rewrites.push((bi, v_ma, v_arr, v_sp, v_len));
+                pos += 4;
+            } else {
+                pos += 1;
+            }
+        }
+    }
+    if rewrites.is_empty() {
+        return;
+    }
+    let mut repl: FxHashMap<V, V> = FxHashMap::default();
+    for &(bi, v_ma, v_arr, v_sp, v_len) in &rewrites {
+        let len_rep = f.insts[v_len as usize].rep;
+        if let Op::RegExpMethod { exec_mode, .. } = &mut f.insts[v_ma as usize].op {
+            *exec_mode = RegExpExecMode::CountOnly;
+        }
+        f.insts[v_ma as usize].rep = len_rep;
+        f.blocks[bi]
+            .insts
+            .retain(|&iv| iv != v_arr && iv != v_sp && iv != v_len);
+        repl.insert(v_len, v_ma);
+    }
+    let map_v = |u: V| repl.get(&u).copied().unwrap_or(u);
+    for b in &mut f.blocks {
+        for &iv in &b.insts {
+            match &mut f.insts[iv as usize].op {
+                Op::Phi(ins) => {
+                    for u in ins.iter_mut() {
+                        *u = map_v(*u);
+                    }
+                }
+                op => op.map_operands(map_v),
+            }
+        }
+        match &mut b.term {
+            Term::Branch { cond: u, .. }
+            | Term::Switch { val: u, .. }
+            | Term::Return(u) => *u = map_v(*u),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, ref mut regs)) = b.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = map_v(*u);
+            }
+        }
+    }
+    for st in &mut f.states {
+        st.for_each_val_mut(|u| *u = map_v(*u));
+    }
+}
+
 /// Escape-free `RegExp.prototype.exec` & `String.prototype.match` specialization:
 /// - **Level 1 (`BoolOnly`)**: when an `exec`/`match` result is only tested for nullness/truthiness
 ///   and never appears in a `FrameState` or `Phi`, route through the zero-alloc, zero-`write_state`
@@ -3275,6 +3467,10 @@ pub(crate) fn optimize_regexp_exec(
     simplify_phis(f);
     let is_generic = |ip: u32| generic.is_some_and(|g| g.contains(&ip));
     let all_generic = is_generic(super::build::ALL_SITES);
+    #[cfg(not(feature = "safe-sandbox"))]
+    if !all_generic && super::opt_matchall_count_fuse_enabled() {
+        fuse_matchall_count(f, &is_generic);
+    }
 
     let candidates: Vec<V> = f
         .blocks

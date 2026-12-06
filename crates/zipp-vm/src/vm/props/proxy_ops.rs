@@ -569,6 +569,7 @@ impl<'p> Vm<'p> {
                         | HeapObj::BigInt(_)
                         | HeapObj::BigIntBig(_)
                 ) {
+                    self.note_regexp_own_prop(ti);
                     self.arr_props
                         .entry(ti)
                         .or_insert_with(ObjMap::new_side_table)

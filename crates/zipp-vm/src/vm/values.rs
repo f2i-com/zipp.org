@@ -4003,6 +4003,7 @@ impl<'p> Vm<'p> {
             // `proto_of` absent lets `emit_inline_kind_proto_prop` serve
             // `re.test`/`re.exec` reads inline and skips per-RegExp table churn.
             if proto != self.regexp_proto {
+                self.regexp_custom_state |= 1;
                 self.proto_of.insert(idx, Value::heap(proto));
             }
         }

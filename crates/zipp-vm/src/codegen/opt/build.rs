@@ -333,6 +333,11 @@ pub(crate) enum RegExpExecMode {
         allow_named: bool,
         require_arr_iter: bool,
     },
+    /// Escape-free `[...s.matchAll(re)].length` count fusion: returns the raw
+    /// match count (`0..=i32::MAX`) without allocating a cloned `RegExp`,
+    /// `RegExpStringIterator`, result `Array`, match `Array`s, or captures,
+    /// recording Annex-B statics once for the final match if `count > 0`.
+    CountOnly,
 }
 
 /// A method a `CallMethod` makes through one of Tier C's dedicated pure
@@ -7850,7 +7855,7 @@ fn translate(
         } => {
             use crate::bytecode::RegExpMethod as R;
             let s = fs.id(b, defs);
-            let want_a0 = (matches!(op, R::Test | R::Exec | R::Match) && argc == 1)
+            let want_a0 = (matches!(op, R::Test | R::Exec | R::Match | R::MatchAll) && argc == 1)
                 || (op == R::Replace && argc == 2);
             let want_a1 = op == R::Replace && argc == 2;
             defs[dst as usize] = b.push_out(

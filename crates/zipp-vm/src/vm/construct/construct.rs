@@ -258,6 +258,7 @@ impl<'p> Vm<'p> {
             self.newtarget_intrinsic_fallback(nt, intrinsic)?
         };
         self.note_class_instance_reproto(obj.heap_index());
+        self.note_regexp_custom_proto(obj.heap_index());
         self.proto_of.insert(obj.heap_index(), p);
         Ok(())
     }
@@ -375,6 +376,7 @@ impl<'p> Vm<'p> {
         if let Some(p) = over {
             if result.is_heap() {
                 self.heap.clear_leaf(result.heap_index());
+                self.note_regexp_custom_proto(result.heap_index());
                 self.proto_of.insert(result.heap_index(), p);
             }
         }
@@ -1379,6 +1381,7 @@ impl<'p> Vm<'p> {
             // A class instance with its own proto entry no longer matches the
             // class-shape inline caches.
             self.note_class_instance_reproto(obj.heap_index());
+            self.note_regexp_custom_proto(obj.heap_index());
             self.proto_of.insert(obj.heap_index(), p);
         } else if derived && new_target.is_heap() && new_target != orig_cv {
             self.pending_ctor_proto.insert(obj.heap_index(), new_target);
@@ -1770,6 +1773,9 @@ impl<'p> Vm<'p> {
             let tv = self.construct(cval, args)?;
             let cloned = self::copy_builtin_instance!(self.heap.get(tv.heap_index()));
             self.heap.replace(oidx, cloned);
+            if pidx == self.regexp_proto {
+                self.regexp_custom_state |= 3;
+            }
             // Carry any named own props the build recorded (e.g. a RegExp's
             // side-table entries) from the temp object to the instance.
             if let Some(m) = self.arr_props.remove(&tv.heap_index()) {
