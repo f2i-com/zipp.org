@@ -39,6 +39,7 @@ pub(crate) fn optimize(f: &mut Func) {
     let empty_virts = EntryVirts::default();
     licm(f, &empty_virts);
     hoist_d3_targets(f);
+    hoist_strict_eq_identity(f);
     if let Some(entry_virts) = scalarize_local_closures_and_cells(f) {
         licm(f, &entry_virts);
         for blk in &mut f.blocks {
@@ -57,6 +58,9 @@ pub(crate) fn optimize(f: &mut Func) {
     }
     dce_pure(f);
     hoist_commit_tail_guards(f);
+    if super::opt_branch_fuse_const_enabled() {
+        merge_empty_jump_trampolines_and_sink_consts(f);
+    }
 }
 
 #[inline]
@@ -764,6 +768,8 @@ fn dce_pure(f: &mut Func) {
                         | Op::CmpB(..)
                         | Op::StrictEqBits(..)
                         | Op::StrictEqAtom { .. }
+                        | Op::IsIdentityVal(_)
+                        | Op::StrictEqId { .. }
                         | Op::F64Truthy(_)
                         | Op::I32Truthy(_)
                         | Op::TaggedTruthy(_)
@@ -1055,6 +1061,7 @@ struct NatLoop {
 fn is_pure_licm_op(op: &Op, loop_stores_slot: bool) -> bool {
     match op {
         Op::IsAtomOrPrim(_)
+        | Op::IsIdentityVal(_)
         | Op::IsFid { .. }
         | Op::I32ToF64(_)
         | Op::Box(_)
@@ -2490,6 +2497,375 @@ fn hoist_d3_targets(f: &mut Func) {
 
     if any_preheader_created {
         rebuild_rpo(f);
+    }
+}
+
+/// Hoist loop-invariant `Op::IsIdentityVal(inv)` checks into natural-loop
+/// preheaders and rewrite `Op::StrictEqH(eq, a, inv)` (or `StrictEqH(eq, inv, a)`)
+/// into `Op::StrictEqId { eq, a, b: inv, b_id }` so loops like
+/// `while (node !== end)` skip per-iteration `hot_mirror[node]` loads.
+fn hoist_strict_eq_identity(f: &mut Func) {
+    if !super::opt_strict_eq_nonstr_enabled() {
+        return;
+    }
+    let nb = f.blocks.len();
+    if nb <= 1 {
+        return;
+    }
+    let has_strict_eq = f
+        .insts
+        .iter()
+        .any(|inst| matches!(inst.op, Op::StrictEqH(..)));
+    if !has_strict_eq {
+        return;
+    }
+    let idom = compute_idom(f);
+    let mut latches_by_header: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for bi in 0..nb {
+        for s in f.blocks[bi].term.succs() {
+            let h = s as usize;
+            if h != 0 && dominates(h, bi, &idom) {
+                latches_by_header.entry(h).or_default().push(bi);
+            }
+        }
+    }
+    if latches_by_header.is_empty() {
+        return;
+    }
+    struct EqLoop {
+        header: usize,
+        body: Vec<bool>,
+        body_count: usize,
+    }
+    let mut loops: Vec<EqLoop> = Vec::with_capacity(latches_by_header.len());
+    let mut work = Vec::new();
+    for (header, latches) in latches_by_header {
+        let mut body = vec![false; nb];
+        body[header] = true;
+        let mut body_count = 1usize;
+        for &l in &latches {
+            if !body[l] {
+                body[l] = true;
+                body_count += 1;
+                work.push(l);
+            }
+        }
+        while let Some(u) = work.pop() {
+            for &p in &f.blocks[u].preds {
+                let pi = p as usize;
+                if !body[pi] {
+                    body[pi] = true;
+                    body_count += 1;
+                    work.push(pi);
+                }
+            }
+        }
+        loops.push(EqLoop {
+            header,
+            body,
+            body_count,
+        });
+    }
+    loops.sort_unstable_by_key(|l| (std::cmp::Reverse(l.body_count), l.header));
+
+    const MAX_HOISTED_ID_PER_LOOP: usize = 3;
+    let mut any_preheader_created = false;
+    let mut li = 0;
+    while li < loops.len() {
+        let h = loops[li].header;
+        let outside_preds: Vec<B> = f.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&p| !loops[li].body[p as usize])
+            .collect();
+        if outside_preds.is_empty() {
+            li += 1;
+            continue;
+        }
+        let is_inv = |f: &Func, body: &[bool], u: V| -> bool {
+            let inst = &f.insts[u as usize];
+            inst.rep == Rep::Tagged
+                && !matches!(inst.op, Op::ConstTagged(_))
+                && !body[inst.block as usize]
+        };
+        let mut sites: Vec<(V, bool, V, V)> = Vec::new();
+        let mut uniq_invs: Vec<V> = Vec::new();
+        for b in 0..f.blocks.len() {
+            if !loops[li].body[b] {
+                continue;
+            }
+            for &v in &f.blocks[b].insts {
+                let Op::StrictEqH(eq, x, y) = f.insts[v as usize].op else {
+                    continue;
+                };
+                let picked = if is_inv(f, &loops[li].body, y) {
+                    Some((x, y))
+                } else if is_inv(f, &loops[li].body, x) {
+                    Some((y, x))
+                } else {
+                    None
+                };
+                let Some((var_v, inv_v)) = picked else {
+                    continue;
+                };
+                if !uniq_invs.contains(&inv_v) {
+                    if uniq_invs.len() >= MAX_HOISTED_ID_PER_LOOP {
+                        continue;
+                    }
+                    uniq_invs.push(inv_v);
+                }
+                sites.push((v, eq, var_v, inv_v));
+            }
+        }
+        if sites.is_empty() {
+            li += 1;
+            continue;
+        }
+        let pre: usize = if outside_preds.len() == 1
+            && matches!(f.blocks[outside_preds[0] as usize].term, Term::Jump(t) if t == h as B)
+        {
+            outside_preds[0] as usize
+        } else {
+            let pre_id = f.blocks.len();
+            for &op in &outside_preds {
+                redirect_term(&mut f.blocks[op as usize].term, h as B, pre_id as B);
+            }
+            let mut out_indices = Vec::new();
+            let mut in_indices = Vec::new();
+            let mut inside_preds = Vec::new();
+            for (idx, &p) in f.blocks[h].preds.iter().enumerate() {
+                if loops[li].body[p as usize] {
+                    in_indices.push(idx);
+                    inside_preds.push(p);
+                } else {
+                    out_indices.push(idx);
+                }
+            }
+            let mut pre_insts: Vec<V> = Vec::new();
+            let h_insts_snapshot = f.blocks[h].insts.clone();
+            for phi in h_insts_snapshot {
+                let Op::Phi(ins) = f.insts[phi as usize].op.clone() else {
+                    break;
+                };
+                let out_ins: Vec<V> = out_indices.iter().map(|&idx| ins[idx]).collect();
+                let in_ins: Vec<V> = in_indices.iter().map(|&idx| ins[idx]).collect();
+                let pre_val = if out_ins.len() == 1 || out_ins.iter().all(|&x| x == out_ins[0]) {
+                    out_ins[0]
+                } else {
+                    let pv = f.insts.len() as V;
+                    let rep = f.insts[phi as usize].rep;
+                    f.insts.push(Inst {
+                        op: Op::Phi(out_ins),
+                        rep,
+                        fs: None,
+                        block: pre_id as B,
+                    });
+                    pre_insts.push(pv);
+                    pv
+                };
+                let mut new_ins = Vec::with_capacity(1 + in_ins.len());
+                new_ins.push(pre_val);
+                new_ins.extend(in_ins);
+                f.insts[phi as usize].op = Op::Phi(new_ins);
+            }
+            let mut new_h_preds = Vec::with_capacity(1 + inside_preds.len());
+            new_h_preds.push(pre_id as B);
+            new_h_preds.extend(inside_preds);
+            f.blocks[h].preds = new_h_preds;
+            f.blocks.push(Block {
+                insts: pre_insts,
+                term: Term::Jump(h as B),
+                preds: outside_preds,
+                entry_state: None,
+            });
+            any_preheader_created = true;
+            for other in &mut loops[li + 1..] {
+                let inside = other.body[h];
+                other.body.push(inside);
+            }
+            pre_id
+        };
+
+        let mut id_by_inv: FxHashMap<V, V> = FxHashMap::default();
+        for inv_v in uniq_invs {
+            let id_v = f.insts.len() as V;
+            f.insts.push(Inst {
+                op: Op::IsIdentityVal(inv_v),
+                rep: Rep::Bool,
+                fs: None,
+                block: pre as B,
+            });
+            f.blocks[pre].insts.push(id_v);
+            id_by_inv.insert(inv_v, id_v);
+        }
+        for (site_v, eq, var_v, inv_v) in sites {
+            let b_id = id_by_inv[&inv_v];
+            f.insts[site_v as usize].op = Op::StrictEqId {
+                eq,
+                a: var_v,
+                b: inv_v,
+                b_id,
+            };
+        }
+        li += 1;
+    }
+
+    if any_preheader_created {
+        rebuild_rpo(f);
+    }
+}
+
+#[inline]
+fn is_pure_const_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::ConstI32(_) | Op::ConstF64(_) | Op::ConstBool(_) | Op::ConstTagged(_)
+    )
+}
+
+#[inline]
+fn is_fusible_branch_op(op: &Op, has_prop_fuse: bool) -> bool {
+    matches!(
+        op,
+        Op::CmpF(..)
+            | Op::CmpI(..)
+            | Op::CmpB(..)
+            | Op::NotB(..)
+            | Op::I32Truthy(..)
+            | Op::F64Truthy(..)
+            | Op::TaggedTruthy(..)
+            | Op::StrictEqH(..)
+            | Op::StrictEqId { .. }
+            | Op::StrictEqBits(..)
+            | Op::StrictEqAtom { .. }
+            | Op::IsNullish { .. }
+            | Op::TypeOfIs { .. }
+            | Op::IsFid { .. }
+            | Op::IsClassPoly { .. }
+            | Op::AddRun { .. }
+    ) || (has_prop_fuse && matches!(op, Op::HasProp { .. }))
+}
+
+/// 1. Collapse empty single-predecessor `jump succ` trampoline blocks so a
+///    trailing compare/predicate in the predecessor lands directly before
+///    `succ`'s `Term::Branch` (restoring `TypeOfIs`/`HasProp`/`StrictEqBits`
+///    branch fusion across inlined `&&`/`||` chains).
+/// 2. Sink a fusible `Term::Branch` condition (or D3-eligible tail `CallOut`)
+///    past trailing pure `Op::Const*` instructions appended by earlier passes
+///    (e.g. `fold_branch_bool_uses` appending constants to `b0`), before
+///    `alloc::allocate` computes live ranges.
+fn merge_empty_jump_trampolines_and_sink_consts(f: &mut Func) {
+    let mut merged = false;
+    loop {
+        let mut progress = false;
+        let nb = f.blocks.len();
+        for bi in 0..nb {
+            let Term::Jump(succ) = f.blocks[bi].term else {
+                continue;
+            };
+            let si = succ as usize;
+            if si == 0 || si == bi {
+                continue;
+            }
+            if !f.blocks[si].insts.is_empty()
+                || f.blocks[si].entry_state.is_some()
+                || f.blocks[si].preds.len() != 1
+                || f.blocks[si].preds[0] != bi as B
+            {
+                continue;
+            }
+            let succs = f.blocks[si].term.succs();
+            if succs.contains(&succ) {
+                continue;
+            }
+            let new_term = std::mem::replace(&mut f.blocks[si].term, Term::Exit);
+            f.blocks[si].preds.clear();
+            f.blocks[bi].term = new_term;
+            for tgt in succs {
+                for p in &mut f.blocks[tgt as usize].preds {
+                    if *p == succ {
+                        *p = bi as B;
+                    }
+                }
+            }
+            progress = true;
+            merged = true;
+        }
+        if !progress {
+            break;
+        }
+    }
+    if merged {
+        rebuild_rpo(f);
+    }
+
+    let has_prop_fuse = super::opt_has_prop_inline_enabled();
+    for bi in 0..f.blocks.len() {
+        let len = f.blocks[bi].insts.len();
+        if len < 2 {
+            continue;
+        }
+        let mut k = len;
+        while k > 0 && is_pure_const_op(&f.insts[f.blocks[bi].insts[k - 1] as usize].op) {
+            k -= 1;
+        }
+        if k == 0 || k == len {
+            continue;
+        }
+        let prev = f.blocks[bi].insts[k - 1];
+        let should_sink = match f.blocks[bi].term {
+            Term::Branch { cond, .. } => {
+                cond == prev && is_fusible_branch_op(&f.insts[prev as usize].op, has_prop_fuse)
+            }
+            Term::Return(rv) => {
+                rv == prev
+                    && f.insts[prev as usize].rep == Rep::Tagged
+                    && matches!(
+                        f.insts[prev as usize].op,
+                        Op::CallOut {
+                            argc,
+                            lane: CallLane::Plain { .. } | CallLane::Method { intr: None, .. },
+                            ..
+                        } if argc <= 3
+                    )
+            }
+            Term::Jump(tgt) => {
+                let is_call = f.insts[prev as usize].rep == Rep::Tagged
+                    && matches!(
+                        f.insts[prev as usize].op,
+                        Op::CallOut {
+                            argc,
+                            lane: CallLane::Plain { .. } | CallLane::Method { intr: None, .. },
+                            ..
+                        } if argc <= 3
+                    );
+                if !is_call {
+                    false
+                } else {
+                    let tb = &f.blocks[tgt as usize];
+                    tb.insts
+                        .iter()
+                        .all(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
+                        && match tb.term {
+                            Term::Return(rv) if rv == prev => true,
+                            Term::Return(rv) => match f.insts[rv as usize].op {
+                                Op::Phi(ref ins) => tb
+                                    .preds
+                                    .iter()
+                                    .position(|&p| p as usize == bi)
+                                    .is_some_and(|idx| ins.get(idx) == Some(&prev)),
+                                _ => false,
+                            },
+                            _ => false,
+                        }
+                }
+            }
+            _ => false,
+        };
+        if should_sink {
+            f.blocks[bi].insts[k - 1..].rotate_left(1);
+        }
     }
 }
 

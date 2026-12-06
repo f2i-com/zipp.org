@@ -533,6 +533,30 @@ pub(crate) fn opt_call_computed_stub_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_BRANCH_FUSE_CONST=1`: disable merging empty single-pred
+    /// jump trampolines and sinking fusible branch conditions / D3 tail calls
+    /// past trailing `Const*` ops before register allocation (same-binary A/B).
+    fn opt_branch_fuse_const_on() = "ZIPP_NO_OPT_BRANCH_FUSE_CONST"
+}
+
+#[inline]
+pub(crate) fn opt_branch_fuse_const_enabled() -> bool {
+    opt_branch_fuse_const_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_STRICT_EQ_NONSTR=1`: disable hoisting loop-invariant
+    /// `Op::IsIdentityVal` checks for `Op::StrictEqH` into loop preheaders
+    /// (same-binary A/B).
+    fn opt_strict_eq_nonstr_on() = "ZIPP_NO_OPT_STRICT_EQ_NONSTR"
+}
+
+#[inline]
+pub(crate) fn opt_strict_eq_nonstr_enabled() -> bool {
+    opt_strict_eq_nonstr_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_IC=1`: Tier O's slow property reads go straight to their
     /// helper, without Tier C's inline cache probe (`CallLane::Prop`).
     fn opt_ic_on() = "ZIPP_NO_OPT_IC"

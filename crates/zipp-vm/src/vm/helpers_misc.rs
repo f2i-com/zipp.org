@@ -11683,12 +11683,16 @@ fn es5_proto_memo_put_kind(
     };
 }
 
-/// Direct-mapped slot index into `Vm::dict_prop_memo` (4096 slots).
+/// Direct-mapped slot index into `Vm::dict_prop_memo` (1024 compact / 4096 legacy).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline(always)]
 fn dict_prop_memo_slot(idx: u32, key_id: u32) -> usize {
     let h = idx.wrapping_mul(0x9E37_79B1) ^ key_id.wrapping_mul(0xC2B2_AE35);
-    (h >> 20) as usize & (crate::vm::DICT_PROP_MEMO_SLOTS - 1)
+    if crate::vm::mega_memo_compact_enabled() {
+        (h >> 22) as usize & (crate::vm::DICT_PROP_MEMO_SLOTS_COMPACT - 1)
+    } else {
+        (h >> 20) as usize & (crate::vm::DICT_PROP_MEMO_SLOTS - 1)
+    }
 }
 
 /// Probe `Vm::dict_prop_memo` for an own DATA property on dictionary-mode
@@ -11728,7 +11732,12 @@ pub(crate) fn dict_prop_memo_put(
     writable: bool,
 ) {
     if vm.dict_prop_memo.is_empty() {
-        vm.dict_prop_memo = vec![crate::vm::DictPropMemo::EMPTY; crate::vm::DICT_PROP_MEMO_SLOTS];
+        let slots = if crate::vm::mega_memo_compact_enabled() {
+            crate::vm::DICT_PROP_MEMO_SLOTS_COMPACT
+        } else {
+            crate::vm::DICT_PROP_MEMO_SLOTS
+        };
+        vm.dict_prop_memo = vec![crate::vm::DictPropMemo::EMPTY; slots];
         vm.dict_prop_memo_raw = vm.dict_prop_memo.as_ptr() as u64;
     }
     let s = dict_prop_memo_slot(idx, key_id);
@@ -11742,12 +11751,16 @@ pub(crate) fn dict_prop_memo_put(
     };
 }
 
-/// 2-way bucket base index into `Vm::shape_prop_memo` (8192 buckets × 2 ways = 16384 slots).
+/// 2-way bucket base index into `Vm::shape_prop_memo` (2048 compact / 8192 legacy buckets).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline(always)]
 fn shape_prop_memo_bucket(shape: u32, key_id: u32) -> usize {
     let h = shape.wrapping_mul(0x9E37_79B1) ^ key_id.wrapping_mul(0xC2B2_AE35);
-    ((h >> 19) as usize & (crate::vm::SHAPE_PROP_MEMO_BUCKETS - 1)) * 2
+    if crate::vm::mega_memo_compact_enabled() {
+        ((h >> 21) as usize & (crate::vm::SHAPE_PROP_MEMO_BUCKETS_COMPACT - 1)) * 2
+    } else {
+        ((h >> 19) as usize & (crate::vm::SHAPE_PROP_MEMO_BUCKETS - 1)) * 2
+    }
 }
 
 /// Record a canonical megamorphic `(shape, key_id) -> (slot, writable)` entry
@@ -11761,7 +11774,12 @@ fn shape_prop_memo_put(vm: &mut Vm, shape: u32, key_id: u32, slot: u32, writable
         return;
     }
     if vm.shape_prop_memo.is_empty() {
-        vm.shape_prop_memo = vec![crate::vm::ShapePropMemo::EMPTY; crate::vm::SHAPE_PROP_MEMO_SLOTS];
+        let slots = if crate::vm::mega_memo_compact_enabled() {
+            crate::vm::SHAPE_PROP_MEMO_SLOTS_COMPACT
+        } else {
+            crate::vm::SHAPE_PROP_MEMO_SLOTS
+        };
+        vm.shape_prop_memo = vec![crate::vm::ShapePropMemo::EMPTY; slots];
         vm.shape_prop_memo_raw = vm.shape_prop_memo.as_ptr() as u64;
     }
     let entry = crate::vm::ShapePropMemo {

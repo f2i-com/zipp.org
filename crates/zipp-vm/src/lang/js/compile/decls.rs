@@ -175,10 +175,12 @@ impl<'a> FnCompiler<'a> {
                 self.late_val_candidates.insert(n.clone());
                 continue;
             }
-            // A parameter or `var`: a register in the function scope (the
-            // analysis rules out shadowing, and `spills` keeps it a register).
+            // A parameter, `var`, or unique pre-initialized lexical binding
+            // (already a plain register; skip if an earlier TDZ rule or
+            // `ZIPP_NO_ARROW_LEXICAL_UNBOX=1` already boxed it into a cell).
             match self.resolve_existing(n) {
                 Some(Binding::Local(r)) => boxed.push(r),
+                Some(Binding::LocalCell(_)) => {}
                 _ => debug_assert!(false, "late-boxed `{n}` is not a register"),
             }
         }

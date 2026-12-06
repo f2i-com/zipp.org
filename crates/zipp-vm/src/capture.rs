@@ -1265,6 +1265,265 @@ pub fn captured_locals_arrow(
     }
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_PRE_CAPTURE_VAL_UPVAL=1`: disable promoting top-level
+    /// destructured `const` bindings in `copy_box_names` and unique
+    /// pre-initialized lexical `let`/`const` bindings in `late_box_names`
+    /// to direct-value (`Upvals::Vals`) captures (same-binary A/B).
+    fn pre_capture_val_upval_enabled() = "ZIPP_NO_PRE_CAPTURE_VAL_UPVAL"
+}
+
+fn pattern_ident_strs<'a>(pat: &'a Pattern, out: &mut Vec<&'a str>) {
+    match pat {
+        Pattern::Ident(n) => out.push(&**n),
+        Pattern::Array(els) => {
+            for el in els.iter().flatten() {
+                pattern_ident_strs(&el.pat, out);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for pr in props {
+                pattern_ident_strs(&pr.value, out);
+            }
+            if let Some(r) = rest {
+                pattern_ident_strs(r, out);
+            }
+        }
+        Pattern::Assign { left, .. } => pattern_ident_strs(left, out),
+        Pattern::Rest(inner) => pattern_ident_strs(inner, out),
+    }
+}
+
+fn pattern_has_any_captured(pat: &Pattern, captured: &HashSet<String>) -> bool {
+    match pat {
+        Pattern::Ident(n) => captured.contains(&**n),
+        Pattern::Array(els) => els
+            .iter()
+            .flatten()
+            .any(|el| pattern_has_any_captured(&el.pat, captured)),
+        Pattern::Object { props, rest } => {
+            props
+                .iter()
+                .any(|pr| pattern_has_any_captured(&pr.value, captured))
+                || rest
+                    .as_deref()
+                    .is_some_and(|r| pattern_has_any_captured(r, captured))
+        }
+        Pattern::Assign { left, .. } => pattern_has_any_captured(left, captured),
+        Pattern::Rest(inner) => pattern_has_any_captured(inner, captured),
+    }
+}
+
+fn count_own_decls_stmts<'a>(
+    stmts: &'a [Stmt],
+    in_block_slice: bool,
+    counts: &mut rustc_hash::FxHashMap<&'a str, u32>,
+    valid_lex: &mut FxHashSet<&'a str>,
+    tmp: &mut Vec<&'a str>,
+) {
+    for s in stmts {
+        count_own_decls_stmt(s, in_block_slice, counts, valid_lex, tmp);
+    }
+}
+
+fn count_own_decls_stmt<'a>(
+    s: &'a Stmt,
+    in_block_slice: bool,
+    counts: &mut rustc_hash::FxHashMap<&'a str, u32>,
+    valid_lex: &mut FxHashSet<&'a str>,
+    tmp: &mut Vec<&'a str>,
+) {
+    match s {
+        Stmt::VarDecl(d) => {
+            let allow_lex = in_block_slice && matches!(d.kind, VarKind::Let | VarKind::Const);
+            for decl in &d.decls {
+                tmp.clear();
+                pattern_ident_strs(&decl.id, tmp);
+                for &n in tmp.iter() {
+                    *counts.entry(n).or_insert(0) += 1;
+                    if allow_lex {
+                        valid_lex.insert(n);
+                    }
+                }
+            }
+        }
+        Stmt::FnDecl(f) => {
+            if let Some(n) = &f.name {
+                *counts.entry(&**n).or_insert(0) += 1;
+            }
+        }
+        Stmt::ClassDecl(c) => {
+            if let Some(n) = &c.name {
+                *counts.entry(&**n).or_insert(0) += 1;
+            }
+        }
+        Stmt::Block(b) => count_own_decls_stmts(b, true, counts, valid_lex, tmp),
+        Stmt::If { cons, alt, .. } => {
+            count_own_decls_stmt(cons, false, counts, valid_lex, tmp);
+            if let Some(a) = alt {
+                count_own_decls_stmt(a, false, counts, valid_lex, tmp);
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::Labeled { body, .. }
+        | Stmt::With { body, .. } => count_own_decls_stmt(body, false, counts, valid_lex, tmp),
+        Stmt::For { init, body, .. } => {
+            if let Some(ForInit::Var(d)) = init.as_deref() {
+                for decl in &d.decls {
+                    tmp.clear();
+                    pattern_ident_strs(&decl.id, tmp);
+                    for &n in tmp.iter() {
+                        *counts.entry(n).or_insert(0) += 1;
+                    }
+                }
+            }
+            count_own_decls_stmt(body, false, counts, valid_lex, tmp);
+        }
+        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
+            if let ForTarget::Var(d) = left {
+                for decl in &d.decls {
+                    tmp.clear();
+                    pattern_ident_strs(&decl.id, tmp);
+                    for &n in tmp.iter() {
+                        *counts.entry(n).or_insert(0) += 1;
+                    }
+                }
+            }
+            count_own_decls_stmt(body, false, counts, valid_lex, tmp);
+        }
+        Stmt::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            count_own_decls_stmts(block, true, counts, valid_lex, tmp);
+            if let Some(h) = handler {
+                if let Some(p) = &h.param {
+                    tmp.clear();
+                    pattern_ident_strs(p, tmp);
+                    for &n in tmp.iter() {
+                        *counts.entry(n).or_insert(0) += 1;
+                    }
+                }
+                count_own_decls_stmts(&h.body, true, counts, valid_lex, tmp);
+            }
+            if let Some(fin) = finalizer {
+                count_own_decls_stmts(fin, true, counts, valid_lex, tmp);
+            }
+        }
+        Stmt::Switch { cases, .. } => {
+            for c in cases {
+                // Keep bare `switch` case slices non-eligible so cross-case jumps
+                // cannot bypass a lexical declaration; braced `case X: { ... }`
+                // enters `Stmt::Block` with `in_block_slice = true`.
+                count_own_decls_stmts(&c.body, false, counts, valid_lex, tmp);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_late_lex_slice<'a>(
+    stmts: &'a [Stmt],
+    in_block_slice: bool,
+    cands: &FxHashSet<&'a str>,
+    initialized: &mut FxHashSet<&'a str>,
+    bad: &mut FxHashSet<&'a str>,
+    tmp: &mut Vec<&'a str>,
+) {
+    let mut slice_added: Vec<&'a str> = Vec::new();
+    let mut seen_refs = Names::default();
+    for s in stmts {
+        if bad.len() == cands.len() {
+            break;
+        }
+        match s {
+            Stmt::VarDecl(d) if in_block_slice && matches!(d.kind, VarKind::Let | VarKind::Const) => {
+                for decl in &d.decls {
+                    if let Some(init) = &decl.init {
+                        expr_refs(init, &mut seen_refs);
+                    }
+                    pattern_init_refs(&decl.id, &mut seen_refs);
+                    tmp.clear();
+                    pattern_ident_strs(&decl.id, tmp);
+                    for &leaf in tmp.iter() {
+                        if let Some(&cand) = cands.get(leaf) {
+                            if seen_refs.contains(cand) {
+                                bad.insert(cand);
+                            } else if initialized.insert(cand) {
+                                slice_added.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Return(Some(arg @ (Expr::Function(_) | Expr::Arrow(_)))) => {
+                for name in closure_free_names(arg) {
+                    if let Some(&cand) = cands.get(name.as_str()) {
+                        if !initialized.contains(cand) {
+                            bad.insert(cand);
+                        }
+                    }
+                }
+                expr_refs(arg, &mut seen_refs);
+            }
+            _ => {
+                check_late_lex_stmt(s, cands, initialized, bad, tmp);
+                stmt_refs(s, &mut seen_refs, false);
+            }
+        }
+    }
+    for leaf in slice_added {
+        initialized.remove(leaf);
+    }
+}
+
+fn check_late_lex_stmt<'a>(
+    s: &'a Stmt,
+    cands: &FxHashSet<&'a str>,
+    initialized: &mut FxHashSet<&'a str>,
+    bad: &mut FxHashSet<&'a str>,
+    tmp: &mut Vec<&'a str>,
+) {
+    match s {
+        Stmt::Block(b) => check_late_lex_slice(b, true, cands, initialized, bad, tmp),
+        Stmt::If { cons, alt, .. } => {
+            check_late_lex_stmt(cons, cands, initialized, bad, tmp);
+            if let Some(a) = alt {
+                check_late_lex_stmt(a, cands, initialized, bad, tmp);
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::Labeled { body, .. }
+        | Stmt::For { body, .. }
+        | Stmt::ForIn { body, .. }
+        | Stmt::ForOf { body, .. } => check_late_lex_stmt(body, cands, initialized, bad, tmp),
+        Stmt::Try { block, handler, .. } => {
+            check_late_lex_slice(block, true, cands, initialized, bad, tmp);
+            if let Some(h) = handler {
+                check_late_lex_slice(&h.body, true, cands, initialized, bad, tmp);
+            }
+        }
+        Stmt::Switch { cases, .. } => {
+            for c in cases {
+                check_late_lex_slice(&c.body, false, cands, initialized, bad, tmp);
+            }
+        }
+        Stmt::Return(Some(arg @ (Expr::Function(_) | Expr::Arrow(_)))) => {
+            for name in closure_free_names(arg) {
+                if let Some(&cand) = cands.get(name.as_str()) {
+                    if !initialized.contains(cand) {
+                        bad.insert(cand);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The captured bindings that only closures RETURNED directly
 /// (`return function () {…}`, `return () => …`) capture, and so can stay
 /// plain registers until that `return` boxes them. Nothing in the function
@@ -1275,11 +1534,12 @@ pub fn captured_locals_arrow(
 /// boxing them at entry cost every for-of loop two allocations it then threw
 /// away.)
 ///
-/// Only parameters and `var`s qualify. A name a block also declares (lexically,
-/// as a catch parameter or as a function) stays boxed, and so does everything
-/// in a body with a `finally`, a `using` or a `with`, where code runs after the
-/// `return` or names resolve dynamically. The caller leaves out generators,
-/// async functions, and bodies that direct-eval or name `arguments`.
+/// Parameters and `var`s qualify when unshadowed, and (when
+/// `pre_capture_val_upval_enabled()` is on) unique `let`/`const` declarations
+/// inside the function body or a block scope that are strictly initialized
+/// before every direct-return closure capturing them. Everything in a body
+/// with a `finally`, a `using` or a `with` stays boxed. The caller leaves out
+/// generators, async functions, and bodies that direct-eval or name `arguments`.
 pub fn late_box_names(
     params_ast: Option<&Params>,
     body: &[Stmt],
@@ -1310,11 +1570,55 @@ pub fn late_box_names(
     for s in body {
         collect_lexical_stmt(s, &mut lexical);
     }
-    captured
+    let mut out: HashSet<String> = captured
         .iter()
         .filter(|n| !kept.contains(n.as_str()) && !lexical.contains(n.as_str()))
         .cloned()
-        .collect()
+        .collect();
+    if pre_capture_val_upval_enabled()
+        && params_ast.is_some_and(|p| p.simple)
+        && body.len() <= 512
+        && captured
+            .iter()
+            .any(|n| !kept.contains(n.as_str()) && lexical.contains(n.as_str()))
+    {
+        let mut counts: rustc_hash::FxHashMap<&str, u32> = rustc_hash::FxHashMap::default();
+        let mut valid_lex: FxHashSet<&str> = FxHashSet::default();
+        let mut tmp: Vec<&str> = Vec::new();
+        if let Some(pa) = params_ast {
+            for item in &pa.items {
+                tmp.clear();
+                pattern_ident_strs(item, &mut tmp);
+                for &n in &tmp {
+                    *counts.entry(n).or_insert(0) += 1;
+                }
+            }
+        }
+        count_own_decls_stmts(body, true, &mut counts, &mut valid_lex, &mut tmp);
+        let mut cands: FxHashSet<&str> = FxHashSet::default();
+        for n in captured {
+            let ns = n.as_str();
+            if !kept.contains(ns)
+                && lexical.contains(ns)
+                && !matches!(ns, "undefined" | "NaN" | "Infinity")
+                && counts.get(ns).copied() == Some(1)
+                && valid_lex.contains(ns)
+            {
+                cands.insert(ns);
+            }
+        }
+        if !cands.is_empty() {
+            let mut initialized: FxHashSet<&str> = FxHashSet::default();
+            let mut bad: FxHashSet<&str> = FxHashSet::default();
+            check_late_lex_slice(body, true, &cands, &mut initialized, &mut bad, &mut tmp);
+            for ns in cands {
+                if !bad.contains(ns) {
+                    out.insert(ns.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The captured parameters a nested function can capture BY VALUE: never
@@ -1344,9 +1648,11 @@ pub fn copy_box_names(
             targets.push(p.as_str());
         }
     }
-    // Also admit top-level `const x = init;` bindings in `body` that are
-    // captured, never referenced at or before their own declaration (so no
+    // Also admit top-level `const x = init;` (and, when enabled, destructured
+    // `const { a, b } = init;` / `const [a, b] = init;`) bindings in `body` that
+    // are captured, never referenced at or before their own declaration (so no
     // closure can observe them in TDZ), and never written/redeclared/blocked.
+    let pre_cap = pre_capture_val_upval_enabled();
     let mut const_decl_at: rustc_hash::FxHashMap<&str, usize> = rustc_hash::FxHashMap::default();
     let has_const_candidate = body.iter().any(|s| {
         matches!(
@@ -1355,12 +1661,14 @@ pub fn copy_box_names(
                 if d.kind == VarKind::Const
                     && d.decls.iter().any(|decl| {
                         decl.init.is_some()
-                            && matches!(&decl.id, Pattern::Ident(n) if captured.contains(&**n))
+                            && (matches!(&decl.id, Pattern::Ident(n) if captured.contains(&**n))
+                                || (pre_cap && pattern_has_any_captured(&decl.id, captured)))
                     })
         )
     });
     if has_const_candidate {
         let mut seen_refs = Names::default();
+        let mut leaves: Vec<&str> = Vec::new();
         for (idx, s) in body.iter().enumerate() {
             if let Stmt::VarDecl(d) = s {
                 if d.kind == VarKind::Const {
@@ -1380,6 +1688,21 @@ pub fn copy_box_names(
                             }
                         } else {
                             pattern_init_refs(&decl.id, &mut seen_refs);
+                            if pre_cap && decl.init.is_some() {
+                                leaves.clear();
+                                pattern_ident_strs(&decl.id, &mut leaves);
+                                for &ns in &leaves {
+                                    if captured.contains(ns)
+                                        && !targets.contains(&ns)
+                                        && !seen_refs.contains(ns)
+                                        && !matches!(ns, "undefined" | "NaN" | "Infinity")
+                                        && leaves.iter().filter(|&&x| x == ns).count() == 1
+                                    {
+                                        targets.push(ns);
+                                        const_decl_at.insert(ns, idx);
+                                    }
+                                }
+                            }
                         }
                     }
                     continue;
@@ -1399,11 +1722,13 @@ pub fn copy_box_names(
                     if scan.done() {
                         return HashSet::default();
                     }
-                    let own_const = matches!(
-                        &decl.id,
-                        Pattern::Ident(n) if const_decl_at.get(&**n).copied() == Some(idx)
-                    );
-                    if !own_const {
+                    if let Pattern::Ident(n) = &decl.id {
+                        if const_decl_at.get(&**n).copied() != Some(idx) {
+                            scan.mark(n);
+                        }
+                    } else if pre_cap {
+                        scan.pattern_skip_own(&decl.id, &const_decl_at, idx);
+                    } else {
                         scan.pattern(&decl.id);
                     }
                     if let Some(i) = &decl.init {
@@ -1749,6 +2074,52 @@ impl<'t> WriteScan<'t> {
                 self.expr(right);
             }
             Pattern::Rest(p) => self.pattern(p),
+        }
+    }
+
+    /// Like [`Self::pattern`], scanning computed keys and default expressions
+    /// normally while skipping `mark()` on leaves whose own `const` declaration
+    /// is at `idx`.
+    fn pattern_skip_own(
+        &mut self,
+        p: &Pattern,
+        own: &rustc_hash::FxHashMap<&str, usize>,
+        idx: usize,
+    ) {
+        if self.done() {
+            return;
+        }
+        match p {
+            Pattern::Ident(n) => {
+                if own.get(&**n).copied() != Some(idx) {
+                    self.mark(n);
+                }
+            }
+            Pattern::Array(els) => {
+                for el in els.iter().flatten() {
+                    if self.done() {
+                        return;
+                    }
+                    self.pattern_skip_own(&el.pat, own, idx);
+                }
+            }
+            Pattern::Object { props, rest } => {
+                for pr in props {
+                    if self.done() {
+                        return;
+                    }
+                    self.prop_key(&pr.key);
+                    self.pattern_skip_own(&pr.value, own, idx);
+                }
+                if let Some(r) = rest {
+                    self.pattern_skip_own(r, own, idx);
+                }
+            }
+            Pattern::Assign { left, right } => {
+                self.pattern_skip_own(left, own, idx);
+                self.expr(right);
+            }
+            Pattern::Rest(p) => self.pattern_skip_own(p, own, idx),
         }
     }
 

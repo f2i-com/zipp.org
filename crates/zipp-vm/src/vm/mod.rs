@@ -126,6 +126,10 @@ impl Es5ProtoMemo {
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const DICT_PROP_MEMO_SLOTS: usize = 4096;
 
+/// Compact slots of `Vm::dict_prop_memo` (1024 × 32B = 32 KB, L1D-friendly).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const DICT_PROP_MEMO_SLOTS_COMPACT: usize = 1024;
+
 /// Buckets of `Vm::coll_lookup_memo` (2-way set-associative, 2 × 32B = 64B cache
 /// line per bucket) keyed by `(coll_idx, op, key_a, key_b)` and guarded by
 /// `Heap::version_of(coll_idx)`.
@@ -164,6 +168,14 @@ env_off_switch! {
     /// / `<stub:mega_set>` into `jit_get_prop_miss` / `jit_set_prop_miss`
     /// (same-binary A/B).
     fn mega_pass_key_id_enabled() = "ZIPP_NO_MEGA_PASS_KEY_ID"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_MEGA_MEMO_COMPACT=1`: restore the legacy 256 KB `shape_prop_memo`
+    /// (8192 buckets) and 128 KB `dict_prop_memo` (4096 slots) instead of the
+    /// L1D-friendly 64 KB / 32 KB sizes (same-binary A/B).
+    fn mega_memo_compact_enabled() = "ZIPP_NO_MEGA_MEMO_COMPACT"
 }
 
 #[cfg(not(feature = "meter-only"))]
@@ -322,9 +334,17 @@ impl DictPropMemo {
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const SHAPE_PROP_MEMO_BUCKETS: usize = 8192;
 
+/// Compact buckets of `Vm::shape_prop_memo` (2048 × 2 × 16B = 64 KB).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const SHAPE_PROP_MEMO_BUCKETS_COMPACT: usize = 2048;
+
 /// Total slots of `Vm::shape_prop_memo` (`SHAPE_PROP_MEMO_BUCKETS * 2`).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const SHAPE_PROP_MEMO_SLOTS: usize = SHAPE_PROP_MEMO_BUCKETS * 2;
+
+/// Total compact slots of `Vm::shape_prop_memo` (`SHAPE_PROP_MEMO_BUCKETS_COMPACT * 2`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const SHAPE_PROP_MEMO_SLOTS_COMPACT: usize = SHAPE_PROP_MEMO_BUCKETS_COMPACT * 2;
 
 /// Sentinel `ShapePropMemo::slot` for a proved-absent key on a default/null
 /// prototype plain object (`FID_MIRROR_NONE`).

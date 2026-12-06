@@ -13399,6 +13399,9 @@ pub(crate) fn emit_mega_get_prop_stub(
     let slow = ops.new_dynamic_label();
     let fn_absent_on = crate::vm::fn_absent_memo_enabled();
     let pass_key_id = crate::vm::mega_pass_key_id_enabled();
+    let compact_memo = crate::vm::mega_memo_compact_enabled();
+    let shape_shift: i8 = if compact_memo { 21 } else { 19 };
+    let dict_shift: i8 = if compact_memo { 22 } else { 20 };
     dynasm!(ops
         ; => full_lbl
         ; mov rax, rdx
@@ -13409,21 +13412,21 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; jnz => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rax * 8]
-        ; lea r10, [r10 + rax * 8]
+        ; shl rax, 4
+        ; add r10, rax
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
         ; jz => check_fn_dict
         ; mov eax, DWORD [r10]
         ; test eax, eax
         ; jz => dict_body
-        // Megamorphic shaped read: probe 2-way `shape_prop_memo` (8192 × 32B) by `(shape, key_id)`.
+        // Megamorphic shaped read: probe 2-way `shape_prop_memo` (2048 compact / 8192 legacy × 32B) by `(shape, key_id)`.
         // Pack `(key_id << 32) | shape` into `rcx` before the hash multiply to avoid reloading `shape`.
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
         ; shl rcx, 32
         ; or rcx, rax
         ; imul eax, eax, 0x9E37_79B1u32 as i32
         ; xor eax, r11d
-        ; shr eax, 19
+        ; shr eax, shape_shift
         ; shl rax, 5
         ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
@@ -13591,8 +13594,8 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; jnz => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rax * 8]
-        ; lea r10, [r10 + rax * 8]
+        ; shl rax, 4
+        ; add r10, rax
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
         ; jz => check_fn_dict
         ; mov eax, DWORD [r10]
@@ -13610,7 +13613,7 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; or rcx, rax
         ; imul eax, eax, 0x9E37_79B1u32 as i32
         ; xor eax, r11d
-        ; shr eax, 19
+        ; shr eax, shape_shift
         ; shl rax, 5
         ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
@@ -13661,7 +13664,7 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; imul eax, edx, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
         ; xor eax, r11d
-        ; shr eax, 20
+        ; shr eax, dict_shift
         ; shl rax, 5
         ; mov r11, [rdi + JIT_DICT_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
@@ -13691,8 +13694,8 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; => dict_special
         ; mov r11d, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + r11 * 8]
-        ; lea r10, [r10 + r11 * 8]
+        ; shl r11, 4
+        ; add r10, r11
         ; jmp => shape_special_raw
 
         ; => slow_hi
@@ -13754,6 +13757,9 @@ pub(crate) fn emit_mega_set_prop_stub(
     let ret_ok = ops.new_dynamic_label();
     let slow = ops.new_dynamic_label();
     let pass_key_id = crate::vm::mega_pass_key_id_enabled();
+    let compact_memo = crate::vm::mega_memo_compact_enabled();
+    let shape_shift: i8 = if compact_memo { 21 } else { 19 };
+    let dict_shift: i8 = if compact_memo { 22 } else { 20 };
     dynasm!(ops
         ; => full_lbl
         ; mov rax, rdx
@@ -13764,8 +13770,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; jnz => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rax * 8]
-        ; lea r10, [r10 + rax * 8]
+        ; shl rax, 4
+        ; add r10, rax
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
         ; jz => check_fn_dict
         ; mov eax, DWORD [r10]
@@ -13774,7 +13780,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; imul eax, eax, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
         ; xor eax, r11d
-        ; shr eax, 19
+        ; shr eax, shape_shift
         ; shl rax, 5
         ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
@@ -13817,7 +13823,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; imul eax, edx, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
         ; xor eax, r11d
-        ; shr eax, 20
+        ; shr eax, dict_shift
         ; shl rax, 5
         ; mov r11, [rdi + JIT_DICT_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
@@ -13848,7 +13854,7 @@ pub(crate) fn emit_mega_set_prop_stub(
     if crate::vm::mega_set_fn_guard_enabled() {
         // Fresh closures without any `fn_props` side table (`VERSION_FN_PROPS`
         // unset) cannot hit `dict_prop_memo`; jump straight to `slow` before
-        // probing the 128 KB memo table.
+        // probing the memo table.
         dynasm!(ops
             ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
             ; mov eax, edx
@@ -13861,7 +13867,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; imul eax, edx, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
         ; xor eax, r11d
-        ; shr eax, 20
+        ; shr eax, dict_shift
         ; shl rax, 5
         ; mov r11, [rdi + JIT_DICT_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11

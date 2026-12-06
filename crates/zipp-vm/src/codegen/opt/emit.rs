@@ -182,6 +182,14 @@ enum ColdTask {
         dst: Option<(u8, DynamicLabel)>,
         branch: Option<(DynamicLabel, DynamicLabel)>,
     },
+    StrictEqIdSlow {
+        lbl: DynamicLabel,
+        a: V,
+        b: V,
+        eq: bool,
+        dst: Option<(u8, DynamicLabel)>,
+        branch: Option<(DynamicLabel, DynamicLabel)>,
+    },
     HasPropSlow {
         lbl: DynamicLabel,
         key: V,
@@ -8625,6 +8633,79 @@ impl Em<'_> {
                 });
                 self.done_gpr(d, st);
             }
+            Op::IsIdentityVal(a) => {
+                let ra = self.gpr(a, RDX);
+                let (d, st) = self.dst_gpr(v);
+                let yes = self.ops.new_dynamic_label();
+                let no = self.ops.new_dynamic_label();
+                let done = self.ops.new_dynamic_label();
+                // 0x7FFA (Bool), 0x7FFB (Null / canonical small BigInt), 0x7FFC (Undefined),
+                // or 0x7FFD heap object whose HotMirror excludes Str and BigInt.
+                dynasm!(self.ops
+                    ; mov rax, Rq(ra)
+                    ; shr rax, 48
+                    ; lea ecx, [eax - 0x7FFA]
+                    ; cmp ecx, 2
+                    ; jbe => yes
+                    ; cmp eax, 0x7FFD
+                    ; jne => no
+                    ; mov ecx, Rd(ra)
+                    ; mov r10, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                    ; shl rcx, 4
+                    ; add r10, rcx
+                    ; cmp DWORD [r10], 0
+                    ; jne => yes
+                    ; mov eax, DWORD [r10 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+                    ; cmp eax, crate::heap::FID_MIRROR_STR as i32
+                    ; je => no
+                    ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
+                    ; jne => yes
+                    ; cmp QWORD [r10 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
+                    ; setne al
+                    ; movzx eax, al
+                    ; mov Rd(d), eax
+                    ; jmp => done
+                    ; => yes
+                    ; mov Rd(d), 1
+                    ; jmp => done
+                    ; => no
+                    ; xor Rd(d), Rd(d)
+                    ; => done
+                );
+                self.done_gpr(d, st);
+            }
+            Op::StrictEqId { eq, a, b, b_id } => {
+                let rid = self.gpr(b_id, RAX);
+                let ra = self.gpr(a, RDX);
+                let rb = self.gpr(b, R11);
+                let (d, st) = self.dst_gpr(v);
+                let cold = self.ops.new_dynamic_label();
+                let done = self.ops.new_dynamic_label();
+                dynasm!(self.ops
+                    ; test Rd(rid), Rd(rid)
+                    ; jz => cold
+                    ; cmp Rq(ra), Rq(rb)
+                );
+                if eq {
+                    dynasm!(self.ops ; sete al);
+                } else {
+                    dynasm!(self.ops ; setne al);
+                }
+                dynasm!(self.ops
+                    ; movzx eax, al
+                    ; mov Rd(d), eax
+                    ; => done
+                );
+                self.deferred_cold.push(ColdTask::StrictEqIdSlow {
+                    lbl: cold,
+                    a,
+                    b,
+                    eq,
+                    dst: Some((d, done)),
+                    branch: None,
+                });
+                self.done_gpr(d, st);
+            }
             Op::BitNotI(a) => {
                 let ra = self.gpr(a, RDX);
                 let (d, st) = self.dst_gpr(v);
@@ -11450,6 +11531,22 @@ impl Em<'_> {
                         ; jnz => eq_lbl
                         ; jmp => ne_lbl
                     );
+                }
+            }
+            ColdTask::StrictEqIdSlow {
+                lbl,
+                a,
+                b,
+                eq,
+                dst,
+                branch,
+            } => {
+                dynasm!(self.ops ; => lbl);
+                if let Some((d, done)) = dst {
+                    self.emit_strict_eq_h(eq, a, b, Some(d), None);
+                    dynasm!(self.ops ; jmp => done);
+                } else if let Some((lt, lf)) = branch {
+                    self.emit_strict_eq_h(eq, a, b, None, Some((lt, lf)));
                 }
             }
             ColdTask::TaggedTruthy {
@@ -15157,6 +15254,7 @@ impl Em<'_> {
                         | Op::F64Truthy(..)
                         | Op::TaggedTruthy(..)
                         | Op::StrictEqH(..)
+                        | Op::StrictEqId { .. }
                         | Op::StrictEqBits(..)
                         | Op::StrictEqAtom { .. }
                         | Op::IsNullish { .. }
@@ -15397,6 +15495,37 @@ impl Em<'_> {
                     &Op::StrictEqH(eq, x, y) => {
                         self.emit_strict_eq_h(eq, x, y, None, Some((lt, lf)));
                         explicit_both = true;
+                    }
+                    &Op::StrictEqId { eq, a, b, b_id } => {
+                        let rid = self.gpr(b_id, RAX);
+                        let ra = self.gpr(a, RDX);
+                        let rb = self.gpr(b, R11);
+                        let cold = self.ops.new_dynamic_label();
+                        dynasm!(self.ops
+                            ; test Rd(rid), Rd(rid)
+                            ; jz => cold
+                            ; cmp Rq(ra), Rq(rb)
+                        );
+                        if invert_fallthrough {
+                            if eq {
+                                dynasm!(self.ops ; je => lt);
+                            } else {
+                                dynasm!(self.ops ; jne => lt);
+                            }
+                            inverted_emitted = true;
+                        } else if eq {
+                            dynasm!(self.ops ; jne => lf);
+                        } else {
+                            dynasm!(self.ops ; je => lf);
+                        }
+                        self.deferred_cold.push(ColdTask::StrictEqIdSlow {
+                            lbl: cold,
+                            a,
+                            b,
+                            eq,
+                            dst: None,
+                            branch: Some((lt, lf)),
+                        });
                     }
                     &Op::StrictEqBits(eq, a, bits) => {
                         self.compare_primitive_const(a, bits);
@@ -15773,6 +15902,8 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::StrictEqBits(..)
         | Op::IsAtomOrPrim(_)
         | Op::StrictEqAtom { .. }
+        | Op::IsIdentityVal(_)
+        | Op::StrictEqId { .. }
         | Op::CmpT(..)
         | Op::BitNotI(_)
         | Op::ImulI(..)
@@ -16074,6 +16205,8 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::StrictEqBits(..)
             | Op::IsAtomOrPrim(_)
             | Op::StrictEqAtom { .. }
+            | Op::IsIdentityVal(_)
+            | Op::StrictEqId { .. }
             | Op::StrictEqH(..)
             | Op::BitNotI(_)
             | Op::ImulI(..)
@@ -16851,6 +16984,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::RegExpLitProbe { .. }
             | Op::ToNum { .. }
             | Op::StrictEqH(..)
+            | Op::StrictEqId { .. }
             | Op::StrictEqAtom { .. }
             | Op::TaggedTruthy(_)
             | Op::LooseEq { .. }
@@ -17138,9 +17272,11 @@ pub(crate) fn emit(
     };
     em.emit_all_blocks(&block_labels, &uses);
     // ── out-of-line cold paths ──
-    let cold_tasks = std::mem::take(&mut em.deferred_cold);
-    for task in cold_tasks {
-        em.emit_cold_task(task);
+    while !em.deferred_cold.is_empty() {
+        let cold_tasks = std::mem::take(&mut em.deferred_cold);
+        for task in cold_tasks {
+            em.emit_cold_task(task);
+        }
     }
     // ── deopt stubs (emitted only for frame states jumped to by a guard) ──
     let helper = crate::vm::jit_opt_deopt as *const () as i64;
@@ -17717,9 +17853,11 @@ pub(crate) fn emit(
             }
         }
         d3_em.emit_all_blocks(&d3_block_labels, &d3_uses);
-        let d3_cold = std::mem::take(&mut d3_em.deferred_cold);
-        for task in d3_cold {
-            d3_em.emit_cold_task(task);
+        while !d3_em.deferred_cold.is_empty() {
+            let d3_cold = std::mem::take(&mut d3_em.deferred_cold);
+            for task in d3_cold {
+                d3_em.emit_cold_task(task);
+            }
         }
         let d3_jtabs = std::mem::take(&mut d3_em.pending_jtabs);
         for (jtab, slot_labels) in d3_jtabs {

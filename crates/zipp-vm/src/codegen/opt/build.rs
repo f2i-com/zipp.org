@@ -599,6 +599,19 @@ pub(crate) enum Op {
         atom_bits: u64,
         atom_ok: V,
     },
+    /// Pure boolean test: true iff `v` has bit-identity `===` semantics against
+    /// every JS value (`Bool`, `Null`, canonical small `BigInt`, `Undefined`, or
+    /// a non-`Str`/non-`BigInt` heap object identified via `HotMirror`).
+    IsIdentityVal(V),
+    /// `a === b` (or `!==`) using a loop-hoisted `b_id = IsIdentityVal(b)` flag:
+    /// when `b_id != 0`, reduces to a single `cmp a, b`; otherwise falls out of
+    /// line to full `emit_strict_eq_h`.
+    StrictEqId {
+        eq: bool,
+        a: V,
+        b: V,
+        b_id: V,
+    },
     /// A relational compare of two boxed values: Numbers inline, two
     /// strings through `jit_str_relational`; anything else fails.
     CmpT(Cmp, V, V),
@@ -1121,6 +1134,7 @@ impl Op {
                 | Op::MathCall1(..)
                 | Op::MathCall2(..)
                 | Op::StrictEqH(..)
+                | Op::StrictEqId { .. }
                 | Op::NewLane { .. }
                 | Op::NewEmptyColl { .. }
                 | Op::NewClass { .. }
@@ -1409,6 +1423,7 @@ impl Op {
             }
             | Op::StrictEqBits(_, a, _)
             | Op::IsAtomOrPrim(a)
+            | Op::IsIdentityVal(a)
             | Op::IsNullish { a, .. }
             | Op::MathGuard { recv: Some(a), .. }
             | Op::StoreGlobal(_, a)
@@ -1524,6 +1539,7 @@ impl Op {
             | Op::StoreSlotOrSlow { vals: a, obj: b, val: c, .. }
             | Op::InitDataPropDyn { obj: a, key: b, val: c, .. }
             | Op::SetIndex { obj: a, key: b, val: c, .. }
+            | Op::StrictEqId { a, b, b_id: c, .. }
             | Op::CharCodeAt { ptr: a, obj: b, idx: c } => {
                 f(a);
                 f(b);
@@ -1657,6 +1673,7 @@ impl Op {
             }
             | Op::StrictEqBits(_, a, _)
             | Op::IsAtomOrPrim(a)
+            | Op::IsIdentityVal(a)
             | Op::IsNullish { a, .. }
             | Op::MathGuard { recv: Some(a), .. }
             | Op::StoreGlobal(_, a)
@@ -1774,6 +1791,7 @@ impl Op {
             | Op::StoreSlotOrSlow { vals: a, obj: b, val: c, .. }
             | Op::InitDataPropDyn { obj: a, key: b, val: c, .. }
             | Op::SetIndex { obj: a, key: b, val: c, .. }
+            | Op::StrictEqId { a, b, b_id: c, .. }
             | Op::CharCodeAt { ptr: a, obj: b, idx: c } => {
                 *a = f(*a);
                 *b = f(*b);
