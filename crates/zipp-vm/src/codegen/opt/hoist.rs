@@ -7188,3 +7188,770 @@ fn specialize_singleton_array_phi(f: &mut Func) {
         rebuild_rpo(f);
     }
 }
+
+/// Step 27B (`ZIPP_NO_OPT_STACK_LIT_SROA`): scalarize non-escaping local LIFO
+/// stack arrays whose elements are all homogeneous fixed-shape `Op::Literal`s
+/// (`1 <= count <= 4`, non-DICT, no element keys) into flat stride-`count`
+/// interleaved `HeapObj::Array`s (`[f0, f1, f0, f1, ...]`).
+///
+/// The array retains its exact `heap_index` in the register window so GC traces
+/// every stored element without extra root machinery. Any Tier O bail exit
+/// expands live flat arrays back into finalized objects in place via
+/// `jit_opt_materialize_obj_stack` (`Func::virt_obj_stacks`).
+#[cfg(not(feature = "safe-sandbox"))]
+pub(crate) fn scalarize_stack_lits(f: &mut Func) {
+    use super::build::MethodIntr;
+    if !crate::heap::ready_objects_enabled()
+        || !crate::bytecode::plan_borrow_enabled()
+        || crate::heap::array_layout().is_none()
+    {
+        return;
+    }
+    let Some(heap) = f.heap else {
+        return;
+    };
+    if heap.arr_proto_ver == u32::MAX
+        || heap.push_intrinsic_bits == 0
+        || heap.pop_intrinsic_bits == 0
+    {
+        return;
+    }
+    let Some(push_idx) = super::super::emit_misc::arr_proto_fast_index("push") else {
+        return;
+    };
+    let Some(pop_idx) = super::super::emit_misc::arr_proto_fast_index("pop") else {
+        return;
+    };
+    let push_slot_ptr = heap.arr_proto_slot_ptrs[push_idx];
+    let pop_slot_ptr = heap.arr_proto_slot_ptrs[pop_idx];
+    if push_slot_ptr == 0 || pop_slot_ptr == 0 {
+        return;
+    }
+
+    let n_vals = f.insts.len();
+    // Collect exact non-FrameState uses (`v -> Vec<(block, pos, user_v_or_none_for_term)>`)
+    // and FrameState references (`v -> Vec<fs_id>`).
+    let mut op_uses: Vec<Vec<(usize, usize, Option<V>)>> = vec![Vec::new(); n_vals];
+    let mut fs_refs: Vec<Vec<u32>> = vec![Vec::new(); n_vals];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (pos, &v) in b.insts.iter().enumerate() {
+            f.insts[v as usize].op.for_each_operand(|u| {
+                if (u as usize) < n_vals {
+                    op_uses[u as usize].push((bi, pos, Some(v)));
+                }
+            });
+            if let Op::Phi(ref ins) = f.insts[v as usize].op {
+                for &u in ins {
+                    if (u as usize) < n_vals {
+                        op_uses[u as usize].push((bi, pos, Some(v)));
+                    }
+                }
+            }
+        }
+        let tpos = b.insts.len();
+        match b.term {
+            Term::Branch { cond, .. } if (cond as usize) < n_vals => {
+                op_uses[cond as usize].push((bi, tpos, None));
+            }
+            Term::Switch { val, .. } if (val as usize) < n_vals => {
+                op_uses[val as usize].push((bi, tpos, None));
+            }
+            Term::Return(rv) if (rv as usize) < n_vals => {
+                op_uses[rv as usize].push((bi, tpos, None));
+            }
+            _ => {}
+        }
+    }
+    let mut fs_user_count = vec![0u32; f.states.len()];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            if let Some(s) = f.insts[v as usize].fs {
+                fs_user_count[s as usize] += 1;
+            }
+        }
+    }
+    for (sid, st) in f.states.iter().enumerate() {
+        if fs_user_count[sid] == 0 {
+            continue;
+        }
+        st.for_each_val(|u| {
+            if (u as usize) < n_vals {
+                fs_refs[u as usize].push(sid as u32);
+            }
+        });
+    }
+
+    let is_zero_i32 = |insts: &[Inst], v: V| -> bool {
+        matches!(insts.get(v as usize).map(|i| &i.op), Some(Op::ConstI32(0)))
+    };
+
+    let plan_ok = |plan_ptr: u64, count: u16| -> bool {
+        if plan_ptr == 0 || count == 0 || count > 4 {
+            return false;
+        }
+        // SAFETY: `plan_ptr` comes from `FuncProto::static_key_plans`, which outlives `Func`.
+        let plan = unsafe { &*(plan_ptr as usize as *const crate::bytecode::StaticKeyPlan) };
+        plan.runtime_valid() && plan.len() == count as usize && !plan.has_element_key()
+    };
+
+    struct PopSite {
+        v_pop: V,
+        v_sv: V,
+        loads: Vec<V>,
+    }
+    struct PushSite {
+        v_prop: Option<V>,
+        v_lit: V,
+        v_push: V,
+        push_ip: u32,
+        plan_ptr: u64,
+        vals: Vec<V>,
+        callee_reg: u16,
+        arg_reg: u16,
+    }
+    struct Plan {
+        v_arr: V,
+        init_fs: u32,
+        init_lits: Vec<V>,
+        init_flat_vals: Vec<V>,
+        shape: u32,
+        count: u16,
+        plan_ptr: u64,
+        pops: Vec<PopSite>,
+        pushes: Vec<PushSite>,
+    }
+
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut claimed_vals: FxHashSet<V> = FxHashSet::default();
+
+    for b in &f.blocks {
+        for (pos, &v_arr) in b.insts.iter().enumerate() {
+            let init_vals = match f.insts[v_arr as usize].op {
+                Op::NewArrayLit { ref vals, .. } if vals.len() <= 4 => vals.clone(),
+                _ => continue,
+            };
+            let Some(arr_fs) = f.insts[v_arr as usize].fs else {
+                continue;
+            };
+            if op_uses[v_arr as usize].is_empty() {
+                continue;
+            }
+            // Validate initial element literals: contiguous right before `v_arr`.
+            let n_init = init_vals.len();
+            if pos < n_init {
+                continue;
+            }
+            let mut elem_spec: Option<(u32, u16, u64)> = None;
+            let mut init_flat_vals: Vec<V> = Vec::new();
+            let mut init_fs_set: FxHashSet<u32> = FxHashSet::default();
+            init_fs_set.insert(arr_fs);
+            for &v_lit in &init_vals {
+                if let Some(lfs) = f.insts[v_lit as usize].fs {
+                    init_fs_set.insert(lfs);
+                }
+            }
+            let mut init_ok = true;
+            let mut init_fs = arr_fs;
+            for (k, &v_lit) in init_vals.iter().enumerate() {
+                if b.insts[pos - n_init + k] != v_lit || claimed_vals.contains(&v_lit) {
+                    init_ok = false;
+                    break;
+                }
+                let Some(lfs) = f.insts[v_lit as usize].fs else {
+                    init_ok = false;
+                    break;
+                };
+                if k == 0 {
+                    init_fs = lfs;
+                }
+                if op_uses[v_lit as usize].len() != 1
+                    || op_uses[v_lit as usize][0].2 != Some(v_arr)
+                {
+                    init_ok = false;
+                    break;
+                }
+                // `v_lit` may only appear in FrameStates of the discarded init sequence itself.
+                if fs_refs[v_lit as usize]
+                    .iter()
+                    .any(|sid| !init_fs_set.contains(sid) || fs_user_count[*sid as usize] > 1)
+                {
+                    init_ok = false;
+                    break;
+                }
+                match f.insts[v_lit as usize].op {
+                    Op::Literal {
+                        plan_ptr,
+                        shape,
+                        count,
+                        ref vals,
+                        ..
+                    } if shape != crate::shape::DICT
+                        && plan_ok(plan_ptr, count)
+                        && vals.len() == count as usize
+                        && vals.iter().all(|&u| f.insts[u as usize].rep != Rep::Raw) =>
+                    {
+                        match elem_spec {
+                            None => elem_spec = Some((shape, count, plan_ptr)),
+                            Some((sh, cnt, _)) if sh == shape && cnt == count => {}
+                            _ => {
+                                init_ok = false;
+                                break;
+                            }
+                        }
+                        init_flat_vals.extend_from_slice(vals);
+                    }
+                    _ => {
+                        init_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !init_ok || init_flat_vals.len() > 16 {
+                continue;
+            }
+            // Reject duplicate init literals or any init_fs referencing an init_lit.
+            if n_init > 1 {
+                let uniq: FxHashSet<V> = init_vals.iter().copied().collect();
+                if uniq.len() != n_init {
+                    continue;
+                }
+            }
+            if init_vals.iter().any(|vl| fs_refs[*vl as usize].contains(&init_fs)) {
+                continue;
+            }
+            if !f.states[init_fs as usize].virt_cells.is_empty()
+                || !f.states[init_fs as usize].virt_closures.is_empty()
+            {
+                continue;
+            }
+
+            // Classify every non-FrameState use of `v_arr`.
+            let mut pops: Vec<PopSite> = Vec::new();
+            let mut prop_to_push: FxHashMap<V, (usize, usize, u32)> = FxHashMap::default();
+            let mut raw_pushes: Vec<(usize, usize, V)> = Vec::new();
+            let mut all_ok = true;
+
+            for &(ubi, upos, uopt) in &op_uses[v_arr as usize] {
+                let Some(uv) = uopt else {
+                    all_ok = false;
+                    break;
+                };
+                if claimed_vals.contains(&uv) {
+                    all_ok = false;
+                    break;
+                }
+                match f.insts[uv as usize].op {
+                    Op::Length {
+                        obj,
+                        pure_deopt: true,
+                        ..
+                    } if obj == v_arr => {
+                        if !fs_refs[uv as usize].is_empty() {
+                            all_ok = false;
+                            break;
+                        }
+                        for &(_, _, lu_opt) in &op_uses[uv as usize] {
+                            let Some(lu) = lu_opt else {
+                                all_ok = false;
+                                break;
+                            };
+                            let zok = match f.insts[lu as usize].op {
+                                Op::CmpI(Cmp::Gt | Cmp::Eq | Cmp::Ne, a, c)
+                                    if a == uv && is_zero_i32(&f.insts, c) =>
+                                {
+                                    true
+                                }
+                                Op::CmpI(Cmp::Lt | Cmp::Eq | Cmp::Ne, a, c)
+                                    if c == uv && is_zero_i32(&f.insts, a) =>
+                                {
+                                    true
+                                }
+                                Op::I32Truthy(a) if a == uv => true,
+                                _ => false,
+                            };
+                            if !zok {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    Op::CallOut {
+                        argc: 0,
+                        lane:
+                            CallLane::Method {
+                                obj_v,
+                                intr: Some(MethodIntr::Pop),
+                                ..
+                            },
+                        ..
+                    } if obj_v == v_arr => {
+                        let Some(pop_fs) = f.insts[uv as usize].fs else {
+                            all_ok = false;
+                            break;
+                        };
+                        if !f.states[pop_fs as usize].virt_cells.is_empty()
+                            || !f.states[pop_fs as usize].virt_closures.is_empty()
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        // Require unique immediate `ShapeVals` user followed only by `LoadSlot`s.
+                        if op_uses[uv as usize].len() != 1 {
+                            all_ok = false;
+                            break;
+                        }
+                        let (sv_bi, sv_pos, sv_opt) = op_uses[uv as usize][0];
+                        let Some(v_sv) = sv_opt else {
+                            all_ok = false;
+                            break;
+                        };
+                        if sv_bi != ubi || sv_pos != upos + 1 || claimed_vals.contains(&v_sv) {
+                            all_ok = false;
+                            break;
+                        }
+                        let (sv_shape, sv_fs) = match (&f.insts[v_sv as usize].op, f.insts[v_sv as usize].fs) {
+                            (&Op::ShapeVals { obj, shape }, Some(s)) if obj == uv => (shape, s),
+                            _ => {
+                                all_ok = false;
+                                break;
+                            }
+                        };
+                        if let Some((sh, _, _)) = elem_spec {
+                            if sh != sv_shape {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        // `uv` (`v_pop`) may only appear in `v_sv`'s discarded FrameState.
+                        if fs_refs[uv as usize]
+                            .iter()
+                            .any(|&sid| sid != sv_fs || fs_user_count[sid as usize] > 1)
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        if !fs_refs[v_sv as usize].is_empty() || op_uses[v_sv as usize].is_empty() {
+                            all_ok = false;
+                            break;
+                        }
+                        let mut loads: Vec<(usize, V)> = Vec::new();
+                        for &(lbi, lpos, lopt) in &op_uses[v_sv as usize] {
+                            let Some(lv) = lopt else {
+                                all_ok = false;
+                                break;
+                            };
+                            if lbi != ubi || lpos <= sv_pos {
+                                all_ok = false;
+                                break;
+                            }
+                            match f.insts[lv as usize].op {
+                                Op::LoadSlot { vals, slot } if vals == v_sv && slot < 4 => {
+                                    if let Some((_, cnt, _)) = elem_spec {
+                                        if slot >= u32::from(cnt) {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    loads.push((lpos, lv));
+                                }
+                                _ => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !all_ok {
+                            break;
+                        }
+                        loads.sort_unstable_by_key(|&(lp, _)| lp);
+                        let max_lpos = loads.last().expect("non-empty loads").0;
+                        // Require strictly contiguous `LoadSlot`s right after `ShapeVals` so
+                        // the returned raw slice pointer dies before any call/alloc/push/pop.
+                        for p in (sv_pos + 1)..=max_lpos {
+                            let iv = f.blocks[ubi].insts[p];
+                            if !matches!(f.insts[iv as usize].op, Op::LoadSlot { vals, .. } if vals == v_sv)
+                            {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if !all_ok {
+                            break;
+                        }
+                        pops.push(PopSite {
+                            v_pop: uv,
+                            v_sv,
+                            loads: loads.into_iter().map(|(_, lv)| lv).collect(),
+                        });
+                    }
+                    Op::CallOut {
+                        argc: 0,
+                        lane:
+                            CallLane::Prop {
+                                obj_v,
+                                arr_slot_ptr,
+                                ..
+                            },
+                        ..
+                    } if obj_v == v_arr && arr_slot_ptr == push_slot_ptr => {
+                        let Some(pfs) = f.insts[uv as usize].fs else {
+                            all_ok = false;
+                            break;
+                        };
+                        if !f.states[pfs as usize].virt_cells.is_empty()
+                            || !f.states[pfs as usize].virt_closures.is_empty()
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        if op_uses[uv as usize].len() != 1 {
+                            all_ok = false;
+                            break;
+                        }
+                        prop_to_push.insert(uv, (ubi, upos, 0));
+                    }
+                    Op::CallOut {
+                        argc: 1,
+                        lane:
+                            CallLane::Plain {
+                                this_v: Some(tv),
+                                args_v: [Some(_), ..],
+                                ..
+                            },
+                        ..
+                    } if tv == v_arr => {
+                        raw_pushes.push((ubi, upos, uv));
+                    }
+                    Op::CallOut {
+                        argc: 1,
+                        lane:
+                            CallLane::Method {
+                                obj_v,
+                                intr: Some(MethodIntr::Push),
+                                args_v: [Some(_), ..],
+                                ..
+                            },
+                        ..
+                    } if obj_v == v_arr => {
+                        raw_pushes.push((ubi, upos, uv));
+                    }
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !all_ok || pops.is_empty() || raw_pushes.is_empty() {
+                continue;
+            }
+
+            // Validate every push site and verify every `prop_to_push` is matched 1:1.
+            let mut matched_props: FxHashSet<V> = FxHashSet::default();
+            let mut pushes: Vec<PushSite> = Vec::new();
+            for (pbi, ppos, v_push) in raw_pushes {
+                if !op_uses[v_push as usize].is_empty() || !fs_refs[v_push as usize].is_empty() {
+                    all_ok = false;
+                    break;
+                }
+                let Some(push_fs) = f.insts[v_push as usize].fs else {
+                    all_ok = false;
+                    break;
+                };
+                if !f.states[push_fs as usize].virt_cells.is_empty()
+                    || !f.states[push_fs as usize].virt_closures.is_empty()
+                {
+                    all_ok = false;
+                    break;
+                }
+                let (v_prop, push_ip, callee_reg, arg_reg, v_lit) =
+                    match f.insts[v_push as usize].op {
+                        Op::CallOut {
+                            ip,
+                            lane:
+                                CallLane::Plain {
+                                    callee,
+                                    callee_v,
+                                    arg_base,
+                                    args_v: [Some(vl), ..],
+                                    ..
+                                },
+                            ..
+                        } => {
+                            let Some(&(pr_bi, pr_pos, _)) = prop_to_push.get(&callee_v) else {
+                                all_ok = false;
+                                break;
+                            };
+                            if pr_bi != pbi || pr_pos >= ppos || !matched_props.insert(callee_v) {
+                                all_ok = false;
+                                break;
+                            }
+                            (Some(callee_v), ip, callee, arg_base, vl)
+                        }
+                        Op::CallOut {
+                            ip,
+                            lane:
+                                CallLane::Method {
+                                    arg_base,
+                                    args_v: [Some(vl), ..],
+                                    ..
+                                },
+                            ..
+                        } => (None, ip, u16::MAX, arg_base, vl),
+                        _ => {
+                            all_ok = false;
+                            break;
+                        }
+                    };
+                if ppos == 0
+                    || f.blocks[pbi].insts[ppos - 1] != v_lit
+                    || claimed_vals.contains(&v_lit)
+                    || (v_prop.is_none() && f.insts[v_lit as usize].fs.is_none())
+                {
+                    all_ok = false;
+                    break;
+                }
+                if op_uses[v_lit as usize].len() != 1
+                    || op_uses[v_lit as usize][0].2 != Some(v_push)
+                {
+                    all_ok = false;
+                    break;
+                }
+                if fs_refs[v_lit as usize].iter().any(|&sid| sid != push_fs) {
+                    all_ok = false;
+                    break;
+                }
+                // In `push_fs`, `v_lit` may only reside in `arg_reg`.
+                if f.states[push_fs as usize]
+                    .regs
+                    .iter()
+                    .any(|&(r, u)| u == v_lit && r != arg_reg)
+                {
+                    all_ok = false;
+                    break;
+                }
+                match f.insts[v_lit as usize].op {
+                    Op::Literal {
+                        plan_ptr,
+                        shape,
+                        count,
+                        ref vals,
+                        ..
+                    } if shape != crate::shape::DICT
+                        && plan_ok(plan_ptr, count)
+                        && vals.len() == count as usize
+                        && vals.iter().all(|&u| f.insts[u as usize].rep != Rep::Raw) =>
+                    {
+                        match elem_spec {
+                            None => elem_spec = Some((shape, count, plan_ptr)),
+                            Some((sh, cnt, _)) if sh == shape && cnt == count => {}
+                            _ => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        pushes.push(PushSite {
+                            v_prop,
+                            v_lit,
+                            v_push,
+                            push_ip,
+                            plan_ptr,
+                            vals: vals.clone(),
+                            callee_reg,
+                            arg_reg,
+                        });
+                    }
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !all_ok || matched_props.len() != prop_to_push.len() {
+                continue;
+            }
+            let Some((shape, count, plan_ptr)) = elem_spec else {
+                continue;
+            };
+            // Re-check all pops against the finalized `(shape, count)` (needed when `init_vals` was empty).
+            for ps in &pops {
+                if !matches!(f.insts[ps.v_sv as usize].op, Op::ShapeVals { shape: sh, .. } if sh == shape) {
+                    all_ok = false;
+                    break;
+                }
+                for &lv in &ps.loads {
+                    if !matches!(f.insts[lv as usize].op, Op::LoadSlot { slot, .. } if slot < u32::from(count)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+            if !all_ok {
+                continue;
+            }
+            // Reject if any candidate literal/pop/push references another candidate's values.
+            claimed_vals.insert(v_arr);
+            for &vl in &init_vals {
+                claimed_vals.insert(vl);
+            }
+            for ps in &pops {
+                claimed_vals.insert(ps.v_pop);
+                claimed_vals.insert(ps.v_sv);
+            }
+            for pu in &pushes {
+                if let Some(vp) = pu.v_prop {
+                    claimed_vals.insert(vp);
+                }
+                claimed_vals.insert(pu.v_lit);
+                claimed_vals.insert(pu.v_push);
+            }
+            plans.push(Plan {
+                v_arr,
+                init_fs,
+                init_lits: init_vals,
+                init_flat_vals,
+                shape,
+                count,
+                plan_ptr,
+                pops,
+                pushes,
+            });
+        }
+    }
+
+    if plans.is_empty() {
+        return;
+    }
+
+    let mut const_push_v: Option<V> = None;
+    let mut get_const_push = |f: &mut Func| -> V {
+        if let Some(cv) = const_push_v {
+            return cv;
+        }
+        let cv = f.insts.len() as V;
+        f.insts.push(Inst {
+            op: Op::ConstTagged(heap.push_intrinsic_bits),
+            rep: Rep::Tagged,
+            fs: None,
+            block: 0,
+        });
+        f.blocks[0].insts.insert(0, cv);
+        const_push_v = Some(cv);
+        cv
+    };
+
+    let mut dead_insts: FxHashSet<V> = FxHashSet::default();
+    let mut fs_replace: FxHashMap<V, V> = FxHashMap::default();
+    let mut insert_before: FxHashMap<V, V> = FxHashMap::default();
+
+    for plan in plans {
+        let stack_slot = f.virt_obj_stacks.len() as u16;
+        f.virt_obj_stacks.push(super::build::VirtObjStack {
+            plan_ptr: plan.plan_ptr,
+            shape: plan.shape,
+            count: plan.count,
+        });
+        for vl in plan.init_lits {
+            dead_insts.insert(vl);
+        }
+        f.insts[plan.v_arr as usize].op = Op::NewFlatArray {
+            vals: plan.init_flat_vals,
+            stack_slot,
+        };
+        f.insts[plan.v_arr as usize].fs = Some(plan.init_fs);
+
+        for ps in plan.pops {
+            f.insts[ps.v_pop as usize].op = Op::ArrPopFlat {
+                arr: plan.v_arr,
+                count: plan.count as u8,
+                slot_ptr: pop_slot_ptr,
+                want_bits: heap.pop_intrinsic_bits,
+            };
+            f.insts[ps.v_pop as usize].rep = Rep::Raw;
+            for lv in ps.loads {
+                if let Op::LoadSlot { ref mut vals, .. } = f.insts[lv as usize].op {
+                    *vals = ps.v_pop;
+                }
+            }
+            dead_insts.insert(ps.v_sv);
+        }
+
+        for pu in plan.pushes {
+            dead_insts.insert(pu.v_lit);
+            let old_pfs = f.insts[pu.v_push as usize].fs.expect("validated push fs");
+            let new_pfs = if fs_user_count[old_pfs as usize] > 1 {
+                let mut cloned = f.states[old_pfs as usize].clone();
+                cloned.regs.retain(|&(_, u)| u != pu.v_lit);
+                let sid = f.states.len() as u32;
+                f.states.push(cloned);
+                fs_user_count.push(1);
+                sid
+            } else {
+                f.states[old_pfs as usize].regs.retain(|&(_, u)| u != pu.v_lit);
+                old_pfs
+            };
+            if let Some(vp) = pu.v_prop {
+                f.insts[vp as usize].op = Op::GuardArrPush {
+                    slot_ptr: push_slot_ptr,
+                    want_bits: heap.push_intrinsic_bits,
+                };
+                f.insts[vp as usize].rep = Rep::Void;
+                let cv = get_const_push(f);
+                fs_replace.insert(vp, cv);
+            } else {
+                if let Some(lit_fs) = f.insts[pu.v_lit as usize].fs {
+                    let gv = f.insts.len() as V;
+                    let blk = f.insts[pu.v_push as usize].block;
+                    f.insts.push(Inst {
+                        op: Op::GuardArrPush {
+                            slot_ptr: push_slot_ptr,
+                            want_bits: heap.push_intrinsic_bits,
+                        },
+                        rep: Rep::Void,
+                        fs: Some(lit_fs),
+                        block: blk,
+                    });
+                    insert_before.insert(pu.v_push, gv);
+                }
+            }
+            f.insts[pu.v_push as usize].op = Op::ArrPushFlat {
+                arr: plan.v_arr,
+                vals: pu.vals,
+                plan_ptr: pu.plan_ptr,
+                shape: plan.shape,
+                callee_reg: pu.callee_reg,
+                arg_reg: pu.arg_reg,
+                want_bits: heap.push_intrinsic_bits,
+                ip: pu.push_ip,
+            };
+            f.insts[pu.v_push as usize].rep = Rep::Void;
+            f.insts[pu.v_push as usize].fs = Some(new_pfs);
+        }
+    }
+
+    if !fs_replace.is_empty() {
+        for st in &mut f.states {
+            st.for_each_val_mut(|u| {
+                if let Some(&rep_v) = fs_replace.get(u) {
+                    *u = rep_v;
+                }
+            });
+        }
+    }
+
+    for b in &mut f.blocks {
+        let mut next = Vec::with_capacity(b.insts.len());
+        for &v in &b.insts {
+            if dead_insts.contains(&v) {
+                continue;
+            }
+            if let Some(&gv) = insert_before.get(&v) {
+                next.push(gv);
+            }
+            next.push(v);
+        }
+        b.insts = next;
+    }
+}

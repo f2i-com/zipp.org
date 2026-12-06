@@ -434,6 +434,153 @@ pub(crate) extern "win64" fn jit_new_array(
     })
 }
 
+/// Allocate a dense `HeapObj::Array` initialized from `vals_ptr[0..count]` for
+/// `Op::NewFlatArray` (Step 27B scalarized stack-of-literals slow path). Runs
+/// under `gc_lock_guard` so unrooted stack `vals_ptr` entries cannot be swept.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_opt_new_flat_array(
+    vm: *mut core::ffi::c_void,
+    vals_ptr: *const u64,
+    count: u32,
+) -> u64 {
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let n = count as usize;
+    let _gc = vm.gc_lock_guard();
+    let src: &[Value] = if n == 0 {
+        &[]
+    } else {
+        // SAFETY: emitted caller writes `n` valid `Value` bit patterns onto its
+        // stack scratch slot before calling.
+        unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, n) }
+    };
+    if n <= crate::heap::READY_ARRAY_CAP && vm.obj_realm.is_empty() {
+        if let Some(idx) = vm.heap.alloc_array_ready(src) {
+            return Value::heap(idx).bits();
+        }
+    }
+    let mut items = vm.heap.take_arr_buf(n);
+    items.extend_from_slice(src);
+    let idx = vm.heap.alloc_array_settled(items);
+    vm.realm_born(idx, vm.arr_proto);
+    Value::heap(idx).bits()
+}
+
+/// Slow path for `Op::ArrPushFlat`: grows a scalarized flat stack array (or
+/// handles old-generation write barriers / B6 oracle). Returns `0` on success,
+/// `1` if `Array.prototype` gained an indexed property, a secondary realm became
+/// active, or `len + count > i32::MAX` (with zero mutation on decline).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_opt_arr_push_flat(
+    vm: *mut core::ffi::c_void,
+    arr_bits: u64,
+    vals_ptr: *const u64,
+    count: u32,
+) -> u64 {
+    let arr = Value::from_bits(arr_bits);
+    if !arr.is_heap() {
+        return 1;
+    }
+    let arr_idx = arr.heap_index();
+    let n = count as usize;
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if !vm.realm_global_objs.is_empty() || vm.array_proto_has_index {
+        return 1;
+    }
+    let cur_len = match vm.heap.get(arr_idx) {
+        crate::heap::HeapObj::Array(items) => items.len(),
+        _ => return 1,
+    };
+    if cur_len.checked_add(n).is_none_or(|end| end > i32::MAX as usize) {
+        return 1;
+    }
+    let src = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, n) };
+    for &v in src {
+        vm.heap.write_barrier_val(arr_idx, v);
+        if vm.heap.array_push_val(arr_idx, v).is_none() {
+            return 1;
+        }
+    }
+    vm.heap.repair_arr_mirror(arr_idx);
+    vm.heap.array_snapshot_epoch = vm.heap.array_snapshot_epoch.wrapping_add(1);
+    0
+}
+
+/// Cold bail helper for `Op::ArrPushFlat`: materialize a single suppressed
+/// fixed-shape object `Literal` from `vals_ptr[0..count]` under `gc_lock_guard`.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_opt_materialize_literal(
+    vm: *mut core::ffi::c_void,
+    plan_ptr: u64,
+    packed_shape_count: u64,
+    vals_ptr: *const u64,
+) -> u64 {
+    let shape = (packed_shape_count >> 32) as u32;
+    let count = packed_shape_count as u16 as usize;
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let _gc = vm.gc_lock_guard();
+    let plan = unsafe { &*(plan_ptr as usize as *const crate::bytecode::StaticKeyPlan) };
+    debug_assert!(plan.runtime_valid() && plan.len() == count);
+    let vals = unsafe { std::slice::from_raw_parts(vals_ptr as *const Value, count) };
+    let idx = unsafe { vm.heap.alloc_finalized_borrowed(plan, vals, shape) };
+    vm.realm_born(idx, vm.obj_proto);
+    if !vm.heap.thin_alloc() {
+        crate::heap::note_static_key_jit_object();
+    }
+    Value::heap(idx).bits()
+}
+
+/// Cold bail helper for `Func::virt_obj_stacks`: expand a flat stride-`count`
+/// `HeapObj::Array` (`[f0, f1, ...]`) in place into finalized objects
+/// (`[{k0: f0, k1: f1}, ...]`) preserving its exact `heap_index`.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_opt_materialize_obj_stack(
+    vm: *mut core::ffi::c_void,
+    arr_bits: u64,
+    plan_ptr: u64,
+    packed_shape_count: u64,
+) {
+    let arr = Value::from_bits(arr_bits);
+    if !arr.is_heap() {
+        return;
+    }
+    let arr_idx = arr.heap_index();
+    let shape = (packed_shape_count >> 32) as u32;
+    let count = packed_shape_count as u16 as usize;
+    debug_assert!((1..=4).contains(&count));
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    let _gc = vm.gc_lock_guard();
+    let raw_len = match vm.heap.get(arr_idx) {
+        crate::heap::HeapObj::Array(items) => items.len(),
+        _ => return,
+    };
+    debug_assert_eq!(raw_len % count, 0, "flat object stack length not a multiple of stride");
+    let obj_count = raw_len / count;
+    let plan = unsafe { &*(plan_ptr as usize as *const crate::bytecode::StaticKeyPlan) };
+    debug_assert!(plan.runtime_valid() && plan.len() == count);
+    let mut chunk = [Value::UNDEFINED; 4];
+    for k in 0..obj_count {
+        let base = k * count;
+        if let crate::heap::HeapObj::Array(items) = vm.heap.get(arr_idx) {
+            chunk[..count].copy_from_slice(&items[base..base + count]);
+        }
+        let oidx = unsafe { vm.heap.alloc_finalized_borrowed(plan, &chunk[..count], shape) };
+        vm.realm_born(oidx, vm.obj_proto);
+        if !vm.heap.thin_alloc() {
+            crate::heap::note_static_key_jit_object();
+        }
+        let ov = Value::heap(oidx);
+        vm.heap.write_barrier_val(arr_idx, ov);
+        if let crate::heap::HeapObj::Array(items) = vm.heap.get_mut(arr_idx) {
+            items[k] = ov;
+        }
+    }
+    if let crate::heap::HeapObj::Array(items) = vm.heap.get_mut(arr_idx) {
+        items.truncate(obj_count);
+    }
+    vm.heap.repair_arr_mirror(arr_idx);
+    vm.heap.array_snapshot_epoch = vm.heap.array_snapshot_epoch.wrapping_add(1);
+}
+
 /// Exact `String(value)` for a tagged Int.
 ///
 /// The live-value guard precedes every possible effect, so any other value

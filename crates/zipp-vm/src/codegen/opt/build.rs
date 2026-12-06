@@ -971,6 +971,47 @@ pub(crate) enum Op {
     /// `ThisCheck`: inline zero-FFI check when `this_tdz` and `super_this` are
     /// both empty, else `jit_this_check_ic`.
     ThisCheck { src: V, ip: u32 },
+    /// Scalarized non-escaping stack-of-literals array allocation (Step 27B):
+    /// stores flattened stride-`count` field values `[f0, f1, ...]` directly in
+    /// the `HeapObj::Array` and records the array bits in `virt_stack_base[stack_slot]`
+    /// so any bail exit materializes `[{k0: f0, k1: f1}, ...]` in place.
+    #[cfg(not(feature = "safe-sandbox"))]
+    NewFlatArray {
+        vals: Vec<V>,
+        stack_slot: u16,
+    },
+    /// Pure guard proving `%Array.prototype%.push` matches `want_bits` at
+    /// `slot_ptr`, single-realm, and `!array_proto_has_index` (Step 27B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    GuardArrPush {
+        slot_ptr: u64,
+        want_bits: u64,
+    },
+    /// Inline stride-`count` pop from a scalarized flat stack array (Step 27B).
+    /// Returns a `Rep::Raw` pointer to `&elems[new_len]` read immediately by
+    /// adjacent `Op::LoadSlot` instructions before any allocation or call.
+    #[cfg(not(feature = "safe-sandbox"))]
+    ArrPopFlat {
+        arr: V,
+        count: u8,
+        slot_ptr: u64,
+        want_bits: u64,
+    },
+    /// Inline stride-`vals.len()` push onto a scalarized flat stack array
+    /// (Step 27B). Grows via `jit_opt_arr_push_flat` on capacity miss or old-gen
+    /// write barrier; materializes the suppressed literal into `arg_reg` (and
+    /// `want_bits` into `callee_reg` when `!= u16::MAX`) on cold bail.
+    #[cfg(not(feature = "safe-sandbox"))]
+    ArrPushFlat {
+        arr: V,
+        vals: Vec<V>,
+        plan_ptr: u64,
+        shape: u32,
+        callee_reg: u16,
+        arg_reg: u16,
+        want_bits: u64,
+        ip: u32,
+    },
     /// `SuperCtorFetch`: inline `proto_of[home_idx]` / baked `parent_bits` under
     /// `mi_class_epoch`, else `jit_super_ctor_fetch`.
     SuperCtorFetch {
@@ -1131,6 +1172,10 @@ impl Op {
         if matches!(self, Op::AddT(..)) {
             return true;
         }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if matches!(self, Op::NewFlatArray { .. }) {
+            return true;
+        }
         matches!(
             self,
             Op::CallOut { .. }
@@ -1201,6 +1246,10 @@ impl Op {
     /// mutating ops stay soundly tracked even when their hot paths preserve
     /// volatile registers.
     pub(crate) fn may_reshape(&self) -> bool {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if matches!(self, Op::NewFlatArray { .. }) {
+            return true;
+        }
         matches!(
             self,
             Op::CallOut { .. }
@@ -1355,6 +1404,23 @@ impl Op {
             | Op::UpvalGet(_)
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { ref vals, .. } | Op::NewArrayLit { ref vals, .. } => {
+                for &u in vals {
+                    f(u);
+                }
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::NewFlatArray { ref vals, .. } => {
+                for &u in vals {
+                    f(u);
+                }
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::GuardArrPush { .. } => {}
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::ArrPopFlat { arr, .. } => f(arr),
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::ArrPushFlat { arr, ref vals, .. } => {
+                f(arr);
                 for &u in vals {
                     f(u);
                 }
@@ -1600,6 +1666,23 @@ impl Op {
             | Op::UpvalGet(_)
             | Op::MathGuard { recv: None, .. } => {}
             Op::Literal { vals, .. } | Op::NewArrayLit { vals, .. } => {
+                for u in vals.iter_mut() {
+                    *u = f(*u);
+                }
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::NewFlatArray { vals, .. } => {
+                for u in vals.iter_mut() {
+                    *u = f(*u);
+                }
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::GuardArrPush { .. } => {}
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::ArrPopFlat { arr, .. } => *arr = f(*arr),
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::ArrPushFlat { arr, vals, .. } => {
+                *arr = f(*arr);
                 for u in vals.iter_mut() {
                     *u = f(*u);
                 }
@@ -1968,6 +2051,16 @@ fn is_i32_spec_off(generic: Option<&rustc_hash::FxHashSet<u32>>, ip: u32) -> boo
     generic.is_some_and(|g| g.contains(&ip) || g.contains(&(ip | SPEC_I32_BIT)) || g.contains(&ALL_SITES))
 }
 
+/// Metadata for a scalarized non-escaping LIFO array of homogeneous fixed-shape
+/// `Op::Literal`s (`Step 27B`, `Func::virt_obj_stacks`).
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy)]
+pub(crate) struct VirtObjStack {
+    pub(crate) plan_ptr: u64,
+    pub(crate) shape: u32,
+    pub(crate) count: u16,
+}
+
 pub(crate) struct Func {
     pub(crate) func_id: u32,
     pub(crate) insts: Vec<Inst>,
@@ -2041,6 +2134,9 @@ pub(crate) struct Func {
     pub(crate) span_vals: rustc_hash::FxHashSet<V>,
     /// Inline shape/class IC plans indexed by `Op::HasProp::plan`.
     pub(crate) has_prop_plans: Vec<super::HasPropPlan>,
+    /// Scalarized non-escaping stack-of-literals descriptors (Step 27B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) virt_obj_stacks: Vec<VirtObjStack>,
 }
 
 impl Func {
@@ -5340,6 +5436,8 @@ fn build_with(
         iter_spans: FxHashMap::default(),
         span_vals: rustc_hash::FxHashSet::default(),
         has_prop_plans: b.has_prop_plans,
+        #[cfg(not(feature = "safe-sandbox"))]
+        virt_obj_stacks: Vec::new(),
     })
 }
 

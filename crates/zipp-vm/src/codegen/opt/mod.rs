@@ -359,6 +359,14 @@ env_off_switch! {
     fn opt_enabled() = "ZIPP_NO_OPT"
 }
 
+#[cfg(not(feature = "safe-sandbox"))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_STACK_LIT_SROA=1`: disable Tier O scalarization of
+    /// non-escaping local LIFO arrays of homogeneous fixed-shape object
+    /// literals into flat stride-`K` dense arrays (Step 27B).
+    fn opt_stack_lit_sroa_enabled() = "ZIPP_NO_OPT_STACK_LIT_SROA"
+}
+
 env_off_switch! {
     /// `ZIPP_NO_OPT_LOCAL_CLOSURE_SROA=1`: disable static local-closure call
     /// resolution, direct local-closure upvalue lowering, non-escaping
@@ -927,6 +935,10 @@ pub(crate) fn compile(
     #[cfg(not(feature = "safe-sandbox"))]
     if opt_match_count_fuse_enabled() {
         hoist::fuse_match_count(&mut func, env.generic);
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    if opt_stack_lit_sroa_enabled() {
+        hoist::scalarize_stack_lits(&mut func);
     }
     if show_ir {
         print_ir(&func, "optimised");

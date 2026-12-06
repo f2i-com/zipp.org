@@ -65,6 +65,16 @@ struct Em<'a> {
     stubs: Vec<DynamicLabel>,
     stub_used: Vec<bool>,
     epilogue: DynamicLabel,
+    /// Shared bail/deopt/throw exit label (`== epilogue` when
+    /// `f.virt_obj_stacks.is_empty()`), materializing live scalarized flat
+    /// stack-of-literals arrays before falling into `epilogue`.
+    bail_epilogue: DynamicLabel,
+    /// Stack frame offset of `[u64; virt_obj_stacks.len()]` live array bits.
+    #[cfg(not(feature = "safe-sandbox"))]
+    virt_stack_base: i32,
+    /// Stack frame offset of 128-byte scratch staging buffer for flat stack helpers.
+    #[cfg(not(feature = "safe-sandbox"))]
+    flat_scratch_off: i32,
     /// Per-bytecode-ip lazy exit stub (innermost lazy bracket enclosing `ip`),
     /// empty when `f.lazy_plan.tries.is_empty()`.
     lazy_at: Vec<Option<DynamicLabel>>,
@@ -334,6 +344,27 @@ enum ColdTask {
         helper: u64,
         a: u64,
         b: u64,
+        ip: u32,
+    },
+    #[cfg(not(feature = "safe-sandbox"))]
+    NewFlatArraySlow {
+        lbl: DynamicLabel,
+        join: DynamicLabel,
+        vals: Vec<V>,
+    },
+    #[cfg(not(feature = "safe-sandbox"))]
+    ArrPushFlatSlow {
+        lbl: DynamicLabel,
+        lit_bail: DynamicLabel,
+        join: DynamicLabel,
+        s: u32,
+        arr: V,
+        vals: Vec<V>,
+        plan_ptr: u64,
+        shape: u32,
+        callee_reg: u16,
+        arg_reg: u16,
+        want_bits: u64,
         ip: u32,
     },
     NewObjectSlow {
@@ -1725,7 +1756,7 @@ impl Em<'_> {
     /// Out at the ip in eax that a `finally` routing named, counted
     /// (`vm::jit_opt_route_exit`): the frame state is in the window.
     fn route_exit(&mut self) {
-        let epilogue = self.epilogue;
+        let epilogue = self.bail_epilogue;
         let off = self.bail_off;
         dynasm!(self.ops
             ; mov [rsp + 40], rax
@@ -1750,7 +1781,7 @@ impl Em<'_> {
             .get(ip as usize)
             .copied()
             .flatten()
-            .unwrap_or(self.epilogue)
+            .unwrap_or(self.bail_epilogue)
     }
 
     /// A deopt at frame state `s` already written into the window: counted
@@ -5269,6 +5300,319 @@ impl Em<'_> {
                 let (d, st) = self.dst_gpr(v);
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::NewFlatArray { vals, stack_slot } => {
+                debug_assert!(self.d3_deopt.is_none(), "NewFlatArray is never emitted in D3");
+                let s = i.fs.expect("NewFlatArray has a frame state");
+                self.stress_check(s);
+                let n = vals.len();
+                let slot_off = self.virt_stack_base + 8 * i32::from(stack_slot);
+                if n <= crate::heap::READY_ARRAY_CAP {
+                    if let Some(al) = crate::heap::array_layout() {
+                        use crate::vm::host_api::{
+                            JIT_ARR_MIRROR_RAW_OFFSET, JIT_OBJS_RAW_OFFSET,
+                            JIT_READY_ARRAYS_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+                        };
+                        let miss = self.ops.new_dynamic_label();
+                        let join = self.ops.new_dynamic_label();
+                        let ready_mask = (crate::heap::JIT_SLOW_GC_STRESS
+                            | crate::heap::JIT_SLOW_OBJ_REALM) as i8;
+                        dynasm!(self.ops
+                            ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], ready_mask
+                            ; jnz => miss
+                            ; mov rax, [rdi + JIT_READY_ARRAYS_OFFSET as i32]
+                            ; cmp rax, [rdi + JIT_READY_ARRAYS_OFFSET as i32 + 8]
+                            ; je => miss
+                            ; lea rcx, [rax + 4]
+                            ; mov [rdi + JIT_READY_ARRAYS_OFFSET as i32], rcx
+                            ; mov ecx, DWORD [rax]
+                        );
+                        if n > 0 {
+                            dynasm!(self.ops
+                                ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+                                ; mov r11, rcx
+                                ; shl r11, 4
+                                ; mov rdx, [r10 + r11]
+                                ; mov QWORD [r10 + r11 + 8], n as i32
+                            );
+                            let any_f64 = vals.iter().any(|&u| self.rep(u) == Rep::F64);
+                            if any_f64 {
+                                dynasm!(self.ops ; mov DWORD [rsp + 0], ecx);
+                            }
+                            for (k, &u) in vals.iter().enumerate() {
+                                if self.rep(u) == Rep::F64 {
+                                    let xu = self.xmm(u, X1);
+                                    self.box_f64(xu, R10);
+                                } else {
+                                    self.emit_d3_load_arg_non_f64(Some(u), R10);
+                                }
+                                dynasm!(self.ops ; mov [rdx + (k as i32) * 8], r10);
+                            }
+                            if any_f64 {
+                                dynasm!(self.ops ; mov ecx, DWORD [rsp + 0]);
+                            }
+                            dynasm!(self.ops
+                                ; mov rdx, rcx
+                                ; shl rdx, 6
+                                ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                                ; mov QWORD [rdx + al.len_off], n as i32
+                            );
+                        }
+                        dynasm!(self.ops
+                            ; mov r10, QWORD Value::heap(0).bits() as i64
+                            ; mov rax, rcx
+                            ; or rax, r10
+                            ; => join
+                            ; mov [rsp + slot_off], rax
+                        );
+                        self.deferred_cold.push(ColdTask::NewFlatArraySlow {
+                            lbl: miss,
+                            join,
+                            vals,
+                        });
+                        let (d, st) = self.dst_gpr(v);
+                        dynasm!(self.ops ; mov Rq(d), rax);
+                        self.done_gpr(d, st);
+                        return;
+                    }
+                }
+                let scratch = self.flat_scratch_off;
+                for (k, &u) in vals.iter().enumerate() {
+                    if self.rep(u) == Rep::F64 {
+                        let xu = self.xmm(u, X1);
+                        self.box_f64(xu, R10);
+                    } else {
+                        self.emit_d3_load_arg_non_f64(Some(u), R10);
+                    }
+                    dynasm!(self.ops ; mov [rsp + scratch + (k as i32) * 8], r10);
+                }
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; lea rdx, [rsp + scratch]
+                    ; mov r8d, n as i32
+                    ; mov rax, QWORD crate::vm::jit_opt_new_flat_array as *const () as i64
+                    ; call rax
+                    ; mov [rsp + slot_off], rax
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::GuardArrPush {
+                slot_ptr,
+                want_bits,
+            } => {
+                use crate::vm::host_api::{
+                    JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARR_PROTO_IDX_OFFSET,
+                    JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+                };
+                debug_assert!(self.d3_deopt.is_none(), "GuardArrPush is never emitted in D3");
+                let s = i.fs.expect("GuardArrPush has a frame state");
+                self.stress_check(s);
+                let stub = self.use_stub(Some(s));
+                let arr_proto_ver = self.f.heap.expect("Tier O has heap helpers").arr_proto_ver;
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                    ; jne => stub
+                    ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+                    ; jne => stub
+                    ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
+                    ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                    ; cmp DWORD [r10 + rax * 4], arr_proto_ver as i32
+                    ; jne => stub
+                    ; mov r10, QWORD slot_ptr as i64
+                    ; mov r11, QWORD want_bits as i64
+                    ; cmp [r10], r11
+                    ; jne => stub
+                );
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::ArrPopFlat {
+                arr,
+                count,
+                slot_ptr,
+                want_bits,
+            } => {
+                use crate::vm::host_api::{
+                    JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET,
+                    JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_ARR_PROTO_IDX_OFFSET,
+                    JIT_OBJS_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+                    JIT_VERSIONS_RAW_OFFSET,
+                };
+                debug_assert!(self.d3_deopt.is_none(), "ArrPopFlat is never emitted in D3");
+                let s = i.fs.expect("ArrPopFlat has a frame state");
+                self.stress_check(s);
+                let stub = self.use_stub(Some(s));
+                let al = crate::heap::array_layout().expect("array_layout verified");
+                let arr_proto_ver = self.f.heap.expect("Tier O has heap helpers").arr_proto_ver;
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                    ; jne => stub
+                    ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+                    ; jne => stub
+                    ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
+                    ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+                    ; cmp DWORD [r10 + rax * 4], arr_proto_ver as i32
+                    ; jne => stub
+                    ; mov r10, QWORD slot_ptr as i64
+                    ; mov r11, QWORD want_bits as i64
+                    ; cmp [r10], r11
+                    ; jne => stub
+                );
+                let ra = self.gpr(arr, RAX);
+                dynasm!(self.ops
+                    ; mov eax, Rd(ra)
+                    ; cmp eax, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+                    ; jae => stub
+                    ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+                    ; mov r11, rax
+                    ; shl r11, 4
+                    ; mov rdx, [r10 + r11]
+                    ; test rdx, rdx
+                    ; jz => stub
+                    ; mov rcx, [r10 + r11 + 8]
+                    ; cmp rcx, i32::from(count)
+                    ; jb => stub
+                    ; sub rcx, i32::from(count)
+                    ; mov [r10 + r11 + 8], rcx
+                    ; shl rax, 6
+                    ; add rax, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                    ; mov [rax + al.len_off], rcx
+                    ; inc QWORD [rdi + JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32]
+                    ; lea rax, [rdx + rcx * 8]
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            Op::ArrPushFlat {
+                arr,
+                vals,
+                plan_ptr,
+                shape,
+                callee_reg,
+                arg_reg,
+                want_bits,
+                ip,
+            } => {
+                use crate::heap::{GEN_OLD, GEN_STATE};
+                use crate::vm::host_api::{
+                    JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET,
+                    JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_GEN_RAW_OFFSET,
+                    JIT_OBJS_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
+                };
+                debug_assert!(self.d3_deopt.is_none(), "ArrPushFlat is never emitted in D3");
+                let s = i.fs.expect("ArrPushFlat has a frame state");
+                let al = crate::heap::array_layout().expect("array_layout verified");
+                let k_len = vals.len() as i32;
+                let miss = self.ops.new_dynamic_label();
+                let lit_bail = self.ops.new_dynamic_label();
+                let join = self.ops.new_dynamic_label();
+                if self.stress {
+                    let at = &super::STRESS_COUNTDOWN as *const _ as i64;
+                    dynasm!(self.ops
+                        ; mov rax, QWORD at
+                        ; sub DWORD [rax], 1
+                        ; jz => lit_bail
+                    );
+                }
+                dynasm!(self.ops
+                    ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
+                    ; jne => lit_bail
+                    ; cmp BYTE [rdi + JIT_ARRAY_PROTO_HAS_INDEX_OFFSET as i32], 0
+                    ; jne => lit_bail
+                );
+                let ra = self.gpr(arr, RAX);
+                dynasm!(self.ops
+                    ; mov eax, Rd(ra)
+                    ; cmp eax, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
+                    ; jae => miss
+                    ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+                    ; mov r11, rax
+                    ; shl r11, 4
+                    ; mov rdx, [r10 + r11]
+                    ; test rdx, rdx
+                    ; jz => miss
+                    ; mov rcx, [r10 + r11 + 8]
+                    ; lea r10, [rcx + k_len]
+                    ; cmp r10, i32::MAX
+                    ; ja => lit_bail
+                    ; mov r11, rax
+                    ; shl r11, 6
+                    ; add r11, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                    ; cmp r10, [r11 + al.cap_off]
+                    ; ja => miss
+                );
+                if self.f.gen_lane {
+                    let wb_ok = self.ops.new_dynamic_label();
+                    dynasm!(self.ops
+                        ; mov r10, [rdi + JIT_GEN_RAW_OFFSET as i32]
+                        ; test r10, r10
+                        ; jz => wb_ok
+                        ; movzx r10d, BYTE [r10 + rax]
+                        ; and r10d, GEN_STATE as i32
+                        ; cmp r10d, GEN_OLD as i32
+                        ; je => miss
+                        ; => wb_ok
+                    );
+                } else {
+                    dynasm!(self.ops
+                        ; cmp QWORD [rdi + JIT_GEN_RAW_OFFSET as i32], 0
+                        ; jne => miss
+                    );
+                }
+                let save_idx_len = vals.iter().any(|&u| self.rep(u) != Rep::Tagged);
+                dynasm!(self.ops ; lea rdx, [rdx + rcx * 8]);
+                if save_idx_len {
+                    dynasm!(self.ops
+                        ; mov DWORD [rsp + 0], eax
+                        ; mov [rsp + 8], rcx
+                    );
+                }
+                for (k, &u) in vals.iter().enumerate() {
+                    if self.rep(u) == Rep::F64 {
+                        let xu = self.xmm(u, X1);
+                        self.box_f64(xu, R10);
+                    } else {
+                        self.emit_d3_load_arg_non_f64(Some(u), R10);
+                    }
+                    dynasm!(self.ops ; mov [rdx + (k as i32) * 8], r10);
+                }
+                if save_idx_len {
+                    dynasm!(self.ops
+                        ; mov eax, DWORD [rsp + 0]
+                        ; mov rcx, [rsp + 8]
+                    );
+                }
+                dynasm!(self.ops
+                    ; add rcx, k_len
+                    ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+                    ; mov r11, rax
+                    ; shl r11, 4
+                    ; mov [r10 + r11 + 8], rcx
+                    ; shl rax, 6
+                    ; add rax, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+                    ; mov [rax + al.len_off], rcx
+                    ; inc QWORD [rdi + JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32]
+                    ; => join
+                );
+                self.deferred_cold.push(ColdTask::ArrPushFlatSlow {
+                    lbl: miss,
+                    lit_bail,
+                    join,
+                    s,
+                    arr,
+                    vals,
+                    plan_ptr,
+                    shape,
+                    callee_reg,
+                    arg_reg,
+                    want_bits,
+                    ip,
+                });
             }
             Op::IterPure { helper, src } => {
                 let stub = self.use_stub(fs);
@@ -13348,6 +13692,105 @@ impl Em<'_> {
                 self.leave_on_sentinel(ip);
                 dynasm!(self.ops ; jmp => join);
             }
+            #[cfg(not(feature = "safe-sandbox"))]
+            ColdTask::NewFlatArraySlow { lbl, join, vals } => {
+                let scratch = self.flat_scratch_off;
+                dynasm!(self.ops ; => lbl);
+                for (k, &u) in vals.iter().enumerate() {
+                    if self.rep(u) == Rep::F64 {
+                        let xu = self.xmm(u, X1);
+                        self.box_f64(xu, R10);
+                    } else {
+                        self.emit_d3_load_arg_non_f64(Some(u), R10);
+                    }
+                    dynasm!(self.ops ; mov [rsp + scratch + (k as i32) * 8], r10);
+                }
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; lea rdx, [rsp + scratch]
+                    ; mov r8d, vals.len() as i32
+                    ; mov rax, QWORD crate::vm::jit_opt_new_flat_array as *const () as i64
+                    ; call rax
+                    ; jmp => join
+                );
+            }
+            #[cfg(not(feature = "safe-sandbox"))]
+            ColdTask::ArrPushFlatSlow {
+                lbl,
+                lit_bail,
+                join,
+                s,
+                arr,
+                vals,
+                plan_ptr,
+                shape,
+                callee_reg,
+                arg_reg,
+                want_bits,
+                ip,
+            } => {
+                let scratch = self.flat_scratch_off;
+                let need_bail = self.ops.new_dynamic_label();
+                let raw_bail = self.add_raw_bail(ip);
+                let packed_sc = (u64::from(shape) << 32) | (vals.len() as u64);
+                dynasm!(self.ops ; => lbl);
+                // Stage operands before `save_vol` so values held in volatile GPRs/XMMs are intact.
+                for (k, &u) in vals.iter().enumerate() {
+                    if self.rep(u) == Rep::F64 {
+                        let xu = self.xmm(u, X1);
+                        self.box_f64(xu, R10);
+                    } else {
+                        self.emit_d3_load_arg_non_f64(Some(u), R10);
+                    }
+                    dynasm!(self.ops ; mov [rsp + scratch + (k as i32) * 8], r10);
+                }
+                self.emit_d3_load_arg_non_f64(Some(arr), R10);
+                dynasm!(self.ops ; mov [rsp + scratch + 32], r10);
+                self.save_vol();
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov rdx, [rsp + scratch + 32]
+                    ; lea r8, [rsp + scratch]
+                    ; mov r9d, vals.len() as i32
+                    ; mov rax, QWORD crate::vm::jit_opt_arr_push_flat as *const () as i64
+                    ; call rax
+                    ; test rax, rax
+                    ; jnz => need_bail
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; jmp => join
+                    ; => need_bail
+                );
+                self.restore_vol();
+                dynasm!(self.ops ; => lit_bail);
+                for (k, &u) in vals.iter().enumerate() {
+                    if self.rep(u) == Rep::F64 {
+                        let xu = self.xmm(u, X1);
+                        self.box_f64(xu, R10);
+                    } else {
+                        self.emit_d3_load_arg_non_f64(Some(u), R10);
+                    }
+                    dynasm!(self.ops ; mov [rsp + scratch + (k as i32) * 8], r10);
+                }
+                self.write_state_full(s);
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov rdx, QWORD plan_ptr as i64
+                    ; mov r8, QWORD packed_sc as i64
+                    ; lea r9, [rsp + scratch]
+                    ; mov rax, QWORD crate::vm::jit_opt_materialize_literal as *const () as i64
+                    ; call rax
+                    ; mov [rbx + 8 * arg_reg as i32], rax
+                );
+                if callee_reg != u16::MAX {
+                    dynasm!(self.ops
+                        ; mov rax, QWORD want_bits as i64
+                        ; mov [rbx + 8 * callee_reg as i32], rax
+                    );
+                }
+                dynasm!(self.ops ; jmp => raw_bail);
+            }
             ColdTask::NewObjectSlow {
                 lbl,
                 join,
@@ -17235,6 +17678,10 @@ fn d3_partial_commit_tail_blocks(
 }
 
 fn d3_eligibility(f: &Func) -> (D3Kind, Vec<bool>, bool, Vec<(V, u32)>) {
+    #[cfg(not(feature = "safe-sandbox"))]
+    if !f.virt_obj_stacks.is_empty() {
+        return (D3Kind::None, Vec::new(), false, Vec::new());
+    }
     if !f.d3_proto_ok || f.param_count > 3 || f.blocks.is_empty() {
         return (D3Kind::None, Vec::new(), false, Vec::new());
     }
@@ -17555,6 +18002,15 @@ pub(crate) fn emit(
         } else {
             C3_SCRATCH
         };
+    #[cfg(not(feature = "safe-sandbox"))]
+    let (virt_stack_base, flat_scratch_off) = if f.virt_obj_stacks.is_empty() {
+        (0, 0)
+    } else {
+        let vsb = frame;
+        let fso = vsb + 8 * f.virt_obj_stacks.len() as i32;
+        frame = fso + 128;
+        (vsb, fso)
+    };
     if (8 + 8 * pushes + frame) % 16 != 0 {
         frame += 8;
     }
@@ -17578,6 +18034,10 @@ pub(crate) fn emit(
     // No typed array recorded yet: no receiver's bits are 0.
     for k in 0..i32::from(f.ta_records) {
         dynasm!(ops ; mov QWORD [rsp + ta_base + TA_RECORD * k], 0);
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    for k in 0..f.virt_obj_stacks.len() as i32 {
+        dynasm!(ops ; mov QWORD [rsp + virt_stack_base + 8 * k], 0);
     }
     let stress = super::stress_every() != 0;
     // Each value's readers, to fuse a compare into the branch that is its
@@ -17626,6 +18086,14 @@ pub(crate) fn emit(
     for (t, &exit) in f.lazy_plan.tries.iter().zip(&lazy_exit) {
         lazy_at[t.push + 1..t.pop].fill(Some(exit));
     }
+    #[cfg(not(feature = "safe-sandbox"))]
+    let bail_epilogue = if f.virt_obj_stacks.is_empty() {
+        epilogue
+    } else {
+        ops.new_dynamic_label()
+    };
+    #[cfg(feature = "safe-sandbox")]
+    let bail_epilogue = epilogue;
     let mut em = Em {
         ops,
         f,
@@ -17637,6 +18105,11 @@ pub(crate) fn emit(
         stub_used,
         stress,
         epilogue,
+        bail_epilogue,
+        #[cfg(not(feature = "safe-sandbox"))]
+        virt_stack_base,
+        #[cfg(not(feature = "safe-sandbox"))]
+        flat_scratch_off,
         lazy_at,
         ta_base,
         c3,
@@ -17749,7 +18222,7 @@ pub(crate) fn emit(
         }
         dynasm!(em.ops
             ; mov rax, [rsp + 40]
-            ; jmp => epilogue
+            ; jmp => bail_epilogue
         );
     }
     // ── switch jump tables (8-byte padded entries) ──
@@ -17765,6 +18238,32 @@ pub(crate) fn emit(
                 dynasm!(em.ops ; nop);
             }
         }
+    }
+    // ── bail epilogue: materialize live scalarized object stacks in place ──
+    #[cfg(not(feature = "safe-sandbox"))]
+    if !f.virt_obj_stacks.is_empty() {
+        dynasm!(em.ops
+            ; => bail_epilogue
+            ; mov [rsp + 40], rax
+        );
+        for (k, vs) in f.virt_obj_stacks.iter().enumerate() {
+            let skip = em.ops.new_dynamic_label();
+            let soff = virt_stack_base + 8 * k as i32;
+            let packed_sc = (u64::from(vs.shape) << 32) | u64::from(vs.count);
+            dynasm!(em.ops
+                ; mov rdx, [rsp + soff]
+                ; test rdx, rdx
+                ; jz => skip
+                ; mov QWORD [rsp + soff], 0
+                ; mov rcx, rdi
+                ; mov r8, QWORD vs.plan_ptr as i64
+                ; mov r9, QWORD packed_sc as i64
+                ; mov rax, QWORD crate::vm::jit_opt_materialize_obj_stack as *const () as i64
+                ; call rax
+                ; => skip
+            );
+        }
+        dynasm!(em.ops ; mov rax, [rsp + 40]);
     }
     // ── epilogue ──
     dynasm!(em.ops ; => epilogue);
@@ -18177,6 +18676,11 @@ pub(crate) fn emit(
             stub_used: Vec::new(),
             stress,
             epilogue: d3_epilogue,
+            bail_epilogue: d3_epilogue,
+            #[cfg(not(feature = "safe-sandbox"))]
+            virt_stack_base: 0,
+            #[cfg(not(feature = "safe-sandbox"))]
+            flat_scratch_off: 0,
             lazy_at: Vec::new(),
             ta_base: d3_ta_base,
             c3: 0,
