@@ -9701,6 +9701,204 @@ pub(crate) extern "win64" fn jit_str_match_count_reg(
     SELF_CALL_DEOPT
 }
 
+/// Pack `(func_id, pat_const, flg_const)` into a single `u64` argument for
+/// Tier O's elided inline regex-literal direct helpers (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[inline]
+pub(crate) fn pack_rx_lit(func_id: u32, pat: u32, flg: u32) -> Option<u64> {
+    if func_id < (1 << 22) && pat < (1 << 21) && flg < (1 << 21) {
+        Some((func_id as u64) | ((pat as u64) << 22) | ((flg as u64) << 43))
+    } else {
+        None
+    }
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[inline]
+fn unpack_rx_lit(packed: u64) -> (u32, u32, u32) {
+    let func_id = (packed & ((1 << 22) - 1)) as u32;
+    let pat = ((packed >> 22) & ((1 << 21) - 1)) as u32;
+    let flg = ((packed >> 43) & ((1 << 21) - 1)) as u32;
+    (func_id, pat, flg)
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[inline]
+fn str_split_is_intrinsic(vm: &Vm, callee_bits: u64) -> bool {
+    if vm.str_split_intrinsic == 0 || !vm.realm_global_objs.is_empty() {
+        return false;
+    }
+    if callee_bits != 0 {
+        vm.bare_builtin_is_intrinsic(vm.str_split_intrinsic, Value::from_bits(callee_bits))
+    } else if let HeapObj::Object(m) = vm.heap.get(vm.str_proto) {
+        vm.own_pos(m, "split").is_some_and(|slot| {
+            let v = m.val_at(slot);
+            !m.attr_at(slot).accessor && v.is_heap() && v.heap_index() == vm.str_split_intrinsic
+        })
+    } else {
+        false
+    }
+}
+
+/// Cold slow-path helper for elided inline regex literals (`37A`): materializes
+/// a fresh `HeapObj::RegExp` for `(func_id, pat, flg)` right before falling back
+/// to generic `jit_call_with_this_*`. Returns `CALL_THREW` on error.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[cold]
+pub(crate) extern "win64" fn jit_materialize_regexp_lit(
+    vm: *mut core::ffi::c_void,
+    lit_packed: u64,
+) -> u64 {
+    catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm as *mut Vm);
+        let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+        match vm.regexp_literal_object_fresh(func_id, pat, flg) {
+            Ok(v) => v.bits(),
+            Err(t) => vm.jit_thrown_to_sentinel(t),
+        }
+    })
+}
+
+/// Shared body for `jit_str_replace_direct_reg` and `jit_str_replace_lit_reg`.
+/// When `is_vehicle` is true, `re` is a hidden main-realm `HeapObj::RegExp`
+/// with no own properties, default prototype, and `last_index == 0`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn str_replace_direct_reg_inner(
+    vm: &mut Vm,
+    recv: Value,
+    s_idx: u32,
+    re: u32,
+    repl: Value,
+    is_vehicle: bool,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    if (!is_vehicle && vm.regexp_has_own_props(re))
+        || !if crate::vm::gc_trace_side_bloom_enabled() {
+            vm.regexp_replace_fast_ok_checked(re, false)
+        } else {
+            vm.regexp_replace_fast_ok(re)
+        }
+    {
+        return SELF_CALL_DEOPT;
+    }
+    let primitive_string = repl.is_heap()
+        && matches!(
+            vm.heap.get(repl.heap_index()),
+            HeapObj::Str(_) | HeapObj::Cons { .. }
+        );
+    if primitive_string {
+        let global = matches!(
+            vm.heap.get(re),
+            HeapObj::RegExp(r) if (r.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0
+        );
+        #[cfg(not(feature = "safe-sandbox"))]
+        if crate::vm::regex_replace_fast_enabled() {
+            let single_scan = crate::vm::replace_double_scan_enabled();
+            let pre = match (vm.heap.get(s_idx), vm.heap.get(re)) {
+                (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
+                    let subj_b = sj.as_bytes();
+                    let first: Option<(bool, Option<(usize, usize)>)> =
+                        match r.core.ascii_dispatch_cached() {
+                            crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => Some((
+                                true,
+                                lit.finder
+                                    .find(subj_b)
+                                    .map(|st| (st, st + lit.finder.needle().len())),
+                            )),
+                            crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => {
+                                match plan.find_next_checked(subj_b, 0, false) {
+                                    crate::heap::AsciiPlanMatch::Found(st, en) => {
+                                        Some((false, Some((st, en))))
+                                    }
+                                    crate::heap::AsciiPlanMatch::Miss => Some((false, None)),
+                                    crate::heap::AsciiPlanMatch::Fallback => None,
+                                }
+                            }
+                            crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                                if !pf.may_match(subj_b, 0, false) {
+                                    Some((false, None))
+                                } else {
+                                    None
+                                }
+                            }
+                            crate::heap::RegExpAsciiDispatch::None => None,
+                        };
+                    Some((first, !is_vehicle && global && r.last_index != Value::int(0)))
+                }
+                _ => None,
+            };
+            if let Some((first, need_reset_li)) = pre {
+                if matches!(first, Some((_, None))) {
+                    if need_reset_li {
+                        vm.heap.set_regexp_last_index(re, Value::int(0));
+                    }
+                    super::builtins::builtin_stats_count(vm, recv, "replace");
+                    super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+                    return Value::heap(s_idx).bits();
+                }
+                if single_scan {
+                    super::builtins::builtin_stats_count(vm, recv, "replace");
+                    super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+                    return match vm.regex_replace_ascii_str_pre(s_idx, re, repl, global, first) {
+                        Ok(v) => v.bits(),
+                        Err(t) => vm.jit_thrown_to_sentinel(t),
+                    };
+                }
+            }
+        }
+        super::builtins::builtin_stats_count(vm, recv, "replace");
+        super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+        return match vm.regex_replace(s_idx, re, repl, global) {
+            Ok(v) => v.bits(),
+            Err(t) => vm.jit_thrown_to_sentinel(t),
+        };
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    if vm.is_callable(repl) {
+        if matches!(vm.heap.get(s_idx), HeapObj::Cons { .. }) {
+            vm.heap.flatten(s_idx);
+        }
+        let (no_match, global, need_reset_li) = match (vm.heap.get(s_idx), vm.heap.get(re)) {
+            (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
+                let g = (r.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0;
+                let subj_b = sj.as_bytes();
+                let miss = match r.core.ascii_dispatch_cached() {
+                    crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                        lit.finder.find(subj_b).is_none()
+                    }
+                    crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
+                        plan.find_next_checked(subj_b, 0, false),
+                        crate::heap::AsciiPlanMatch::Miss
+                    ),
+                    crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                        !pf.may_match(subj_b, 0, false)
+                    }
+                    crate::heap::RegExpAsciiDispatch::None => false,
+                };
+                (miss, g, !is_vehicle && g && r.last_index != Value::int(0))
+            }
+            _ => (false, false, false),
+        };
+        if no_match {
+            if need_reset_li {
+                vm.heap.set_regexp_last_index(re, Value::int(0));
+            }
+            super::builtins::builtin_stats_count(vm, recv, "replace");
+            super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+            return Value::heap(s_idx).bits();
+        }
+        if crate::vm::regex_replace_fast_enabled() {
+            if let Some(v) = vm.try_regex_replace_ascii_d3_pure(s_idx, re, repl, global) {
+                super::builtins::builtin_stats_count(vm, recv, "replace");
+                super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+                return v.bits();
+            }
+        }
+    }
+    SELF_CALL_DEOPT
+}
+
 /// Register-arg zero-`write_state` fast path for `str.replace(re, repl)` (`argc == 2`):
 /// handles primitive string replacements (never runs JS, never polls GC) and
 /// callable replacers with proven 0-match on ASCII subjects; declines matching
@@ -9740,131 +9938,322 @@ pub(crate) extern "win64" fn jit_str_replace_direct_reg(
         let Some(re) = vm.as_regexp(arg0) else {
             return SELF_CALL_DEOPT;
         };
-        if vm.regexp_has_own_props(re)
-            || !if crate::vm::gc_trace_side_bloom_enabled() {
-                vm.regexp_replace_fast_ok_checked(re, false)
-            } else {
-                vm.regexp_replace_fast_ok(re)
-            }
+        str_replace_direct_reg_inner(vm, recv, s_idx, re, repl, false)
+    })
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_replace_direct_reg`] (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_replace_lit_reg(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    lit_packed: u64,
+    arg1_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    if !string_regexp_call_direct_enabled() {
+        return SELF_CALL_DEOPT;
+    }
+    catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm as *mut Vm);
+        let recv = Value::from_bits(recv_bits);
+        let s_idx = if recv.is_heap()
+            && matches!(
+                vm.heap.get(recv.heap_index()),
+                HeapObj::Str(_) | HeapObj::Cons { .. }
+            ) {
+            recv.heap_index()
+        } else {
+            return SELF_CALL_DEOPT;
+        };
+        if !vm.captured_regexp_method_is_intrinsic(
+            crate::bytecode::RegExpMethod::Replace,
+            Value::from_bits(callee_bits),
+        ) {
+            return SELF_CALL_DEOPT;
+        }
+        let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+        let re = match vm.regexp_lit_cached_vehicle(func_id, pat, flg) {
+            Ok(Some(r)) => r,
+            Ok(None) => return SELF_CALL_DEOPT,
+            Err(t) => return vm.jit_thrown_to_sentinel(t),
+        };
+        str_replace_direct_reg_inner(vm, recv, s_idx, re, Value::from_bits(arg1_bits), true)
+    })
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_match_direct_reg`] (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_match_lit_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    recv_bits: u64,
+    lit_packed: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    if !string_regexp_call_direct_enabled() {
+        return SELF_CALL_DEOPT;
+    }
+    catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm_ptr as *mut Vm);
+        let recv = Value::from_bits(recv_bits);
+        if !recv.is_heap()
+            || !matches!(
+                vm.heap.get(recv.heap_index()),
+                HeapObj::Str(_) | HeapObj::Cons { .. }
+            )
+            || !vm.captured_regexp_method_is_intrinsic(
+                crate::bytecode::RegExpMethod::Match,
+                Value::from_bits(callee_bits),
+            )
         {
             return SELF_CALL_DEOPT;
         }
-        let primitive_string = repl.is_heap()
-            && matches!(
-                vm.heap.get(repl.heap_index()),
-                HeapObj::Str(_) | HeapObj::Cons { .. }
-            );
-        if primitive_string {
-            let global = matches!(
-                vm.heap.get(re),
-                HeapObj::RegExp(r) if (r.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0
-            );
-            #[cfg(not(feature = "safe-sandbox"))]
-            if crate::vm::regex_replace_fast_enabled() {
-                let single_scan = crate::vm::replace_double_scan_enabled();
-                let pre = match (vm.heap.get(s_idx), vm.heap.get(re)) {
-                    (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
-                        let subj_b = sj.as_bytes();
-                        let first: Option<(bool, Option<(usize, usize)>)> =
-                            match r.core.ascii_dispatch_cached() {
-                                crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => Some((
-                                    true,
-                                    lit.finder
-                                        .find(subj_b)
-                                        .map(|st| (st, st + lit.finder.needle().len())),
-                                )),
-                                crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => {
-                                    match plan.find_next_checked(subj_b, 0, false) {
-                                        crate::heap::AsciiPlanMatch::Found(st, en) => {
-                                            Some((false, Some((st, en))))
-                                        }
-                                        crate::heap::AsciiPlanMatch::Miss => Some((false, None)),
-                                        crate::heap::AsciiPlanMatch::Fallback => None,
-                                    }
-                                }
-                                crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
-                                    if !pf.may_match(subj_b, 0, false) {
-                                        Some((false, None))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                crate::heap::RegExpAsciiDispatch::None => None,
-                            };
-                        Some((first, global && r.last_index != Value::int(0)))
-                    }
-                    _ => None,
-                };
-                if let Some((first, need_reset_li)) = pre {
-                    if matches!(first, Some((_, None))) {
-                        if need_reset_li {
-                            vm.heap.set_regexp_last_index(re, Value::int(0));
-                        }
-                        super::builtins::builtin_stats_count(vm, recv, "replace");
-                        super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
-                        return Value::heap(s_idx).bits();
-                    }
-                    if single_scan {
-                        super::builtins::builtin_stats_count(vm, recv, "replace");
-                        super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
-                        return match vm.regex_replace_ascii_str_pre(s_idx, re, repl, global, first)
-                        {
-                            Ok(v) => v.bits(),
-                            Err(t) => vm.jit_thrown_to_sentinel(t),
-                        };
-                    }
-                }
-            }
-            super::builtins::builtin_stats_count(vm, recv, "replace");
-            super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
-            return match vm.regex_replace(s_idx, re, repl, global) {
+        let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+        let re = match vm.regexp_lit_cached_vehicle(func_id, pat, flg) {
+            Ok(Some(r)) => r,
+            Ok(None) => return SELF_CALL_DEOPT,
+            Err(t) => return vm.jit_thrown_to_sentinel(t),
+        };
+        if let Some(res) = vm.regexp_match_pristine_direct(re, recv) {
+            super::builtins::builtin_stats_count(vm, recv, "match");
+            super::proxy_regexp::rxstats::count_string_call_direct_hit(false, true);
+            return match res {
                 Ok(v) => v.bits(),
                 Err(t) => vm.jit_thrown_to_sentinel(t),
             };
         }
-        #[cfg(not(feature = "safe-sandbox"))]
-        if vm.is_callable(repl) {
-            if matches!(vm.heap.get(s_idx), HeapObj::Cons { .. }) {
-                vm.heap.flatten(s_idx);
-            }
-            let (no_match, global, need_reset_li) = match (vm.heap.get(s_idx), vm.heap.get(re)) {
-                (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
-                    let g = (r.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0;
-                    let subj_b = sj.as_bytes();
-                    let miss = match r.core.ascii_dispatch_cached() {
-                        crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
-                            lit.finder.find(subj_b).is_none()
-                        }
-                        crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
-                            plan.find_next_checked(subj_b, 0, false),
-                            crate::heap::AsciiPlanMatch::Miss
-                        ),
-                        crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
-                            !pf.may_match(subj_b, 0, false)
-                        }
-                        crate::heap::RegExpAsciiDispatch::None => false,
-                    };
-                    (miss, g, g && r.last_index != Value::int(0))
-                }
-                _ => (false, false, false),
-            };
-            if no_match {
-                if need_reset_li {
-                    vm.heap.set_regexp_last_index(re, Value::int(0));
-                }
-                super::builtins::builtin_stats_count(vm, recv, "replace");
-                super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
-                return Value::heap(s_idx).bits();
-            }
-            if crate::vm::regex_replace_fast_enabled() {
-                if let Some(v) = vm.try_regex_replace_ascii_d3_pure(s_idx, re, repl, global) {
-                    super::builtins::builtin_stats_count(vm, recv, "replace");
-                    super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
-                    return v.bits();
-                }
-            }
-        }
         SELF_CALL_DEOPT
+    })
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_match_bool_reg`] (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_match_bool_lit_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    recv_bits: u64,
+    lit_packed: u64,
+    callee_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm_ptr as *mut Vm) };
+    let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+    let Ok(Some(re)) = vm.regexp_lit_cached_vehicle(func_id, pat, flg) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    jit_str_match_bool_reg(vm_ptr, recv_bits, Value::heap(re).bits(), callee_bits)
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_match_count_reg`] (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_match_count_lit_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    recv_bits: u64,
+    lit_packed: u64,
+    callee_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm_ptr as *mut Vm) };
+    let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+    let Ok(Some(re)) = vm.regexp_lit_cached_vehicle(func_id, pat, flg) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    jit_str_match_count_reg(vm_ptr, recv_bits, Value::heap(re).bits(), callee_bits)
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_matchall_count_reg`] (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_matchall_count_lit_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    recv_bits: u64,
+    lit_packed: u64,
+    callee_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm_ptr as *mut Vm) };
+    let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+    let Ok(Some(re)) = vm.regexp_lit_cached_vehicle(func_id, pat, flg) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    jit_str_matchall_count_reg(vm_ptr, recv_bits, Value::heap(re).bits(), callee_bits)
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_match_spans`] (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_match_spans_lit_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    recv_bits: u64,
+    lit_packed: u64,
+    callee_bits: u64,
+    req_masks: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm_ptr as *mut Vm) };
+    let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+    let Ok(Some(re)) = vm.regexp_lit_cached_vehicle(func_id, pat, flg) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    jit_str_match_spans(vm_ptr, recv_bits, Value::heap(re).bits(), callee_bits, req_masks)
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_slice_match_spans`] (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_slice_match_spans_lit_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    s_bits: u64,
+    start_bits: u64,
+    lit_packed: u64,
+    slice_callee_bits: u64,
+    req_masks: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm_ptr as *mut Vm) };
+    let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+    let Ok(Some(re)) = vm.regexp_lit_cached_vehicle(func_id, pat, flg) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    str_slice_match_ascii_impl(
+        vm,
+        s_bits,
+        start_bits,
+        Value::heap(re).bits(),
+        slice_callee_bits,
+        req_masks,
+        true,
+    )
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_slice_match_bool`] (`37A`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_slice_match_bool_lit_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    s_bits: u64,
+    start_bits: u64,
+    lit_packed: u64,
+    slice_callee_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm_ptr as *mut Vm) };
+    let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+    let Ok(Some(re)) = vm.regexp_lit_cached_vehicle(func_id, pat, flg) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    str_slice_match_ascii_impl(
+        vm,
+        s_bits,
+        start_bits,
+        Value::heap(re).bits(),
+        slice_callee_bits,
+        0,
+        false,
+    )
+}
+
+/// Zero-`write_state` register-arg fast path for `str.split(sep[, limit])` (`37B`):
+/// handles pristine `RegExp` separators (via `regexp_split_scan`) and primitive
+/// string separators (when `limit` is `undefined` or a number). Never runs JS or
+/// polls GC; declines to `SELF_CALL_DEOPT` with zero observable effects.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_split_direct_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    recv_bits: u64,
+    sep_bits: u64,
+    lim_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    if !crate::vm::opt_split_direct_enabled() {
+        return SELF_CALL_DEOPT;
+    }
+    catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm_ptr as *mut Vm);
+        let recv = Value::from_bits(recv_bits);
+        let sep = Value::from_bits(sep_bits);
+        let lim = Value::from_bits(lim_bits);
+        if !recv.is_heap() || !sep.is_heap() || !(lim.is_undefined() || lim.is_number()) {
+            return SELF_CALL_DEOPT;
+        }
+        let s_idx = recv.heap_index();
+        if !matches!(vm.heap.get(s_idx), HeapObj::Str(_) | HeapObj::Cons { .. }) {
+            return SELF_CALL_DEOPT;
+        }
+        if !str_split_is_intrinsic(vm, callee_bits) {
+            return SELF_CALL_DEOPT;
+        }
+        let sep_idx = sep.heap_index();
+        match vm.heap.get(sep_idx) {
+            HeapObj::RegExp(_) => {
+                if !vm.regexp_split_fast_ok(sep_idx) {
+                    return SELF_CALL_DEOPT;
+                }
+                match vm.regexp_split_scan(sep_idx, recv, lim) {
+                    Ok(Some(v)) => {
+                        super::builtins::builtin_stats_count(vm, recv, "split");
+                        v.bits()
+                    }
+                    Ok(None) => SELF_CALL_DEOPT,
+                    Err(t) => vm.jit_thrown_to_sentinel(t),
+                }
+            }
+            HeapObj::Str(_) | HeapObj::Cons { .. } => {
+                if matches!(vm.heap.get(s_idx), HeapObj::Cons { .. }) {
+                    vm.heap.flatten(s_idx);
+                }
+                let args = [sep, lim];
+                let slice = if lim.is_undefined() { &args[..1] } else { &args[..2] };
+                match vm.string_method(s_idx, "split", slice) {
+                    Ok(Some(v)) => {
+                        super::builtins::builtin_stats_count(vm, recv, "split");
+                        v.bits()
+                    }
+                    Ok(None) => SELF_CALL_DEOPT,
+                    Err(t) => vm.jit_thrown_to_sentinel(t),
+                }
+            }
+            _ => SELF_CALL_DEOPT,
+        }
+    })
+}
+
+/// Zero-`NewRegExp` twin of [`jit_str_split_direct_reg`] (`37A` + `37B`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_str_split_lit_reg(
+    vm_ptr: *mut core::ffi::c_void,
+    recv_bits: u64,
+    lit_packed: u64,
+    lim_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    if !crate::vm::opt_split_direct_enabled() {
+        return SELF_CALL_DEOPT;
+    }
+    catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm_ptr as *mut Vm);
+        let recv = Value::from_bits(recv_bits);
+        let lim = Value::from_bits(lim_bits);
+        if !recv.is_heap() || !(lim.is_undefined() || lim.is_number()) {
+            return SELF_CALL_DEOPT;
+        }
+        let s_idx = recv.heap_index();
+        if !matches!(vm.heap.get(s_idx), HeapObj::Str(_) | HeapObj::Cons { .. }) {
+            return SELF_CALL_DEOPT;
+        }
+        if !str_split_is_intrinsic(vm, callee_bits) {
+            return SELF_CALL_DEOPT;
+        }
+        let (func_id, pat, flg) = unpack_rx_lit(lit_packed);
+        let re = match vm.regexp_lit_cached_vehicle(func_id, pat, flg) {
+            Ok(Some(r)) => r,
+            Ok(None) => return SELF_CALL_DEOPT,
+            Err(t) => return vm.jit_thrown_to_sentinel(t),
+        };
+        if !vm.regexp_split_fast_ok(re) {
+            return SELF_CALL_DEOPT;
+        }
+        match vm.regexp_split_scan(re, recv, lim) {
+            Ok(Some(v)) => {
+                super::builtins::builtin_stats_count(vm, recv, "split");
+                v.bits()
+            }
+            Ok(None) => SELF_CALL_DEOPT,
+            Err(t) => vm.jit_thrown_to_sentinel(t),
+        }
     })
 }
 

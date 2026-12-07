@@ -2137,6 +2137,17 @@ pub(crate) struct Func {
     /// Scalarized non-escaping stack-of-literals descriptors (Step 27B).
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) virt_obj_stacks: Vec<VirtObjStack>,
+    /// Elided single-use inline regex literals keyed by consuming SSA `V`
+    /// (`pack_rx_lit(func_id, pat_const, flg_const)`, Step 37A).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) rx_lit_arg0: FxHashMap<V, u64>,
+    /// Bytecode IPs whose `arg0` was elided into `rx_lit_arg0` (excluded from D3).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) rx_lit_ips: rustc_hash::FxHashSet<u32>,
+    /// Top-level `str.split(sep[, limit])` call IPs eligible for the direct
+    /// zero-`write_state` register-arg lane (`jit_str_split_direct_reg`, Step 37B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) split_sites: rustc_hash::FxHashSet<u32>,
 }
 
 impl Func {
@@ -5441,6 +5452,12 @@ fn build_with(
         has_prop_plans: b.has_prop_plans,
         #[cfg(not(feature = "safe-sandbox"))]
         virt_obj_stacks: Vec::new(),
+        #[cfg(not(feature = "safe-sandbox"))]
+        rx_lit_arg0: FxHashMap::default(),
+        #[cfg(not(feature = "safe-sandbox"))]
+        rx_lit_ips: rustc_hash::FxHashSet::default(),
+        #[cfg(not(feature = "safe-sandbox"))]
+        split_sites: rustc_hash::FxHashSet::default(),
     })
 }
 

@@ -622,6 +622,9 @@ impl<'p> Vm<'p> {
                     self.regexp_method_intrinsics[op.index()] = v.heap_index();
                 }
             }
+            if let Some(v) = p.get("split").filter(|v| v.is_heap()) {
+                self.str_split_intrinsic = v.heap_index();
+            }
         }
         // `String.prototype.trimLeft`/`trimRight` ARE `trimStart`/`trimEnd` — the
         // SAME function objects (Annex B legacy aliases), so trimLeft===trimStart

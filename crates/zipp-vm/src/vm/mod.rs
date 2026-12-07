@@ -393,6 +393,34 @@ env_off_switch! {
     fn define_fn_name_fast_enabled() = "ZIPP_NO_DEFINE_FN_NAME_FAST"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_RX_LIT_ELIDE=1`: disable Tier O single-use inline regex
+    /// literal elision for `str.replace`/`str.match`/`str.matchAll`/`str.split`
+    /// (same-binary A/B).
+    fn opt_rx_lit_elide_enabled() = "ZIPP_NO_OPT_RX_LIT_ELIDE"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_SPLIT_DIRECT=1`: disable Tier O zero-`write_state` direct
+    /// register-arg fast lane for `str.split(sep[, limit])` (same-binary A/B).
+    fn opt_split_direct_enabled() = "ZIPP_NO_OPT_SPLIT_DIRECT"
+}
+
+/// Direct-mapped entry for hidden main-realm `HeapObj::RegExp` vehicles used
+/// by Tier O single-use inline regex literal elision (`Vm::regexp_lit_cache`).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RegExpLitCacheSlot {
+    pub(crate) func_id: u32,
+    pub(crate) pat: u32,
+    pub(crate) flg: u32,
+    /// `0` = empty, `u32::MAX` = uncacheable (lone-surrogate exact source),
+    /// otherwise a GC-rooted hidden main-realm `HeapObj::RegExp` index.
+    pub(crate) vehicle: u32,
+}
+
 env_off_switch! {
     /// `ZIPP_NO_FLAT_KEY_SYM_BORROW=1`: stop borrowing `HeapObj::Symbol`
     /// `prop_key` in `Vm::flat_key_str` (falls back to `key_of` clone,
@@ -3787,6 +3815,11 @@ pub struct Vm<'p> {
     /// object it would have made (`Vm::regexp_literal_test`); 0 until first
     /// used. A GC root, never visible to a program.
     pub(crate) regexp_vehicle: u32,
+    /// Direct-mapped 256-slot cache of hidden main-realm `HeapObj::RegExp`
+    /// vehicles for elided single-use inline regex literals in Tier O
+    /// (`Vm::regexp_lit_cached_vehicle`); empty until first used.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) regexp_lit_cache: Vec<RegExpLitCacheSlot>,
     /// The plain JSON walk's per-shape key decisions (`mathjson::JsonShapes`),
     /// kept across `JSON.stringify` calls: a shape id is never reissued.
     pub(crate) json_shapes: mathjson::JsonShapes,
@@ -4232,6 +4265,13 @@ pub struct Vm<'p> {
     /// live prototype-slot proof these remain valid when an argument mutates
     /// the property after EvaluateCall has already captured its old value.
     regexp_method_intrinsics: [u32; crate::bytecode::RegExpMethod::COUNT],
+    /// Exact main-realm identity of `%String.prototype%.split` for Tier O's
+    /// direct register-arg `jit_str_split_direct_reg` lane (rooted in GC).
+    #[cfg_attr(
+        not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))),
+        allow(dead_code)
+    )]
+    pub(crate) str_split_intrinsic: u32,
     /// Exact main-realm identities consumed by RegExp protocol-collapse proofs
     /// (`exec`, Symbol methods, flags accessors, and `@@species`). Native ids are
     /// shared by realm copies, so they are not an identity proof.

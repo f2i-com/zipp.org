@@ -4128,6 +4128,138 @@ impl Em<'_> {
                     }
                 }
                 let s = i.fs.expect("a call-out has a frame state");
+                #[cfg(not(feature = "safe-sandbox"))]
+                if self.f.split_sites.contains(&ip) && (argc == 1 || argc == 2) {
+                    let lit_packed = self.f.rx_lit_arg0.get(&v).copied();
+                    let split_info: Option<(V, Option<V>, u16, V, Option<V>)> = match lane {
+                        CallLane::Plain {
+                            callee_v,
+                            this_v: Some(tv),
+                            arg_base,
+                            args_v: [Some(a0), a1_opt, None],
+                            ..
+                        } if self.rep(callee_v) == Rep::Tagged
+                            && self.rep(tv) == Rep::Tagged
+                            && (lit_packed.is_some() || self.rep(a0) == Rep::Tagged)
+                            && a1_opt
+                                .is_none_or(|a1| matches!(self.rep(a1), Rep::Tagged | Rep::I32)) =>
+                        {
+                            Some((tv, Some(callee_v), arg_base, a0, a1_opt))
+                        }
+                        CallLane::Method {
+                            obj_v,
+                            arg_base,
+                            args_v: [Some(a0), a1_opt, None, None],
+                            intr: None,
+                            ..
+                        } if lit_packed.is_none()
+                            && self.f.states[s as usize].ip == ip
+                            && self.f.states[s as usize].why == ip
+                            && self.rep(obj_v) == Rep::Tagged
+                            && self.rep(a0) == Rep::Tagged
+                            && a1_opt
+                                .is_none_or(|a1| matches!(self.rep(a1), Rep::Tagged | Rep::I32)) =>
+                        {
+                            Some((obj_v, None, arg_base, a0, a1_opt))
+                        }
+                        _ => None,
+                    };
+                    debug_assert!(
+                        lit_packed.is_none() || split_info.is_some(),
+                        "rx_lit_arg0 on split site must satisfy split_info guards"
+                    );
+                    if let Some((tv, callee_opt, arg_base, a0, a1_opt)) = split_info {
+                        let done = self.ops.new_dynamic_label();
+                        let slow_flush = self.ops.new_dynamic_label();
+                        let exit = self.add_raw_bail(ip);
+                        let rt = self.gpr(tv, RDX);
+                        dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
+                        if lit_packed.is_none() {
+                            let ra0 = self.gpr(a0, RDX);
+                            dynasm!(self.ops ; mov [rsp + 8], Rq(ra0));
+                        }
+                        match a1_opt {
+                            None => {
+                                dynasm!(self.ops
+                                    ; mov r10, QWORD Value::UNDEFINED.bits() as i64
+                                    ; mov [rsp + 16], r10
+                                );
+                            }
+                            Some(a1) if self.rep(a1) == Rep::Tagged => {
+                                let ra1 = self.gpr(a1, RDX);
+                                dynasm!(self.ops ; mov [rsp + 16], Rq(ra1));
+                            }
+                            Some(a1) => {
+                                let ra1 = self.gpr(a1, RAX);
+                                dynasm!(self.ops
+                                    ; mov eax, Rd(ra1)
+                                    ; mov r10, QWORD Value::int(0).bits() as i64
+                                    ; or rax, r10
+                                    ; mov [rsp + 16], rax
+                                );
+                            }
+                        }
+                        match callee_opt {
+                            Some(cv) => {
+                                let rc = self.gpr(cv, RDX);
+                                dynasm!(self.ops ; mov [rsp + 32], Rq(rc));
+                            }
+                            None => {
+                                dynasm!(self.ops ; mov QWORD [rsp + 32], 0);
+                            }
+                        }
+                        let split_helper: i64 = if let Some(lp) = lit_packed {
+                            dynasm!(self.ops ; mov r8, QWORD lp as i64);
+                            crate::vm::jit_str_split_lit_reg as *const () as i64
+                        } else {
+                            dynasm!(self.ops ; mov r8, [rsp + 8]);
+                            crate::vm::jit_str_split_direct_reg as *const () as i64
+                        };
+                        dynasm!(self.ops
+                            ; mov r9, [rsp + 16]
+                            ; mov rdx, [rsp + 0]
+                            ; mov rcx, rdi
+                            ; mov rax, QWORD split_helper
+                            ; call rax
+                            ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                            ; cmp rax, r10
+                            ; je => slow_flush
+                            ; mov r10, QWORD crate::codegen::CALL_THREW as i64
+                            ; cmp rax, r10
+                            ; jne => done
+                            ; => slow_flush
+                            ; mov [rsp + 40], rax
+                        );
+                        self.write_state_cond(s);
+                        dynasm!(self.ops
+                            ; mov rax, [rsp + 40]
+                            ; mov r10, QWORD crate::codegen::CALL_THREW as i64
+                            ; cmp rax, r10
+                            ; je => exit
+                        );
+                        if let Some(lp) = lit_packed {
+                            dynasm!(self.ops
+                                ; mov rcx, rdi
+                                ; mov rdx, QWORD lp as i64
+                                ; mov rax, QWORD crate::vm::jit_materialize_regexp_lit as *const () as i64
+                                ; call rax
+                                ; mov r10, QWORD crate::codegen::CALL_THREW as i64
+                                ; cmp rax, r10
+                                ; je => exit
+                                ; mov [rbx + 8 * arg_base as i32], rax
+                            );
+                            self.invalidate_window_reg(arg_base);
+                        }
+                        self.call_written(helper, ip, packed, argc);
+                        dynasm!(self.ops ; => done);
+                        if i.rep != Rep::Void {
+                            let (d, st) = self.dst_gpr(v);
+                            dynasm!(self.ops ; mov Rq(d), rax);
+                            self.done_gpr(d, st);
+                        }
+                        return;
+                    }
+                }
                 if super::opt_d3_enabled() && argc <= 3 {
                     match lane {
                         CallLane::Plain {
@@ -10701,24 +10833,33 @@ impl Em<'_> {
                 }
                 let s = i.fs.expect("RegExpMethod has a frame state");
                 #[cfg(not(feature = "safe-sandbox"))]
+                let lit_packed = f.rx_lit_arg0.get(&v).copied();
+                #[cfg(not(feature = "safe-sandbox"))]
                 if let (R::MatchAll | R::Match, RegExpExecMode::CountOnly, Some(a0)) =
                     (op, exec_mode, arg0_v)
                 {
-                    let count_helper: i64 = if matches!(op, R::Match) {
-                        crate::vm::jit_str_match_count_reg as *const () as i64
-                    } else {
-                        crate::vm::jit_str_matchall_count_reg as *const () as i64
+                    let count_helper: i64 = match (op, lit_packed.is_some()) {
+                        (R::Match, true) => crate::vm::jit_str_match_count_lit_reg as *const () as i64,
+                        (R::Match, false) => crate::vm::jit_str_match_count_reg as *const () as i64,
+                        (_, true) => crate::vm::jit_str_matchall_count_lit_reg as *const () as i64,
+                        (_, false) => crate::vm::jit_str_matchall_count_reg as *const () as i64,
                     };
                     self.stress_check(s);
                     let deopt = self.use_stub(Some(s));
                     let rt = self.gpr(this_ssa, RDX);
                     dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
-                    let ra = self.gpr(a0, RDX);
-                    dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    if lit_packed.is_none() {
+                        let ra = self.gpr(a0, RDX);
+                        dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    }
                     let rc = self.gpr(callee_v, RDX);
+                    dynasm!(self.ops ; mov r9, Rq(rc));
+                    if let Some(lp) = lit_packed {
+                        dynasm!(self.ops ; mov r8, QWORD lp as i64);
+                    } else {
+                        dynasm!(self.ops ; mov r8, [rsp + 8]);
+                    }
                     dynasm!(self.ops
-                        ; mov r9, Rq(rc)
-                        ; mov r8, [rsp + 8]
                         ; mov rdx, [rsp + 0]
                         ; mov rcx, rdi
                         ; mov rax, QWORD count_helper
@@ -10764,8 +10905,10 @@ impl Em<'_> {
                     let deopt = self.use_stub(Some(s));
                     let rt = self.gpr(this_ssa, RDX);
                     dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
-                    let ra = self.gpr(a0, RDX);
-                    dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    if lit_packed.is_none() {
+                        let ra = self.gpr(a0, RDX);
+                        dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    }
                     let rc = self.gpr(callee_v, RDX);
                     dynasm!(self.ops ; mov [rsp + 32], Rq(rc));
                     match self.rep(start_v) {
@@ -10799,12 +10942,22 @@ impl Em<'_> {
                             ; mov r10, QWORD req_masks as i64
                             ; mov [rsp + 40], r10
                         );
-                        crate::vm::jit_str_slice_match_spans as *const () as i64
+                        if lit_packed.is_some() {
+                            crate::vm::jit_str_slice_match_spans_lit_reg as *const () as i64
+                        } else {
+                            crate::vm::jit_str_slice_match_spans as *const () as i64
+                        }
+                    } else if lit_packed.is_some() {
+                        crate::vm::jit_str_slice_match_bool_lit_reg as *const () as i64
                     } else {
                         crate::vm::jit_str_slice_match_bool as *const () as i64
                     };
+                    if let Some(lp) = lit_packed {
+                        dynasm!(self.ops ; mov r9, QWORD lp as i64);
+                    } else {
+                        dynasm!(self.ops ; mov r9, [rsp + 8]);
+                    }
                     dynasm!(self.ops
-                        ; mov r9, [rsp + 8]
                         ; mov rdx, [rsp + 0]
                         ; mov rcx, rdi
                         ; mov rax, QWORD helper_ptr
@@ -10837,19 +10990,38 @@ impl Em<'_> {
                         | ((req_str_mask as u64) << 32)
                         | (u64::from(allow_named) << 48)
                         | (u64::from(require_arr_iter) << 49);
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let spans_lit = if op == R::Match { lit_packed } else { None };
+                    #[cfg(feature = "safe-sandbox")]
+                    let spans_lit: Option<u64> = None;
                     let helper_ptr = if op == R::Match {
-                        crate::vm::jit_str_match_spans as *const () as i64
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        if spans_lit.is_some() {
+                            crate::vm::jit_str_match_spans_lit_reg as *const () as i64
+                        } else {
+                            crate::vm::jit_str_match_spans as *const () as i64
+                        }
+                        #[cfg(feature = "safe-sandbox")]
+                        {
+                            crate::vm::jit_str_match_spans as *const () as i64
+                        }
                     } else {
                         crate::vm::jit_regexp_exec_spans as *const () as i64
                     };
                     let rt = self.gpr(this_ssa, RDX);
                     dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
-                    let ra = self.gpr(a0, RDX);
-                    dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    if spans_lit.is_none() {
+                        let ra = self.gpr(a0, RDX);
+                        dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                    }
                     let rc = self.gpr(callee_v, RDX);
+                    dynasm!(self.ops ; mov r9, Rq(rc));
+                    if let Some(lp) = spans_lit {
+                        dynasm!(self.ops ; mov r8, QWORD lp as i64);
+                    } else {
+                        dynasm!(self.ops ; mov r8, [rsp + 8]);
+                    }
                     dynasm!(self.ops
-                        ; mov r9, Rq(rc)
-                        ; mov r8, [rsp + 8]
                         ; mov rdx, [rsp + 0]
                         ; mov rcx, rdi
                         ; mov r10, QWORD req_masks as i64
@@ -10867,6 +11039,10 @@ impl Em<'_> {
                 }
                 let heap = f.heap.expect("Tier O bodies have their helpers");
                 let done = self.ops.new_dynamic_label();
+                #[cfg(not(feature = "safe-sandbox"))]
+                let lit_reg = lit_packed;
+                #[cfg(feature = "safe-sandbox")]
+                let lit_reg: Option<u64> = None;
                 let reg_fast_1arg: Option<(i64, bool)> = if argc == 1 {
                     match (op, exec_mode) {
                         (R::Test, _) => Some((crate::vm::jit_d3_regexp_test as *const () as i64, false)),
@@ -10874,10 +11050,26 @@ impl Em<'_> {
                             Some((crate::vm::jit_regexp_exec_bool_reg as *const () as i64, false))
                         }
                         (R::Match, RegExpExecMode::BoolOnly) => {
-                            Some((crate::vm::jit_str_match_bool_reg as *const () as i64, false))
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            let h = if lit_reg.is_some() {
+                                crate::vm::jit_str_match_bool_lit_reg as *const () as i64
+                            } else {
+                                crate::vm::jit_str_match_bool_reg as *const () as i64
+                            };
+                            #[cfg(feature = "safe-sandbox")]
+                            let h = crate::vm::jit_str_match_bool_reg as *const () as i64;
+                            Some((h, false))
                         }
                         (R::Match, RegExpExecMode::Normal) => {
-                            Some((crate::vm::jit_str_match_direct_reg as *const () as i64, true))
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            let h = if lit_reg.is_some() {
+                                crate::vm::jit_str_match_lit_reg as *const () as i64
+                            } else {
+                                crate::vm::jit_str_match_direct_reg as *const () as i64
+                            };
+                            #[cfg(feature = "safe-sandbox")]
+                            let h = crate::vm::jit_str_match_direct_reg as *const () as i64;
+                            Some((h, true))
                         }
                         _ => None,
                     }
@@ -10887,16 +11079,22 @@ impl Em<'_> {
                 if let (Some((helper_ptr, may_throw)), Some(a0)) = (reg_fast_1arg, arg0_v) {
                     if self.rep(this_ssa) == Rep::Tagged
                         && self.rep(callee_v) == Rep::Tagged
-                        && self.rep(a0) == Rep::Tagged
+                        && (lit_reg.is_some() || self.rep(a0) == Rep::Tagged)
                     {
                         let rt = self.gpr(this_ssa, RDX);
                         dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
-                        let ra = self.gpr(a0, RDX);
-                        dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                        if lit_reg.is_none() {
+                            let ra = self.gpr(a0, RDX);
+                            dynasm!(self.ops ; mov [rsp + 8], Rq(ra));
+                        }
                         let rc = self.gpr(callee_v, RDX);
+                        dynasm!(self.ops ; mov r9, Rq(rc));
+                        if let Some(lp) = lit_reg {
+                            dynasm!(self.ops ; mov r8, QWORD lp as i64);
+                        } else {
+                            dynasm!(self.ops ; mov r8, [rsp + 8]);
+                        }
                         dynasm!(self.ops
-                            ; mov r9, Rq(rc)
-                            ; mov r8, [rsp + 8]
                             ; mov rdx, [rsp + 0]
                             ; mov rcx, rdi
                             ; mov rax, QWORD helper_ptr
@@ -10922,6 +11120,20 @@ impl Em<'_> {
                                 ; cmp rax, r10
                                 ; je => exit
                             );
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            if let Some(lp) = lit_reg {
+                                dynasm!(self.ops
+                                    ; mov rcx, rdi
+                                    ; mov rdx, QWORD lp as i64
+                                    ; mov rax, QWORD crate::vm::jit_materialize_regexp_lit as *const () as i64
+                                    ; call rax
+                                    ; mov r10, QWORD crate::codegen::CALL_THREW as i64
+                                    ; cmp rax, r10
+                                    ; je => exit
+                                    ; mov [rbx + 8 * arg_base as i32], rax
+                                );
+                                self.invalidate_window_reg(arg_base);
+                            }
                         } else {
                             dynasm!(self.ops
                                 ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
@@ -10929,32 +11141,62 @@ impl Em<'_> {
                                 ; jne => done
                             );
                             self.write_state_cond(s);
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            if let Some(lp) = lit_reg {
+                                let exit = self.add_raw_bail(ip);
+                                dynasm!(self.ops
+                                    ; mov rcx, rdi
+                                    ; mov rdx, QWORD lp as i64
+                                    ; mov rax, QWORD crate::vm::jit_materialize_regexp_lit as *const () as i64
+                                    ; call rax
+                                    ; mov r10, QWORD crate::codegen::CALL_THREW as i64
+                                    ; cmp rax, r10
+                                    ; je => exit
+                                    ; mov [rbx + 8 * arg_base as i32], rax
+                                );
+                                self.invalidate_window_reg(arg_base);
+                            }
                         }
                     } else {
+                        debug_assert!(lit_reg.is_none());
                         self.write_state(s);
                     }
                 } else if let (R::Replace, 2, Some(a0), Some(a1)) = (op, argc, arg0_v, arg1_v) {
                     if self.rep(this_ssa) == Rep::Tagged
                         && self.rep(callee_v) == Rep::Tagged
-                        && self.rep(a0) == Rep::Tagged
+                        && (lit_reg.is_some() || self.rep(a0) == Rep::Tagged)
                         && self.rep(a1) == Rep::Tagged
                     {
                         let rt = self.gpr(this_ssa, RDX);
                         dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
-                        let ra0 = self.gpr(a0, RDX);
-                        dynasm!(self.ops ; mov [rsp + 8], Rq(ra0));
+                        if lit_reg.is_none() {
+                            let ra0 = self.gpr(a0, RDX);
+                            dynasm!(self.ops ; mov [rsp + 8], Rq(ra0));
+                        }
                         let ra1 = self.gpr(a1, RDX);
                         dynasm!(self.ops ; mov [rsp + 16], Rq(ra1));
                         let rc = self.gpr(callee_v, RDX);
                         let slow_flush = self.ops.new_dynamic_label();
                         let exit = self.add_raw_bail(ip);
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        let rep_helper = if let Some(lp) = lit_reg {
+                            dynasm!(self.ops ; mov r8, QWORD lp as i64);
+                            crate::vm::jit_str_replace_lit_reg as *const () as i64
+                        } else {
+                            dynasm!(self.ops ; mov r8, [rsp + 8]);
+                            crate::vm::jit_str_replace_direct_reg as *const () as i64
+                        };
+                        #[cfg(feature = "safe-sandbox")]
+                        let rep_helper = {
+                            dynasm!(self.ops ; mov r8, [rsp + 8]);
+                            crate::vm::jit_str_replace_direct_reg as *const () as i64
+                        };
                         dynasm!(self.ops
                             ; mov [rsp + 32], Rq(rc)
                             ; mov r9, [rsp + 16]
-                            ; mov r8, [rsp + 8]
                             ; mov rdx, [rsp + 0]
                             ; mov rcx, rdi
-                            ; mov rax, QWORD crate::vm::jit_str_replace_direct_reg as *const () as i64
+                            ; mov rax, QWORD rep_helper
                             ; call rax
                             ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
                             ; cmp rax, r10
@@ -10972,10 +11214,26 @@ impl Em<'_> {
                             ; cmp rax, r10
                             ; je => exit
                         );
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        if let Some(lp) = lit_reg {
+                            dynasm!(self.ops
+                                ; mov rcx, rdi
+                                ; mov rdx, QWORD lp as i64
+                                ; mov rax, QWORD crate::vm::jit_materialize_regexp_lit as *const () as i64
+                                ; call rax
+                                ; mov r10, QWORD crate::codegen::CALL_THREW as i64
+                                ; cmp rax, r10
+                                ; je => exit
+                                ; mov [rbx + 8 * arg_base as i32], rax
+                            );
+                            self.invalidate_window_reg(arg_base);
+                        }
                     } else {
+                        debug_assert!(lit_reg.is_none());
                         self.write_state(s);
                     }
                 } else {
+                    debug_assert!(lit_reg.is_none());
                     self.write_state(s);
                 }
                 let direct_on = match op {
@@ -16888,7 +17146,13 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
             argc,
             lane: CallLane::Plain { .. },
             ..
-        } => *argc <= 3 && f.captured.get(ip).is_none_or(|&cl| d3_captured_ok(cl, *argc)),
+        } => {
+            #[cfg(not(feature = "safe-sandbox"))]
+            if f.rx_lit_ips.contains(ip) {
+                return false;
+            }
+            *argc <= 3 && f.captured.get(ip).is_none_or(|&cl| d3_captured_ok(cl, *argc))
+        }
         Op::CallOut {
             argc,
             lane: CallLane::Method { intr, .. },

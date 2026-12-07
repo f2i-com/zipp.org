@@ -644,6 +644,8 @@ impl<'p> Vm<'p> {
             regexp_literal_sites: rustc_hash::FxHashMap::default(),
             regexp_literal_cores: rustc_hash::FxHashMap::default(),
             regexp_vehicle: 0,
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            regexp_lit_cache: Vec::new(),
             json_shapes: Default::default(),
             json_key_plans: Default::default(),
             regex_twin_defer: rustc_hash::FxHashMap::default(),
@@ -816,6 +818,7 @@ impl<'p> Vm<'p> {
             object_ctor: 0,
             global_fn_intrinsics: [0; crate::bytecode::GlobalFn::COUNT],
             regexp_method_intrinsics: [0; crate::bytecode::RegExpMethod::COUNT],
+            str_split_intrinsic: 0,
             regexp_protocol_intrinsics: [0;
                 crate::vm::proxy_regexp::REGEXP_PROTOCOL_INTRINSIC_COUNT],
             str_proto: 0,

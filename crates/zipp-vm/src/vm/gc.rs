@@ -858,6 +858,12 @@ impl Vm<'_> {
         if self.regexp_vehicle != 0 {
             root_idx!(self.regexp_vehicle);
         }
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        for e in &self.regexp_lit_cache {
+            if e.vehicle != 0 && e.vehicle != u32::MAX {
+                root_idx!(e.vehicle);
+            }
+        }
         #[cfg(feature = "node")]
         {
             root_val!(self.node_exit_hook);
@@ -1192,6 +1198,9 @@ impl Vm<'_> {
         // bits-only identity check accept an unrelated object (ABA).
         for &i in &self.regexp_method_intrinsics {
             root_idx!(i);
+        }
+        if self.str_split_intrinsic != 0 {
+            root_idx!(self.str_split_intrinsic);
         }
         for &i in &self.regexp_protocol_intrinsics {
             root_idx!(i);

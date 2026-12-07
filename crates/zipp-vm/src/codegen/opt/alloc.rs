@@ -205,7 +205,14 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
                 if !d3_mode {
                     if let Some(s) = i.fs {
                         // A state written after a native call is read after it.
-                        let at = if i.op.state_after_call() { pv + 1 } else { pv };
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        let split_after = matches!(
+                            i.op,
+                            Op::CallOut { ip, .. } if f.split_sites.contains(&ip)
+                        );
+                        #[cfg(feature = "safe-sandbox")]
+                        let split_after = false;
+                        let at = if i.op.state_after_call() || split_after { pv + 1 } else { pv };
                         f.states[s as usize].for_each_val(|u| extend(u as usize, at, &mut start, &mut end));
                     }
                 }

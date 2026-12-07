@@ -8521,3 +8521,355 @@ pub(crate) fn rewrite_pure_factory_calls(
         }
     }
 }
+
+/// Elide single-use non-escaping inline `NewRegExp` literals (`/pat/flags`)
+/// passed directly as `arg0` to `str.replace`, `str.match` (all exec modes,
+/// including `slice_from`), `str.matchAll` (`CountOnly`), or `str.split`
+/// (`split_sites`, Step 37A). The fast path borrows a hidden main-realm
+/// `HeapObj::RegExp` vehicle from `Vm::regexp_lit_cache`; on decline, either
+/// a fresh `RegExp` is materialized lazily via `jit_materialize_regexp_lit`
+/// or (`CountOnly`/`Spans`) the guard bails cleanly to `NewRegExp`'s `ip`.
+#[cfg(not(feature = "safe-sandbox"))]
+pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncProto) {
+    use crate::bytecode::{Instr, RegExpMethod as R};
+    let new_re_helper = crate::vm::jit_new_regexp_ic as *const () as u64;
+    let code = &proto.code;
+    if code.len() < 3 {
+        return;
+    }
+    let has_any_new_re = f.blocks.iter().any(|b| {
+        b.insts.iter().any(|&iv| {
+            matches!(
+                f.insts[iv as usize].op,
+                Op::CallOut {
+                    helper,
+                    argc: 0,
+                    lane: CallLane::None,
+                    ..
+                } if helper == new_re_helper
+            )
+        })
+    });
+    if !has_any_new_re {
+        return;
+    }
+
+    let mut is_target = vec![false; code.len()];
+    for ins in code {
+        let t_opt = match *ins {
+            Instr::Jump { target }
+            | Instr::JumpIfFalse { target, .. }
+            | Instr::JumpIfTrue { target, .. }
+            | Instr::JumpIfNotLt { target, .. }
+            | Instr::JumpIfNotLe { target, .. }
+            | Instr::JumpFinally { target, .. }
+            | Instr::PushFinally { target, .. } => Some(target as usize),
+            Instr::PushHandler { catch_target, .. } => Some(catch_target as usize),
+            _ => None,
+        };
+        if let Some(t) = t_opt {
+            if t < is_target.len() {
+                is_target[t] = true;
+            }
+        }
+    }
+
+    let mut use_count = vec![0u32; f.insts.len()];
+    for b in &f.blocks {
+        for &iv in &b.insts {
+            f.insts[iv as usize].op.for_each_operand(|u| {
+                if let Some(c) = use_count.get_mut(u as usize) {
+                    *c = c.saturating_add(1);
+                }
+            });
+        }
+        match b.term {
+            Term::Branch { cond: u, .. } | Term::Switch { val: u, .. } | Term::Return(u) => {
+                if let Some(c) = use_count.get_mut(u as usize) {
+                    *c = c.saturating_add(1);
+                }
+            }
+            Term::Jump(_) | Term::Exit => {}
+        }
+    }
+
+    struct ElidePlan {
+        bi: usize,
+        v_re: V,
+        v_call: V,
+        call_ip: u32,
+        lit_packed: u64,
+        re_fs: Option<u32>,
+    }
+    let mut plans: Vec<ElidePlan> = Vec::new();
+    let mut claimed_calls: rustc_hash::FxHashSet<V> = rustc_hash::FxHashSet::default();
+
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (k, &v_re) in b.insts.iter().enumerate() {
+            if use_count[v_re as usize] != 1 {
+                continue;
+            }
+            let inst_re = &f.insts[v_re as usize];
+            let Op::CallOut {
+                helper,
+                ip: ip_re,
+                argc: 0,
+                lane: CallLane::None,
+                ..
+            } = inst_re.op
+            else {
+                continue;
+            };
+            if helper != new_re_helper || ip_re < 2 {
+                continue;
+            }
+            let Some(s_re) = inst_re.fs else {
+                continue;
+            };
+            let ip_u = ip_re as usize;
+            if is_target[ip_u] || is_target[ip_u - 1] {
+                continue;
+            }
+            let (
+                Some(&Instr::LoadConst { dst: p_d, idx: pat_c }),
+                Some(&Instr::LoadConst { dst: f_d, idx: flg_c }),
+                Some(&Instr::NewRegExp {
+                    pattern: pt,
+                    flags: ft,
+                    is_construct: true,
+                    ..
+                }),
+            ) = (code.get(ip_u - 2), code.get(ip_u - 1), code.get(ip_u))
+            else {
+                continue;
+            };
+            if p_d != pt
+                || f_d != ft
+                || pt == ft
+                || (pat_c as usize) >= proto.constants.len()
+                || (flg_c as usize) >= proto.constants.len()
+            {
+                continue;
+            }
+            let Some(lit_packed) = crate::vm::pack_rx_lit(f.func_id, pat_c, flg_c) else {
+                continue;
+            };
+
+            let mut matched: Option<(V, u32, u16, bool)> = None;
+            for &vc in &b.insts[k + 1..] {
+                let ic = &f.insts[vc as usize];
+                let hit = match ic.op {
+                    Op::RegExpMethod {
+                        op: R::Replace,
+                        argc: 2,
+                        arg_base,
+                        arg0_v: Some(a0),
+                        arg1_v: Some(a1),
+                        this_ssa,
+                        callee_v,
+                        ip: call_ip,
+                        ..
+                    } if a0 == v_re
+                        && this_ssa != v_re
+                        && callee_v != v_re
+                        && a1 != v_re
+                        && f.insts[this_ssa as usize].rep == Rep::Tagged
+                        && f.insts[callee_v as usize].rep == Rep::Tagged
+                        && f.insts[a1 as usize].rep == Rep::Tagged =>
+                    {
+                        Some((call_ip, arg_base, false))
+                    }
+                    Op::RegExpMethod {
+                        op: R::Match,
+                        exec_mode,
+                        argc: 1,
+                        arg_base,
+                        arg0_v: Some(a0),
+                        arg1_v,
+                        this_ssa,
+                        callee_v,
+                        ip: call_ip,
+                        ..
+                    } if a0 == v_re
+                        && this_ssa != v_re
+                        && callee_v != v_re
+                        && arg1_v != Some(v_re)
+                        && f.insts[this_ssa as usize].rep == Rep::Tagged
+                        && f.insts[callee_v as usize].rep == Rep::Tagged =>
+                    {
+                        if arg1_v.is_some() {
+                            // `slice_from` fusion: `s_call` must already point at
+                            // or before `NewRegExp` (`slice`'s IP).
+                            ic.fs
+                                .filter(|&sc| f.states[sc as usize].ip <= ip_re)
+                                .map(|_| (call_ip, arg_base, false))
+                        } else {
+                            let use_re_fs = matches!(
+                                exec_mode,
+                                RegExpExecMode::CountOnly | RegExpExecMode::Spans { .. }
+                            );
+                            Some((call_ip, arg_base, use_re_fs))
+                        }
+                    }
+                    Op::RegExpMethod {
+                        op: R::MatchAll,
+                        exec_mode: RegExpExecMode::CountOnly,
+                        argc: 1,
+                        arg_base,
+                        arg0_v: Some(a0),
+                        this_ssa,
+                        callee_v,
+                        ip: call_ip,
+                        ..
+                    } if a0 == v_re
+                        && this_ssa != v_re
+                        && callee_v != v_re
+                        && f.insts[this_ssa as usize].rep == Rep::Tagged
+                        && f.insts[callee_v as usize].rep == Rep::Tagged =>
+                    {
+                        Some((call_ip, arg_base, true))
+                    }
+                    Op::CallOut {
+                        ip: call_ip,
+                        argc,
+                        lane:
+                            CallLane::Plain {
+                                callee_v,
+                                this_v: Some(tv),
+                                arg_base,
+                                args_v: [Some(a0), a1_opt, None],
+                                ..
+                            },
+                        ..
+                    } if (argc == 1 || argc == 2)
+                        && f.split_sites.contains(&call_ip)
+                        && a0 == v_re
+                        && callee_v != v_re
+                        && tv != v_re
+                        && a1_opt != Some(v_re)
+                        && f.insts[callee_v as usize].rep == Rep::Tagged
+                        && f.insts[tv as usize].rep == Rep::Tagged
+                        && a1_opt.is_none_or(|a1| {
+                            matches!(f.insts[a1 as usize].rep, Rep::Tagged | Rep::I32)
+                        }) =>
+                    {
+                        Some((call_ip, arg_base, false))
+                    }
+                    _ => None,
+                };
+                if let Some((call_ip, arg_base, use_re_fs)) = hit {
+                    matched = Some((vc, call_ip, arg_base, use_re_fs));
+                    break;
+                }
+                // Only skip strictly pure, non-deopting, non-mutating ops
+                // between `NewRegExp` and its consumer.
+                let pure_skip = ic.fs.is_none()
+                    && matches!(
+                        ic.op,
+                        Op::ConstI32(_)
+                            | Op::ConstF64(_)
+                            | Op::ConstBool(_)
+                            | Op::ConstTagged(_)
+                            | Op::Param(_)
+                            | Op::I32ToF64(_)
+                            | Op::Box(_)
+                            | Op::UpvalGet(_)
+                    );
+                if !pure_skip {
+                    break;
+                }
+            }
+            let Some((v_call, call_ip, arg_base, use_re_fs)) = matched else {
+                continue;
+            };
+            if claimed_calls.contains(&v_call) {
+                continue;
+            }
+            let Some(s_call) = f.insts[v_call as usize].fs else {
+                continue;
+            };
+            if use_re_fs {
+                if f.states[s_re as usize].ip != ip_re {
+                    continue;
+                }
+                let mut in_re_fs = false;
+                f.states[s_re as usize].for_each_val(|u| {
+                    if u == v_re {
+                        in_re_fs = true;
+                    }
+                });
+                if in_re_fs {
+                    continue;
+                }
+            }
+
+            // Ensure `v_re` never escapes into any `entry_state` or any live
+            // `FrameState` other than `(arg_base, v_re)` in `v_call`'s own
+            // `FrameState` `s_call`.
+            let mut escapes = false;
+            'fs_check: for blk in &f.blocks {
+                if let Some((_, ref regs)) = blk.entry_state {
+                    if regs.iter().any(|&(_, u)| u == v_re) {
+                        escapes = true;
+                        break 'fs_check;
+                    }
+                }
+                for &iv in &blk.insts {
+                    let Some(sid) = f.insts[iv as usize].fs else {
+                        continue;
+                    };
+                    let st = &f.states[sid as usize];
+                    if iv == v_call && sid == s_call {
+                        if st.regs.iter().any(|&(r, u)| u == v_re && r != arg_base)
+                            || st.virt_cells.iter().any(|&(_, u)| u == v_re)
+                            || st
+                                .virt_closures
+                                .iter()
+                                .any(|(_, _, caps)| caps.iter().any(|&(_, u)| u == v_re))
+                        {
+                            escapes = true;
+                            break 'fs_check;
+                        }
+                    } else {
+                        st.for_each_val(|u| {
+                            if u == v_re {
+                                escapes = true;
+                            }
+                        });
+                        if escapes {
+                            break 'fs_check;
+                        }
+                    }
+                }
+            }
+            if escapes {
+                continue;
+            }
+
+            claimed_calls.insert(v_call);
+            plans.push(ElidePlan {
+                bi,
+                v_re,
+                v_call,
+                call_ip,
+                lit_packed,
+                re_fs: use_re_fs.then_some(s_re),
+            });
+        }
+    }
+
+    for p in plans {
+        if let Some(s_re) = p.re_fs {
+            let mut cloned = f.states[s_re as usize].clone();
+            cloned.why = p.call_ip;
+            let new_sid = f.states.len() as u32;
+            f.states.push(cloned);
+            f.insts[p.v_call as usize].fs = Some(new_sid);
+        }
+        f.insts[p.v_re as usize].op = Op::ConstTagged(crate::value::Value::UNDEFINED.bits());
+        f.insts[p.v_re as usize].fs = None;
+        f.blocks[p.bi].insts.retain(|&iv| iv != p.v_re);
+        f.rx_lit_arg0.insert(p.v_call, p.lit_packed);
+        f.rx_lit_ips.insert(p.call_ip);
+    }
+}

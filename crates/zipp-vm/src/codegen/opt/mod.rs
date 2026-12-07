@@ -1049,6 +1049,44 @@ pub(crate) fn compile(
         hoist::fuse_match_count(&mut func, env.generic);
     }
     #[cfg(not(feature = "safe-sandbox"))]
+    if crate::vm::opt_split_direct_enabled() {
+        for (ip, ins) in proto.code.iter().enumerate() {
+            let is_split = match *ins {
+                crate::bytecode::Instr::CallWithThis {
+                    callee, argc, name, ..
+                } if argc == 1 || argc == 2 => {
+                    let resolved = if name != crate::bytecode::NO_NAME {
+                        Some(name)
+                    } else {
+                        proto.code[..ip].iter().rev().find_map(|prev| match *prev {
+                            crate::bytecode::Instr::GetProp { dst, name, .. } if dst == callee => {
+                                Some(name)
+                            }
+                            _ => None,
+                        })
+                    };
+                    resolved
+                        .and_then(|n| proto.string_constants.get(n as usize))
+                        .is_some_and(|k| k == "split")
+                }
+                crate::bytecode::Instr::CallMethod { name, argc, .. } if argc == 1 || argc == 2 => {
+                    proto
+                        .string_constants
+                        .get(name as usize)
+                        .is_some_and(|k| k == "split")
+                }
+                _ => false,
+            };
+            if is_split {
+                func.split_sites.insert(ip as u32);
+            }
+        }
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
+    if crate::vm::opt_rx_lit_elide_enabled() {
+        hoist::elide_regexp_literals(&mut func, proto);
+    }
+    #[cfg(not(feature = "safe-sandbox"))]
     if opt_stack_lit_sroa_enabled() {
         hoist::scalarize_stack_lits(&mut func);
     }

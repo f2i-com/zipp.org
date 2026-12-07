@@ -3985,6 +3985,113 @@ impl<'p> Vm<'p> {
         Some(idx)
     }
 
+    /// Materialize a fresh `RegExp` object for an elided inline literal on the
+    /// slow fallback path (`jit_materialize_regexp_lit`).
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn regexp_literal_object_fresh(
+        &mut self,
+        func_id: u32,
+        pat: u32,
+        flg: u32,
+    ) -> Result<Value, Thrown> {
+        self.regexp_literal_object(func_id, pat, flg)
+    }
+
+    /// Look up (or lazily populate) a hidden main-realm `HeapObj::RegExp`
+    /// vehicle for `(func_id, pat, flg)` in the direct-mapped 256-slot cache,
+    /// resetting `last_index` to `0` if dirty. Zero `FxHashMap` probe, zero
+    /// `Arc` refcount churn, and zero heap allocation on hit. Returns `Ok(None)`
+    /// for child realms or lone-surrogate exact-source literals.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn regexp_lit_cached_vehicle(
+        &mut self,
+        func_id: u32,
+        pat: u32,
+        flg: u32,
+    ) -> Result<Option<u32>, Thrown> {
+        if !self.realm_global_objs.is_empty() {
+            return Ok(None);
+        }
+        let slot = ((func_id.wrapping_mul(0x9e37_79b1)
+            ^ pat.wrapping_mul(0x85eb_ca77)
+            ^ flg.wrapping_mul(0xc2b2_ae35)) as usize)
+            & 255;
+        if let Some(&e) = self.regexp_lit_cache.get(slot) {
+            if e.vehicle != 0 && e.func_id == func_id && e.pat == pat && e.flg == flg {
+                if e.vehicle == u32::MAX {
+                    return Ok(None);
+                }
+                if matches!(
+                    self.heap.get(e.vehicle),
+                    HeapObj::RegExp(r) if r.last_index != Value::int(0)
+                ) {
+                    self.heap.set_regexp_last_index(e.vehicle, Value::int(0));
+                }
+                return Ok(Some(e.vehicle));
+            }
+        }
+        self.regexp_lit_cached_vehicle_miss(slot, func_id, pat, flg)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[cold]
+    #[inline(never)]
+    fn regexp_lit_cached_vehicle_miss(
+        &mut self,
+        slot: usize,
+        func_id: u32,
+        pat: u32,
+        flg: u32,
+    ) -> Result<Option<u32>, Thrown> {
+        if self.regexp_lit_cache.is_empty() {
+            self.regexp_lit_cache = vec![crate::vm::RegExpLitCacheSlot::default(); 256];
+        }
+        let core_opt = match self.regexp_literal_entry(func_id, pat, flg) {
+            Some(entry) => entry.clone(),
+            None => self.regexp_literal_core_build(func_id, pat, flg)?,
+        };
+        let Some(core) = core_opt else {
+            self.regexp_lit_cache[slot] = crate::vm::RegExpLitCacheSlot {
+                func_id,
+                pat,
+                flg,
+                vehicle: u32::MAX,
+            };
+            return Ok(None);
+        };
+        let prev = self.regexp_lit_cache[slot].vehicle;
+        let idx = if prev != 0 && prev != u32::MAX {
+            if let HeapObj::RegExp(re) = self.heap.get_mut(prev) {
+                re.core = core;
+                re.last_index = Value::int(0);
+                prev
+            } else {
+                let i = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
+                    core,
+                    last_index: Value::int(0),
+                }));
+                self.install_regexp_proto(i);
+                i
+            }
+        } else {
+            let i = self.heap.alloc(HeapObj::RegExp(crate::heap::RegExpData {
+                core,
+                last_index: Value::int(0),
+            }));
+            self.install_regexp_proto(i);
+            i
+        };
+        self.regexp_lit_cache[slot] = crate::vm::RegExpLitCacheSlot {
+            func_id,
+            pat,
+            flg,
+            vehicle: idx,
+        };
+        Ok(Some(idx))
+    }
+
     /// A new RegExp's [[Prototype]], as RegExpAlloc gives it.
     fn install_regexp_proto(&mut self, idx: u32) {
         // RegExpAlloc is OrdinaryCreateFromConstructor(%RegExp%, "%RegExp.prototype%"),

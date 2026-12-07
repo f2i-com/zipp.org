@@ -3599,7 +3599,7 @@ impl<'p> Vm<'p> {
     /// it. The statics name the last successful attempt. `None` declines
     /// before any effect.
     #[cfg(not(feature = "safe-sandbox"))]
-    fn regexp_split_scan(
+    pub(crate) fn regexp_split_scan(
         &mut self,
         re: u32,
         input: Value,
