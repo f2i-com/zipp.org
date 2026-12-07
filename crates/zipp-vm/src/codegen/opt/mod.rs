@@ -439,6 +439,27 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_PARTIAL_PRUNE_MUT=1`: stop pruning cold non-entry
+    /// mutating blocks whose successors can deopt inside
+    /// `d3_partial_commit_tail_blocks` (same-binary A/B).
+    fn opt_d3_partial_prune_mut_enabled() = "ZIPP_NO_OPT_D3_PARTIAL_PRUNE_MUT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_SUBSTRING=1`: disable D3 zero-GC admission of
+    /// `MethodIntr::Substring` (`String.prototype.slice`/`substring`)
+    /// (same-binary A/B).
+    fn opt_d3_substring_enabled() = "ZIPP_NO_OPT_D3_SUBSTRING"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_UPVAL_NO_RESHAPE=1`: keep `Op::UpvalSet` in
+    /// `Op::may_reshape()` instead of treating closure cell writes like
+    /// `Op::CellSet` (same-binary A/B).
+    fn opt_upval_no_reshape_enabled() = "ZIPP_NO_OPT_UPVAL_NO_RESHAPE"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_D3_PARTIAL_WIDE=1`: keep call-free `d3_partial_pure_blocks`
     /// capped at `<= 20` blocks / `<= 64` values instead of admitting loop-free
     /// switch/state bodies up to `<= 56` blocks / `<= 160` values (same-binary A/B).

@@ -795,6 +795,105 @@ fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64
         .bits()
 }
 
+/// Zero-GC D3 helper body for `str.slice(a[, b])` and `str.substring(a[, b])`.
+/// Declines (`SELF_CALL_DEOPT`) on GC demand, multi-realm execution, overridden
+/// `%String.prototype%` method, non-flat/non-ASCII receivers (`Cons`), or
+/// non-integral numeric arguments so D3 callers never trigger a collection.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline(always)]
+fn d3_str_sub_impl(
+    vm: &mut Vm,
+    recv_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    is_slice: bool,
+) -> u64 {
+    if vm.heap.gc_requested() || vm.gc_stress || !vm.realm_global_objs.is_empty() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let name = if is_slice { "slice" } else { "substring" };
+    if !vm.string_method_is_intrinsic(name) {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let r = Value::from_bits(recv_bits);
+    if !r.is_heap() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let len = match vm.heap.get(r.heap_index()) {
+        crate::heap::HeapObj::Str(js) if js.is_ascii() => js.units() as i64,
+        _ => return crate::codegen::SELF_CALL_DEOPT,
+    };
+    let as_i64 = |v: Value| -> Option<i64> {
+        if v.is_int() {
+            Some(v.as_int() as i64)
+        } else if v.is_number() {
+            let d = v.as_f64();
+            (d.fract() == 0.0 && d.abs() < 9.007_199_254_740_992e15).then_some(d as i64)
+        } else {
+            None
+        }
+    };
+    let a = Value::from_bits(arg0_bits);
+    let Some(ax) = (if a == Value::UNDEFINED { Some(0) } else { as_i64(a) }) else {
+        return crate::codegen::SELF_CALL_DEOPT;
+    };
+    let b = Value::from_bits(arg1_bits);
+    let bx = if b == Value::UNDEFINED {
+        None
+    } else {
+        let Some(v) = as_i64(b) else {
+            return crate::codegen::SELF_CALL_DEOPT;
+        };
+        Some(v)
+    };
+    let (mut x, mut y) = (ax, bx.unwrap_or(len));
+    if is_slice {
+        if x < 0 {
+            x += len;
+        }
+        if y < 0 {
+            y += len;
+        }
+        x = x.clamp(0, len);
+        y = y.clamp(0, len);
+        if x >= y {
+            return Value::heap(crate::heap::INTERN_EMPTY).bits();
+        }
+    } else {
+        x = x.clamp(0, len);
+        y = y.clamp(0, len);
+        if x > y {
+            core::mem::swap(&mut x, &mut y);
+        }
+    }
+    vm.ascii_slice_value(r.heap_index(), x as usize..y as usize)
+        .bits()
+}
+
+/// D3 zero-GC Win64 helper for `str.slice(a[, b])` (`arg1_bits = UNDEFINED` for 1-arg).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_d3_str_slice(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    d3_str_sub_impl(vm, recv_bits, arg0_bits, arg1_bits, true)
+}
+
+/// D3 zero-GC Win64 helper for `str.substring(a[, b])` (`arg1_bits = UNDEFINED` for 1-arg).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_d3_str_substring(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+) -> u64 {
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    d3_str_sub_impl(vm, recv_bits, arg0_bits, arg1_bits, false)
+}
+
 /// Win64 helper for the 1-argument Map/Set lookups — `m.get(k)`, `m.has(k)`,
 /// `s.has(v)`. `op` selects: 0 = Map.get, 1 = Map.has, 2 = Set.has.
 ///

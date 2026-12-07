@@ -1260,7 +1260,6 @@ impl Op {
                 | Op::AddRun { .. }
                 | Op::AddT(..)
                 | Op::StrAppend(..)
-                | Op::UpvalSet(..)
                 | Op::GetPropShape { slow: PropSlow::Top { .. }, .. }
                 | Op::LoadSlotOrSlow { slow: PropSlow::Top { .. }, .. }
                 | Op::GetPropPoly { slow: PropSlow::Top { .. }, .. }
@@ -1305,6 +1304,7 @@ impl Op {
                 | Op::GetPriv { .. }
                 | Op::SetPriv { .. }
         ) || (!super::opt_local_closure_sroa_enabled() && matches!(self, Op::GetIndex { .. }))
+            || (!super::opt_upval_no_reshape_enabled() && matches!(self, Op::UpvalSet(..)))
     }
 
     /// Whether the op writes its frame state after a hot-path native call (a

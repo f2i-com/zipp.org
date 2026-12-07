@@ -4358,6 +4358,7 @@ pub(crate) fn optimize_regexp_exec(
                     | Op::RegExpLitTest { .. }
                     | Op::RegExpLitProbe { .. }
                     | Op::CellSet { checked: true, .. }
+                    | Op::UpvalSet(..)
                     | Op::AllocOut { .. }
                     | Op::NewArrayLit { .. }
                     | Op::NewEmptyColl { .. }
