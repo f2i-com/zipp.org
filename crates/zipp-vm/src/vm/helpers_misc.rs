@@ -1038,15 +1038,20 @@ pub(crate) extern "win64" fn jit_coll_lookup_direct(
             _ => crate::codegen::SELF_CALL_DEOPT,
         };
     }
-    let branded = matches!(
-        (vm.heap.get(idx), op),
-        (HeapObj::Map { .. }, 0 | 1) | (HeapObj::Set(_), 2)
-    );
-    if !branded {
-        return crate::codegen::SELF_CALL_DEOPT;
-    }
+    // Skip populating the 4096-slot (128 KB) `coll_lookup_memo` for oversized
+    // collections (> 8192 slots) whose bulk unique probes cannot fit in the
+    // memo and would otherwise thrash cache lines and evict small hot sets.
+    const COLL_LOOKUP_MEMO_MAX_ENTRIES: usize = 8192;
+    let memo_ok = match (vm.heap.get(idx), op) {
+        (HeapObj::Map { keys, .. }, 0 | 1) => keys.len() <= COLL_LOOKUP_MEMO_MAX_ENTRIES,
+        (HeapObj::Set(items), 2) => items.len() <= COLL_LOOKUP_MEMO_MAX_ENTRIES,
+        _ => return crate::codegen::SELF_CALL_DEOPT,
+    };
     let ans = coll_lookup_proven(vm, idx, key_bits, op);
-    if crate::vm::coll_lookup_memo_enabled() && idx < (1 << 30) {
+    if crate::vm::coll_lookup_memo_enabled()
+        && idx < (1 << 30)
+        && (memo_ok || !crate::vm::coll_memo_size_cap_enabled())
+    {
         let key = Value::from_bits(key_bits);
         if key.is_heap() {
             let kidx = key.heap_index();
@@ -5483,6 +5488,12 @@ pub(crate) extern "win64" fn jit_set_index(
                     // into a list of the object's own, a malloc and a free an
                     // object). `init_prop_cache` is the literals' memo of
                     // the same step (`init_data_prop_dyn_object`).
+                    // Scope under `shape::data_keys()` (matching `m.push_data`
+                    // below and `JSON.parse`) so dynamic random-key records
+                    // (`obj[word + "_" + j]`) stop minting shapes/plans at
+                    // `DATA_SHAPE_MAX` instead of flooding the global table.
+                    let _data = crate::vm::plain_add_data_keys_enabled()
+                        .then(crate::shape::data_keys);
                     let slot = init_prop_cache_slot_hashed(before, khash);
                     let n = crate::shape::len(before) as usize;
                     let after = crate::shape::add(
@@ -5490,7 +5501,11 @@ pub(crate) extern "win64" fn jit_set_index(
                         k_ref,
                         crate::shape::attr_bits(true, true, true, false),
                     );
-                    let plan = shape_key_plan(vm, after).filter(|p| p.len() == n + 1);
+                    let plan = if after == crate::shape::DICT {
+                        None
+                    } else {
+                        shape_key_plan(vm, after).filter(|p| p.len() == n + 1)
+                    };
                     if plan.is_some() {
                         vm.init_prop_cache[slot] = (before, after);
                     }
@@ -11421,6 +11436,54 @@ pub(crate) extern "win64" fn jit_concat_chain_fast(
                 }
             }
         }
+    }
+    // When a `StrConcatChain` begins from a small `Cons` (e.g. `str + ch` from
+    // `SMALL_CONS_CONCAT`), materialize `a + b` once into a fresh, non-frozen
+    // flat builder reserved to `cap`, so every remaining chain link appends in
+    // place instead of chaining fresh `Cons` nodes.
+    if crate::vm::concat_chain_small_flat_enabled()
+        && a.is_heap()
+        && a.heap_index() > crate::heap::INTERN_PINNED_END
+        && matches!(vm.heap.get(a.heap_index()), HeapObj::Cons { .. })
+    {
+        let ai = a.heap_index();
+        let hint = if last { 0 } else { cap };
+        let seeded = if b.is_int() {
+            let (buf, start) = super::coerce::fmt_i32_buf(b.as_int());
+            vm.heap.alloc_concat_cons_chain_seed(
+                ai,
+                None,
+                &buf[start..],
+                hint,
+                crate::vm::SMALL_CONCAT_FLAT_UNITS,
+            )
+        } else if b.is_heap() {
+            vm.heap.alloc_concat_cons_chain_seed(
+                ai,
+                Some(b.heap_index()),
+                &[],
+                hint,
+                crate::vm::SMALL_CONCAT_FLAT_UNITS,
+            )
+        } else {
+            None
+        };
+        if let Some(idx) = seeded {
+            return Value::heap(idx).bits();
+        }
+    }
+    // Appending `""` to an already-string accumulator runs no user code and
+    // performs no heap allocation, so returning `a_bits` directly preserves
+    // the caller's same-bits refetch elision premise (frozen against mutation).
+    if a.is_heap()
+        && vm.heap.is_str_like(a.heap_index())
+        && b.is_heap()
+        && vm.heap.str_units(b.heap_index()) == Some(0)
+    {
+        if a.heap_index() > crate::heap::INTERN_PINNED_END {
+            vm.heap.freeze_shared_str(a.heap_index());
+        }
+        return a_bits;
     }
     chainstats::fallback();
     // The full pairwise `+` — exactly what `add_values_chain` reduces to when

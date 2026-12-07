@@ -509,6 +509,27 @@ env_off_switch! {
     fn flatten_wtf8_fast_enabled() = "ZIPP_NO_FLATTEN_WTF8_FAST"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// `ZIPP_NO_PLAIN_ADD_DATA_KEYS=1`: skip the `shape::data_keys()` budget
+    /// scope on `jit_set_index` plain dynamic-key plan creation (same-binary A/B).
+    fn plain_add_data_keys_enabled() = "ZIPP_NO_PLAIN_ADD_DATA_KEYS"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_COLL_MEMO_SIZE_CAP=1`: populate `Vm::coll_lookup_memo` even for
+    /// oversized `Map`/`Set` instances (> 8192 slots) (same-binary A/B).
+    fn coll_memo_size_cap_enabled() = "ZIPP_NO_COLL_MEMO_SIZE_CAP"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_CONCAT_CHAIN_SMALL_FLAT=1`: revert single-code-point scoping
+    /// in `try_concat_flat_wellformed` and fresh flat builder seeding for small
+    /// `Cons` heads in `jit_concat_chain_fast` (same-binary A/B).
+    fn concat_chain_small_flat_enabled() = "ZIPP_NO_CONCAT_CHAIN_SMALL_FLAT"
+}
+
 /// Direct-mapped entry for hidden main-realm `HeapObj::RegExp` vehicles used
 /// by Tier O single-use inline regex literal elision (`Vm::regexp_lit_cache`).
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]

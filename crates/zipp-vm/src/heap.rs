@@ -22776,9 +22776,18 @@ impl Heap {
                 let rlen = r.units();
                 if small_cons {
                     if llen == 0 {
-                        return Some(if rlen == 0 { INTERN_EMPTY } else { right });
+                        if rlen == 0 {
+                            return Some(INTERN_EMPTY);
+                        }
+                        if right > INTERN_PINNED_END {
+                            self.freeze_shared_str(right);
+                        }
+                        return Some(right);
                     }
                     if rlen == 0 {
+                        if left > INTERN_PINNED_END {
+                            self.freeze_shared_str(left);
+                        }
                         return Some(left);
                     }
                 }
@@ -22789,7 +22798,16 @@ impl Heap {
                 if units == 0 {
                     return Some(INTERN_EMPTY);
                 }
-                let eff_limit = if small_cons && rlen <= 2 {
+                let char_acc = if crate::vm::concat_chain_small_flat_enabled() {
+                    // Single Unicode code point (BMP char or non-ASCII surrogate pair):
+                    // keeps char-by-char accumulators (`s += fromCodePoint(cp)`) zero-malloc
+                    // while leaving 2-byte ASCII delimiters (`" ["`, `", "`, `": "`) flat so
+                    // `StrConcatChain` starts with a mutable in-place builder.
+                    rlen == 1 || (rlen == 2 && !r.is_ascii())
+                } else {
+                    rlen <= 2
+                };
+                let eff_limit = if small_cons && char_acc {
                     STR_INLINE_CAP
                 } else {
                     small_limit
@@ -22830,7 +22848,13 @@ impl Heap {
                 let llen = *llen;
                 let rlen = r.units();
                 if llen == 0 {
-                    return Some(if rlen == 0 { INTERN_EMPTY } else { right });
+                    if rlen == 0 {
+                        return Some(INTERN_EMPTY);
+                    }
+                    if right > INTERN_PINNED_END {
+                        self.freeze_shared_str(right);
+                    }
+                    return Some(right);
                 }
                 if rlen == 0 {
                     return Some(left);
@@ -22848,6 +22872,9 @@ impl Heap {
                     return Some(if rlen == 0 { INTERN_EMPTY } else { right });
                 }
                 if rlen == 0 {
+                    if left > INTERN_PINNED_END {
+                        self.freeze_shared_str(left);
+                    }
                     return Some(left);
                 }
                 let units = llen.checked_add(rlen)?;
@@ -23480,11 +23507,15 @@ impl Heap {
             Vec::with_capacity(len)
         };
         let all_ascii = self.write_wtf8_tracked(idx, &mut out);
-        let js = if all_ascii && out.len() <= u32::MAX as usize {
+        let mut js = if all_ascii && out.len() <= u32::MAX as usize {
             JsStr::from_ascii(out)
         } else {
             JsStr::from_wtf8(out)
         };
+        // A rope slot may be shared by parent ropes or returned verbatim from
+        // empty-side concat; keep the flattened string frozen so no downstream
+        // `StrAppendInPlace` / `StrConcatChain` can mutate an aliased binding.
+        js.freeze_shared();
         self.objs[idx as usize] = HeapObj::Str(js);
         #[cfg(feature = "jit")]
         {
@@ -23494,6 +23525,63 @@ impl Heap {
                 HotMirror::CLEAR
             };
         }
+    }
+
+    /// Materialize a small `Cons` head plus a flat string or ASCII suffix into
+    /// a fresh, **non-frozen** `HeapObj::Str` pre-reserved to `cap_hint`, so
+    /// subsequent `StrConcatChain` links can append in place without mutating
+    /// the original (possibly aliased) `Cons` slot.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn alloc_concat_cons_chain_seed(
+        &mut self,
+        cons_idx: u32,
+        rhs_str_idx: Option<u32>,
+        rhs_ascii: &[u8],
+        cap_hint: usize,
+        limit: usize,
+    ) -> Option<u32> {
+        let llen = match &self.objs[cons_idx as usize] {
+            HeapObj::Cons { len, .. } if *len <= limit => *len,
+            _ => return None,
+        };
+        let (rlen, rbytes_len) = if let Some(ri) = rhs_str_idx {
+            match &self.objs[ri as usize] {
+                HeapObj::Str(rs) => (rs.units(), rs.as_bytes().len()),
+                _ => return None,
+            }
+        } else {
+            (rhs_ascii.len(), rhs_ascii.len())
+        };
+        let total_units = llen.checked_add(rlen)?;
+        if total_units > limit {
+            return None;
+        }
+        let reserve = llen.saturating_add(rbytes_len).max(cap_hint.min(BYTE_POOL_MAX_CAP));
+        let mut out = if crate::vm::flatten_byte_pool_enabled() && reserve <= BYTE_POOL_MAX_CAP {
+            self.take_byte_buf(reserve)
+        } else {
+            Vec::with_capacity(reserve)
+        };
+        let mut all_ascii = self.write_wtf8_tracked(cons_idx, &mut out);
+        if let Some(ri) = rhs_str_idx {
+            if let HeapObj::Str(rs) = &self.objs[ri as usize] {
+                let sb = rs.as_bytes();
+                if rs.is_ascii() {
+                    out.extend_from_slice(sb);
+                } else {
+                    all_ascii = false;
+                    wtf8_push(&mut out, sb);
+                }
+            }
+        } else {
+            out.extend_from_slice(rhs_ascii);
+        }
+        let js = if all_ascii && out.len() <= u32::MAX as usize {
+            JsStr::from_ascii(out)
+        } else {
+            JsStr::from_wtf8(out)
+        };
+        Some(self.alloc_str_settled(js))
     }
 
     /// Resolve a callable (plain function or closure) to its function id and
