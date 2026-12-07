@@ -22081,6 +22081,23 @@ impl Heap {
         self.versions[idx as usize].set(v | VERSION_FN_PROPS);
     }
 
+    /// Fused `mark_has_side_props(idx)` + `version_step(idx)` in a single
+    /// `versions[idx]` read-modify-write, returning the new version word.
+    #[inline(always)]
+    pub(crate) fn mark_side_props_and_step(&mut self, idx: u32) -> u32 {
+        if idx == self.str_proto_idx {
+            self.hot.str_proto_flags = 0;
+        }
+        let v = self.versions[idx as usize].get();
+        let next =
+            (v.wrapping_add(1) & !VERSION_FLAGS_MASK) | (v & VERSION_GUARD) | VERSION_FN_PROPS;
+        self.versions[idx as usize].set(next);
+        if CHAIN_STAMPS && v & VERSION_GUARD != 0 {
+            self.chain_epoch_step();
+        }
+        next
+    }
+
     /// True if slot `idx` has been marked via [`Self::mark_has_side_props`]
     /// since its current occupant was allocated (false guarantees absent from
     /// `Vm::fn_props`).

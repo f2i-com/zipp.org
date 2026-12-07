@@ -311,9 +311,9 @@ impl<'p> Vm<'p> {
                                 if self.proto_of.get_copied(oidx).is_some_and(|p| !p.is_heap()) {
                                     return Some(Value::UNDEFINED);
                                 }
-                            } else if !self.proto_of.has(oidx)
+                            } else if !self.proto_of_has_fast(oidx)
                                 && self.obj_proto != 0
-                                && !self.proto_of.has(self.obj_proto)
+                                && !self.proto_of_has_fast(self.obj_proto)
                                 && self.heap.version_of(self.obj_proto) == e.slot
                             {
                                 return Some(Value::UNDEFINED);
@@ -352,9 +352,9 @@ impl<'p> Vm<'p> {
                                 if self.proto_of.get_copied(oidx).is_some_and(|p| !p.is_heap()) {
                                     return Some(Value::UNDEFINED);
                                 }
-                            } else if !self.proto_of.has(oidx)
+                            } else if !self.proto_of_has_fast(oidx)
                                 && self.obj_proto != 0
-                                && !self.proto_of.has(self.obj_proto)
+                                && !self.proto_of_has_fast(self.obj_proto)
                                 && self.heap.version_of(self.obj_proto) == e.slot
                             {
                                 return Some(Value::UNDEFINED);

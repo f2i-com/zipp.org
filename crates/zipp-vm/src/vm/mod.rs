@@ -472,6 +472,28 @@ env_off_switch! {
     fn opt_d3_regexp_replace_nomatch_enabled() = "ZIPP_NO_OPT_D3_REGEXP_REPLACE_NOMATCH"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_PROTO_BLOOM_GUARD=1`: disable the coarse L1D `ProtoTable::bloom`
+    /// pre-check before touching `proto_of.vals` in hot property/keyed paths and
+    /// `<stub:mega_prop>` absent checks (same-binary A/B).
+    fn proto_bloom_guard_enabled() = "ZIPP_NO_PROTO_BLOOM_GUARD"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_SLOT_TABLE_FRESH_STORE=1`: disable unconditional store-only
+    /// `SlotTable::set_pos_fresh` in `insert_fresh` and fused
+    /// `mark_side_props_and_step` (same-binary A/B).
+    fn slot_table_fresh_store_enabled() = "ZIPP_NO_SLOT_TABLE_FRESH_STORE"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_CROSS3_DYN_FAST_FILL=1`: disable `<stub:cross3_dyn>` D3 direct
+    /// `ecx` forwarding, Tier-O zero-mask shift bypass, and shared-stub
+    /// sparse/SIMD `CROSS_DYN_WIDE_ZERO` window filling (same-binary A/B).
+    fn cross3_dyn_fast_fill_enabled() = "ZIPP_NO_CROSS3_DYN_FAST_FILL"
+}
+
 /// Direct-mapped entry for hidden main-realm `HeapObj::RegExp` vehicles used
 /// by Tier O single-use inline regex literal elision (`Vm::regexp_lit_cache`).
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]

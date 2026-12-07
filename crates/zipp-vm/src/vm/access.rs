@@ -1397,6 +1397,18 @@ impl<'p> Vm<'p> {
     }
 
     /// Mirror-guarded variant of [`Self::set_fn_prop_plain_fast`] for callers
+    /// Exact `proto_of.has(k)` pre-filtered through the coarse L1D bloom bitmap
+    /// when both `gc_trace_side_bloom_enabled()` and `proto_bloom_guard_enabled()`
+    /// are on, avoiding cold `proto_of.vals` loads on default-prototype objects.
+    #[inline(always)]
+    pub(crate) fn proto_of_has_fast(&self, k: u32) -> bool {
+        if crate::vm::gc_trace_side_bloom_enabled() && crate::vm::proto_bloom_guard_enabled() {
+            self.proto_of.has_bloom(k)
+        } else {
+            self.proto_of.has(k)
+        }
+    }
+
     /// that already verified `hot_mirror[oi].fid < FID_MIRROR_FUNC_MAX`: avoids
     /// touching cold 64B `Heap::objs[oi]` both on entry and on version bump.
     #[inline]
@@ -1430,7 +1442,7 @@ impl<'p> Vm<'p> {
                 );
                 false
             } else {
-                self.proto_of.has(oi)
+                self.proto_of_has_fast(oi)
             }
             || (!self.arr_props.is_empty()
                 && if side_guard {
@@ -1492,7 +1504,6 @@ impl<'p> Vm<'p> {
         let map = self.alloc_single_side_table_map(key, val);
         let vals_ptr = map.vals_ptr_raw() as u64;
         self.heap.clear_leaf(oi);
-        self.heap.mark_has_side_props(oi);
         self.fn_props.insert_fresh(oi, map);
         self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
         match key {
@@ -1501,17 +1512,25 @@ impl<'p> Vm<'p> {
             "bind" => self.fn_props_has_bind = 1,
             _ => {}
         }
-        if crate::vm::mega_set_fn_guard_enabled() {
+        let new_ver = if crate::vm::mega_set_fn_guard_enabled() {
             #[cfg(feature = "jit")]
             {
                 debug_assert_eq!(self.heap.hot_mirror_of(oi).shape, crate::shape::DICT);
                 debug_assert_eq!(self.heap.hot_mirror_of(oi).vals, 0);
             }
-            self.heap.version_step(oi);
+            if crate::vm::slot_table_fresh_store_enabled() {
+                self.heap.mark_side_props_and_step(oi)
+            } else {
+                self.heap.mark_has_side_props(oi);
+                self.heap.version_step(oi);
+                self.heap.version_of(oi)
+            }
         } else {
+            self.heap.mark_has_side_props(oi);
             self.heap.bump_version(oi);
-        }
-        Some((vals_ptr, 0, self.heap.version_of(oi)))
+            self.heap.version_of(oi)
+        };
+        Some((vals_ptr, 0, new_ver))
     }
 
     /// Build a single-property default-data side-table `ObjMap`, sharing a
@@ -1645,8 +1664,13 @@ impl<'p> Vm<'p> {
             && !fp_info.is_generator
             && self.active_realm.is_none()
             && self.obj_realm.is_empty()
-            && !self.proto_of.has(oi)
-            && (self.arr_props.is_empty() || !self.arr_props.has(oi))
+            && !self.proto_of_has_fast(oi)
+            && (self.arr_props.is_empty()
+                || !if crate::vm::proto_bloom_guard_enabled() {
+                    self.arr_props.has_bloom(oi)
+                } else {
+                    self.arr_props.has(oi)
+                })
             && self.fn_proto_chain_clean()
         {
             let fp = self.fn_proto;

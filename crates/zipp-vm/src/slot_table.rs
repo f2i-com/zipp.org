@@ -254,6 +254,32 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         self.set_pos_alloc_page(pi, k, p);
     }
 
+    /// [`Self::set_pos`] for a key guaranteed absent (`*cell == EMPTY`),
+    /// avoiding a blocking load-compare-branch on cold 4 KiB `page.pos` lines.
+    #[inline]
+    fn set_pos_fresh(&mut self, k: u32, p: u32) {
+        if FLAT {
+            let at = k as usize;
+            if at >= self.flat.len() {
+                self.flat_grow(at);
+            }
+            debug_assert_eq!(self.flat[at], EMPTY);
+            self.flat[at] = p;
+            self.bloom[(k >> 10) as usize] |= 1u64 << ((k >> 4) & 63);
+            return;
+        }
+        let pi = (k >> PAGE_BITS) as usize;
+        if let Some(Some(page)) = self.pages.get_mut(pi) {
+            let cell = &mut page.pos[(k & PAGE_MASK) as usize];
+            debug_assert_eq!(*cell, EMPTY);
+            page.used += 1;
+            *cell = p;
+            page.bloom |= 1u64 << ((k >> 4) & 63);
+            return;
+        }
+        self.set_pos_alloc_page(pi, k, p);
+    }
+
     #[cold]
     #[inline(never)]
     fn set_pos_alloc_page(&mut self, pi: usize, k: u32, p: u32) {
@@ -454,7 +480,23 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     #[inline]
     pub(crate) fn insert_fresh(&mut self, k: u32, v: V) {
         debug_assert!(!self.contains_key(&k));
-        self.push_new(k, v);
+        if crate::vm::slot_table_fresh_store_enabled() {
+            let p = self.vals.len();
+            self.vals.push(v);
+            self.keys.push(k);
+            self.nonempty = 1;
+            self.set_pos_fresh(k, p as u32);
+            if !self.fresh_overflow {
+                if self.fresh_keys.len() < FRESH_KEY_MAX {
+                    self.fresh_keys.push(k);
+                } else {
+                    self.fresh_overflow = true;
+                    self.fresh_keys.clear();
+                }
+            }
+        } else {
+            self.push_new(k, v);
+        }
     }
 
     pub(crate) fn remove(&mut self, k: &u32) -> Option<V> {
@@ -975,6 +1017,15 @@ impl ProtoTable {
         self.bloom
             .get((k >> 10) as usize)
             .is_some_and(|w| (w >> ((k >> 4) & 63)) & 1 != 0)
+    }
+
+    /// Exact presence check pre-filtered by the L1D-resident 16-slot coarse
+    /// bloom bitmap (requires `gc_trace_side_bloom_enabled()`).
+    #[inline(always)]
+    pub(crate) fn has_bloom(&self, k: u32) -> bool {
+        let hit = self.has_coarse(k) && self.has(k);
+        debug_assert_eq!(hit, self.has(k), "ProtoTable bloom false negative at slot {k}");
+        hit
     }
 
     pub(crate) fn resident_bytes(&self) -> usize {

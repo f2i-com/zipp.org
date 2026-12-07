@@ -5204,6 +5204,7 @@ impl Jit {
         for r in self.cross_table.iter_mut() {
             r.entry = 0;
             r.dyn_flags = 0;
+            r.uninit_mask = 0;
         }
         for e in self.d3_table.iter_mut() {
             *e = 0;
@@ -5616,11 +5617,16 @@ impl Jit {
         } else if let Some(w) = self.cross_wide_uninit[i].as_deref() {
             if w.iter().skip(1).all(|&x| x == 0) {
                 (false, w.first().copied().unwrap_or(0))
+            } else if crate::vm::cross3_dyn_fast_fill_enabled()
+                && w.len() == (reg_count as usize).div_ceil(64)
+                && ((reg_count & 63) == 0 || (w[w.len() - 1] >> (reg_count & 63)) == 0)
+            {
+                (true, w.as_ptr() as u64)
             } else {
-                (true, u64::MAX)
+                (true, 0)
             }
         } else {
-            (true, u64::MAX)
+            (true, 0)
         };
         let rest_apply = proto.rest_reg.is_some()
             && crate::codegen::proto_mem::proto_rest_apply_only(proto);
@@ -5936,6 +5942,7 @@ impl Jit {
             // and RESUME when a same-mask recompile re-sets it.
             r.entry = 0;
             r.dyn_flags = 0;
+            r.uninit_mask = 0;
         }
         if let Some(p) = self.cross_entries.get_mut(func_id as usize) {
             // B207 (review): PRESERVE the recorded mask across the clear.

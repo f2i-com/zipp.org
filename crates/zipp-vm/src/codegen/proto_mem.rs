@@ -12570,10 +12570,13 @@ pub(crate) fn emit_keyed_memo_get_stub(
         JIT_ARR_PROTO_ITER_SLOT_PTR_OFFSET, JIT_ARR_PROTO_ITER_VER_OFFSET,
         JIT_DEFAULT_ARRAY_ITER_BITS_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF,
         JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_KEYED_MEMO_RAW_OFFSET,
-        JIT_OBJ_PROTO_IDX_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
-        JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SYM_ITERATOR_BITS_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        JIT_OBJ_PROTO_IDX_OFFSET, JIT_PROTO_BLOOM_RAW_OFFSET, JIT_PROTO_LEN_OFFSET,
+        JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SYM_ITERATOR_BITS_OFFSET,
+        JIT_VERSIONS_RAW_OFFSET,
     };
     use crate::vm::{KSM_ABSENT_MASK, KSM_ABSENT_NULL_PROTO, KSM_IMMUTABLE_KEY, KSM_PURE_SHAPE};
+    let proto_bloom_on =
+        crate::vm::gc_trace_side_bloom_enabled() && crate::vm::proto_bloom_guard_enabled();
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     let ta_read_target = ta_read_lbl.filter(|_| crate::codegen::ta_read_cache_jit_enabled());
     #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
@@ -12690,6 +12693,20 @@ pub(crate) fn emit_keyed_memo_get_stub(
         ; mov eax, edx
         ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
         ; jae => ret_undef
+    );
+    if proto_bloom_on {
+        dynasm!(ops
+            ; mov r10, [rdi + JIT_PROTO_BLOOM_RAW_OFFSET as i32]
+            ; mov r11d, eax
+            ; shr r11d, 10
+            ; mov r10, [r10 + r11 * 8]
+            ; mov r11d, eax
+            ; shr r11d, 4
+            ; bt r10, r11
+            ; jnc => ret_undef
+        );
+    }
+    dynasm!(ops
         ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
         ; cmp QWORD [r10 + rax * 8], 0
         ; jne => slow
@@ -13410,8 +13427,8 @@ pub(crate) fn emit_mega_get_prop_stub(
         JIT_DEFERRED_NS_NONEMPTY_OFFSET, JIT_DICT_PROP_MEMO_RAW_OFFSET,
         JIT_ES5_PROTO_MEMO_RAW_OFFSET, JIT_FN_PROTO_IDX_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET,
         JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_PROTO_IDX_OFFSET,
-        JIT_OBJ_PROTO_SETUP_VER_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
-        JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SHAPE_PROP_MEMO_RAW_OFFSET,
+        JIT_OBJ_PROTO_SETUP_VER_OFFSET, JIT_PROTO_BLOOM_RAW_OFFSET, JIT_PROTO_LEN_OFFSET,
+        JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SHAPE_PROP_MEMO_RAW_OFFSET,
         JIT_VERSIONS_RAW_OFFSET,
     };
     let check_fn_dict = ops.new_dynamic_label();
@@ -13432,6 +13449,8 @@ pub(crate) fn emit_mega_get_prop_stub(
     let slow_hi = ops.new_dynamic_label();
     let slow = ops.new_dynamic_label();
     let fn_absent_on = crate::vm::fn_absent_memo_enabled();
+    let proto_bloom_on =
+        crate::vm::gc_trace_side_bloom_enabled() && crate::vm::proto_bloom_guard_enabled();
     let pass_key_id = crate::vm::mega_pass_key_id_enabled();
     let compact_memo = crate::vm::mega_memo_compact_enabled();
     let shape_shift: i8 = if compact_memo { 21 } else { 19 };
@@ -13498,6 +13517,20 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; mov eax, edx
         ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
         ; jae => ret_undef
+    );
+    if proto_bloom_on {
+        dynasm!(ops
+            ; mov r10, [rdi + JIT_PROTO_BLOOM_RAW_OFFSET as i32]
+            ; mov r11d, eax
+            ; shr r11d, 10
+            ; mov r10, [r10 + r11 * 8]
+            ; mov r11d, eax
+            ; shr r11d, 4
+            ; bt r10, r11
+            ; jnc => ret_undef
+        );
+    }
+    dynasm!(ops
         ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
         ; mov r10, [r10 + rax * 8]
         ; test r10, r10
@@ -13684,6 +13717,20 @@ pub(crate) fn emit_mega_get_prop_stub(
             ; jnz => slow
             ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
             ; jae => fn_proto_ok
+        );
+        if proto_bloom_on {
+            dynasm!(ops
+                ; mov r10, [rdi + JIT_PROTO_BLOOM_RAW_OFFSET as i32]
+                ; mov r11d, eax
+                ; shr r11d, 10
+                ; mov r10, [r10 + r11 * 8]
+                ; mov r11d, eax
+                ; shr r11d, 4
+                ; bt r10, r11
+                ; jnc => fn_proto_ok
+            );
+        }
+        dynasm!(ops
             ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
             ; cmp QWORD [r10 + rax * 8], 0
             ; jne => slow
@@ -14365,6 +14412,124 @@ pub(crate) fn emit_fn_call_dyn_stub(
 ///
 /// Returns in `rax`: return Value bits, `SELF_CALL_DEOPT` (pure-prefix
 /// decline, nothing mutated), or `CALL_THREW` (callee threw; caller bails).
+/// Shared `CROSS_DYN_WIDE_ZERO` register-window undefined-fill sequence for
+/// `<stub:cross3_dyn>`, `<stub:super_ctor>`, and `<stub:new_class>` (Step 41C).
+///
+/// Expects `r9 = callee window base` (preserved), `r11 = &CrossEntryRec`
+/// (preserved), `ecx = copy_n` (`0..=param_count <= 62`). Clobbers
+/// `rax, rcx, rdx, r8, r10, xmm0`. Emitted out-of-line at stub cold tails so
+/// the common narrow-callee path stays compact in L1i; always jumps to
+/// `zero_done`.
+fn emit_cross_dyn_wide_zero(
+    ops: &mut crate::codegen::X64Asm,
+    wide_zero: dynasmrt::DynamicLabel,
+    zero_done: dynasmrt::DynamicLabel,
+    fast: bool,
+) {
+    if !fast {
+        let wide_zero_loop = ops.new_dynamic_label();
+        dynasm!(ops
+            ; => wide_zero
+            ; movzx edx, WORD [r11 + 24]
+            ; inc ecx
+            ; cmp ecx, edx
+            ; jae => zero_done
+            ; mov r8, QWORD Value::UNDEFINED.bits() as i64
+            ; => wide_zero_loop
+            ; mov [r9 + rcx * 8], r8
+            ; inc ecx
+            ; cmp ecx, edx
+            ; jb => wide_zero_loop
+            ; jmp => zero_done
+        );
+        return;
+    }
+    dynasm!(ops
+        ; => wide_zero
+        ; mov rdx, [r11 + 16]
+        ; test rdx, rdx
+        ; jz > full_fill
+        // Sparse `cross_wide_uninit` walk: word 0 includes omitted params
+        // `(copy_n + 1)..=param_count`, words 1..n_words skip zero 64-reg blocks.
+        ; mov r8, -2
+        ; shl r8, cl
+        ; movzx ecx, WORD [r11 + 26]
+        ; mov r10, -2
+        ; shl r10, cl
+        ; not r10
+        ; or r10, [rdx]
+        ; and r10, r8
+        ; mov r8, QWORD Value::UNDEFINED.bits() as i64
+        ; test r10, r10
+        ; jz > w0_done
+        ; w0_loop:
+        ; bsf rcx, r10
+        ; mov [r9 + rcx * 8], r8
+        ; lea rax, [r10 - 1]
+        ; and r10, rax
+        ; jnz < w0_loop
+        ; w0_done:
+        ; movq xmm0, r8
+        ; movzx eax, WORD [r11 + 24]
+        ; mov r8d, 64
+        ; cmp r8d, eax
+        ; jae => zero_done
+        ; word_loop:
+        ; add rdx, 8
+        ; mov r10, [rdx]
+        ; test r10, r10
+        ; jz > word_next
+        ; bit_loop:
+        ; bsf rcx, r10
+        ; add ecx, r8d
+        ; movq [r9 + rcx * 8], xmm0
+        ; lea rcx, [r10 - 1]
+        ; and r10, rcx
+        ; jnz < bit_loop
+        ; word_next:
+        ; add r8d, 64
+        ; cmp r8d, eax
+        ; jb < word_loop
+        ; jmp => zero_done
+        // Fallback full fill (`cross_wide_uninit == None`): 64B/iter SSE2 stores.
+        ; full_fill:
+        ; movzx edx, WORD [r11 + 24]
+        ; inc ecx
+        ; cmp ecx, edx
+        ; jae => zero_done
+        ; mov r8, QWORD Value::UNDEFINED.bits() as i64
+        ; movq xmm0, r8
+        ; punpcklqdq xmm0, xmm0
+        ; lea r10, [r9 + rcx * 8]
+        ; sub edx, ecx
+        ; cmp edx, 8
+        ; jb > simd2_check
+        ; simd8_loop:
+        ; movdqu [r10], xmm0
+        ; movdqu [r10 + 16], xmm0
+        ; movdqu [r10 + 32], xmm0
+        ; movdqu [r10 + 48], xmm0
+        ; add r10, 64
+        ; sub edx, 8
+        ; cmp edx, 8
+        ; jae < simd8_loop
+        ; simd2_check:
+        ; cmp edx, 2
+        ; jb > simd1_check
+        ; simd2_loop:
+        ; movdqu [r10], xmm0
+        ; add r10, 16
+        ; sub edx, 2
+        ; cmp edx, 2
+        ; jae < simd2_loop
+        ; simd1_check:
+        ; test edx, edx
+        ; jz => zero_done
+        ; mov [r10], r8
+        ; jmp => zero_done
+    );
+}
+
 /// Refetches `r13`/`r14` when `refetch.is_some()` on every non-decline return.
 pub(crate) fn emit_cross3_dyn_stub(
     ops: &mut crate::codegen::X64Asm,
@@ -14412,9 +14577,9 @@ pub(crate) fn emit_cross3_dyn_stub(
     let copy_loop = ops.new_dynamic_label();
     let copy_done = ops.new_dynamic_label();
     let wide_zero = ops.new_dynamic_label();
-    let wide_zero_loop = ops.new_dynamic_label();
     let zero_loop = ops.new_dynamic_label();
     let zero_done = ops.new_dynamic_label();
+    let fast_fill = crate::vm::cross3_dyn_fast_fill_enabled();
     let noroot = ops.new_dynamic_label();
     let slow_finish = ops.new_dynamic_label();
     let dyn_route_ok = ops.new_dynamic_label();
@@ -14504,8 +14669,17 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; test ecx, 0x100
             ; cmovz rdx, rax
             ; mov r9, rax
-            ; mov r10, rax
             ; movzx eax, cl
+        );
+        if fast_fill {
+            dynasm!(ops
+                ; mov ecx, r10d
+                ; mov r10, r9
+            );
+        } else {
+            dynasm!(ops ; mov r10, r9);
+        }
+        dynasm!(ops
             ; test eax, eax
             ; jz => d3_args_zero
             ; cmp eax, 1
@@ -14521,7 +14695,11 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; => d3_args_zero
             ; mov r8, r9
             ; => d3_args_ready
-            ; mov ecx, DWORD [rsp + 24]
+        );
+        if !fast_fill {
+            dynasm!(ops ; mov ecx, DWORD [rsp + 24]);
+        }
+        dynasm!(ops
             ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
             ; call r11
             ; mov r10, QWORD SELF_CALL_DEOPT as i64
@@ -14802,17 +14980,41 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; jnz => zero_done
         ; test DWORD [r11 + 12], CROSS_DYN_WIDE_ZERO as i32
         ; jnz => wide_zero
-        // `ecx` = copy_n (<= param_count <= 62): `(-2i64) << copy_n` clears
-        // bits `0..=copy_n` (this + written args) and sets `(copy_n+1)..=63`.
-        ; mov r8, -2
-        ; shl r8, cl
-        ; movzx ecx, WORD [r11 + 26]
-        ; mov r10, -2
-        ; shl r10, cl
-        ; not r10
-        ; or r10, [r11 + 16]
-        ; and r10, r8
-        ; jz => zero_done
+    );
+    if fast_fill {
+        dynasm!(ops
+            ; mov r10, [r11 + 16]
+            ; test r10, r10
+            ; jnz > has_uninit_mask
+            ; cmp cx, WORD [r11 + 26]
+            ; je => zero_done
+            ; has_uninit_mask:
+            ; mov r8, -2
+            ; shl r8, cl
+            ; movzx ecx, WORD [r11 + 26]
+            ; mov rax, -2
+            ; shl rax, cl
+            ; not rax
+            ; or r10, rax
+            ; and r10, r8
+            ; jz => zero_done
+        );
+    } else {
+        dynasm!(ops
+            // `ecx` = copy_n (<= param_count <= 62): `(-2i64) << copy_n` clears
+            // bits `0..=copy_n` (this + written args) and sets `(copy_n+1)..=63`.
+            ; mov r8, -2
+            ; shl r8, cl
+            ; movzx ecx, WORD [r11 + 26]
+            ; mov r10, -2
+            ; shl r10, cl
+            ; not r10
+            ; or r10, [r11 + 16]
+            ; and r10, r8
+            ; jz => zero_done
+        );
+    }
+    dynasm!(ops
         ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
         ; => zero_loop
         ; bsf rcx, r10
@@ -14820,18 +15022,6 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; lea r8, [r10 - 1]
         ; and r10, r8
         ; jnz => zero_loop
-        ; jmp => zero_done
-        ; => wide_zero
-        ; movzx edx, WORD [r11 + 24]
-        ; inc ecx
-        ; cmp ecx, edx
-        ; jae => zero_done
-        ; mov r8, QWORD Value::UNDEFINED.bits() as i64
-        ; => wide_zero_loop
-        ; mov [r9 + rcx * 8], r8
-        ; inc ecx
-        ; cmp ecx, edx
-        ; jb => wide_zero_loop
         ; => zero_done
     );
     let rest_apply_cold = ops.new_dynamic_label();
@@ -15141,6 +15331,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov [r9 + rcx * 8 + 8], rax
         ; jmp => rest_done
     );
+    emit_cross_dyn_wide_zero(ops, wide_zero, zero_done, fast_fill && caller_regs == 0);
 }
 
 /// Flush one deferred `GetProp` / `SetProp` cold miss + slow + accessor + refetch
@@ -16394,7 +16585,6 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
     let copy_loop = ops.new_dynamic_label();
     let copy_done = ops.new_dynamic_label();
     let wide_zero = ops.new_dynamic_label();
-    let wide_zero_loop = ops.new_dynamic_label();
     let zero_loop = ops.new_dynamic_label();
     let zero_done = ops.new_dynamic_label();
     let check_ret_undef = ops.new_dynamic_label();
@@ -16627,18 +16817,6 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; lea r8, [r10 - 1]
         ; and r10, r8
         ; jnz => zero_loop
-        ; jmp => zero_done
-        ; => wide_zero
-        ; movzx edx, WORD [r11 + 24]
-        ; inc ecx
-        ; cmp ecx, edx
-        ; jae => zero_done
-        ; mov r8, QWORD Value::UNDEFINED.bits() as i64
-        ; => wide_zero_loop
-        ; mov [r9 + rcx * 8], r8
-        ; inc ecx
-        ; cmp ecx, edx
-        ; jb => wide_zero_loop
         ; => zero_done
 
         // 6. Direct native call to parent constructor, then restore caller activation.
@@ -16740,6 +16918,12 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
         ; ret
     );
+    emit_cross_dyn_wide_zero(
+        ops,
+        wide_zero,
+        zero_done,
+        crate::vm::cross3_dyn_fast_fill_enabled(),
+    );
 }
 
 /// Shared zero-FFI `new Class(...)` stub (`<stub:new_class>`) for Tier O
@@ -16807,7 +16991,6 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
         let copy_loop = ops.new_dynamic_label();
         let copy_done = ops.new_dynamic_label();
         let wide_zero = ops.new_dynamic_label();
-        let wide_zero_loop = ops.new_dynamic_label();
         let zero_loop = ops.new_dynamic_label();
         let zero_done = ops.new_dynamic_label();
         let restore_noroot = ops.new_dynamic_label();
@@ -17054,18 +17237,6 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; lea r8, [r10 - 1]
             ; and r10, r8
             ; jnz => zero_loop
-            ; jmp => zero_done
-            ; => wide_zero
-            ; movzx edx, WORD [r11 + 24]
-            ; inc ecx
-            ; cmp ecx, edx
-            ; jae => zero_done
-            ; mov r8, QWORD Value::UNDEFINED.bits() as i64
-            ; => wide_zero_loop
-            ; mov [r9 + rcx * 8], r8
-            ; inc ecx
-            ; cmp ecx, edx
-            ; jb => wide_zero_loop
             ; => zero_done
 
             // 7. Direct native call to constructor, then restore caller activation.
@@ -17168,6 +17339,12 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; => fast_decline
             ; mov rax, QWORD SELF_CALL_DEOPT as i64
             ; ret
+        );
+        emit_cross_dyn_wide_zero(
+            ops,
+            wide_zero,
+            zero_done,
+            crate::vm::cross3_dyn_fast_fill_enabled(),
         );
     }
 }
