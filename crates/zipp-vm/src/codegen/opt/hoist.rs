@@ -64,6 +64,73 @@ pub(crate) fn optimize(f: &mut Func) {
     if super::opt_branch_fuse_const_enabled() {
         merge_empty_jump_trampolines_and_sink_consts(f);
     }
+    if super::opt_const_key_no_ta_enabled() && f.ta_records > 0 {
+        compact_const_key_ta_records(f);
+    }
+}
+
+/// Clear dead `ta` stack-record slots on constant-key shaped `GetIndex` /
+/// `SetIndex` ops (where `emit` bypasses the integer/TypedArray lane completely)
+/// and densely remap the remaining live `ta` indices so prologues drop unused
+/// 32-byte `TA_RECORD` stack space and entry zero-stores.
+fn compact_const_key_ta_records(f: &mut Func) {
+    let mut to_clear: Vec<V> = Vec::new();
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let inst = &f.insts[v as usize];
+            let clear = match &inst.op {
+                Op::GetIndex {
+                    key,
+                    ta: Some(_),
+                    keyed: Some(kg),
+                    ..
+                } if inst.rep == Rep::Tagged => {
+                    !kg.ways.is_empty()
+                        && f.insts[*key as usize].rep == Rep::Tagged
+                        && matches!(f.insts[*key as usize].op, Op::ConstTagged(bits) if bits == kg.key_bits)
+                }
+                Op::SetIndex {
+                    key,
+                    ta: Some(_),
+                    keyed: Some(kg),
+                    ..
+                } => {
+                    !kg.ways.is_empty()
+                        && f.insts[*key as usize].rep == Rep::Tagged
+                        && matches!(f.insts[*key as usize].op, Op::ConstTagged(bits) if bits == kg.key_bits)
+                }
+                _ => false,
+            };
+            if clear {
+                to_clear.push(v);
+            }
+        }
+    }
+    for v in to_clear {
+        match &mut f.insts[v as usize].op {
+            Op::GetIndex { ta, .. } | Op::SetIndex { ta, .. } => *ta = None,
+            _ => {}
+        }
+    }
+    let mut remap = vec![u8::MAX; usize::from(f.ta_records)];
+    let mut next: u8 = 0;
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            if let Op::GetIndex { ta: Some(k), .. } | Op::SetIndex { ta: Some(k), .. } =
+                &mut f.insts[v as usize].op
+            {
+                let idx = usize::from(*k);
+                if idx < remap.len() {
+                    if remap[idx] == u8::MAX {
+                        remap[idx] = next;
+                        next += 1;
+                    }
+                    *k = remap[idx];
+                }
+            }
+        }
+    }
+    f.ta_records = next;
 }
 
 #[inline]
@@ -1367,9 +1434,10 @@ fn rebuild_rpo(f: &mut Func) {
     }
     f.blocks = new_blocks;
     for inst in &mut f.insts {
-        let m = old_to_new[inst.block as usize];
-        if m != B::MAX {
-            inst.block = m;
+        if let Some(&m) = old_to_new.get(inst.block as usize) {
+            if m != B::MAX {
+                inst.block = m;
+            }
         }
     }
 }

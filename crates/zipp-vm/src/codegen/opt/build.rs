@@ -8222,6 +8222,41 @@ fn translate(
                 Some(s),
             );
         }
+        Instr::CallSpread { dst, callee, args } if super::opt_call_spread_cold_enabled() => {
+            let s = fs.id(b, defs);
+            defs[dst as usize] = b.push_out(
+                Op::CallOut {
+                    helper: helper(crate::vm::jit_call_spread_ic as *const ()),
+                    ip: ip as u32,
+                    packed: callee as u64 | (args as u64) << 16,
+                    argc: 0,
+                    lane: CallLane::None,
+                },
+                Rep::Tagged,
+                Some(s),
+            );
+        }
+        Instr::Pow { dst, .. } | Instr::DeleteProp { dst, .. }
+            if super::opt_call_spread_cold_enabled() =>
+        {
+            let cold_op: u16 = match *ins {
+                Instr::Pow { .. } => 19,
+                Instr::DeleteProp { .. } => 20,
+                _ => unreachable!(),
+            };
+            let s = fs.id(b, defs);
+            defs[dst as usize] = b.push_out(
+                Op::CallOut {
+                    helper: helper(crate::vm::jit_cold_op_ic as *const ()),
+                    ip: ip as u32,
+                    packed: 0,
+                    argc: cold_op,
+                    lane: CallLane::None,
+                },
+                Rep::Tagged,
+                Some(s),
+            );
+        }
         Instr::DeleteProp { dst, .. }
         | Instr::Pow { dst, .. }
         | Instr::CallSpread { dst, .. } => {

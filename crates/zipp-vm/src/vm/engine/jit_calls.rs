@@ -3036,6 +3036,60 @@ impl<'p> Vm<'p> {
                     return SELF_CALL_DEOPT;
                 }
             },
+            19 => match self.func(func_id as usize).code.get(ip).copied() {
+                Some(Instr::Pow { a, b, .. }) => {
+                    let va = self.get(base, a);
+                    let vb = self.get(base, b);
+                    self.numeric_binop(crate::vm::BigOp::Pow, va, vb)
+                }
+                _ => {
+                    self.jit.hot.call_depth -= 1;
+                    return SELF_CALL_DEOPT;
+                }
+            },
+            20 => match self.func(func_id as usize).code.get(ip).copied() {
+                Some(Instr::DeleteProp {
+                    obj, name, strict, ..
+                }) => {
+                    let o = self.get(base, obj);
+                    let mut stack_buf = [0u8; 64];
+                    let (stack_len, heap_key) = match self
+                        .func(func_id as usize)
+                        .string_constants
+                        .get(name as usize)
+                    {
+                        Some(s) if s.len() <= stack_buf.len() => {
+                            stack_buf[..s.len()].copy_from_slice(s.as_bytes());
+                            (Some(s.len()), None)
+                        }
+                        Some(s) => (None, Some(s.clone())),
+                        None => {
+                            self.jit.hot.call_depth -= 1;
+                            return SELF_CALL_DEOPT;
+                        }
+                    };
+                    let key: &str = match (stack_len, heap_key.as_deref()) {
+                        // SAFETY: copied from valid UTF-8 `String` above.
+                        (Some(n), _) => unsafe { std::str::from_utf8_unchecked(&stack_buf[..n]) },
+                        (None, Some(s)) => s,
+                        _ => unreachable!(),
+                    };
+                    if let Err(t) = self.require_object_coercible(o) {
+                        Err(t)
+                    } else {
+                        match self.delete_property(o, key) {
+                            Ok(r) if strict && r == Value::bool(false) => {
+                                Err(Thrown::join3("TypeError: Cannot delete property '", key, "'"))
+                            }
+                            other => other,
+                        }
+                    }
+                }
+                _ => {
+                    self.jit.hot.call_depth -= 1;
+                    return SELF_CALL_DEOPT;
+                }
+            },
             _ => {
                 self.jit.hot.call_depth -= 1;
                 return SELF_CALL_DEOPT;

@@ -685,6 +685,31 @@ pub(crate) fn opt_d3_compact_frame_enabled() -> bool {
     opt_d3_compact_frame_on()
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_CALL_SPREAD_COLD=1`: leave `CallSpread`, `Pow`, and
+    /// `DeleteProp` as `Op::BailOnly` in Tier O instead of calling
+    /// `jit_call_spread_ic` / `jit_cold_op_ic` (same-binary A/B).
+    fn opt_call_spread_cold_on() = "ZIPP_NO_OPT_CALL_SPREAD_COLD"
+}
+
+/// `opt_call_spread_cold_on`, for `build`.
+#[inline]
+pub(crate) fn opt_call_spread_cold_enabled() -> bool {
+    opt_call_spread_cold_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_CONST_KEY_NO_TA=1`: keep dead `ta` stack slots on
+    /// constant-key shaped `GetIndex`/`SetIndex` ops in Tier O (same-binary A/B).
+    fn opt_const_key_no_ta_on() = "ZIPP_NO_OPT_CONST_KEY_NO_TA"
+}
+
+/// `opt_const_key_no_ta_on`, for `hoist`.
+#[inline]
+pub(crate) fn opt_const_key_no_ta_enabled() -> bool {
+    opt_const_key_no_ta_on()
+}
+
 /// `tier_up_on`, for `Jit::compile`.
 pub(crate) fn tier_up_enabled() -> bool {
     tier_up_on()
