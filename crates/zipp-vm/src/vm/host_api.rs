@@ -442,6 +442,11 @@ pub(crate) const JIT_UPVALS_MIRROR_RAW_OFFSET: usize = core::mem::offset_of!(Vm<
     + core::mem::offset_of!(crate::heap::Heap, hot)
     + core::mem::offset_of!(crate::heap::HeapHot, upvals_mirror_raw);
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) const JIT_PACKED_ASCII_SLOTS_RAW_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, heap)
+        + core::mem::offset_of!(crate::heap::Heap, packed_ascii_slots_raw);
+
 /// VM-relative offsets of the heap's array mirror base and entry count (see
 /// `Heap::arr_mirror`): loaded through the VM on every access, as the shape
 /// mirror's are, since a helper's allocation can move the mirror.

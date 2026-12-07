@@ -13941,6 +13941,10 @@ pub struct Heap {
     /// string's packed mirror (only published for immutable bytes).
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     packed_ascii_slots: Box<[u32; 1024]>,
+    /// Fixed raw pointer mirror of `packed_ascii_slots` for inline JIT probes
+    /// (`Op::StrCase` 2..=8B SWAR case flip, Step 38C).
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    pub(crate) packed_ascii_slots_raw: usize,
     /// B253 oracle telemetry: [hits, misses]. Printed at heap drop.
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     concat_suffix_memo_stats: [u64; 2],
@@ -14816,6 +14820,8 @@ impl Heap {
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             packed_ascii_slots: Box::new([INTERN_EMPTY; 1024]),
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            packed_ascii_slots_raw: 0,
+            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo_stats: [0; 2],
             courier_small_mass: 0,
             courier_bulk: false,
@@ -15116,6 +15122,7 @@ impl Heap {
             } else {
                 0
             };
+            self.packed_ascii_slots_raw = self.packed_ascii_slots.as_ptr() as usize;
         }
     }
 
@@ -22477,8 +22484,8 @@ impl Heap {
     /// `JsStr::concat_wellformed` + `alloc_str_settled`), with a 1-byte fast
     /// path when `right < 128` (`chars += ch`) that skips reading `objs[right]`.
     #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
-    #[inline]
-    fn alloc_concat_inline_settled(&mut self, left: u32, right: u32, units: usize) -> u32 {
+    #[inline(always)]
+    fn alloc_concat_inline_settled_fast(&mut self, left: u32, right: u32, units: usize) -> u32 {
         debug_assert!(units > 0);
         if self.thin_alloc
             && !self.payload_accounting.get()
@@ -22526,11 +22533,34 @@ impl Heap {
                 return idx;
             }
         }
+        self.alloc_concat_inline_settled_cold(left, right, units)
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_concat_inline_settled_cold(&mut self, left: u32, right: u32, units: usize) -> u32 {
         let joined = match (&self.objs[left as usize], &self.objs[right as usize]) {
             (HeapObj::Str(l), HeapObj::Str(r)) => JsStr::concat_wellformed(l, r, units),
             _ => unreachable!(),
         };
         self.alloc_str_settled(joined)
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    #[inline(never)]
+    fn alloc_concat_inline_settled_ool(&mut self, left: u32, right: u32, units: usize) -> u32 {
+        self.alloc_concat_inline_settled_fast(left, right, units)
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    #[inline(always)]
+    fn alloc_concat_inline_settled(&mut self, left: u32, right: u32, units: usize) -> u32 {
+        if crate::vm::concat_inline_hot_enabled() {
+            self.alloc_concat_inline_settled_fast(left, right, units)
+        } else {
+            self.alloc_concat_inline_settled_ool(left, right, units)
+        }
     }
 
     /// Allocate a `1..=8`-byte flat-ASCII string (e.g. from `slice`/`substring`)

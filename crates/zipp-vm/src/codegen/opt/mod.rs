@@ -1044,6 +1044,9 @@ pub(crate) fn compile(
         print_ir(&func, "built");
     }
     hoist::optimize(&mut func);
+    if crate::vm::opt_range_fold_enabled() {
+        hoist::fold_int_ranges(&mut func);
+    }
     #[cfg(not(feature = "safe-sandbox"))]
     if opt_match_count_fuse_enabled() {
         hoist::fuse_match_count(&mut func, env.generic);

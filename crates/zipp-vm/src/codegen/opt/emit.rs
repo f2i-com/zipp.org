@@ -2498,6 +2498,18 @@ impl Em<'_> {
                 dynasm!(self.ops ; movzx eax, al ; mov Rd(d), eax);
                 self.done_gpr(d, st);
             }
+            Op::InRangeI(x, lo, hi) => {
+                let rx = self.gpr(x, RAX);
+                let (d, st) = self.dst_gpr(v);
+                let span = (hi as u32).wrapping_sub(lo as u32) as i32;
+                if lo == 0 {
+                    dynasm!(self.ops ; cmp Rd(rx), span);
+                } else {
+                    dynasm!(self.ops ; mov eax, Rd(rx) ; sub eax, lo ; cmp eax, span);
+                }
+                dynasm!(self.ops ; setbe al ; movzx eax, al ; mov Rd(d), eax);
+                self.done_gpr(d, st);
+            }
             Op::CmpB(eq, x, y) => {
                 let ra = self.gpr(x, RDX);
                 let rb = self.gpr(y, R11);
@@ -7788,7 +7800,7 @@ impl Em<'_> {
                         ; not r10
                         ; and rax, r10
                         ; mov r10, QWORD 0x8080_8080_8080_8080u64 as i64
-                        ; test rax, r10
+                        ; and rax, r10
                         ; jz => unchanged
                         // A letter to convert. The 128 one-character ASCII
                         // strings are the heap's first 128 slots, each at
@@ -7796,7 +7808,45 @@ impl Em<'_> {
                         // the slot 0x20 away: no call for `c.toUpperCase()`
                         // on the character a scan or a replace handed over.
                         ; cmp ecx, 128
-                        ; jae => slow
+                    );
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    if crate::vm::opt_strcase_packed_swar_enabled() {
+                        let one_char = self.ops.new_dynamic_label();
+                        dynasm!(self.ops
+                            ; jb => one_char
+                            // 2..=8B flat ASCII SWAR case flip + `packed_ascii_slots` lookup (38C).
+                            ; shr rax, 2
+                            ; xor r11, rax
+                            ; bts r11, 63
+                            ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                            ; mov r10, [r10 + rcx * 8]
+                            ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
+                            ; imul rax, r11
+                            ; shr rax, 54
+                            ; mov rdx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
+                            ; mov ecx, DWORD [rdx + rax * 4]
+                            ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                            ; cmp [rax + rcx * 8], r11
+                            ; jne => slow
+                            ; mov rax, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                            ; cmp [rax + rcx * 8], r10
+                            ; jne => slow
+                            ; mov rax, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                            ; lea rax, [rax + rcx * 8]
+                            ; cmp DWORD [rax + rcx * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
+                            ; jne => slow
+                            ; mov rax, QWORD (0x7FFDu64 << 48) as i64
+                            ; or rax, rcx
+                            ; mov Rq(d), rax
+                            ; jmp => done
+                            ; => one_char
+                        );
+                    } else {
+                        dynasm!(self.ops ; jae => slow);
+                    }
+                    #[cfg(feature = "safe-sandbox")]
+                    dynasm!(self.ops ; jae => slow);
+                    dynasm!(self.ops
                         ; xor ecx, 0x20
                         ; mov rax, QWORD (0x7FFDu64 << 48) as i64
                         ; or rax, rcx
@@ -16204,6 +16254,7 @@ impl Em<'_> {
                     f.insts[cond as usize].op,
                     Op::CmpF(..)
                         | Op::CmpI(..)
+                        | Op::InRangeI(..)
                         | Op::CmpB(..)
                         | Op::NotB(..)
                         | Op::I32Truthy(..)
@@ -16559,6 +16610,21 @@ impl Em<'_> {
                                 Cmp::Eq => dynasm!(self.ops ; jne => lf),
                                 Cmp::Ne => dynasm!(self.ops ; je => lf),
                             }
+                        }
+                    }
+                    &Op::InRangeI(x, lo, hi) => {
+                        let rx = self.gpr(x, RAX);
+                        let span = (hi as u32).wrapping_sub(lo as u32) as i32;
+                        if lo == 0 {
+                            dynasm!(self.ops ; cmp Rd(rx), span);
+                        } else {
+                            dynasm!(self.ops ; mov eax, Rd(rx) ; sub eax, lo ; cmp eax, span);
+                        }
+                        if invert_fallthrough {
+                            dynasm!(self.ops ; jbe => lt);
+                            inverted_emitted = true;
+                        } else {
+                            dynasm!(self.ops ; ja => lf);
                         }
                     }
                     &Op::CmpB(eq, x, y) => {
@@ -17065,6 +17131,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::UshrF(..)
         | Op::CmpF(..)
         | Op::CmpI(..)
+        | Op::InRangeI(..)
         | Op::CmpB(..)
         | Op::NotB(_)
         | Op::StrictEqT(..)
@@ -17379,6 +17446,7 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::UshrF(..)
             | Op::CmpF(..)
             | Op::CmpI(..)
+            | Op::InRangeI(..)
             | Op::CmpB(..)
             | Op::NotB(_)
             | Op::StrictEqBits(..)

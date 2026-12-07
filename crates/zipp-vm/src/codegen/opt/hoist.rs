@@ -1183,6 +1183,7 @@ fn dce_pure(f: &mut Func) {
                         | Op::ImulI(..)
                         | Op::CmpF(..)
                         | Op::CmpI(..)
+                        | Op::InRangeI(..)
                         | Op::CmpB(..)
                         | Op::StrictEqBits(..)
                         | Op::StrictEqAtom { .. }
@@ -1500,6 +1501,7 @@ fn is_pure_licm_op(op: &Op, loop_stores_slot: bool) -> bool {
         | Op::ImulI(..)
         | Op::CmpF(..)
         | Op::CmpI(..)
+        | Op::InRangeI(..)
         | Op::CmpB(..)
         | Op::StrictEqBits(..)
         | Op::StrictEqAtom { .. }
@@ -3152,6 +3154,7 @@ fn is_fusible_branch_op(op: &Op, has_prop_fuse: bool) -> bool {
         op,
         Op::CmpF(..)
             | Op::CmpI(..)
+            | Op::InRangeI(..)
             | Op::CmpB(..)
             | Op::NotB(..)
             | Op::I32Truthy(..)
@@ -5829,6 +5832,7 @@ fn hoist_commit_tail_guards(f: &mut Func) {
                 | Op::UshrF(..)
                 | Op::CmpF(..)
                 | Op::CmpI(..)
+                | Op::InRangeI(..)
                 | Op::CmpB(..)
                 | Op::NotB(_)
                 | Op::StrictEqT(..)
@@ -8871,5 +8875,295 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
         f.blocks[p.bi].insts.retain(|&iv| iv != p.v_re);
         f.rx_lit_arg0.insert(p.v_call, p.lit_packed);
         f.rx_lit_ips.insert(p.call_ip);
+    }
+}
+
+/// Normalize `Op::CmpI` into either `(x, true, lo)` meaning `x >= lo` or
+/// `(x, false, hi)` meaning `x <= hi` when one operand is `Op::ConstI32`.
+fn norm_i32_bound(f: &Func, v: V) -> Option<(V, bool, i32)> {
+    let Op::CmpI(cmp, a, b) = f.insts[v as usize].op else {
+        return None;
+    };
+    let k_b = match f.insts[b as usize].op {
+        Op::ConstI32(k) => Some(k),
+        _ => None,
+    };
+    let k_a = match f.insts[a as usize].op {
+        Op::ConstI32(k) => Some(k),
+        _ => None,
+    };
+    if let Some(k) = k_b {
+        return match cmp {
+            Cmp::Ge => Some((a, true, k)),
+            Cmp::Gt => k.checked_add(1).map(|lo| (a, true, lo)),
+            Cmp::Le => Some((a, false, k)),
+            Cmp::Lt => k.checked_sub(1).map(|hi| (a, false, hi)),
+            _ => None,
+        };
+    }
+    if let Some(k) = k_a {
+        return match cmp {
+            Cmp::Le => Some((b, true, k)),
+            Cmp::Lt => k.checked_add(1).map(|lo| (b, true, lo)),
+            Cmp::Ge => Some((b, false, k)),
+            Cmp::Gt => k.checked_sub(1).map(|hi| (b, false, hi)),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn count_ssa_and_fs_uses(f: &Func) -> Vec<u32> {
+    let mut uses = vec![0u32; f.insts.len()];
+    for b in &f.blocks {
+        if let Some((_, ref regs)) = b.entry_state {
+            for &(_, u) in regs {
+                if let Some(c) = uses.get_mut(u as usize) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+        for &iv in &b.insts {
+            let inst = &f.insts[iv as usize];
+            inst.op.for_each_operand(|u| {
+                if let Some(c) = uses.get_mut(u as usize) {
+                    *c = c.saturating_add(1);
+                }
+            });
+            if let Some(sid) = inst.fs {
+                f.states[sid as usize].for_each_val(|u| {
+                    if let Some(c) = uses.get_mut(u as usize) {
+                        *c = c.saturating_add(1);
+                    }
+                });
+            }
+        }
+        match b.term {
+            Term::Branch { cond: u, .. } | Term::Switch { val: u, .. } | Term::Return(u) => {
+                if let Some(c) = uses.get_mut(u as usize) {
+                    *c = c.saturating_add(1);
+                }
+            }
+            Term::Jump(_) | Term::Exit => {}
+        }
+    }
+    uses
+}
+
+/// Fold signed integer range diamonds (`x >= lo && x <= hi` -> `Op::InRangeI(x, lo, hi)`)
+/// and prepend a single bounding-box guard `Op::InRangeI(x, min_lo, max_hi)` ahead of
+/// chains of `>= 3` OR-ed ranges outside ASCII (`min_lo > 127 || max_hi < 0`, Step 38A).
+pub(crate) fn fold_int_ranges(f: &mut Func) {
+    let nb = f.blocks.len();
+    if nb < 3 {
+        return;
+    }
+    let uses = count_ssa_and_fs_uses(f);
+    let mut folded_any = false;
+    // Pass 1: fuse 2-block `(x >= lo && x <= hi)` (or `(x <= hi && x >= lo)`) diamonds.
+    for bi in 0..nb {
+        let Term::Branch {
+            cond: c1,
+            t: b_mid,
+            f: b_miss,
+        } = f.blocks[bi].term
+        else {
+            continue;
+        };
+        let (mi, miss_i) = (b_mid as usize, b_miss as usize);
+        if mi == bi || mi == miss_i || uses[c1 as usize] != 1 {
+            continue;
+        }
+        let Some((x1, is_lo1, k1)) = norm_i32_bound(f, c1) else {
+            continue;
+        };
+        if f.blocks[mi].preds.as_slice() != [bi as u32]
+            || f.blocks[mi].entry_state.is_some()
+            || f.blocks[mi].insts.len() != 1
+        {
+            continue;
+        }
+        let c2 = f.blocks[mi].insts[0];
+        if uses[c2 as usize] != 1 {
+            continue;
+        }
+        let Term::Branch {
+            cond: c2_term,
+            t: b_hit,
+            f: b_miss2,
+        } = f.blocks[mi].term
+        else {
+            continue;
+        };
+        let hit_i = b_hit as usize;
+        if c2_term != c2 || b_miss2 != b_miss || hit_i == mi || hit_i == miss_i {
+            continue;
+        }
+        let Some((x2, is_lo2, k2)) = norm_i32_bound(f, c2) else {
+            continue;
+        };
+        if x1 != x2 || is_lo1 == is_lo2 {
+            continue;
+        }
+        let (lo, hi) = if is_lo1 { (k1, k2) } else { (k2, k1) };
+        if lo > hi {
+            continue;
+        }
+        if f.blocks[hit_i].preds.contains(&(bi as u32)) {
+            continue;
+        }
+        let Some(p_bi_in_miss) = f.blocks[miss_i].preds.iter().position(|&p| p == bi as u32) else {
+            continue;
+        };
+        let Some(p_mi_in_miss) = f.blocks[miss_i].preds.iter().position(|&p| p == b_mid) else {
+            continue;
+        };
+        let phis_match = f.blocks[miss_i].insts.iter().all(|&iv| match &f.insts[iv as usize].op {
+            Op::Phi(ins) => ins[p_bi_in_miss] == ins[p_mi_in_miss],
+            _ => true,
+        });
+        if !phis_match {
+            continue;
+        }
+        f.insts[c1 as usize].op = Op::InRangeI(x1, lo, hi);
+        f.blocks[bi].term = Term::Branch {
+            cond: c1,
+            t: b_hit,
+            f: b_miss,
+        };
+        for p in &mut f.blocks[hit_i].preds {
+            if *p == b_mid {
+                *p = bi as u32;
+            }
+        }
+        f.blocks[miss_i].preds.remove(p_mi_in_miss);
+        for &iv in &f.blocks[miss_i].insts {
+            if let Op::Phi(ins) = &mut f.insts[iv as usize].op {
+                ins.remove(p_mi_in_miss);
+            }
+        }
+        f.blocks[mi].preds.clear();
+        f.blocks[mi].insts.clear();
+        f.blocks[mi].term = Term::Exit;
+        folded_any = true;
+    }
+    if !folded_any {
+        return;
+    }
+
+    // Pass 2: prepend one bounding-box guard ahead of >= 3 consecutive OR-ed
+    // `InRangeI(x, lo_k, hi_k)` blocks all outside ASCII (`min_lo > 127 || max_hi < 0`).
+    let uses = count_ssa_and_fs_uses(f);
+    let orig_nb = f.blocks.len();
+    let mut visited = vec![false; orig_nb];
+    for b0 in 0..orig_nb {
+        if visited[b0] || (b0 != 0 && f.blocks[b0].preds.is_empty()) {
+            continue;
+        }
+        let Term::Branch {
+            cond: c0,
+            t: b_hit,
+            f: mut cur,
+        } = f.blocks[b0].term
+        else {
+            continue;
+        };
+        let Op::InRangeI(x, lo0, hi0) = f.insts[c0 as usize].op else {
+            continue;
+        };
+        if uses[c0 as usize] != 1 || f.blocks[b0].insts.last().copied() != Some(c0) {
+            continue;
+        }
+        let mut chain = vec![b0];
+        let mut min_lo = lo0;
+        let mut max_hi = hi0;
+        let mut last_b = b0 as u32;
+        while (cur as usize) < orig_nb && !visited[cur as usize] && cur != b_hit {
+            let ci = cur as usize;
+            if chain.contains(&ci)
+                || f.blocks[ci].preds.as_slice() != [last_b]
+                || f.blocks[ci].entry_state.is_some()
+                || f.blocks[ci].insts.len() != 1
+            {
+                break;
+            }
+            let ck = f.blocks[ci].insts[0];
+            let Op::InRangeI(xk, lok, hik) = f.insts[ck as usize].op else {
+                break;
+            };
+            let Term::Branch {
+                cond: ck_t,
+                t: hit_k,
+                f: next_b,
+            } = f.blocks[ci].term
+            else {
+                break;
+            };
+            if xk != x || ck_t != ck || hit_k != b_hit || uses[ck as usize] != 1 {
+                break;
+            }
+            chain.push(ci);
+            min_lo = min_lo.min(lok);
+            max_hi = max_hi.max(hik);
+            last_b = cur;
+            cur = next_b;
+        }
+        if chain.len() < 3 || !(min_lo > 127 || max_hi < 0) {
+            continue;
+        }
+        let b_miss = cur;
+        let miss_i = b_miss as usize;
+        if b_miss == b_hit
+            || chain.contains(&miss_i)
+            || f.blocks[miss_i].preds.contains(&(b0 as u32))
+        {
+            continue;
+        }
+        let Some(p_last_in_miss) = f.blocks[miss_i].preds.iter().position(|&p| p == last_b) else {
+            continue;
+        };
+        for &cb in &chain {
+            visited[cb] = true;
+        }
+        let b1 = chain[1];
+        let b_first_id = f.blocks.len() as u32;
+        let c_bbox = f.insts.len() as V;
+        f.insts.push(super::build::Inst {
+            op: Op::InRangeI(x, min_lo, max_hi),
+            rep: Rep::Bool,
+            fs: None,
+            block: b0 as u32,
+        });
+        f.blocks[b0].insts.pop();
+        f.blocks[b0].insts.push(c_bbox);
+        f.blocks[b0].term = Term::Branch {
+            cond: c_bbox,
+            t: b_first_id,
+            f: b_miss,
+        };
+        f.insts[c0 as usize].block = b_first_id;
+        f.blocks.push(super::build::Block {
+            insts: vec![c0],
+            term: Term::Branch {
+                cond: c0,
+                t: b_hit,
+                f: b1 as u32,
+            },
+            preds: vec![b0 as u32],
+            entry_state: None,
+        });
+        for p in &mut f.blocks[b_hit as usize].preds {
+            if *p == b0 as u32 {
+                *p = b_first_id;
+            }
+        }
+        f.blocks[b1].preds[0] = b_first_id;
+        f.blocks[miss_i].preds.push(b0 as u32);
+        for &iv in &f.blocks[miss_i].insts {
+            if let Op::Phi(ins) = &mut f.insts[iv as usize].op {
+                let dup = ins[p_last_in_miss];
+                ins.push(dup);
+            }
+        }
     }
 }

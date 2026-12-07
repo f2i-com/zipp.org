@@ -491,6 +491,9 @@ pub(crate) enum Op {
     CmpF(Cmp, V, V),
     /// A compare of two i32s.
     CmpI(Cmp, V, V),
+    /// Signed inclusive integer range check `lo <= x && x <= hi` (`lo <= hi`),
+    /// emitted via one unsigned compare `(x.wrapping_sub(lo) as u32) <= (hi.wrapping_sub(lo) as u32)` (Step 38A).
+    InRangeI(V, i32, i32),
     /// `===` (true) or `!==` of two booleans.
     CmpB(bool, V, V),
     NotB(V),
@@ -1523,6 +1526,7 @@ impl Op {
             | Op::TaggedTruthy(a)
             | Op::F64Truthy(a)
             | Op::I32Truthy(a)
+            | Op::InRangeI(a, _, _)
             | Op::NegF(a)
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
@@ -1790,6 +1794,7 @@ impl Op {
             | Op::TaggedTruthy(a)
             | Op::F64Truthy(a)
             | Op::I32Truthy(a)
+            | Op::InRangeI(a, _, _)
             | Op::NegF(a)
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }

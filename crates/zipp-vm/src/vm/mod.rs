@@ -408,6 +408,30 @@ env_off_switch! {
     fn opt_split_direct_enabled() = "ZIPP_NO_OPT_SPLIT_DIRECT"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_RANGE_FOLD=1`: disable Tier O unsigned integer range-check
+    /// folding (`Op::InRangeI`) and multi-range bounding-box guards
+    /// (same-binary A/B).
+    fn opt_range_fold_enabled() = "ZIPP_NO_OPT_RANGE_FOLD"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_STRCASE_PACKED_SWAR=1`: disable inline 2..=8B flat ASCII
+    /// SWAR case-flip + `packed_ascii_slots` lookup in `Op::StrCase`
+    /// (same-binary A/B).
+    fn opt_strcase_packed_swar_enabled() = "ZIPP_NO_OPT_STRCASE_PACKED_SWAR"
+}
+
+#[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+env_off_switch! {
+    /// `ZIPP_NO_CONCAT_INLINE_HOT=1`: route `alloc_concat_inline_settled`
+    /// through its out-of-line copy instead of inlining the hot recycled-slot
+    /// fill into `try_concat_flat_wellformed` (same-binary A/B).
+    fn concat_inline_hot_enabled() = "ZIPP_NO_CONCAT_INLINE_HOT"
+}
+
 /// Direct-mapped entry for hidden main-realm `HeapObj::RegExp` vehicles used
 /// by Tier O single-use inline regex literal elision (`Vm::regexp_lit_cache`).
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
