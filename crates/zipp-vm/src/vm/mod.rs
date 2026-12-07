@@ -494,6 +494,21 @@ env_off_switch! {
     fn cross3_dyn_fast_fill_enabled() = "ZIPP_NO_CROSS3_DYN_FAST_FILL"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_FAST_MONO_DEOPT=1`: disable evicting round-0 single-site
+    /// Tier O chronic deopters at 16 deopts instead of `DEOPT_LIMIT` (64)
+    /// (same-binary A/B).
+    fn opt_fast_mono_deopt_enabled() = "ZIPP_NO_OPT_FAST_MONO_DEOPT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_FLATTEN_WTF8_FAST=1`: disable the 512-slot inline stack, ASCII
+    /// leaf fast copy, and zero-rescan `JsStr::from_ascii` rope flattening in
+    /// `Heap::write_wtf8` / `flatten_cold` (same-binary A/B).
+    fn flatten_wtf8_fast_enabled() = "ZIPP_NO_FLATTEN_WTF8_FAST"
+}
+
 /// Direct-mapped entry for hidden main-realm `HeapObj::RegExp` vehicles used
 /// by Tier O single-use inline regex literal elision (`Vm::regexp_lit_cache`).
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]

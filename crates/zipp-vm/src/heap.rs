@@ -23140,6 +23140,13 @@ impl Heap {
     /// Iterative, not recursive: a `s += x` loop builds a left-leaning rope that
     /// can be thousands of nodes deep, which would overflow the stack.
     pub fn write_wtf8(&self, idx: u32, out: &mut Vec<u8>) {
+        let _ = self.write_wtf8_tracked(idx, out);
+    }
+
+    /// Like [`Self::write_wtf8`], returning `true` when every appended leaf was
+    /// already flagged ASCII (`JsStr::is_ascii`), so callers starting from an
+    /// empty `out` can construct [`JsStr::from_ascii`] with zero second scan.
+    fn write_wtf8_tracked(&self, idx: u32, out: &mut Vec<u8>) -> bool {
         if !crate::vm::flatten_byte_pool_enabled() {
             // Explicit stack; push the right child then the left so the left is
             // popped (appended) first — preserving left-to-right concatenation.
@@ -23154,7 +23161,101 @@ impl Heap {
                     _ => {}
                 }
             }
-            return;
+            return false;
+        }
+        if crate::vm::flatten_wtf8_fast_enabled() {
+            // 512-slot uninitialized inline right-child stack eliminates both
+            // the per-call 2 KB stack `memset` and heap `spill` mallocs on
+            // typical char-by-char left-leaning ropes (e.g. HTML text runs).
+            // Strict LIFO: `spill` is always popped before `small`, so
+            // `sp < small.len()` implies `spill.is_empty()`.
+            #[cfg(not(feature = "safe-sandbox"))]
+            let mut small = {
+                const UNINIT: core::mem::MaybeUninit<u32> = core::mem::MaybeUninit::uninit();
+                [UNINIT; 512]
+            };
+            #[cfg(feature = "safe-sandbox")]
+            let mut small = [0u32; 512];
+            let mut sp = 0usize;
+            let mut spill: Vec<u32> = Vec::new();
+            let mut all_ascii = true;
+            let mut cur = idx;
+            loop {
+                match self.get(cur) {
+                    HeapObj::Str(s) => {
+                        let sb = s.as_bytes();
+                        if s.is_ascii() {
+                            // An ASCII byte (< 0x80) cannot open a WTF-8 low surrogate
+                            // (0xED 0xB0..0xBF), so no seam merge is possible.
+                            if sb.len() == 1 {
+                                out.push(sb[0]);
+                            } else {
+                                out.extend_from_slice(sb);
+                            }
+                        } else {
+                            all_ascii = false;
+                            wtf8_push(out, sb);
+                        }
+                        if let Some(n) = spill.pop() {
+                            cur = n;
+                        } else if sp > 0 {
+                            sp -= 1;
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            {
+                                // SAFETY: `sp` only increments after writing
+                                // `small[sp]` while `sp < small.len()`.
+                                cur = unsafe { small.get_unchecked(sp).assume_init() };
+                            }
+                            #[cfg(feature = "safe-sandbox")]
+                            {
+                                cur = small[sp];
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    HeapObj::Cons { left, right, .. } => {
+                        let (l, r) = (*left, *right);
+                        if sp < small.len() {
+                            debug_assert!(spill.is_empty());
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            {
+                                // SAFETY: `sp < small.len()` checked above.
+                                unsafe { small.get_unchecked_mut(sp).write(r) };
+                            }
+                            #[cfg(feature = "safe-sandbox")]
+                            {
+                                small[sp] = r;
+                            }
+                            sp += 1;
+                        } else {
+                            spill.push(r);
+                        }
+                        cur = l;
+                    }
+                    _ => {
+                        all_ascii = false;
+                        if let Some(n) = spill.pop() {
+                            cur = n;
+                        } else if sp > 0 {
+                            sp -= 1;
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            {
+                                // SAFETY: `sp` only increments after writing
+                                // `small[sp]` while `sp < small.len()`.
+                                cur = unsafe { small.get_unchecked(sp).assume_init() };
+                            }
+                            #[cfg(feature = "safe-sandbox")]
+                            {
+                                cur = small[sp];
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            return all_ascii;
         }
         // Tail-iterate down left children using an inline 64-slot right-child
         // stack (`small`), spilling to `spill` only for ropes deeper than 64
@@ -23198,6 +23299,7 @@ impl Heap {
                 }
             }
         }
+        false
     }
 
     /// Borrow a string-like as `&str` without allocating when it is already
@@ -23377,8 +23479,13 @@ impl Heap {
         } else {
             Vec::with_capacity(len)
         };
-        self.write_wtf8(idx, &mut out);
-        self.objs[idx as usize] = HeapObj::Str(JsStr::from_wtf8(out));
+        let all_ascii = self.write_wtf8_tracked(idx, &mut out);
+        let js = if all_ascii && out.len() <= u32::MAX as usize {
+            JsStr::from_ascii(out)
+        } else {
+            JsStr::from_wtf8(out)
+        };
+        self.objs[idx as usize] = HeapObj::Str(js);
         #[cfg(feature = "jit")]
         {
             self.hot_mirror[idx as usize] = if len > 0 {

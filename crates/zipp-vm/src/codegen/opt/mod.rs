@@ -1217,9 +1217,18 @@ impl super::Jit {
         let fb = self.opt_feedback.entry(func_id).or_default();
         fb.deopts += 1;
         fb.sites.insert(why);
-        if fb.deopts < DEOPT_LIMIT {
+        let limit = if fb.rounds == 0
+            && fb.sites.len() == 1
+            && crate::vm::opt_fast_mono_deopt_enabled()
+        {
+            16
+        } else {
+            DEOPT_LIMIT
+        };
+        if fb.deopts < limit {
             return;
         }
+        let deopt_count = fb.deopts;
         fb.deopts = 0;
         fb.rounds += 1;
         let sites = std::mem::take(&mut fb.sites);
@@ -1236,7 +1245,7 @@ impl super::Jit {
         if crate::jitlog_enabled() && self.compiled.contains_key(&func_id) {
             let mut s: Vec<u32> = sites.into_iter().collect();
             s.sort_unstable();
-            eprintln!("[jit] Tier O fn{func_id} EVICTED ({DEOPT_LIMIT} deopts, round {round}, sites {s:?})");
+            eprintln!("[jit] Tier O fn{func_id} EVICTED ({deopt_count} deopts, round {round}, sites {s:?})");
         }
         self.evict_opt(func_id);
     }
