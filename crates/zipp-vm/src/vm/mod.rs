@@ -400,6 +400,14 @@ env_off_switch! {
     fn flat_key_sym_borrow_enabled() = "ZIPP_NO_FLAT_KEY_SYM_BORROW"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_SLICE_REPLACE_INPLACE=1`: disable `packed_ascii_hit` and
+    /// `alloc_ascii_piece_settled` in `slice_str_units` /
+    /// `known_ascii_slice_value` and pure-slice empty prefix/suffix deletion in
+    /// `regex_replace_ascii_inner` (same-binary A/B).
+    fn slice_replace_inplace_enabled() = "ZIPP_NO_SLICE_REPLACE_INPLACE"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys

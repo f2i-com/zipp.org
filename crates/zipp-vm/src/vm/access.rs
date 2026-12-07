@@ -1518,6 +1518,7 @@ impl<'p> Vm<'p> {
     /// cached 1-key shape plan and `val_slab[0]` cell when non-element and
     /// outside `safe-sandbox` so callers insert into `PropsTable` without
     /// allocating `Vec<String>`, `String`, or `Vec<Value>`.
+    #[inline]
     pub(crate) fn alloc_single_side_table_map(&mut self, key: &str, val: Value) -> ObjMap {
         #[cfg(not(feature = "safe-sandbox"))]
         {
@@ -1537,20 +1538,35 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            let after = crate::shape::add(
-                crate::shape::EMPTY,
-                key,
-                crate::shape::attr_bits(true, true, true, false),
-            );
-            if after != crate::shape::DICT {
-                if let Some(plan) = crate::vm::helpers_misc::shape_key_plan(self, after) {
-                    if plan.len() == 1 && !plan.has_element_key() {
-                        self.init_prop_cache[slot] = (crate::shape::EMPTY, after);
-                        // SAFETY: VM's shape plans outlive any access to `PropsTable`s.
-                        return unsafe {
-                            self.heap.alloc_side_table_single_planned(val, &plan, borrow)
-                        };
-                    }
+            return self.alloc_single_side_table_map_miss(slot, key, val, borrow);
+        }
+        #[cfg(feature = "safe-sandbox")]
+        ObjMap::side_table_single(key.to_string(), val)
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_single_side_table_map_miss(
+        &mut self,
+        slot: usize,
+        key: &str,
+        val: Value,
+        borrow: bool,
+    ) -> ObjMap {
+        let after = crate::shape::add(
+            crate::shape::EMPTY,
+            key,
+            crate::shape::attr_bits(true, true, true, false),
+        );
+        if after != crate::shape::DICT {
+            if let Some(plan) = crate::vm::helpers_misc::shape_key_plan(self, after) {
+                if plan.len() == 1 && !plan.has_element_key() {
+                    self.init_prop_cache[slot] = (crate::shape::EMPTY, after);
+                    // SAFETY: VM's shape plans outlive any access to `PropsTable`s.
+                    return unsafe {
+                        self.heap.alloc_side_table_single_planned(val, &plan, borrow)
+                    };
                 }
             }
         }

@@ -1900,14 +1900,33 @@ impl<'p> Vm<'p> {
         if from == 0 && to == len {
             return Some(Value::heap(idx));
         }
+        let inplace = crate::vm::slice_replace_inplace_enabled();
         let ascii_fast: Option<(usize, usize)> = match self.heap.get(idx) {
             HeapObj::Str(js) if js.is_ascii() => {
                 let bytes = js.as_bytes();
                 if to <= bytes.len() {
-                    if to - from == 1 {
-                        return Some(Value::heap(bytes[from] as u32));
+                    let sl = &bytes[from..to];
+                    if sl.len() == 1 {
+                        return Some(Value::heap(sl[0] as u32));
                     }
-                    (to - from <= crate::heap::BYTE_POOL_MAX_CAP).then_some((from, to))
+                    if inplace {
+                        if sl.len() == 2
+                            && sl[0].is_ascii_digit()
+                            && sl[1].is_ascii_digit()
+                        {
+                            return Some(Value::heap(
+                                crate::heap::INTERN_PAD2_START
+                                    + ((sl[0] - b'0') as u32 * 10 + (sl[1] - b'0') as u32),
+                            ));
+                        }
+                        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                        if sl.len() <= 8 && self.jit_enabled {
+                            if let Some(hit) = self.heap.packed_ascii_hit(sl) {
+                                return Some(Value::heap(hit));
+                            }
+                        }
+                    }
+                    (sl.len() <= crate::heap::BYTE_POOL_MAX_CAP).then_some((from, to))
                 } else {
                     None
                 }
@@ -1915,7 +1934,12 @@ impl<'p> Vm<'p> {
             _ => None,
         };
         if let Some((a, b)) = ascii_fast {
-            if b - a <= crate::heap::STR_INLINE_CAP {
+            let slen = b - a;
+            if slen <= crate::heap::STR_INLINE_CAP {
+                #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+                if inplace && !self.packed_slice_lane(slen) {
+                    return Some(Value::heap(self.heap.alloc_ascii_piece_settled(idx, a..b)));
+                }
                 let js = match self.heap.get(idx) {
                     HeapObj::Str(js) => {
                         crate::heap::JsStr::from_ascii_slice(&js.as_bytes()[a..b])

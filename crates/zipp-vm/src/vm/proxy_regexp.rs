@@ -6140,7 +6140,7 @@ impl<'p> Vm<'p> {
     /// under the JIT whose lanes read the table's mirrors).
     #[allow(dead_code)]
     #[inline(always)]
-    fn packed_slice_lane(&self, len: usize) -> bool {
+    pub(crate) fn packed_slice_lane(&self, len: usize) -> bool {
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
             len <= 8 && self.jit_enabled
@@ -6275,6 +6275,17 @@ impl<'p> Vm<'p> {
                 } else {
                     None
                 };
+                #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                if !whole
+                    && intern.is_none()
+                    && sl.len() <= 8
+                    && self.jit_enabled
+                    && crate::vm::slice_replace_inplace_enabled()
+                {
+                    if let Some(idx) = self.heap.packed_ascii_hit(sl) {
+                        return Value::heap(idx);
+                    }
+                }
                 (whole, intern, sl.len())
             }
             _ => return Value::heap(crate::heap::INTERN_EMPTY),
@@ -10582,13 +10593,13 @@ impl<'p> Vm<'p> {
                     if matches!(pre_fast_first, Some((_, None))) {
                         return Ok(Value::heap(s_idx));
                     }
-                    let (repl_has_dollar, repl_has_named, repl_ascii) =
+                    let (repl_has_dollar, repl_has_named, repl_ascii, repl_is_empty) =
                         match self.heap.get(repl_idx) {
                             HeapObj::Str(rj) => {
                                 let b = rj.as_bytes();
                                 match b.len() {
-                                    0 => (false, false, true),
-                                    1 => (b[0] == b'$', false, b[0] < 128),
+                                    0 => (false, false, true, true),
+                                    1 => (b[0] == b'$', false, b[0] < 128, false),
                                     _ => {
                                         let mut has_d = false;
                                         let mut has_named = false;
@@ -10604,11 +10615,11 @@ impl<'p> Vm<'p> {
                                         if !has_d && b[b.len() - 1] == b'$' {
                                             has_d = true;
                                         }
-                                        (has_d, has_named, rj.is_ascii())
+                                        (has_d, has_named, rj.is_ascii(), false)
                                     }
                                 }
                             }
-                            _ => (false, true, true),
+                            _ => (false, true, true, false),
                         };
                     if !repl_has_named {
                         // Fast non-backtracking path for pure-literal (`memmem::Finder`),
@@ -10667,6 +10678,30 @@ impl<'p> Vm<'p> {
                             let Some((first_st, first_en)) = fast_found else {
                                 return Ok(Value::heap(s_idx));
                             };
+                            // Pure prefix/suffix deletion (e.g. `.replace(/^\s+/, '')`,
+                            // `.replace(/\s+$/, '')`): slice the ASCII subject directly
+                            // without popping/returning a `byte_pool` buffer.
+                            if repl_is_empty
+                                && crate::vm::slice_replace_inplace_enabled()
+                                && (first_en == subj_len_hint || (!global && first_st == 0))
+                            {
+                                if subj_len_hint <= u32::MAX as usize {
+                                    self.regexp_record_statics_literal(
+                                        Value::heap(s_idx),
+                                        s_idx,
+                                        first_st,
+                                        first_en,
+                                        subj_len_hint,
+                                        true,
+                                    );
+                                }
+                                let keep = if first_st == 0 {
+                                    first_en..subj_len_hint
+                                } else {
+                                    0..first_st
+                                };
+                                return Ok(self.ascii_slice_value(s_idx, keep));
+                            }
                             let want = subj_len_hint.saturating_add(16);
                             let mut out: Vec<u8> = self.heap.take_byte_buf(want);
                             let mut overflow = false;

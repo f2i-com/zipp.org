@@ -3442,6 +3442,15 @@ env_off_switch! {
     fn regex_prefilter_scan_enabled() = "ZIPP_NO_REGEX_PREFILTER_SCAN"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_CONCAT_INLINE_INPLACE=1`: construct `<= STR_INLINE_CAP` flat
+    /// well-formed string concatenations via stack `JsStr::concat_wellformed` +
+    /// `alloc_str_settled` instead of filling `self.objs[idx]` in place
+    /// (same-binary A/B).
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    fn concat_inline_inplace_enabled() = "ZIPP_NO_CONCAT_INLINE_INPLACE"
+}
+
 /// Where compiled code writes in a ready object's map. Enum payloads have no
 /// `offset_of!`, so these are read off a real map once.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -6644,6 +6653,77 @@ impl StrBytes {
         }
     }
 
+    /// Make an EMPTY inline buffer hold `a` followed by single byte `ch`
+    /// (`a.len() + 1 <= STR_INLINE_CAP`) directly in place.
+    #[inline(always)]
+    fn set_inline_push_byte(&mut self, a: &[u8], ch: u8) {
+        let al = a.len();
+        let total = al + 1;
+        debug_assert!(self.is_inline() && self.as_slice().is_empty() && total <= STR_INLINE_CAP);
+        if total > STR_INLINE_CAP {
+            return;
+        }
+        self.set_inline(a);
+        // SAFETY: `al < STR_INLINE_CAP`, so `self.inline.buf[al]` is in bounds.
+        unsafe {
+            *self.inline.buf.as_mut_ptr().add(al) = ch;
+            self.inline.tag = 0x80 | (total as u8);
+        }
+    }
+
+    /// Make an EMPTY inline buffer hold `a` followed by `b`
+    /// (`a.len() + b.len() <= STR_INLINE_CAP`) directly in place via wide
+    /// overlapping unaligned word copies (no `memcpy` call).
+    #[inline(always)]
+    fn set_inline_two(&mut self, a: &[u8], b: &[u8]) {
+        let al = a.len();
+        let bl = b.len();
+        let total = al + bl;
+        debug_assert!(self.is_inline() && self.as_slice().is_empty() && total <= STR_INLINE_CAP);
+        if total > STR_INLINE_CAP {
+            return;
+        }
+        self.set_inline(a);
+        // SAFETY: `al + bl <= STR_INLINE_CAP`; `b` is a disjoint read-only slice
+        // and each branch reads/writes strictly within `[0, bl)`.
+        unsafe {
+            let src = b.as_ptr();
+            let dst = self.inline.buf.as_mut_ptr().add(al);
+            if bl >= 16 {
+                let (x, y) = (
+                    src.cast::<u128>().read_unaligned(),
+                    src.add(bl - 16).cast::<u128>().read_unaligned(),
+                );
+                dst.cast::<u128>().write_unaligned(x);
+                dst.add(bl - 16).cast::<u128>().write_unaligned(y);
+            } else if bl >= 8 {
+                let (x, y) = (
+                    src.cast::<u64>().read_unaligned(),
+                    src.add(bl - 8).cast::<u64>().read_unaligned(),
+                );
+                dst.cast::<u64>().write_unaligned(x);
+                dst.add(bl - 8).cast::<u64>().write_unaligned(y);
+            } else if bl >= 4 {
+                let (x, y) = (
+                    src.cast::<u32>().read_unaligned(),
+                    src.add(bl - 4).cast::<u32>().read_unaligned(),
+                );
+                dst.cast::<u32>().write_unaligned(x);
+                dst.add(bl - 4).cast::<u32>().write_unaligned(y);
+            } else if bl >= 2 {
+                let (x, y) = (
+                    src.cast::<u16>().read_unaligned(),
+                    src.add(bl - 2).cast::<u16>().read_unaligned(),
+                );
+                dst.cast::<u16>().write_unaligned(x);
+                dst.add(bl - 2).cast::<u16>().write_unaligned(y);
+            } else if bl == 1 {
+                *dst = *src;
+            }
+            self.inline.tag = 0x80 | (total as u8);
+        }
+    }
+
     #[inline]
     fn from_slice(s: &[u8]) -> StrBytes {
         let len = s.len();
@@ -7403,6 +7483,30 @@ impl JsStr {
         debug_assert!(bytes.is_ascii(), "fill_inline_ascii: caller's ascii proof failed");
         self.bytes.set_inline(bytes);
         self.units = bytes.len() as u32;
+    }
+
+    /// Turn a [`Self::blank`] into `left + [ch]` (`ch < 128`, well-formed,
+    /// `left.bytes.len() + 1 <= STR_INLINE_CAP`) directly in place.
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    #[inline(always)]
+    fn fill_inline_push_ascii(&mut self, left: &JsStr, ch: u8, units: usize) {
+        debug_assert!(left.wellformed && ch < 128);
+        self.bytes.set_inline_push_byte(left.as_bytes(), ch);
+        self.units = units as u32;
+        self.ascii = left.ascii;
+        self.memo_state = left.memo_state & STR_MEMO_HAS_SURROGATE;
+    }
+
+    /// Turn a [`Self::blank`] into `left + right` (both well-formed,
+    /// `left.bytes.len() + right.bytes.len() <= STR_INLINE_CAP`) in place.
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    #[inline(always)]
+    fn fill_inline_concat_wellformed(&mut self, left: &JsStr, right: &JsStr, units: usize) {
+        debug_assert!(left.wellformed && right.wellformed);
+        self.bytes.set_inline_two(left.as_bytes(), right.as_bytes());
+        self.units = units as u32;
+        self.ascii = left.ascii && right.ascii;
+        self.memo_state = (left.memo_state | right.memo_state) & STR_MEMO_HAS_SURROGATE;
     }
 
     /// Construct from known-ASCII bytes without heap allocation when `bytes.len() <= STR_INLINE_CAP`.
@@ -22366,6 +22470,69 @@ impl Heap {
         self.alloc_str_settled(js)
     }
 
+    /// [`Self::alloc_str_settled`] of the well-formed flat concatenation
+    /// `left + right` whose combined byte length is `1..=STR_INLINE_CAP`.
+    /// Writes directly into the recycled `self.objs[idx]` slot (avoiding the
+    /// 3× 64 B stack-to-enum-to-slot copy and store-forwarding stalls of
+    /// `JsStr::concat_wellformed` + `alloc_str_settled`), with a 1-byte fast
+    /// path when `right < 128` (`chars += ch`) that skips reading `objs[right]`.
+    #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
+    #[inline]
+    fn alloc_concat_inline_settled(&mut self, left: u32, right: u32, units: usize) -> u32 {
+        debug_assert!(units > 0);
+        if self.thin_alloc
+            && !self.payload_accounting.get()
+            && ALLOCATOR_REPORTS.load(Ordering::Relaxed)
+        {
+            if let Some(idx) = self.pop_free() {
+                debug_assert!(idx != left && idx != right);
+                #[cfg(feature = "jit")]
+                debug_assert_eq!(
+                    self.hot_mirror[idx as usize],
+                    HotMirror::CLEAR,
+                    "free_slot leaves a recycled slot's mirror cleared"
+                );
+                self.reuse_slot_begin();
+                self.reuse_slot_write(idx, HeapObj::BLANK_STR);
+                // SAFETY: `idx` came off the free list while `left` and `right`
+                // are live slots (`left` may equal `right`, both are != `idx`),
+                // all within `self.objs.len()`.
+                unsafe {
+                    let base = self.objs.as_mut_ptr();
+                    let l_ref = &*base.add(left as usize);
+                    let dst_ref = &mut *base.add(idx as usize);
+                    if right < 128 {
+                        if let (HeapObj::Str(l), HeapObj::Str(piece)) = (l_ref, dst_ref) {
+                            debug_assert!(matches!(
+                                &*base.add(right as usize),
+                                HeapObj::Str(r) if r.as_bytes() == [right as u8]
+                            ));
+                            piece.fill_inline_push_ascii(l, right as u8, units);
+                        }
+                    } else {
+                        let r_ref = &*base.add(right as usize);
+                        if let (HeapObj::Str(l), HeapObj::Str(r), HeapObj::Str(piece)) =
+                            (l_ref, r_ref, dst_ref)
+                        {
+                            piece.fill_inline_concat_wellformed(l, r, units);
+                        }
+                    }
+                }
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[idx as usize] = HotMirror::STR;
+                }
+                self.reuse_slot_stamp_with(idx, GEN_LEAF);
+                return idx;
+            }
+        }
+        let joined = match (&self.objs[left as usize], &self.objs[right as usize]) {
+            (HeapObj::Str(l), HeapObj::Str(r)) => JsStr::concat_wellformed(l, r, units),
+            _ => unreachable!(),
+        };
+        self.alloc_str_settled(joined)
+    }
+
     /// Allocate a `1..=8`-byte flat-ASCII string (e.g. from `slice`/`substring`)
     /// with its packed `STR_MIRROR_INLINE_BIT | bytes_le` mirror populated at
     /// creation so `===`, `toLowerCase`/`toUpperCase`, and `charCodeAt` hit
@@ -22484,6 +22651,14 @@ impl Heap {
                 debug_assert_eq!(l.units() + r.units(), units);
                 let total = l.bytes.len() + r.bytes.len();
                 if total <= STR_INLINE_CAP {
+                    #[cfg(all(
+                        not(feature = "safe-sandbox"),
+                        target_pointer_width = "64",
+                        target_endian = "little"
+                    ))]
+                    if concat_inline_inplace_enabled() {
+                        return self.alloc_concat_inline_settled(left, right, units);
+                    }
                     let joined = JsStr::concat_wellformed(l, r, units);
                     return self.alloc_str_settled(joined);
                 }
@@ -22578,6 +22753,14 @@ impl Heap {
                     }
                     let total_bytes = l.bytes.len() + r.bytes.len();
                     if total_bytes <= STR_INLINE_CAP {
+                        #[cfg(all(
+                            not(feature = "safe-sandbox"),
+                            target_pointer_width = "64",
+                            target_endian = "little"
+                        ))]
+                        if concat_inline_inplace_enabled() {
+                            return Some(self.alloc_concat_inline_settled(left, right, units));
+                        }
                         let joined = JsStr::concat_wellformed(l, r, units);
                         return Some(self.alloc_str_settled(joined));
                     }
