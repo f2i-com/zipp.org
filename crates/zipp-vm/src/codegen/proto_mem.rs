@@ -14375,9 +14375,9 @@ pub(crate) fn emit_cross3_dyn_stub(
     allow_rest_slice: bool,
 ) {
     use crate::codegen::{
-        CROSS_DYN_ACT_FREE, CROSS_DYN_ARROW, CROSS_DYN_EPOCH_OK, CROSS_DYN_NO_GLOBALS,
-        CROSS_DYN_OK, CROSS_DYN_REST_APPLY, CROSS_DYN_ROUTE_SHIFT, CROSS_DYN_STRICT,
-        CROSS_DYN_WIDE_ZERO,
+        CROSS_DYN_ACT_FREE, CROSS_DYN_ARROW, CROSS_DYN_D3_SWITCH, CROSS_DYN_EPOCH_OK,
+        CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_REST_APPLY, CROSS_DYN_ROUTE_SHIFT,
+        CROSS_DYN_STRICT, CROSS_DYN_WIDE_ZERO,
     };
     use crate::vm::host_api::{
         JIT_ACTIVATION_OFFSET, JIT_BOOLEAN_CTOR_IDX_OFFSET, JIT_CALL_DEPTH_OFFSET,
@@ -14538,6 +14538,11 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; add rsp, 40
             ; cmp BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
             ; je => d3_no_taint
+            ; mov r11, [rdi + JIT_CROSS_TABLE_RAW_OFFSET as i32]
+            ; mov eax, r9d
+            ; shl rax, 5
+            ; test DWORD [r11 + rax + 12], CROSS_DYN_D3_SWITCH as i32
+            ; jnz => d3_no_taint
             ; mov eax, r10d
             ; and eax, 255
             ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], r10d
@@ -18445,6 +18450,7 @@ fn emit_coll_lookup_stub(
         JIT_UPVALS_MIRROR_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
     };
     let slow = ops.new_dynamic_label();
+    let long_str_memo = crate::vm::coll_memo_str_long_enabled();
     dynasm!(ops
         ; => stub
         ; mov rax, r8
@@ -18461,10 +18467,27 @@ fn emit_coll_lookup_stub(
         ; mov r10, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
         ; mov r11, [r10 + rcx * 8]
         ; test r11, r11
-        ; jns => slow
+        ; jns > try_long_str
         ; mov r10, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
         ; mov rcx, [r10 + rcx * 8]
         ; jmp > have_key
+        ; try_long_str:
+    );
+    if long_str_memo {
+        // Frozen `>8B` / non-ASCII flat `HeapObj::Str`: `key_a = key_bits`
+        // (bit 63 = 0), `key_b = version | (1 << 32)` (disjoint from packed
+        // ASCII `key_a` bit 63 = 1 and `Object`/`Int` `key_b = 0`, Step 39C).
+        dynasm!(ops
+            ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; mov ecx, DWORD [r10 + rcx * 4]
+            ; bts rcx, 32
+            ; mov r11, r8
+            ; jmp > have_key
+        );
+    } else {
+        dynasm!(ops ; jmp => slow);
+    }
+    dynasm!(ops
         ; try_obj_key:
         ; cmp QWORD [r10 + rcx * 8 + JIT_HOT_VALS_OFF as i32], 0
         ; je => slow

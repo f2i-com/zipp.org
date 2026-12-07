@@ -135,6 +135,9 @@ struct Em<'a> {
     /// reachable after it in the kept D3 CFG (so a `CommitTailMut` caller may
     /// strip bit 0 and invoke another `CommitTailMut` callee directly).
     d3_commit_tail: Option<&'a [bool]>,
+    /// Per-block flag: true when any `d3_is_mut_op` is reachable from entry `0`
+    /// strictly before entering block `bi` (Step 39D).
+    d3_mut_before: Option<&'a [bool]>,
     /// True for the specific instruction currently being emitted when
     /// `d3_commit_tail[v]` is set.
     d3_cur_commit_tail: bool,
@@ -2508,6 +2511,22 @@ impl Em<'_> {
                     dynasm!(self.ops ; mov eax, Rd(rx) ; sub eax, lo ; cmp eax, span);
                 }
                 dynasm!(self.ops ; setbe al ; movzx eax, al ; mov Rd(d), eax);
+                self.done_gpr(d, st);
+            }
+            Op::InBitmaskI(x, base, mask) => {
+                let (d, st) = self.dst_gpr(v);
+                let lf = self.ops.new_dynamic_label();
+                let done = self.ops.new_dynamic_label();
+                self.emit_in_bitmask_cf(x, base, mask, lf);
+                dynasm!(self.ops
+                    ; setc al
+                    ; movzx eax, al
+                    ; jmp => done
+                    ; => lf
+                    ; xor eax, eax
+                    ; => done
+                    ; mov Rd(d), eax
+                );
                 self.done_gpr(d, st);
             }
             Op::CmpB(eq, x, y) => {
@@ -8167,6 +8186,70 @@ impl Em<'_> {
                     self.done_gpr(d, st);
                 }
             }
+            Op::AddStrPure(a, b) => {
+                #[cfg(feature = "safe-sandbox")]
+                {
+                    let _ = (a, b);
+                    unreachable!("AddStrPure is never built under safe-sandbox");
+                }
+                #[cfg(not(feature = "safe-sandbox"))]
+                {
+                let s = i.fs.expect("AddStrPure has a frame state");
+                let call_ip = f.states[s as usize].ip;
+                let d3_miss = self.d3_deopt_transient.or(self.d3_deopt);
+                let gc_miss = d3_miss.unwrap_or_else(|| self.add_plain_bail(s, call_ip));
+                let type_miss = d3_miss.unwrap_or_else(|| self.use_stub(Some(s)));
+                let dst_reg = (i.rep != Rep::Void).then(|| self.dst_gpr(v));
+                const GC_MASK: i8 =
+                    (crate::heap::JIT_SLOW_GC_REQUESTED | crate::heap::JIT_SLOW_GC_STRESS) as i8;
+                dynasm!(self.ops
+                    ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], GC_MASK
+                    ; jnz => gc_miss
+                );
+                let ra = self.gpr(a, RDX);
+                let rb = self.gpr(b, R11);
+                dynasm!(self.ops
+                    ; mov rax, Rq(ra)
+                    ; shr rax, 48
+                    ; cmp eax, 0x7FFD
+                    ; jne => type_miss
+                    ; mov r10, Rq(rb)
+                    ; shr r10, 48
+                    ; cmp r10d, 0x7FFD
+                    ; jne => type_miss
+                );
+                self.save_vol();
+                if ra == RDX && rb == 8 {
+                    // already in rdx, r8
+                } else if ra == 8 && rb == RDX {
+                    dynasm!(self.ops ; xchg rdx, r8);
+                } else if rb == RDX {
+                    dynasm!(self.ops ; mov r8, rdx ; mov rdx, Rq(ra));
+                } else {
+                    if ra != RDX {
+                        dynasm!(self.ops ; mov rdx, Rq(ra));
+                    }
+                    if rb != 8 {
+                        dynasm!(self.ops ; mov r8, Rq(rb));
+                    }
+                }
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::jit_d3_str_concat as *const () as i64
+                    ; call rax
+                );
+                self.restore_vol();
+                dynasm!(self.ops
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => type_miss
+                );
+                if let Some((d, st)) = dst_reg {
+                    dynasm!(self.ops ; mov Rq(d), rax);
+                    self.done_gpr(d, st);
+                }
+                }
+            }
             Op::AddT(a, b) => {
                 let s = i.fs.expect("a `+` has a frame state");
                 let ip = f.states[s as usize].ip;
@@ -13087,11 +13170,22 @@ impl Em<'_> {
                         dynasm!(self.ops ; => md);
                         if !self.stress {
                             let no_taint = self.ops.new_dynamic_label();
+                            let do_taint = self.ops.new_dynamic_label();
                             let c3 = self.c3;
                             dynasm!(self.ops
                                 ; cmp BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
                                 ; je => no_taint
                                 ; mov ecx, DWORD [rsp + c3 + 48]
+                                ; mov r10, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                                ; lea r10, [r10 + rcx * 8]
+                                ; mov eax, DWORD [r10 + rcx * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+                                ; cmp eax, DWORD [rdi + crate::vm::host_api::JIT_CROSS_TABLE_LEN_OFFSET as i32]
+                                ; jae => do_taint
+                                ; shl rax, 5
+                                ; mov r10, [rdi + crate::vm::host_api::JIT_CROSS_TABLE_RAW_OFFSET as i32]
+                                ; test DWORD [r10 + rax + 12], crate::codegen::CROSS_DYN_D3_SWITCH as i32
+                                ; jnz => no_taint
+                                ; => do_taint
                                 ; mov eax, ecx
                                 ; and eax, 255
                                 ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], ecx
@@ -13129,6 +13223,7 @@ impl Em<'_> {
                     if !self.stress {
                         if let CallLane::Plain { callee_v, .. } = lane {
                             let no_taint = self.ops.new_dynamic_label();
+                            let do_taint = self.ops.new_dynamic_label();
                             dynasm!(self.ops
                                 ; cmp BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
                                 ; je => no_taint
@@ -13136,6 +13231,16 @@ impl Em<'_> {
                             let rcal = self.gpr(callee_v, RAX);
                             dynasm!(self.ops
                                 ; mov ecx, Rd(rcal)
+                                ; mov r10, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                                ; lea r10, [r10 + rcx * 8]
+                                ; mov eax, DWORD [r10 + rcx * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+                                ; cmp eax, DWORD [rdi + crate::vm::host_api::JIT_CROSS_TABLE_LEN_OFFSET as i32]
+                                ; jae => do_taint
+                                ; shl rax, 5
+                                ; mov r10, [rdi + crate::vm::host_api::JIT_CROSS_TABLE_RAW_OFFSET as i32]
+                                ; test DWORD [r10 + rax + 12], crate::codegen::CROSS_DYN_D3_SWITCH as i32
+                                ; jnz => no_taint
+                                ; => do_taint
                                 ; mov eax, ecx
                                 ; and eax, 255
                                 ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], ecx
@@ -15818,13 +15923,97 @@ impl Em<'_> {
     /// with `intr: None`, `argc <= 3`) whose result is immediately returned.
     /// Decrements `d3_tail_budget` before tearing down the frame so infinite
     /// tail recursion falls back via `d3_deopt_transient` to windowed `RangeError`.
-    fn emit_d3_tail_call(&mut self, v: V) {
+    /// Emit `Op::InBitmaskI(x, base, mask)` setup: jumps to `lf` on out-of-range
+    /// or non-matching tag/double; falls through with `CF` holding bit `(x - base)`
+    /// of `mask` (Step 39A). Uses `rax`, `rcx`, `rdx` (only if `x` is spilled),
+    /// `r10`, and `xmm0`/`xmm1` (scratch, never allocated by `alloc.rs`).
+    fn emit_in_bitmask_cf(&mut self, x: V, base: i32, mask: u64, lf: DynamicLabel) {
+        debug_assert!(mask != 0, "InBitmaskI mask must be non-zero");
+        let span = (63 - mask.leading_zeros()) as i32;
+        let rx = self.gpr(x, RDX);
+        if self.rep(x) == Rep::I32 {
+            dynasm!(self.ops ; mov eax, Rd(rx));
+            if base != 0 {
+                dynasm!(self.ops ; sub eax, base);
+            }
+            dynasm!(self.ops ; cmp eax, span ; ja => lf);
+        } else {
+            debug_assert_eq!(self.rep(x), Rep::Tagged);
+            if base >= 0 && i64::from(base) + i64::from(span) <= i64::from(i32::MAX) {
+                // Single 64-bit unsigned subtraction verifies both `TAG_INT` and `0..=span`.
+                let base_bits = Value::int(base).bits() as i64;
+                let test_bit = self.ops.new_dynamic_label();
+                dynasm!(self.ops
+                    ; mov r10, QWORD base_bits
+                    ; mov rax, Rq(rx)
+                    ; sub rax, r10
+                    ; cmp rax, span
+                    ; jbe => test_bit
+                    ; mov rcx, Rq(rx)
+                    ; shr rcx, 48
+                    ; sub ecx, 0x7FF8
+                    ; cmp ecx, 5
+                    ; jbe => lf
+                    ; movq xmm0, Rq(rx)
+                    ; cvttsd2si eax, xmm0
+                    ; cvtsi2sd xmm1, eax
+                    ; ucomisd xmm0, xmm1
+                    ; jp => lf
+                    ; jne => lf
+                );
+                if base != 0 {
+                    dynasm!(self.ops ; sub eax, base);
+                }
+                dynasm!(self.ops
+                    ; cmp eax, span
+                    ; ja => lf
+                    ; => test_bit
+                );
+            } else {
+                let int_chk = self.ops.new_dynamic_label();
+                dynasm!(self.ops
+                    ; mov rcx, Rq(rx)
+                    ; shr rcx, 48
+                    ; cmp ecx, 0x7FF9
+                    ; je => int_chk
+                    ; sub ecx, 0x7FF8
+                    ; cmp ecx, 5
+                    ; jbe => lf
+                    ; movq xmm0, Rq(rx)
+                    ; cvttsd2si eax, xmm0
+                    ; cvtsi2sd xmm1, eax
+                    ; ucomisd xmm0, xmm1
+                    ; jp => lf
+                    ; jne => lf
+                    ; jmp > range_chk
+                    ; => int_chk
+                    ; mov eax, Rd(rx)
+                    ; range_chk:
+                    ; sub eax, base
+                    ; cmp eax, span
+                    ; ja => lf
+                );
+            }
+        }
+        if mask <= u32::MAX as u64 {
+            dynasm!(self.ops ; mov r10d, mask as u32 as i32 ; bt r10d, eax);
+        } else {
+            dynasm!(self.ops ; mov r10, QWORD mask as i64 ; bt r10, rax);
+        }
+    }
+
+    fn emit_d3_tail_call(&mut self, v: V, void_only: bool) {
         use crate::vm::host_api::{
             JIT_D3_TABLE_LEN_OFFSET, JIT_D3_TABLE_RAW_OFFSET, JIT_D3_TAIL_BUDGET_OFFSET,
             JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET,
         };
-        let d3_deopt = self.d3_deopt.expect("emit_d3_tail_call only in D3");
-        let d3_transient = self.d3_deopt_transient.unwrap_or(d3_deopt);
+        let d3_deopt_raw = self.d3_deopt.expect("emit_d3_tail_call only in D3");
+        let d3_transient = self.d3_deopt_transient.unwrap_or(d3_deopt_raw);
+        let d3_deopt = if self.d3_is_mut && self.d3_in_switch_arm {
+            d3_transient
+        } else {
+            d3_deopt_raw
+        };
         let tail_epilogue = self.d3_tail_epilogue.expect("emit_d3_tail_call requires tail epilogue");
         let Op::CallOut {
             ip,
@@ -15902,6 +16091,53 @@ impl Em<'_> {
                 mega_ok,
                 class_proven,
                 ..
+            } if void_only => {
+                // Strictly verify `class_read` proves `cl.fid` (in `d3_void_callees`)
+                // so an overridden/own method returning non-`undefined` bails cleanly.
+                let cl = self.f.class_read[&ip];
+                if !class_proven {
+                    if self.rep(obj_v) != Rep::Tagged {
+                        dynasm!(self.ops ; jmp => d3_deopt);
+                        return;
+                    }
+                    let ro = self.gpr(obj_v, RDX);
+                    let class_word = crate::heap::class_mirror_fid(cl.class);
+                    let hot_off = JIT_HOT_MIRROR_RAW_OFFSET as i32;
+                    let hot_fid = JIT_HOT_FID_OFF as i32;
+                    let versions = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
+                    let epoch_off = crate::vm::host_api::JIT_CLASS_PROTO_EPOCH_OFFSET as i32;
+                    dynasm!(self.ops
+                        ; mov rax, Rq(ro)
+                        ; shr rax, 48
+                        ; cmp eax, 0x7FFD
+                        ; jne => d3_deopt
+                        ; mov ecx, Rd(ro)
+                        ; mov r11, [rdi + hot_off]
+                        ; lea r11, [r11 + rcx * 8]
+                        ; cmp DWORD [r11 + rcx * 8], cl.recv_shape as i32
+                        ; jne => d3_deopt
+                        ; cmp DWORD [r11 + rcx * 8 + hot_fid], class_word as i32
+                        ; jne => d3_deopt
+                        ; mov r11, [rdi + versions]
+                        ; cmp DWORD [r11 + 4 * cl.class as i32], cl.ver as i32
+                        ; jne => d3_deopt
+                        ; cmp DWORD [rdi + epoch_off], cl.epoch as i32
+                        ; jne => d3_deopt
+                    );
+                }
+                dynasm!(self.ops
+                    ; mov ecx, (cl.value as u32) as i32
+                    ; mov r10d, cl.fid as i32
+                );
+                let _ = mega_ok;
+                (Some(obj_v), [args_v[0], args_v[1], args_v[2]])
+            }
+            CallLane::Method {
+                obj_v,
+                args_v,
+                mega_ok,
+                class_proven,
+                ..
             } => {
                 let resolve = self.emit_d3_method_resolve(
                     ip,
@@ -15969,12 +16205,20 @@ impl Em<'_> {
                 ; jz => d3_deopt
             );
         }
-        dynasm!(self.ops
-            ; test r11b, 1
-            ; jnz => d3_deopt
-            ; sub WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 1
-            ; jbe => d3_transient
-        );
+        if self.d3_is_mut {
+            dynasm!(self.ops
+                ; and r11, -2
+                ; sub WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 1
+                ; jbe => d3_transient
+            );
+        } else {
+            dynasm!(self.ops
+                ; test r11b, 1
+                ; jnz => d3_deopt
+                ; sub WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 1
+                ; jbe => d3_transient
+            );
+        }
         self.emit_d3_marshal_args(this_v, args_v, argc);
         self.d3_tail_used = true;
         dynasm!(self.ops ; jmp => tail_epilogue);
@@ -16255,6 +16499,7 @@ impl Em<'_> {
                     Op::CmpF(..)
                         | Op::CmpI(..)
                         | Op::InRangeI(..)
+                        | Op::InBitmaskI(..)
                         | Op::CmpB(..)
                         | Op::NotB(..)
                         | Op::I32Truthy(..)
@@ -16287,31 +16532,57 @@ impl Em<'_> {
                 }
             }
             let fuse = fused(b);
-            let d3_tail_v: Option<V> = if self.d3_tail_epilogue.is_some() {
-                b.insts.last().copied().filter(|&lv| {
+            let d3_tail_v: Option<(V, bool)> = if self.d3_tail_epilogue.is_some() {
+                b.insts.last().copied().and_then(|lv| {
                     let inst = &f.insts[lv as usize];
                     if inst.rep != Rep::Tagged {
-                        return false;
+                        return None;
                     }
-                    let is_tail_call = match inst.op {
+                    if self.d3_is_mut {
+                        if !self.d3_commit_tail.is_some_and(|ct| ct[lv as usize])
+                            || self.d3_mut_before.is_some_and(|mb| mb[bi])
+                            || b.insts[..b.insts.len() - 1]
+                                .iter()
+                                .any(|&u| d3_is_mut_op(f, &f.insts[u as usize].op))
+                        {
+                            return None;
+                        }
+                    }
+                    let (is_tail_call, void_method_ok) = match inst.op {
                         Op::CallOut {
                             ip,
                             argc,
                             lane: CallLane::Plain { .. },
                             ..
-                        } => argc <= 3 && !f.captured.contains_key(&ip),
+                        } => (argc <= 3 && !f.captured.contains_key(&ip), false),
                         Op::CallOut {
+                            ip,
                             argc,
                             lane: CallLane::Method { intr: None, .. },
                             ..
-                        } => argc <= 3,
-                        _ => false,
+                        } => {
+                            let vok = self.d3_is_mut
+                                && f.class_read.get(&ip).is_some_and(|cl| {
+                                    f.d3_void_callees.contains(&cl.fid)
+                                        && Value::from_bits(cl.value).is_heap()
+                                        && cl.fid < crate::heap::FID_MIRROR_FUNC_MAX
+                                });
+                            (argc <= 3, vok)
+                        }
+                        _ => (false, false),
                     };
                     if !is_tail_call {
-                        return false;
+                        return None;
                     }
+                    let is_undef_v = |rv: V| {
+                        matches!(
+                            f.insts[rv as usize].op,
+                            Op::ConstTagged(bits) if bits == Value::UNDEFINED.bits()
+                        )
+                    };
                     match b.term {
-                        Term::Return(rv) => rv == lv,
+                        Term::Return(rv) if rv == lv => Some((lv, false)),
+                        Term::Return(rv) if void_method_ok && is_undef_v(rv) => Some((lv, true)),
                         Term::Jump(tgt) => {
                             let tb = &f.blocks[tgt as usize];
                             if !tb
@@ -16319,24 +16590,35 @@ impl Em<'_> {
                                 .iter()
                                 .all(|&iv| matches!(f.insts[iv as usize].op, Op::Phi(_)))
                             {
-                                return false;
+                                return None;
                             }
                             match tb.term {
-                                Term::Return(rv) if rv == lv => true,
+                                Term::Return(rv) if rv == lv => Some((lv, false)),
+                                Term::Return(rv) if void_method_ok && is_undef_v(rv) => {
+                                    Some((lv, true))
+                                }
                                 Term::Return(rv) => {
                                     if let Op::Phi(ref ins) = f.insts[rv as usize].op {
-                                        tb.preds
+                                        let inc = tb
+                                            .preds
                                             .iter()
                                             .position(|&p| p as usize == bi)
-                                            .is_some_and(|k| ins.get(k) == Some(&lv))
+                                            .and_then(|k| ins.get(k).copied());
+                                        if inc == Some(lv) {
+                                            Some((lv, false))
+                                        } else if void_method_ok && inc.is_some_and(is_undef_v) {
+                                            Some((lv, true))
+                                        } else {
+                                            None
+                                        }
                                     } else {
-                                        false
+                                        None
                                     }
                                 }
-                                _ => false,
+                                _ => None,
                             }
                         }
-                        _ => false,
+                        _ => None,
                     }
                 })
             } else {
@@ -16513,8 +16795,9 @@ impl Em<'_> {
                     None
                 };
             self.d3_in_switch_arm = self.d3_has_switch && bi != 0;
+            let d3_tail_inst = d3_tail_v.map(|(tv, _)| tv);
             for &v in &b.insts {
-                if Some(v) != fuse && Some(v) != d3_tail_v {
+                if Some(v) != fuse && Some(v) != d3_tail_inst {
                     self.d3_cur_commit_tail =
                         self.d3_commit_tail.is_some_and(|ct| ct[v as usize]);
                     if let Some((gp1, _, _, slow_done)) = poly_thread {
@@ -16527,11 +16810,12 @@ impl Em<'_> {
                     self.d3_cur_commit_tail = false;
                 }
             }
-            self.d3_in_switch_arm = false;
-            if let Some(tv) = d3_tail_v {
-                self.emit_d3_tail_call(tv);
+            if let Some((tv, void_only)) = d3_tail_v {
+                self.emit_d3_tail_call(tv, void_only);
+                self.d3_in_switch_arm = false;
                 continue;
             }
+            self.d3_in_switch_arm = false;
             if let (Some(c), Term::Branch { t, f: fb, .. }) = (fuse, &b.term) {
                 let t_idx = *t as usize;
                 let f_idx = *fb as usize;
@@ -16625,6 +16909,15 @@ impl Em<'_> {
                             inverted_emitted = true;
                         } else {
                             dynasm!(self.ops ; ja => lf);
+                        }
+                    }
+                    &Op::InBitmaskI(x, base, mask) => {
+                        self.emit_in_bitmask_cf(x, base, mask, lf);
+                        if invert_fallthrough {
+                            dynasm!(self.ops ; jc => lt);
+                            inverted_emitted = true;
+                        } else {
+                            dynasm!(self.ops ; jnc => lf);
                         }
                     }
                     &Op::CmpB(eq, x, y) => {
@@ -17132,6 +17425,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         | Op::CmpF(..)
         | Op::CmpI(..)
         | Op::InRangeI(..)
+        | Op::InBitmaskI(..)
         | Op::CmpB(..)
         | Op::NotB(_)
         | Op::StrictEqT(..)
@@ -17276,6 +17570,7 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
         } => d3_literal_ok(*plan_ptr, *shape, *count),
         Op::NewArrayLit { vals, .. } => d3_new_array_lit_ok(vals.len()),
         Op::NewObject { hint, .. } => d3_new_object_ok(*hint),
+        Op::AddStrPure(..) => true,
         Op::AddT(a, b) => d3_add_t_ok(f, *a, *b),
         _ => false,
     }
@@ -17447,6 +17742,7 @@ fn d3_op_never_deopts(op: &Op) -> bool {
             | Op::CmpF(..)
             | Op::CmpI(..)
             | Op::InRangeI(..)
+            | Op::InBitmaskI(..)
             | Op::CmpB(..)
             | Op::NotB(_)
             | Op::StrictEqBits(..)
@@ -18325,6 +18621,7 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
             | Op::MathCall2(..)
             | Op::CmpT(..)
     ) || matches!(op, Op::AddT(_, b) if !d3_add_t_is_int(f, *b))
+      || matches!(op, Op::AddStrPure(..))
 }
 
 fn d3_makes_any_call(f: &Func, can_ret: &[bool]) -> bool {
@@ -18382,7 +18679,7 @@ pub(crate) fn emit(
     a: &Alloc,
     prop_key_ids: &[u32],
     shared: &super::super::proto_mem::SharedStubAddrs,
-) -> Option<(JitFn, u64, u8)> {
+) -> Option<(JitFn, u64, u8, bool)> {
     let mut ops = crate::codegen::new_x64_asm();
     let block_labels: Vec<DynamicLabel> = f.blocks.iter().map(|_| ops.new_dynamic_label()).collect();
     let stubs: Vec<DynamicLabel> = f.states.iter().map(|_| ops.new_dynamic_label()).collect();
@@ -18596,6 +18893,7 @@ pub(crate) fn emit(
         d3_can_ret: None,
         d3_is_mut: false,
         d3_commit_tail: None,
+        d3_mut_before: None,
         d3_cur_commit_tail: false,
         d3_has_switch: false,
         d3_in_switch_arm: false,
@@ -18763,7 +19061,12 @@ pub(crate) fn emit(
         let d3_deopt = ops.new_dynamic_label();
         let d3_deopt_transient = ops.new_dynamic_label();
         let d3_child_deopt = ops.new_dynamic_label();
-        let d3_tail_epilogue = (d3_kind == D3Kind::Pure).then(|| ops.new_dynamic_label());
+        let d3_mut_tail_jmp = d3_kind == D3Kind::CommitTailMut
+            && d3_undo_stores.is_empty()
+            && super::opt_d3_mut_tail_enabled()
+            && crate::vm::opt_d3_mut_tail_jmp_enabled();
+        let d3_tail_epilogue =
+            (d3_kind == D3Kind::Pure || d3_mut_tail_jmp).then(|| ops.new_dynamic_label());
         let d3_self_tail_loop = (d3_kind == D3Kind::Pure && super::opt_d3_self_tail_enabled())
             .then(|| ops.new_dynamic_label());
         let d3_self_param_entry = ops.new_dynamic_label();
@@ -18773,6 +19076,36 @@ pub(crate) fn emit(
         let d3_partial_deopt = d3_partial_disarm.then(|| ops.new_dynamic_label());
         let d3_partial_slot = d3_partial_disarm.then_some((f.func_id & 255) as u8);
         let d3_is_mut = d3_kind == D3Kind::CommitTailMut;
+        let d3_mut_before: Vec<bool> = if d3_mut_tail_jmp {
+            let nb = f.blocks.len();
+            let mut in_mut = vec![false; nb];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in 0..nb {
+                    if !d3_can_ret[bi] {
+                        continue;
+                    }
+                    let out_m = in_mut[bi]
+                        || f.blocks[bi]
+                            .insts
+                            .iter()
+                            .any(|&u| d3_is_mut_op(f, &f.insts[u as usize].op));
+                    if out_m {
+                        for s in f.blocks[bi].term.succs() {
+                            let su = s as usize;
+                            if su < nb && d3_can_ret[su] && !in_mut[su] {
+                                in_mut[su] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            in_mut
+        } else {
+            Vec::new()
+        };
         let d3_commit_tail_flags: Vec<bool> = if d3_is_mut && super::opt_d3_mut_tail_enabled() {
             let can_deopt = d3_compute_can_deopt(f, &d3_can_ret);
             let mut flags = vec![false; f.insts.len()];
@@ -18833,6 +19166,7 @@ pub(crate) fn emit(
                         | Op::Literal { .. }
                         | Op::NewArrayLit { .. }
                         | Op::AddT(..)
+                        | Op::AddStrPure(..)
                 ) && d3_op_makes_call(f, op)
             });
         let d3_use_taint = d3_has_js_calls || d3_has_non_alloc_call;
@@ -19219,6 +19553,7 @@ pub(crate) fn emit(
             d3_can_ret: Some(&d3_can_ret),
             d3_is_mut,
             d3_commit_tail: (!d3_commit_tail_flags.is_empty()).then_some(&d3_commit_tail_flags),
+            d3_mut_before: (!d3_mut_before.is_empty()).then_some(&d3_mut_before),
             d3_cur_commit_tail: false,
             d3_has_switch,
             d3_in_switch_arm: false,
@@ -19522,24 +19857,25 @@ pub(crate) fn emit(
                 ; ret
             );
         }
+        let d3_switch_tail = d3_has_switch && d3_mut_tail_jmp && d3_em.d3_tail_used;
         ops = d3_em.ops;
-        Some((d3_off, d3_arg_mask_local))
+        Some((d3_off, d3_arg_mask_local, d3_switch_tail))
     } else {
         None
     };
     let buf = crate::codegen::finalize_code(ops)?;
     let entry = buf.ptr(dynasmrt::AssemblyOffset(0));
-    let (d3_entry, d3_arg_mask) = match d3_offset {
-        Some((off, mask)) => {
+    let (d3_entry, d3_arg_mask, d3_switch_tail) = match d3_offset {
+        Some((off, mask, sw_tail)) => {
             let addr = buf.ptr(off) as u64;
             let tagged = if d3_kind == D3Kind::CommitTailMut {
                 addr | 1
             } else {
                 addr
             };
-            (tagged, mask)
+            (tagged, mask, sw_tail)
         }
-        None => (0, 0b111),
+        None => (0, 0b111, false),
     };
     // `ZIPP_OPT_DUMP=<dir>`: the body's bytes, for a disassembler.
     if let Some(dir) = crate::env_var_os("ZIPP_OPT_DUMP") {
@@ -19556,5 +19892,6 @@ pub(crate) fn emit(
         },
         d3_entry,
         d3_arg_mask,
+        d3_switch_tail,
     ))
 }

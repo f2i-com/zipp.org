@@ -432,6 +432,38 @@ env_off_switch! {
     fn concat_inline_hot_enabled() = "ZIPP_NO_CONCAT_INLINE_HOT"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_BITMASK_FOLD=1`: disable Tier O 64-bit integer equality
+    /// bitmask folding (`Op::InBitmaskI`) across `CmpI` and `StrictEqBits`
+    /// chains (same-binary A/B).
+    fn opt_bitmask_fold_enabled() = "ZIPP_NO_OPT_BITMASK_FOLD"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_PARTIAL_INLINE_SETPROP=1`: disable partial inlining of
+    /// callee hot return blocks ending in a terminal same-shape writable
+    /// `SetProp` (and callee pure string `AddStrPure`, same-binary A/B).
+    fn opt_partial_inline_setprop_enabled() = "ZIPP_NO_OPT_PARTIAL_INLINE_SETPROP"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_COLL_MEMO_STR_LONG=1`: disable `Vm::coll_lookup_memo` caching
+    /// of `>8B` / non-ASCII flat `HeapObj::Str` keys keyed by frozen slot
+    /// handle and version (same-binary A/B).
+    fn coll_memo_str_long_enabled() = "ZIPP_NO_COLL_MEMO_STR_LONG"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_MUT_TAIL_JMP=1`: disable zero-frame tail jumps
+    /// (`jmp r11`) at unmutated commit-tail call sites in `d3-mut` Tier O
+    /// bodies (same-binary A/B).
+    fn opt_d3_mut_tail_jmp_enabled() = "ZIPP_NO_OPT_D3_MUT_TAIL_JMP"
+}
+
 /// Direct-mapped entry for hidden main-realm `HeapObj::RegExp` vehicles used
 /// by Tier O single-use inline regex literal elision (`Vm::regexp_lit_cache`).
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]

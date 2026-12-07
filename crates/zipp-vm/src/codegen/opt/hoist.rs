@@ -1184,6 +1184,7 @@ fn dce_pure(f: &mut Func) {
                         | Op::CmpF(..)
                         | Op::CmpI(..)
                         | Op::InRangeI(..)
+                        | Op::InBitmaskI(..)
                         | Op::CmpB(..)
                         | Op::StrictEqBits(..)
                         | Op::StrictEqAtom { .. }
@@ -1502,6 +1503,7 @@ fn is_pure_licm_op(op: &Op, loop_stores_slot: bool) -> bool {
         | Op::CmpF(..)
         | Op::CmpI(..)
         | Op::InRangeI(..)
+        | Op::InBitmaskI(..)
         | Op::CmpB(..)
         | Op::StrictEqBits(..)
         | Op::StrictEqAtom { .. }
@@ -3155,6 +3157,7 @@ fn is_fusible_branch_op(op: &Op, has_prop_fuse: bool) -> bool {
         Op::CmpF(..)
             | Op::CmpI(..)
             | Op::InRangeI(..)
+            | Op::InBitmaskI(..)
             | Op::CmpB(..)
             | Op::NotB(..)
             | Op::I32Truthy(..)
@@ -5833,6 +5836,7 @@ fn hoist_commit_tail_guards(f: &mut Func) {
                 | Op::CmpF(..)
                 | Op::CmpI(..)
                 | Op::InRangeI(..)
+                | Op::InBitmaskI(..)
                 | Op::CmpB(..)
                 | Op::NotB(_)
                 | Op::StrictEqT(..)
@@ -9164,6 +9168,307 @@ pub(crate) fn fold_int_ranges(f: &mut Func) {
                 let dup = ins[p_last_in_miss];
                 ins.push(dup);
             }
+        }
+    }
+}
+
+/// Extract `(operand, is_tagged, is_eq, int_const)` from an equality/inequality
+/// compare against a constant `i32` (`Op::CmpI(Eq|Ne, ..)` on `Rep::I32` or
+/// `Op::StrictEqBits(eq, ..)` against a `Value::int(k)` on `Rep::Tagged`).
+fn eq_int_const(f: &Func, v: V) -> Option<(V, bool, bool, i32)> {
+    match f.insts[v as usize].op {
+        Op::CmpI(cmp @ (Cmp::Eq | Cmp::Ne), a, b) => {
+            let is_eq = cmp == Cmp::Eq;
+            if let Op::ConstI32(k) = f.insts[b as usize].op {
+                (f.insts[a as usize].rep == Rep::I32).then_some((a, false, is_eq, k))
+            } else if let Op::ConstI32(k) = f.insts[a as usize].op {
+                (f.insts[b as usize].rep == Rep::I32).then_some((b, false, is_eq, k))
+            } else {
+                None
+            }
+        }
+        Op::StrictEqBits(is_eq, a, bits) => {
+            let val = crate::value::Value::from_bits(bits);
+            (val.is_int() && f.insts[a as usize].rep == Rep::Tagged)
+                .then_some((a, true, is_eq, val.as_int()))
+        }
+        _ => None,
+    }
+}
+
+/// Fold chains of `>= 3` equality tests against `i32` constants spanning at most
+/// 64 values (`max_k - min_k <= 63`) into a single `Op::InBitmaskI(x, min_k, mask)`
+/// test (Step 39A). Handles both direct common-target branch chains
+/// (e.g. `isWhitespace`: `c === 32 || c === 9 || c === 10 || c === 12 || c === 13`)
+/// and short-circuit `Phi([true, ..., last_cmp])` merge diamonds (`parse5` `_emitCodePoint`).
+pub(crate) fn fold_int_bitmasks(f: &mut Func) {
+    let nb = f.blocks.len();
+    if nb < 3 {
+        return;
+    }
+    let uses = count_ssa_and_fs_uses(f);
+    let mut dead = vec![false; nb];
+
+    for bi in 0..nb {
+        if dead[bi] {
+            continue;
+        }
+        let Term::Branch {
+            cond: c0,
+            t: t0,
+            f: f0,
+        } = f.blocks[bi].term
+        else {
+            continue;
+        };
+        if uses[c0 as usize] != 1 {
+            continue;
+        }
+        let Some((x, is_tagged, eq0, k0)) = eq_int_const(f, c0) else {
+            continue;
+        };
+        let (b_hit, mut next) = if eq0 { (t0, f0) } else { (f0, t0) };
+        if b_hit == bi as u32 || next == bi as u32 || b_hit == next {
+            continue;
+        }
+
+        // Collect chain of `(block_idx, cond_v, const_k)` testing the same `x`.
+        let mut chain: Vec<(usize, V, i32)> = vec![(bi, c0, k0)];
+        let mut min_k = k0;
+        let mut max_k = k0;
+        let mut phi_tail: Option<(usize, V, bool, i32)> = None;
+        let mut prev = bi as u32;
+
+        loop {
+            let ni = next as usize;
+            if ni >= nb || dead[ni] || ni == b_hit as usize || chain.iter().any(|&(b, _, _)| b == ni) {
+                break;
+            }
+            let blk = &f.blocks[ni];
+            if blk.preds.as_slice() != [prev] || blk.insts.len() != 1 {
+                break;
+            }
+            let ck = blk.insts[0];
+            if uses[ck as usize] != 1 {
+                break;
+            }
+            let Some((xk, tag_k, eq_k, kk)) = eq_int_const(f, ck) else {
+                break;
+            };
+            if xk != x || tag_k != is_tagged {
+                break;
+            }
+            let nmin = min_k.min(kk);
+            let nmax = max_k.max(kk);
+            if i64::from(nmax) - i64::from(nmin) > 63 {
+                break;
+            }
+            match blk.term {
+                Term::Branch { cond, t, f: fb } if cond == ck => {
+                    let (hk, nk) = if eq_k { (t, fb) } else { (fb, t) };
+                    if hk != b_hit || nk == next || nk == b_hit {
+                        break;
+                    }
+                    min_k = nmin;
+                    max_k = nmax;
+                    chain.push((ni, ck, kk));
+                    prev = next;
+                    next = nk;
+                }
+                Term::Jump(jt) if jt == b_hit && eq_k == eq0 => {
+                    min_k = nmin;
+                    phi_tail = Some((ni, ck, eq_k, kk));
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        // Case A: short-circuit Phi merge (`b0..b_{m-2}` branch to `b_hit`,
+        // `b_{m-1}` computes `ck` and jumps to `b_hit`, `b_hit` holds only
+        // `v_phi = Phi([const_hit, ..., ck])`).
+        if let Some((tail_i, tail_ck, tail_eq, tail_k)) = phi_tail {
+            let total_len = chain.len() + 1;
+            if total_len >= 3 {
+                let hi = b_hit as usize;
+                let hb = &f.blocks[hi];
+                if !dead[hi] && hb.preds.len() == total_len && hb.insts.len() == 1 {
+                    let phi_v = hb.insts[0];
+                    if let Op::Phi(ref ins) = f.insts[phi_v as usize].op {
+                        let want_const = tail_eq;
+                        let mut slots_ok = true;
+                        for &(cb, _, _) in &chain {
+                            let Some(pos) = hb.preds.iter().position(|&p| p == cb as u32) else {
+                                slots_ok = false;
+                                break;
+                            };
+                            if !matches!(f.insts[ins[pos] as usize].op, Op::ConstBool(b) if b == want_const) {
+                                slots_ok = false;
+                                break;
+                            }
+                        }
+                        if slots_ok {
+                            let tail_ok = hb
+                                .preds
+                                .iter()
+                                .position(|&p| p == tail_i as u32)
+                                .is_some_and(|pos| ins[pos] == tail_ck);
+                            if tail_ok {
+                                let mut mask = 0u64;
+                                for &(_, _, k) in &chain {
+                                    mask |= 1u64 << ((i64::from(k) - i64::from(min_k)) as u32);
+                                }
+                                mask |= 1u64 << ((i64::from(tail_k) - i64::from(min_k)) as u32);
+                                if let Term::Branch {
+                                    cond: bc,
+                                    t: rt,
+                                    f: rf,
+                                } = hb.term
+                                {
+                                    if bc == phi_v
+                                        && uses[phi_v as usize] == 1
+                                        && rt != rf
+                                        && rt != b_hit
+                                        && rf != b_hit
+                                        && !f.blocks[rt as usize].preds.contains(&(bi as u32))
+                                        && !f.blocks[rf as usize].preds.contains(&(bi as u32))
+                                    {
+                                        f.insts[c0 as usize].op = Op::InBitmaskI(x, min_k, mask);
+                                        let (new_t, new_f) = if tail_eq { (rt, rf) } else { (rf, rt) };
+                                        f.blocks[bi].term = Term::Branch {
+                                            cond: c0,
+                                            t: new_t,
+                                            f: new_f,
+                                        };
+                                        for &tgt in &[rt as usize, rf as usize] {
+                                            for p in &mut f.blocks[tgt].preds {
+                                                if *p == b_hit {
+                                                    *p = bi as u32;
+                                                }
+                                            }
+                                        }
+                                        for &(cb, _, _) in &chain[1..] {
+                                            dead[cb] = true;
+                                            f.blocks[cb].preds.clear();
+                                            f.blocks[cb].insts.clear();
+                                            f.blocks[cb].entry_state = None;
+                                            f.blocks[cb].term = Term::Exit;
+                                        }
+                                        dead[tail_i] = true;
+                                        f.blocks[tail_i].preds.clear();
+                                        f.blocks[tail_i].insts.clear();
+                                        f.blocks[tail_i].entry_state = None;
+                                        f.blocks[tail_i].term = Term::Exit;
+                                        dead[hi] = true;
+                                        f.blocks[hi].preds.clear();
+                                        f.blocks[hi].insts.clear();
+                                        f.blocks[hi].entry_state = None;
+                                        f.blocks[hi].term = Term::Exit;
+                                        continue;
+                                    }
+                                }
+                                // Non-branch phi consumer (e.g. `return c === 32 || c === 9 || ...`):
+                                // only fold when `tail_eq == true` (`InBitmaskI` returns true on match).
+                                if tail_eq {
+                                    f.insts[c0 as usize].op = Op::InBitmaskI(x, min_k, mask);
+                                    f.blocks[bi].term = Term::Jump(b_hit);
+                                    f.blocks[hi].preds = vec![bi as u32];
+                                    f.blocks[hi].entry_state = None;
+                                    f.insts[phi_v as usize].op = Op::Phi(vec![c0]);
+                                    for &(cb, _, _) in &chain[1..] {
+                                        dead[cb] = true;
+                                        f.blocks[cb].preds.clear();
+                                        f.blocks[cb].insts.clear();
+                                        f.blocks[cb].entry_state = None;
+                                        f.blocks[cb].term = Term::Exit;
+                                    }
+                                    dead[tail_i] = true;
+                                    f.blocks[tail_i].preds.clear();
+                                    f.blocks[tail_i].insts.clear();
+                                    f.blocks[tail_i].entry_state = None;
+                                    f.blocks[tail_i].term = Term::Exit;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fall through to Case B if `chain` alone already has >= 3 branch blocks
+            // (recompute `min_k` without `tail_k`).
+            min_k = chain.iter().map(|&(_, _, k)| k).min().unwrap_or(k0);
+        }
+
+        // Case B: direct common-target branch chain of `>= 3` blocks.
+        if chain.len() < 3 {
+            continue;
+        }
+        let hi = b_hit as usize;
+        let miss_i = next as usize;
+        let last_b = chain.last().unwrap().0 as u32;
+        if dead[hi]
+            || miss_i >= nb
+            || dead[miss_i]
+            || f.blocks[miss_i].preds.contains(&(bi as u32))
+            || !f.blocks[miss_i].preds.contains(&last_b)
+        {
+            continue;
+        }
+        let Some(p_bi_in_hit) = f.blocks[hi].preds.iter().position(|&p| p == bi as u32) else {
+            continue;
+        };
+        let mut rm_positions: Vec<usize> = Vec::with_capacity(chain.len() - 1);
+        let mut all_in_hit = true;
+        for &(cb, _, _) in &chain[1..] {
+            if let Some(pos) = f.blocks[hi].preds.iter().position(|&p| p == cb as u32) {
+                rm_positions.push(pos);
+            } else {
+                all_in_hit = false;
+                break;
+            }
+        }
+        if !all_in_hit {
+            continue;
+        }
+        let phis_match = f.blocks[hi].insts.iter().all(|&iv| match &f.insts[iv as usize].op {
+            Op::Phi(ins) => {
+                let want = ins[p_bi_in_hit];
+                rm_positions.iter().all(|&pos| ins[pos] == want)
+            }
+            _ => true,
+        });
+        if !phis_match {
+            continue;
+        }
+        let mut mask = 0u64;
+        for &(_, _, k) in &chain {
+            mask |= 1u64 << ((i64::from(k) - i64::from(min_k)) as u32);
+        }
+        f.insts[c0 as usize].op = Op::InBitmaskI(x, min_k, mask);
+        f.blocks[bi].term = Term::Branch {
+            cond: c0,
+            t: b_hit,
+            f: next,
+        };
+        for p in &mut f.blocks[miss_i].preds {
+            if *p == last_b {
+                *p = bi as u32;
+            }
+        }
+        rm_positions.sort_unstable_by(|a, b| b.cmp(a));
+        for pos in rm_positions {
+            f.blocks[hi].preds.remove(pos);
+            for &iv in &f.blocks[hi].insts {
+                if let Op::Phi(ins) = &mut f.insts[iv as usize].op {
+                    ins.remove(pos);
+                }
+            }
+        }
+        for &(cb, _, _) in &chain[1..] {
+            dead[cb] = true;
+            f.blocks[cb].preds.clear();
+            f.blocks[cb].insts.clear();
+            f.blocks[cb].term = Term::Exit;
         }
     }
 }

@@ -99,6 +99,11 @@ pub(crate) struct OptCallee<'a> {
     /// Plain `Upvals::Vals` `MakeClosure` / `MakeArrow` plans inside this callee
     /// for closure-factory inlining (`ip -> PlainClosurePlan`).
     pub(crate) plain_closures: FxHashMap<usize, super::PlainClosurePlan>,
+    /// Callee `Instr::Add` bytecode offsets that observed non-numeric operands
+    /// (`ARITH_FB_OTHER` or same-block string operand) for pure string concat
+    /// (`Op::AddStrPure`) during partial inlining (Step 39B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    pub(crate) addt: rustc_hash::FxHashSet<usize>,
 }
 
 /// What the VM supplies for Tier O's inlining, from the caches.
@@ -170,6 +175,10 @@ pub(crate) struct OptCallees<'a> {
     /// bytecode op (`SetProp`/`SetIndex`/`UpvalSet`), so pure callers invoking
     /// them at commit-tail positions promote to `D3Kind::CommitTailMut`.
     pub(crate) mut_callees: rustc_hash::FxHashSet<u32>,
+    /// Class-method callee `fid`s statically proven to return `undefined` on
+    /// every path (no `Instr::Return`, not async/generator), for zero-frame
+    /// void commit-tail jumps in `d3-mut` callers (Step 39D).
+    pub(crate) void_callees: rustc_hash::FxHashSet<u32>,
     /// Top-level 1-arg `Instr::Call` sites whose target passed
     /// `Vm::verify_pure_closure_factory` (`Step 29A`).
     pub(crate) pure_factory_ips: rustc_hash::FxHashSet<usize>,
@@ -951,7 +960,7 @@ pub(crate) fn compile(
     class_read: &ClassReadPlan,
     callees: &OptCallees,
     env: &Env,
-) -> Option<(JitFn, u64, u8, rustc_hash::FxHashSet<u32>, Vec<u32>)> {
+) -> Option<(JitFn, u64, u8, bool, rustc_hash::FxHashSet<u32>, Vec<u32>)> {
     if stress_every() != 0 && STRESS_COUNTDOWN.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         STRESS_COUNTDOWN.store(stress_every(), std::sync::atomic::Ordering::Relaxed);
     }
@@ -1047,6 +1056,9 @@ pub(crate) fn compile(
     if crate::vm::opt_range_fold_enabled() {
         hoist::fold_int_ranges(&mut func);
     }
+    if crate::vm::opt_bitmask_fold_enabled() {
+        hoist::fold_int_bitmasks(&mut func);
+    }
     #[cfg(not(feature = "safe-sandbox"))]
     if opt_match_count_fuse_enabled() {
         hoist::fuse_match_count(&mut func, env.generic);
@@ -1104,6 +1116,7 @@ pub(crate) fn compile(
     func.body_gen = env.body_gen;
     func.route_epoch = env.route_epoch;
     func.d3_mut_callees = callees.mut_callees.clone();
+    func.d3_void_callees = callees.void_callees.clone();
     func.cross = cross_plan
         .iter()
         .filter(|(_, s)| !s.cross3.is_empty() || s.cross3m.is_some() || s.proto_read.is_some() || s.class_method)
@@ -1136,7 +1149,8 @@ pub(crate) fn compile(
         }
     }
     let alloc = alloc::allocate(&func, None);
-    let (f, d3_entry, d3_arg_mask) = emit::emit(&func, &alloc, env.prop_key_ids, &env.shared_stubs)?;
+    let (f, d3_entry, d3_arg_mask, d3_switch_tail) =
+        emit::emit(&func, &alloc, env.prop_key_ids, &env.shared_stubs)?;
     // The reads built knowing nothing of their receivers: the ones a replan
     // may build better (`Jit::opt_slow_read_due`).
     let opt_slow_helper = crate::vm::jit_opt_get_prop_slow as *const () as u64;
@@ -1173,7 +1187,7 @@ pub(crate) fn compile(
             func.inlined,
         );
     }
-    Some((f, d3_entry, d3_arg_mask, plain, func.inlined_callees))
+    Some((f, d3_entry, d3_arg_mask, d3_switch_tail, plain, func.inlined_callees))
 }
 
 impl super::Jit {

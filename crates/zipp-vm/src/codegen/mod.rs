@@ -1558,7 +1558,11 @@ pub(crate) const CROSS_DYN_ACT_FREE: u32 = 1 << 7;
 /// into `[r9 + param_count*8 + 8]` (or allocates an Array when arguments came
 /// from outside `vm.regs`).
 pub(crate) const CROSS_DYN_REST_APPLY: u32 = 1 << 8;
-pub(crate) const CROSS_DYN_ROUTE_SHIFT: u32 = 9;
+/// Tier O D3 body is a `d3_has_switch` dispatcher with at least one
+/// `CommitTailMut` tail-call jump (Step 39D). Cold D3-deopt taint sites skip
+/// blaming this dispatcher's closure when a tail-called switch arm deopts.
+pub(crate) const CROSS_DYN_D3_SWITCH: u32 = 1 << 9;
+pub(crate) const CROSS_DYN_ROUTE_SHIFT: u32 = 10;
 pub(crate) const CROSS_DYN_MAX_EPOCH: u32 = (1 << (32 - CROSS_DYN_ROUTE_SHIFT)) - 1;
 pub(crate) const CROSS_DYN_ROUTE_BITS_MASK: u32 =
     CROSS_DYN_NO_GLOBALS | CROSS_DYN_EPOCH_OK | (CROSS_DYN_MAX_EPOCH << CROSS_DYN_ROUTE_SHIFT);
@@ -4468,7 +4472,7 @@ pub struct Jit {
     /// double-only form of it met an operand that is not a number
     /// (`Jit::note_float_bail`). Tier C compiles an op marked double and not
     /// other as one double operation (`float_op_plan`).
-    arith_fb: Vec<Option<Box<[u8]>>>,
+    pub(crate) arith_fb: Vec<Option<Box<[u8]>>>,
     regions: FxHashMap<(u32, u32), Region>,
     /// B199: the JIT-facing live cross-entry table, parallel to
     /// `cross_entries` — one 32-byte record per fid the emitted lanes read
@@ -6220,7 +6224,7 @@ impl Jit {
                     route_epoch,
                     opt_non_d3: &self.opt_non_d3,
                 };
-                if let Some((f, d3_entry, _d3_arg_mask, plain, inlined_callees)) =
+                if let Some((f, d3_entry, _d3_arg_mask, d3_switch_tail, plain, inlined_callees)) =
                     opt::compile(proto, func_id, prop_shape, cross_plan, class_read, opt_callees, &env)
                 {
                     self.opt_plain_reads.insert(func_id, plain);
@@ -6317,6 +6321,11 @@ impl Jit {
                         self.set_d3_entry(func_id, d3_entry);
                         #[cfg(not(feature = "safe-sandbox"))]
                         self.set_d3_arg_mask(func_id, _d3_arg_mask);
+                        if d3_switch_tail {
+                            if let Some(rec) = self.cross_table.get_mut(func_id as usize) {
+                                rec.dyn_flags |= CROSS_DYN_D3_SWITCH;
+                            }
+                        }
                         self.opt_non_d3.remove(&func_id);
                     } else {
                         self.opt_non_d3.insert(func_id);

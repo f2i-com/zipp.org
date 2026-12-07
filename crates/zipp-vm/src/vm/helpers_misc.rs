@@ -1052,6 +1052,17 @@ pub(crate) extern "win64" fn jit_coll_lookup_direct(
             let kidx = key.heap_index();
             if let Some((key_a, key_b)) = vm.heap.packed_ascii_mirror(kidx) {
                 coll_lookup_memo_put(vm, idx, op as u32, key_a, key_b, ans);
+            } else if crate::vm::coll_memo_str_long_enabled()
+                && (kidx as usize) < vm.heap.len()
+                && matches!(vm.heap.get(kidx), HeapObj::Str(_))
+            {
+                // Freeze so `StrAppendInPlace` cannot mutate this slot in place;
+                // GC slot reuse bumps `versions[kidx]` and major GC clears the memo.
+                if let HeapObj::Str(s) = vm.heap.get_mut(kidx) {
+                    s.freeze_shared();
+                }
+                let key_b = u64::from(vm.heap.version_of(kidx)) | (1u64 << 32);
+                coll_lookup_memo_put(vm, idx, op as u32, key_bits, key_b, ans);
             } else if (kidx as usize) < vm.heap.len() && vm.heap.hot_mirror_of(kidx).vals != 0 {
                 // `HeapObj::Object` uses pointer-identity SameValueZero (`key_bits`,
                 // bit 63 = 0, disjoint from packed ASCII strings and `TAG_INT_HI`).

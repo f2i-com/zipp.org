@@ -6745,6 +6745,14 @@ impl<'p> Vm<'p> {
                     let c_keyed_get = self.build_keyed_get_plan(fid);
                     let c_has_prop = self.build_has_prop_plan(fid, &c_strs);
                     let mut c_poly = rustc_hash::FxHashMap::default();
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let mut c_addt = rustc_hash::FxHashSet::default();
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let c_arith_fb = self
+                        .jit
+                        .arith_fb
+                        .get(fid as usize)
+                        .and_then(|o| o.as_deref());
                     let mut has_call = false;
                     let mut has_closure = false;
                     for (cip, cinstr) in callee.code.iter().enumerate() {
@@ -6758,6 +6766,43 @@ impl<'p> Vm<'p> {
                                     c_poly.insert(cip, ways);
                                 } else if let Some(&(sh, sl)) = ways.first() {
                                     c_prop.entry(cip).or_insert((sh, sl));
+                                }
+                            }
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            Instr::SetProp { .. } => {
+                                let ways = self.ic_own_writable_ways(fid, cip);
+                                if ways.len() >= 2 {
+                                    c_poly.insert(cip, ways);
+                                } else if let Some(&(sh, sl)) = ways.first() {
+                                    c_prop.entry(cip).or_insert((sh, sl));
+                                }
+                            }
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            Instr::Add { a, b: cb, .. } => {
+                                let fb_other = c_arith_fb
+                                    .and_then(|fb| fb.get(cip).copied())
+                                    .is_some_and(|bits| bits & crate::codegen::ARITH_FB_OTHER != 0);
+                                let is_str_reg = |reg: u16| -> bool {
+                                    for back in (0..cip).rev() {
+                                        match callee.code[back] {
+                                            Instr::LoadConst { dst, idx } if dst == reg => {
+                                                return c_strs.contains_key(&(idx as u32));
+                                            }
+                                            Instr::Add { dst, .. } if dst == reg => {
+                                                return c_addt.contains(&back);
+                                            }
+                                            Instr::Jump { .. }
+                                            | Instr::JumpIfFalse { .. }
+                                            | Instr::JumpIfTrue { .. }
+                                            | Instr::JumpIfNotLt { .. }
+                                            | Instr::JumpIfNotLe { .. } => return false,
+                                            _ => {}
+                                        }
+                                    }
+                                    false
+                                };
+                                if fb_other || is_str_reg(*a) || is_str_reg(*cb) {
+                                    c_addt.insert(cip);
                                 }
                             }
                             Instr::Call { .. }
@@ -6817,6 +6862,8 @@ impl<'p> Vm<'p> {
                             has_prop: c_has_prop,
                             sites: c_sites,
                             plain_closures: c_plain_closures,
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            addt: c_addt,
                         },
                     );
                 }
@@ -6913,6 +6960,15 @@ impl<'p> Vm<'p> {
             };
             for lane in class_read.values() {
                 check_fid(lane.fid);
+                if (lane.fid as usize) < func_count {
+                    let cp = self.func(lane.fid as usize);
+                    if !cp.is_generator
+                        && !cp.is_async
+                        && !cp.code.iter().any(|ins| matches!(ins, Instr::Return { .. }))
+                    {
+                        opt_callees.void_callees.insert(lane.fid);
+                    }
+                }
             }
             for lane in opt_callees.poly_methods.values() {
                 check_fid(lane.fid);

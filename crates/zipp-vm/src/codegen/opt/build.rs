@@ -494,6 +494,10 @@ pub(crate) enum Op {
     /// Signed inclusive integer range check `lo <= x && x <= hi` (`lo <= hi`),
     /// emitted via one unsigned compare `(x.wrapping_sub(lo) as u32) <= (hi.wrapping_sub(lo) as u32)` (Step 38A).
     InRangeI(V, i32, i32),
+    /// 64-bit integer equality bitmask check over a dense span `<= 63`
+    /// (`d = x - base; d <= span && ((mask >> d) & 1) != 0`, `mask != 0`, Step 39A).
+    /// Supports both `Rep::I32` and `Rep::Tagged` (exact IEEE-754 `f64` parity).
+    InBitmaskI(V, i32, u64),
     /// `===` (true) or `!==` of two booleans.
     CmpB(bool, V, V),
     NotB(V),
@@ -585,6 +589,10 @@ pub(crate) enum Op {
     /// `a + b`, the whole operator (`jit_concat`: strings, coercions), with
     /// the frame state written first; a boxed result.
     AddT(V, V),
+    /// Side-effect-free string-only `a + b` (`jit_d3_str_concat`) for inlined
+    /// callees: deopts on non-strings before any `ToPrimitive` hook or store,
+    /// and plain-bails when GC is requested (Step 39B).
+    AddStrPure(V, V),
     /// In-place string append (`StrAppendInPlace`), calling `heap.str_append`
     /// and falling back to `jit_concat` on `SELF_CALL_DEOPT`.
     StrAppend(V, V),
@@ -1262,6 +1270,7 @@ impl Op {
                 | Op::SetPropAdd { .. }
                 | Op::AddRun { .. }
                 | Op::AddT(..)
+                | Op::AddStrPure(..)
                 | Op::StrAppend(..)
                 | Op::GetPropShape { slow: PropSlow::Top { .. }, .. }
                 | Op::LoadSlotOrSlow { slow: PropSlow::Top { .. }, .. }
@@ -1527,6 +1536,7 @@ impl Op {
             | Op::F64Truthy(a)
             | Op::I32Truthy(a)
             | Op::InRangeI(a, _, _)
+            | Op::InBitmaskI(a, _, _)
             | Op::NegF(a)
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
@@ -1577,6 +1587,7 @@ impl Op {
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
             | Op::AddT(a, b)
+            | Op::AddStrPure(a, b)
             | Op::StrAppend(a, b)
             | Op::StrictEqH(_, a, b)
             | Op::LooseEq { a, b, .. }
@@ -1795,6 +1806,7 @@ impl Op {
             | Op::F64Truthy(a)
             | Op::I32Truthy(a)
             | Op::InRangeI(a, _, _)
+            | Op::InBitmaskI(a, _, _)
             | Op::NegF(a)
             | Op::NotB(a)
             | Op::GetPropShape { obj: a, .. }
@@ -1847,6 +1859,7 @@ impl Op {
             | Op::ImulI(a, b)
             | Op::ModF(a, b)
             | Op::AddT(a, b)
+            | Op::AddStrPure(a, b)
             | Op::StrAppend(a, b)
             | Op::StrictEqH(_, a, b)
             | Op::LooseEq { a, b, .. }
@@ -2120,6 +2133,9 @@ pub(crate) struct Func {
     pub(crate) lexical_this: bool,
     pub(crate) d3_proto_ok: bool,
     pub(crate) d3_mut_callees: rustc_hash::FxHashSet<u32>,
+    /// Class-method callee `fid`s proven to return `undefined` on all paths
+    /// (for zero-frame void commit-tail jumps in `d3-mut` callers, Step 39D).
+    pub(crate) d3_void_callees: rustc_hash::FxHashSet<u32>,
     pub(crate) route_epoch: u32,
     /// Whole-function-entry lazy handler plan (`proto_mem::lazy_tries_opt`).
     pub(crate) lazy_plan: super::super::proto_mem::LazyPlan,
@@ -3189,12 +3205,15 @@ fn partial_inline_cold(
     callee: &super::OptCallee,
     fid: u32,
     method: bool,
+    allow_terminal_set: bool,
     math: Option<&MathIntrinsicGuard>,
     has_bool_fn: bool,
     has_str_from_char: bool,
     callees: &FxHashMap<u32, super::OptCallee>,
     stack: &mut Vec<u32>,
 ) -> Option<(usize, Vec<bool>)> {
+    #[cfg(feature = "safe-sandbox")]
+    let _ = allow_terminal_set;
     if !super::opt_partial_inline_enabled() || stack.contains(&fid) {
         return None;
     }
@@ -3264,9 +3283,47 @@ fn partial_inline_cold(
         for ip in starts[b]..end_of(b) {
             let i = &c.code[ip];
             cold_at[b] = ip;
-            let Some((uses, def)) = uses_def(i, ip, &admit) else {
-                cold[b] = true;
-                break;
+            let (uses, def) = match uses_def(i, ip, &admit) {
+                Some(ud) => ud,
+                None => {
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    let terminal_set =
+                        if allow_terminal_set && crate::vm::opt_partial_inline_setprop_enabled() {
+                        if let Instr::SetProp { obj, name, val, .. } = *i {
+                            let bend = end_of(b);
+                            let ok = !is_private(c, name)
+                                && callee.prop_shape.contains_key(&ip)
+                                && !callee.poly.contains_key(&ip)
+                                && ip + 1 < bend
+                                && matches!(
+                                    c.code[bend - 1],
+                                    Instr::ReturnUndefined | Instr::Return { .. }
+                                )
+                                && c.code[ip + 1..bend - 1].iter().all(|tail_i| {
+                                    matches!(
+                                        tail_i,
+                                        Instr::LoadInt { .. }
+                                            | Instr::LoadBool { .. }
+                                            | Instr::LoadNull { .. }
+                                            | Instr::LoadUndefined { .. }
+                                            | Instr::Move { .. }
+                                    )
+                                });
+                            ok.then(|| (vec![obj, val], None))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "safe-sandbox")]
+                    let terminal_set: Option<(Vec<u16>, Option<u16>)> = None;
+                    let Some(ud) = terminal_set else {
+                        cold[b] = true;
+                        break;
+                    };
+                    ud
+                }
             };
             if matches!(*i, Instr::UpvalSet { .. }) || uses.iter().chain(def.iter()).any(|&r| r >= c.reg_count) {
                 cold[b] = true;
@@ -3499,6 +3556,8 @@ fn inline_cfg_ret_rep(
                         const_globals.get(&idx).map(|&bits| const_prop_rep(bits))
                     }
                     Instr::GetProp { .. } => callee.const_props.get(&ip).map(|&(_, _, bits)| const_prop_rep(bits)),
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    Instr::Add { .. } if callee.addt.contains(&ip) => Some(Rep::Tagged),
                     Instr::GlobalFn {
                         op: crate::bytecode::GlobalFn::Boolean,
                         argc,
@@ -4119,6 +4178,46 @@ fn build_with(
     // The sites whose callee is inlined in part: its cold blocks.
     let mut partial_at: FxHashMap<usize, Vec<bool>> = FxHashMap::default();
     let all_generic = inputs.generic.is_some_and(|g| g.contains(&ALL_SITES));
+    // Avoid demoting pure acyclic D3 callers to `no-d3(StoreSlot(pre-deopt))`
+    // by admitting terminal-`SetProp` partial inlines only at caller tail sites
+    // or in callers that already carry loops/mutations/non-D3 features (Step 39B).
+    let caller_allows_mid_set = p.param_count > 3
+        || p.rest_reg.is_some()
+        || p.arguments_reg.is_some()
+        || p.is_generator
+        || p.is_async
+        || code.iter().enumerate().any(|(cip, ins)| {
+            let (_, tgt) = flow(ins, cip);
+            tgt.is_some_and(|t| t <= cip)
+                || matches!(
+                    ins,
+                    Instr::SetProp { .. }
+                        | Instr::SetIndex { .. }
+                        | Instr::MakeClosure { .. }
+                        | Instr::MakeArrow { .. }
+                )
+        });
+    let allow_tset = |cip: usize| -> bool {
+        if caller_allows_mid_set {
+            return true;
+        }
+        let mut k = cip + 1;
+        while let Some(ins) = code.get(k) {
+            match *ins {
+                Instr::LoadInt { .. }
+                | Instr::LoadBool { .. }
+                | Instr::LoadNull { .. }
+                | Instr::LoadUndefined { .. } => k += 1,
+                Instr::Jump { target } => {
+                    return matches!(code.get(target as usize), Some(Instr::ReturnUndefined));
+                }
+                Instr::ReturnUndefined => return true,
+                Instr::Return { src } => return ud[cip].1 == Some(src),
+                _ => return false,
+            }
+        }
+        false
+    };
     for (ip, site) in site_ips {
         let deopted = is_generic(inputs.generic, ip as u32);
         let deopted_fid = inputs
@@ -4148,7 +4247,7 @@ fn build_with(
                     }
                 } else if let (Some(used), false) = (partial, deopted_fid) {
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, false, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, false, allow_tset(ip), math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -4236,7 +4335,7 @@ fn build_with(
                     }
                 } else if let Some(used) = partial {
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, true, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, true, allow_tset(ip), math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -4284,7 +4383,7 @@ fn build_with(
                     }
                 } else if let Some(used) = partial {
                     if let Some((cost, cold)) =
-                        partial_inline_cold(callee, fid, true, math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
+                        partial_inline_cold(callee, fid, true, allow_tset(ip), math, has_bool_fn, has_str_from_char, inputs.callees, &mut inline_stack)
                     {
                         if inline_budget + cost <= MAX_INLINE_BUDGET {
                             inline_budget += cost;
@@ -5447,6 +5546,7 @@ fn build_with(
         lexical_this: p.lexical_this,
         d3_proto_ok,
         d3_mut_callees: rustc_hash::FxHashSet::default(),
+        d3_void_callees: rustc_hash::FxHashSet::default(),
         route_epoch: 0,
         lazy_plan,
         lazy_ff,
@@ -5625,6 +5725,17 @@ fn translate(
                 Rep::Void,
                 Some(s),
             );
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        Instr::SetProp { obj, val, .. } if !f.is_top => {
+            let s = fs.id(b, defs);
+            let &(shape, slot) = f.plan.get(&ip)?;
+            let o = b.tagged(defs[obj as usize]);
+            let x = b.tagged(defs[val as usize]);
+            // ShapeVals guards before StoreSlot so any mismatch/freeze deopts
+            // cleanly to `call_fs` with zero mutation (Step 39B).
+            let vals = b.shape_vals(o, shape, s);
+            b.push_out(Op::StoreSlot { vals, obj: o, val: x, slot }, Rep::Void, None);
         }
         Instr::SetProp { obj, name, val, .. } => {
             let s = fs.id(b, defs);
@@ -5845,6 +5956,25 @@ fn translate(
             }
         }
         Instr::Move { dst, src } => defs[dst as usize] = defs[src as usize],
+        #[cfg(not(feature = "safe-sandbox"))]
+        Instr::Add { dst, a, b: c }
+            if !f.is_top
+                && crate::vm::opt_partial_inline_setprop_enabled()
+                && (f.addt.is_some_and(|set| set.contains(&ip))
+                    || matches!(
+                        b.insts[defs[a as usize] as usize].op,
+                        Op::StringFromChar { .. } | Op::AddStrPure(..) | Op::StrCase { .. }
+                    )
+                    || matches!(
+                        b.insts[defs[c as usize] as usize].op,
+                        Op::StringFromChar { .. } | Op::AddStrPure(..) | Op::StrCase { .. }
+                    )) =>
+        {
+            let x = b.tagged(defs[a as usize]);
+            let y = b.tagged(defs[c as usize]);
+            let s = fs.id(b, defs);
+            defs[dst as usize] = b.push_out(Op::AddStrPure(x, y), Rep::Tagged, Some(s));
+        }
         Instr::Add { dst, a, b: c } if f.addt.is_some_and(|s| s.contains(&ip)) => {
             let x = b.tagged(defs[a as usize]);
             let y = b.tagged(defs[c as usize]);
@@ -9038,6 +9168,9 @@ impl Builder<'_> {
             math: math.as_ref(),
             math_reads: math_reads_known(&c.code, math.as_ref()),
             generic: None,
+            #[cfg(not(feature = "safe-sandbox"))]
+            addt: crate::vm::opt_partial_inline_setprop_enabled().then_some(&callee_info.addt),
+            #[cfg(feature = "safe-sandbox")]
             addt: None,
             ushr_i: None,
             new_lanes: None,
@@ -9200,6 +9333,9 @@ impl Builder<'_> {
             math: math.as_ref(),
             math_reads: math_reads_known(&c.code, math.as_ref()),
             generic: None,
+            #[cfg(not(feature = "safe-sandbox"))]
+            addt: crate::vm::opt_partial_inline_setprop_enabled().then_some(&callee_info.addt),
+            #[cfg(feature = "safe-sandbox")]
             addt: None,
             ushr_i: None,
             new_lanes: None,
