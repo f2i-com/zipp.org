@@ -673,6 +673,18 @@ pub(crate) fn opt_d3_enabled() -> bool {
     opt_d3_on()
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_COMPACT_FRAME=1`: always allocate full `VOL_SAVE_AREA`
+    /// and `OUT_AREA` on D3 entries that make calls (same-binary A/B).
+    fn opt_d3_compact_frame_on() = "ZIPP_NO_OPT_D3_COMPACT_FRAME"
+}
+
+/// `opt_d3_compact_frame_on`, for `emit`.
+#[inline]
+pub(crate) fn opt_d3_compact_frame_enabled() -> bool {
+    opt_d3_compact_frame_on()
+}
+
 /// `tier_up_on`, for `Jit::compile`.
 pub(crate) fn tier_up_enabled() -> bool {
     tier_up_on()

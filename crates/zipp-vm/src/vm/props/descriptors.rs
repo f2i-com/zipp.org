@@ -1454,13 +1454,15 @@ impl<'p> Vm<'p> {
     /// configurable})`, softn.com's apps a few hundred thousand times a
     /// second) spent more time naming the fields than defining the property.
     #[inline]
-    fn obj_proto_desc_clean(&self) -> bool {
+    pub(super) fn obj_proto_desc_clean(&self) -> bool {
         let op = self.obj_proto;
         if op == 0 || self.proto_of.raw_bits(op) != 0 || !self.ic_obj_ok(op) {
             return false;
         }
         let ver = self.heap.version_of(op);
-        if ver != 0 && self.obj_proto_desc_clean_ver.get() == ver {
+        if (ver != 0 || crate::vm::define_fn_name_fast_enabled())
+            && self.obj_proto_desc_clean_ver.get() == Some(ver)
+        {
             return true;
         }
         let HeapObj::Object(pm) = self.heap.get(op) else {
@@ -1474,12 +1476,12 @@ impl<'p> Vm<'p> {
                 return false;
             }
         }
-        self.obj_proto_desc_clean_ver.set(ver);
+        self.obj_proto_desc_clean_ver.set(Some(ver));
         true
     }
 
     #[allow(clippy::type_complexity)]
-    fn plain_descriptor_fields(
+    pub(super) fn plain_descriptor_fields(
         &self,
         desc: Value,
     ) -> Option<

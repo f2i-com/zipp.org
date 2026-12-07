@@ -1012,7 +1012,7 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             arr_sub_proto_epoch: 0,
             init_prop_cache: [(0, 0); 1024],
-            obj_proto_desc_clean_ver: std::cell::Cell::new(0),
+            obj_proto_desc_clean_ver: std::cell::Cell::new(None),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             class_prop_memo: Vec::new(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]

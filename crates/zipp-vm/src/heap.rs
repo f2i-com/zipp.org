@@ -1605,6 +1605,15 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_ARR_POOL_DEMAND_BORROW=1`: skip miss-demand accounting and
+    /// next-size-class borrowing on empty `arr_pool` pops in `take_arr_buf`
+    /// (same-binary A/B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn arr_pool_demand_borrow_enabled() = "ZIPP_NO_ARR_POOL_DEMAND_BORROW"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OBJ_POOL_RUN_SORT=1` restores the full address sort at every
     /// post-major pool flush. By default the sorter first proves the common
     /// recycle shape -- an already-sorted retained prefix followed by one
@@ -15804,7 +15813,7 @@ impl Heap {
                 debug_assert!(v.capacity() >= cap);
                 return v;
             }
-            return Vec::with_capacity(ARR_POOL_CAPS[cls]);
+            return self.take_arr_buf_miss(cls);
         }
         #[cfg(feature = "safe-sandbox")]
         if cap <= 32 {
@@ -15818,6 +15827,26 @@ impl Heap {
             return Vec::with_capacity(cap.next_power_of_two().max(4));
         }
         Vec::with_capacity(cap)
+    }
+
+    /// Out-of-line miss path for [`Self::take_arr_buf`]: records unmet demand
+    /// on `cls` so GC trimming retains recycled buffers for active classes,
+    /// and borrows from `cls + 1` before calling the allocator.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[cold]
+    #[inline(never)]
+    fn take_arr_buf_miss(&mut self, cls: usize) -> Vec<Value> {
+        if arr_pool_demand_borrow_enabled() {
+            self.arr_pool_pops[cls] += 1;
+            if cls + 1 < ARR_POOL_CLASSES {
+                if let Some(mut v) = self.arr_pool[cls + 1].pop() {
+                    self.arr_pool_pops[cls + 1] += 1;
+                    v.clear();
+                    return v;
+                }
+            }
+        }
+        Vec::with_capacity(ARR_POOL_CAPS[cls])
     }
 
     /// Build a `Vec<Value>` from `slice`, recycling a pooled array buffer when

@@ -5542,11 +5542,7 @@ pub(crate) extern "win64" fn jit_set_index(
                     }
                     if clear {
                         vm.note_regexp_own_prop(oidx);
-                        let added = vm
-                            .arr_props
-                            .entry(oidx)
-                            .or_insert_with(crate::heap::ObjMap::new_side_table)
-                            .set(k, Value::from_bits(val_bits));
+                        let added = vm.set_arr_prop_entry(oidx, k, Value::from_bits(val_bits));
                         if added {
                             vm.heap.bump_version(oidx);
                         }

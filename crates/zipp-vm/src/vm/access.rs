@@ -1489,52 +1489,7 @@ impl<'p> Vm<'p> {
                 return Some((vals_ptr, pos as u32, self.heap.version_of(oi)));
             }
         }
-        #[cfg(not(feature = "safe-sandbox"))]
-        let map = {
-            let slot = crate::vm::helpers_misc::init_prop_cache_slot(crate::shape::EMPTY, key);
-            let (cb, ca) = self.init_prop_cache[slot];
-            let borrow = crate::bytecode::plan_borrow_enabled();
-            let mut planned_map = None;
-            if cb == crate::shape::EMPTY && ca != 0 {
-                if let Some(plan) = self.shape_key_plans.get(ca as usize).and_then(Option::as_ref) {
-                    if plan.len() == 1
-                        && !plan.has_element_key()
-                        && plan.keys()[0].as_str() == key
-                    {
-                        // SAFETY: VM's shape plans outlive any access to `fn_props`.
-                        planned_map = Some(unsafe {
-                            self.heap.alloc_side_table_single_planned(val, plan, borrow)
-                        });
-                    }
-                }
-            }
-            if let Some(m) = planned_map {
-                m
-            } else {
-                let after = crate::shape::add(
-                    crate::shape::EMPTY,
-                    key,
-                    crate::shape::attr_bits(true, true, true, false),
-                );
-                if after != crate::shape::DICT {
-                    if let Some(plan) = crate::vm::helpers_misc::shape_key_plan(self, after) {
-                        if plan.len() == 1 && !plan.has_element_key() {
-                            self.init_prop_cache[slot] = (crate::shape::EMPTY, after);
-                            // SAFETY: VM's shape plans outlive any access to `fn_props`.
-                            unsafe { self.heap.alloc_side_table_single_planned(val, &plan, borrow) }
-                        } else {
-                            ObjMap::side_table_single(key.to_string(), val)
-                        }
-                    } else {
-                        ObjMap::side_table_single(key.to_string(), val)
-                    }
-                } else {
-                    ObjMap::side_table_single(key.to_string(), val)
-                }
-            }
-        };
-        #[cfg(feature = "safe-sandbox")]
-        let map = ObjMap::side_table_single(key.to_string(), val);
+        let map = self.alloc_single_side_table_map(key, val);
         let vals_ptr = map.vals_ptr_raw() as u64;
         self.heap.clear_leaf(oi);
         self.heap.mark_has_side_props(oi);
@@ -1557,6 +1512,71 @@ impl<'p> Vm<'p> {
             self.heap.bump_version(oi);
         }
         Some((vals_ptr, 0, self.heap.version_of(oi)))
+    }
+
+    /// Build a single-property default-data side-table `ObjMap`, sharing a
+    /// cached 1-key shape plan and `val_slab[0]` cell when non-element and
+    /// outside `safe-sandbox` so callers insert into `PropsTable` without
+    /// allocating `Vec<String>`, `String`, or `Vec<Value>`.
+    pub(crate) fn alloc_single_side_table_map(&mut self, key: &str, val: Value) -> ObjMap {
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let slot = crate::vm::helpers_misc::init_prop_cache_slot(crate::shape::EMPTY, key);
+            let (cb, ca) = self.init_prop_cache[slot];
+            let borrow = crate::bytecode::plan_borrow_enabled();
+            if cb == crate::shape::EMPTY && ca != 0 {
+                if let Some(plan) = self.shape_key_plans.get(ca as usize).and_then(Option::as_ref) {
+                    if plan.len() == 1
+                        && !plan.has_element_key()
+                        && plan.keys()[0].as_str() == key
+                    {
+                        // SAFETY: VM's shape plans outlive any access to `PropsTable`s.
+                        return unsafe {
+                            self.heap.alloc_side_table_single_planned(val, plan, borrow)
+                        };
+                    }
+                }
+            }
+            let after = crate::shape::add(
+                crate::shape::EMPTY,
+                key,
+                crate::shape::attr_bits(true, true, true, false),
+            );
+            if after != crate::shape::DICT {
+                if let Some(plan) = crate::vm::helpers_misc::shape_key_plan(self, after) {
+                    if plan.len() == 1 && !plan.has_element_key() {
+                        self.init_prop_cache[slot] = (crate::shape::EMPTY, after);
+                        // SAFETY: VM's shape plans outlive any access to `PropsTable`s.
+                        return unsafe {
+                            self.heap.alloc_side_table_single_planned(val, &plan, borrow)
+                        };
+                    }
+                }
+            }
+        }
+        ObjMap::side_table_single(key.to_string(), val)
+    }
+
+    /// Set a named/symbol default-data property in `arr_props[idx]`, returning
+    /// whether a new key was inserted. Uses a slab-backed planned 1-key map on
+    /// first non-element insert (`ZIPP_NO_SIDE_TABLE_PLANNED_ARR=1` disables).
+    #[inline]
+    pub(crate) fn set_arr_prop_entry(&mut self, idx: u32, key: &str, val: Value) -> bool {
+        if let Some(m) = self.arr_props.get_mut(&idx) {
+            return m.set(key, val);
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if crate::vm::side_table_planned_arr_enabled()
+            && crate::heap::canonical_array_index_key(key).is_none()
+        {
+            let m = self.alloc_single_side_table_map(key, val);
+            self.arr_props.insert_fresh(idx, m);
+            return true;
+        }
+        let mut m = ObjMap::new_side_table();
+        let added = m.set(key, val);
+        self.arr_props.insert_fresh(idx, m);
+        added
     }
 
     /// Fast own-data read or clean-chain absent proof for a plain `Func` /
@@ -2500,11 +2520,7 @@ impl<'p> Vm<'p> {
                 return self.reject_write(key, strict);
             }
             self.note_regexp_own_prop(idx);
-            let added = self
-                .arr_props
-                .entry(idx)
-                .or_insert_with(ObjMap::new_side_table)
-                .set(key, val);
+            let added = self.set_arr_prop_entry(idx, key, val);
             if added {
                 self.heap.bump_version(idx);
             }
@@ -2539,11 +2555,7 @@ impl<'p> Vm<'p> {
                 return self.reject_write(key, strict);
             }
             self.note_regexp_own_prop(idx);
-            let added = self
-                .arr_props
-                .entry(idx)
-                .or_insert_with(ObjMap::new_side_table)
-                .set(key, val);
+            let added = self.set_arr_prop_entry(idx, key, val);
             if added {
                 self.heap.bump_version(idx);
             }
@@ -2595,11 +2607,7 @@ impl<'p> Vm<'p> {
                 }
             }
             self.note_regexp_own_prop(idx);
-            let added = self
-                .arr_props
-                .entry(idx)
-                .or_insert_with(ObjMap::new_side_table)
-                .set(key, val);
+            let added = self.set_arr_prop_entry(idx, key, val);
             if added {
                 self.heap.bump_version(idx);
             }

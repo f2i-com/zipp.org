@@ -377,6 +377,29 @@ env_off_switch! {
     fn split_single_ready_enabled() = "ZIPP_NO_SPLIT_SINGLE_READY"
 }
 
+#[cfg(not(feature = "safe-sandbox"))]
+env_off_switch! {
+    /// `ZIPP_NO_SIDE_TABLE_PLANNED_ARR=1`: allocate brand-new single-key
+    /// `arr_props` side tables with unpooled `ObjMap::new_side_table()` instead
+    /// of slab-backed planned 1-key maps (same-binary A/B).
+    fn side_table_planned_arr_enabled() = "ZIPP_NO_SIDE_TABLE_PLANNED_ARR"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_DEFINE_FN_NAME_FAST=1`: disable the fresh `Func`/`Closure`
+    /// `name`/`length` fast path, `target == 2` intrinsic-value skip, and
+    /// `version == 0` `obj_proto_desc_clean` cache hit in `Object.defineProperty`
+    /// (same-binary A/B).
+    fn define_fn_name_fast_enabled() = "ZIPP_NO_DEFINE_FN_NAME_FAST"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_FLAT_KEY_SYM_BORROW=1`: stop borrowing `HeapObj::Symbol`
+    /// `prop_key` in `Vm::flat_key_str` (falls back to `key_of` clone,
+    /// same-binary A/B).
+    fn flat_key_sym_borrow_enabled() = "ZIPP_NO_FLAT_KEY_SYM_BORROW"
+}
+
 /// Cached `Map.get` / `Map.has` / `Set.has` answer for packed 1..=8B ASCII
 /// string keys (`key_a = upvals_mirror[kidx]` with bit 63 = `STR_MIRROR_INLINE_BIT`,
 /// `key_b = this_mirror[kidx]` = length 1..=8) or `TAG_INT_HI` i32 keys
@@ -5076,7 +5099,7 @@ pub struct Vm<'p> {
     /// property-descriptor keys (`enumerable`, `configurable`, `value`,
     /// `writable`, `get`, `set`), enabling single-pass own-slot scanning in
     /// `plain_descriptor_fields` without 6 `plain_chain_get_str` lookups.
-    pub(crate) obj_proto_desc_clean_ver: std::cell::Cell<u32>,
+    pub(crate) obj_proto_desc_clean_ver: std::cell::Cell<Option<u32>>,
     /// Direct-mapped `(class_id, key_id) -> value_bits` memo for class methods
     /// and proved-absent properties across all receiver shapes of a class,
     /// probed inline from `mega_get_prop_stub`.

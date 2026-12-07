@@ -248,6 +248,9 @@ impl<'p> Vm<'p> {
             HeapObj::Str(s) if s.is_wellformed() && !s.as_bytes().starts_with(b"@@") => {
                 Some(s.as_str_wf())
             }
+            HeapObj::Symbol { prop_key, .. } if super::flat_key_sym_borrow_enabled() => {
+                Some(prop_key.as_str())
+            }
             _ => None,
         }
     }

@@ -18490,10 +18490,62 @@ pub(crate) fn emit(
         d3_gpr_saves.sort_unstable();
         d3_xmm_saves.sort_unstable();
         let d3_pushes = i32::from(d3_needs_upvals) + d3_gpr_saves.len() as i32;
-        let d3_out_area = if d3_any_call { OUT_AREA } else { 0 };
+        let d3_compact = super::opt_d3_compact_frame_enabled();
+        let d3_needs_out = d3_any_call
+            && (!d3_compact
+                || d3_live_any(&|op| {
+                    if !d3_op_makes_call(f, op) {
+                        return false;
+                    }
+                    if let Op::CallOut {
+                        ip,
+                        argc,
+                        lane:
+                            CallLane::Plain {
+                                this_v, args_v, ..
+                            },
+                        ..
+                    } = op
+                    {
+                        if !f.captured.contains_key(ip) {
+                            let a0 = (*argc >= 1).then_some(args_v[0]).flatten();
+                            let a1 = (*argc >= 2).then_some(args_v[1]).flatten();
+                            let a2 = (*argc >= 3).then_some(args_v[2]).flatten();
+                            let any_f64 = [*this_v, a0, a1, a2]
+                                .into_iter()
+                                .flatten()
+                                .any(|u| f.insts[u as usize].rep == Rep::F64);
+                            let mixed_swap = a0.zip(a1).is_some_and(|(u0, u1)| {
+                                d3_alloc.loc[u0 as usize] == Loc::Gpr(9)
+                                    && d3_alloc.loc[u1 as usize] == Loc::Gpr(8)
+                                    && !(f.insts[u0 as usize].rep == Rep::Tagged
+                                        && f.insts[u1 as usize].rep == Rep::Tagged)
+                            });
+                            if !any_f64 && !mixed_swap {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }));
+        let d3_out_area = if d3_needs_out { OUT_AREA } else { 0 };
         let d3_xmm_area = 16 * d3_xmm_saves.len() as i32;
         let d3_vol_save = d3_out_area + d3_xmm_area;
-        let d3_vol_area = if d3_any_call && (d3_uses_r8 || d3_uses_r9 || d3_uses_x4 || d3_uses_x5) {
+        let d3_vol_area = if !d3_any_call {
+            0
+        } else if d3_compact {
+            if d3_uses_x5 {
+                48
+            } else if d3_uses_x4 {
+                32
+            } else if d3_uses_r9 {
+                16
+            } else if d3_uses_r8 {
+                8
+            } else {
+                0
+            }
+        } else if d3_uses_r8 || d3_uses_r9 || d3_uses_x4 || d3_uses_x5 {
             VOL_SAVE_AREA
         } else {
             0

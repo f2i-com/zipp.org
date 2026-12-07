@@ -5,6 +5,17 @@
 #![allow(unused_imports)]
 use super::*;
 
+fn fn_intrinsic_key_plan(key: &str) -> &'static crate::bytecode::StaticKeyPlan {
+    use std::sync::OnceLock;
+    static NAME_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
+    static LEN_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
+    if key == "name" {
+        NAME_PLAN.get_or_init(|| crate::bytecode::StaticKeyPlan::new(vec!["name".into()]))
+    } else {
+        LEN_PLAN.get_or_init(|| crate::bytecode::StaticKeyPlan::new(vec!["length".into()]))
+    }
+}
+
 impl<'p> Vm<'p> {
     /// CreateDataPropertyOrThrow for a class FIELD: an own {value,
     /// writable:true, enumerable:true, configurable:true} data property on the
@@ -195,7 +206,17 @@ impl<'p> Vm<'p> {
                 "TypeError: Object.defineProperty called on non-object",
             ));
         }
-        self.note_array_proto_index(obj.heap_index(), key);
+        let obj_idx = obj.heap_index();
+        if matches!(key, "name" | "length")
+            && crate::vm::define_fn_name_fast_enabled()
+            && matches!(self.heap.get(obj_idx), HeapObj::Func(_) | HeapObj::Closure { .. })
+            && !self.heap.has_side_props(obj_idx)
+            && (self.arr_props.is_empty() || !self.arr_props.has_bloom(obj_idx))
+            && self.try_define_fresh_fn_intrinsic(obj_idx, key, desc)
+        {
+            return Ok(());
+        }
+        self.note_array_proto_index(obj_idx, key);
         // …and the sibling protector: a real own descriptor on the GLOBAL object
         // shadowing a slot-backed binding turns every store to that slot into an
         // OrdinarySet, which a compiled raw slot write would bypass.
@@ -892,7 +913,7 @@ impl<'p> Vm<'p> {
             // reads the old synthesized value — skip allocating a throwaway
             // JS string for the previous function name.
             let old_val = if !locked
-                && target == 1
+                && (target == 2 && crate::vm::define_fn_name_fast_enabled())
                 && value.is_some()
                 && get.is_none()
                 && set.is_none()
@@ -1011,18 +1032,7 @@ impl<'p> Vm<'p> {
                 if let Some(m) = self.fn_props.get_mut(&idx) {
                     m.define(key, stored, attr);
                 } else if matches!(key, "name" | "length") {
-                    use std::sync::OnceLock;
-                    static NAME_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
-                    static LEN_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
-                    let plan = if key == "name" {
-                        NAME_PLAN.get_or_init(|| {
-                            crate::bytecode::StaticKeyPlan::new(vec!["name".into()])
-                        })
-                    } else {
-                        LEN_PLAN.get_or_init(|| {
-                            crate::bytecode::StaticKeyPlan::new(vec!["length".into()])
-                        })
-                    };
+                    let plan = fn_intrinsic_key_plan(key);
                     let m = self
                         .heap
                         .alloc_side_table_single_planned_with_attr(stored, attr, plan);
@@ -1054,6 +1064,82 @@ impl<'p> Vm<'p> {
         }
         self.heap.bump_version(idx);
         Ok(())
+    }
+
+    /// Direct fast path for `Object.defineProperty(fn, "name" | "length", desc)`
+    /// on an extensible, unsealed `Func`/`Closure` with no `fn_props` entry yet.
+    /// Handles explicit `value` data fields on a plain descriptor object with
+    /// clean `Object.prototype` (including the 1-key `{ value }` and 2-key
+    /// `{ value, configurable }` shapes): if `configurable` is omitted, the
+    /// single `deleted_callable_intrinsics.insert` call both checks whether the
+    /// configurable intrinsic was still present (`true` -> keep `configurable:
+    /// true`; `false` -> previously deleted, default `false`) and suppresses it.
+    pub(crate) fn try_define_fresh_fn_intrinsic(&mut self, idx: u32, key: &str, desc: Value) -> bool {
+        debug_assert!(!self.fn_props.has(idx));
+        if !desc.is_heap() || !self.deferred_ns_state.is_empty() {
+            return false;
+        }
+        let di = desc.heap_index();
+        if self.proto_of.raw_bits(di) != 0
+            || di == self.obj_proto
+            || !self.ic_obj_ok(di)
+            || !self.obj_proto_desc_clean()
+        {
+            return false;
+        }
+        let (val, wr, en, d_cf) = match self.heap.get(di) {
+            HeapObj::Object(m) if !m.is_ctor && m.class.is_none() && !m.has_holes() => {
+                if m.slot_len() == 1 && !m.is_accessor_at(0) && m.key_at(0) == "value" {
+                    let v = m.val_at(0);
+                    if v.is_uninitialized() {
+                        return false;
+                    }
+                    (v, false, false, None)
+                } else if m.slot_len() == 2
+                    && !m.is_accessor_at(0)
+                    && !m.is_accessor_at(1)
+                    && m.key_at(0) == "value"
+                    && m.key_at(1) == "configurable"
+                {
+                    let v = m.val_at(0);
+                    let c = m.val_at(1);
+                    if v.is_uninitialized() || c.is_uninitialized() {
+                        return false;
+                    }
+                    (v, false, false, Some(self.truthy(c)))
+                } else if m.slot_len() <= 8 {
+                    match self.plain_descriptor_fields(desc) {
+                        Some(Ok((Some(v), None, None, d_wr, d_en, d_cf))) => {
+                            (v, d_wr.unwrap_or(false), d_en.unwrap_or(false), d_cf)
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        };
+        let bit = if key == "name" { 0u8 } else { 1u8 };
+        let had_intrinsic = self.deleted_callable_intrinsics.insert((idx, bit));
+        let attr = PropAttr {
+            writable: wr,
+            enumerable: en,
+            configurable: d_cf.unwrap_or(had_intrinsic),
+            accessor: false,
+            setter: Value::UNDEFINED,
+        };
+        self.store_barrier(crate::heap::gcoracle::DEFINE_PROP, idx, val);
+        self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
+        let plan = fn_intrinsic_key_plan(key);
+        let m = self
+            .heap
+            .alloc_side_table_single_planned_with_attr(val, attr, plan);
+        self.heap.clear_leaf(idx);
+        self.heap.mark_has_side_props(idx);
+        self.fn_props.insert_fresh(idx, m);
+        self.heap.bump_version(idx);
+        true
     }
 
     /// ValidateAndApplyPropertyDescriptor: merge a (partial) descriptor over the

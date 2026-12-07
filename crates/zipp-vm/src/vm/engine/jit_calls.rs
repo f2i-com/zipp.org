@@ -2022,6 +2022,34 @@ impl<'p> Vm<'p> {
                 _ => {}
             }
         }
+        if argc == 3
+            && matches!(op, crate::bytecode::StaticFn::ObjectDefineProperty)
+            && !self.heap.gc_requested
+            && !self.gc_stress
+            && crate::vm::define_fn_name_fast_enabled()
+            && self.static_fn_is_intrinsic(op, callee, this_v)
+        {
+            let a0 = self.get(base, arg_base);
+            let a1 = self.get(base, arg_base + 1);
+            let a2 = self.get(base, arg_base + 2);
+            if a0.is_heap() && a1.is_heap() {
+                let key = match self.heap.get(a1.heap_index()) {
+                    HeapObj::Str(js) if js.as_bytes() == b"name" => Some("name"),
+                    HeapObj::Str(js) if js.as_bytes() == b"length" => Some("length"),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    let oi = a0.heap_index();
+                    if matches!(self.heap.get(oi), HeapObj::Func(_) | HeapObj::Closure { .. })
+                        && !self.heap.has_side_props(oi)
+                        && (self.arr_props.is_empty() || !self.arr_props.has_bloom(oi))
+                        && self.try_define_fresh_fn_intrinsic(oi, k, a2)
+                    {
+                        return a0.bits();
+                    }
+                }
+            }
+        }
         // Most of these allocate: the safe point precedes the operand reads
         // (the window's Values are roots).
         self.maybe_gc();
