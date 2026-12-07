@@ -9910,6 +9910,103 @@ fn str_replace_direct_reg_inner(
     SELF_CALL_DEOPT
 }
 
+/// Pure zero-GC, zero-mutation D3 helper for `str.replace(re, repl)` when the
+/// cached ASCII fast-dispatcher proves zero matches (Step 40B). Declines any
+/// actual match, non-ASCII string, non-zero `global` `lastIndex`, `sticky` flag,
+/// or non-string non-callable replacer via `SELF_CALL_DEOPT` (routed to
+/// `d3_deopt_transient` so matching inputs never permanently taint callers).
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    re_bits: u64,
+    repl_bits: u64,
+    callee_bits: u64,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    use super::proxy_regexp::{ITFB_GLOBAL, ITFB_STICKY};
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if !crate::vm::opt_d3_regexp_replace_nomatch_enabled()
+        || !string_regexp_call_direct_enabled()
+        || !crate::vm::regex_replace_fast_enabled()
+        || !vm.realm_global_objs.is_empty()
+        || vm.heap.gc_requested()
+        || vm.gc_stress
+    {
+        return SELF_CALL_DEOPT;
+    }
+    let recv = Value::from_bits(recv_bits);
+    let re_val = Value::from_bits(re_bits);
+    if !recv.is_heap() || !re_val.is_heap() {
+        return SELF_CALL_DEOPT;
+    }
+    let s_idx = recv.heap_index();
+    if matches!(vm.heap.get(s_idx), HeapObj::Cons { .. }) {
+        vm.heap.flatten(s_idx);
+    }
+    let re_idx = re_val.heap_index();
+    if !matches!(vm.heap.get(s_idx), HeapObj::Str(sj) if sj.is_ascii())
+        || !matches!(vm.heap.get(re_idx), HeapObj::RegExp(_))
+    {
+        return SELF_CALL_DEOPT;
+    }
+    if !vm.captured_regexp_method_is_intrinsic(
+        crate::bytecode::RegExpMethod::Replace,
+        Value::from_bits(callee_bits),
+    ) || vm.regexp_has_own_props(re_idx)
+        || !if crate::vm::gc_trace_side_bloom_enabled() {
+            vm.regexp_replace_fast_ok_checked(re_idx, false)
+        } else {
+            vm.regexp_replace_fast_ok(re_idx)
+        }
+    {
+        return SELF_CALL_DEOPT;
+    }
+    let repl = Value::from_bits(repl_bits);
+    let repl_pure = (repl.is_heap()
+        && matches!(
+            vm.heap.get(repl.heap_index()),
+            HeapObj::Str(_) | HeapObj::Cons { .. }
+        ))
+        || vm.is_callable(repl);
+    if !repl_pure {
+        return SELF_CALL_DEOPT;
+    }
+    let no_match = match (vm.heap.get(s_idx), vm.heap.get(re_idx)) {
+        (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
+            let fb = r.core.flag_bits;
+            if (fb & ITFB_STICKY) != 0
+                || !r.last_index.is_int()
+                || ((fb & ITFB_GLOBAL) != 0 && r.last_index != Value::int(0))
+            {
+                return SELF_CALL_DEOPT;
+            }
+            let subj_b = sj.as_bytes();
+            match r.core.ascii_dispatch_cached() {
+                crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
+                    lit.finder.find(subj_b).is_none()
+                }
+                crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
+                    plan.find_next_checked(subj_b, 0, false),
+                    crate::heap::AsciiPlanMatch::Miss
+                ),
+                crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
+                    !pf.may_match(subj_b, 0, false)
+                }
+                crate::heap::RegExpAsciiDispatch::None => false,
+            }
+        }
+        _ => false,
+    };
+    if no_match {
+        super::builtins::builtin_stats_count(vm, recv, "replace");
+        super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
+        recv_bits
+    } else {
+        SELF_CALL_DEOPT
+    }
+}
+
 /// Register-arg zero-`write_state` fast path for `str.replace(re, repl)` (`argc == 2`):
 /// handles primitive string replacements (never runs JS, never polls GC) and
 /// callable replacers with proven 0-match on ASCII subjects; declines matching

@@ -464,6 +464,14 @@ env_off_switch! {
     fn opt_d3_mut_tail_jmp_enabled() = "ZIPP_NO_OPT_D3_MUT_TAIL_JMP"
 }
 
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+env_off_switch! {
+    /// `ZIPP_NO_OPT_D3_REGEXP_REPLACE_NOMATCH=1`: disable Tier O D3 admission
+    /// of pure zero-GC no-match `str.replace(re, repl)` via transient deopt
+    /// (same-binary A/B).
+    fn opt_d3_regexp_replace_nomatch_enabled() = "ZIPP_NO_OPT_D3_REGEXP_REPLACE_NOMATCH"
+}
+
 /// Direct-mapped entry for hidden main-realm `HeapObj::RegExp` vehicles used
 /// by Tier O single-use inline regex literal elision (`Vm::regexp_lit_cache`).
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]

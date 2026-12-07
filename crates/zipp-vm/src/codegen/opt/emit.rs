@@ -10930,11 +10930,53 @@ impl Em<'_> {
             } => {
                 use crate::bytecode::RegExpMethod as R;
                 if let Some(d3) = self.d3_deopt {
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    if op == R::Replace
+                        && exec_mode == RegExpExecMode::Normal
+                        && argc == 2
+                        && !f.rx_lit_ips.contains(&ip)
+                    {
+                        if let (Some(a0), Some(a1)) = (arg0_v, arg1_v) {
+                            if self.rep(this_ssa) == Rep::Tagged
+                                && self.rep(callee_v) == Rep::Tagged
+                                && self.rep(a0) == Rep::Tagged
+                                && self.rep(a1) == Rep::Tagged
+                            {
+                                let d3_miss = self.d3_deopt_transient.unwrap_or(d3);
+                                let rt = self.gpr(this_ssa, RDX);
+                                dynasm!(self.ops ; mov [rsp + 0], Rq(rt));
+                                let ra0 = self.gpr(a0, RDX);
+                                dynasm!(self.ops ; mov [rsp + 8], Rq(ra0));
+                                let ra1 = self.gpr(a1, RDX);
+                                dynasm!(self.ops ; mov [rsp + 16], Rq(ra1));
+                                let rc = self.gpr(callee_v, RDX);
+                                dynasm!(self.ops
+                                    ; mov [rsp + 32], Rq(rc)
+                                    ; mov r9, [rsp + 16]
+                                    ; mov r8, [rsp + 8]
+                                    ; mov rdx, [rsp + 0]
+                                    ; mov rcx, rdi
+                                    ; mov rax, QWORD crate::vm::jit_d3_str_replace_nomatch as *const () as i64
+                                    ; call rax
+                                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                                    ; cmp rax, r10
+                                    ; je => d3_miss
+                                );
+                                let (d, st) = self.dst_gpr(v);
+                                dynasm!(self.ops ; mov Rq(d), rax);
+                                self.done_gpr(d, st);
+                                return;
+                            }
+                        }
+                        dynasm!(self.ops ; jmp => d3);
+                        return;
+                    }
                     let Some(a0) = arg0_v else {
                         dynasm!(self.ops ; jmp => d3);
                         return;
                     };
                     if op != R::Test
+                        || exec_mode != RegExpExecMode::Normal
                         || argc != 1
                         || self.rep(this_ssa) != Rep::Tagged
                         || self.rep(callee_v) != Rep::Tagged
@@ -17499,9 +17541,20 @@ fn d3_op_ok(f: &Func, op: &Op) -> bool {
             .is_some_and(|p| p.lanes.contains_key(&(*ip as usize))),
         Op::RegExpMethod {
             op: crate::bytecode::RegExpMethod::Test,
+            exec_mode: RegExpExecMode::Normal,
             argc: 1,
             ..
         } => true,
+        #[cfg(not(feature = "safe-sandbox"))]
+        Op::RegExpMethod {
+            op: crate::bytecode::RegExpMethod::Replace,
+            exec_mode: RegExpExecMode::Normal,
+            argc: 2,
+            arg0_v: Some(_),
+            arg1_v: Some(_),
+            ip,
+            ..
+        } => crate::vm::opt_d3_regexp_replace_nomatch_enabled() && !f.rx_lit_ips.contains(ip),
         Op::CallOut {
             ip,
             argc,
