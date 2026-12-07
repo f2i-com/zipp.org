@@ -103,7 +103,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - name: Select the Node.js harness-test runtime
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       # Quick mode: the harness and validator tests run, but not the full
@@ -165,7 +165,7 @@ jobs:
       # Differential tests use Node 24 as their reference, including Float16Array.
       # The runner's preinstalled Node may omit it and produce fewer output rows.
       - name: Select the Node.js reference runtime
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Verify reference runtime capabilities
@@ -238,7 +238,7 @@ jobs:
       - name: Select the gating Rust toolchain
         run: rustup toolchain install ${{ env.TOOLCHAIN }} --profile minimal --no-self-update
       - name: Select the Node.js reference runtime
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       # crates/zipp-cli/tests/windows_main_stack.rs is `#![cfg(windows)]`, so
@@ -370,7 +370,7 @@ jobs:
           rustup toolchain install ${{ env.TOOLCHAIN }} --profile minimal --no-self-update
           rustup +${{ env.TOOLCHAIN }} target add wasm32-unknown-unknown
       - name: Select the Node.js runtime
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Test the isolated host build
@@ -514,7 +514,7 @@ jobs:
       - name: Audit isolated native-sandbox dependencies
         run: cargo +stable audit --deny warnings --file crates/zipp-sandbox/Cargo.lock
       - name: Select Node.js for the landing-page lockfile audit
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -556,7 +556,7 @@ jobs:
       - name: Select stable Rust
         run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Select the Node.js reference runtime
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Test the root native workspace on stable
