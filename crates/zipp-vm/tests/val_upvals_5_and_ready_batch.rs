@@ -1,6 +1,5 @@
-//! 5-slot inline immutable value captures (`Upvals::Vals`, `ZIPP_NO_VAL_UPVALS_5`),
-//! batched prefetched ready-pool refills (`ZIPP_NO_READY_BATCH_FAST`), and
-//! live-heap-scaled nursery floor (`ZIPP_NO_NURSERY_LIVE_SCALE`).
+//! 5-slot inline immutable value captures (`Upvals::Vals`, `ZIPP_NO_VAL_UPVALS_5`)
+//! and batched prefetched ready-pool refills (`ZIPP_NO_READY_BATCH_FAST`).
 //!
 //! Expected outputs are Node 24's exact lines, verified across default, eager
 //! JIT, no-JIT, no-Tier-O, deopt-every-3, nursery-verify, GC-stress, and every
@@ -182,7 +181,6 @@ fn ready_batch_and_live_scale_modes_answer_identically() {
         ("no_opt", "ZIPP_NO_OPT", "1"),
         ("nursery_verify", "ZIPP_NURSERY_VERIFY", "1"),
         ("no_batch", "ZIPP_NO_READY_BATCH_FAST", "1"),
-        ("no_scale", "ZIPP_NO_NURSERY_LIVE_SCALE", "1"),
     ] {
         let out = std::process::Command::new(&exe)
             .arg("ready_batch_and_live_scale_answers_as_node")

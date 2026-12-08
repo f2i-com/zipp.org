@@ -3393,12 +3393,6 @@ env_off_switch! {
 }
 
 env_off_switch! {
-    /// `ZIPP_NO_NURSERY_LIVE_SCALE=1`: keep the legacy 16k nursery floor regardless
-    /// of post-sweep live heap size (same-binary A/B).
-    fn nursery_live_scale_enabled() = "ZIPP_NO_NURSERY_LIVE_SCALE"
-}
-
-env_off_switch! {
     /// `ZIPP_NO_READY_REFILL_SKIP_CLEAR=1`: keep the redundant mirror prefetches
     /// and clears in `ready_closures_refill` (same-binary A/B).
     #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
@@ -20168,45 +20162,22 @@ impl Heap {
     /// (54% -> 15% survival on `survival.js`) every doubling pays and the
     /// budget still climbs. `ZIPP_NO_NURSERY_MARGINAL=1` restores the plain
     /// controller.
-    #[inline]
-    fn nursery_live_floor(&self) -> usize {
-        if !nursery_live_scale_enabled() {
-            return NURSERY_BUDGET_MIN;
-        }
-        let post_live = self
-            .objs
-            .len()
-            .saturating_sub(self.free.len())
-            .saturating_sub(self.young.len());
-        if post_live >= 81_920 {
-            NURSERY_BUDGET_MAX
-        } else if post_live >= 45_056 {
-            NURSERY_BUDGET_MIN * 2
-        } else {
-            NURSERY_BUDGET_MIN
-        }
-    }
-
     pub fn adapt_young_budget(&mut self, survivors: usize, log_len: usize) {
         if self.budget_pinned || log_len == 0 {
             return;
         }
-        let floor = self.nursery_live_floor();
         if !nursery_marginal_enabled() {
             if survivors * 5 > log_len * 2 {
                 self.young_budget = (self.young_budget * 2).min(NURSERY_BUDGET_MAX);
             } else if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(floor);
-            }
-            if self.young_budget < floor {
-                self.young_budget = floor;
+                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
             }
             return;
         }
         let survival = (survivors * 1000 / log_len) as u32;
         if survivors * 5 > log_len * 2 {
             if self.grew_from_survival != 0 && survival * 5 > self.grew_from_survival * 4 {
-                self.young_budget = (self.young_budget / 2).max(floor);
+                self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
                 self.grew_from_survival = 0;
                 self.grow_hold = NURSERY_GROW_HOLD;
                 return;
@@ -20214,9 +20185,6 @@ impl Heap {
             if self.grow_hold > 0 {
                 self.grow_hold -= 1;
                 self.grew_from_survival = 0;
-                if self.young_budget < floor {
-                    self.young_budget = floor;
-                }
                 return;
             }
             if self.young_budget < NURSERY_BUDGET_MAX {
@@ -20228,11 +20196,8 @@ impl Heap {
         } else {
             self.grew_from_survival = 0;
             if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(floor);
+                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
             }
-        }
-        if self.young_budget < floor {
-            self.young_budget = floor;
         }
     }
 
