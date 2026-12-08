@@ -1744,6 +1744,7 @@ impl<'p> Vm<'p> {
                 ri,
                 SMALL_CONCAT_FLAT_UNITS,
                 MAX_STRING_UNITS,
+                false,
             ) {
                 return Ok(Value::heap(idx));
             }

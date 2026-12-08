@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn helper_closure_matches_interpreter_capture_semantics() {
         let mut vm = vm(
-            "function outer(v) { let c = v; return function inner() { return c; }; } var keep = outer(7);",
+            "function outer(v) { let c = v; return function inner() { c = c + 1; return c; }; } var keep = outer(7);",
         );
         let (fid, ip) = find_site(&vm, |i| matches!(i, Instr::MakeClosure { .. }));
         let Instr::MakeClosure { func_id: child, .. } = vm.func(fid as usize).code[ip] else {

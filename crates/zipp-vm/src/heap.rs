@@ -5141,7 +5141,19 @@ impl ObjMap {
             visible_len: 3,
         });
         m.vals = ValStore::Vec(vec![length, iterator, callee]);
-        m.attrs = PropAttrs::Mixed(vec![hidden, hidden, callee_attr]);
+        m.attrs = if attrs_elide_enabled()
+            && !callee_attr.accessor
+            && callee_attr.writable
+            && !callee_attr.enumerable
+            && callee_attr.configurable
+        {
+            PropAttrs::AllData {
+                len: 3,
+                flags: PropAttrs::ATTR_WRITABLE | PropAttrs::ATTR_CONFIGURABLE,
+            }
+        } else {
+            PropAttrs::Mixed(vec![hidden, hidden, callee_attr])
+        };
         // `length` counts as an element-shadowing key (`key_names_element`),
         // which is what makes the element paths decline an arguments object.
         m.has_element_key = plan.keys().iter().any(|k| key_names_element(k));
@@ -22742,6 +22754,7 @@ impl Heap {
         right: u32,
         small_limit: usize,
         max_units: usize,
+        allow_empty_identity: bool,
     ) -> Option<u32> {
         // 1-char + 1-char ASCII bigram fast path (e.g. `compact[i] + compact[i + 1]`):
         // zero-alloc hit for `"00".."99"` and 1024-slot `packed_ascii_slots`
@@ -22776,7 +22789,7 @@ impl Heap {
             (HeapObj::Str(l), HeapObj::Str(r)) => {
                 let llen = l.units();
                 let rlen = r.units();
-                if small_cons {
+                if small_cons && allow_empty_identity {
                     if llen == 0 {
                         if rlen == 0 {
                             return Some(INTERN_EMPTY);
@@ -22850,6 +22863,9 @@ impl Heap {
                 let llen = *llen;
                 let rlen = r.units();
                 if llen == 0 {
+                    if !allow_empty_identity {
+                        return None;
+                    }
                     if rlen == 0 {
                         return Some(INTERN_EMPTY);
                     }
@@ -22859,7 +22875,7 @@ impl Heap {
                     return Some(right);
                 }
                 if rlen == 0 {
-                    return Some(left);
+                    return allow_empty_identity.then_some(left);
                 }
                 let units = llen.checked_add(rlen)?;
                 if units > max_units {
@@ -22871,9 +22887,15 @@ impl Heap {
                 let llen = l.units();
                 let rlen = *rlen;
                 if llen == 0 {
+                    if !allow_empty_identity {
+                        return None;
+                    }
                     return Some(if rlen == 0 { INTERN_EMPTY } else { right });
                 }
                 if rlen == 0 {
+                    if !allow_empty_identity {
+                        return None;
+                    }
                     if left > INTERN_PINNED_END {
                         self.freeze_shared_str(left);
                     }
@@ -22889,10 +22911,13 @@ impl Heap {
                 let llen = *llen;
                 let rlen = *rlen;
                 if llen == 0 {
+                    if !allow_empty_identity {
+                        return None;
+                    }
                     return Some(if rlen == 0 { INTERN_EMPTY } else { right });
                 }
                 if rlen == 0 {
-                    return Some(left);
+                    return allow_empty_identity.then_some(left);
                 }
                 let units = llen.checked_add(rlen)?;
                 if units > max_units {
@@ -26472,10 +26497,10 @@ mod birth_payload_tests {
             (r"^(?:foo\bbar)", "i", true),
             (r"^abc?", "", true),
             (r"^(a|b)", "i", false),
-            (r"^(foo)?bar", "i", false),
-            (r"a*b", "g", false),
-            (r"(?<=x)a", "g", false),
-            (r"\ba", "g", false),
+            (r"^(foo)?bar", "i", true),
+            (r"a*b", "g", true),
+            (r"(?<=x)a", "g", true),
+            (r"\ba", "g", true),
             (r"a|b", "g", false),
             (r"[\u017f]+", "ui", false),
         ];

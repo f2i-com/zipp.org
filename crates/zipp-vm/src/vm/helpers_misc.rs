@@ -11050,6 +11050,7 @@ pub(crate) extern "win64" fn jit_d3_str_concat(
         ri,
         crate::vm::SMALL_CONCAT_FLAT_UNITS,
         crate::vm::MAX_STRING_UNITS,
+        true,
     ) {
         return Value::heap(idx).bits();
     }
@@ -11092,6 +11093,7 @@ pub(crate) extern "win64" fn jit_concat(
             b.heap_index(),
             crate::vm::SMALL_CONCAT_FLAT_UNITS,
             crate::vm::MAX_STRING_UNITS,
+            true,
         ) {
             return Value::heap(idx).bits();
         }
@@ -11484,6 +11486,21 @@ pub(crate) extern "win64" fn jit_concat_chain_fast(
         return a_bits;
     }
     chainstats::fallback();
+    // Keep frozen-flat `a + b` chains within `SMALL_CONCAT_FLAT_UNITS` flat
+    // (instead of `SMALL_CONS_CONCAT` producing a `Cons` on 1-codepoint
+    // suffixes such as `":"`), so downstream links and B253 `suffix_fast`
+    // append in place without re-materializing a rope.
+    if crate::vm::concat_chain_small_flat_enabled() && a.is_heap() && b.is_heap() {
+        let (li, ri) = (a.heap_index(), b.heap_index());
+        if let (HeapObj::Str(ls), HeapObj::Str(rs)) = (vm.heap.get(li), vm.heap.get(ri)) {
+            let (llen, rlen) = (ls.units(), rs.units());
+            let total = llen + rlen;
+            if llen > 0 && rlen > 0 && total <= crate::vm::SMALL_CONCAT_FLAT_UNITS {
+                let idx = vm.heap.alloc_concat_flat(li, ri, total);
+                return Value::heap(idx).bits();
+            }
+        }
+    }
     // The full pairwise `+` — exactly what `add_values_chain` reduces to when
     // its builder check fails. A throw is materialized into `pending_throw`,
     // never redone — see `jit_concat_chain`.

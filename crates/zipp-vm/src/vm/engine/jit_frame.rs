@@ -342,6 +342,7 @@ impl<'p> Vm<'p> {
                                 if self.func(fid as usize).lexical_this {
                                     return SELF_CALL_DEOPT;
                                 }
+                                self.maybe_refresh_getter_route_epoch(fid);
                                 let compile_getter = crate::vm::d3_getter_warm_enabled()
                                     && self.jit.tick_getter_tier_up(fid);
                                 if !compile_getter {
@@ -416,6 +417,7 @@ impl<'p> Vm<'p> {
                     if self.func(fid as usize).lexical_this {
                         return SELF_CALL_DEOPT;
                     }
+                    self.maybe_refresh_getter_route_epoch(fid);
                     let compile_getter = crate::vm::d3_getter_warm_enabled()
                         && self.jit.tick_getter_tier_up(fid);
                     if !compile_getter {
@@ -681,12 +683,25 @@ impl<'p> Vm<'p> {
             if let Some(bits) = self.try_method_inline(fid, recv, base, 0, 0) {
                 return bits;
             }
+            self.maybe_refresh_getter_route_epoch(fid);
             // A leaf getter (straight-line arithmetic over own data reads)
             // runs frameless, as the slow path's accessor arm runs it.
             if let Some(v) = self.leaf_getter(fid, closure, recv) {
                 return v.bits();
             }
             self.jit_accessor_call(fid, closure, recv, base, 0, 0, ip, live)
+        }
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn maybe_refresh_getter_route_epoch(&mut self, fid: u32) {
+        if self.global_route_epoch != 0
+            && self.jit.get(fid).is_some()
+            && !self.jit.cross_route_ok(fid, self.global_route_epoch)
+            && self.jit_globals_still_routable(fid)
+        {
+            self.jit.refresh_cross_route_epoch(fid, self.global_route_epoch);
         }
     }
 
