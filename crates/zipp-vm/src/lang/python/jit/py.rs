@@ -1712,6 +1712,8 @@ impl Jit {
                         cells: Vec::new(),
                         is_boxref: false,
                         has_stream: false,
+                        direct_ok: Box::new(1),
+                        _ta_pin_caches: Box::new([]),
                     },
                 );
                 self.note_reg_region_installed(func_id, true);
