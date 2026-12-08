@@ -36,7 +36,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.0.47"
+version = "0.0.48"
 edition = "2021"
 license = "Apache-2.0"
 
