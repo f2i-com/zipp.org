@@ -1181,6 +1181,28 @@ impl<'p> Vm<'p> {
                         )
                     };
                     let later = matches!((dup, parked), (Some(d), Some(p)) if p < d);
+                    let list_pos = |l: &[(String, Value)]| {
+                        (
+                            l.iter().position(|(n, _)| *n == kstr),
+                            l.iter().position(|(n, _)| *n == ph),
+                        )
+                    };
+                    let (dup_l, parked_l) = match kind {
+                        0 => list_pos(&c.methods),
+                        1 => list_pos(&c.getters),
+                        2 => list_pos(&c.setters),
+                        4 => list_pos(&c.static_getters),
+                        5 => list_pos(&c.static_setters),
+                        _ => (None, None),
+                    };
+                    // A computed auto-accessor's setter shares its getter's
+                    // entry in `proto_order`/`static_order` (`parked` is None),
+                    // and a getter/setter pair split around a computed accessor
+                    // (`get x(){} accessor [k]=2; set x(v){}`) keeps its first
+                    // half's slot in `ord`: check the kind's own parked order
+                    // too, and if the auto-accessor's getter left a later named
+                    // method in place (`has_data`), keep that method.
+                    let later_same = matches!((dup_l, parked_l), (Some(d), Some(p)) if p < d);
                     let has = |l: &[(String, Value)]| l.iter().any(|(n, _)| *n == kstr);
                     let (has_data, has_get, has_set) = if is_static {
                         (
@@ -1199,12 +1221,14 @@ impl<'p> Vm<'p> {
                     // winner whatever came after it made
                     // `class C { [k](){} get [k](){ return 2 } }` answer a
                     // function for `new C()[k]`.
-                    let install = !later
-                        || match role {
-                            0 => false,
-                            1 => !has_data && !has_get,
-                            _ => !has_data && !has_set,
-                        };
+                    let install = !later_same
+                        && !(parked.is_none() && has_data)
+                        && (!later
+                            || match role {
+                                0 => false,
+                                1 => !has_data && !has_get,
+                                _ => !has_data && !has_set,
+                            });
                     if install {
                         // The other kind of property of this key goes: a
                         // method and an accessor cannot both be it.
@@ -1245,8 +1269,6 @@ impl<'p> Vm<'p> {
                             5 => &mut c.static_setters,
                             _ => &mut c.methods,
                         };
-                        let dup_l = list.iter().position(|(n, _)| *n == kstr);
-                        let parked_l = list.iter().position(|(n, _)| *n == ph);
                         match (install, dup_l, parked_l) {
                             // An earlier element of this kind holds the key:
                             // it keeps its place and takes this value.

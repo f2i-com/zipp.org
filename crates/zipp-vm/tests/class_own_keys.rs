@@ -177,3 +177,119 @@ fn computed_members_keep_their_place_in_a_small_program() {
     same(&as_script(SMALL), SMALL_EXPECTED, "script");
     same(&as_module(SMALL, "small"), SMALL_EXPECTED, "module");
 }
+
+const AUTO_ACCESSOR_OVERRIDES: &str = r#"
+let k = "x";
+
+// Instance: later named getter & setter override computed auto-accessor.
+class IA {
+  #x = 1;
+  accessor [k] = 2;
+  get x() { return this.#x; }
+  set x(v) { this.#x = v; }
+  val() { return this.#x; }
+}
+const ia = new IA();
+ia.x = 3;
+console.log("IA", ia.x, ia.val());
+
+// Instance: computed auto-accessor between named getter and named setter.
+class IB {
+  #x = 1;
+  get x() { return this.#x; }
+  accessor [k] = 2;
+  set x(v) { this.#x = v; }
+  val() { return this.#x; }
+}
+const ib = new IB();
+ib.x = 3;
+console.log("IB", ib.x, ib.val());
+
+// Instance: later computed auto-accessor overrides both named getter & setter.
+class IC {
+  #x = 1;
+  get x() { return this.#x; }
+  set x(v) { this.#x = v; }
+  accessor [k] = 2;
+  val() { return this.#x; }
+}
+const ic = new IC();
+ic.x = 3;
+console.log("IC", ic.x, ic.val());
+
+// Instance: later named method beats BOTH halves of computed auto-accessor,
+// and later computed auto-accessor replaces an earlier named method.
+class IM1 {
+  accessor [k] = 2;
+  x() { return 9; }
+}
+class IM2 {
+  x() { return 9; }
+  accessor [k] = 2;
+}
+const im1 = new IM1();
+const im2 = new IM2();
+im2.x = 7;
+console.log("IM", typeof im1.x, im1.x(), typeof Object.getOwnPropertyDescriptor(IM1.prototype, "x").set, im2.x);
+
+// Static equivalents.
+class SA {
+  static #x = 1;
+  static accessor [k] = 2;
+  static get x() { return this.#x; }
+  static set x(v) { this.#x = v; }
+  static val() { return this.#x; }
+}
+SA.x = 3;
+class SB {
+  static #x = 1;
+  static get x() { return this.#x; }
+  static accessor [k] = 2;
+  static set x(v) { this.#x = v; }
+  static val() { return this.#x; }
+}
+SB.x = 3;
+class SM1 {
+  static accessor [k] = 2;
+  static x() { return 11; }
+}
+class SM2 {
+  static x() { return 11; }
+  static accessor [k] = 2;
+}
+SM2.x = 8;
+console.log("S", SA.x, SA.val(), SB.x, SB.val(), typeof SM1.x, SM1.x(), SM2.x);
+
+// Split named pair around a regular computed setter, plus redeclared computed auto-accessor.
+class Split {
+  #x = 1;
+  get x() { return this.#x; }
+  set [k](v) { this.#x = v + 100; }
+  set x(v) { this.#x = v; }
+}
+const sp = new Split();
+sp.x = 5;
+class Redecl {
+  accessor [k] = 1;
+  accessor [k] = 4;
+}
+const rd = new Redecl();
+const rd0 = rd.x;
+rd.x = 6;
+console.log("SR", sp.x, rd0, rd.x);
+"#;
+
+const AUTO_ACCESSOR_EXPECTED: &[&str] = &[
+    "IA 3 3",
+    "IB 2 3",
+    "IC 3 1",
+    "IM function 9 undefined 7",
+    "S 3 3 2 3 function 11 8",
+    "SR 5 4 6",
+];
+
+#[test]
+fn computed_auto_accessor_overrides_keep_source_order() {
+    same(&as_script(AUTO_ACCESSOR_OVERRIDES), AUTO_ACCESSOR_EXPECTED, "script");
+    same(&as_module(AUTO_ACCESSOR_OVERRIDES, "auto_acc"), AUTO_ACCESSOR_EXPECTED, "module");
+}
