@@ -2497,7 +2497,7 @@ impl<'p> Vm<'p> {
         if let HeapObj::ArrayBuffer { data, .. } = self.heap.get(obj.heap_index()) {
             let len = data.len();
             let ai = obj.heap_index();
-            let max = self.ab_max.get(&ai).copied();
+            let max = self.ab_max.get(&ai).map(|&m| m as usize);
             // A SharedArrayBuffer: `growable` (not `resizable`), never `detached`,
             // methods/@@toStringTag from %SharedArrayBuffer.prototype%.
             let shared = self.shared_buffers.contains(&ai);

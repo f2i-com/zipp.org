@@ -1649,9 +1649,7 @@ impl<'p> Vm<'p> {
                 // initializer itself may have sealed the instance (`#g =
                 // (Object.preventExtensions(this), v)`).
                 if o.is_heap() && !self.target_is_extensible(o) {
-                    return Err(Thrown(
-                        "TypeError: cannot define private elements on a non-extensible object".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: cannot define private elements on a non-extensible object"));
                 }
                 self.private_field_set_id(o, b2, pid, v, true);
                 #[cfg(not(feature = "safe-sandbox"))]
@@ -1690,9 +1688,7 @@ impl<'p> Vm<'p> {
                     // PrivateFieldAdd on the class object: the initializer
                     // may have sealed it (preventExtensions(C) before the add).
                     if !self.private_field_has(o, own, key) && !self.target_is_extensible(o) {
-                        return Err(Thrown(
-                            "TypeError: cannot define private elements on a non-extensible object".into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: cannot define private elements on a non-extensible object"));
                     }
                     self.private_field_set(o, own, key, v, true);
                     return Ok(true);
@@ -3248,7 +3244,7 @@ impl<'p> Vm<'p> {
                 return Ok(BigVal::Small(0));
             }
             return parse_bigint_str(t)
-                .ok_or_else(|| Thrown(format!("SyntaxError: Cannot convert {t} to a BigInt")));
+                .ok_or_else(|| Thrown::join3("SyntaxError: Cannot convert ", t, " to a BigInt"));
         }
         // ToBigInt step 1: an object is first taken through ToPrimitive(number)
         // (honouring Symbol.toPrimitive / valueOf / toString), then re-dispatched.

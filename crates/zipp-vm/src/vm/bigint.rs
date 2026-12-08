@@ -526,7 +526,7 @@ impl<'p> Vm<'p> {
         match (ab, bb) {
             (Some(a), Some(b)) => self.bigint_op(op, a, b),
             (None, None) => self.number_binop(op, pa, pb),
-            _ => Err(Thrown(BIGINT_MIX_ERR.into())),
+            _ => Err(Thrown::from_static(BIGINT_MIX_ERR)),
         }
     }
 

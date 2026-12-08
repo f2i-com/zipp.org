@@ -636,6 +636,7 @@ fn dur_time_only_ns(f: &[f64; 10]) -> i128 {
 /// AddZonedDateTime: the y/mo/w/d part moves on the wall clock and is re-zoned
 /// with "compatible" disambiguation; the h..ns part is then exact elapsed time.
 /// "+1 day" across a spring-forward is 23 real hours; "+24 hours" is 24.
+#[inline(never)]
 pub(crate) fn add_zoned(cal: Cal, tz: &str, ns: i128, f: &[f64; 10]) -> Result<i128, Thrown> {
     let oor =
         || Thrown::from_static("RangeError: Temporal result is outside the representable range");
@@ -1030,6 +1031,7 @@ fn zoned_duration_record(
 }
 
 /// DifferenceZonedDateTimeWithRounding, as a Duration record.
+#[inline(never)]
 pub(crate) fn diff_zoned_rounded(
     cal: Cal,
     tz: &str,
@@ -1063,6 +1065,7 @@ pub(crate) fn diff_zoned_rounded(
 /// in `unit`. For a calendar unit or "day" the fraction is measured between the
 /// two zoned brackets, which is how 25 hours across a fall-back comes out as
 /// exactly 1 day and 12 hours as 12/25 of one.
+#[inline(never)]
 pub(crate) fn diff_zoned_total(
     cal: Cal,
     tz: &str,
@@ -1127,6 +1130,7 @@ fn dt_epoch_ns(dt: [i64; 9]) -> i128 {
 /// requires a non-zero duration's plain START midnight to be STRICTLY within the
 /// datetime bound: the minimum date -271821-04-19's midnight lands exactly ON the
 /// exclusive ISODateTimeWithinLimits bound and must throw before any arithmetic.
+#[inline(never)]
 fn check_relative_target(
     cal: Cal,
     start: [i64; 9],
@@ -1325,6 +1329,7 @@ fn round_relative_datetime_diff(
 
 /// `Duration.total(unit)` relative to a start date-time: the (possibly fractional)
 /// total of the duration measured in `unit`, computed via the calendar at `start`.
+#[inline(never)]
 fn duration_total_relative(
     cal: Cal,
     f: [i64; 10],

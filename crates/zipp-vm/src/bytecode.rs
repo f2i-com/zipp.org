@@ -109,57 +109,77 @@ pub(crate) fn step_call_sites(f: &FuncProto) -> Box<[u32]> {
     // use, so each loop of a function names `done` through its own index.
     let named = |name: u32, key: &str| f.string_constants.get(name as usize).is_some_and(|s| s == key);
     let code = &f.code;
-    let mut sites: rustc_hash::FxHashMap<Reg, Vec<u32>> = Default::default();
+    // Candidate `(call_ip, dst_reg)` pairs in ascending `call_ip` order.
+    let mut pairs: Vec<(u32, Reg)> = Vec::new();
+    let mut max_reg: usize = 0;
     for (i, pair) in code.windows(2).enumerate() {
         if let (Instr::Call { dst, argc: 0, .. }, Instr::GetProp { obj, name, .. }) = (pair[0], pair[1]) {
             if obj == dst && named(name, "done") {
-                sites.entry(dst).or_default().push(i as u32);
+                pairs.push((i as u32, dst));
+                max_reg = max_reg.max(dst as usize);
             }
         }
     }
-    if sites.is_empty() {
+    if pairs.is_empty() {
         return Box::default();
     }
+    // 0 = not a candidate register, 1 = candidate, 2 = disqualified.
+    let mut state: Vec<u8> = vec![0; (f.reg_count as usize).max(max_reg + 1)];
+    for &(_, dst) in &pairs {
+        state[dst as usize] = 1;
+    }
+    let cells = std::cell::Cell::from_mut(state.as_mut_slice()).as_slice_of_cells();
     let read = |name: u32| named(name, "done") || named(name, "value");
-    let mut bad: rustc_hash::FxHashSet<Reg> = Default::default();
+    let mut pi = 0usize;
     for (i, ins) in code.iter().enumerate() {
+        let iu = i as u32;
+        while pi < pairs.len() && pairs[pi].0 < iu {
+            pi += 1;
+        }
         match *ins {
             Instr::Call { dst, callee, argc: 0, .. }
-                if sites.get(&dst).is_some_and(|v| v.contains(&(i as u32))) =>
+                if pi < pairs.len() && pairs[pi] == (iu, dst) =>
             {
-                if sites.contains_key(&callee) {
-                    bad.insert(callee);
+                if let Some(c) = cells.get(callee as usize) {
+                    if c.get() == 1 {
+                        c.set(2);
+                    }
                 }
                 continue;
             }
-            Instr::GetProp { dst, obj, name } if sites.contains_key(&obj) && read(name) => {
-                if sites.contains_key(&dst) {
-                    bad.insert(dst);
+            Instr::GetProp { dst, obj, name }
+                if cells.get(obj as usize).is_some_and(|c| c.get() != 0) && read(name) =>
+            {
+                if let Some(c) = cells.get(dst as usize) {
+                    if c.get() == 1 {
+                        c.set(2);
+                    }
                 }
                 continue;
             }
-            Instr::LoadUndefined { dst } if sites.contains_key(&dst) => continue,
+            Instr::LoadUndefined { dst }
+                if cells.get(dst as usize).is_some_and(|c| c.get() != 0) =>
+            {
+                continue;
+            }
             _ => {}
         }
         let mut copy = *ins;
-        let named = std::cell::RefCell::new(Vec::new());
         crate::compile::remap::remap_regs(&mut copy, &|r| {
-            named.borrow_mut().push(r);
+            if let Some(c) = cells.get(r as usize) {
+                if c.get() == 1 {
+                    c.set(2);
+                }
+            }
             r
         });
-        for r in named.into_inner() {
-            if sites.contains_key(&r) {
-                bad.insert(r);
-            }
-        }
     }
-    let mut out: Vec<u32> = sites
+    pairs
         .into_iter()
-        .filter(|(r, _)| !bad.contains(r))
-        .flat_map(|(_, ips)| ips)
-        .collect();
-    out.sort_unstable();
-    out.into_boxed_slice()
+        .filter(|&(_, r)| state[r as usize] == 1)
+        .map(|(ip, _)| ip)
+        .collect::<Vec<u32>>()
+        .into_boxed_slice()
 }
 
 /// The tables of the `FuseStrSwitch` positions of `fused`, the copy of

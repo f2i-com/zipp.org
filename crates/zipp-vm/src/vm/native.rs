@@ -262,8 +262,11 @@ pub const ITER_WINDOWS: u16 = 686;
 /// `Iterator.prototype.includes(searchElement[, skippedElements])`.
 pub const ITER_INCLUDES: u16 = 687;
 // The test262 `$262` host object.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const DOLLAR262_DETACH: u16 = 620;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const DOLLAR262_GC: u16 = 621;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const DOLLAR262_CREATE_REALM: u16 = 873;
 pub const MATH_SUM_PRECISE: u16 = 874;
 pub const MATH_F16ROUND: u16 = 875;
@@ -312,19 +315,23 @@ pub const MODULE_DEP_OK: u16 = 897;
 pub const MODULE_DEP_FAIL: u16 = 898;
 /// `$262.agent.monotonicNow()` / `$262.agent.setTimeout(fn, ms)` — the
 /// single-agent slice of the test262 agent API (no worker agents).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const AGENT_MONOTONIC_NOW: u16 = 899;
 pub const AGENT_SET_TIMEOUT: u16 = 900;
 /// `$262.evalScript(src)` — run `src` as a SCRIPT in the current realm
 /// (GlobalDeclarationInstantiation: vars/functions AND top-level lexicals
 /// become persistent realm bindings, unlike indirect eval's discarded
 /// lexical environment).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const DOLLAR262_EVAL_SCRIPT: u16 = 901;
 /// Async-from-Sync unwrap reaction: called with the awaited element value,
 /// `this` = the bound `done` flag; returns the `{value, done}` iter result.
 pub const UNWRAP_ITER_RESULT: u16 = 902;
 /// `$262.agent.getReport()` — pop the oldest worker-agent report string
 /// (null when the queue is empty) — and `$262.agent.sleep(ms)`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const AGENT_GET_REPORT: u16 = 903;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const AGENT_SLEEP: u16 = 904;
 /// `AsyncDisposableStack.disposeAsync` continuations (`this` = the capability
 /// promise heap index as a number): STEP resumes the disposal loop after a
@@ -338,10 +345,15 @@ pub const GLOBAL_PRINT: u16 = 907;
 /// concurrent agent (blocks until running); `broadcast(sab[, id])` blocks
 /// until every agent retrieved the SAB; worker-side `receiveBroadcast(cb)` /
 /// `report(x)` / `leaving()`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const AGENT_START: u16 = 908;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const AGENT_BROADCAST: u16 = 909;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const AGENT_RECEIVE_BROADCAST: u16 = 910;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const AGENT_REPORT: u16 = 911;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const AGENT_LEAVING: u16 = 912;
 /// Async-from-Sync close-on-rejection reaction (bound to `[syncIterator]`;
 /// called with the rejection reason): IteratorClose(syncIterator,

@@ -3770,9 +3770,7 @@ pub(crate) extern "win64" fn jit_load_class_value_ic(
                 },
                 _ => v.bits(),
             },
-            None => vm.jit_thrown_to_sentinel(Thrown(
-                "ReferenceError: class binding accessed before initialization".into(),
-            )),
+            None => vm.jit_thrown_to_sentinel(Thrown::from_static("ReferenceError: class binding accessed before initialization")),
         }
     })
 }

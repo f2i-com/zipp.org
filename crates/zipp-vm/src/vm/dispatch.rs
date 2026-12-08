@@ -1021,9 +1021,7 @@ impl<'p> Vm<'p> {
                         let r = if va.is_number() {
                             va
                         } else if self.is_bigint_prim(va) {
-                            return Err(Thrown(
-                                "TypeError: Cannot convert a BigInt value to a number".into(),
-                            ));
+                            return Err(Thrown::from_static("TypeError: Cannot convert a BigInt value to a number"));
                         } else {
                             Value::num(self.to_number_strict(va)?)
                         };
@@ -1376,7 +1374,7 @@ impl<'p> Vm<'p> {
                                 } else {
                                     // Binary `x ± <int literal>` fast path: mixing a
                                     // BigInt with a Number is the spec's TypeError.
-                                    return Err(Thrown(crate::vm::bigint::BIGINT_MIX_ERR.into()));
+                                    return Err(Thrown::from_static(crate::vm::bigint::BIGINT_MIX_ERR));
                                 }
                             } else {
                                 Value::num(self.to_number(p)? + imm as f64)
@@ -2301,10 +2299,7 @@ impl<'p> Vm<'p> {
                         let cell_idx = cell_v.heap_index();
                         let v = self.heap.cell_get(cell_idx);
                         if v.is_uninitialized() {
-                            return Err(Thrown(
-                                "ReferenceError: cannot access a lexical binding before initialization"
-                                    .to_string(),
-                            ));
+                            return Err(Thrown::from_static("ReferenceError: cannot access a lexical binding before initialization"));
                         }
                         self.set(base, dst, v);
                         ip += 1;
@@ -2335,10 +2330,7 @@ impl<'p> Vm<'p> {
                         }
                         let cell_idx = cell_v.heap_index();
                         if self.heap.cell_get(cell_idx).is_uninitialized() {
-                            return Err(Thrown(
-                                "ReferenceError: cannot access a lexical binding before initialization"
-                                    .to_string(),
-                            ));
+                            return Err(Thrown::from_static("ReferenceError: cannot access a lexical binding before initialization"));
                         }
                         let v = self.get(base, src);
                         self.heap.cell_set(cell_idx, v);
@@ -2347,10 +2339,7 @@ impl<'p> Vm<'p> {
                     Instr::UpvalGet { dst, idx } => {
                         let Some(v) = self.closure_upval_get_cached(&mut upv, cur_closure, idx)
                         else {
-                            return Err(Thrown(
-                                "ReferenceError: cannot access a lexical binding before initialization"
-                                    .to_string(),
-                            ));
+                            return Err(Thrown::from_static("ReferenceError: cannot access a lexical binding before initialization"));
                         };
                         self.set(base, dst, v);
                         ip += 1;
@@ -2359,10 +2348,7 @@ impl<'p> Vm<'p> {
                     Instr::FuseUpvalGetMove { dst, idx, mdst, msrc } => {
                         let Some(v) = self.closure_upval_get_cached(&mut upv, cur_closure, idx)
                         else {
-                            return Err(Thrown(
-                                "ReferenceError: cannot access a lexical binding before initialization"
-                                    .to_string(),
-                            ));
+                            return Err(Thrown::from_static("ReferenceError: cannot access a lexical binding before initialization"));
                         };
                         self.set(base, dst, v);
                         let m = self.get(base, msrc);
@@ -2383,18 +2369,14 @@ impl<'p> Vm<'p> {
                         // immutable binding) throws in sloppy code too, so this
                         // precedes the strict-only fn-name check.
                         if !self.const_cells.is_empty() && self.const_cells.contains(&cell) {
-                            return Err(Thrown(
-                                "TypeError: Assignment to constant variable.".into(),
-                            ));
+                            return Err(Thrown::from_static("TypeError: Assignment to constant variable."));
                         }
                         // A named function expression's own-name binding is
                         // immutable: strict writer → TypeError, sloppy → no-op.
                         if !self.fn_name_cells.is_empty() && self.fn_name_cells.contains(&cell) {
                             let f = self.frames.last().unwrap().func;
                             if self.func(f as usize).is_strict {
-                                return Err(Thrown(
-                                    "TypeError: Assignment to constant variable.".into(),
-                                ));
+                                return Err(Thrown::from_static("TypeError: Assignment to constant variable."));
                             }
                             ip += 1;
                             continue;
@@ -2404,10 +2386,7 @@ impl<'p> Vm<'p> {
                         // an assignment through the closure throws — only the
                         // declaring function's own CellSet initializes it.
                         if self.heap.cell_get(cell).is_uninitialized() {
-                            return Err(Thrown(
-                                "ReferenceError: cannot access a lexical binding before initialization"
-                                    .to_string(),
-                            ));
+                            return Err(Thrown::from_static("ReferenceError: cannot access a lexical binding before initialization"));
                         }
                         let v = self.get(base, src);
                         self.heap.upval_cell_set(cell, v);
@@ -2451,9 +2430,7 @@ impl<'p> Vm<'p> {
                                 Thrown::from_static("InternalError: invalid static key plan")
                             })?;
                         if !plan.runtime_valid() || plan.len() > 256 {
-                            return Err(Thrown(
-                                "InternalError: invalid static key plan".to_string(),
-                            ));
+                            return Err(Thrown::from_static("InternalError: invalid static key plan"));
                         }
                         let v = Value::heap(self.heap.alloc_planned_object(plan));
                         self.realm_born(v.heap_index(), self.obj_proto);
@@ -2485,9 +2462,7 @@ impl<'p> Vm<'p> {
                                 .checked_add(count as usize)
                                 .is_none_or(|end| end > u16::MAX as usize)
                         {
-                            return Err(Thrown(
-                                "InternalError: invalid static key plan".to_string(),
-                            ));
+                            return Err(Thrown::from_static("InternalError: invalid static key plan"));
                         }
                         let shape = self.finalize_shape(func_id, plan_idx, plan);
                         // B187: values staged in a stack buffer (count <= 16 by
@@ -2690,9 +2665,7 @@ impl<'p> Vm<'p> {
                             if p.is_heap()
                                 && matches!(self.heap.get(p.heap_index()), HeapObj::Symbol { .. })
                             {
-                                return Err(Thrown(
-                                    "TypeError: Cannot convert a Symbol value to a string".into(),
-                                ));
+                                return Err(Thrown::from_static("TypeError: Cannot convert a Symbol value to a string"));
                             }
                             p
                         };
@@ -3846,9 +3819,7 @@ impl<'p> Vm<'p> {
         self.tail_reuse_streak += 1;
         if self.tail_reuse_streak > MAX_TAIL_REUSE_STREAK {
             self.tail_reuse_streak = 0;
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         let (callee_regs, callee_params, rest_reg, arguments_reg, p_strict, p_lex, simple) = {
             let p = self.func(fid as usize);
@@ -3882,9 +3853,7 @@ impl<'p> Vm<'p> {
         };
         self.regs.truncate(base);
         if self.regs_would_overflow(base + callee_regs) {
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         self.regs.resize(base + callee_regs, Value::UNDEFINED);
         self.regs[base] = this_val;
@@ -5109,10 +5078,7 @@ impl<'p> Vm<'p> {
                 // Type(O) must be Object — checked BEFORE
                 // ToPropertyKey(P), whose toString may run.
                 if !self.is_object_value(a0) {
-                    return Err(Thrown(
-                        "TypeError: Object.defineProperty called on non-object"
-                            .into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Object.defineProperty called on non-object"));
                 }
                 let k_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 let desc = args.get(2).copied().unwrap_or(Value::UNDEFINED);
@@ -5144,10 +5110,7 @@ impl<'p> Vm<'p> {
             }
             S::ObjectDefineProperties => {
                 if !self.is_object_value(a0) {
-                    return Err(Thrown(
-                        "TypeError: Object.defineProperties called on non-object"
-                            .into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Object.defineProperties called on non-object"));
                 }
                 let props = args.get(1).copied().unwrap_or(Value::UNDEFINED);
                 self.object_define_properties(a0, props)?;
@@ -5181,10 +5144,7 @@ impl<'p> Vm<'p> {
             }
             S::ObjectCreate => {
                 if a0 != Value::NULL && !self.is_object_value(a0) {
-                    return Err(Thrown(
-                        "TypeError: Object prototype may only be an Object or null"
-                            .into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Object prototype may only be an Object or null"));
                 }
                 let o = Value::heap(
                     self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new()))),
@@ -5392,7 +5352,7 @@ impl<'p> Vm<'p> {
                     crate::vm::bigint::BigVal::Small(imm as i128),
                 )
             } else {
-                Err(Thrown(crate::vm::bigint::BIGINT_MIX_ERR.into()))
+                Err(Thrown::from_static(crate::vm::bigint::BIGINT_MIX_ERR))
             }
         } else {
             Ok(Value::num(self.to_number(p)? + imm as f64))
@@ -5853,15 +5813,11 @@ impl<'p> Vm<'p> {
                         );
                     }
                     _ => {
-                        return Err(Thrown(
-                            "TypeError: spread value is not iterable".into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: spread value is not iterable"));
                     }
                 }
             } else {
-                return Err(Thrown(
-                    "TypeError: spread value is not iterable".into(),
-                ));
+                return Err(Thrown::from_static("TypeError: spread value is not iterable"));
             }
             if let Some(src_idx) = array_src {
                 let elems = self.spread_array_elements(src_idx)?;
@@ -6483,9 +6439,7 @@ impl<'p> Vm<'p> {
             if let Some(last) = self.frames.last_mut() {
                 last.ip = caller_ip_next.saturating_sub(1);
             }
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         #[cfg(feature = "python")]
         if super::prof_py::on() {
@@ -6632,9 +6586,7 @@ impl<'p> Vm<'p> {
         callee_val: Value,
     ) -> Result<(), Thrown> {
         if self.frames.len() >= MAX_FRAMES {
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         let (callee_regs, callee_params, is_strict, lexical_this, rest_reg, arguments_reg, simple) = {
             let proto = self.func(func_id as usize);
@@ -6661,9 +6613,7 @@ impl<'p> Vm<'p> {
         };
         let new_base = self.regs.len();
         if self.regs_would_overflow(new_base + callee_regs) {
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         self.regs.resize(new_base + callee_regs, Value::UNDEFINED);
         self.regs[new_base] = this_val;

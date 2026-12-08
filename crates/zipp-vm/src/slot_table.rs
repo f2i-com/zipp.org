@@ -138,22 +138,129 @@ impl<V, const FLAT: bool> Default for SlotTable<V, FLAT> {
     }
 }
 
+#[inline(never)]
+fn resident_bytes_index(
+    pages: &[Option<Page>],
+    free_pages: &[Box<[u32; PAGE_LEN]>],
+    keys_cap: usize,
+    flat_cap: usize,
+    fresh_cap: usize,
+    bloom_cap: usize,
+) -> usize {
+    let page_bytes = pages
+        .iter()
+        .filter_map(Option::as_ref)
+        .fold(0usize, |n, page| {
+            n.saturating_add(page.pos.len().saturating_mul(std::mem::size_of::<u32>()))
+        })
+        .saturating_add(free_pages.iter().fold(0usize, |n, p| {
+            n.saturating_add(p.len().saturating_mul(std::mem::size_of::<u32>()))
+        }));
+    keys_cap
+        .saturating_add(flat_cap)
+        .saturating_add(fresh_cap)
+        .saturating_mul(std::mem::size_of::<u32>())
+        .saturating_add(bloom_cap.saturating_mul(std::mem::size_of::<u64>()))
+        .saturating_add(page_bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn flat_grow_inner(flat: &mut Vec<u32>, bloom: &mut Vec<u64>, at: usize) {
+    flat.resize(at + 1, EMPTY);
+    let want_bloom = (flat.len() + 1023) >> 10;
+    if want_bloom > bloom.len() {
+        bloom.resize(want_bloom, 0);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn set_pos_alloc_page_inner(
+    pages: &mut Vec<Option<Page>>,
+    free_pages: &mut Vec<Box<[u32; PAGE_LEN]>>,
+    pi: usize,
+    k: u32,
+    p: u32,
+) {
+    if pi >= pages.len() {
+        pages.resize_with(pi + 1, || None);
+    }
+    let page = pages[pi].get_or_insert_with(|| Page {
+        pos: free_pages.pop().unwrap_or_else(|| {
+            vec![EMPTY; PAGE_LEN]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("page slice length matches PAGE_LEN")
+        }),
+        used: 0,
+        bloom: 0,
+    });
+    let cell = &mut page.pos[(k & PAGE_MASK) as usize];
+    if *cell == EMPTY {
+        page.used += 1;
+    }
+    *cell = p;
+    page.bloom |= 1u64 << ((k >> 4) & 63);
+}
+
+#[inline(never)]
+fn clear_pos_paged(
+    pages: &mut [Option<Page>],
+    free_pages: &mut Vec<Box<[u32; PAGE_LEN]>>,
+    k: u32,
+) {
+    let pi = (k >> PAGE_BITS) as usize;
+    let Some(slot) = pages.get_mut(pi) else {
+        return;
+    };
+    let Some(page) = slot.as_mut() else { return };
+    let cell = &mut page.pos[(k & PAGE_MASK) as usize];
+    if *cell != EMPTY {
+        *cell = EMPTY;
+        page.used -= 1;
+        if page.used == 0 {
+            if let Some(old) = slot.take() {
+                if free_pages.len() < MAX_FREE_PAGES {
+                    free_pages.push(old.pos);
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn overflow_fresh_keys(fresh_keys: &mut Vec<u32>, fresh_overflow: &mut bool) {
+    *fresh_overflow = true;
+    fresh_keys.clear();
+}
+
+#[inline(never)]
+fn rebuild_bloom_flat(bloom: &mut [u64], keys: &[u32]) {
+    bloom.fill(0);
+    for &k in keys {
+        bloom[(k >> 10) as usize] |= 1u64 << ((k >> 4) & 63);
+    }
+}
+
+#[inline(never)]
+fn rebuild_bloom_paged(pages: &mut [Option<Page>], keys: &[u32]) {
+    for page in pages.iter_mut().flatten() {
+        page.bloom = 0;
+    }
+    for &k in keys {
+        if let Some(Some(page)) = pages.get_mut((k >> PAGE_BITS) as usize) {
+            page.bloom |= 1u64 << ((k >> 4) & 63);
+        }
+    }
+}
+
 impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     /// Reserved bytes owned directly by the table (including allocated index
     /// pages, but excluding allocations owned inside each `V`).
     pub(crate) fn resident_bytes(&self) -> usize {
-        let pages = self
-            .pages
-            .iter()
-            .filter_map(Option::as_ref)
-            .fold(0usize, |n, page| {
-                n.saturating_add(page.pos.len().saturating_mul(std::mem::size_of::<u32>()))
-            })
-            .saturating_add(
-                self.free_pages.iter().fold(0usize, |n, p| {
-                    n.saturating_add(p.len().saturating_mul(std::mem::size_of::<u32>()))
-                }),
-            );
         self.pages
             .capacity()
             .saturating_mul(std::mem::size_of::<Option<Page>>())
@@ -162,19 +269,14 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<V>()),
             )
-            .saturating_add(
-                self.keys
-                    .capacity()
-                    .saturating_add(self.flat.capacity())
-                    .saturating_add(self.fresh_keys.capacity())
-                    .saturating_mul(std::mem::size_of::<u32>()),
-            )
-            .saturating_add(
-                self.bloom
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<u64>()),
-            )
-            .saturating_add(pages)
+            .saturating_add(resident_bytes_index(
+                &self.pages,
+                &self.free_pages,
+                self.keys.capacity(),
+                self.flat.capacity(),
+                self.fresh_keys.capacity(),
+                self.bloom.capacity(),
+            ))
     }
 
     /// [`Self::resident_bytes`] of a flat table without the walk: a flat
@@ -220,14 +322,9 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     /// Point `k` at dense position `p`, allocating the page if needed. `k` must
     /// not already have an entry — callers either just pushed it or are fixing up
     /// the entry that `swap_remove` moved (whose page slot is already counted).
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn flat_grow(&mut self, at: usize) {
-        self.flat.resize(at + 1, EMPTY);
-        let want_bloom = (self.flat.len() + 1023) >> 10;
-        if want_bloom > self.bloom.len() {
-            self.bloom.resize(want_bloom, 0);
-        }
+        flat_grow_inner(&mut self.flat, &mut self.bloom, at);
     }
 
     #[inline]
@@ -280,32 +377,12 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         self.set_pos_alloc_page(pi, k, p);
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn set_pos_alloc_page(&mut self, pi: usize, k: u32, p: u32) {
-        if pi >= self.pages.len() {
-            self.pages.resize_with(pi + 1, || None);
-        }
-        let free = &mut self.free_pages;
-        let page = self.pages[pi].get_or_insert_with(|| Page {
-            pos: free.pop().unwrap_or_else(|| {
-                vec![EMPTY; PAGE_LEN]
-                    .into_boxed_slice()
-                    .try_into()
-                    .ok()
-                    .expect("page slice length matches PAGE_LEN")
-            }),
-            used: 0,
-            bloom: 0,
-        });
-        let cell = &mut page.pos[(k & PAGE_MASK) as usize];
-        if *cell == EMPTY {
-            page.used += 1;
-        }
-        *cell = p;
-        page.bloom |= 1u64 << ((k >> 4) & 63);
+        set_pos_alloc_page_inner(&mut self.pages, &mut self.free_pages, pi, k, p);
     }
 
+    #[inline]
     fn clear_pos(&mut self, k: u32) {
         if FLAT {
             if let Some(cell) = self.flat.get_mut(k as usize) {
@@ -313,21 +390,16 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
             }
             return;
         }
-        let pi = (k >> PAGE_BITS) as usize;
-        let Some(slot) = self.pages.get_mut(pi) else {
-            return;
-        };
-        let Some(page) = slot.as_mut() else { return };
-        let cell = &mut page.pos[(k & PAGE_MASK) as usize];
-        if *cell != EMPTY {
-            *cell = EMPTY;
-            page.used -= 1;
-            if page.used == 0 {
-                if let Some(old) = slot.take() {
-                    if self.free_pages.len() < MAX_FREE_PAGES {
-                        self.free_pages.push(old.pos);
-                    }
-                }
+        clear_pos_paged(&mut self.pages, &mut self.free_pages, k);
+    }
+
+    #[inline]
+    fn record_fresh(&mut self, k: u32) {
+        if !self.fresh_overflow {
+            if self.fresh_keys.len() < FRESH_KEY_MAX {
+                self.fresh_keys.push(k);
+            } else {
+                overflow_fresh_keys(&mut self.fresh_keys, &mut self.fresh_overflow);
             }
         }
     }
@@ -339,14 +411,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         self.keys.push(k);
         self.nonempty = 1;
         self.set_pos(k, p as u32);
-        if !self.fresh_overflow {
-            if self.fresh_keys.len() < FRESH_KEY_MAX {
-                self.fresh_keys.push(k);
-            } else {
-                self.fresh_overflow = true;
-                self.fresh_keys.clear();
-            }
-        }
+        self.record_fresh(k);
         p
     }
 
@@ -486,19 +551,13 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
             self.keys.push(k);
             self.nonempty = 1;
             self.set_pos_fresh(k, p as u32);
-            if !self.fresh_overflow {
-                if self.fresh_keys.len() < FRESH_KEY_MAX {
-                    self.fresh_keys.push(k);
-                } else {
-                    self.fresh_overflow = true;
-                    self.fresh_keys.clear();
-                }
-            }
+            self.record_fresh(k);
         } else {
             self.push_new(k, v);
         }
     }
 
+    #[inline(never)]
     pub(crate) fn remove(&mut self, k: &u32) -> Option<V> {
         let p = self.pos(*k)?;
         self.clear_pos(*k);
@@ -534,6 +593,40 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         self.retain_with_drop(f, drop);
     }
 
+    #[inline]
+    fn finish_retain(&mut self) {
+        if FLAT {
+            rebuild_bloom_flat(&mut self.bloom, &self.keys);
+        } else {
+            rebuild_bloom_paged(&mut self.pages, &self.keys);
+        }
+        self.fresh_keys.clear();
+        self.fresh_overflow = false;
+    }
+
+    /// Keep entries whose slot key `k` has `live[k as usize] == true`. Shared
+    /// between major-GC `retain_marked` and minor-GC `prune_freed_slices` so
+    /// each `(V, FLAT)` instantiates only one live-bitmap retain loop.
+    #[inline]
+    pub(crate) fn retain_live(&mut self, live: &[bool]) {
+        self.retain_live_with_drop(live, drop);
+    }
+
+    #[inline(never)]
+    pub(crate) fn retain_live_with_drop<D: FnMut(V)>(&mut self, live: &[bool], mut on_drop: D) {
+        let mut i = 0;
+        while i < self.vals.len() {
+            let k = self.keys[i];
+            if live[k as usize] {
+                i += 1;
+            } else {
+                self.clear_pos(k);
+                on_drop(self.unlink(i));
+            }
+        }
+        self.finish_retain();
+    }
+
     pub(crate) fn retain_with_drop<F: FnMut(&u32, &mut V) -> bool, D: FnMut(V)>(
         &mut self,
         mut f: F,
@@ -549,23 +642,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
                 on_drop(self.unlink(i));
             }
         }
-        if FLAT {
-            self.bloom.fill(0);
-            for &k in &self.keys {
-                self.bloom[(k >> 10) as usize] |= 1u64 << ((k >> 4) & 63);
-            }
-        } else {
-            for page in self.pages.iter_mut().flatten() {
-                page.bloom = 0;
-            }
-            for &k in &self.keys {
-                if let Some(Some(page)) = self.pages.get_mut((k >> PAGE_BITS) as usize) {
-                    page.bloom |= 1u64 << ((k >> 4) & 63);
-                }
-            }
-        }
-        self.fresh_keys.clear();
-        self.fresh_overflow = false;
+        self.finish_retain();
     }
 
     /// Keys inserted since the last collection's prune, or `None` on overflow.
@@ -588,6 +665,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         self.prune_freed_slices_with_drop(freed, ready, live, drop);
     }
 
+    #[inline(never)]
     pub(crate) fn prune_freed_slices_with_drop<D: FnMut(V)>(
         &mut self,
         freed: &[u32],
@@ -620,16 +698,13 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
             }
         }
         if self.vals.len() <= total_dead {
-            self.retain_with_drop(|&k, _| live[k as usize], on_drop);
+            self.retain_live_with_drop(live, on_drop);
         } else {
-            for i in freed {
-                if let Some(old) = self.remove(i) {
-                    on_drop(old);
-                }
-            }
-            for i in ready {
-                if let Some(old) = self.remove(i) {
-                    on_drop(old);
+            for slice in [freed, ready] {
+                for i in slice {
+                    if let Some(old) = self.remove(i) {
+                        on_drop(old);
+                    }
                 }
             }
             self.fresh_keys.clear();
@@ -739,9 +814,15 @@ impl PropsTable {
 
     /// Keep the entries whose holder `keep` accepts: the collector's prunes,
     /// which only take entries away (and so see the holder, not its map).
+    #[allow(dead_code)]
     pub(crate) fn retain<F: FnMut(&u32) -> bool>(&mut self, mut keep: F) {
         self.table
             .retain_with_drop(|k, _| keep(k), Self::drop_side_map);
+    }
+
+    /// Keep entries whose holder slot is marked live.
+    pub(crate) fn retain_live(&mut self, live: &[bool]) {
+        self.table.retain_live_with_drop(live, Self::drop_side_map);
     }
 
     pub(crate) fn prune_freed_slices(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
@@ -918,11 +999,10 @@ impl SlotSet {
         if self.words.len() / 4 + self.len <= total_dead {
             self.retain(|&k| live[k as usize]);
         } else {
-            for i in freed {
-                self.remove(i);
-            }
-            for i in ready {
-                self.remove(i);
+            for slice in [freed, ready] {
+                for i in slice {
+                    self.remove(i);
+                }
             }
             self.fresh_len = 0;
         }
@@ -1189,23 +1269,16 @@ impl ProtoTable {
         const PREFETCH_AHEAD: usize = 16;
         let vlen = self.vals.len();
         let vptr = self.vals.as_ptr();
-        for (j, &i) in freed.iter().enumerate() {
-            if j + PREFETCH_AHEAD < freed.len() {
-                let a = freed[j + PREFETCH_AHEAD] as usize;
-                if a < vlen {
-                    crate::heap::prefetch_line(vptr.wrapping_add(a));
+        for slice in [freed, ready] {
+            for (j, &i) in slice.iter().enumerate() {
+                if j + PREFETCH_AHEAD < slice.len() {
+                    let a = slice[j + PREFETCH_AHEAD] as usize;
+                    if a < vlen {
+                        crate::heap::prefetch_line(vptr.wrapping_add(a));
+                    }
                 }
+                self.forget(i);
             }
-            self.forget(i);
-        }
-        for (j, &i) in ready.iter().enumerate() {
-            if j + PREFETCH_AHEAD < ready.len() {
-                let a = ready[j + PREFETCH_AHEAD] as usize;
-                if a < vlen {
-                    crate::heap::prefetch_line(vptr.wrapping_add(a));
-                }
-            }
-            self.forget(i);
         }
         self.fresh_keys.clear();
         self.fresh_keys_overflow = false;
@@ -1306,23 +1379,13 @@ impl<'a, K, V> IntoIterator for &'a YoungTrackMap<K, V> {
 }
 
 impl<V> YoungTrackMap<u32, V> {
-    #[inline(never)]
+    #[inline]
     pub(crate) fn prune_freed_slices(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
-        if !self.has_young || self.map.is_empty() {
-            self.has_young = false;
+        if !self.has_young {
             return;
         }
-        if self.map.capacity() <= freed.len() + ready.len() {
-            self.map.retain(|&k, _| live[k as usize]);
-        } else {
-            for i in freed {
-                self.map.remove(i);
-            }
-            for i in ready {
-                self.map.remove(i);
-            }
-        }
         self.has_young = false;
+        crate::vm::gc::SlotKeyed::prune_freed_both(&mut self.map, freed, ready, live);
     }
 }
 
@@ -1385,23 +1448,13 @@ impl YoungTrackSet {
         self.has_young = false;
     }
 
-    #[inline(never)]
+    #[inline]
     pub(crate) fn prune_freed_slices(&mut self, freed: &[u32], ready: &[u32], live: &[bool]) {
-        if !self.has_young || self.set.is_empty() {
-            self.has_young = false;
+        if !self.has_young {
             return;
         }
-        if self.set.capacity() <= freed.len() + ready.len() {
-            self.set.retain(|&k| live[k as usize]);
-        } else {
-            for i in freed {
-                self.set.remove(i);
-            }
-            for i in ready {
-                self.set.remove(i);
-            }
-        }
         self.has_young = false;
+        crate::vm::gc::SlotKeyed::prune_freed_both(&mut self.set, freed, ready, live);
     }
 }
 

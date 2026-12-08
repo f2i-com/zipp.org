@@ -123,7 +123,7 @@ impl<'p> Vm<'p> {
                 let ns = self.opt_string_opt(options, "numberingSystem", &[])?;
                 if let Some(ref n) = ns {
                     if !is_well_formed_type_code(n) {
-                        return Err(Thrown(format!("RangeError: invalid numberingSystem: {n}")));
+                        return Err(Thrown::join2("RangeError: invalid numberingSystem: ", n));
                     }
                 }
                 let style = self.opt_string(
@@ -135,7 +135,7 @@ impl<'p> Vm<'p> {
                 let currency = self.opt_string_opt(options, "currency", &[])?;
                 if let Some(ref c) = currency {
                     if c.len() != 3 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
-                        return Err(Thrown(format!("RangeError: invalid currency code: {c}")));
+                        return Err(Thrown::join2("RangeError: invalid currency code: ", c));
                     }
                 }
                 if style == "currency" && currency.is_none() {
@@ -158,7 +158,7 @@ impl<'p> Vm<'p> {
                 let unit = self.opt_string_opt(options, "unit", &[])?;
                 if let Some(ref u) = unit {
                     if !is_well_formed_unit(u) {
-                        return Err(Thrown(format!("RangeError: invalid unit identifier: {u}")));
+                        return Err(Thrown::join2("RangeError: invalid unit identifier: ", u));
                     }
                 }
                 if style == "unit" && unit.is_none() {
@@ -278,13 +278,13 @@ impl<'p> Vm<'p> {
                 let cal_opt = self.opt_string_opt(options, "calendar", &[])?;
                 if let Some(ref c) = cal_opt {
                     if !is_well_formed_type_code(c) {
-                        return Err(Thrown(format!("RangeError: invalid calendar: {c}")));
+                        return Err(Thrown::join2("RangeError: invalid calendar: ", c));
                     }
                 }
                 let ns_opt = self.opt_string_opt(options, "numberingSystem", &[])?;
                 if let Some(ref n) = ns_opt {
                     if !is_well_formed_type_code(n) {
-                        return Err(Thrown(format!("RangeError: invalid numberingSystem: {n}")));
+                        return Err(Thrown::join2("RangeError: invalid numberingSystem: ", n));
                     }
                 }
                 let hour12 = self.opt_bool_opt(options, "hour12")?;
@@ -547,7 +547,7 @@ impl<'p> Vm<'p> {
                 let collation = self.opt_string_opt(options, "collation", &[])?;
                 if let Some(ref c) = collation {
                     if !is_well_formed_type_code(c) {
-                        return Err(Thrown(format!("RangeError: invalid collation: {c}")));
+                        return Err(Thrown::join2("RangeError: invalid collation: ", c));
                     }
                 }
                 let numeric = self.opt_bool_opt(options, "numeric")?;
@@ -689,7 +689,7 @@ impl<'p> Vm<'p> {
                 let ns_opt = self.opt_string_opt(options, "numberingSystem", &[])?;
                 if let Some(ref n) = ns_opt {
                     if !is_well_formed_type_code(n) {
-                        return Err(Thrown(format!("RangeError: invalid numberingSystem: {n}")));
+                        return Err(Thrown::join2("RangeError: invalid numberingSystem: ", n));
                     }
                 }
                 let st = self.opt_string(options, "style", "long", &["long", "short", "narrow"])?;
@@ -768,7 +768,7 @@ impl<'p> Vm<'p> {
                 let ns_opt = self.opt_string_opt(options, "numberingSystem", &[])?;
                 if let Some(ref n) = ns_opt {
                     if !is_well_formed_type_code(n) {
-                        return Err(Thrown(format!("RangeError: invalid numberingSystem: {n}")));
+                        return Err(Thrown::join2("RangeError: invalid numberingSystem: ", n));
                     }
                 }
                 let st = self.opt_string(

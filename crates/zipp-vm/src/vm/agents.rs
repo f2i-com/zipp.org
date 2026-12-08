@@ -258,6 +258,7 @@ impl<'p> Vm<'p> {
 /// entry point is accidentally linked into that artifact profile, but never
 /// create an unmetered Rust thread or retain its channel graph.
 #[cfg(feature = "wasm-single-agent")]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl<'p> Vm<'p> {
     /// `$262.agent.start` is secondary-source execution outside the artifact's
     /// single-agent contract. Use the existing host-policy error so callers get

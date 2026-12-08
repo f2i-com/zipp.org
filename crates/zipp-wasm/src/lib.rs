@@ -2022,9 +2022,11 @@ impl Engine {
                 values_len
             )));
         }
-        let mut distinct = HashSet::with_capacity(idx.len());
-        for i in &idx {
-            if !distinct.insert(*i) {
+        if idx.len() > 1 {
+            let mut sorted = idx.clone();
+            sorted.sort_unstable();
+            if let Some(pair) = sorted.windows(2).find(|w| w[0] == w[1]) {
+                let i = pair[0];
                 return Err(self.usage_error(&format!(
                     "TypeError: setGlobalsBatch: index {i} appears more than once"
                 )));
@@ -3875,7 +3877,6 @@ fn resolve_accel_spec(ctx: &mut dyn HostCtx, spec: &str) -> Result<String, Strin
     }
     // Phase one: parse and validate everything; touch nothing.
     let mut entries: Vec<(&str, Binding)> = Vec::new();
-    let mut names: HashSet<&str> = HashSet::new();
     for entry in spec.split(',') {
         if entries.len() >= MAX_ACCEL_SPEC_ENTRIES {
             return Err(format!(
@@ -3888,7 +3889,10 @@ fn resolve_accel_spec(ctx: &mut dyn HostCtx, spec: &str) -> Result<String, Strin
         if !is_identifier(name) {
             return Err(refuse(entry, "does not name a binding"));
         }
-        if !names.insert(name) {
+        if entries
+            .iter()
+            .any(|&(prev, _)| prev.as_bytes().get(..name.len()) == Some(name.as_bytes()) && prev.as_bytes().get(name.len()) == Some(&b'='))
+        {
             return Err(refuse(entry, "binds a name twice"));
         }
         let (tag, value) = match binding.split_once(':') {

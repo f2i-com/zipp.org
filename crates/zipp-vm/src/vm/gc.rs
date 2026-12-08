@@ -230,7 +230,7 @@ impl Drop for GcUnlock {
 /// the table's retain loop a site: 29 KB of the minor's prune and 24 KB of the
 /// major's in a full module, and in Lite 82 copies of `retain` where there are
 /// 22 table types. The bodies below are out of line, one a type.
-trait SlotKeyed {
+pub(crate) trait SlotKeyed {
     /// Keep the entries whose slot a major marked.
     fn retain_marked(&mut self, marks: &[bool]);
     /// Drop the entries of the slots a minor freed. `live` is false for
@@ -238,6 +238,16 @@ trait SlotKeyed {
     fn prune_freed(&mut self, freed: &[u32], live: &[bool]);
     /// Drop the entries of both `freed` and `ready` dead young slots in one pass.
     fn prune_freed_both(&mut self, freed: &[u32], ready: &[u32], live: &[bool]);
+}
+
+#[inline(never)]
+fn hashmap_remove_slice<V, S: std::hash::BuildHasher>(
+    map: &mut std::collections::HashMap<u32, V, S>,
+    keys: &[u32],
+) {
+    for i in keys {
+        map.remove(i);
+    }
 }
 
 impl<V, S: std::hash::BuildHasher> SlotKeyed for std::collections::HashMap<u32, V, S> {
@@ -259,13 +269,19 @@ impl<V, S: std::hash::BuildHasher> SlotKeyed for std::collections::HashMap<u32, 
         if self.capacity() <= freed.len() + ready.len() {
             self.retain(|&k, _| live[k as usize]);
         } else {
-            for i in freed {
-                self.remove(i);
-            }
-            for i in ready {
-                self.remove(i);
-            }
+            hashmap_remove_slice(self, freed);
+            hashmap_remove_slice(self, ready);
         }
+    }
+}
+
+#[inline(never)]
+fn hashset_remove_slice<S: std::hash::BuildHasher>(
+    set: &mut std::collections::HashSet<u32, S>,
+    keys: &[u32],
+) {
+    for i in keys {
+        set.remove(i);
     }
 }
 
@@ -288,14 +304,20 @@ impl<S: std::hash::BuildHasher> SlotKeyed for std::collections::HashSet<u32, S> 
         if self.capacity() <= freed.len() + ready.len() {
             self.retain(|&k| live[k as usize]);
         } else {
-            for i in freed {
-                self.remove(i);
-            }
-            for i in ready {
-                self.remove(i);
-            }
+            hashset_remove_slice(self, freed);
+            hashset_remove_slice(self, ready);
         }
     }
+}
+
+#[cfg(all(feature = "wasm-single-agent", target_arch = "wasm32"))]
+impl SlotKeyed for crate::vm::SharedBuffersSet {
+    #[inline(always)]
+    fn retain_marked(&mut self, _marks: &[bool]) {}
+    #[inline(always)]
+    fn prune_freed(&mut self, _freed: &[u32], _live: &[bool]) {}
+    #[inline(always)]
+    fn prune_freed_both(&mut self, _freed: &[u32], _ready: &[u32], _live: &[bool]) {}
 }
 
 impl SlotKeyed for crate::slot_table::SlotSet {
@@ -318,7 +340,7 @@ impl SlotKeyed for crate::slot_table::SlotSet {
 impl<V, const FLAT: bool> SlotKeyed for crate::slot_table::SlotTable<V, FLAT> {
     #[inline(never)]
     fn retain_marked(&mut self, marks: &[bool]) {
-        self.retain(|&k, _| marks[k as usize]);
+        self.retain_live(marks);
     }
 
     #[inline]
@@ -335,7 +357,7 @@ impl<V, const FLAT: bool> SlotKeyed for crate::slot_table::SlotTable<V, FLAT> {
 impl SlotKeyed for crate::slot_table::PropsTable {
     #[inline(never)]
     fn retain_marked(&mut self, marks: &[bool]) {
-        self.retain(|&k| marks[k as usize]);
+        self.retain_live(marks);
     }
 
     #[inline]
@@ -2024,16 +2046,13 @@ impl Vm<'_> {
                 .retain(|&k, &mut c| live_bits[k as usize] && live_bits[c as usize]);
         }
         if !self.closure_eval_scope.is_empty() {
-            if self.closure_eval_scope.capacity() <= freed.len() + ready.len() {
-                self.closure_eval_scope.retain(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, |&k, _| live_bits[k as usize]);
-            } else {
-                for i in freed {
-                    self.closure_eval_scope.remove(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, i);
-                }
-                for i in ready {
-                    self.closure_eval_scope.remove(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, i);
-                }
-            }
+            self.closure_eval_scope.prune_freed_both(
+                &mut self.heap.hot.jit_slow_flags,
+                crate::heap::JIT_SLOW_EVAL_SCOPE,
+                freed,
+                ready,
+                live_bits,
+            );
         }
         prune_both!(self.shadow_fn_realm);
         if !self.brand_private_names.is_empty()

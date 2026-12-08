@@ -853,7 +853,7 @@ impl<'p> Vm<'p> {
                     .zdt_tz_id(tz.heap_index())
                     .unwrap_or_else(|| "UTC".to_string());
                 return parse_time_zone(&id)
-                    .ok_or_else(|| Thrown(format!("RangeError: invalid time zone \"{id}\"")));
+                    .ok_or_else(|| Thrown::join3("RangeError: invalid time zone \"", &id, "\""));
             }
             if self.heap.is_str_like(tz.heap_index()) {
                 let s = self.heap.str_cow(tz.heap_index()).unwrap().into_owned();
@@ -913,6 +913,7 @@ impl<'p> Vm<'p> {
     /// Zoned string anchors are validated here: the epoch must be a representable
     /// instant, and an explicit-offset string is additionally subject to
     /// CheckISODaysRange on its wall date.
+    #[inline(never)]
     pub(crate) fn relative_to_dt(
         &mut self,
         rel: Value,

@@ -698,7 +698,12 @@ impl Compiler {
             self.lazy_deferred += 1;
             let node = *nodes
                 .get(&job.span)
-                .ok_or_else(|| format!("internal: no function at {:?} for a deferred body", job.span))?;
+                .ok_or_else(|| {
+                    format!(
+                        "internal: no function at {}..{} for a deferred body",
+                        job.span.0, job.span.1
+                    )
+                })?;
             let func_id = job.func_id;
             let (mut proto, start) = self.compile_job(job, node)?;
             // What the callers set on the stub after their compile call.
@@ -1027,7 +1032,12 @@ impl<'a> LazySession<'a> {
             let node = *self
                 .nodes
                 .get(&job.span)
-                .ok_or_else(|| format!("internal: no function at {:?} for a deferred body", job.span))?;
+                .ok_or_else(|| {
+                    format!(
+                        "internal: no function at {}..{} for a deferred body",
+                        job.span.0, job.span.1
+                    )
+                })?;
             // The memo's names point into this session's syntax tree.
             self.cx.capture_memo.activate();
             self.cx.compile_job(job, node)

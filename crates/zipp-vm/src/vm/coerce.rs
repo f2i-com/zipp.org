@@ -328,9 +328,7 @@ impl<'p> Vm<'p> {
     /// and similar guest-controlled counts need a separate safe-profile bound.
     pub(crate) fn preflight_native_iteration_work(&self, count: u64) -> Result<(), Thrown> {
         if count > MAX_NATIVE_ITERATION_WORK {
-            Err(Thrown(
-                "RangeError: native builtin iteration limit exceeded".into(),
-            ))
+            Err(Thrown::from_static("RangeError: native builtin iteration limit exceeded"))
         } else {
             Ok(())
         }
@@ -353,9 +351,7 @@ impl<'p> Vm<'p> {
     ) -> Result<(), Thrown> {
         let need = out.len().saturating_add(additional);
         if materialized && need > MAX_MATERIALIZED_ARRAY_LEN {
-            return Err(Thrown(
-                "RangeError: array length exceeds the engine's dense-array limit".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: array length exceeds the engine's dense-array limit"));
         }
         if need <= out.capacity() {
             return Ok(());
@@ -404,9 +400,7 @@ impl<'p> Vm<'p> {
     /// the safe-profile work bound and the host heap ceiling for the store.
     pub(crate) fn preflight_materialized_array(&mut self, len: usize) -> Result<(), Thrown> {
         if len > MAX_MATERIALIZED_ARRAY_LEN {
-            return Err(Thrown(
-                "RangeError: array length exceeds the engine's dense-array limit".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: array length exceeds the engine's dense-array limit"));
         }
         self.preflight_native_iteration_work(len as u64)?;
         #[cfg(feature = "instrument")]
@@ -1082,10 +1076,7 @@ impl<'p> Vm<'p> {
                     target, revoked, ..
                 } => {
                     if *revoked {
-                        return Err(Thrown(
-                            "TypeError: Cannot perform 'IsArray' on a proxy that has been revoked"
-                                .into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: Cannot perform 'IsArray' on a proxy that has been revoked"));
                     }
                     if !target.is_heap() {
                         return Ok(false);
@@ -1129,9 +1120,7 @@ impl<'p> Vm<'p> {
     /// `obj` is not an object.
     pub(crate) fn create_list_from_array_like(&mut self, obj: Value) -> Result<Vec<Value>, Thrown> {
         if !self.is_object_value(obj) {
-            return Err(Thrown(
-                "TypeError: CreateListFromArrayLike called on a non-object".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: CreateListFromArrayLike called on a non-object"));
         }
         if let HeapObj::Array(items) = self.heap.get(obj.heap_index()) {
             // An arguments object takes the generic route below: its `length`
@@ -1277,9 +1266,7 @@ impl<'p> Vm<'p> {
     /// object, so methods that ToObject their `this` throw a TypeError on them.
     pub(crate) fn require_object_coercible(&self, v: Value) -> Result<(), Thrown> {
         if v == Value::NULL || v == Value::UNDEFINED {
-            return Err(Thrown(
-                "TypeError: cannot convert null or undefined to an object".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: cannot convert null or undefined to an object"));
         }
         Ok(())
     }
@@ -1390,9 +1377,7 @@ impl<'p> Vm<'p> {
         // explicitly instead — but even `String(sym)` routes through the dedicated
         // path, not this coercion).
         if matches!(self.heap.get(v.heap_index()), HeapObj::Symbol { .. }) {
-            return Err(Thrown(
-                "TypeError: Cannot convert a Symbol value to a string".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: Cannot convert a Symbol value to a string"));
         }
         // ToString(bigint) is BigIntToString - direct and unobservable (the
         // user-patchable BigInt.prototype.toString must NOT run for a
@@ -1426,9 +1411,7 @@ impl<'p> Vm<'p> {
         // OrdinaryToPrimitive exhausted both methods without a primitive (each
         // returned an object, or neither was callable on a null-prototype object):
         // ToPrimitive throws rather than silently producing "[object Object]".
-        Err(Thrown(
-            "TypeError: Cannot convert object to primitive value".into(),
-        ))
+        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
     }
 
     /// `ToPrimitive(v, hint String)` returning the primitive Value — which may be a
@@ -1451,9 +1434,7 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        Err(Thrown(
-            "TypeError: Cannot convert object to primitive value".into(),
-        ))
+        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
     }
 
     /// Whether `v` has a `[[Construct]]` slot — i.e. `new v` / `Reflect.construct`
@@ -1835,9 +1816,7 @@ impl<'p> Vm<'p> {
             // BigInt stringifies (decimal, no "n") via to_str_idx.
             for v in [pa, pb] {
                 if v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Symbol { .. }) {
-                    return Err(Thrown(
-                        "TypeError: Cannot convert a Symbol value to a string".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Cannot convert a Symbol value to a string"));
                 }
             }
             // Build a rope (cons-string) in O(1) — children point at existing
@@ -1870,7 +1849,7 @@ impl<'p> Vm<'p> {
         match (ab, bb) {
             (Some(x), Some(y)) => self.bigint_op(crate::vm::helpers_misc::BigOp::Add, x, y),
             (None, None) => Ok(Value::num(self.to_number(pa)? + self.to_number(pb)?)),
-            _ => Err(Thrown(BIGINT_MIX_ERR.into())),
+            _ => Err(Thrown::from_static(BIGINT_MIX_ERR)),
         }
     }
 
@@ -2911,9 +2890,7 @@ impl<'p> Vm<'p> {
         }
         // ToNumber of a Symbol is a TypeError.
         if matches!(self.heap.get(v.heap_index()), HeapObj::Symbol { .. }) {
-            return Err(Thrown(
-                "TypeError: Cannot convert a Symbol value to a number".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: Cannot convert a Symbol value to a number"));
         }
         // A BigInt's numeric value (for `Number(1n)` and relational comparison;
         // arithmetic mixing is rejected earlier by `numeric_binop`).
@@ -3057,21 +3034,15 @@ impl<'p> Vm<'p> {
             v
         };
         if prim.is_small_bigint() {
-            return Err(Thrown(
-                "TypeError: Cannot convert a BigInt value to a number".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: Cannot convert a BigInt value to a number"));
         }
         if prim.is_heap() {
             match self.heap.get(prim.heap_index()) {
                 HeapObj::BigInt(_) | HeapObj::BigIntBig(_) => {
-                    return Err(Thrown(
-                        "TypeError: Cannot convert a BigInt value to a number".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Cannot convert a BigInt value to a number"));
                 }
                 HeapObj::Symbol { .. } => {
-                    return Err(Thrown(
-                        "TypeError: Cannot convert a Symbol value to a number".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Cannot convert a Symbol value to a number"));
                 }
                 _ => {}
             }
@@ -3110,9 +3081,7 @@ impl<'p> Vm<'p> {
             return Ok(None);
         }
         if !self.is_callable(f) {
-            return Err(Thrown(
-                "TypeError: Symbol.toPrimitive is not a function".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: Symbol.toPrimitive is not a function"));
         }
         let hv = self.alloc_str(hint.to_string());
         let r = self.call_value(f, v, &[hv])?;
@@ -3126,9 +3095,7 @@ impl<'p> Vm<'p> {
                     | HeapObj::Symbol { .. }
             );
         if is_obj {
-            return Err(Thrown(
-                "TypeError: Cannot convert object to primitive value".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"));
         }
         Ok(Some(r))
     }
@@ -3161,9 +3128,7 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        Err(Thrown(
-            "TypeError: Cannot convert object to primitive value".into(),
-        ))
+        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
     }
 
     /// ToPrimitive(v) with the DEFAULT hint (used by binary `+` and `==`): an
@@ -3216,9 +3181,7 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        Err(Thrown(
-            "TypeError: Cannot convert object to primitive value".into(),
-        ))
+        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
     }
 
     /// OrdinaryToPrimitive(O, methodNames) (ES 7.1.1.1): try each method name in
@@ -3248,9 +3211,7 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        Err(Thrown(
-            "TypeError: Cannot convert object to primitive value".into(),
-        ))
+        Err(Thrown::from_static("TypeError: Cannot convert object to primitive value"))
     }
 
     /// String COERCION (`String(v)`, `'' + v`, property keys). Arrays join with

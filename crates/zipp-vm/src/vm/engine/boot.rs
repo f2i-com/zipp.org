@@ -767,8 +767,8 @@ impl<'p> Vm<'p> {
             module_tla_cache: std::collections::HashMap::new(),
             active_realm: None,
             realm_globals: rustc_hash::FxHashMap::default(),
-            realm_global_objs: crate::vm::JitGuardedMap::new(),
-            realm_fns: rustc_hash::FxHashMap::default(),
+            realm_global_objs: crate::vm::RealmGuardedMap::new(),
+            realm_fns: Default::default(),
             native_callee_realm: None,
             realm_throw_type_errors: Default::default(),
             async_waiters: Vec::new(),
@@ -970,8 +970,11 @@ impl<'p> Vm<'p> {
             regexp_iter_protocol: std::cell::Cell::new(None),
             regexp_proto_fast_slots: std::cell::Cell::new(None),
             fn_proto_clean: std::cell::Cell::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
             realms: vec![rustc_hash::FxHashMap::default()], // realm 0 = main
-            obj_realm: crate::vm::JitGuardedMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            realms: Vec::new(),
+            obj_realm: crate::vm::RealmGuardedMap::new(),
             realm_ctor_main: Default::default(),
             fn_proto_override: rustc_hash::FxHashMap::default(),
             instanceof_memo: vec![crate::vm::InstanceofMemo::EMPTY; crate::vm::INSTANCEOF_MEMO_SLOTS].into_boxed_slice(),

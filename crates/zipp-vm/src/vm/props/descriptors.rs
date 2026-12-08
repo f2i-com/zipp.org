@@ -1581,6 +1581,20 @@ impl<'p> Vm<'p> {
         )))
     }
 
+    #[inline(never)]
+    fn read_desc_opt(&mut self, desc: Value, key: &str) -> Result<Option<Value>, Thrown> {
+        if self.has_property_str_dyn(desc, key)? {
+            Ok(Some(self.get_prop(desc, key)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline(never)]
+    fn read_desc_bool(&mut self, desc: Value, key: &str) -> Result<Option<bool>, Thrown> {
+        Ok(self.read_desc_opt(desc, key)?.map(|v| self.truthy(v)))
+    }
+
     fn read_descriptor_fields(
         &mut self,
         desc: Value,
@@ -1622,51 +1636,36 @@ impl<'p> Vm<'p> {
         // infallible walk a Proxy descriptor read as entirely empty, so
         // `Object.defineProperty({}, "x", proxyDesc)` performed no observable
         // operation at all.
-        let enumerable = if self.has_property_str_dyn(desc, "enumerable")? {
-            let v = self.get_prop(desc, "enumerable")?;
-            Some(self.truthy(v))
-        } else {
-            None
+        let enumerable = self.read_desc_bool(desc, "enumerable")?;
+        let configurable = self.read_desc_bool(desc, "configurable")?;
+        let value = match self.read_desc_opt(desc, "value")? {
+            Some(v) => {
+                self.push_host_root(v);
+                Some(v)
+            }
+            None => None,
         };
-        let configurable = if self.has_property_str_dyn(desc, "configurable")? {
-            let v = self.get_prop(desc, "configurable")?;
-            Some(self.truthy(v))
-        } else {
-            None
-        };
-        let value = if self.has_property_str_dyn(desc, "value")? {
-            let v = self.get_prop(desc, "value")?;
-            self.push_host_root(v);
-            Some(v)
-        } else {
-            None
-        };
-        let writable = if self.has_property_str_dyn(desc, "writable")? {
-            let v = self.get_prop(desc, "writable")?;
-            Some(self.truthy(v))
-        } else {
-            None
-        };
+        let writable = self.read_desc_bool(desc, "writable")?;
         // Steps 12.b / 14.b: a present getter or setter must be callable (or
         // `undefined`), rejected before the NEXT field is read.
-        let get = if self.has_property_str_dyn(desc, "get")? {
-            let g = self.get_prop(desc, "get")?;
-            if g != Value::UNDEFINED && !self.is_callable(g) {
-                return Err(Thrown::from_static("TypeError: Getter must be a function"));
+        let get = match self.read_desc_opt(desc, "get")? {
+            Some(g) => {
+                if g != Value::UNDEFINED && !self.is_callable(g) {
+                    return Err(Thrown::from_static("TypeError: Getter must be a function"));
+                }
+                self.push_host_root(g);
+                Some(g)
             }
-            self.push_host_root(g);
-            Some(g)
-        } else {
-            None
+            None => None,
         };
-        let set = if self.has_property_str_dyn(desc, "set")? {
-            let s = self.get_prop(desc, "set")?;
-            if s != Value::UNDEFINED && !self.is_callable(s) {
-                return Err(Thrown::from_static("TypeError: Setter must be a function"));
+        let set = match self.read_desc_opt(desc, "set")? {
+            Some(s) => {
+                if s != Value::UNDEFINED && !self.is_callable(s) {
+                    return Err(Thrown::from_static("TypeError: Setter must be a function"));
+                }
+                Some(s)
             }
-            Some(s)
-        } else {
-            None
+            None => None,
         };
         // Step 15: an accessor descriptor may not also carry data fields.
         if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {

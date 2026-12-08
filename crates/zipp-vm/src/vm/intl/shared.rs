@@ -544,7 +544,7 @@ impl<'p> Vm<'p> {
         self.preflight_native_iteration_work(smallest.len() as u64)?;
         let su = normalize_unit(&smallest, "");
         if !allowed.contains(&su.as_str()) {
-            return Err(Thrown(format!("RangeError: invalid smallestUnit: {su}")));
+            return Err(Thrown::join2("RangeError: invalid smallestUnit: ", &su));
         }
         // Algorithmic validation comes last: the increment must evenly divide its
         // unit. Instant.round validates against the solar day instead (its own
@@ -684,7 +684,7 @@ impl<'p> Vm<'p> {
         };
         self.preflight_native_iteration_work(lt::locale_parse_work_bound(base.len()))?;
         let mut t = lt::parse_lang_tag(&base)
-            .ok_or_else(|| Thrown(format!("RangeError: invalid language tag: {base}")))?;
+            .ok_or_else(|| Thrown::join2("RangeError: invalid language tag: ", &base))?;
         // ApplyOptionsToTag canonicalizes the tag BEFORE the options are applied
         // and again after (steps 9 and 13), and the two passes are not
         // interchangeable: `new Intl.Locale("und-Armn-SU", {language: "ru"})` is
@@ -694,7 +694,7 @@ impl<'p> Vm<'p> {
         // ── UpdateLanguageId ──
         if let Some(l) = self.opt_string_opt(options, "language", &[])? {
             if !lt::is_language_subtag(&l) {
-                return Err(Thrown(format!("RangeError: invalid language option: {l}")));
+                return Err(Thrown::join2("RangeError: invalid language option: ", &l));
             }
             t.language = l.to_ascii_lowercase();
         }
@@ -707,7 +707,7 @@ impl<'p> Vm<'p> {
         }
         if let Some(rg) = self.opt_string_opt(options, "region", &[])? {
             if !lt::is_region_subtag(&rg) {
-                return Err(Thrown(format!("RangeError: invalid region option: {rg}")));
+                return Err(Thrown::join2("RangeError: invalid region option: ", &rg));
             }
             t.region = if rg.bytes().all(|b| b.is_ascii_digit()) {
                 rg.clone()
@@ -725,7 +725,7 @@ impl<'p> Vm<'p> {
             for part in v.split('-') {
                 let lp = part.to_ascii_lowercase();
                 if !lt::is_variant_subtag(&lp) || membership.contains(&lp) {
-                    return Err(Thrown(format!("RangeError: invalid variants option: {v}")));
+                    return Err(Thrown::join2("RangeError: invalid variants option: ", &v));
                 }
                 seen.try_reserve(1)
                     .map_err(|_| Thrown::from_static("RangeError: locale variants allocation failed"))?;
@@ -760,7 +760,7 @@ impl<'p> Vm<'p> {
             };
             if let Some(v) = raw {
                 if key == "hc" && !["h11", "h12", "h23", "h24"].contains(&v.as_str()) {
-                    return Err(Thrown(format!("RangeError: invalid hourCycle option: {v}")));
+                    return Err(Thrown::join2("RangeError: invalid hourCycle option: ", &v));
                 }
                 if key != "hc" && !lt::is_type_sequence(&v) {
                     return Err(Thrown(format!(

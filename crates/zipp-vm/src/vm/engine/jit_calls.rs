@@ -3379,9 +3379,7 @@ impl<'p> Vm<'p> {
         self.host_result_roots.truncate(rooted);
         if bits == SELF_CALL_DEOPT {
             self.osr_deopt_exempt = true;
-            return Some(self.jit_thrown_to_sentinel(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            )));
+            return Some(self.jit_thrown_to_sentinel(Thrown::from_static("RangeError: Maximum call stack size exceeded")));
         }
         if bits == CALL_THREW {
             return Some(bits);
@@ -3582,9 +3580,7 @@ impl<'p> Vm<'p> {
             self.host_result_roots.truncate(rooted);
             if bits == SELF_CALL_DEOPT {
                 self.osr_deopt_exempt = true;
-                return Some(self.jit_thrown_to_sentinel(Thrown(
-                    "RangeError: Maximum call stack size exceeded".into(),
-                )));
+                return Some(self.jit_thrown_to_sentinel(Thrown::from_static("RangeError: Maximum call stack size exceeded")));
             }
             if bits == CALL_THREW {
                 return Some(bits);

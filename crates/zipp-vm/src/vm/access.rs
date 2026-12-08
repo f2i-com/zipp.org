@@ -10,6 +10,7 @@ use crate::value::Value;
 
 /// `ZIPP_ICSTATS=1` mechanism counters for HTMLDDA membership checks:
 /// `(scalar_mirror_checks, fallback_set_checks)`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod htmlddastats {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -102,6 +103,12 @@ impl<'p> Vm<'p> {
     /// pre-setup queries false, matching the still-empty set.
     #[inline(always)]
     pub(crate) fn is_htmldda_index(&self, idx: u32) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = idx;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.htmldda_scalar_enabled && self.is_htmldda.len() == 1 {
             htmlddastats::scalar();
             self.htmldda_idx != u32::MAX && idx == self.htmldda_idx
@@ -259,9 +266,7 @@ impl<'p> Vm<'p> {
         if obj.is_heap() {
             if let Some((target, handler, revoked)) = self.proxy_parts(obj.heap_index()) {
                 if revoked {
-                    return Err(Thrown(
-                        "TypeError: Cannot perform 'deleteProperty' on a revoked proxy".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Cannot perform 'deleteProperty' on a revoked proxy"));
                 }
                 return match self.proxy_trap(handler, "deleteProperty")? {
                     Some(trap) => {
@@ -868,9 +873,7 @@ impl<'p> Vm<'p> {
             None => return Ok(None),
         };
         if revoked {
-            return Err(Thrown(
-                "TypeError: Cannot perform 'set' on a revoked proxy".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: Cannot perform 'set' on a revoked proxy"));
         }
         let trap = match self.proxy_trap(handler, "set")? {
             Some(t) => t,
@@ -918,9 +921,7 @@ impl<'p> Vm<'p> {
             if (self.is_object_value(val) || val == Value::NULL)
                 && !self.ordinary_set_prototype_of(receiver, val)?
             {
-                return Err(Thrown(
-                    "TypeError: cannot set prototype (target is non-extensible, the change is cyclic, or it has an immutable prototype)".into(),
-                ));
+                return Err(Thrown::from_static("TypeError: cannot set prototype (target is non-extensible, the change is cyclic, or it has an immutable prototype)"));
             }
             return Ok(true);
         }
@@ -929,9 +930,7 @@ impl<'p> Vm<'p> {
         // shortcut — or recurses to its target.
         if let Some((t2, h2, revoked2)) = self.proxy_parts(target.heap_index()) {
             if revoked2 {
-                return Err(Thrown(
-                    "TypeError: Cannot perform 'set' on a revoked proxy".into(),
-                ));
+                return Err(Thrown::from_static("TypeError: Cannot perform 'set' on a revoked proxy"));
             }
             return match self.proxy_trap(h2, "set")? {
                 Some(trap) => {
@@ -1335,9 +1334,7 @@ impl<'p> Vm<'p> {
         strict: bool,
     ) -> Result<bool, Thrown> {
         if revoked {
-            return Err(Thrown(
-                "TypeError: Cannot perform 'set' on a revoked proxy".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: Cannot perform 'set' on a revoked proxy"));
         }
         match self.proxy_trap(handler, "set")? {
             Some(trap) => {
@@ -1779,9 +1776,7 @@ impl<'p> Vm<'p> {
         }
         if !obj.is_heap() {
             if obj.is_nullish() {
-                return Err(Thrown(
-                    "TypeError: cannot set property of non-object".into(),
-                ));
+                return Err(Thrown::from_static("TypeError: cannot set property of non-object"));
             }
             // PutValue 6.a: a PRIMITIVE base (number/boolean here; the heap
             // primitives are routed below) is conceptually ToObject'd and the
@@ -2000,9 +1995,7 @@ impl<'p> Vm<'p> {
                 if (self.is_object_value(val) || val == Value::NULL)
                     && !self.ordinary_set_prototype_of(obj, val)?
                 {
-                    return Err(Thrown(
-                        "TypeError: cannot set prototype (target is non-extensible, the change is cyclic, or it has an immutable prototype)".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: cannot set prototype (target is non-extensible, the change is cyclic, or it has an immutable prototype)"));
                 }
                 return Ok(true);
             }

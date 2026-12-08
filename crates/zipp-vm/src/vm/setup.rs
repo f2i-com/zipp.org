@@ -1332,19 +1332,22 @@ impl<'p> Vm<'p> {
                 method_attr,
             );
             self.setup_define_tag(arraybuffer_proto, "ArrayBuffer");
-            let sab_proto = self.setup_build(
-                &[("slice", native::SAB_SLICE), ("grow", native::SAB_GROW)],
-                None,
-            );
-            self.setup_link_proto(sab_proto, obj_proto);
-            self.sab_proto = sab_proto;
-            let sab_ctor = self.setup_build(&[], Some(sab_proto));
-            self.sab_ctor = sab_ctor;
-            for (g, &name) in native::SAB_GETTERS.iter().enumerate() {
-                self.setup_define_getter(sab_proto, name, native::SAB_GETTER_BASE + g as u16);
+            #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
+            {
+                let sab_proto = self.setup_build(
+                    &[("slice", native::SAB_SLICE), ("grow", native::SAB_GROW)],
+                    None,
+                );
+                self.setup_link_proto(sab_proto, obj_proto);
+                self.sab_proto = sab_proto;
+                let sab_ctor = self.setup_build(&[], Some(sab_proto));
+                self.sab_ctor = sab_ctor;
+                for (g, &name) in native::SAB_GETTERS.iter().enumerate() {
+                    self.setup_define_getter(sab_proto, name, native::SAB_GETTER_BASE + g as u16);
+                }
+                self.setup_define(sab_proto, "constructor", Value::heap(sab_ctor), method_attr);
+                self.setup_define_tag(sab_proto, "SharedArrayBuffer");
             }
-            self.setup_define(sab_proto, "constructor", Value::heap(sab_ctor), method_attr);
-            self.setup_define_tag(sab_proto, "SharedArrayBuffer");
             let dataview_proto =
                 self.setup_build_indexed(native::DV_PROTO_METHODS, native::DV_METHOD_BASE);
             self.setup_link_proto(dataview_proto, obj_proto);
@@ -1906,6 +1909,7 @@ impl<'p> Vm<'p> {
             m.define("@@toStringTag", mtag, ro_attr);
             self.setup_object(m)
         };
+        #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
         let atomics_ns = {
             let mut m = ObjMap::new();
             for (i, &(name, _)) in native::ATOMICS_METHODS.iter().enumerate() {
@@ -2065,27 +2069,31 @@ impl<'p> Vm<'p> {
             self.global_this_bits = Value::heap(global_this).bits();
         }
         self.heap.pin_mirror_dict(global_this);
-        // The test262 `$262` host object: { global, detachArrayBuffer, gc }.
-        let d262_detach = self.setup_native(DOLLAR262_DETACH);
-        let d262_gc = self.setup_native(DOLLAR262_GC);
-        let d262_create_realm =
-            self.setup_native(DOLLAR262_CREATE_REALM);
-        // `$262.IsHTMLDDA` — the `document.all` [[IsHTMLDDA]] emulation: an ordinary
-        // object tagged in `is_htmldda` (typeof "undefined", == null/undefined,
-        // falsy, callable→undefined).
-        let d262_htmldda = self.setup_object(ObjMap::new());
-        let inserted = self.is_htmldda.insert(d262_htmldda);
-        debug_assert!(inserted);
-        self.htmldda_idx = if self.is_htmldda.len() == 1 {
-            d262_htmldda
-        } else {
-            u32::MAX
+        // The test262 `$262` host object: never installed in wasm32 browser
+        // builds (`embed.rs` sets `host_262 = false`).
+        #[cfg(not(target_arch = "wasm32"))]
+        let (d262_detach, d262_gc, d262_create_realm, d262_htmldda) = {
+            let d262_detach = self.setup_native(DOLLAR262_DETACH);
+            let d262_gc = self.setup_native(DOLLAR262_GC);
+            let d262_create_realm = self.setup_native(DOLLAR262_CREATE_REALM);
+            // `$262.IsHTMLDDA` — the `document.all` [[IsHTMLDDA]] emulation: an ordinary
+            // object tagged in `is_htmldda` (typeof "undefined", == null/undefined,
+            // falsy, callable→undefined).
+            let d262_htmldda = self.setup_object(ObjMap::new());
+            let inserted = self.is_htmldda.insert(d262_htmldda);
+            debug_assert!(inserted);
+            self.htmldda_idx = if self.is_htmldda.len() == 1 {
+                d262_htmldda
+            } else {
+                u32::MAX
+            };
+            self.heap.hot.htmldda_idx = self.htmldda_idx;
+            if self.is_htmldda.len() > 1 {
+                self.heap
+                    .set_jit_slow_flag(crate::heap::JIT_SLOW_TRUTHY_HEAP, true);
+            }
+            (d262_detach, d262_gc, d262_create_realm, d262_htmldda)
         };
-        self.heap.hot.htmldda_idx = self.htmldda_idx;
-        if self.is_htmldda.len() > 1 {
-            self.heap
-                .set_jit_slow_flag(crate::heap::JIT_SLOW_TRUTHY_HEAP, true);
-        }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
             self.typeof_special_max = if self.htmldda_scalar_enabled && self.is_htmldda.len() <= 1 {
@@ -2160,40 +2168,47 @@ impl<'p> Vm<'p> {
             // of a pattern object where they now take 23.
             self.obj_proto_setup_ver = self.heap.guard_version(self.obj_proto);
         }
-        // `$262.agent`: the full multi-agent surface (vm/agents.rs).
-        let agent_obj_idx = self.setup_build(
-            &[
-                ("monotonicNow", AGENT_MONOTONIC_NOW),
-                ("setTimeout", AGENT_SET_TIMEOUT),
-                ("getReport", AGENT_GET_REPORT),
-                ("sleep", AGENT_SLEEP),
-                ("start", AGENT_START),
-                ("broadcast", AGENT_BROADCAST),
-                ("receiveBroadcast", AGENT_RECEIVE_BROADCAST),
-                ("report", AGENT_REPORT),
-                ("leaving", AGENT_LEAVING),
-            ],
-            None,
-        );
-        let ag_st = self
-            .setup_prop_val(agent_obj_idx, "setTimeout")
-            .unwrap_or(Value::UNDEFINED);
-        let agent_obj = Value::heap(agent_obj_idx);
-        let d262_eval_script = self.setup_native(DOLLAR262_EVAL_SCRIPT);
-        let mut d262 = ObjMap::new();
-        d262.define("agent", agent_obj, method_attr);
-        d262.define("evalScript", d262_eval_script, method_attr);
-        d262.define("global", Value::heap(global_this), method_attr);
-        d262.define("detachArrayBuffer", d262_detach, method_attr);
-        d262.define("gc", d262_gc, method_attr);
-        d262.define("createRealm", d262_create_realm, method_attr);
-        d262.define("IsHTMLDDA", Value::heap(d262_htmldda), method_attr);
-        d262.define(
-            "AbstractModuleSource",
-            Value::heap(self.abstractmodulesource_ctor),
-            method_attr,
-        );
-        self.dollar262 = self.setup_object(d262);
+        // `$262.agent`: the full multi-agent surface (vm/agents.rs). On wasm32
+        // `$262` is never installed; allocate only the global `setTimeout` native.
+        #[cfg(not(target_arch = "wasm32"))]
+        let ag_st = {
+            let agent_obj_idx = self.setup_build(
+                &[
+                    ("monotonicNow", AGENT_MONOTONIC_NOW),
+                    ("setTimeout", AGENT_SET_TIMEOUT),
+                    ("getReport", AGENT_GET_REPORT),
+                    ("sleep", AGENT_SLEEP),
+                    ("start", AGENT_START),
+                    ("broadcast", AGENT_BROADCAST),
+                    ("receiveBroadcast", AGENT_RECEIVE_BROADCAST),
+                    ("report", AGENT_REPORT),
+                    ("leaving", AGENT_LEAVING),
+                ],
+                None,
+            );
+            let ag_st = self
+                .setup_prop_val(agent_obj_idx, "setTimeout")
+                .unwrap_or(Value::UNDEFINED);
+            let agent_obj = Value::heap(agent_obj_idx);
+            let d262_eval_script = self.setup_native(DOLLAR262_EVAL_SCRIPT);
+            let mut d262 = ObjMap::new();
+            d262.define("agent", agent_obj, method_attr);
+            d262.define("evalScript", d262_eval_script, method_attr);
+            d262.define("global", Value::heap(global_this), method_attr);
+            d262.define("detachArrayBuffer", d262_detach, method_attr);
+            d262.define("gc", d262_gc, method_attr);
+            d262.define("createRealm", d262_create_realm, method_attr);
+            d262.define("IsHTMLDDA", Value::heap(d262_htmldda), method_attr);
+            d262.define(
+                "AbstractModuleSource",
+                Value::heap(self.abstractmodulesource_ctor),
+                method_attr,
+            );
+            self.dollar262 = self.setup_object(d262);
+            ag_st
+        };
+        #[cfg(target_arch = "wasm32")]
+        let ag_st = self.setup_native(AGENT_SET_TIMEOUT);
         // Inject into the reserved global slots (collect first to end the program
         // borrow before mutating `self.globals`).
         // Every builtin global NAME → its heap value, built ONCE and recorded in
@@ -2236,6 +2251,7 @@ impl<'p> Vm<'p> {
             ("BigInt", self.bigint_ctor),
             ("RegExp", self.regexp_ctor),
             ("ArrayBuffer", self.arraybuffer_ctor),
+            #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
             ("SharedArrayBuffer", self.sab_ctor),
             ("DataView", self.dataview_ctor),
             ("Proxy", self.proxy_ctor),
@@ -2244,6 +2260,7 @@ impl<'p> Vm<'p> {
             ("Temporal", self.temporal_ns),
             #[cfg(not(feature = "wasm-lite"))]
             ("Intl", self.intl_ns),
+            #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
             ("Atomics", atomics_ns),
             #[cfg(feature = "webassembly")]
             ("WebAssembly", wasm_ns),
@@ -2278,6 +2295,7 @@ impl<'p> Vm<'p> {
         // The test262 harness object, only when the host asked for it. Omitted
         // rather than zeroed: the loop below installs whatever index it is
         // handed, so a sentinel would bind `$262` to heap slot 0.
+        #[cfg(not(target_arch = "wasm32"))]
         if self.host_262 {
             all.push(("$262", self.dollar262));
         }

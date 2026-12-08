@@ -615,10 +615,11 @@ impl<'p> Vm<'p> {
             }
             let buf = self.alloc_array_buffer(n)?;
             if let Some(m) = max {
-                self.ab_max.insert(buf, m);
+                self.ab_max.insert(buf, m as u32);
             }
             return Ok(self.set_ctor_proto(Value::heap(buf), over));
         }
+        #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
         if ci == self.sab_ctor && ci != 0 {
             let (n, max) = self.validate_array_buffer_args(args)?;
             let over = self.newtarget_proto_override(new_target, cv, self.sab_proto)?;
@@ -630,7 +631,7 @@ impl<'p> Vm<'p> {
             // Truly-shared storage (marks shared_buffers + links sab_proto).
             let buf = self.alloc_shared_array_buffer(n, max)?;
             if let Some(m) = max {
-                self.ab_max.insert(buf, m);
+                self.ab_max.insert(buf, m as u32);
             }
             return Ok(self.set_ctor_proto(Value::heap(buf), over));
         }
@@ -1025,7 +1026,7 @@ impl<'p> Vm<'p> {
             } else {
                 "BigInt"
             };
-            return Err(Thrown(format!("TypeError: {n} is not a constructor")));
+            return Err(Thrown::join3("TypeError: ", &n, " is not a constructor"));
         }
         // A core built-in constructor used as a VALUE (`new C()` where C is the
         // Array/Object/Map/… constructor reached via a variable, `.constructor`,
@@ -1647,7 +1648,7 @@ impl<'p> Vm<'p> {
                 },
             );
             if let Some(m) = max {
-                self.ab_max.insert(oidx, m);
+                self.ab_max.insert(oidx, m as u32);
             }
             if sub_proto.is_heap() {
                 self.proto_of.insert(oidx, sub_proto);

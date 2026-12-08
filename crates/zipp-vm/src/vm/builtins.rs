@@ -1812,7 +1812,7 @@ impl<'p> Vm<'p> {
             _ => return false,
         };
         if proto == 0
-            || self.realm_global_objs.nonempty_raw != 0
+            || !self.realm_global_objs.is_empty()
             || (!self.arr_props.is_empty()
                 && self.arr_props.has(idx)
                 && self
@@ -2703,7 +2703,7 @@ impl<'p> Vm<'p> {
         name: &str,
         kind: u8,
     ) -> bool {
-        if self.realm_global_objs.nonempty_raw == 0 {
+        if self.realm_global_objs.is_empty() {
             let mproto_expected = if kind == 4 {
                 self.map_proto
             } else {
@@ -5079,6 +5079,7 @@ impl<'p> Vm<'p> {
             // `SharedArrayBuffer.prototype.grow(newLength)` — only GROWS (never
             // shrinks), within [currentLength, maxByteLength]. SABs are never
             // detached.
+            #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
             "grow" => {
                 self.require_buffer_unpinned(idx, "grow")?;
                 let max = match self.ab_max.get(&idx) {
@@ -5375,7 +5376,7 @@ impl<'p> Vm<'p> {
                 // `transfer` keeps the source's resizability (maxByteLength).
                 if name == "transfer" {
                     if let Some(&m) = self.ab_max.get(&idx) {
-                        self.ab_max.insert(new_idx, m.max(new_len));
+                        self.ab_max.insert(new_idx, m.max(new_len as u32));
                     }
                 }
                 if let HeapObj::ArrayBuffer { data, detached } = self.heap.get_mut(idx) {

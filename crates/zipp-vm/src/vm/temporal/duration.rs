@@ -291,7 +291,7 @@ impl<'p> Vm<'p> {
                 }
                 let unit = normalize_unit(&self.to_js_string(unit_v)?, "");
                 if !DURATION_UNITS.contains(&unit.as_str()) {
-                    return Err(Thrown(format!("RangeError: invalid unit: {unit}")));
+                    return Err(Thrown::join2("RangeError: invalid unit: ", &unit));
                 }
                 // Years/months/weeks (in the value or as the requested unit) need a
                 // calendar anchor; any other unit uses the time span directly.

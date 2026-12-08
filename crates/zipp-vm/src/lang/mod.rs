@@ -105,10 +105,17 @@ pub enum LanguageId {
 impl FromStr for LanguageId {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        // Match directly instead of walking `languages()` so callers that only
+        // parse a language name (e.g. zipp-wasm) do not pull every `Language`
+        // vtable (`compile_to_text` / bytecode `Debug` formatting) into the link.
         let key = value.trim().to_ascii_lowercase();
-        match languages().iter().find(|l| l.names().contains(&key.as_str())) {
-            Some(l) => Ok(l.id()),
-            None => Err(format!(
+        match key.as_str() {
+            "javascript" | "js" => Ok(Self::JavaScript),
+            "python" | "py" => Ok(Self::Python),
+            "typescript" | "ts" => Ok(Self::TypeScript),
+            "php" => Ok(Self::Php),
+            "rust" | "rs" => Ok(Self::Rust),
+            _ => Err(format!(
                 "unknown language {value:?}; expected javascript, typescript, python, php or rust"
             )),
         }

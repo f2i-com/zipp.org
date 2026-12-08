@@ -91,22 +91,42 @@ impl Language for TypeScript {
     }
 
     fn compile(&self, source: &str) -> Result<ScriptState, String> {
-        built()?;
-        let ast =
-            parse_script(source, true, TsConfig::default()).map_err(|f| f.located(source, None))?;
-        let program = crate::compile::compile_main_program(&ast, source)?;
-        Ok(ScriptState::from_program(program))
+        #[cfg(feature = "typescript")]
+        {
+            let ast = parse_script(source, true, TsConfig::default())
+                .map_err(|f| f.located(source, None))?;
+            let program = crate::compile::compile_main_program(&ast, source)?;
+            Ok(ScriptState::from_program(program))
+        }
+        #[cfg(not(feature = "typescript"))]
+        {
+            let _ = source;
+            Err(NOT_BUILT.into())
+        }
     }
 
     fn compile_to_text(&self, source: &str) -> Result<String, String> {
-        built()?;
-        let ast = parse_auto(source, TsConfig::default()).map_err(|f| f.located(source, None))?;
-        let program = if ast.goal == Goal::Module {
-            crate::compile::compile_main_module(&ast, source)?
-        } else {
-            crate::compile::compile_main_program(&ast, source)?
-        };
-        Ok(format!("{program:#?}"))
+        #[cfg(all(feature = "typescript", not(target_arch = "wasm32")))]
+        {
+            let ast =
+                parse_auto(source, TsConfig::default()).map_err(|f| f.located(source, None))?;
+            let program = if ast.goal == Goal::Module {
+                crate::compile::compile_main_module(&ast, source)?
+            } else {
+                crate::compile::compile_main_program(&ast, source)?
+            };
+            Ok(format!("{program:#?}"))
+        }
+        #[cfg(all(feature = "typescript", target_arch = "wasm32"))]
+        {
+            let _ = source;
+            Err("bytecode text output is not built for wasm32".into())
+        }
+        #[cfg(not(feature = "typescript"))]
+        {
+            let _ = source;
+            Err(NOT_BUILT.into())
+        }
     }
 }
 

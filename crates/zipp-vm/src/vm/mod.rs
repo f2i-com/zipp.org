@@ -2363,6 +2363,127 @@ impl DeferredNsState {
 /// unrouted mutation a compile error rather than a stale-flag soundness bug.
 /// Shrinking ops re-derive the byte from the map, so a map that empties
 /// re-arms the native lane.
+/// Zero-sized compile-time-empty sentinel on `wasm32` for `$262.createRealm()`
+/// guarded maps (`create_realm` is compiled out on `wasm32`, so these tables
+/// are empty for the lifetime of every VM there). Native builds alias straight
+/// to [`JitGuardedMap`] with zero layout or codegen change.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type RealmGuardedMap = JitGuardedMap;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct RealmGuardedMap;
+
+#[cfg(target_arch = "wasm32")]
+impl RealmGuardedMap {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self
+    }
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    pub(crate) fn contains_key(&self, _k: &u32) -> bool {
+        false
+    }
+    #[inline(always)]
+    pub(crate) fn get(&self, _k: &u32) -> Option<&u32> {
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn insert(
+        &mut self,
+        _flags: &mut u8,
+        _bit: u8,
+        _k: u32,
+        _v: u32,
+    ) -> Option<u32> {
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn keys(&self) -> core::iter::Empty<&u32> {
+        core::iter::empty()
+    }
+    #[inline(always)]
+    pub(crate) fn iter(&self) -> core::iter::Empty<(&u32, &u32)> {
+        core::iter::empty()
+    }
+}
+
+/// Zero-sized compile-time-empty sentinel on `wasm32` for secondary maps that
+/// only `$262.createRealm()` populates (`realm_ctor_main`, `realm_fns`,
+/// `realm_throw_type_errors`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type RealmOnlyMap<V> = rustc_hash::FxHashMap<u32, V>;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct RealmOnlyMap<V>(core::marker::PhantomData<V>);
+
+#[cfg(target_arch = "wasm32")]
+impl<V> Default for RealmOnlyMap<V> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self(core::marker::PhantomData)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<V> RealmOnlyMap<V> {
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    pub(crate) fn get(&self, _k: &u32) -> Option<&V> {
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, _k: u32, _v: V) -> Option<V> {
+        None
+    }
+    #[inline(always)]
+    pub(crate) fn values(&self) -> core::iter::Empty<&V> {
+        core::iter::empty()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<'a, V> IntoIterator for &'a RealmOnlyMap<V> {
+    type Item = (&'a u32, &'a V);
+    type IntoIter = core::iter::Empty<Self::Item>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        core::iter::empty()
+    }
+}
+
+/// Zero-sized compile-time-empty sentinel on `wasm32` single-agent builds
+/// where `SharedArrayBuffer` and `Atomics` are absent from the guest surface.
+#[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
+pub(crate) type SharedBuffersSet = rustc_hash::FxHashSet<u32>;
+
+#[cfg(all(feature = "wasm-single-agent", target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct SharedBuffersSet;
+
+#[cfg(all(feature = "wasm-single-agent", target_arch = "wasm32"))]
+impl SharedBuffersSet {
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    pub(crate) fn contains(&self, _k: &u32) -> bool {
+        false
+    }
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn insert(&mut self, _k: u32) -> bool {
+        false
+    }
+}
+
 pub(crate) struct JitGuardedMap {
     map: rustc_hash::FxHashMap<u32, u32>,
     /// 0 = empty (the native call lane may skip this map's per-callee
@@ -2378,12 +2499,18 @@ impl JitGuardedMap {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nonempty_raw == 0
+    }
+
     pub(crate) fn insert(&mut self, flags: &mut u8, bit: u8, k: u32, v: u32) -> Option<u32> {
         self.nonempty_raw = 1;
         *flags |= bit;
         self.map.insert(k, v)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn remove(&mut self, flags: &mut u8, bit: u8, k: &u32) -> Option<u32> {
         let out = self.map.remove(k);
         let non_empty = !self.map.is_empty();
@@ -2396,6 +2523,23 @@ impl JitGuardedMap {
 
     pub(crate) fn retain<F: FnMut(&u32, &mut u32) -> bool>(&mut self, flags: &mut u8, bit: u8, f: F) {
         self.map.retain(f);
+        let non_empty = !self.map.is_empty();
+        self.nonempty_raw = u8::from(non_empty);
+        if !non_empty {
+            *flags &= !bit;
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn prune_freed_both(
+        &mut self,
+        flags: &mut u8,
+        bit: u8,
+        freed: &[u32],
+        ready: &[u32],
+        live: &[bool],
+    ) {
+        crate::vm::gc::SlotKeyed::prune_freed_both(&mut self.map, freed, ready, live);
         let non_empty = !self.map.is_empty();
         self.nonempty_raw = u8::from(non_empty);
         if !non_empty {
@@ -4115,7 +4259,7 @@ pub struct Vm<'p> {
     regexp_result_props: crate::slot_table::SlotTable<RegexpResultProps, true>,
     /// Resizable ArrayBuffers: heap idx → maxByteLength. Presence marks a buffer
     /// as resizable (a side table avoids changing the ArrayBuffer heap variant).
-    ab_max: crate::slot_table::YoungTrackMap<u32, usize>,
+    ab_max: crate::slot_table::YoungTrackMap<u32, u32>,
     /// Length-tracking TypedArrays/DataViews (created on a resizable buffer with
     /// no explicit length): heap idx set. Their effective length follows the
     /// buffer's current byte length.
@@ -4550,10 +4694,11 @@ pub struct Vm<'p> {
     /// `shared_buffers` so property/prototype/`instanceof` resolution treats it as
     /// shared (growable instead of resizable, never detached, `SharedArrayBuffer`
     /// toStringTag). 0 until setup.
+    #[cfg_attr(all(feature = "wasm-single-agent", target_arch = "wasm32"), allow(dead_code))]
     sab_ctor: u32,
     sab_proto: u32,
     /// Heap indices of ArrayBuffers that are actually SharedArrayBuffers.
-    shared_buffers: rustc_hash::FxHashSet<u32>,
+    shared_buffers: SharedBuffersSet,
     /// Heap indices of ArrayBuffers that are immutable (ES2026): their `immutable`
     /// getter is true, they are never resizable/detachable, and writes through a
     /// TypedArray view throw a TypeError.
@@ -4841,6 +4986,7 @@ pub struct Vm<'p> {
     pub(crate) timer_unref: rustc_hash::FxHashSet<u64>,
     /// Monotonic-clock reading at VM construction — the
     /// `$262.agent.monotonicNow()` epoch.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     vm_start_mono_ms: f64,
     /// Cross-agent state for the `$262.agent` worker subsystem (report FIFO +
     /// one handle per started agent). `None` until the first `agent.start` —
@@ -5164,22 +5310,22 @@ pub struct Vm<'p> {
     /// `GetFunctionRealm`. Used so `Reflect.construct(C, args, newTargetFromRealmR)`
     /// with a non-object `newTarget.prototype` falls back to realm R's `%C.prototype%`.
     realms: Vec<rustc_hash::FxHashMap<u32, u32>>,
-    obj_realm: JitGuardedMap,
+    obj_realm: RealmGuardedMap,
     /// A realm constructor's heap index → the MAIN-realm constructor it mirrors, so
     /// `new other.Array()` / `other.Symbol('x')` route to the real construction /
     /// call behaviour (with the realm's prototype + realm tag).
-    realm_ctor_main: rustc_hash::FxHashMap<u32, u32>,
+    realm_ctor_main: RealmOnlyMap<u32>,
     /// A `$262.createRealm()` child realm's GLOBAL object heap index → its realm
     /// id. Doubles as the `active_realm`/`realm_globals` key space for child
     /// realms (disjoint from ShadowRealm instance indices) and as the gate for
     /// the realm-global property interception in `get_member`/`set_prop`.
     /// Keys are GC roots (gc.rs) so the id mapping never goes stale.
-    realm_global_objs: JitGuardedMap,
+    realm_global_objs: RealmGuardedMap,
     /// `other.eval` / `realm.evalScript` function objects (per createRealm child):
     /// fn heap index → (the child's global-object index, kind 0=eval 1=evalScript).
     /// `call_value` intercepts these and runs the code with `active_realm` set to
     /// the child, so its globals bind in the CHILD's table. Keys are GC roots.
-    realm_fns: rustc_hash::FxHashMap<u32, (u32, u8)>,
+    realm_fns: RealmOnlyMap<(u32, u8)>,
     /// The realm of the realm-COPIED built-in currently executing via
     /// `call_native` (None for main-realm built-ins): `this === %RegExp
     /// .prototype%`-style HOME checks resolve against the COPY's realm image
@@ -5189,7 +5335,7 @@ pub struct Vm<'p> {
     /// index): a strict arguments object built for a CHILD-realm function gets
     /// the child's thrower, so the `callee` accessor identity is stable within
     /// a realm and distinct across realms. Values are GC roots.
-    realm_throw_type_errors: rustc_hash::FxHashMap<u32, u32>,
+    realm_throw_type_errors: RealmOnlyMap<u32>,
     /// An explicit `fn.prototype = value` assignment, for ANY value — including a
     /// NON-object (undefined/null/primitive) which the `prototypes` map (heap-only)
     /// can't hold. Consulted FIRST by the `.prototype` read / `prototype_of` /
@@ -5353,6 +5499,7 @@ pub struct Vm<'p> {
     /// undefined` is true, ToBoolean is false, and calling it returns undefined —
     /// yet it is otherwise an ordinary object (and `Object.is`/`===` do NOT treat
     /// it as undefined).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     is_htmldda: rustc_hash::FxHashSet<u32>,
     /// Scalar mirror of the singleton `is_htmldda` member, or `u32::MAX` before
     /// globals are installed / if the set ever stops being a singleton. The set
@@ -5360,6 +5507,7 @@ pub struct Vm<'p> {
     /// `ZIPP_NO_HTMLDDA_SCALAR=1` fallback; setup is the sole insertion site, so
     /// an exact integer comparison can replace a randomized hash-table probe on
     /// the hot `typeof` / loose-null / truthiness paths.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     htmldda_idx: u32,
     /// VM-construction-latched same-binary ablation for `htmldda_idx`.
     htmldda_scalar_enabled: bool,
@@ -5489,6 +5637,7 @@ pub struct Vm<'p> {
     throw_type_error: Value,
     iterator_ctor: u32,
     /// The test262 `$262` host object (0 until set up).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     dollar262: u32,
     /// Whether to install `$262` at all.
     ///
@@ -5962,7 +6111,7 @@ mod text_codec;
 mod field_stream;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 mod function_literal_jit;
-mod gc;
+pub(crate) mod gc;
 mod helpers_datetime;
 mod helpers_json;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

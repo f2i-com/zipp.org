@@ -33,6 +33,7 @@ env_off_switch! {
     /// `ZIPP_NO_ARR_MUTATE_DIRECT=1`: `Vm::array_mutate_fast` sends `shift`
     /// and `unshift` through `array_method`, and a captured call of either
     /// goes there too, as before.
+    #[cfg(not(feature = "meter-only"))]
     fn arr_mutate_direct_enabled() = "ZIPP_NO_ARR_MUTATE_DIRECT"
 }
 

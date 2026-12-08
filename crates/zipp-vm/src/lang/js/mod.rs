@@ -46,13 +46,21 @@ pub(super) fn compile(source: &str, goal: ScriptGoal) -> Result<ScriptState, Str
 
 /// The compiled script under `goal`, as text.
 pub(super) fn compile_to_text(source: &str, goal: ScriptGoal) -> Result<String, String> {
-    // Do not ignore the per-call script goal when inspecting bytecode.
-    let allow_return = match goal {
-        ScriptGoal::Pure => false,
-        ScriptGoal::Compat => true,
-        ScriptGoal::Inherit => !crate::front::pure_script_goal(),
-    };
-    let ast = crate::front::parse_script_with(source, allow_return, false)?;
-    let program = crate::compile::compile_main_program(&ast, source)?;
-    Ok(format!("{program:#?}"))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Do not ignore the per-call script goal when inspecting bytecode.
+        let allow_return = match goal {
+            ScriptGoal::Pure => false,
+            ScriptGoal::Compat => true,
+            ScriptGoal::Inherit => !crate::front::pure_script_goal(),
+        };
+        let ast = crate::front::parse_script_with(source, allow_return, false)?;
+        let program = crate::compile::compile_main_program(&ast, source)?;
+        Ok(format!("{program:#?}"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (source, goal);
+        Err("bytecode text output is not built for wasm32".into())
+    }
 }

@@ -480,7 +480,9 @@ pub(crate) fn possible_instants(zone: u16, local: i64) -> Vec<i64> {
             out.push(t);
         }
     }
-    out.sort_unstable();
+    if out.len() == 2 && out[0] > out[1] {
+        out.swap(0, 1);
+    }
     out
 }
 

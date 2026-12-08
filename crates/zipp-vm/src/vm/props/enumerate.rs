@@ -650,8 +650,6 @@ impl<'p> Vm<'p> {
                 let mut slot_names: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 if obj.heap_index() == self.global_this && self.global_this != 0 {
-                    let listed: std::collections::HashSet<&str> =
-                        names.iter().map(String::as_str).collect();
                     let mut add: Vec<String> = Vec::new();
                     for (i, n) in self.program.global_names.iter().enumerate() {
                         let iu = i as u32;
@@ -664,13 +662,12 @@ impl<'p> Vm<'p> {
                             && n != crate::vm::native::HOST_CALL_NAME
                             && n != crate::vm::native::PY_TENSOR_NAME
                             && m.pos(n).is_none()
-                            && !listed.contains(n.as_str())
                         {
                             add.push(n.clone());
                         }
                     }
                     for n in self.eval_pool_property_names() {
-                        if m.pos(n).is_none() && !listed.contains(n) {
+                        if m.pos(n).is_none() {
                             add.push(n.to_string());
                         }
                     }

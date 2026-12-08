@@ -55,7 +55,7 @@ fn split_deferred_captures(
     body: &[ast::Stmt],
     captured: &mut HashSet<String>,
     box_later: bool,
-    deferred_fns: &rustc_hash::FxHashMap<usize, usize>,
+    deferred_fns: &[(u32, u32)],
 ) -> (HashSet<String>, HashSet<String>) {
     if !box_later || captured.is_empty() {
         return (HashSet::default(), HashSet::default());
@@ -92,6 +92,47 @@ pub(super) fn copy_box_enabled() -> bool {
             on == 1
         }
     }
+}
+
+#[inline(never)]
+fn emit_body_stmts(
+    fc: &mut FnCompiler<'_>,
+    body: &[ast::Stmt],
+    entry_fns: bool,
+    has_top_using: bool,
+    deferred_fns: &[(u32, u32)],
+) -> R<()> {
+    if entry_fns {
+        for (fi, s) in body.iter().enumerate() {
+            if let ast::Stmt::FnDecl(f) = s {
+                if !deferred_fns.iter().any(|&(df, _)| df == fi as u32) {
+                    fc.func_decl(f)?;
+                }
+            }
+        }
+    }
+    if has_top_using {
+        // A function/generator/async/arrow body with a top-level `using`
+        // disposes its resources on return/throw — same finally desugar as a block.
+        fc.compile_using_block(body, entry_fns)?;
+    } else {
+        for (si, s) in body.iter().enumerate() {
+            if !deferred_fns.is_empty() {
+                for &(fi, at) in deferred_fns {
+                    if at as usize == si {
+                        if let ast::Stmt::FnDecl(f) = &body[fi as usize] {
+                            fc.func_decl(f)?;
+                        }
+                    }
+                }
+            }
+            if entry_fns && matches!(s, ast::Stmt::FnDecl(_)) {
+                continue;
+            }
+            fc.stmt(s)?;
+        }
+    }
+    Ok(())
 }
 
 impl Compiler {
@@ -550,7 +591,7 @@ impl Compiler {
         let deferred_fns = if box_later && copy_box_enabled() && !has_top_using {
             capture::deferred_fn_decls(params_ast, self_name, body, &captured)
         } else {
-            rustc_hash::FxHashMap::default()
+            Vec::new()
         };
         let (late_boxed, copy_boxed) = split_deferred_captures(
             params,
@@ -1225,53 +1266,7 @@ impl Compiler {
         // before the body): `eval('initial = f; function f(){}')` reads the
         // function, not the caller's prior var value.
         let entry_fns = !is_script || !fc.cx.script_binds_globals || fc.cx.eval_mode;
-        if entry_fns {
-            for (fi, s) in body.iter().enumerate() {
-                if let ast::Stmt::FnDecl(f) = s {
-                    if !deferred_fns.contains_key(&fi) {
-                        fc.func_decl(f)?;
-                    }
-                }
-            }
-        }
-
-        if has_top_using {
-            // A function/generator/async body with a top-level `using` disposes its
-            // resources on return/throw — same finally desugar as a block.
-            fc.compile_using_block(body, entry_fns)?;
-        } else {
-            let mut defer_buckets: Vec<Vec<usize>> = if deferred_fns.is_empty() {
-                Vec::new()
-            } else {
-                let mut bk = vec![Vec::new(); body.len()];
-                for (&fi, &at) in &deferred_fns {
-                    bk[at].push(fi);
-                }
-                for list in &mut bk {
-                    if list.len() > 1 {
-                        list.sort_unstable();
-                    }
-                }
-                bk
-            };
-            for (si, s) in body.iter().enumerate() {
-                if let Some(list) = defer_buckets.get_mut(si) {
-                    for fi in list.drain(..) {
-                        if let ast::Stmt::FnDecl(f) = &body[fi] {
-                            fc.func_decl(f)?;
-                        }
-                    }
-                }
-                // Top-level function declarations were materialised at entry above
-                // (or deferred right before their first referencing statement).
-                if entry_fns {
-                    if let ast::Stmt::FnDecl(_) = s {
-                        continue;
-                    }
-                }
-                fc.stmt(s)?;
-            }
-        }
+        emit_body_stmts(&mut fc, body, entry_fns, has_top_using, &deferred_fns)?;
         fc.cx.in_strict = parent_strict; // restore: nested compiles are done
         fc.cx.new_target_ok = parent_nt;
         // An eval script returns its accumulated completion value; everything else
@@ -1388,14 +1383,13 @@ impl Compiler {
             || !fields.is_empty()
             || !computed_inits.is_empty()
             || params_ast.is_some_and(|pa| capture::params_reference("arguments", pa)));
-        let empty_deferred = rustc_hash::FxHashMap::default();
         let (cls_late_boxed, cls_copy_boxed) = split_deferred_captures(
             params,
             params_ast,
             body,
             &mut captured,
             cls_box_later,
-            &empty_deferred,
+            &[],
         );
         // Class bodies are always strict, regardless of the enclosing scope.
         let parent_strict = self.in_strict;
@@ -1762,7 +1756,7 @@ impl Compiler {
             {
                 capture::deferred_fn_decls(Some(&a.params), None, &b.stmts, &captured)
             }
-            _ => rustc_hash::FxHashMap::default(),
+            _ => Vec::new(),
         };
         let (arrow_late_boxed, arrow_copy_boxed) = match &a.body {
             ast::ArrowBody::Block(b) => split_deferred_captures(
@@ -1960,49 +1954,8 @@ impl Compiler {
                 // Function declarations are materialised at entry, as in a
                 // function body: a reference textually above the declaration
                 // (`const t = [g]; function g() {}`) already sees the function.
-                for (fi, s) in b.stmts.iter().enumerate() {
-                    if let ast::Stmt::FnDecl(f) = s {
-                        if !arrow_deferred_fns.contains_key(&fi) {
-                            fc.func_decl(f)?;
-                        }
-                    }
-                }
-                if FnCompiler::block_has_using(&b.stmts) {
-                    // A top-level `using` / `await using` disposes on every
-                    // exit, as in any function body. Compiling the statements
-                    // one by one registered the resource into no scope, so an
-                    // arrow's resources were never disposed (and an async
-                    // arrow never awaited its `await using`).
-                    fc.compile_using_block(&b.stmts, true)?;
-                } else {
-                    let mut defer_buckets: Vec<Vec<usize>> = if arrow_deferred_fns.is_empty() {
-                        Vec::new()
-                    } else {
-                        let mut bk = vec![Vec::new(); b.stmts.len()];
-                        for (&fi, &at) in &arrow_deferred_fns {
-                            bk[at].push(fi);
-                        }
-                        for list in &mut bk {
-                            if list.len() > 1 {
-                                list.sort_unstable();
-                            }
-                        }
-                        bk
-                    };
-                    for (si, s) in b.stmts.iter().enumerate() {
-                        if let Some(list) = defer_buckets.get_mut(si) {
-                            for fi in list.drain(..) {
-                                if let ast::Stmt::FnDecl(f) = &b.stmts[fi] {
-                                    fc.func_decl(f)?;
-                                }
-                            }
-                        }
-                        if let ast::Stmt::FnDecl(_) = s {
-                            continue;
-                        }
-                        fc.stmt(s)?;
-                    }
-                }
+                let arrow_has_using = FnCompiler::block_has_using(&b.stmts);
+                emit_body_stmts(&mut fc, &b.stmts, true, arrow_has_using, &arrow_deferred_fns)?;
                 fc.emit(Instr::ReturnUndefined);
             }
         }

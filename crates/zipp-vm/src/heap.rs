@@ -8976,6 +8976,7 @@ impl SharedMem {
     /// concurrent agent may win the race with a larger growth between the
     /// caller's validation and this update, so retry against the newly observed
     /// length and reject the request if it has become a shrink.
+    #[cfg_attr(all(feature = "wasm-single-agent", target_arch = "wasm32"), allow(dead_code))]
     pub fn grow_byte_len(&self, n: usize) -> bool {
         if n > self.cap {
             return false;
@@ -9109,6 +9110,7 @@ impl AbData {
     /// Monotonic counterpart to [`AbData::resize_bytes`], used by
     /// `SharedArrayBuffer.prototype.grow`. Returns false when `n` is below the
     /// live length (including a concurrent growth observed by SharedMem's CAS).
+    #[cfg_attr(all(feature = "wasm-single-agent", target_arch = "wasm32"), allow(dead_code))]
     pub fn grow_bytes(&mut self, n: usize) -> bool {
         note_buffer_moved();
         match self {

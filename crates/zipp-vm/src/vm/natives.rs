@@ -1480,6 +1480,7 @@ impl<'p> Vm<'p> {
     /// intrinsic itself.
     #[inline]
     pub(crate) fn native_home(&self, main_proto: u32) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = self.native_callee_realm {
             if let Some(&rp) = self.realms.get(r as usize).and_then(|m| m.get(&main_proto)) {
                 return rp;
@@ -1497,6 +1498,7 @@ impl<'p> Vm<'p> {
     /// `$262.createRealm()` hands a realm-copied method to another realm.
     pub(crate) fn alloc_array_current_realm(&mut self, items: Vec<Value>) -> Value {
         let idx = self.heap.alloc_array_settled(items);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = self.native_callee_realm {
             let home = self.native_home(self.arr_proto);
             if home != self.arr_proto {
@@ -1519,6 +1521,7 @@ impl<'p> Vm<'p> {
     /// object `idx` the caller has just allocated by another route.
     #[inline]
     pub(crate) fn adopt_current_realm_object(&mut self, idx: u32) -> Value {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = self.native_callee_realm {
             let home = self.native_home(self.obj_proto);
             if home != self.obj_proto {
@@ -1533,18 +1536,23 @@ impl<'p> Vm<'p> {
     /// Unlike ordinary objects/arrays, exotics have a kind-specific implicit
     /// prototype, so a foreign result needs both an explicit prototype link
     /// and the realm tag used by GetFunctionRealm/constructor fallbacks.
+    #[inline]
     pub(crate) fn adopt_native_result_realm(&mut self, idx: u32, main_proto: u32) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = self.native_callee_realm {
             self.adopt_fresh_result_to_realm(idx, main_proto, r);
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (idx, main_proto);
     }
 
     /// Explicit-realm form for a newly allocated result whose realm comes from
     /// another spec input rather than the currently executing native (notably
     /// NewPromiseCapability's constructor C). Callers must pass a fresh object:
     /// this intentionally cannot be used to retag user-provided inputs.
+    #[inline]
     pub(crate) fn adopt_fresh_result_to_realm(&mut self, idx: u32, main_proto: u32, realm: u32) {
-        if realm == 0 {
+        if self.realm_global_objs.is_empty() || realm == 0 {
             return;
         }
         if let Some(&home) = self
@@ -1750,7 +1758,7 @@ impl<'p> Vm<'p> {
     /// `realm_adopt_error` with an explicit target realm (used where the FUNCTION
     /// whose call failed is known, e.g. calling a realm class without `new`).
     pub(crate) fn realm_adopt_error_to(&mut self, err: Value, r: u32) {
-        if !err.is_heap() {
+        if self.realm_global_objs.is_empty() || !err.is_heap() {
             return;
         }
         let idx = err.heap_index();
@@ -1782,7 +1790,7 @@ impl<'p> Vm<'p> {
     /// Re-link a primitive wrapper created BY realm `r`'s machinery (sloppy
     /// `this` boxing, `other.Object(bigint)`) to the realm's wrapper prototype.
     pub(crate) fn realm_box_proto(&mut self, boxed: Value, r: u32) {
-        if !boxed.is_heap() {
+        if self.realm_global_objs.is_empty() || !boxed.is_heap() {
             return;
         }
         let main_p = match self.heap.get(boxed.heap_index()) {
@@ -3158,6 +3166,7 @@ impl<'p> Vm<'p> {
                 }
                 Value::UNDEFINED
             }
+            #[cfg(not(target_arch = "wasm32"))]
             AGENT_MONOTONIC_NOW => {
                 Value::num(crate::vm::clock::now_mono_ms() - self.vm_start_mono_ms)
             }
@@ -3193,10 +3202,12 @@ impl<'p> Vm<'p> {
                 self.dispose_async_step(cap, Some(reason));
                 Value::UNDEFINED
             }
+            #[cfg(not(target_arch = "wasm32"))]
             AGENT_GET_REPORT => match self.agent_pop_report() {
                 Some(s) => self.alloc_str(s),
                 None => Value::NULL,
             },
+            #[cfg(not(target_arch = "wasm32"))]
             AGENT_START => {
                 // Spawn a concurrent worker agent (its own thread + Vm/realm)
                 // and BLOCK until it signals it is running (INTERPRETING.md).
@@ -3205,6 +3216,7 @@ impl<'p> Vm<'p> {
                 self.agent_start(src)?;
                 Value::UNDEFINED
             }
+            #[cfg(not(target_arch = "wasm32"))]
             AGENT_BROADCAST => {
                 // Blocks until every started agent has RETRIEVED the SAB
                 // (workers ack on receipt, before their callback runs).
@@ -3216,15 +3228,16 @@ impl<'p> Vm<'p> {
                 self.agent_broadcast(sab, id)?;
                 Value::UNDEFINED
             }
-            #[cfg(not(feature = "wasm-single-agent"))]
+            #[cfg(all(not(feature = "wasm-single-agent"), not(target_arch = "wasm32")))]
             AGENT_RECEIVE_BROADCAST => {
                 // Worker-side: register cb(sab, id) for the next broadcast.
                 // GC ROOT (gc.rs traces broadcast_cb).
                 self.broadcast_cb = args.first().copied().unwrap_or(Value::UNDEFINED);
                 Value::UNDEFINED
             }
-            #[cfg(feature = "wasm-single-agent")]
+            #[cfg(all(feature = "wasm-single-agent", not(target_arch = "wasm32")))]
             AGENT_RECEIVE_BROADCAST => Value::UNDEFINED,
+            #[cfg(not(target_arch = "wasm32"))]
             AGENT_REPORT => {
                 // ToString(x) onto the shared FIFO the main agent's
                 // getReport() pops. Workers report; main pushing is harmless.
@@ -3235,6 +3248,7 @@ impl<'p> Vm<'p> {
             }
             // Marks the worker done; its thread may linger parked on the
             // broadcast channel (process exit reaps it — one test per process).
+            #[cfg(not(target_arch = "wasm32"))]
             AGENT_LEAVING => Value::UNDEFINED,
             // The Annex-B call-assignment-target rewrite's deferred PutValue
             // error (see lib.rs annexb_call_target_rewrite): always throws.
@@ -3243,35 +3257,20 @@ impl<'p> Vm<'p> {
                     "ReferenceError: Invalid left-hand side in assignment",
                 ))
             }
-            GLOBAL_PRINT => {
-                // As console.log: inspect each
-                // argument into one bounded buffer, append one stdout line.
+            GLOBAL_PRINT | CONSOLE_LOG | CONSOLE_INFO | CONSOLE_DEBUG | CONSOLE_WARN
+            | CONSOLE_ERROR => {
+                // Inspect each argument into one bounded buffer, append one line.
                 let line = self.inspect_line(args.len(), |i| args[i]);
                 #[cfg(feature = "instrument")]
                 self.instrument_output_line(&line)
                     .map_err(|msg| Thrown(msg.into()))?;
-                self.push_console_line(line, false);
-                Value::UNDEFINED
-            }
-            CONSOLE_LOG | CONSOLE_INFO | CONSOLE_DEBUG => {
-                let line = self.inspect_line(args.len(), |i| args[i]);
-                #[cfg(feature = "instrument")]
-                self.instrument_output_line(&line)
-                    .map_err(|msg| Thrown(msg.into()))?;
-                self.push_console_line(line, false);
-                Value::UNDEFINED
-            }
-            CONSOLE_WARN | CONSOLE_ERROR => {
-                let line = self.inspect_line(args.len(), |i| args[i]);
-                #[cfg(feature = "instrument")]
-                self.instrument_output_line(&line)
-                    .map_err(|msg| Thrown(msg.into()))?;
-                self.push_console_line(line, true);
+                self.push_console_line(line, matches!(id, CONSOLE_WARN | CONSOLE_ERROR));
                 Value::UNDEFINED
             }
             PERFORMANCE_NOW => {
                 Value::num(crate::vm::clock::now_mono_ms() - self.start_mono_ms)
             }
+            #[cfg(not(target_arch = "wasm32"))]
             AGENT_SLEEP => {
                 let ms = self
                     .to_number_coerce(args.first().copied().unwrap_or(Value::UNDEFINED))?
@@ -4174,7 +4173,8 @@ impl<'p> Vm<'p> {
             ITER_CONCAT => self.iterator_concat(args)?,
             ITER_ZIP => self.iterator_zip(a0, a1, false)?,
             ITER_ZIPKEYED => self.iterator_zip(a0, a1, true)?,
-            // test262 `$262.detachArrayBuffer(ab)` / `$262.gc()`.
+            // test262 `$262.detachArrayBuffer(ab)` / `$262.gc()` / `$262.evalScript(src)`.
+            #[cfg(not(target_arch = "wasm32"))]
             DOLLAR262_DETACH => {
                 if let Some(buf) = self.as_array_buffer(a0) {
                     self.require_buffer_unpinned(buf, "detach")?;
@@ -4188,7 +4188,9 @@ impl<'p> Vm<'p> {
                 }
                 Value::NULL
             }
+            #[cfg(not(target_arch = "wasm32"))]
             DOLLAR262_GC => Value::UNDEFINED,
+            #[cfg(not(target_arch = "wasm32"))]
             DOLLAR262_EVAL_SCRIPT => {
                 self.require_external_code_enabled()?;
                 let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -5172,6 +5174,7 @@ impl<'p> Vm<'p> {
                 // never consults this proto accessor, so there's no recursion).
                 self.get_member(this, name, this)?
             }
+            #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
             SAB_GROW => {
                 let ok = this.is_heap() && self.shared_buffers.contains(&this.heap_index());
                 if !ok {
@@ -5182,6 +5185,7 @@ impl<'p> Vm<'p> {
                 self.arraybuffer_method(this.heap_index(), "grow", args)?
                     .unwrap_or(Value::UNDEFINED)
             }
+            #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
             SAB_SLICE => {
                 // Brand check: a SharedArrayBuffer receiver only (a plain
                 // ArrayBuffer must NOT pass through SAB's slice).
@@ -5237,9 +5241,12 @@ impl<'p> Vm<'p> {
                 {
                     // AsyncGeneratorEnqueue: a non-async-generator `this` REJECTS the
                     // returned promise with a TypeError, not a synchronous throw.
-                    let err = self.alloc_error_from_message(&format!(
-                        "TypeError: {name} called on a non-async-generator object"
-                    ));
+                    let msg = Thrown::join3(
+                        "TypeError: ",
+                        name,
+                        " called on a non-async-generator object",
+                    );
+                    let err = self.alloc_error_from_message(&msg.0);
                     let p = self.alloc_promise();
                     self.reject(p, err);
                     Value::heap(p)
@@ -5251,6 +5258,7 @@ impl<'p> Vm<'p> {
             SHADOWREALM_EVALUATE | SHADOWREALM_IMPORTVALUE => {
                 self.shadowrealm_op(id, this, args)?
             }
+            #[cfg(not(all(feature = "wasm-single-agent", target_arch = "wasm32")))]
             _ if (SAB_GETTER_BASE..SAB_GETTER_BASE + SAB_GETTERS.len() as u16).contains(&id) => {
                 let name = SAB_GETTERS[(id - SAB_GETTER_BASE) as usize];
                 if !(this.is_heap() && self.shared_buffers.contains(&this.heap_index())) {

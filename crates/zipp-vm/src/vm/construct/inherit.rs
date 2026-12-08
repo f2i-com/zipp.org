@@ -184,9 +184,7 @@ impl<'p> Vm<'p> {
             // Proxy over a function, say — silently answered `false`.
             if hi != Value::UNDEFINED && hi != Value::NULL && !self.is_callable(hi)
             {
-                return Err(Thrown(
-                    "TypeError: Symbol.hasInstance handler is not callable".into(),
-                ));
+                return Err(Thrown::from_static("TypeError: Symbol.hasInstance handler is not callable"));
             }
         }
         // With no @@hasInstance method, the RHS must be callable and
@@ -205,9 +203,7 @@ impl<'p> Vm<'p> {
                 || (self.symbol_ctor != 0 && c.heap_index() == self.symbol_ctor)
                 || (self.bigint_ctor != 0 && c.heap_index() == self.bigint_ctor));
         if !c_callable {
-            return Err(Thrown(
-                "TypeError: Right-hand side of 'instanceof' is not callable".into(),
-            ));
+            return Err(Thrown::from_static("TypeError: Right-hand side of 'instanceof' is not callable"));
         }
         self.ordinary_has_instance(c, v)
     }

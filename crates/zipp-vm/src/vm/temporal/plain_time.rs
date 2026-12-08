@@ -120,7 +120,7 @@ impl<'p> Vm<'p> {
                     if let Some(x) = raw[slot] {
                         if reject {
                             if x < 0 || x > mx {
-                                return Err(Thrown(format!("RangeError: {nm} out of range")));
+                                return Err(Thrown::join3("RangeError: ", nm, " out of range"));
                             }
                             f[slot] = x;
                         } else {

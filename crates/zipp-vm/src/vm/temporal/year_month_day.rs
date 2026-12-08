@@ -325,7 +325,7 @@ impl<'p> Vm<'p> {
                 let s = self.heap.str_cow(cv.heap_index()).unwrap().into_owned();
                 return match calendar_id_from_string(&s) {
                     Some(id) => calendar_by_id(&id).ok_or_else(|| {
-                        Thrown(format!("RangeError: unsupported calendar \"{id}\""))
+                        Thrown::join3("RangeError: unsupported calendar \"", &id, "\"")
                     }),
                     None => Err(Thrown::join3("RangeError: invalid calendar \"", &*s, "\"")),
                 };

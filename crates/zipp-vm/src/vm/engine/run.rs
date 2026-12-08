@@ -358,9 +358,7 @@ impl<'p> Vm<'p> {
         let base = 0usize;
         let top_regs = top.reg_count as usize;
         if self.regs_would_overflow(top_regs) {
-            return Err(Thrown(
-                "RangeError: script exceeded its memory budget".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: script exceeded its memory budget"));
         }
         self.regs.resize(top_regs, Value::UNDEFINED);
         self.bump_regs_hw(top_regs);
@@ -750,7 +748,7 @@ impl<'p> Vm<'p> {
                     return self.call_value_plain(callee, this, args, func_id, closure);
                 }
                 HeapObj::Native(id)
-                    if self.realm_global_objs.nonempty_raw == 0 && self.realm_fns.is_empty() =>
+                    if self.realm_global_objs.is_empty() && self.realm_fns.is_empty() =>
                 {
                     let id = *id;
                     return self.call_native(id, this, args);
@@ -896,9 +894,7 @@ impl<'p> Vm<'p> {
                     return Err(Thrown::join3("TypeError: ", &self.display(target), " is not a function"));
                 }
                 if revoked {
-                    return Err(Thrown(
-                        "TypeError: Cannot perform 'apply' on a revoked proxy".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Cannot perform 'apply' on a revoked proxy"));
                 }
                 // A getter may return a fresh callable Proxy as the trap. On
                 // its recursive entry neither that callee nor the generated
@@ -1157,9 +1153,7 @@ impl<'p> Vm<'p> {
                     }
                     return Ok(built);
                 }
-                return Err(Thrown(
-                    "TypeError: Constructor Intl service requires 'new'".into(),
-                ));
+                return Err(Thrown::from_static("TypeError: Constructor Intl service requires 'new'"));
             }
         }
         // A realm constructor called as a plain function (`other.Symbol('x')`,
@@ -1267,7 +1261,7 @@ impl<'p> Vm<'p> {
         // realm boundary to suspend, without two extra Option probes per call.
         // JitGuardedMap has no DerefMut and updates this write-through byte on
         // every mutation; createRealm globals are rooted and never removed.
-        if self.realm_global_objs.nonempty_raw == 0 {
+        if self.realm_global_objs.is_empty() {
             return self.call_value_plain_body(callee, this, args, func_id, closure);
         }
         let caller_native_realm = self.native_callee_realm.take();
@@ -1335,9 +1329,7 @@ impl<'p> Vm<'p> {
             return Ok(self.alloc_async(func_id, closure, this, args));
         }
         if self.frames.len() >= MAX_FRAMES {
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         // Both native entries below want a compiled body, which a VM with its
         // JIT off has none of: the two calls were a twentieth of a Proxy trap
@@ -1367,9 +1359,7 @@ impl<'p> Vm<'p> {
         // Never grow past the pinned capacity (would realloc and dangle a live
         // native window pointer) — throw a catchable RangeError instead.
         if self.regs_would_overflow(new_base + callee_regs) {
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         self.regs.resize(new_base + callee_regs, Value::UNDEFINED);
         self.regs[new_base] = this; // reg 0 = this
@@ -2048,9 +2038,7 @@ impl<'p> Vm<'p> {
             if self.regs.len() > win {
                 self.regs.truncate(win);
             }
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         if state.this_obj.is_heap() {
             let hi = state.this_obj.heap_index();
@@ -2229,7 +2217,7 @@ impl<'p> Vm<'p> {
         if !self.jit_enabled
             || !cval.is_heap()
             || !obj.is_heap()
-            || self.realm_global_objs.nonempty_raw != 0
+            || !self.realm_global_objs.is_empty()
             || !self.obj_realm.is_empty()
         {
             return None;
@@ -2889,7 +2877,7 @@ impl<'p> Vm<'p> {
         base: usize,
         ip: usize,
     ) -> Result<Value, Thrown> {
-        if self.realm_global_objs.nonempty_raw == 0 {
+        if self.realm_global_objs.is_empty() {
             return self.resume_frame_window_body(callee, func_id, closure, base, ip);
         }
         let caller_native_realm = self.native_callee_realm.take();
@@ -2913,9 +2901,7 @@ impl<'p> Vm<'p> {
     ) -> Result<Value, Thrown> {
         if self.frames.len() >= MAX_FRAMES {
             self.drop_lazy_handlers(base);
-            return Err(Thrown(
-                "RangeError: Maximum call stack size exceeded".into(),
-            ));
+            return Err(Thrown::from_static("RangeError: Maximum call stack size exceeded"));
         }
         let stop_depth = self.frames.len();
         let new_target = std::mem::replace(&mut self.pending_new_target, Value::UNDEFINED);
@@ -3783,9 +3769,7 @@ impl<'p> Vm<'p> {
                 [crate::parse::ast::Stmt::Expr(crate::parse::ast::Expr::Function(_))]
             )
         {
-            return Err(Thrown(
-                "SyntaxError: function body is not a standalone FunctionBody".into(),
-            ));
+            return Err(Thrown::from_static("SyntaxError: function body is not a standalone FunctionBody"));
         }
         // A direct eval in a PARAMETER DEFAULT: its sloppy var/function names
         // may not collide with the param-scope bindings (params + implicit
@@ -3822,9 +3806,7 @@ impl<'p> Vm<'p> {
                     crate::parse::ast::VarKind::Using
                         | crate::parse::ast::VarKind::AwaitUsing))
         }) {
-            return Err(Thrown(
-                "SyntaxError: using declarations may not appear at eval top level".into(),
-            ));
+            return Err(Thrown::from_static("SyntaxError: using declarations may not appear at eval top level"));
         }
         // A DIRECT eval sees the caller's lexical private scope: the declared
         // NAMES gate the compile-time early error; the brand CHAIN drives the

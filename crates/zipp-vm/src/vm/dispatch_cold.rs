@@ -355,9 +355,7 @@ impl<'p> Vm<'p> {
                 match self.ta_effective_len(it.heap_index()) {
                     Some(n) => (n, false),
                     None => {
-                        return Err(Thrown(
-                            "TypeError: TypedArray iterator: the viewed buffer is detached or out of bounds".into(),
-                        ))
+                        return Err(Thrown::from_static("TypeError: TypedArray iterator: the viewed buffer is detached or out of bounds"))
                     }
                 }
             }
@@ -571,9 +569,7 @@ impl<'p> Vm<'p> {
                     && self.eval_const_globals.contains(&idx)
                     && !self.globals[idx as usize].is_uninitialized()
                 {
-                    return Err(Thrown(
-                        "TypeError: Assignment to constant variable.".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Assignment to constant variable."));
                 }
                 // The same for a top-level `const` of the main program. Its
                 // own code never stores to one after the first (that is a
@@ -586,9 +582,7 @@ impl<'p> Vm<'p> {
                 if !self.globals[idx as usize].is_uninitialized()
                     && self.program.const_globals.binary_search(&idx).is_ok()
                 {
-                    return Err(Thrown(
-                        "TypeError: Assignment to constant variable.".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Assignment to constant variable."));
                 }
                 if self.globals[idx as usize].is_uninitialized() {
                     // A script lexical's slot is in its TDZ: this store is
@@ -781,10 +775,7 @@ impl<'p> Vm<'p> {
                     || cd.static_getters.iter().any(|(n, _)| n == "prototype")
                     || cd.static_setters.iter().any(|(n, _)| n == "prototype")
                 {
-                    return Err(Thrown(
-                        "TypeError: Classes may not have a static property named 'prototype'"
-                            .into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Classes may not have a static property named 'prototype'"));
                 }
                 // `extends superclass`: the superclass must be `null` (proto
                 // parent null) or a constructor â€” anything else (a plain
@@ -806,10 +797,7 @@ impl<'p> Vm<'p> {
                             extends_null = true;
                             None
                         } else if !ctor_like {
-                            return Err(Thrown(
-                                "TypeError: Class extends value is not a constructor or null"
-                                    .into(),
-                            ));
+                            return Err(Thrown::from_static("TypeError: Class extends value is not a constructor or null"));
                         } else {
                             // protoParent = Get(superclass, "prototype") â€” runs
                             // an accessor `prototype` (exactly once) and must be
@@ -821,10 +809,7 @@ impl<'p> Vm<'p> {
                             if proto_parent != Value::NULL
                                 && !self.is_object_value(proto_parent)
                             {
-                                return Err(Thrown(
-                                    "TypeError: Class extends value does not have valid prototype property"
-                                        .into(),
-                                ));
+                                return Err(Thrown::from_static("TypeError: Class extends value does not have valid prototype property"));
                             }
                             Some(pv.heap_index())
                         }
@@ -1142,10 +1127,7 @@ impl<'p> Vm<'p> {
                 // `static prototype(){}` is an early SyntaxError caught by the
                 // parser; this guards the computed form `static ['prototype']`).
                 if matches!(kind, 3 | 4 | 5) && kstr == "prototype" {
-                    return Err(Thrown(
-                        "TypeError: Classes may not have a static property named 'prototype'"
-                            .into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Classes may not have a static property named 'prototype'"));
                 }
                 let fv = self.materialize_callable(func, base, cur_closure);
                 // A class-body callable carries the class's lexical brand
@@ -2426,9 +2408,7 @@ impl<'p> Vm<'p> {
                     ip += 1;
                 } else {
                     if !self.is_object_value(v) {
-                        return Err(Thrown(
-                            "TypeError: an 'await using' declaration value is not an object".into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: an 'await using' declaration value is not an object"));
                     }
                     let mut method = self.get_member(v, "@@asyncDispose", v)?;
                     // Only the @@dispose FALLBACK gets the result-discarding
@@ -2439,10 +2419,7 @@ impl<'p> Vm<'p> {
                         sync_fallback = true;
                     }
                     if !self.is_callable(method) {
-                        return Err(Thrown(
-                            "TypeError: the 'await using' value has no callable [Symbol.asyncDispose] or [Symbol.dispose]"
-                                .into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: the 'await using' value has no callable [Symbol.asyncDispose] or [Symbol.dispose]"));
                     }
                     let disposer = if sync_fallback {
                         // The first use compiles the shim with an eval;
@@ -2902,10 +2879,7 @@ impl<'p> Vm<'p> {
                         self.set(base, dst, v)
                     }
                     None => {
-                        return Err(Thrown(
-                            "ReferenceError: class binding accessed before initialization"
-                                .into(),
-                        ));
+                        return Err(Thrown::from_static("ReferenceError: class binding accessed before initialization"));
                     }
                 }
                 ip += 1;
@@ -3384,9 +3358,7 @@ impl<'p> Vm<'p> {
                 let t = self.get(base, target);
                 // CanBeHeldWeakly: any object, or a non-registered Symbol.
                 if !self.can_be_held_weakly(t) {
-                    return Err(Thrown(
-                        "TypeError: WeakRef: target cannot be held weakly".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: WeakRef: target cannot be held weakly"));
                 }
                 self.keep_during_job(t);
                 let wr_idx = self.heap.alloc(HeapObj::WeakRef(t));
@@ -3432,9 +3404,7 @@ impl<'p> Vm<'p> {
             Instr::NewFinalizationRegistry { dst, cleanup } => {
                 let cb = self.get(base, cleanup);
                 if self.type_of(cb) != "function" {
-                    return Err(Thrown(
-                        "TypeError: FinalizationRegistry: cleanup callback must be callable".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: FinalizationRegistry: cleanup callback must be callable"));
                 }
                 let fr_idx = self.heap.alloc(HeapObj::FinalizationRegistry(Box::new(crate::heap::FinRegData {
                     cleanup: cb,
@@ -3453,9 +3423,7 @@ impl<'p> Vm<'p> {
                 // executor is not callable (spec step 2) — it does NOT
                 // produce a rejected promise.
                 if !self.is_callable(exec) {
-                    return Err(Thrown(
-                        "TypeError: Promise resolver is not a function".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Promise resolver is not a function"));
                 }
                 let p = self.alloc_promise();
                 // Publish before invoking the executor. Besides matching
@@ -3657,10 +3625,7 @@ impl<'p> Vm<'p> {
                 let cell = self.closure_upvalue(cur_closure, idx);
                 let v = self.heap.cell_get(cell);
                 if v.is_uninitialized() {
-                    return Err(Thrown(
-                        "ReferenceError: cannot access a lexical binding before initialization"
-                            .to_string(),
-                    ));
+                    return Err(Thrown::from_static("ReferenceError: cannot access a lexical binding before initialization"));
                 }
                 self.set(base, dst, v);
                 ip += 1;
@@ -3674,17 +3639,13 @@ impl<'p> Vm<'p> {
                 let cell = self.closure_upvalue(cur_closure, idx);
                 // Captured `const` (see UpvalSet) — throws in both modes.
                 if !self.const_cells.is_empty() && self.const_cells.contains(&cell) {
-                    return Err(Thrown(
-                        "TypeError: Assignment to constant variable.".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Assignment to constant variable."));
                 }
                 // Immutable own-name binding (see UpvalSet).
                 if !self.fn_name_cells.is_empty() && self.fn_name_cells.contains(&cell) {
                     let f = self.frames.last().unwrap().func;
                     if self.func(f as usize).is_strict {
-                        return Err(Thrown(
-                            "TypeError: Assignment to constant variable.".into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: Assignment to constant variable."));
                     }
                     ip += 1;
                     return Ok(ColdFlow::Next(ip));
@@ -3692,10 +3653,7 @@ impl<'p> Vm<'p> {
                 // TDZ: a lexical cell still UNINITIALIZED rejects the
                 // assignment (mirrors UpvalSet).
                 if self.heap.cell_get(cell).is_uninitialized() {
-                    return Err(Thrown(
-                        "ReferenceError: cannot access a lexical binding before initialization"
-                            .to_string(),
-                    ));
+                    return Err(Thrown::from_static("ReferenceError: cannot access a lexical binding before initialization"));
                 }
                 self.heap.cell_set(cell, v);
                 ip += 1;
@@ -3748,10 +3706,7 @@ impl<'p> Vm<'p> {
                 let k = self.coerce_index_key(kv)?;
                 let key = self.key_of(k);
                 if key == "prototype" {
-                    return Err(Thrown(
-                        "TypeError: Classes may not have a static property named 'prototype'"
-                            .into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Classes may not have a static property named 'prototype'"));
                 }
                 // DefineField (CreateDataPropertyOrThrow), not [[Set]]:
                 // `static ['name'] = v` replaces the constructor's own
@@ -3827,17 +3782,11 @@ impl<'p> Vm<'p> {
                     ip += 1;
                 } else {
                     if !self.is_object_value(v) {
-                        return Err(Thrown(
-                            "TypeError: a 'using' declaration value is not an object"
-                                .into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: a 'using' declaration value is not an object"));
                     }
                     let method = self.get_member(v, "@@dispose", v)?;
                     if !self.is_callable(method) {
-                        return Err(Thrown(
-                            "TypeError: the 'using' value's [Symbol.dispose] is not a function"
-                                .into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: the 'using' value's [Symbol.dispose] is not a function"));
                     }
                     let disposer = Value::heap(self.heap.alloc(HeapObj::Bound {
                         target: method,
@@ -3921,9 +3870,7 @@ impl<'p> Vm<'p> {
                     self.set(base, has_dst, Value::bool(false));
                 } else if !self.is_callable(m) {
                     // GetMethod: present but not callable.
-                    return Err(Thrown(
-                        "TypeError: the iterator's 'return' is not a function".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: the iterator's 'return' is not a function"));
                 } else {
                     // `ret == dst`: AsyncIteratorClose's bare call.
                     let args: &[Value] = if ret == dst { &[] } else { &[r] };
@@ -3948,16 +3895,12 @@ impl<'p> Vm<'p> {
                     // propagates INSTEAD of the TypeError), then a TypeError
                     // for the protocol violation.
                     self.iterator_close(it)?;
-                    return Err(Thrown(
-                        "TypeError: the iterator does not provide a 'throw' method".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: the iterator does not provide a 'throw' method"));
                 }
                 if !self.is_callable(m) {
                     // GetMethod: present-but-not-callable is a TypeError
                     // (no close — the abrupt GetMethod rejects directly).
-                    return Err(Thrown(
-                        "TypeError: the iterator does not provide a 'throw' method".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: the iterator does not provide a 'throw' method"));
                 }
                 let res = self.call_value(m, it, &[e])?;
                 self.set(base, dst, res);
@@ -5031,9 +4974,7 @@ impl<'p> Vm<'p> {
             if !sv.is_nullish() {
                 let adder = self.get_member(m, "set", m)?;
                 if !self.is_callable(adder) {
-                    return Err(Thrown(
-                        "TypeError: Map.prototype.set is not callable".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Map.prototype.set is not callable"));
                 }
                 let iter = self.get_iterator_object(sv)?;
                 let mut native_work = 0u64;
@@ -5049,9 +4990,7 @@ impl<'p> Vm<'p> {
                     }
                     if !self.is_object_value(e) {
                         self.iterator_close_quiet(iter);
-                        return Err(Thrown(
-                            "TypeError: Map iterable entry is not an object".into(),
-                        ));
+                        return Err(Thrown::from_static("TypeError: Map iterable entry is not an object"));
                     }
                     let k = match self.get_index(e, Value::int(0)) {
                         Ok(k) => k,
@@ -5084,9 +5023,7 @@ impl<'p> Vm<'p> {
             if !sv.is_nullish() {
                 let adder = self.get_member(set_v, "add", set_v)?;
                 if !self.is_callable(adder) {
-                    return Err(Thrown(
-                        "TypeError: Set.prototype.add is not callable".into(),
-                    ));
+                    return Err(Thrown::from_static("TypeError: Set.prototype.add is not callable"));
                 }
                 let iter = self.get_iterator_object(sv)?;
                 let mut native_work = 0u64;
@@ -5176,7 +5113,11 @@ impl<'p> Vm<'p> {
     pub(crate) fn throw_in_fn(&self, func_id: u32, err: Thrown) -> Thrown {
         let f = self.func(func_id as usize);
         let name: &str = if f.name.is_empty() { "<anonymous>" } else { &f.name };
-        Thrown(format!("{} (in {name})", err.0))
+        let mut s = err.0;
+        s.push_str(" (in ");
+        s.push_str(name);
+        s.push(')');
+        Thrown(s)
     }
 
     #[inline(never)]
