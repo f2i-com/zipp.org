@@ -5954,8 +5954,21 @@ impl Thrown {
         if e.starts_with("SyntaxError: ") || e.starts_with("RangeError: ") {
             Self(e)
         } else {
-            Self(format!("SyntaxError: {e}"))
+            Self::join2("SyntaxError: ", &e)
         }
+    }
+
+    /// Out-of-line multi-piece error builder avoiding inline `core::fmt::Arguments`
+    /// setup in cold error paths across native, JS WASM, and Lite WASM.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn join(parts: &[&str]) -> Self {
+        let cap: usize = parts.iter().map(|p| p.len()).sum();
+        let mut s = String::with_capacity(cap);
+        for p in parts {
+            s.push_str(p);
+        }
+        Self(s)
     }
 
     /// Out-of-line 2-piece error builder avoiding inline `core::fmt::Arguments`
@@ -5963,21 +5976,14 @@ impl Thrown {
     #[cold]
     #[inline(never)]
     pub(crate) fn join2(a: &str, b: &str) -> Self {
-        let mut s = String::with_capacity(a.len() + b.len());
-        s.push_str(a);
-        s.push_str(b);
-        Self(s)
+        Self::join(&[a, b])
     }
 
     /// Out-of-line 3-piece error builder avoiding inline `core::fmt::Arguments`.
     #[cold]
     #[inline(never)]
     pub(crate) fn join3(a: &str, b: &str, c: &str) -> Self {
-        let mut s = String::with_capacity(a.len() + b.len() + c.len());
-        s.push_str(a);
-        s.push_str(b);
-        s.push_str(c);
-        Self(s)
+        Self::join(&[a, b, c])
     }
 }
 

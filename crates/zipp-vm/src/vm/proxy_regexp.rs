@@ -282,6 +282,66 @@ fn regex_reconcile_transient(
     Ok(())
 }
 
+#[cfg(feature = "safe-sandbox")]
+#[inline(never)]
+fn regex_reserve_pre(
+    vm: &mut Vm<'_>,
+    reservation: &mut super::instrument::RegexTransientReservation,
+    len: usize,
+    capacity: usize,
+    additional: usize,
+    elem_size: usize,
+) -> Result<usize, Thrown> {
+    let target = len.saturating_add(additional);
+    let requested_bytes = target.saturating_sub(capacity).saturating_mul(elem_size);
+    vm.instrument_grow_regex_transient(reservation, requested_bytes)
+        .map_err(|m| Thrown(m.into()))?;
+    Ok(requested_bytes)
+}
+
+#[cfg(feature = "safe-sandbox")]
+#[inline(never)]
+fn regex_reserve_post(
+    vm: &mut Vm<'_>,
+    reservation: &mut super::instrument::RegexTransientReservation,
+    reserved_ok: bool,
+    old_capacity: usize,
+    new_capacity: usize,
+    elem_size: usize,
+    requested_bytes: usize,
+) -> Result<(), Thrown> {
+    if !reserved_ok {
+        vm.instrument_shrink_regex_transient(reservation, requested_bytes);
+        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
+    }
+    let actual_bytes = new_capacity
+        .saturating_sub(old_capacity)
+        .saturating_mul(elem_size);
+    regex_reconcile_transient(vm, reservation, requested_bytes, actual_bytes)
+}
+
+#[cfg(feature = "safe-sandbox")]
+#[inline(never)]
+fn regex_geometric_target(
+    vm: &mut Vm<'_>,
+    len: usize,
+    capacity: usize,
+    additional: usize,
+    max_capacity: usize,
+) -> Result<Option<usize>, Thrown> {
+    let required = len
+        .checked_add(additional)
+        .filter(|required| *required <= max_capacity)
+        .ok_or_else(|| Thrown(vm.instrument_regex_memory_exhausted().into()))?;
+    if required <= capacity {
+        return Ok(None);
+    }
+    let target = required
+        .max(capacity.saturating_mul(2).max(4))
+        .min(max_capacity);
+    Ok(Some(target - len))
+}
+
 /// Charge a native Vec's requested backing before allocation, then reconcile
 /// the provisional charge with the capacity Rust actually retained.
 #[cfg(feature = "safe-sandbox")]
@@ -291,21 +351,26 @@ fn regex_try_reserve_exact<T>(
     values: &mut Vec<T>,
     additional: usize,
 ) -> Result<(), Thrown> {
-    let target = values.len().saturating_add(additional);
-    let requested_growth = target.saturating_sub(values.capacity());
-    let requested_bytes = requested_growth.saturating_mul(std::mem::size_of::<T>());
-    vm.instrument_grow_regex_transient(reservation, requested_bytes)
-        .map_err(|m| Thrown(m.into()))?;
+    let elem_size = std::mem::size_of::<T>();
     let old_capacity = values.capacity();
-    if values.try_reserve_exact(additional).is_err() {
-        vm.instrument_shrink_regex_transient(reservation, requested_bytes);
-        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
-    }
-    let actual_bytes = values
-        .capacity()
-        .saturating_sub(old_capacity)
-        .saturating_mul(std::mem::size_of::<T>());
-    regex_reconcile_transient(vm, reservation, requested_bytes, actual_bytes)
+    let requested_bytes = regex_reserve_pre(
+        vm,
+        reservation,
+        values.len(),
+        old_capacity,
+        additional,
+        elem_size,
+    )?;
+    let ok = values.try_reserve_exact(additional).is_ok();
+    regex_reserve_post(
+        vm,
+        reservation,
+        ok,
+        old_capacity,
+        values.capacity(),
+        elem_size,
+        requested_bytes,
+    )
 }
 
 /// Fallibly grow a repeatedly-appended Vec geometrically while charging the
@@ -319,18 +384,12 @@ fn regex_try_reserve_geometric<T>(
     additional: usize,
     max_capacity: usize,
 ) -> Result<(), Thrown> {
-    let required = values
-        .len()
-        .checked_add(additional)
-        .filter(|required| *required <= max_capacity)
-        .ok_or_else(|| Thrown(vm.instrument_regex_memory_exhausted().into()))?;
-    if required <= values.capacity() {
-        return Ok(());
+    if let Some(grow_by) =
+        regex_geometric_target(vm, values.len(), values.capacity(), additional, max_capacity)?
+    {
+        regex_try_reserve_exact(vm, reservation, values, grow_by)?;
     }
-    let target = required
-        .max(values.capacity().saturating_mul(2).max(4))
-        .min(max_capacity);
-    regex_try_reserve_exact(vm, reservation, values, target - values.len())
+    Ok(())
 }
 
 #[cfg(feature = "safe-sandbox")]
@@ -340,20 +399,17 @@ fn regex_try_reserve_string_exact(
     value: &mut String,
     additional: usize,
 ) -> Result<(), Thrown> {
-    let target = value.len().saturating_add(additional);
-    let requested = target.saturating_sub(value.capacity());
-    vm.instrument_grow_regex_transient(reservation, requested)
-        .map_err(|message| Thrown(message.into()))?;
     let old_capacity = value.capacity();
-    if value.try_reserve_exact(additional).is_err() {
-        vm.instrument_shrink_regex_transient(reservation, requested);
-        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
-    }
-    regex_reconcile_transient(
+    let requested = regex_reserve_pre(vm, reservation, value.len(), old_capacity, additional, 1)?;
+    let ok = value.try_reserve_exact(additional).is_ok();
+    regex_reserve_post(
         vm,
         reservation,
+        ok,
+        old_capacity,
+        value.capacity(),
+        1,
         requested,
-        value.capacity().saturating_sub(old_capacity),
     )
 }
 

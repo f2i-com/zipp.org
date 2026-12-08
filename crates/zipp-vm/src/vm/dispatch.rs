@@ -6260,7 +6260,7 @@ impl<'p> Vm<'p> {
         name: &str,
     ) -> Result<(u32, u32), Thrown> {
         self.resolve_callable(v)
-            .map_err(|Thrown(msg)| Thrown(format!("{msg} (property \"{name}\")")))
+            .map_err(|Thrown(msg)| Thrown::join(&[&msg, " (property \"", name, "\")"]))
     }
 
     /// `resolve_callable`, except a NON-callable born in a createRealm child (a
@@ -7381,9 +7381,13 @@ impl<'p> Vm<'p> {
                 } else {
                     &f.name
                 };
-                return Err(Thrown(format!(
-                    "ReferenceError: {name} is not defined (in {fname})"
-                )));
+                return Err(Thrown::join(&[
+                    "ReferenceError: ",
+                    &name,
+                    " is not defined (in ",
+                    fname,
+                    ")",
+                ]));
             }
             let gobj = Value::heap(self.global_this);
             let val = self.get_prop(gobj, &name)?;

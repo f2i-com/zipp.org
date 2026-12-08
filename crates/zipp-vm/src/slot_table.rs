@@ -164,6 +164,32 @@ fn resident_bytes_index(
         .saturating_add(page_bytes)
 }
 
+#[inline(never)]
+fn unlink_key<const FLAT: bool>(
+    keys: &mut Vec<u32>,
+    pages: &mut [Option<Page>],
+    flat: &mut [u32],
+    bloom: &mut [u64],
+    nonempty: &mut u8,
+    p: usize,
+) {
+    keys.swap_remove(p);
+    if p < keys.len() {
+        let moved = keys[p];
+        if FLAT {
+            flat[moved as usize] = p as u32;
+        } else if let Some(Some(page)) = pages.get_mut((moved >> PAGE_BITS) as usize) {
+            page.pos[(moved & PAGE_MASK) as usize] = p as u32;
+        }
+    }
+    if keys.is_empty() {
+        *nonempty = 0;
+        if FLAT {
+            bloom.fill(0);
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn flat_grow_inner(flat: &mut Vec<u32>, bloom: &mut Vec<u64>, at: usize) {
@@ -417,19 +443,17 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
 
     /// Drop the dense entry at `p` and repair the index for whatever `swap_remove`
     /// moved into its place. The caller has already cleared `p`'s own key.
+    #[inline]
     fn unlink(&mut self, p: usize) -> V {
         let v = self.vals.swap_remove(p);
-        self.keys.swap_remove(p);
-        if p < self.keys.len() {
-            let moved = self.keys[p];
-            self.set_pos(moved, p as u32);
-        }
-        if self.vals.is_empty() {
-            self.nonempty = 0;
-            if FLAT {
-                self.bloom.fill(0);
-            }
-        }
+        unlink_key::<FLAT>(
+            &mut self.keys,
+            &mut self.pages,
+            &mut self.flat,
+            &mut self.bloom,
+            &mut self.nonempty,
+            p,
+        );
         v
     }
 
@@ -612,8 +636,13 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         self.retain_live_with_drop(live, drop);
     }
 
-    #[inline(never)]
+    #[inline]
     pub(crate) fn retain_live_with_drop<D: FnMut(V)>(&mut self, live: &[bool], mut on_drop: D) {
+        self.retain_live_dyn(live, &mut on_drop);
+    }
+
+    #[inline(never)]
+    fn retain_live_dyn(&mut self, live: &[bool], on_drop: &mut dyn FnMut(V)) {
         let mut i = 0;
         while i < self.vals.len() {
             let k = self.keys[i];
@@ -665,13 +694,24 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         self.prune_freed_slices_with_drop(freed, ready, live, drop);
     }
 
-    #[inline(never)]
+    #[inline]
     pub(crate) fn prune_freed_slices_with_drop<D: FnMut(V)>(
         &mut self,
         freed: &[u32],
         ready: &[u32],
         live: &[bool],
         mut on_drop: D,
+    ) {
+        self.prune_freed_slices_dyn(freed, ready, live, &mut on_drop);
+    }
+
+    #[inline(never)]
+    fn prune_freed_slices_dyn(
+        &mut self,
+        freed: &[u32],
+        ready: &[u32],
+        live: &[bool],
+        on_drop: &mut dyn FnMut(V),
     ) {
         if self.vals.is_empty() {
             self.fresh_keys.clear();
@@ -698,7 +738,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
             }
         }
         if self.vals.len() <= total_dead {
-            self.retain_live_with_drop(live, on_drop);
+            self.retain_live_dyn(live, on_drop);
         } else {
             for slice in [freed, ready] {
                 for i in slice {

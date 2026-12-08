@@ -1065,9 +1065,11 @@ impl<'p> Vm<'p> {
         }
         let offs = self.to_js_string(offv)?;
         if !valid_offset_string(&offs) {
-            return Err(Thrown(format!(
-                "RangeError: invalid offset string \"{offs}\""
-            )));
+            return Err(Thrown::join3(
+                "RangeError: invalid offset string \"",
+                &offs,
+                "\"",
+            ));
         }
         Ok(parse_offset_ns(&offs).map(|n| n as i64))
     }

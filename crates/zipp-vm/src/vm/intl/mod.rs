@@ -810,9 +810,13 @@ impl<'p> Vm<'p> {
                         if matches!(prev_style.as_str(), "numeric" | "2-digit")
                             && !matches!(s.as_str(), "numeric" | "2-digit")
                         {
-                            return Err(Thrown(format!(
-                                "RangeError: {unit} style {s} cannot follow a numeric unit"
-                            )));
+                            return Err(Thrown::join(&[
+                                "RangeError: ",
+                                unit,
+                                " style ",
+                                s,
+                                " cannot follow a numeric unit",
+                            ]));
                         }
                     }
                     // GetUnitOptions' display default is "always" unless a rule

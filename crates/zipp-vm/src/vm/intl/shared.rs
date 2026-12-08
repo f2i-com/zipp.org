@@ -361,9 +361,12 @@ impl<'p> Vm<'p> {
     /// validation half of `opt_string_raw`.
     pub(crate) fn unit_allowed(&self, s: &str, key: &str, allowed: &[&str]) -> Result<(), Thrown> {
         if !allowed.is_empty() && !allowed.contains(&s) {
-            return Err(Thrown(format!(
-                "RangeError: Value {s} out of range for option {key}"
-            )));
+            return Err(Thrown::join(&[
+                "RangeError: Value ",
+                &s,
+                " out of range for option ",
+                key,
+            ]));
         }
         Ok(())
     }
@@ -763,9 +766,12 @@ impl<'p> Vm<'p> {
                     return Err(Thrown::join2("RangeError: invalid hourCycle option: ", &v));
                 }
                 if key != "hc" && !lt::is_type_sequence(&v) {
-                    return Err(Thrown(format!(
-                        "RangeError: invalid {opt_name} option: {v}"
-                    )));
+                    return Err(Thrown::join(&[
+                        "RangeError: invalid ",
+                        opt_name,
+                        " option: ",
+                        &v,
+                    ]));
                 }
                 t.set_u(key, Some(canon_ext_value(&v)));
             }
@@ -787,9 +793,10 @@ impl<'p> Vm<'p> {
         }
         if let Some(ns) = self.opt_string_opt(options, "numberingSystem", &[])? {
             if !lt::is_type_sequence(&ns) {
-                return Err(Thrown(format!(
-                    "RangeError: invalid numberingSystem option: {ns}"
-                )));
+                return Err(Thrown::join2(
+                    "RangeError: invalid numberingSystem option: ",
+                    &ns,
+                ));
             }
             t.set_u("nu", Some(canon_ext_value(&ns)));
         }

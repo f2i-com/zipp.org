@@ -267,7 +267,7 @@ impl<V, S: std::hash::BuildHasher> SlotKeyed for std::collections::HashMap<u32, 
             return;
         }
         if self.capacity() <= freed.len() + ready.len() {
-            self.retain(|&k, _| live[k as usize]);
+            self.retain_marked(live);
         } else {
             hashmap_remove_slice(self, freed);
             hashmap_remove_slice(self, ready);
@@ -302,7 +302,7 @@ impl<S: std::hash::BuildHasher> SlotKeyed for std::collections::HashSet<u32, S> 
             return;
         }
         if self.capacity() <= freed.len() + ready.len() {
-            self.retain(|&k| live[k as usize]);
+            self.retain_marked(live);
         } else {
             hashset_remove_slice(self, freed);
             hashset_remove_slice(self, ready);
@@ -768,45 +768,6 @@ impl Vm<'_> {
             // Any young reference stored into a pinned built-in is reached via
             // the write barrier (`remset` / `scan_roots` / `value_remset`).
             debug_assert!(marks[..floor].iter().all(|&m| m));
-        }
-        // Out-of-line mark helpers keep ~100 cold root sites from each inlining
-        // `Vec::push`'s growth slow path inside `mark_roots`, and bundle the
-        // mark context behind a single pointer (2 args per call site instead of
-        // 5-6) to shrink WASM code size; the two hot loops (`regs`, `globals`)
-        // stay inline.
-        struct RootMark<'a> {
-            heap: &'a crate::heap::Heap,
-            marks: &'a mut [bool],
-            stack: &'a mut Vec<u32>,
-            n: usize,
-        }
-        impl RootMark<'_> {
-            #[inline(never)]
-            fn idx(&mut self, i: usize) {
-                if i < self.n && !self.marks[i] {
-                    self.marks[i] = true;
-                    if !self.heap.is_leaf_slot(i) {
-                        self.stack.push(i as u32);
-                    }
-                }
-            }
-            #[inline(never)]
-            fn val(&mut self, v: Value) {
-                if v.is_heap() {
-                    let i = v.heap_index() as usize;
-                    if i < self.n && !self.marks[i] {
-                        self.marks[i] = true;
-                        if !self.heap.is_leaf_slot(i) {
-                            self.stack.push(v.heap_index());
-                        }
-                    }
-                }
-            }
-            #[inline(always)]
-            fn is_marked(&self, k: u32) -> bool {
-                let i = k as usize;
-                i < self.n && self.marks[i]
-            }
         }
         let heap = &self.heap;
         macro_rules! root_val_hot {
@@ -2677,29 +2638,41 @@ impl Vm<'_> {
     }
 
     fn trace_edges(&self, idx: u32, marks: &mut [bool], stack: &mut Vec<u32>, n: usize) {
-        #[cfg(not(feature = "safe-sandbox"))]
+        #[cfg(target_arch = "wasm32")]
+        let mut rm = RootMark {
+            heap: &self.heap,
+            marks,
+            stack,
+            n,
+        };
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "safe-sandbox")))]
         assert!(marks.len() >= n && self.heap.leaf_table_len() >= n);
         macro_rules! m_val {
             ($v:expr) => {{
-                let v: Value = $v;
-                if v.is_heap() {
-                    let i = v.heap_index() as usize;
-                    if i < n {
-                        #[cfg(not(feature = "safe-sandbox"))]
-                        unsafe {
-                            let m = marks.get_unchecked_mut(i);
-                            if !*m {
-                                *m = true;
-                                if !self.heap.is_leaf_slot_unchecked(i) {
-                                    stack.push(v.heap_index());
+                #[cfg(target_arch = "wasm32")]
+                rm.val($v);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let v: Value = $v;
+                    if v.is_heap() {
+                        let i = v.heap_index() as usize;
+                        if i < n {
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            unsafe {
+                                let m = marks.get_unchecked_mut(i);
+                                if !*m {
+                                    *m = true;
+                                    if !self.heap.is_leaf_slot_unchecked(i) {
+                                        stack.push(v.heap_index());
+                                    }
                                 }
                             }
-                        }
-                        #[cfg(feature = "safe-sandbox")]
-                        if !marks[i] {
-                            marks[i] = true;
-                            if !self.heap.is_leaf_slot(i) {
-                                stack.push(v.heap_index());
+                            #[cfg(feature = "safe-sandbox")]
+                            if !marks[i] {
+                                marks[i] = true;
+                                if !self.heap.is_leaf_slot(i) {
+                                    stack.push(v.heap_index());
+                                }
                             }
                         }
                     }
@@ -2708,25 +2681,52 @@ impl Vm<'_> {
         }
         macro_rules! m_idx {
             ($i:expr) => {{
-                let i = $i as usize;
-                if i < n {
-                    #[cfg(not(feature = "safe-sandbox"))]
-                    unsafe {
-                        let m = marks.get_unchecked_mut(i);
-                        if !*m {
-                            *m = true;
-                            if !self.heap.is_leaf_slot_unchecked(i) {
+                #[cfg(target_arch = "wasm32")]
+                rm.idx($i as usize);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let i = $i as usize;
+                    if i < n {
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        unsafe {
+                            let m = marks.get_unchecked_mut(i);
+                            if !*m {
+                                *m = true;
+                                if !self.heap.is_leaf_slot_unchecked(i) {
+                                    stack.push(i as u32);
+                                }
+                            }
+                        }
+                        #[cfg(feature = "safe-sandbox")]
+                        if !marks[i] {
+                            marks[i] = true;
+                            if !self.heap.is_leaf_slot(i) {
                                 stack.push(i as u32);
                             }
                         }
                     }
-                    #[cfg(feature = "safe-sandbox")]
-                    if !marks[i] {
-                        marks[i] = true;
-                        if !self.heap.is_leaf_slot(i) {
-                            stack.push(i as u32);
-                        }
-                    }
+                }
+            }};
+        }
+        macro_rules! m_vals {
+            ($slice:expr) => {{
+                let slice: &[Value] = $slice;
+                #[cfg(target_arch = "wasm32")]
+                rm.val_slice(slice);
+                #[cfg(not(target_arch = "wasm32"))]
+                for &v in slice {
+                    m_val!(v);
+                }
+            }};
+        }
+        macro_rules! m_idxs {
+            ($slice:expr) => {{
+                let slice: &[u32] = $slice;
+                #[cfg(target_arch = "wasm32")]
+                rm.idx_slice(slice);
+                #[cfg(not(target_arch = "wasm32"))]
+                for &u in slice {
+                    m_idx!(u);
                 }
             }};
         }
@@ -2734,16 +2734,21 @@ impl Vm<'_> {
         macro_rules! m_objmap {
             ($map:expr) => {{
                 let map = $map;
-                for &v in map.vals_slice() {
-                    m_val!(v);
-                }
-                if map.may_deviate_attrs() {
-                    for a in map.attrs_iter() {
-                        m_val!(a.setter);
+                #[cfg(target_arch = "wasm32")]
+                rm.objmap(map);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    for &v in map.vals_slice() {
+                        m_val!(v);
                     }
-                }
-                if let Some(c) = map.class {
-                    m_idx!(c);
+                    if map.may_deviate_attrs() {
+                        for a in map.attrs_iter() {
+                            m_val!(a.setter);
+                        }
+                    }
+                    if let Some(c) = map.class {
+                        m_idx!(c);
+                    }
                 }
             }};
         }
@@ -2766,19 +2771,13 @@ impl Vm<'_> {
             HeapObj::Closure { upvalues, this_val, .. } => {
                 match upvalues {
                     crate::heap::Upvals::Inline { len, slots } => {
-                        for &u in &slots[..*len as usize] {
-                            m_idx!(u);
-                        }
+                        m_idxs!(&slots[..*len as usize]);
                     }
                     crate::heap::Upvals::Vals { len, vals } => {
-                        for &v in &vals[..*len as usize] {
-                            m_val!(v);
-                        }
+                        m_vals!(&vals[..*len as usize]);
                     }
                     crate::heap::Upvals::Heap(v) => {
-                        for &u in v {
-                            m_idx!(u);
-                        }
+                        m_idxs!(v);
                     }
                 }
                 m_val!(*this_val);
@@ -2787,11 +2786,7 @@ impl Vm<'_> {
             // decorator context's `addInitializer` holds the class value, its
             // `access.get` holds the class and the key. Missing this arm sweeps
             // the class out from under a context object the user kept.
-            HeapObj::NativeClosure { state, .. } => {
-                for &v in state {
-                    m_val!(v);
-                }
-            }
+            HeapObj::NativeClosure { state, .. } => m_vals!(state),
             HeapObj::Cell => m_val!(Value::from_bits(self.heap.cell_mirror_bits(idx))),
             HeapObj::EvalScope(m) => {
                 for v in m.values() {
@@ -2801,19 +2796,13 @@ impl Vm<'_> {
             HeapObj::Bound { target, this, args } => {
                 m_val!(*target);
                 m_val!(*this);
-                for &a in args {
-                    m_val!(a);
-                }
+                m_vals!(args);
             }
             HeapObj::Wrapped { target, .. } => m_val!(*target),
             // `lastIndex` keeps the assigned Value as-is until exec applies
             // ToLength, so an object (a `valueOf` carrier) or string lives here.
             HeapObj::RegExp(re) => m_val!(re.last_index),
-            HeapObj::Array(items) => {
-                for &v in items {
-                    m_val!(v);
-                }
-            }
+            HeapObj::Array(items) => m_vals!(items),
             HeapObj::Object(map) => m_objmap!(map),
             HeapObj::Promise { result, reactions, .. } => {
                 m_val!(*result);
@@ -2826,9 +2815,7 @@ impl Vm<'_> {
             HeapObj::BoundResolver { promise, .. } => m_idx!(*promise),
             HeapObj::Combinator(__c) => {
                 let crate::heap::CombinatorData { results, result, cap_resolve, cap_reject, .. } = &**__c;
-                for &v in results {
-                    m_val!(v);
-                }
+                m_vals!(results);
                 m_idx!(*result);
                 m_val!(*cap_resolve);
                 m_val!(*cap_reject);
@@ -2837,15 +2824,11 @@ impl Vm<'_> {
             HeapObj::Generator(g) => {
                 m_idx!(g.closure);
                 m_val!(g.callee);
-                for &v in &g.regs {
-                    m_val!(v);
-                }
+                m_vals!(&g.regs);
             }
             HeapObj::AsyncGenerator(s) => {
                 m_idx!(s.closure);
-                for &v in &s.regs {
-                    m_val!(v);
-                }
+                m_vals!(&s.regs);
                 for r in &s.queue {
                     m_val!(r.arg);
                     m_idx!(r.promise);
@@ -2854,21 +2837,14 @@ impl Vm<'_> {
             HeapObj::AsyncState(s) => {
                 m_idx!(s.closure);
                 m_val!(s.callee);
-                for &v in &s.regs {
-                    m_val!(v);
-                }
+                m_vals!(&s.regs);
                 m_idx!(s.result);
             }
             HeapObj::Map { keys, vals } => {
-                for &v in keys.iter().chain(vals.iter()) {
-                    m_val!(v);
-                }
+                m_vals!(keys);
+                m_vals!(vals);
             }
-            HeapObj::Set(items) => {
-                for &v in items {
-                    m_val!(v);
-                }
-            }
+            HeapObj::Set(items) => m_vals!(items),
             #[cfg(feature = "python")]
             HeapObj::PyTable(t) => {
                 for v in t.edges() {
@@ -2904,9 +2880,7 @@ impl Vm<'_> {
             HeapObj::Intl { resolved, .. } => m_idx!(*resolved),
             HeapObj::Symbol { desc, .. } => m_val!(*desc),
             HeapObj::Iterator { items, proto, live, .. } => {
-                for &v in items {
-                    m_val!(v);
-                }
+                m_vals!(items);
                 m_idx!(*proto);
                 // A live Map/Set iterator keeps its backing collection alive.
                 if let Some((coll, _)) = live {
@@ -2932,20 +2906,14 @@ impl Vm<'_> {
                     m_val!(*v);
                 }
                 m_objmap!(&c.statics);
-                for &v in &c.computed_field_keys {
-                    m_val!(v);
-                }
+                m_vals!(&c.computed_field_keys);
                 // The ctor / field-thunk upvalue CELLS are roots exactly like a
                 // Closure's `upvalues` (marked at the Closure arm above): nothing
                 // else references them once the defining frame has returned, so
                 // leaving them out swept the cells a nested class closed over and
                 // `new C()` then read a recycled slot (`this.t === undefined`).
-                for &u in &c.ctor_upvalues {
-                    m_idx!(u);
-                }
-                for &u in &c.field_thunk_upvalues {
-                    m_idx!(u);
-                }
+                m_idxs!(&c.ctor_upvalues);
+                m_idxs!(&c.field_thunk_upvalues);
                 // The constructor and field-thunk function values the class
                 // keeps (`Vm::class_body_fn`): nothing else holds them.
                 m_val!(c.ctor_fn);
@@ -2957,19 +2925,12 @@ impl Vm<'_> {
                 // defining frame has returned.
                 if let Some(d) = &c.dec {
                     for chain in d.field_inits.iter().chain(d.elem_extra.iter()) {
-                        for &v in chain {
-                            m_val!(v);
-                        }
+                        m_vals!(chain);
                     }
-                    for &v in d
-                        .keys
-                        .iter()
-                        .chain(d.instance_extra.iter())
-                        .chain(d.static_extra.iter())
-                        .chain(d.class_extra.iter())
-                    {
-                        m_val!(v);
-                    }
+                    m_vals!(&d.keys);
+                    m_vals!(&d.instance_extra);
+                    m_vals!(&d.static_extra);
+                    m_vals!(&d.class_extra);
                     m_val!(d.metadata);
                     // The decorated class is reachable from the ORIGINAL only
                     // through here once the defining frame has returned — but
@@ -2998,9 +2959,7 @@ impl Vm<'_> {
                     && (!use_bloom || self.regexp_result_props.has_coarse(idx))
                 {
                     if let Some(props) = self.regexp_result_props.get(&idx) {
-                        for &v in &props.values {
-                            m_val!(v);
-                        }
+                        m_vals!(&props.values);
                     }
                 }
             }
@@ -3122,6 +3081,73 @@ impl Vm<'_> {
                 }
             }
         }
+    }
+}
+
+/// Out-of-line mark helpers shared by `mark_roots` (all targets) and
+/// `trace_edges` (wasm32), bundling the mark context behind one pointer so
+/// cold root/trace arms do not each inline `Vec::push`'s growth slow path.
+struct RootMark<'a> {
+    heap: &'a crate::heap::Heap,
+    marks: &'a mut [bool],
+    stack: &'a mut Vec<u32>,
+    n: usize,
+}
+
+impl RootMark<'_> {
+    #[inline(never)]
+    fn idx(&mut self, i: usize) {
+        if i < self.n && !self.marks[i] {
+            self.marks[i] = true;
+            if !self.heap.is_leaf_slot(i) {
+                self.stack.push(i as u32);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn val(&mut self, v: Value) {
+        if v.is_heap() {
+            self.idx(v.heap_index() as usize);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn val_slice(&mut self, vals: &[Value]) {
+        for &v in vals {
+            if v.is_heap() {
+                self.idx(v.heap_index() as usize);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn idx_slice(&mut self, idxs: &[u32]) {
+        for &i in idxs {
+            self.idx(i as usize);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn objmap(&mut self, map: &crate::heap::ObjMap) {
+        self.val_slice(map.vals_slice());
+        if map.may_deviate_attrs() {
+            for a in map.attrs_iter() {
+                self.val(a.setter);
+            }
+        }
+        if let Some(c) = map.class {
+            self.idx(c as usize);
+        }
+    }
+
+    #[inline(always)]
+    fn is_marked(&self, k: u32) -> bool {
+        let i = k as usize;
+        i < self.n && self.marks[i]
     }
 }
 

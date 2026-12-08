@@ -48,9 +48,10 @@ impl<'p> Vm<'p> {
         match self.to_js_string(v)?.as_str() {
             "constrain" => Ok(false),
             "reject" => Ok(true),
-            other => Err(Thrown(format!(
-                "RangeError: invalid overflow value: {other}"
-            ))),
+            other => Err(Thrown::join2(
+                "RangeError: invalid overflow value: ",
+                other,
+            )),
         }
     }
 
@@ -197,9 +198,10 @@ impl<'p> Vm<'p> {
                 | "microsecond"
                 | "nanosecond"
         ) {
-            return Err(Thrown(format!(
-                "RangeError: invalid smallestUnit for toString: {su}"
-            )));
+            return Err(Thrown::join2(
+                "RangeError: invalid smallestUnit for toString: ",
+                &su,
+            ));
         }
         Ok(Some(su))
     }
@@ -218,9 +220,10 @@ impl<'p> Vm<'p> {
             Some("millisecond") => Ok((1_000_000, 3, false)),
             Some("microsecond") => Ok((1_000, 6, false)),
             Some("nanosecond") => Ok((1, 9, false)),
-            Some(u) => Err(Thrown(format!(
-                "RangeError: invalid smallestUnit for toString: {u}"
-            ))),
+            Some(u) => Err(Thrown::join2(
+                "RangeError: invalid smallestUnit for toString: ",
+                &u,
+            )),
         }
     }
 

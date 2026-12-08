@@ -4602,10 +4602,13 @@ impl<'p> Vm<'p> {
                     reply
                 } else {
                     let Some(mut host) = self.host.take() else {
-                        return Err(Thrown(format!(
-                            "TypeError: {HOST_CALL_NAME}(\"{kind}\") with no host installed \
-                             (or called re-entrantly from within a host call)"
-                        )));
+                        return Err(Thrown::join(&[
+                            "TypeError: ",
+                            HOST_CALL_NAME,
+                            "(\"",
+                            &kind,
+                            "\") with no host installed (or called re-entrantly from within a host call)",
+                        ]));
                     };
                     let reply = host(&kind, &rest);
                     self.host = Some(host);
@@ -6022,7 +6025,9 @@ impl<'p> Vm<'p> {
                 // RangeError before any lookup. None of these were checked, so
                 // `of("00")`/`of("seconds")` silently echoed the code back.
                 let code = crate::vm::intl::canonical_display_names_code(&ty, &code)
-                    .ok_or_else(|| Thrown(format!("RangeError: invalid {ty} code: {code}")))?;
+                    .ok_or_else(|| {
+                        Thrown::join(&["RangeError: invalid ", &ty, " code: ", &code])
+                    })?;
                 // The `en` calendar names are real CLDR (`localeDisplayNames`);
                 // every other display-name type is data this engine does not
                 // ship, so those codes still take the [[Fallback]] path.
@@ -7295,10 +7300,12 @@ impl<'p> Vm<'p> {
                     .array_method(boxed.heap_index(), m, args)?
                     .unwrap_or(Value::UNDEFINED))
             } else {
-                Err(Thrown(format!(
-                    "TypeError: prototype method {m} called on {}",
-                    self.display(this)
-                )))
+                Err(Thrown::join(&[
+                    "TypeError: prototype method ",
+                    m,
+                    " called on ",
+                    &self.display(this),
+                ]))
             }
         } else {
             let r = match kind {

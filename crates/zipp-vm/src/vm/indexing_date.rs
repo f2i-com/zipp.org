@@ -2674,9 +2674,11 @@ impl<'p> Vm<'p> {
                 if let Some(full) = crate::vm::coerce::format_concat_key_stack(&mut stack_buf, prefix, key.as_int()) {
                     let r = self.delete_property(obj, full);
                     return match r {
-                        Ok(v) if strict && v == Value::bool(false) => Err(Thrown(format!(
-                            "TypeError: Cannot delete property '{full}'"
-                        ))),
+                        Ok(v) if strict && v == Value::bool(false) => Err(Thrown::join3(
+                            "TypeError: Cannot delete property '",
+                            &full,
+                            "'",
+                        )),
                         other => other,
                     };
                 }
@@ -2684,9 +2686,11 @@ impl<'p> Vm<'p> {
                 self.build_concat_key(&mut scratch, name, key.as_int(), func_id);
                 let r = self.delete_property(obj, &scratch);
                 let out = match r {
-                    Ok(v) if strict && v == Value::bool(false) => Err(Thrown(format!(
-                        "TypeError: Cannot delete property '{scratch}'"
-                    ))),
+                    Ok(v) if strict && v == Value::bool(false) => Err(Thrown::join3(
+                        "TypeError: Cannot delete property '",
+                        &scratch,
+                        "'",
+                    )),
                     other => other,
                 };
                 self.idx_key_scratch = scratch;

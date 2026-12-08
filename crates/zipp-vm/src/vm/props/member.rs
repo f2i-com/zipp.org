@@ -2115,10 +2115,13 @@ impl<'p> Vm<'p> {
             // Reading a property of null/undefined throws a TypeError (matches
             // JS); other primitives (number/bool) have no own props here → undef.
             if obj.is_nullish() {
-                return Err(Thrown(format!(
-                    "TypeError: Cannot read properties of {} (reading '{key}')",
-                    if obj.is_null() { "null" } else { "undefined" }
-                )));
+                return Err(Thrown::join(&[
+                    "TypeError: Cannot read properties of ",
+                    if obj.is_null() { "null" } else { "undefined" },
+                    " (reading '",
+                    key,
+                    "')",
+                ]));
             }
             // A number/boolean PRIMITIVE delegates method-as-value access to
             // Number/Boolean.prototype (`(5).toFixed`, `true.valueOf`) — through

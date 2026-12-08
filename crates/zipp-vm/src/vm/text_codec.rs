@@ -137,7 +137,11 @@ impl<'p> Vm<'p> {
             if label != Value::UNDEFINED {
                 let l = self.to_js_string(label)?;
                 codec.encoding = encoding_for_label(&l).ok_or_else(|| {
-                    Thrown(format!("RangeError: The encoding label provided ('{l}') is invalid."))
+                    Thrown::join3(
+                        "RangeError: The encoding label provided ('",
+                        &l,
+                        "') is invalid.",
+                    )
                 })?;
             }
             let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);

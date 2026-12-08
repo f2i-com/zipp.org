@@ -257,10 +257,13 @@ impl<'p> Vm<'p> {
     ) -> Result<i64, Thrown> {
         if let (Some(e), Some(ey)) = (era, era_year) {
             let resolved = cal_resolve_era(cal, &e.to_ascii_lowercase(), ey).ok_or_else(|| {
-                Thrown(format!(
-                    "RangeError: \"{e}\" is not an era of the {} calendar",
-                    cal.id()
-                ))
+                Thrown::join(&[
+                    "RangeError: \"",
+                    e,
+                    "\" is not an era of the ",
+                    cal.id(),
+                    " calendar",
+                ])
             })?;
             // Supplying `year` as well is allowed only when it agrees (the era
             // pair is otherwise the authority — out-of-bounds era years are
@@ -285,10 +288,11 @@ impl<'p> Vm<'p> {
         let val = &s[p + 5..];
         let end = val.find(']').unwrap_or(val.len());
         calendar_by_id(&val[..end]).ok_or_else(|| {
-            Thrown(format!(
-                "RangeError: unsupported calendar \"{}\"",
-                &val[..end]
-            ))
+            Thrown::join3(
+                "RangeError: unsupported calendar \"",
+                &val[..end],
+                "\"",
+            )
         })
     }
 

@@ -3782,18 +3782,22 @@ impl<'p> Vm<'p> {
                         .as_ref()
                         .map_or(false, |c| c.iter().any(|c| *c == n))
                     {
-                        return Err(Thrown(format!(
-                            "SyntaxError: Identifier '{n}' has already been declared"
-                        )));
+                        return Err(Thrown::join3(
+                            "SyntaxError: Identifier '",
+                            &n,
+                            "' has already been declared",
+                        ));
                     }
                     // EvalDeclarationInstantiation step 5: a var/function name
                     // colliding with a LEXICAL binding between the eval's
                     // lexEnv and its varEnv (the calling function) is a
                     // SyntaxError, before any binding is created.
                     if lexical_collisions.iter().any(|c| *c == n) {
-                        return Err(Thrown(format!(
-                            "SyntaxError: Identifier '{n}' has already been declared"
-                        )));
+                        return Err(Thrown::join3(
+                            "SyntaxError: Identifier '",
+                            &n,
+                            "' has already been declared",
+                        ));
                     }
                 }
             }

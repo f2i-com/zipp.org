@@ -179,19 +179,38 @@ pub fn sort_positions(order: &mut [usize], cmp: &mut dyn FnMut(usize, usize) -> 
     order.sort_unstable_by(|&a, &b| cmp(a, b).then(a.cmp(&b)));
 }
 
+#[inline(never)]
+fn sorted_order(n: usize, cmp: &mut dyn FnMut(usize, usize) -> Ordering) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    sort_positions(&mut order, cmp);
+    order
+}
+
+#[inline(never)]
+fn apply_permutation(mut order: Vec<usize>, swap: &mut dyn FnMut(usize, usize)) {
+    for i in 0..order.len() {
+        let mut cur = i;
+        while order[cur] != i {
+            let next = order[cur];
+            swap(cur, next);
+            order[cur] = cur;
+            cur = next;
+        }
+        order[cur] = cur;
+    }
+}
+
 /// `v.sort_by(cmp)`, stable, through [`sort_positions`]. For cold call
 /// sites only: each comparison is an indirect call, and a sort of two or more
-/// elements allocates twice.
+/// elements allocates a single position vector and permutes `v` in place.
 #[doc(hidden)]
 pub fn cold_sort_by<T>(v: &mut Vec<T>, mut cmp: impl FnMut(&T, &T) -> Ordering) {
     let n = v.len();
     if n < 2 {
         return;
     }
-    let mut order: Vec<usize> = (0..n).collect();
-    sort_positions(&mut order, &mut |a, b| cmp(&v[a], &v[b]));
-    let mut slots: Vec<Option<T>> = v.drain(..).map(Some).collect();
-    v.extend(order.into_iter().filter_map(|i| slots[i].take()));
+    let order = sorted_order(n, &mut |a, b| cmp(&v[a], &v[b]));
+    apply_permutation(order, &mut |a, b| v.swap(a, b));
 }
 
 // Given a byte \p b, keep its low \p mask bits, and then shift left by \p shift.

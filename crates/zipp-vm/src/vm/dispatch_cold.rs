@@ -4252,7 +4252,7 @@ impl<'p> Vm<'p> {
                         Ok(x) => x,
                         Err(Thrown(msg)) => {
                             let name = self.display(k);
-                            return Err(Thrown(format!("{msg} (property \"{name}\")")));
+                            return Err(Thrown::join(&[&msg, " (property \"", &name, "\")"]));
                         }
                     }
                 } else {
@@ -6138,9 +6138,11 @@ impl<'p> Vm<'p> {
     ) -> Result<bool, Thrown> {
         if !self.is_object_value(o) {
             let kd = self.display(k);
-            return Err(Thrown(format!(
-                "TypeError: Cannot use 'in' operator to search for '{kd}' in a non-object"
-            )));
+            return Err(Thrown::join3(
+                "TypeError: Cannot use 'in' operator to search for '",
+                &kd,
+                "' in a non-object",
+            ));
         }
         if brand {
             let ctx = self.frames.last().map_or(Value::UNDEFINED, |f| f.callee);

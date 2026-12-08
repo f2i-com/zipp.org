@@ -67,10 +67,15 @@ impl<'p> Vm<'p> {
         if cal.id() == want {
             return Ok(());
         }
-        Err(Thrown(format!(
-            "RangeError: {name} cannot format a {} date with the {want} calendar",
-            cal.id()
-        )))
+        Err(Thrown::join(&[
+            "RangeError: ",
+            name,
+            " cannot format a ",
+            cal.id(),
+            " date with the ",
+            &want,
+            " calendar",
+        ]))
     }
 
     /// One bit per DateTimeFormat component (ECMA-402 Table 7 order).
