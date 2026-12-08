@@ -15886,13 +15886,18 @@ pub(crate) fn emit_arr_search_stub(
     let heap_str_ne = ops.new_dynamic_label();
     let heap_str_next = ops.new_dynamic_label();
     let found_pop = ops.new_dynamic_label();
+    let found_pop2 = ops.new_dynamic_label();
+    let found_zero = ops.new_dynamic_label();
     let found = ops.new_dynamic_label();
     let ret_true = ops.new_dynamic_label();
     let not_found_pop = ops.new_dynamic_label();
+    let not_found_pop2 = ops.new_dynamic_label();
     let not_found = ops.new_dynamic_label();
     let ret_false = ops.new_dynamic_label();
     let decline_pop = ops.new_dynamic_label();
+    let decline_pop2 = ops.new_dynamic_label();
     let decline = ops.new_dynamic_label();
+    let atom_opt = crate::codegen::opt::stub_arr_search_atom_opt_enabled();
 
     dynasm!(ops
         ; => stub
@@ -15977,6 +15982,17 @@ pub(crate) fn emit_arr_search_stub(
 
         // Heap needle: distinguish non-empty flat String vs identity-only Object/Closure/etc.
         ; => needle_heap
+    );
+    if atom_opt {
+        // Every `TAG_HEAP_HI` value equals itself under both `===` and `SameValueZero`
+        // (and `ARR_HOLE_BITS` is not `TAG_HEAP_HI`), so an index-0 pointer match
+        // (`r10 >= 1` guaranteed above) finishes without touching mirrors or atoms.
+        dynasm!(ops
+            ; cmp [r9], r8
+            ; je => found_zero
+        );
+    }
+    dynasm!(ops
         ; mov eax, r8d
         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r11, [r11 + rax * 8]
@@ -16001,22 +16017,42 @@ pub(crate) fn emit_arr_search_stub(
         ; shr rdx, 6
         ; cmp rdx, r11
         ; jae => needle_str_non_atom
-        ; mov rdx, [rdi + JIT_ATOMS_RAW_OFFSET as i32]
-        ; mov r11, rax
-        ; shr r11, 6
-        ; mov r11, [rdx + r11 * 8]
-        ; bt r11, rax
-        ; jnc => needle_str_non_atom
-        ; push rbx
-        ; push rsi
-        ; push rbp
-        ; mov rbx, [rdi + JIT_ATOMS_WORDS_OFFSET as i32]
-        ; mov rsi, rdx
-        ; xor edx, edx
+    );
+    let (atom_found, atom_not_found, atom_decline) = if atom_opt {
+        dynasm!(ops
+            ; mov r11, [rdi + JIT_ATOMS_RAW_OFFSET as i32]
+            ; mov rdx, [r11 + rdx * 8]
+            ; bt rdx, rax
+            ; jnc => needle_str_non_atom
+            ; push rbx
+            ; push rsi
+            ; mov rbx, [rdi + JIT_ATOMS_WORDS_OFFSET as i32]
+            ; mov rsi, r11
+            ; xor edx, edx
+        );
+        (found_pop2, not_found_pop2, decline_pop2)
+    } else {
+        dynasm!(ops
+            ; mov rdx, [rdi + JIT_ATOMS_RAW_OFFSET as i32]
+            ; mov r11, rax
+            ; shr r11, 6
+            ; mov r11, [rdx + r11 * 8]
+            ; bt r11, rax
+            ; jnc => needle_str_non_atom
+            ; push rbx
+            ; push rsi
+            ; push rbp
+            ; mov rbx, [rdi + JIT_ATOMS_WORDS_OFFSET as i32]
+            ; mov rsi, rdx
+            ; xor edx, edx
+        );
+        (found_pop, not_found_pop, decline_pop)
+    };
+    dynasm!(ops
         ; => atom_loop
         ; mov rax, [r9 + rdx * 8]
         ; cmp rax, r8
-        ; je => found_pop
+        ; je => atom_found
         ; mov r11, rax
         ; shr r11, 48
         ; cmp r11d, TAG_HEAP_HI as i32
@@ -16039,14 +16075,14 @@ pub(crate) fn emit_arr_search_stub(
         ; jne => atom_next
         ; mov eax, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
         ; cmp eax, crate::heap::FID_MIRROR_STR as i32
-        ; je => decline_pop
+        ; je => atom_decline
         ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
-        ; je => decline_pop
+        ; je => atom_decline
         ; => atom_next
         ; inc rdx
         ; cmp rdx, r10
         ; jb => atom_loop
-        ; jmp => not_found_pop
+        ; jmp => atom_not_found
 
         // Fast path 2: non-atom flat ASCII string needle (`eax = nidx`).
         ; => needle_str_non_atom
@@ -16183,6 +16219,7 @@ pub(crate) fn emit_arr_search_stub(
 
         ; => found_pop
         ; pop rbp
+        ; => found_pop2
         ; pop rsi
         ; pop rbx
         ; => found
@@ -16192,12 +16229,18 @@ pub(crate) fn emit_arr_search_stub(
         ; mov r10, QWORD INT_TAG as i64
         ; or rax, r10
         ; ret
+        ; => found_zero
+        ; test ecx, ecx
+        ; jnz => ret_true
+        ; mov rax, QWORD Value::int(0).bits() as i64
+        ; ret
         ; => ret_true
         ; mov rax, QWORD Value::TRUE.bits() as i64
         ; ret
 
         ; => not_found_pop
         ; pop rbp
+        ; => not_found_pop2
         ; pop rsi
         ; pop rbx
         ; => not_found
@@ -16211,6 +16254,7 @@ pub(crate) fn emit_arr_search_stub(
 
         ; => decline_pop
         ; pop rbp
+        ; => decline_pop2
         ; pop rsi
         ; pop rbx
         ; => decline

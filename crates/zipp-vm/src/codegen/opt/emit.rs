@@ -126,6 +126,10 @@ struct Em<'a> {
     /// set for `D3Kind::PartialPure` bodies).
     d3_partial_deopt: Option<DynamicLabel>,
     d3_partial_slot: Option<u8>,
+    /// True when the D3 prologue already checked and incremented
+    /// `JIT_CALL_DEPTH_OFFSET` (so nested `call r11` sites skip per-call
+    /// depth inc/dec; Step 45A).
+    d3_prologue_depth: bool,
     /// Per-block reachability to `Term::Return` in D3 mode; blocks with `false`
     /// are dead-end throw/bail paths that emit a single `jmp => d3_deopt`.
     d3_can_ret: Option<&'a [bool]>,
@@ -15785,8 +15789,23 @@ impl Em<'_> {
         } else {
             call_deopt_miss.unwrap_or(miss)
         };
+        if self.d3_deopt.is_some() && !self.d3_prologue_depth {
+            let depth_miss = self.d3_deopt_transient.unwrap_or(miss);
+            let depth_off = crate::vm::host_api::JIT_CALL_DEPTH_OFFSET as i32;
+            let cap = crate::vm::native_call_cap().saturating_sub(1) as i32;
+            dynasm!(self.ops
+                ; mov eax, DWORD [rdi + depth_off]
+                ; cmp eax, cap
+                ; jae => depth_miss
+                ; inc eax
+                ; mov DWORD [rdi + depth_off], eax
+                ; call r11
+                ; dec DWORD [rdi + depth_off]
+            );
+        } else {
+            dynasm!(self.ops ; call r11);
+        }
         dynasm!(self.ops
-            ; call r11
             ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
             ; cmp rax, r10
             ; je => deopt_tgt
@@ -15832,11 +15851,31 @@ impl Em<'_> {
                 ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
             );
         }
+        if self.d3_deopt.is_some() && !self.d3_prologue_depth {
+            let depth_miss = self.d3_deopt_transient.unwrap_or(miss);
+            let depth_off = crate::vm::host_api::JIT_CALL_DEPTH_OFFSET as i32;
+            let cap = crate::vm::native_call_cap().saturating_sub(1) as i32;
+            dynasm!(self.ops
+                ; mov eax, DWORD [rdi + depth_off]
+                ; cmp eax, cap
+                ; jae => depth_miss
+                ; inc eax
+                ; mov DWORD [rdi + depth_off], eax
+                ; mov r8, QWORD Value::UNDEFINED.bits() as i64
+                ; mov r9, r8
+                ; mov r10, r8
+                ; call r11
+                ; dec DWORD [rdi + depth_off]
+            );
+        } else {
+            dynasm!(self.ops
+                ; mov r8, QWORD Value::UNDEFINED.bits() as i64
+                ; mov r9, r8
+                ; mov r10, r8
+                ; call r11
+            );
+        }
         dynasm!(self.ops
-            ; mov r8, QWORD Value::UNDEFINED.bits() as i64
-            ; mov r9, r8
-            ; mov r10, r8
-            ; call r11
             ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
             ; cmp rax, r10
             ; je => deopt_tgt
@@ -18943,6 +18982,7 @@ pub(crate) fn emit(
         d3_self_tail_used: false,
         d3_partial_deopt: None,
         d3_partial_slot: None,
+        d3_prologue_depth: false,
         d3_can_ret: None,
         d3_is_mut: false,
         d3_commit_tail: None,
@@ -19222,13 +19262,131 @@ pub(crate) fn emit(
                         | Op::AddStrPure(..)
                 ) && d3_op_makes_call(f, op)
             });
-        let d3_use_taint = d3_has_js_calls || d3_has_non_alloc_call;
-        let d3_deopt_pre_depth = if d3_use_taint {
+        let d3_has_non_cap_js = d3_live_any(&|op| {
+            matches!(
+                op,
+                Op::CallOut { ip, lane: CallLane::Plain { .. }, .. }
+                    if !f.captured.contains_key(ip)
+            ) || matches!(
+                op,
+                Op::CallOut {
+                    lane: CallLane::Method {
+                        intr: None | Some(MethodIntr::FnCall(_)),
+                        ..
+                    },
+                    ..
+                }
+            )
+        });
+        let d3_has_prop_callout = d3_live_any(&|op| {
+            matches!(op, Op::CallOut { lane: CallLane::Prop { .. }, .. })
+        });
+        let d3_has_back_edge = f.blocks.iter().enumerate().any(|(bi, b)| {
+            d3_can_ret[bi]
+                && b.term
+                    .succs()
+                    .into_iter()
+                    .any(|s| d3_can_ret[s as usize] && (s as usize) <= bi)
+        });
+        let d3_non_tail_js_count: usize = f
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(bi, _)| d3_can_ret[bi])
+            .map(|(bi, b)| {
+                let last_v = b.insts.last().copied();
+                b.insts
+                    .iter()
+                    .filter(|&&v| {
+                        let inst = &f.insts[v as usize];
+                        let (is_js, tail_argc_ok, void_method_ok) = match inst.op {
+                            Op::CallOut {
+                                ip,
+                                argc,
+                                lane: CallLane::Plain { .. },
+                                ..
+                            } if !f.captured.contains_key(&ip) => (true, argc <= 3, false),
+                            Op::CallOut {
+                                ip,
+                                argc,
+                                lane: CallLane::Method { intr: None, .. },
+                                ..
+                            } => {
+                                let vok = d3_is_mut
+                                    && f.class_read.get(&ip).is_some_and(|cl| {
+                                        f.d3_void_callees.contains(&cl.fid)
+                                            && Value::from_bits(cl.value).is_heap()
+                                            && cl.fid < crate::heap::FID_MIRROR_FUNC_MAX
+                                    });
+                                (true, argc <= 3, vok)
+                            }
+                            Op::CallOut {
+                                lane:
+                                    CallLane::Method {
+                                        intr: Some(MethodIntr::FnCall(_)),
+                                        ..
+                                    },
+                                ..
+                            } => (true, false, false),
+                            _ => (false, false, false),
+                        };
+                        if !is_js {
+                            return false;
+                        }
+                        if d3_tail_epilogue.is_some()
+                            && tail_argc_ok
+                            && last_v == Some(v)
+                            && inst.rep == Rep::Tagged
+                            && (!d3_is_mut
+                                || (d3_commit_tail_flags.get(v as usize).copied().unwrap_or(false)
+                                    && !d3_mut_before[bi]
+                                    && !b.insts[..b.insts.len() - 1]
+                                        .iter()
+                                        .any(|&u| d3_is_mut_op(f, &f.insts[u as usize].op))))
+                        {
+                            let is_undef = |rv: V| {
+                                matches!(
+                                    f.insts[rv as usize].op,
+                                    Op::ConstTagged(bits) if bits == Value::UNDEFINED.bits()
+                                )
+                            };
+                            let is_tail_term = match b.term {
+                                Term::Return(rv) => rv == v || (void_method_ok && is_undef(rv)),
+                                Term::Jump(tgt) => {
+                                    let tb = &f.blocks[tgt as usize];
+                                    tb.insts.is_empty()
+                                        && matches!(
+                                            tb.term,
+                                            Term::Return(rv)
+                                                if rv == v || (void_method_ok && is_undef(rv))
+                                        )
+                                }
+                                _ => false,
+                            };
+                            if is_tail_term {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .count()
+            })
+            .sum();
+        let d3_prologue_depth = d3_has_js_calls
+            && (d3_non_tail_js_count > 1
+                || (d3_has_back_edge && d3_has_non_cap_js)
+                || !super::opt_d3_lazy_depth_enabled());
+        let d3_use_taint = if super::opt_d3_leaf_no_taint_enabled() {
+            d3_has_non_cap_js || d3_has_prop_callout
+        } else {
+            d3_has_js_calls || d3_has_non_alloc_call
+        };
+        let d3_deopt_pre_depth = if d3_use_taint || d3_prologue_depth {
             ops.new_dynamic_label()
         } else {
             d3_deopt_transient
         };
-        let d3_epilogue_no_dec = if d3_has_js_calls {
+        let d3_epilogue_no_dec = if d3_prologue_depth {
             ops.new_dynamic_label()
         } else {
             d3_epilogue
@@ -19553,7 +19711,7 @@ pub(crate) fn emit(
                 );
             }
         }
-        if d3_has_js_calls {
+        if d3_prologue_depth {
             dynasm!(ops
                 ; mov eax, DWORD [rdi + JIT_CALL_DEPTH_OFFSET as i32]
                 ; cmp eax, crate::vm::native_call_cap() as i32
@@ -19603,6 +19761,7 @@ pub(crate) fn emit(
             d3_self_tail_used: false,
             d3_partial_deopt,
             d3_partial_slot,
+            d3_prologue_depth,
             d3_can_ret: Some(&d3_can_ret),
             d3_is_mut,
             d3_commit_tail: (!d3_commit_tail_flags.is_empty()).then_some(&d3_commit_tail_flags),
@@ -19678,7 +19837,7 @@ pub(crate) fn emit(
                 }
             }
         }
-        if d3_use_taint {
+        if d3_use_taint || d3_prologue_depth {
             dynasm!(d3_em.ops
                 ; => d3_deopt_pre_depth
                 ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
@@ -19766,7 +19925,7 @@ pub(crate) fn emit(
             ; mov rax, QWORD crate::codegen::SELF_CALL_DEOPT as i64
             ; => d3_epilogue
         );
-        if d3_has_js_calls {
+        if d3_prologue_depth {
             dynasm!(d3_em.ops ; dec DWORD [rdi + JIT_CALL_DEPTH_OFFSET as i32]);
             dynasm!(d3_em.ops ; => d3_epilogue_no_dec);
         }
@@ -19786,7 +19945,7 @@ pub(crate) fn emit(
         dynasm!(d3_em.ops ; ret);
         if let Some(te) = d3_tail_epilogue.filter(|_| d3_em.d3_tail_used) {
             dynasm!(d3_em.ops ; => te);
-            if d3_has_js_calls {
+            if d3_prologue_depth {
                 dynasm!(d3_em.ops ; dec DWORD [rdi + JIT_CALL_DEPTH_OFFSET as i32]);
             }
             for (k, &x) in d3_xmm_saves.iter().enumerate() {

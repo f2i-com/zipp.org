@@ -556,6 +556,32 @@ pub(crate) fn opt_d3_mut_tail_enabled() -> bool {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_D3_LAZY_DEPTH=1`: keep `JIT_CALL_DEPTH` check/inc/dec in D3
+    /// prologues/epilogues instead of moving it to nested `call r11` sites
+    /// (same-binary A/B, Step 45A).
+    fn opt_d3_lazy_depth_enabled() = "ZIPP_NO_D3_LAZY_DEPTH"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_D3_LEAF_NOTNT=1`: keep `JIT_D3_TAINTED` prologue check and
+    /// `d3_callee_off` stack slot on leaf D3 bodies with no JS `CallOut`s
+    /// (same-binary A/B, Step 45B).
+    fn opt_d3_leaf_no_taint_enabled() = "ZIPP_NO_D3_LEAF_NOTNT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_STUB_MICRO_OPT=1`: disable `<stub:arr_search>` `atom_loop`
+    /// push/reload trimming and index-0 heap identity fast path
+    /// (same-binary A/B, Step 45E).
+    fn stub_arr_search_atom_opt_on() = "ZIPP_NO_STUB_MICRO_OPT"
+}
+
+#[inline]
+pub(crate) fn stub_arr_search_atom_opt_enabled() -> bool {
+    stub_arr_search_atom_opt_on()
+}
+
+env_off_switch! {
     /// `ZIPP_NO_OPT_HAS_PROP_INLINE=1`: disable Tier O inline shape/class IC
     /// and branch fusion for constant-string `Op::HasProp` (`'k' in obj`)
     /// (same-binary A/B).
