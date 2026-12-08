@@ -223,6 +223,13 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_GEMV_AVX512=1`: fall back to the 256-bit AVX wide GEMV kernel in
+    /// `jit_ta_gemv_f32` on AVX-512F CPUs (same-binary A/B, Step 46G).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn gemv_avx512_enabled() = "ZIPP_NO_GEMV_AVX512"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_SAXPY_AVX=1`: fall back to the legacy SSE2 typed-array SAXPY loop
     /// prefix in `emit_ta_saxpy_loop_prefix` (same-binary A/B).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]

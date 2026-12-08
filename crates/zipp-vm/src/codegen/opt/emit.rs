@@ -122,6 +122,17 @@ struct Em<'a> {
     /// Shared zero-frame D3 self-tail-call loop entry (only for `D3Kind::Pure`).
     d3_self_tail_loop: Option<DynamicLabel>,
     d3_self_tail_used: bool,
+    /// Direct block-0 label and shared tainted-return label for inline
+    /// same-param D3 self-tail loops (Step 46B).
+    d3_self_b0: Option<DynamicLabel>,
+    d3_self_tainted: Option<DynamicLabel>,
+    d3_self_tainted_used: bool,
+    d3_param_v: [Option<V>; 4],
+    d3_reads_this: bool,
+    d3_has_ta: bool,
+    d3_needs_upvals: bool,
+    d3_val_uv_direct: bool,
+    d3_use_taint: bool,
     /// Self-disarming partial-D3 cold-branch deopt label + streak slot (only
     /// set for `D3Kind::PartialPure` bodies).
     d3_partial_deopt: Option<DynamicLabel>,
@@ -409,6 +420,8 @@ enum ColdTask {
         done: DynamicLabel,
         oob_or_str: Option<DynamicLabel>,
         ta_fill: Option<(DynamicLabel, i32)>,
+        /// Outlined `ta_record_check_split` + `<stub:ta_read>` lane (`(lane, fill, rec, ro)`).
+        ta_check: Option<(DynamicLabel, DynamicLabel, i32, u8)>,
         obj: V,
         key: V,
         d: u8,
@@ -435,6 +448,8 @@ enum ColdTask {
         oob: DynamicLabel,
         ta_fill: Option<(DynamicLabel, i32)>,
         ta_other: Option<DynamicLabel>,
+        /// Outlined `ta_record_check_split` + fast-kind load lane (`(lane, fill, other, rec, ro)`).
+        ta_check: Option<(DynamicLabel, DynamicLabel, DynamicLabel, i32, u8)>,
         stub: DynamicLabel,
         obj: V,
         key: V,
@@ -7845,7 +7860,7 @@ impl Em<'_> {
                             ; mov r10, [r10 + rcx * 8]
                             ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
                             ; imul rax, r11
-                            ; shr rax, 54
+                            ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
                             ; mov rdx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
                             ; mov ecx, DWORD [rdx + rax * 4]
                             ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
@@ -8656,39 +8671,44 @@ impl Em<'_> {
                         ; jne => slow
                         ; mov Rd(d), r10d
                     );
+                    let mut ta_check_i32 = None;
                     if let Some((rec, lane)) = ta_lane {
                         let fill = self.ops.new_dynamic_label();
                         let other = self.ops.new_dynamic_label();
-                        let load_32 = self.ops.new_dynamic_label();
-                        let chk_u8 = self.ops.new_dynamic_label();
-                        let load_u8 = self.ops.new_dynamic_label();
                         ta_fill = Some((fill, rec));
                         ta_other = Some(other);
-                        dynasm!(self.ops
-                            ; jmp => done
-                            ; => lane
-                        );
-                        self.ta_record_check_split(ro, rec, oob, fill, slow);
-                        dynasm!(self.ops
-                            ; cmp rax, r11
-                            ; jae => slow
-                            ; mov r10, [rsp + rec + 8]
-                            ; movzx ecx, BYTE [rsp + rec + 24]
-                            ; cmp ecx, 6
-                            ; je => load_32
-                            ; cmp ecx, 5
-                            ; jne => chk_u8
-                            ; => load_32
-                            ; mov Rd(d), DWORD [r10 + rax * 4]
-                            ; jmp => done
-                            ; => chk_u8
-                            ; cmp ecx, 1
-                            ; je => load_u8
-                            ; cmp ecx, 2
-                            ; jne => other
-                            ; => load_u8
-                            ; movzx Rd(d), BYTE [r10 + rax]
-                        );
+                        if super::opt_ta_outline_enabled() {
+                            ta_check_i32 = Some((lane, fill, other, rec, ro));
+                        } else {
+                            let load_32 = self.ops.new_dynamic_label();
+                            let chk_u8 = self.ops.new_dynamic_label();
+                            let load_u8 = self.ops.new_dynamic_label();
+                            dynasm!(self.ops
+                                ; jmp => done
+                                ; => lane
+                            );
+                            self.ta_record_check_split(ro, rec, oob, fill, slow);
+                            dynasm!(self.ops
+                                ; cmp rax, r11
+                                ; jae => slow
+                                ; mov r10, [rsp + rec + 8]
+                                ; movzx ecx, BYTE [rsp + rec + 24]
+                                ; cmp ecx, 6
+                                ; je => load_32
+                                ; cmp ecx, 5
+                                ; jne => chk_u8
+                                ; => load_32
+                                ; mov Rd(d), DWORD [r10 + rax * 4]
+                                ; jmp => done
+                                ; => chk_u8
+                                ; cmp ecx, 1
+                                ; je => load_u8
+                                ; cmp ecx, 2
+                                ; jne => other
+                                ; => load_u8
+                                ; movzx Rd(d), BYTE [r10 + rax]
+                            );
+                        }
                     }
                     dynasm!(self.ops ; => done);
                     self.deferred_cold.push(ColdTask::GetIndexI32Slow {
@@ -8697,6 +8717,7 @@ impl Em<'_> {
                         oob,
                         ta_fill,
                         ta_other,
+                        ta_check: ta_check_i32,
                         stub,
                         obj,
                         key,
@@ -8802,6 +8823,7 @@ impl Em<'_> {
                 }
                 let mut oob_or_str = None;
                 let mut ta_fill = None;
+                let mut ta_check = None;
                 if !key_const_match {
                     let oob = self.ops.new_dynamic_label();
                     oob_or_str = Some(oob);
@@ -8818,31 +8840,35 @@ impl Em<'_> {
                     if let Some((rec, lane)) = ta_lane {
                         let fill = self.ops.new_dynamic_label();
                         ta_fill = Some((fill, rec));
-                        let stub_ta = self.shared.ta_read as i64;
-                        dynasm!(self.ops
-                            ; jmp => done
-                            ; => lane
-                        );
-                        self.ta_record_check_split(ro, rec, oob, fill, slow);
-                        let vs = self.vol_save;
-                        dynasm!(self.ops
-                            ; cmp rax, r11
-                            ; jae => slow
-                            ; mov rdx, rax
-                        );
-                        if self.uses_r9 {
-                            dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                        if super::opt_ta_outline_enabled() {
+                            ta_check = Some((lane, fill, rec, ro));
+                        } else {
+                            let stub_ta = self.shared.ta_read as i64;
+                            dynasm!(self.ops
+                                ; jmp => done
+                                ; => lane
+                            );
+                            self.ta_record_check_split(ro, rec, oob, fill, slow);
+                            let vs = self.vol_save;
+                            dynasm!(self.ops
+                                ; cmp rax, r11
+                                ; jae => slow
+                                ; mov rdx, rax
+                            );
+                            if self.uses_r9 {
+                                dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                            }
+                            dynasm!(self.ops
+                                ; mov r9, [rsp + rec + 8]
+                                ; movzx ecx, BYTE [rsp + rec + 24]
+                                ; mov r10, QWORD stub_ta
+                                ; call r10
+                            );
+                            if self.uses_r9 {
+                                dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                            }
+                            dynasm!(self.ops ; mov Rq(d), rax);
                         }
-                        dynasm!(self.ops
-                            ; mov r9, [rsp + rec + 8]
-                            ; movzx ecx, BYTE [rsp + rec + 24]
-                            ; mov r10, QWORD stub_ta
-                            ; call r10
-                        );
-                        if self.uses_r9 {
-                            dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                        }
-                        dynasm!(self.ops ; mov Rq(d), rax);
                     }
                 }
                 dynasm!(self.ops ; => done);
@@ -8851,6 +8877,7 @@ impl Em<'_> {
                     done,
                     oob_or_str,
                     ta_fill,
+                    ta_check,
                     obj,
                     key,
                     d,
@@ -13377,6 +13404,7 @@ impl Em<'_> {
                 done,
                 oob_or_str,
                 ta_fill,
+                ta_check,
                 obj,
                 key,
                 d,
@@ -13386,6 +13414,33 @@ impl Em<'_> {
                 inlined,
                 keyed_ways_len,
             } => {
+                if let (Some((lane, fill, rec, ro)), Some(oob)) = (ta_check, oob_or_str) {
+                    let stub_ta = self.shared.ta_read as i64;
+                    let vs = self.vol_save;
+                    dynasm!(self.ops ; => lane);
+                    self.ta_record_check_split(ro, rec, oob, fill, lbl);
+                    dynasm!(self.ops
+                        ; cmp rax, r11
+                        ; jae => lbl
+                        ; mov rdx, rax
+                    );
+                    if self.uses_r9 {
+                        dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                    }
+                    dynasm!(self.ops
+                        ; mov r9, [rsp + rec + 8]
+                        ; movzx ecx, BYTE [rsp + rec + 24]
+                        ; mov r10, QWORD stub_ta
+                        ; call r10
+                    );
+                    if self.uses_r9 {
+                        dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                    }
+                    dynasm!(self.ops
+                        ; mov Rq(d), rax
+                        ; jmp => done
+                    );
+                }
                 if let Some(oob) = oob_or_str {
                     use crate::vm::host_api::{
                         JIT_ARRAY_PROTO_HAS_INDEX_OFFSET, JIT_HOT_FID_OFF,
@@ -13742,6 +13797,7 @@ impl Em<'_> {
                 oob,
                 ta_fill,
                 ta_other,
+                ta_check,
                 stub,
                 obj,
                 key,
@@ -13751,6 +13807,34 @@ impl Em<'_> {
                 let unbox_rax = self.ops.new_dynamic_label();
                 let unbox_dbl = self.ops.new_dynamic_label();
                 let vs = self.vol_save;
+                if let Some((lane, fill, other, rec, ro)) = ta_check {
+                    let load_32 = self.ops.new_dynamic_label();
+                    let chk_u8 = self.ops.new_dynamic_label();
+                    let load_u8 = self.ops.new_dynamic_label();
+                    dynasm!(self.ops ; => lane);
+                    self.ta_record_check_split(ro, rec, oob, fill, lbl);
+                    dynasm!(self.ops
+                        ; cmp rax, r11
+                        ; jae => lbl
+                        ; mov r10, [rsp + rec + 8]
+                        ; movzx ecx, BYTE [rsp + rec + 24]
+                        ; cmp ecx, 6
+                        ; je => load_32
+                        ; cmp ecx, 5
+                        ; jne => chk_u8
+                        ; => load_32
+                        ; mov Rd(d), DWORD [r10 + rax * 4]
+                        ; jmp => done
+                        ; => chk_u8
+                        ; cmp ecx, 1
+                        ; je => load_u8
+                        ; cmp ecx, 2
+                        ; jne => other
+                        ; => load_u8
+                        ; movzx Rd(d), BYTE [r10 + rax]
+                        ; jmp => done
+                    );
+                }
                 if let Some(other) = ta_other {
                     let stub_ta = self.shared.ta_read as i64;
                     dynasm!(self.ops ; => other);
@@ -14028,6 +14112,76 @@ impl Em<'_> {
                 ip,
             } => {
                 dynasm!(self.ops ; => lbl);
+                #[cfg(not(feature = "safe-sandbox"))]
+                if super::opt_bigram_fast_enabled()
+                    && self.rep(a) == Rep::Tagged
+                    && self.rep(b) == Rep::Tagged
+                {
+                    use crate::vm::host_api::{
+                        JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET,
+                        JIT_PACKED_ASCII_SLOTS_RAW_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+                        JIT_THIS_MIRROR_RAW_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET,
+                    };
+                    const GC_MASK: i8 = (crate::heap::JIT_SLOW_GC_REQUESTED
+                        | crate::heap::JIT_SLOW_GC_STRESS) as i8;
+                    let slow_concat = self.ops.new_dynamic_label();
+                    dynasm!(self.ops
+                        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], GC_MASK
+                        ; jnz => slow_concat
+                    );
+                    let ra = self.gpr(a, RDX);
+                    dynasm!(self.ops
+                        ; mov rax, Rq(ra)
+                        ; mov r10, rax
+                        ; shr r10, 48
+                        ; cmp r10d, 0x7FFD
+                        ; jne => slow_concat
+                    );
+                    let rb = self.gpr(b, R11);
+                    dynasm!(self.ops
+                        ; mov rcx, Rq(rb)
+                        ; mov r10, rcx
+                        ; shr r10, 48
+                        ; cmp r10d, 0x7FFD
+                        ; jne => slow_concat
+                        ; mov eax, eax
+                        ; mov ecx, ecx
+                        ; mov r10d, eax
+                        ; or r10d, ecx
+                        ; cmp r10d, 128
+                        ; jae => slow_concat
+                        ; mov rdx, [rdi + JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
+                        ; test rdx, rdx
+                        ; jz => slow_concat
+                        ; shl ecx, 8
+                        ; or eax, ecx
+                        ; mov r11, QWORD crate::heap::STR_MIRROR_INLINE_BIT as i64
+                        ; or r11, rax
+                        ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
+                        ; imul rax, r11
+                        ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
+                        ; mov eax, DWORD [rdx + rax * 4]
+                        ; mov rdx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                        ; cmp [rdx + rax * 8], r11
+                        ; jne => slow_concat
+                        ; mov rdx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                        ; cmp QWORD [rdx + rax * 8], 2
+                        ; jne => slow_concat
+                        ; mov rdx, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                        ; lea rdx, [rdx + rax * 8]
+                        ; cmp DWORD [rdx + rax * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
+                        ; jne => slow_concat
+                        ; mov r10, QWORD crate::codegen::HEAP_TAG as i64
+                        ; or rax, r10
+                    );
+                    if let Some(d) = dst {
+                        dynasm!(self.ops ; mov Rq(d), rax);
+                    }
+                    dynasm!(self.ops
+                        ; jmp => done
+                        ; => slow_concat
+                    );
+                }
                 self.save_vol();
                 self.write_state_full(s);
                 let ra = self.gpr(a, RDX);
@@ -15498,9 +15652,9 @@ impl Em<'_> {
         args_v: [Option<V>; 3],
         argc: u16,
     ) {
-        let a0 = (argc >= 1).then_some(args_v[0]).flatten();
-        let a1 = (argc >= 2).then_some(args_v[1]).flatten();
-        let a2 = (argc >= 3).then_some(args_v[2]).flatten();
+        let a0 = if argc >= 1 { args_v[0] } else { None };
+        let a1 = if argc >= 2 { args_v[1] } else { None };
+        let a2 = if argc >= 3 { args_v[2] } else { None };
         let any_f64 = [this_v, a0, a1, a2]
             .into_iter()
             .flatten()
@@ -16270,12 +16424,69 @@ impl Em<'_> {
                     ; sub WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 1
                     ; jbe => d3_transient
                 );
-                self.emit_d3_marshal_args(this_v, args_v, argc);
-                self.d3_self_tail_used = true;
-                dynasm!(self.ops
-                    ; jmp => self_loop
-                    ; => non_self
-                );
+                let is_preserved_loc = |loc: Loc| match loc {
+                    Loc::Slot(_) => true,
+                    Loc::Gpr(r) => matches!(r, 5 | 6 | 12 | 13 | 14 | 15),
+                    _ => false,
+                };
+                let trim_on = super::opt_d3_self_tail_trim_enabled();
+                let this_unchanged = !self.d3_reads_this
+                    || (self.f.is_strict
+                        && !self.f.lexical_this
+                        && self.d3_param_v[0].is_some_and(|pv| {
+                            this_v == Some(pv) && is_preserved_loc(self.a.loc[pv as usize])
+                        }));
+                let args_unchanged = (0..3).all(|k| match self.d3_param_v[k + 1] {
+                    None => true,
+                    Some(pv) => {
+                        (argc as usize) > k
+                            && args_v[k] == Some(pv)
+                            && is_preserved_loc(self.a.loc[pv as usize])
+                    }
+                });
+                let inline_uv_ok = (!self.d3_needs_upvals && !self.d3_use_taint)
+                    || (self.d3_val_uv_direct
+                        && (self.d3_upval_mode == D3UpvalMode::Offset || !self.d3_use_taint));
+                if trim_on
+                    && !self.d3_has_ta
+                    && this_unchanged
+                    && args_unchanged
+                    && inline_uv_ok
+                    && self.d3_self_b0.is_some()
+                {
+                    let b0_lbl = self.d3_self_b0.expect("checked");
+                    if let Some(st_taint) = self.d3_self_tainted {
+                        self.d3_self_tainted_used = true;
+                        dynasm!(self.ops
+                            ; mov eax, ecx
+                            ; and eax, 255
+                            ; cmp DWORD [rdi + crate::vm::host_api::JIT_D3_TAINTED_OFFSET as i32 + rax * 4], ecx
+                            ; je => st_taint
+                        );
+                    }
+                    if self.d3_needs_upvals {
+                        dynasm!(self.ops
+                            ; mov ebx, ecx
+                            ; shl rbx, 6
+                        );
+                        if self.d3_upval_mode == D3UpvalMode::DirectPtr {
+                            dynasm!(self.ops
+                                ; add rbx, [rdi + crate::vm::host_api::JIT_OBJS_RAW_OFFSET as i32]
+                            );
+                        }
+                    }
+                    dynasm!(self.ops
+                        ; jmp => b0_lbl
+                        ; => non_self
+                    );
+                } else {
+                    self.emit_d3_marshal_args(this_v, args_v, argc);
+                    self.d3_self_tail_used = true;
+                    dynasm!(self.ops
+                        ; jmp => self_loop
+                        ; => non_self
+                    );
+                }
             }
             dynasm!(self.ops
                 ; cmp r10d, DWORD [rdi + JIT_D3_TABLE_LEN_OFFSET as i32]
@@ -18980,6 +19191,15 @@ pub(crate) fn emit(
         d3_tail_used: false,
         d3_self_tail_loop: None,
         d3_self_tail_used: false,
+        d3_self_b0: None,
+        d3_self_tainted: None,
+        d3_self_tainted_used: false,
+        d3_param_v: [None; 4],
+        d3_reads_this: false,
+        d3_has_ta: false,
+        d3_needs_upvals: false,
+        d3_val_uv_direct: false,
+        d3_use_taint: false,
         d3_partial_deopt: None,
         d3_partial_slot: None,
         d3_prologue_depth: false,
@@ -19548,8 +19768,23 @@ pub(crate) fn emit(
         let d3_has_ta = super::opt_local_closure_sroa_enabled()
             && f.ta_records > 0
             && d3_live_any(&|op| matches!(op, Op::GetIndex { ta: Some(_), .. }));
+        let d3_upval_mode = if d3_needs_upvals && f.upval_vals {
+            let can_grow_objs = d3_any_call
+                || d3_live_any(&|op| matches!(op, Op::StrCase { .. } | Op::ThisCheck { .. }));
+            if can_grow_objs {
+                D3UpvalMode::Offset
+            } else {
+                D3UpvalMode::DirectPtr
+            }
+        } else {
+            D3UpvalMode::None
+        };
+        let d3_val_uv_direct =
+            super::opt_d3_val_uv_direct_enabled() && d3_needs_upvals && f.upval_vals;
+        let d3_callee_from_rbx =
+            d3_use_taint && d3_val_uv_direct && d3_upval_mode == D3UpvalMode::Offset;
         let d3_callee_off = d3_vol_save + d3_vol_area;
-        let d3_slot_base = d3_callee_off + if d3_use_taint { 8 } else { 0 };
+        let d3_slot_base = d3_callee_off + if d3_use_taint && !d3_callee_from_rbx { 8 } else { 0 };
         let d3_ta_bytes = if d3_has_ta {
             TA_RECORD * i32::from(f.ta_records)
         } else {
@@ -19587,7 +19822,7 @@ pub(crate) fn emit(
         for k in 0..d3_undo_stores.len() as i32 {
             dynasm!(ops ; mov DWORD [rsp + d3_undo_base + 16 * k], -1);
         }
-        if d3_use_taint {
+        if d3_use_taint && !d3_callee_from_rbx {
             dynasm!(ops ; mov DWORD [rsp + d3_callee_off], ecx);
         }
         if d3_has_ta {
@@ -19599,39 +19834,43 @@ pub(crate) fn emit(
             let off = d3_out_area + 16 * k as i32;
             dynasm!(ops ; movdqu [rsp + off], Rx(x));
         }
-        let d3_upval_mode = if d3_needs_upvals && f.upval_vals {
-            let can_grow_objs = d3_any_call
-                || d3_live_any(&|op| matches!(op, Op::StrCase { .. } | Op::ThisCheck { .. }));
-            if can_grow_objs {
-                D3UpvalMode::Offset
-            } else {
-                D3UpvalMode::DirectPtr
-            }
-        } else {
-            D3UpvalMode::None
-        };
         if d3_needs_upvals {
-            dynasm!(ops
-                ; mov rbx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                ; mov rbx, [rbx + rcx * 8]
-                ; test rbx, rbx
-                ; jz => d3_deopt_pre_depth
-            );
-            match d3_upval_mode {
-                D3UpvalMode::Offset => {
+            if d3_val_uv_direct {
+                // `validate.rs` guarantees every callable whose `fid` has
+                // `upvalues_are_vals()` is `HeapObj::Closure` with inline
+                // `Upvals::Vals` at slot `ecx` (Step 46A).
+                dynasm!(ops
+                    ; mov ebx, ecx
+                    ; shl rbx, 6
+                );
+                if d3_upval_mode == D3UpvalMode::DirectPtr {
                     dynasm!(ops
-                        ; mov ebx, ebx
-                        ; shl rbx, 6
-                    );
-                }
-                D3UpvalMode::DirectPtr => {
-                    dynasm!(ops
-                        ; mov ebx, ebx
-                        ; shl rbx, 6
                         ; add rbx, [rdi + crate::vm::host_api::JIT_OBJS_RAW_OFFSET as i32]
                     );
                 }
-                D3UpvalMode::None => {}
+            } else {
+                dynasm!(ops
+                    ; mov rbx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                    ; mov rbx, [rbx + rcx * 8]
+                    ; test rbx, rbx
+                    ; jz => d3_deopt_pre_depth
+                );
+                match d3_upval_mode {
+                    D3UpvalMode::Offset => {
+                        dynasm!(ops
+                            ; mov ebx, ebx
+                            ; shl rbx, 6
+                        );
+                    }
+                    D3UpvalMode::DirectPtr => {
+                        dynasm!(ops
+                            ; mov ebx, ebx
+                            ; shl rbx, 6
+                            ; add rbx, [rdi + crate::vm::host_api::JIT_OBJS_RAW_OFFSET as i32]
+                        );
+                    }
+                    D3UpvalMode::None => {}
+                }
             }
         }
         if d3_reads_this {
@@ -19720,6 +19959,16 @@ pub(crate) fn emit(
                 ; mov DWORD [rdi + JIT_CALL_DEPTH_OFFSET as i32], eax
             );
         }
+        let mut d3_param_v: [Option<V>; 4] = [None; 4];
+        for &v in &f.blocks[0].insts {
+            if let Op::Param(r) = f.insts[v as usize].op {
+                if (r as usize) < 4 && d3_uses[v as usize] > 0 {
+                    d3_param_v[r as usize] = Some(v);
+                }
+            }
+        }
+        let d3_self_tainted = (d3_self_tail_loop.is_some() && d3_use_taint)
+            .then(|| ops.new_dynamic_label());
         let mut d3_em = Em {
             ops,
             f,
@@ -19759,6 +20008,15 @@ pub(crate) fn emit(
             d3_tail_used: false,
             d3_self_tail_loop,
             d3_self_tail_used: false,
+            d3_self_b0: Some(d3_block_labels[0]),
+            d3_self_tainted,
+            d3_self_tainted_used: false,
+            d3_param_v,
+            d3_reads_this,
+            d3_has_ta,
+            d3_needs_upvals,
+            d3_val_uv_direct,
+            d3_use_taint,
             d3_partial_deopt,
             d3_partial_slot,
             d3_prologue_depth,
@@ -19881,8 +20139,17 @@ pub(crate) fn emit(
             ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], taint_flag
         );
         if d3_use_taint && !stress {
+            if d3_callee_from_rbx {
+                dynasm!(d3_em.ops
+                    ; mov rcx, rbx
+                    ; shr rcx, 6
+                );
+            } else {
+                dynasm!(d3_em.ops
+                    ; mov ecx, DWORD [rsp + d3_callee_off]
+                );
+            }
             dynasm!(d3_em.ops
-                ; mov ecx, DWORD [rsp + d3_callee_off]
                 ; mov eax, ecx
                 ; and eax, 255
                 ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], ecx
@@ -19964,16 +20231,18 @@ pub(crate) fn emit(
             dynasm!(d3_em.ops ; jmp r11);
         }
         if let Some(st) = d3_self_tail_loop.filter(|_| d3_em.d3_self_tail_used) {
-            let d3_self_tainted = d3_use_taint.then(|| d3_em.ops.new_dynamic_label());
             dynasm!(d3_em.ops ; => st);
             if let Some(st_taint) = d3_self_tainted {
+                d3_em.d3_self_tainted_used = true;
                 dynasm!(d3_em.ops
                     ; mov eax, ecx
                     ; and eax, 255
                     ; cmp DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], ecx
                     ; je => st_taint
-                    ; mov DWORD [rsp + d3_callee_off], ecx
                 );
+                if !d3_callee_from_rbx {
+                    dynasm!(d3_em.ops ; mov DWORD [rsp + d3_callee_off], ecx);
+                }
             }
             if d3_has_ta {
                 for k in 0..i32::from(f.ta_records) {
@@ -19981,27 +20250,39 @@ pub(crate) fn emit(
                 }
             }
             if d3_needs_upvals {
-                dynasm!(d3_em.ops
-                    ; mov rbx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                    ; mov rbx, [rbx + rcx * 8]
-                    ; test rbx, rbx
-                    ; jz => d3_deopt_transient
-                );
-                match d3_upval_mode {
-                    D3UpvalMode::Offset => {
+                if d3_val_uv_direct {
+                    dynasm!(d3_em.ops
+                        ; mov ebx, ecx
+                        ; shl rbx, 6
+                    );
+                    if d3_upval_mode == D3UpvalMode::DirectPtr {
                         dynasm!(d3_em.ops
-                            ; mov ebx, ebx
-                            ; shl rbx, 6
-                        );
-                    }
-                    D3UpvalMode::DirectPtr => {
-                        dynasm!(d3_em.ops
-                            ; mov ebx, ebx
-                            ; shl rbx, 6
                             ; add rbx, [rdi + crate::vm::host_api::JIT_OBJS_RAW_OFFSET as i32]
                         );
                     }
-                    D3UpvalMode::None => {}
+                } else {
+                    dynasm!(d3_em.ops
+                        ; mov rbx, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                        ; mov rbx, [rbx + rcx * 8]
+                        ; test rbx, rbx
+                        ; jz => d3_deopt_transient
+                    );
+                    match d3_upval_mode {
+                        D3UpvalMode::Offset => {
+                            dynasm!(d3_em.ops
+                                ; mov ebx, ebx
+                                ; shl rbx, 6
+                            );
+                        }
+                        D3UpvalMode::DirectPtr => {
+                            dynasm!(d3_em.ops
+                                ; mov ebx, ebx
+                                ; shl rbx, 6
+                                ; add rbx, [rdi + crate::vm::host_api::JIT_OBJS_RAW_OFFSET as i32]
+                            );
+                        }
+                        D3UpvalMode::None => {}
+                    }
                 }
             }
             if d3_reads_this {
@@ -20053,13 +20334,13 @@ pub(crate) fn emit(
                 }
             }
             dynasm!(d3_em.ops ; jmp => d3_self_param_entry);
-            if let Some(st_taint) = d3_self_tainted {
-                dynasm!(d3_em.ops
-                    ; => st_taint
-                    ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], taint_flag
-                    ; jmp => d3_deopt_done
-                );
-            }
+        }
+        if let Some(st_taint) = d3_self_tainted.filter(|_| d3_em.d3_self_tainted_used) {
+            dynasm!(d3_em.ops
+                ; => st_taint
+                ; mov BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], taint_flag
+                ; jmp => d3_deopt_done
+            );
         }
         if let Some(rt) = d3_ret_tainted {
             dynasm!(d3_em.ops

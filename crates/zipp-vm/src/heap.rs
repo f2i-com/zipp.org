@@ -163,6 +163,10 @@ pub(crate) const FID_MIRROR_STR: u32 = FID_MIRROR_CTOR - 1;
 /// string whose bytes are packed little-endian into bits `0..62` (zero-padded).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const STR_MIRROR_INLINE_BIT: u64 = 1u64 << 63;
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) const PACKED_ASCII_SLOTS_LEN: usize = 4096;
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) const PACKED_ASCII_SLOTS_SHIFT: u32 = 52;
 
 /// Bit 63 tag in `Heap::upvals_mirror[i]` for a closure with `1..=2` upvalues:
 /// cell 0 sits in bits `0..32`, cell 1 (when present) in bits `32..61` (`< 2^29`).
@@ -13948,7 +13952,7 @@ pub struct Heap {
     /// Weak hints for repeated short ASCII results. A hit requires the live
     /// string's packed mirror (only published for immutable bytes).
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
-    packed_ascii_slots: Box<[u32; 1024]>,
+    packed_ascii_slots: Box<[u32; PACKED_ASCII_SLOTS_LEN]>,
     /// Fixed raw pointer mirror of `packed_ascii_slots` for inline JIT probes
     /// (`Op::StrCase` 2..=8B SWAR case flip, Step 38C).
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
@@ -14826,7 +14830,17 @@ impl Heap {
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo: None,
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
-            packed_ascii_slots: Box::new([INTERN_EMPTY; 1024]),
+            packed_ascii_slots: {
+                let mut t = Box::new([INTERN_EMPTY; PACKED_ASCII_SLOTS_LEN]);
+                for n in 0..100usize {
+                    let d0 = u64::from(b'0' + (n / 10) as u8);
+                    let d1 = u64::from(b'0' + (n % 10) as u8);
+                    let packed = STR_MIRROR_INLINE_BIT | d0 | (d1 << 8);
+                    let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
+                    t[slot] = INTERN_PAD2_START + n as u32;
+                }
+                t
+            },
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             packed_ascii_slots_raw: 0,
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
@@ -15071,7 +15085,7 @@ impl Heap {
             {
                 let packed = self.upvals_mirror[idx as usize];
                 if (packed & STR_MIRROR_INLINE_BIT) != 0 && idx > INTERN_PINNED_END {
-                    let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+                    let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
                     self.packed_ascii_slots[slot] = idx;
                 }
             }
@@ -15153,6 +15167,42 @@ impl Heap {
             #[cfg(feature = "jit")]
             {
                 self.hot_mirror[idx].fid == FID_MIRROR_STR
+            }
+            #[cfg(not(feature = "jit"))]
+            {
+                false
+            }
+        }
+    }
+
+    /// Backing length checked once before [`Self::is_leaf_slot_unchecked`].
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    pub(crate) fn leaf_table_len(&self) -> usize {
+        if self.nursery {
+            self.gen.len()
+        } else {
+            #[cfg(feature = "jit")]
+            {
+                self.hot_mirror.len()
+            }
+            #[cfg(not(feature = "jit"))]
+            {
+                usize::MAX
+            }
+        }
+    }
+
+    /// Unchecked twin of [`Self::is_leaf_slot`]; caller guarantees `idx < self.leaf_table_len()`.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    pub(crate) unsafe fn is_leaf_slot_unchecked(&self, idx: usize) -> bool {
+        if self.nursery {
+            unsafe { (*self.gen.get_unchecked(idx) & GEN_LEAF) != 0 }
+        } else {
+            #[cfg(feature = "jit")]
+            {
+                unsafe { self.hot_mirror.get_unchecked(idx).fid == FID_MIRROR_STR }
             }
             #[cfg(not(feature = "jit"))]
             {
@@ -22576,7 +22626,7 @@ impl Heap {
             packed |= u64::from(b) << (k * 8);
         }
         #[cfg(not(feature = "safe-sandbox"))]
-        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
         #[cfg(not(feature = "safe-sandbox"))]
         {
             let idx = self.packed_ascii_slots[slot];
@@ -22623,7 +22673,7 @@ impl Heap {
         for (k, &b) in bytes.iter().enumerate() {
             packed |= u64::from(b) << (k * 8);
         }
-        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
         let idx = self.packed_ascii_slots[slot];
         let i = idx as usize;
         (self.upvals_mirror[i] == packed
@@ -22735,7 +22785,7 @@ impl Heap {
             #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
             {
                 let packed = STR_MIRROR_INLINE_BIT | u64::from(b0) | (u64::from(b1) << 8);
-                let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+                let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
                 let idx = self.packed_ascii_slots[slot];
                 let i = idx as usize;
                 if self.upvals_mirror[i] == packed

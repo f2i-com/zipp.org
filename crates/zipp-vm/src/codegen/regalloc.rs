@@ -515,6 +515,13 @@ env_off_switch! {
     fn tree_kernel_2x_enabled() = "ZIPP_NO_TREE_KERNEL_2X"
 }
 
+env_off_switch! {
+    /// Same-binary A/B switch for the 4-way lockstep branchless complete-tree
+    /// GBDT kernel (`internal = 2^d - 1`, branchless `split < 0` and `i32`/`f64`
+    /// threshold/leaf decoding, Step 46F).
+    fn tree_kernel_4x_enabled() = "ZIPP_NO_TREE_KERNEL_4X"
+}
+
 struct TaMacLoop {
     col: u16,
     cols: u16,
@@ -2136,6 +2143,251 @@ fn emit_gbdt_tree_loop_prefix(
         } else {
             dynasm!(ops ; lea r8, [r8 + rdx * 8]);
         }
+        // 3.0. 4-way lockstep complete-tree loop (`internal = 2^d - 1`, `trees_rem >= 4`).
+        //      Every tree takes exactly `d` steps (zero per-step `cmp node, internal` exit
+        //      checks or finish_t0/t1 divergence), `split < 0` skips both feature and threshold
+        //      loads, integer thresholds/leaves decode out-of-line (avoiding GPR<->XMM crossings
+        //      on the common f64 path), and `cmovb` selects next node in one cycle.
+        //      Leaves are validated before modifying `sum_h` and summed in exact left-to-right
+        //      tree order `(((sum + l0) + l1) + l2) + l3`.
+        if tree_kernel_4x_enabled() {
+            let skip_quad = ops.new_dynamic_label();
+            let quad_tree_loop = ops.new_dynamic_label();
+            let quad_node_loop = ops.new_dynamic_label();
+            let quad_mid_fallback = ops.new_dynamic_label();
+            let q_left = [
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+            ];
+            let q_thr_cold = [
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+            ];
+            let q_thr_ok = [
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+            ];
+            let q_done = [
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+            ];
+            let ql_cold = [
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+            ];
+            let ql_ok = [
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+                ops.new_dynamic_label(),
+            ];
+            dynasm!(ops
+                ; cmp r14d, 4
+                ; jb => skip_quad
+                ; mov eax, DWORD [rsp + 4 + 128]   // internal (>= 1)
+                ; lea ecx, [rax + 1]
+                ; test eax, ecx                    // complete binary tree iff internal & (internal + 1) == 0
+                ; jnz => skip_quad
+                ; bsf ecx, ecx                     // exact tree depth d >= 1
+                // Extra 64B frame (`push rbp` 8B + `sub rsp, 56` = 64B, keeps 16B alignment):
+                //   [rsp +  0] = split_base_3    [rsp +  8] = thr_base_3
+                //   [rsp + 16] = depth_rem (u32) [rsp + 20] = depth (u32)
+                //   [rsp + 24] = split_stride    [rsp + 32] = leaf_stride
+                //   [rsp + 40] = leaves_ptr      [rsp + 48] = trees_rem (u32)
+                ; push rbp
+                ; sub rsp, 56
+                ; mov DWORD [rsp + 20], ecx
+                ; mov [rsp + 24], r12
+                ; mov [rsp + 32], r15
+                ; mov [rsp + 40], r13
+                ; mov DWORD [rsp + 48], r14d
+                ; lea rax, [r9 + r12]              // split_base_1
+                ; lea rdx, [r10 + r12]             // thr_base_1
+                ; lea r14, [rax + r12]             // split_base_2
+                ; lea r15, [rdx + r12]             // thr_base_2
+                ; lea rcx, [r14 + r12]             // split_base_3
+                ; mov [rsp + 0], rcx
+                ; lea rcx, [r15 + r12]             // thr_base_3
+                ; mov [rsp + 8], rcx
+                ; mov r12, rax
+                ; mov r13, rdx
+                ; => quad_tree_loop
+                ; mov ebx, DWORD [rsp + 20]        // ebx = depth_rem (zero stack RMW in inner loop!)
+                ; xor eax, eax                     // node0_b = 0
+                ; xor esi, esi                     // node1_b = 0
+                ; xor edi, edi                     // node2_b = 0
+                ; xor ebp, ebp                     // node3_b = 0
+                ; => quad_node_loop
+            );
+            let emit_quad_step = |ops: &mut crate::codegen::X64Asm,
+                                  lane: usize,
+                                  node_reg: u8,
+                                  sp_reg: Option<u8>,
+                                  th_reg: Option<u8>,
+                                  xf: u8,
+                                  xt: u8| {
+                if let Some(sr) = sp_reg {
+                    dynasm!(ops ; mov rcx, [Rq(sr) + Rq(node_reg)]);
+                } else {
+                    dynasm!(ops
+                        ; mov rcx, [rsp + 0]
+                        ; mov rcx, [rcx + Rq(node_reg)]
+                    );
+                }
+                dynasm!(ops
+                    ; mov rdx, rcx
+                    ; shr rdx, 48
+                    ; cmp edx, INT_TAG_HI as i32
+                    ; jne => quad_mid_fallback
+                    ; movsxd rcx, ecx
+                    ; test ecx, ecx
+                    ; js => q_left[lane]
+                    ; cmp rcx, r11
+                    ; jae => quad_mid_fallback
+                );
+                if m.feat_kind == 7 {
+                    dynasm!(ops
+                        ; movss Rx(xf), [r8 + rcx * 4]
+                        ; cvtss2sd Rx(xf), Rx(xf)
+                    );
+                } else {
+                    dynasm!(ops ; movsd Rx(xf), [r8 + rcx * 8]);
+                }
+                if let Some(tr) = th_reg {
+                    dynasm!(ops ; mov rcx, [Rq(tr) + Rq(node_reg)]);
+                } else {
+                    dynasm!(ops
+                        ; mov rcx, [rsp + 8]
+                        ; mov rcx, [rcx + Rq(node_reg)]
+                    );
+                }
+                dynasm!(ops
+                    ; mov rdx, rcx
+                    ; shr rdx, 48
+                    ; sub edx, INT_TAG_HI as i32
+                    ; cmp edx, 4
+                    ; jbe => q_thr_cold[lane]
+                    ; movq Rx(xt), rcx
+                    ; => q_thr_ok[lane]
+                    ; ucomisd Rx(xt), Rx(xf)
+                    ; lea rdx, [Rq(node_reg) + Rq(node_reg) + 16]
+                    ; lea Rq(node_reg), [Rq(node_reg) + Rq(node_reg) + 8]
+                    ; cmovb Rq(node_reg), rdx
+                    ; => q_done[lane]
+                );
+            };
+            // GPR encodings: rax=0, rbp=5, rsi=6, rdi=7, r9=9, r10=10, r12=12, r13=13, r14=14, r15=15.
+            emit_quad_step(ops, 0, 0, Some(9), Some(10), 0, 1);
+            emit_quad_step(ops, 1, 6, Some(12), Some(13), x2, x3);
+            emit_quad_step(ops, 2, 7, Some(14), Some(15), 0, 1);
+            emit_quad_step(ops, 3, 5, None, None, x2, x3);
+            dynasm!(ops
+                ; dec ebx
+                ; jnz => quad_node_loop
+                // Validate and decode all 4 leaves BEFORE updating `sum_h`.
+                ; mov rbx, [rsp + 24]              // split_stride
+                ; sub rax, rbx
+                ; sub rsi, rbx
+                ; sub rdi, rbx
+                ; sub rbp, rbx
+                ; mov rbx, [rsp + 40]              // leaves_ptr
+            );
+            let emit_quad_leaf = |ops: &mut crate::codegen::X64Asm,
+                                  lane: usize,
+                                  node_reg: u8,
+                                  dst_x: u8| {
+                dynasm!(ops
+                    ; mov rcx, [rbx + Rq(node_reg)]
+                    ; mov rdx, rcx
+                    ; shr rdx, 48
+                    ; sub edx, INT_TAG_HI as i32
+                    ; cmp edx, 4
+                    ; jbe => ql_cold[lane]
+                    ; movq Rx(dst_x), rcx
+                    ; => ql_ok[lane]
+                );
+            };
+            emit_quad_leaf(ops, 0, 0, 0);
+            dynasm!(ops ; add rbx, [rsp + 32]);
+            emit_quad_leaf(ops, 1, 6, 1);
+            dynasm!(ops ; add rbx, [rsp + 32]);
+            emit_quad_leaf(ops, 2, 7, x2);
+            dynasm!(ops ; add rbx, [rsp + 32]);
+            emit_quad_leaf(ops, 3, 5, x3);
+            dynasm!(ops
+                ; add rbx, [rsp + 32]
+                ; mov [rsp + 40], rbx
+                ; addsd Rx(sum_h), xmm0
+                ; addsd Rx(sum_h), xmm1
+                ; addsd Rx(sum_h), Rx(x2)
+                ; addsd Rx(sum_h), Rx(x3)
+                ; mov rcx, [rsp + 24]
+                ; shl rcx, 2                       // 4 * split_stride
+                ; add r9, rcx
+                ; add r10, rcx
+                ; add r12, rcx
+                ; add r13, rcx
+                ; add r14, rcx
+                ; add r15, rcx
+                ; add [rsp + 0], rcx
+                ; add [rsp + 8], rcx
+                ; mov eax, DWORD [rsp + 48]
+                ; sub eax, 4
+                ; mov DWORD [rsp + 48], eax
+                ; cmp eax, 4
+                ; jae => quad_tree_loop
+                // Restore 2-way/1-way loop invariants for remainder `0..=3`.
+                ; mov r12, [rsp + 24]
+                ; mov r15, [rsp + 32]
+                ; mov r13, [rsp + 40]
+                ; mov r14d, eax
+                ; add rsp, 56
+                ; pop rbp
+                ; test r14d, r14d
+                ; jz => done_trees
+                ; jmp => skip_quad
+            );
+            // Out-of-line cold tails for negative split features and integer thresholds/leaves.
+            for (lane, (node_reg, xt)) in [(0u8, 1u8), (6, x3), (7, 1), (5, x3)].into_iter().enumerate() {
+                dynasm!(ops
+                    ; => q_left[lane]
+                    ; lea Rq(node_reg), [Rq(node_reg) + Rq(node_reg) + 8]
+                    ; jmp => q_done[lane]
+                    ; => q_thr_cold[lane]
+                    ; test edx, edx
+                    ; jnz => quad_mid_fallback
+                    ; cvtsi2sd Rx(xt), ecx
+                    ; jmp => q_thr_ok[lane]
+                );
+            }
+            for (lane, dst_x) in [0u8, 1, x2, x3].into_iter().enumerate() {
+                dynasm!(ops
+                    ; => ql_cold[lane]
+                    ; test edx, edx
+                    ; jnz => quad_mid_fallback
+                    ; cvtsi2sd Rx(dst_x), ecx
+                    ; jmp => ql_ok[lane]
+                );
+            }
+            dynasm!(ops
+                ; => quad_mid_fallback
+                ; mov r14d, DWORD [rsp + 48]
+                ; add rsp, 56
+                ; pop rbp
+                ; jmp => mid_fallback
+                ; => skip_quad
+            );
+        }
         dynasm!(ops
             ; cmp r14d, 2
             ; jb => single_tree_loop
@@ -2747,6 +2999,362 @@ unsafe fn gemv_widen_x(x_ptr: *const f32, dst: *mut f64, len: usize) {
     }
 }
 
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn gemv_tile8x4_add_xc(
+    acc: core::arch::x86_64::__m512d,
+    base: *const f32,
+    cols: usize,
+    xc0: core::arch::x86_64::__m512d,
+    xc1: core::arch::x86_64::__m512d,
+    xc2: core::arch::x86_64::__m512d,
+    xc3: core::arch::x86_64::__m512d,
+) -> core::arch::x86_64::__m512d {
+    use core::arch::x86_64::*;
+    let base4 = unsafe { base.add(cols * 4) };
+    let r0 = unsafe {
+        _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(_mm_loadu_ps(base)),
+            _mm_loadu_ps(base4),
+        )
+    };
+    let r1 = unsafe {
+        _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(_mm_loadu_ps(base.add(cols))),
+            _mm_loadu_ps(base4.add(cols)),
+        )
+    };
+    let r2 = unsafe {
+        _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(_mm_loadu_ps(base.add(cols * 2))),
+            _mm_loadu_ps(base4.add(cols * 2)),
+        )
+    };
+    let r3 = unsafe {
+        _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(_mm_loadu_ps(base.add(cols * 3))),
+            _mm_loadu_ps(base4.add(cols * 3)),
+        )
+    };
+    let t0 = _mm256_unpacklo_ps(r0, r1);
+    let t1 = _mm256_unpacklo_ps(r2, r3);
+    let t2 = _mm256_unpackhi_ps(r0, r1);
+    let t3 = _mm256_unpackhi_ps(r2, r3);
+    let c0 = _mm256_shuffle_ps::<0x44>(t0, t1);
+    let c1 = _mm256_shuffle_ps::<0xEE>(t0, t1);
+    let c2 = _mm256_shuffle_ps::<0x44>(t2, t3);
+    let c3 = _mm256_shuffle_ps::<0xEE>(t2, t3);
+    let acc = _mm512_add_pd(acc, _mm512_mul_pd(_mm512_cvtps_pd(c0), xc0));
+    let acc = _mm512_add_pd(acc, _mm512_mul_pd(_mm512_cvtps_pd(c1), xc1));
+    let acc = _mm512_add_pd(acc, _mm512_mul_pd(_mm512_cvtps_pd(c2), xc2));
+    _mm512_add_pd(acc, _mm512_mul_pd(_mm512_cvtps_pd(c3), xc3))
+}
+
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn gemv_tile8x1_add_f64(
+    acc: core::arch::x86_64::__m512d,
+    base: *const f32,
+    cols: usize,
+    xc: core::arch::x86_64::__m512d,
+) -> core::arch::x86_64::__m512d {
+    use core::arch::x86_64::*;
+    let v = unsafe {
+        _mm256_set_ps(
+            *base.add(cols * 7),
+            *base.add(cols * 6),
+            *base.add(cols * 5),
+            *base.add(cols * 4),
+            *base.add(cols * 3),
+            *base.add(cols * 2),
+            *base.add(cols),
+            *base,
+        )
+    };
+    _mm512_add_pd(acc, _mm512_mul_pd(_mm512_cvtps_pd(v), xc))
+}
+
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn gemv_load_bias8(
+    bias_ptr: *const u8,
+    bias_kind: u32,
+    r: usize,
+) -> core::arch::x86_64::__m512d {
+    use core::arch::x86_64::*;
+    match bias_kind {
+        0 => _mm512_setzero_pd(),
+        7 => unsafe { _mm512_cvtps_pd(_mm256_loadu_ps((bias_ptr as *const f32).add(r))) },
+        8 => unsafe { _mm512_loadu_pd((bias_ptr as *const f64).add(r)) },
+        _ => unsafe {
+            _mm512_set_pd(
+                gemv_load_bias(bias_ptr, bias_kind, r + 7),
+                gemv_load_bias(bias_ptr, bias_kind, r + 6),
+                gemv_load_bias(bias_ptr, bias_kind, r + 5),
+                gemv_load_bias(bias_ptr, bias_kind, r + 4),
+                gemv_load_bias(bias_ptr, bias_kind, r + 3),
+                gemv_load_bias(bias_ptr, bias_kind, r + 2),
+                gemv_load_bias(bias_ptr, bias_kind, r + 1),
+                gemv_load_bias(bias_ptr, bias_kind, r),
+            )
+        },
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn gemv_widen_x_avx512(x_ptr: *const f32, dst: *mut f64, len: usize) {
+    use core::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let v = _mm256_loadu_ps(x_ptr.add(i));
+            _mm512_storeu_pd(dst.add(i), _mm512_cvtps_pd(v));
+        }
+        i += 8;
+    }
+    while i < len {
+        unsafe {
+            *dst.add(i) = *x_ptr.add(i) as f64;
+        }
+        i += 1;
+    }
+}
+
+/// 48/32/16/8-row × 4-col transposed AVX-512F GEMV preserving strict
+/// `vmulpd` + `vaddpd` (never FMA) in exact left-to-right column order
+/// (100% bit-for-bit IEEE-754 identical to JS execution, Step 46G).
+#[target_feature(enable = "avx512f")]
+unsafe fn gemv_f32_avx512(
+    w_ptr: *const f32,
+    x_ptr: *const f32,
+    out_ptr: *mut f32,
+    bias_ptr: *const u8,
+    n_rows: usize,
+    cols: usize,
+    bias_kind: u32,
+) {
+    use core::arch::x86_64::*;
+    const X_CHUNK: usize = 256;
+    if n_rows < 8 || cols < 4 {
+        unsafe {
+            gemv_f32_avx(w_ptr, x_ptr, out_ptr, bias_ptr, n_rows, cols, bias_kind);
+        }
+        return;
+    }
+    let mut x_buf = core::mem::MaybeUninit::<[f64; X_CHUNK]>::uninit();
+    let x_buf_ptr = x_buf.as_mut_ptr() as *mut f64;
+    let pre_widened = cols <= X_CHUNK;
+    if pre_widened {
+        unsafe { gemv_widen_x_avx512(x_ptr, x_buf_ptr, cols) };
+    }
+    let row8 = cols * 8;
+    let mut r = 0usize;
+    // 48-row (6 ZMM accumulators): hits 96 = 2×48 with zero tail; skips 64 -> 2×32.
+    while r + 48 <= n_rows && (n_rows - r) != 64 {
+        let mut a0 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r) };
+        let mut a1 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 8) };
+        let mut a2 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 16) };
+        let mut a3 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 24) };
+        let mut a4 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 32) };
+        let mut a5 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 40) };
+        let w_base = unsafe { w_ptr.add(r * cols) };
+        let mut c0 = 0usize;
+        while c0 < cols {
+            let chunk = (cols - c0).min(X_CHUNK);
+            if !pre_widened {
+                unsafe { gemv_widen_x_avx512(x_ptr.add(c0), x_buf_ptr, chunk) };
+            }
+            let xp_base = x_buf_ptr as *const f64;
+            let mut k = 0usize;
+            while k + 4 <= chunk {
+                let xp = unsafe { xp_base.add(k) };
+                let xc0 = unsafe { _mm512_set1_pd(*xp) };
+                let xc1 = unsafe { _mm512_set1_pd(*xp.add(1)) };
+                let xc2 = unsafe { _mm512_set1_pd(*xp.add(2)) };
+                let xc3 = unsafe { _mm512_set1_pd(*xp.add(3)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile8x4_add_xc(a0, p, cols, xc0, xc1, xc2, xc3);
+                    a1 = gemv_tile8x4_add_xc(a1, p.add(row8), cols, xc0, xc1, xc2, xc3);
+                    a2 = gemv_tile8x4_add_xc(a2, p.add(row8 * 2), cols, xc0, xc1, xc2, xc3);
+                    a3 = gemv_tile8x4_add_xc(a3, p.add(row8 * 3), cols, xc0, xc1, xc2, xc3);
+                    a4 = gemv_tile8x4_add_xc(a4, p.add(row8 * 4), cols, xc0, xc1, xc2, xc3);
+                    a5 = gemv_tile8x4_add_xc(a5, p.add(row8 * 5), cols, xc0, xc1, xc2, xc3);
+                }
+                k += 4;
+            }
+            while k < chunk {
+                let xc = unsafe { _mm512_set1_pd(*xp_base.add(k)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile8x1_add_f64(a0, p, cols, xc);
+                    a1 = gemv_tile8x1_add_f64(a1, p.add(row8), cols, xc);
+                    a2 = gemv_tile8x1_add_f64(a2, p.add(row8 * 2), cols, xc);
+                    a3 = gemv_tile8x1_add_f64(a3, p.add(row8 * 3), cols, xc);
+                    a4 = gemv_tile8x1_add_f64(a4, p.add(row8 * 4), cols, xc);
+                    a5 = gemv_tile8x1_add_f64(a5, p.add(row8 * 5), cols, xc);
+                }
+                k += 1;
+            }
+            c0 += chunk;
+        }
+        unsafe {
+            _mm256_storeu_ps(out_ptr.add(r), _mm512_cvtpd_ps(a0));
+            _mm256_storeu_ps(out_ptr.add(r + 8), _mm512_cvtpd_ps(a1));
+            _mm256_storeu_ps(out_ptr.add(r + 16), _mm512_cvtpd_ps(a2));
+            _mm256_storeu_ps(out_ptr.add(r + 24), _mm512_cvtpd_ps(a3));
+            _mm256_storeu_ps(out_ptr.add(r + 32), _mm512_cvtpd_ps(a4));
+            _mm256_storeu_ps(out_ptr.add(r + 40), _mm512_cvtpd_ps(a5));
+        }
+        r += 48;
+    }
+    while r + 32 <= n_rows {
+        let mut a0 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r) };
+        let mut a1 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 8) };
+        let mut a2 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 16) };
+        let mut a3 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 24) };
+        let w_base = unsafe { w_ptr.add(r * cols) };
+        let mut c0 = 0usize;
+        while c0 < cols {
+            let chunk = (cols - c0).min(X_CHUNK);
+            if !pre_widened {
+                unsafe { gemv_widen_x_avx512(x_ptr.add(c0), x_buf_ptr, chunk) };
+            }
+            let xp_base = x_buf_ptr as *const f64;
+            let mut k = 0usize;
+            while k + 4 <= chunk {
+                let xp = unsafe { xp_base.add(k) };
+                let xc0 = unsafe { _mm512_set1_pd(*xp) };
+                let xc1 = unsafe { _mm512_set1_pd(*xp.add(1)) };
+                let xc2 = unsafe { _mm512_set1_pd(*xp.add(2)) };
+                let xc3 = unsafe { _mm512_set1_pd(*xp.add(3)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile8x4_add_xc(a0, p, cols, xc0, xc1, xc2, xc3);
+                    a1 = gemv_tile8x4_add_xc(a1, p.add(row8), cols, xc0, xc1, xc2, xc3);
+                    a2 = gemv_tile8x4_add_xc(a2, p.add(row8 * 2), cols, xc0, xc1, xc2, xc3);
+                    a3 = gemv_tile8x4_add_xc(a3, p.add(row8 * 3), cols, xc0, xc1, xc2, xc3);
+                }
+                k += 4;
+            }
+            while k < chunk {
+                let xc = unsafe { _mm512_set1_pd(*xp_base.add(k)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile8x1_add_f64(a0, p, cols, xc);
+                    a1 = gemv_tile8x1_add_f64(a1, p.add(row8), cols, xc);
+                    a2 = gemv_tile8x1_add_f64(a2, p.add(row8 * 2), cols, xc);
+                    a3 = gemv_tile8x1_add_f64(a3, p.add(row8 * 3), cols, xc);
+                }
+                k += 1;
+            }
+            c0 += chunk;
+        }
+        unsafe {
+            _mm256_storeu_ps(out_ptr.add(r), _mm512_cvtpd_ps(a0));
+            _mm256_storeu_ps(out_ptr.add(r + 8), _mm512_cvtpd_ps(a1));
+            _mm256_storeu_ps(out_ptr.add(r + 16), _mm512_cvtpd_ps(a2));
+            _mm256_storeu_ps(out_ptr.add(r + 24), _mm512_cvtpd_ps(a3));
+        }
+        r += 32;
+    }
+    while r + 16 <= n_rows {
+        let mut a0 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r) };
+        let mut a1 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r + 8) };
+        let w_base = unsafe { w_ptr.add(r * cols) };
+        let mut c0 = 0usize;
+        while c0 < cols {
+            let chunk = (cols - c0).min(X_CHUNK);
+            if !pre_widened {
+                unsafe { gemv_widen_x_avx512(x_ptr.add(c0), x_buf_ptr, chunk) };
+            }
+            let xp_base = x_buf_ptr as *const f64;
+            let mut k = 0usize;
+            while k + 4 <= chunk {
+                let xp = unsafe { xp_base.add(k) };
+                let xc0 = unsafe { _mm512_set1_pd(*xp) };
+                let xc1 = unsafe { _mm512_set1_pd(*xp.add(1)) };
+                let xc2 = unsafe { _mm512_set1_pd(*xp.add(2)) };
+                let xc3 = unsafe { _mm512_set1_pd(*xp.add(3)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile8x4_add_xc(a0, p, cols, xc0, xc1, xc2, xc3);
+                    a1 = gemv_tile8x4_add_xc(a1, p.add(row8), cols, xc0, xc1, xc2, xc3);
+                }
+                k += 4;
+            }
+            while k < chunk {
+                let xc = unsafe { _mm512_set1_pd(*xp_base.add(k)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                unsafe {
+                    a0 = gemv_tile8x1_add_f64(a0, p, cols, xc);
+                    a1 = gemv_tile8x1_add_f64(a1, p.add(row8), cols, xc);
+                }
+                k += 1;
+            }
+            c0 += chunk;
+        }
+        unsafe {
+            _mm256_storeu_ps(out_ptr.add(r), _mm512_cvtpd_ps(a0));
+            _mm256_storeu_ps(out_ptr.add(r + 8), _mm512_cvtpd_ps(a1));
+        }
+        r += 16;
+    }
+    while r + 8 <= n_rows {
+        let mut a0 = unsafe { gemv_load_bias8(bias_ptr, bias_kind, r) };
+        let w_base = unsafe { w_ptr.add(r * cols) };
+        let mut c0 = 0usize;
+        while c0 < cols {
+            let chunk = (cols - c0).min(X_CHUNK);
+            if !pre_widened {
+                unsafe { gemv_widen_x_avx512(x_ptr.add(c0), x_buf_ptr, chunk) };
+            }
+            let xp_base = x_buf_ptr as *const f64;
+            let mut k = 0usize;
+            while k + 4 <= chunk {
+                let xp = unsafe { xp_base.add(k) };
+                let xc0 = unsafe { _mm512_set1_pd(*xp) };
+                let xc1 = unsafe { _mm512_set1_pd(*xp.add(1)) };
+                let xc2 = unsafe { _mm512_set1_pd(*xp.add(2)) };
+                let xc3 = unsafe { _mm512_set1_pd(*xp.add(3)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                a0 = unsafe { gemv_tile8x4_add_xc(a0, p, cols, xc0, xc1, xc2, xc3) };
+                k += 4;
+            }
+            while k < chunk {
+                let xc = unsafe { _mm512_set1_pd(*xp_base.add(k)) };
+                let p = unsafe { w_base.add(c0 + k) };
+                a0 = unsafe { gemv_tile8x1_add_f64(a0, p, cols, xc) };
+                k += 1;
+            }
+            c0 += chunk;
+        }
+        unsafe {
+            _mm256_storeu_ps(out_ptr.add(r), _mm512_cvtpd_ps(a0));
+        }
+        r += 8;
+    }
+    if r < n_rows {
+        let bias_tail = match bias_kind {
+            0 => bias_ptr,
+            7 => unsafe { bias_ptr.add(r * 4) },
+            _ => unsafe { bias_ptr.add(r * 8) },
+        };
+        unsafe {
+            gemv_f32_avx(
+                w_ptr.add(r * cols),
+                x_ptr,
+                out_ptr.add(r),
+                bias_tail,
+                n_rows - r,
+                cols,
+                bias_kind,
+            );
+        }
+    }
+}
+
 /// 24/16/8-row × 4-col transposed AVX GEMV with uninitialized pre-widened
 /// `x_f64` stack buffer and in-register `xc0..xc3` broadcasts (zero stack
 /// memset, zero YMM spills). Keeps 6 (or 4) independent `__m256d` `vaddpd`
@@ -3151,18 +3759,33 @@ extern "win64" fn jit_ta_gemv_f32(args: *const TaGemvArgs) -> u64 {
         }
         _ => return 0,
     }
-    static HAS_AVX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let avx = match HAS_AVX.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let yes = std::arch::is_x86_feature_detected!("avx");
-            HAS_AVX.store(if yes { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            yes
+    static HAS_SIMD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let simd = match HAS_SIMD.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let lvl = if std::arch::is_x86_feature_detected!("avx512f") {
+                3
+            } else if std::arch::is_x86_feature_detected!("avx") {
+                2
+            } else {
+                1
+            };
+            HAS_SIMD.store(lvl, std::sync::atomic::Ordering::Relaxed);
+            lvl
         }
+        v => v,
     };
     unsafe {
-        if avx {
+        if simd >= 3 && crate::vm::gemv_avx512_enabled() {
+            gemv_f32_avx512(
+                a.w_ptr,
+                a.x_ptr,
+                a.out_ptr,
+                a.bias_ptr,
+                n_rows,
+                cols,
+                a.bias_kind,
+            );
+        } else if simd >= 2 {
             if crate::vm::gemv_wide_avx_enabled() {
                 gemv_f32_avx_wide(
                     a.w_ptr,

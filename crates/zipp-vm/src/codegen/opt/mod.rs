@@ -570,6 +570,33 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_D3_VAL_UV_DIRECT=1`: keep `upvals_mirror` indirection and
+    /// `d3_callee_off` stack store on `Upvals::Vals` D3 prologues/self-tail
+    /// loops (same-binary A/B, Step 46A).
+    fn opt_d3_val_uv_direct_enabled() = "ZIPP_NO_D3_VAL_UV_DIRECT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_D3_SELF_TAIL_TRIM=1`: jump via the shared tail-loop trampoline
+    /// on same-param self-tail calls instead of jumping directly to block 0
+    /// (same-binary A/B, Step 46B).
+    fn opt_d3_self_tail_trim_enabled() = "ZIPP_NO_D3_SELF_TAIL_TRIM"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_BIGRAM_FAST=1`: skip the zero-FFI 1+1 ASCII bigram
+    /// `packed_ascii_slots` probe in `ColdTask::AddTSlow` (same-binary A/B, Step 46K).
+    fn opt_bigram_fast_enabled() = "ZIPP_NO_OPT_BIGRAM_FAST"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_TA_OUTLINE=1`: keep the `ta_record_check_split` TypedArray
+    /// cache lane inline inside `GetIndex` (`Rep::Tagged`/`Rep::I32`) instead of
+    /// deferring it to `ColdTask` (same-binary A/B, Step 46J).
+    fn opt_ta_outline_enabled() = "ZIPP_NO_OPT_TA_OUTLINE"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_STUB_MICRO_OPT=1`: disable `<stub:arr_search>` `atom_loop`
     /// push/reload trimming and index-0 heap identity fast path
     /// (same-binary A/B, Step 45E).

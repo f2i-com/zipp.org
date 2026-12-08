@@ -2641,50 +2641,66 @@ impl Vm<'_> {
     /// them in cache: on a large heap each object's slot, map and values were
     /// a dependent miss apiece, and the mark ran at 34 ns an object.
     fn drain_mark_stack(&self, marks: &mut [bool], stack: &mut Vec<u32>, n: usize) {
-        const DEPTH: usize = 12;
+        const DEPTH: usize = 16;
+        const MASK: usize = DEPTH - 1;
         const STAGE2: usize = 4;
-        const STAGE3: usize = 8;
+        const STAGE3: usize = 10;
         let mut ring = [0u32; DEPTH];
-        // `ring[(next - len + k) % DEPTH]` for k < len holds the queued
+        // `ring[(next - len + k) & MASK]` for k < len holds the queued
         // indices, oldest first. Three-stage prefetch pipeline:
         //   entry:   `Heap::objs[idx]`
         //   +4:      `Box<ObjMap>` (both cache lines) or `Array` backing
-        //   +8:      `ObjMap::vals_slice()` (ValSlab cell / Vec)
+        //   +10:     `ObjMap::vals_slice()` (ValSlab cell / Vec)
         let mut next = 0usize;
         let mut len = 0usize;
         loop {
             while len < DEPTH {
                 let Some(i) = stack.pop() else { break };
                 self.heap.prefetch_slot(i);
-                ring[next % DEPTH] = i;
-                next += 1;
+                ring[next & MASK] = i;
+                next = next.wrapping_add(1);
                 len += 1;
                 if len > STAGE2 {
-                    self.heap.prefetch_payload(ring[(next - STAGE2 - 1) % DEPTH]);
+                    self.heap.prefetch_payload(ring[next.wrapping_sub(STAGE2 + 1) & MASK]);
                 }
                 if len > STAGE3 {
-                    self.heap.prefetch_objmap_vals(ring[(next - STAGE3 - 1) % DEPTH]);
+                    self.heap.prefetch_objmap_vals(ring[next.wrapping_sub(STAGE3 + 1) & MASK]);
                 }
             }
             if len == 0 {
                 return;
             }
-            let i = ring[(next - len) % DEPTH];
+            let i = ring[next.wrapping_sub(len) & MASK];
             len -= 1;
             self.trace_edges(i, marks, stack, n);
         }
     }
 
     fn trace_edges(&self, idx: u32, marks: &mut [bool], stack: &mut Vec<u32>, n: usize) {
+        #[cfg(not(feature = "safe-sandbox"))]
+        assert!(marks.len() >= n && self.heap.leaf_table_len() >= n);
         macro_rules! m_val {
             ($v:expr) => {{
                 let v: Value = $v;
                 if v.is_heap() {
                     let i = v.heap_index() as usize;
-                    if i < n && !marks[i] {
-                        marks[i] = true;
-                        if !self.heap.is_leaf_slot(i) {
-                            stack.push(v.heap_index());
+                    if i < n {
+                        #[cfg(not(feature = "safe-sandbox"))]
+                        unsafe {
+                            let m = marks.get_unchecked_mut(i);
+                            if !*m {
+                                *m = true;
+                                if !self.heap.is_leaf_slot_unchecked(i) {
+                                    stack.push(v.heap_index());
+                                }
+                            }
+                        }
+                        #[cfg(feature = "safe-sandbox")]
+                        if !marks[i] {
+                            marks[i] = true;
+                            if !self.heap.is_leaf_slot(i) {
+                                stack.push(v.heap_index());
+                            }
                         }
                     }
                 }
@@ -2693,9 +2709,24 @@ impl Vm<'_> {
         macro_rules! m_idx {
             ($i:expr) => {{
                 let i = $i as usize;
-                if i < n && !marks[i] {
-                    marks[i] = true;
-                    stack.push(i as u32);
+                if i < n {
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    unsafe {
+                        let m = marks.get_unchecked_mut(i);
+                        if !*m {
+                            *m = true;
+                            if !self.heap.is_leaf_slot_unchecked(i) {
+                                stack.push(i as u32);
+                            }
+                        }
+                    }
+                    #[cfg(feature = "safe-sandbox")]
+                    if !marks[i] {
+                        marks[i] = true;
+                        if !self.heap.is_leaf_slot(i) {
+                            stack.push(i as u32);
+                        }
+                    }
                 }
             }};
         }
