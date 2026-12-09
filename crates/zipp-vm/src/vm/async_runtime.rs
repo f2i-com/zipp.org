@@ -3380,8 +3380,35 @@ impl<'p> Vm<'p> {
                 // observe the collapsed job boundaries; the observable settle
                 // is deferred to a queued CombinatorFinish by the caller.
                 if eager_combinator_enabled() && self.microtasks.is_empty() {
-                    self.combinator_step(combinator, index, ReactionKind::Fulfill, value);
-                    return true;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let done = if let HeapObj::Combinator(c) = self.heap.get_mut(combinator) {
+                            debug_assert_eq!(c.kind, crate::heap::CombKind::All);
+                            let idx = index as usize;
+                            let s = &mut c.settled[idx];
+                            if *s {
+                                return true;
+                            }
+                            *s = true;
+                            c.results[idx] = value;
+                            c.remaining -= 1;
+                            c.remaining == 0
+                        } else {
+                            return true;
+                        };
+                        if value.is_heap() {
+                            self.heap.write_barrier_val(combinator, value);
+                        }
+                        if done {
+                            self.combinator_finish(combinator);
+                        }
+                        return true;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.combinator_step(combinator, index, ReactionKind::Fulfill, value);
+                        return true;
+                    }
                 }
                 self.microtasks.push_back(Microtask::CombinatorStep {
                     combinator,
@@ -4190,34 +4217,40 @@ impl<'p> Vm<'p> {
         value: Value,
     ) {
         use crate::heap::CombKind;
-        let (ckind, cap_resolve, cap_reject) = match self.heap.get(comb) {
+        let idx = index as usize;
+        // Single lookup: check [[AlreadyCalled]], read metadata, and for the
+        // non-allocating outcome-recording arms (`Promise.all` / `allKeyed`
+        // fulfill and `Promise.any` reject) write `results[idx]` and decrement
+        // `remaining` immediately without extra `heap.get_mut` round-trips.
+        let (ckind, cap_resolve, cap_reject, fast_done) = match self.heap.get_mut(comb) {
             HeapObj::Combinator(__c) => {
-                let crate::heap::CombinatorData {
-                    kind,
-                    cap_resolve,
-                    cap_reject,
-                    ..
-                } = &**__c;
-                (*kind, *cap_resolve, *cap_reject)
-            }
-            _ => return,
-        };
-        // [[AlreadyCalled]]: a custom thenable may invoke a resolve/reject element
-        // (or both) more than once for the same index — only the first counts.
-        let already = match self.heap.get_mut(comb) {
-            HeapObj::Combinator(__c) => {
-                let settled = &mut __c.settled;
-                let s = &mut settled[index as usize];
+                let s = &mut __c.settled[idx];
                 if *s {
-                    true
+                    return;
+                }
+                *s = true;
+                let ckind = __c.kind;
+                if matches!(
+                    (ckind, kind),
+                    (CombKind::All | CombKind::AllKeyed, ReactionKind::Fulfill)
+                        | (CombKind::Any, ReactionKind::Reject)
+                ) {
+                    __c.results[idx] = value;
+                    __c.remaining -= 1;
+                    (ckind, __c.cap_resolve, __c.cap_reject, Some(__c.remaining == 0))
                 } else {
-                    *s = true;
-                    false
+                    (ckind, __c.cap_resolve, __c.cap_reject, None)
                 }
             }
             _ => return,
         };
-        if already {
+        if let Some(done) = fast_done {
+            if value.is_heap() {
+                self.heap.write_barrier_val(comb, value);
+            }
+            if done {
+                self.combinator_finish(comb);
+            }
             return;
         }
         // Each immediate settle goes THROUGH the result capability's
@@ -4236,28 +4269,24 @@ impl<'p> Vm<'p> {
             (CombKind::Any, ReactionKind::Fulfill) => {
                 let _ = self.call_value(cap_resolve, Value::UNDEFINED, &[value]);
             }
-            (CombKind::All | CombKind::AllKeyed, ReactionKind::Fulfill)
-            | (CombKind::Any, ReactionKind::Reject)
-            | (CombKind::AllSettled | CombKind::AllSettledKeyed, _) => {
-                // Record the per-input outcome and decrement the outstanding count;
-                // combinator_finish settles the result when it reaches 0.
-                let stored = if matches!(ckind, CombKind::AllSettled | CombKind::AllSettledKeyed) {
-                    self.make_settled_record(kind, value)
-                } else {
-                    value
-                };
+            (CombKind::AllSettled | CombKind::AllSettledKeyed, _) => {
+                let stored = self.make_settled_record(kind, value);
                 // Nursery barrier: a combinator pending across a collection is
-                // old; the settled value / record it stores may be young.
+                // old; the settled record it stores may be young.
                 self.heap.write_barrier_val(comb, stored);
-                if let HeapObj::Combinator(__c) = self.heap.get_mut(comb) {
-                    let crate::heap::CombinatorData {
-                        results, remaining, ..
-                    } = &mut **__c;
-                    results[index as usize] = stored;
-                    *remaining -= 1;
+                let done = if let HeapObj::Combinator(__c) = self.heap.get_mut(comb) {
+                    __c.results[idx] = stored;
+                    __c.remaining -= 1;
+                    __c.remaining == 0
+                } else {
+                    false
+                };
+                if done {
+                    self.combinator_finish(comb);
                 }
-                self.combinator_finish(comb);
             }
+            (CombKind::All | CombKind::AllKeyed, ReactionKind::Fulfill)
+            | (CombKind::Any, ReactionKind::Reject) => unreachable!(),
         }
     }
 
