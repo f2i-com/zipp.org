@@ -200,16 +200,28 @@ pub const PY_OSR_THRESHOLD: u32 = 256;
 /// bails on EVERY entry) still evicts, just after 64 cheap attempts instead of 4.
 pub const OSR_DEOPT_LIMIT: u32 = 64;
 
-/// Clean region exits that forgive one accumulated deopt. Makes `OSR_DEOPT_LIMIT`
-/// a RATE ("bails without good runs between them") instead of a lifetime total.
-///
-/// One, not more: a clean exit means the region ran its loop all the way to the
-/// loop's own exit, which is a whole unit of productive work — very different
-/// from a bail. Note this alone does NOT rescue the case above, where a single
-/// long-running loop bails several times and only ever cleanly exits once at the
-/// very end; that is what the raised limit is for. The decay covers the other
-/// shape: a short loop inside a function called many times.
+/// Clean region exits that forgive one accumulated deopt for general/memory
+/// regions (`DEOPT_DECAY_RUNS`) and for retryable specialized regions
+/// (`DEOPT_DECAY_RUNS_SPEC`, e.g. `INT`/SROA/`BOXREF`). Requiring 8 clean exits
+/// per deopt on specialized regions still forgives rare (< 12.5%) guard misses
+/// while evicting chronic entry-iteration bailers (e.g. `crc32`'s `c = 0xffffffff`
+/// failing iter 0 on every call and exiting cleanly on iter 1..N) after ~74 calls
+/// instead of thrashing tens of thousands of deopts (Step 49A).
 pub const DEOPT_DECAY_RUNS: u32 = 1;
+const DEOPT_DECAY_RUNS_SPEC: u32 = 8;
+
+env_off_switch! {
+    /// `ZIPP_NO_REGION_EVICT_TIER_RESCUE=1`: skip evicting a Tier C body compiled
+    /// without `opt_tier_up` when its last register-homed region is evicted
+    /// (same-binary A/B, Step 49A).
+    fn region_evict_tier_rescue_enabled() = "ZIPP_NO_REGION_EVICT_TIER_RESCUE"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_REGION_DEOPT_DECAY_RATE=1`: restore 1:1 deopt decay on retryable
+    /// specialized regions (`DEOPT_DECAY_RUNS = 1`; same-binary A/B, Step 49A).
+    fn region_deopt_decay_rate_enabled() = "ZIPP_NO_REGION_DEOPT_DECAY_RATE"
+}
 
 env_off_switch! {
     /// Is the one-argument `substring` / `slice` intrinsic enabled? ON by default;
@@ -6957,6 +6969,27 @@ impl Jit {
         );
     }
 
+    /// Step 49A: when a function's last register-homed region is evicted after
+    /// deopt/refusal/thrash, a Tier C body compiled while `has_reg_region` was
+    /// true had `helpers.opt_tier_up == 0` and would otherwise stay permanently
+    /// trapped in Tier C. Evict and re-arm it once so it recompiles with a live
+    /// tier-up counter.
+    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(unused_variables))]
+    fn rescue_tier_c_after_reg_evict(&mut self, func_id: u32) {
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if region_evict_tier_rescue_enabled()
+            && !self.has_reg_region(func_id)
+            && self.compiled.contains_key(&func_id)
+            && !self.opt_bodies.contains(&func_id)
+            && !self.opt_counters.contains_key(&func_id)
+            && !self.opt_ready.contains(&func_id)
+            && self.opt_may_compile(func_id)
+            && opt::tier_up_enabled()
+        {
+            self.evict_tier_c(func_id, format_args!("reg-region evicted; arm tier-up"));
+        }
+    }
+
     /// W9: a register-homed region just landed for `func_id` — if a Tier C
     /// body is installed, evict it (park + reset to cold, the `acc_way_gate`
     /// recipe) so the interpreter's back-edge can enter the region on
@@ -7677,7 +7710,14 @@ impl Jit {
                 // just as fast (it never earns a decay), while a hot loop with
                 // an occasional cold guard keeps its native code.
                 r.ok_runs += 1;
-                if r.ok_runs >= DEOPT_DECAY_RUNS {
+                let is_spec_retry =
+                    r.is_int || r.field_plan.is_some() || r.local_sroa.is_some() || r.is_boxref;
+                let decay_runs = if is_spec_retry && region_deopt_decay_rate_enabled() {
+                    DEOPT_DECAY_RUNS_SPEC
+                } else {
+                    DEOPT_DECAY_RUNS
+                };
+                if r.ok_runs >= decay_runs {
                     r.ok_runs = 0;
                     r.deopts = r.deopts.saturating_sub(1);
                 }
@@ -7699,8 +7739,12 @@ impl Jit {
             // back into the region and deopted it) — see `retired`.
             if let Some(r) = self.regions.remove(&key) {
                 boxref_evicted = r.is_boxref;
+                let was_reg = !r.is_mem;
                 self.note_reg_region_removed(key.0, &r);
                 self.retire_region(r);
+                if was_reg {
+                    self.rescue_tier_c_after_reg_evict(key.0);
+                }
             }
             if retry {
                 // Don't blacklist the loop — let it recompile on a more general
@@ -7746,8 +7790,12 @@ impl Jit {
                 eprintln!("[jit] region fn{func_id} [{entry_ip}] EVICTED (entry guard)");
             }
             if let Some(r) = self.regions.remove(&key) {
+                let was_reg = !r.is_mem;
                 self.note_reg_region_removed(key.0, &r);
                 self.retire_region(r);
+                if was_reg {
+                    self.rescue_tier_c_after_reg_evict(key.0);
+                }
             }
             self.region_int_blacklist.insert(key);
             self.clear_region_count(key.0, key.1);
@@ -7985,7 +8033,11 @@ impl Jit {
                 self.region_boxref_blacklist.insert(owner);
                 *self.direct_miss_recompiles.entry(owner).or_insert(0) += 1;
                 self.note_reg_region_removed(owner.0, &r);
+                let was_reg = !r.is_mem;
                 self.retire_region(r);
+                if was_reg {
+                    self.rescue_tier_c_after_reg_evict(owner.0);
+                }
                 self.clear_region_count(owner.0, owner.1);
             }
             return DirectMissGate::Recompile;

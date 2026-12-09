@@ -372,6 +372,8 @@ pub(crate) enum MethodIntr {
     FnApplyRest(u16),
     /// Non-global, non-sticky `re.test(flatStr)` via zero-GC `jit_d3_regexp_test_method`.
     RegExpTest,
+    /// Pristine `DataView.prototype.{get,set}*` via `jit_dv_method_call` (Step 49A).
+    DataView(u8, u16),
 }
 
 impl MethodIntr {
@@ -388,6 +390,7 @@ impl MethodIntr {
                 | MethodIntr::Has
                 | MethodIntr::Pop
                 | MethodIntr::RegExpTest
+                | MethodIntr::DataView(0..=7 | 10..=17, _)
         )
     }
 }
@@ -435,6 +438,14 @@ fn method_intr(key: &str, argc: u16) -> Option<MethodIntr> {
     }
     if let Some(op) = crate::vm::arr_mutate_op(key, argc) {
         return Some(MethodIntr::ArrMutate(op, argc));
+    }
+    if (1..=3).contains(&argc)
+        && super::super::proto_mem::tierc_dv_lane_enabled()
+        && super::opt_dv_intr_enabled()
+    {
+        if let Some(slot) = crate::vm::typedarray::dataview_proto_slot(key) {
+            return Some(MethodIntr::DataView(slot as u8, argc));
+        }
     }
     None
 }

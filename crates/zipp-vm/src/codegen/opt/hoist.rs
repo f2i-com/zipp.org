@@ -59,6 +59,10 @@ pub(crate) fn optimize(f: &mut Func) {
     if super::opt_local_closure_sroa_enabled() {
         fuse_get_index_i32(f);
     }
+    if super::opt_narrow_i32_phis_enabled() {
+        narrow_f64_i32_phis(f);
+        narrow_tagged_i32_loop_phis(f);
+    }
     dce_pure(f);
     hoist_commit_tail_guards(f);
     if super::opt_branch_fuse_const_enabled() {
@@ -5537,14 +5541,38 @@ fn fuse_get_index_f64(f: &mut Func) {
 /// `<stub:ta_read>`, NaN-boxing, `f64` conversion, or 50/50 branch mispredictions.
 fn fuse_get_index_i32(f: &mut Func) {
     let nv = f.insts.len();
+    let allow_fs = super::opt_ta_i32_fs_fuse_enabled();
     let mut uses = vec![0u32; nv];
+    let mut unmodeled_fs = vec![false; nv];
     for blk in &f.blocks {
         for &v in &blk.insts {
-            let op = &f.insts[v as usize].op;
+            let inst = &f.insts[v as usize];
+            let op = &inst.op;
             op.for_each_operand(|u| uses[u as usize] = uses[u as usize].saturating_add(1));
             if let Op::Phi(ins) = op {
                 for &u in ins {
                     uses[u as usize] = uses[u as usize].saturating_add(1);
+                }
+            }
+            if allow_fs {
+                // Reject only if an unmodeled cold exit (`BailOnly` / `Throw` /
+                // `JumpFinally`) captures `gi` in its `FrameState` — those can
+                // resume into bytecode outside the SSA graph where `gi` might be
+                // observed without `ToInt32`/`ToUint32`. Otherwise, since
+                // `uses[gi] == 1` with sole consumer `TaggedToI32(gi)` (only
+                // emitted for `ToInt32`/`ToUint32`/`Math.imul`), every reachable
+                // deopt either never reads `gi` again (post-`u`) or consumes it
+                // via `ToInt32`/`ToUint32` (for which `i32` bit-cast of `u32`
+                // produces the identical JS value).
+                if matches!(
+                    op,
+                    Op::BailOnly { .. } | Op::Throw { .. } | Op::JumpFinally { .. }
+                ) {
+                    if let Some(sid) = inst.fs {
+                        f.states[sid as usize].for_each_val(|u| {
+                            unmodeled_fs[u as usize] = true;
+                        });
+                    }
                 }
             }
         }
@@ -5564,10 +5592,12 @@ fn fuse_get_index_i32(f: &mut Func) {
             }
         }
     }
-    for st in &f.states {
-        st.for_each_val(|u| {
-            uses[u as usize] = uses[u as usize].saturating_add(1);
-        });
+    if !allow_fs {
+        for st in &f.states {
+            st.for_each_val(|u| {
+                uses[u as usize] = uses[u as usize].saturating_add(1);
+            });
+        }
     }
 
     let mut subst: Vec<V> = (0..nv as V).collect();
@@ -5578,7 +5608,10 @@ fn fuse_get_index_i32(f: &mut Func) {
             let Op::TaggedToI32(gi) = f.insts[u as usize].op else {
                 continue;
             };
-            if uses[gi as usize] != 1 || f.insts[gi as usize].rep != Rep::Tagged {
+            if uses[gi as usize] != 1
+                || unmodeled_fs[gi as usize]
+                || f.insts[gi as usize].rep != Rep::Tagged
+            {
                 continue;
             }
             if f.insts[gi as usize].block != bi as B {
@@ -5632,6 +5665,724 @@ fn fuse_get_index_i32(f: &mut Func) {
     for st in &mut f.states {
         st.for_each_val_mut(|u| {
             *u = subst[*u as usize];
+        });
+    }
+}
+
+#[inline]
+fn is_exact_nonnegzero_i32_f64(c: f64) -> bool {
+    c.is_finite()
+        && c.fract() == 0.0
+        && c >= i32::MIN as f64
+        && c <= i32::MAX as f64
+        && !(c == 0.0 && c.is_sign_negative())
+}
+
+#[inline]
+fn ecma_to_int32_const(c: f64) -> i32 {
+    if !c.is_finite() || c == 0.0 {
+        return 0;
+    }
+    (c.trunc().rem_euclid(4_294_967_296.0) as u32) as i32
+}
+
+fn push_const_i32_b0(f: &mut Func, k: i32) -> V {
+    let v = f.insts.len() as V;
+    f.insts.push(super::build::Inst {
+        op: Op::ConstI32(k),
+        rep: Rep::I32,
+        fs: None,
+        block: 0,
+    });
+    f.blocks[0].insts.insert(0, v);
+    v
+}
+
+/// Narrow `Rep::F64` phis whose non-self inputs are exclusively `I32ToF64` and
+/// `ConstF64` (at least one `I32ToF64`) to `Rep::I32` (Step 49B):
+/// - Exact case (every `ConstF64` fits signed `i32` and is not `-0.0`): allowed
+///   when every real use is `F64ToI32`, `Box`, or `CmpF` against an `I32ToF64` /
+///   exact `ConstF64` (lowering `CmpF` to `CmpI`). Lossless for all `FrameState`s.
+/// - Bitwise-only case (e.g. `let c = 0xffffffff` in CRC-32/hash loops): allowed
+///   when every real use is `F64ToI32` (only emitted by `Builder::i32` for
+///   `Bitwise`/`BitNot`/`Math.imul`) and no unmodeled exit
+///   (`BailOnly`/`Throw`/`JumpFinally`) captures the phi. `blk.entry_state` is
+///   only a LICM snapshot (LICM already ran) and never escapes as a non-`ToInt32`
+///   observation.
+fn narrow_f64_i32_phis(f: &mut Func) {
+    let nv = f.insts.len();
+    let mut real_uses = vec![0u32; nv];
+    let mut f2i_uses = vec![0u32; nv];
+    let mut box_uses = vec![0u32; nv];
+    let mut cmp_uses = vec![0u32; nv];
+    let mut in_unmodeled_fs = vec![false; nv];
+
+    let is_i32_f64_atom = |u: V, insts: &[super::build::Inst]| -> bool {
+        match insts[u as usize].op {
+            Op::I32ToF64(x) => insts[x as usize].rep == Rep::I32,
+            Op::ConstF64(c) => is_exact_nonnegzero_i32_f64(c),
+            _ => false,
+        }
+    };
+
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let inst = &f.insts[v as usize];
+            match &inst.op {
+                Op::Phi(ins) => {
+                    for &u in ins {
+                        if u != v {
+                            real_uses[u as usize] = real_uses[u as usize].saturating_add(1);
+                        }
+                    }
+                }
+                Op::F64ToI32(a) => {
+                    real_uses[*a as usize] = real_uses[*a as usize].saturating_add(1);
+                    f2i_uses[*a as usize] = f2i_uses[*a as usize].saturating_add(1);
+                }
+                Op::Box(a) => {
+                    real_uses[*a as usize] = real_uses[*a as usize].saturating_add(1);
+                    box_uses[*a as usize] = box_uses[*a as usize].saturating_add(1);
+                }
+                Op::CmpF(_, a, b) => {
+                    real_uses[*a as usize] = real_uses[*a as usize].saturating_add(1);
+                    real_uses[*b as usize] = real_uses[*b as usize].saturating_add(1);
+                    if a != b {
+                        if is_i32_f64_atom(*b, &f.insts) {
+                            cmp_uses[*a as usize] = cmp_uses[*a as usize].saturating_add(1);
+                        }
+                        if is_i32_f64_atom(*a, &f.insts) {
+                            cmp_uses[*b as usize] = cmp_uses[*b as usize].saturating_add(1);
+                        }
+                    }
+                }
+                op => {
+                    op.for_each_operand(|u| {
+                        real_uses[u as usize] = real_uses[u as usize].saturating_add(1);
+                    });
+                }
+            }
+            if matches!(
+                inst.op,
+                Op::BailOnly { .. } | Op::Throw { .. } | Op::JumpFinally { .. }
+            ) {
+                if let Some(sid) = inst.fs {
+                    f.states[sid as usize].for_each_val(|u| {
+                        in_unmodeled_fs[u as usize] = true;
+                    });
+                }
+            }
+        }
+        match blk.term {
+            Term::Branch { cond, .. } => {
+                real_uses[cond as usize] = real_uses[cond as usize].saturating_add(1);
+            }
+            Term::Switch { val, .. } => {
+                real_uses[val as usize] = real_uses[val as usize].saturating_add(1);
+            }
+            Term::Return(v) => {
+                real_uses[v as usize] = real_uses[v as usize].saturating_add(1);
+            }
+            Term::Jump(_) | Term::Exit => {}
+        }
+    }
+
+    let mut narrowed = vec![false; nv];
+    let mut to_narrow: Vec<(V, Vec<V>)> = Vec::new();
+    for v in 0..nv as V {
+        if f.insts[v as usize].rep != Rep::F64 || real_uses[v as usize] == 0 {
+            continue;
+        }
+        let Op::Phi(ref ins) = f.insts[v as usize].op else {
+            continue;
+        };
+        if ins.is_empty() {
+            continue;
+        }
+        let mut has_i2f = false;
+        let mut all_ok = true;
+        let mut all_exact = true;
+        for &u in ins {
+            if u == v {
+                continue;
+            }
+            match f.insts[u as usize].op {
+                Op::I32ToF64(x) if f.insts[x as usize].rep == Rep::I32 => {
+                    has_i2f = true;
+                }
+                Op::ConstF64(c) => {
+                    if !is_exact_nonnegzero_i32_f64(c) {
+                        all_exact = false;
+                    }
+                }
+                _ => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if !all_ok || !has_i2f {
+            continue;
+        }
+        let ru = real_uses[v as usize];
+        let eligible = if all_exact {
+            ru == f2i_uses[v as usize] + box_uses[v as usize] + cmp_uses[v as usize]
+        } else {
+            ru == f2i_uses[v as usize] && !in_unmodeled_fs[v as usize]
+        };
+        if eligible {
+            narrowed[v as usize] = true;
+            to_narrow.push((v, ins.clone()));
+        }
+    }
+    if to_narrow.is_empty() {
+        return;
+    }
+
+    let mut const_cache: Vec<(i32, V)> = Vec::new();
+    let mut get_ci32 = |f: &mut Func, k: i32| -> V {
+        if let Some(&(_, cv)) = const_cache.iter().find(|&&(ck, _)| ck == k) {
+            return cv;
+        }
+        let cv = push_const_i32_b0(f, k);
+        const_cache.push((k, cv));
+        cv
+    };
+
+    for (v, old_ins) in to_narrow {
+        let mut new_ins = Vec::with_capacity(old_ins.len());
+        for u in old_ins {
+            if u == v {
+                new_ins.push(v);
+            } else {
+                match f.insts[u as usize].op {
+                    Op::I32ToF64(x) => new_ins.push(x),
+                    Op::ConstF64(c) => new_ins.push(get_ci32(f, ecma_to_int32_const(c))),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        f.insts[v as usize].op = Op::Phi(new_ins);
+        f.insts[v as usize].rep = Rep::I32;
+    }
+
+    let nv_after_phi = f.insts.len();
+    let mut subst: Vec<V> = (0..nv_after_phi as V).collect();
+    let mut deleted = vec![false; nv_after_phi];
+    let mut cmp_rewrites: Vec<(V, super::build::Cmp, V, V)> = Vec::new();
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            if (v as usize) >= nv {
+                continue;
+            }
+            match f.insts[v as usize].op {
+                Op::F64ToI32(a) if (a as usize) < nv && narrowed[a as usize] => {
+                    subst[v as usize] = a;
+                    deleted[v as usize] = true;
+                }
+                Op::CmpF(cmp, a, b)
+                    if ((a as usize) < nv && narrowed[a as usize])
+                        || ((b as usize) < nv && narrowed[b as usize]) =>
+                {
+                    cmp_rewrites.push((v, cmp, a, b));
+                }
+                _ => {}
+            }
+        }
+    }
+    for (v, cmp, a, b) in cmp_rewrites {
+        let ai = if (a as usize) < nv && narrowed[a as usize] {
+            a
+        } else {
+            match f.insts[a as usize].op {
+                Op::I32ToF64(x) => x,
+                Op::ConstF64(c) => get_ci32(f, ecma_to_int32_const(c)),
+                _ => unreachable!(),
+            }
+        };
+        let bi = if (b as usize) < nv && narrowed[b as usize] {
+            b
+        } else {
+            match f.insts[b as usize].op {
+                Op::I32ToF64(x) => x,
+                Op::ConstF64(c) => get_ci32(f, ecma_to_int32_const(c)),
+                _ => unreachable!(),
+            }
+        };
+        f.insts[v as usize].op = Op::CmpI(cmp, ai, bi);
+    }
+
+    let subst_len = subst.len();
+    let map_u = |u: V| -> V {
+        if (u as usize) < subst_len {
+            subst[u as usize]
+        } else {
+            u
+        }
+    };
+    for blk in &mut f.blocks {
+        blk.insts
+            .retain(|&v| (v as usize) >= subst_len || !deleted[v as usize]);
+        for &v in &blk.insts {
+            let op = &mut f.insts[v as usize].op;
+            match op {
+                Op::Phi(ins) => {
+                    for u in ins.iter_mut() {
+                        *u = map_u(*u);
+                    }
+                }
+                _ => op.map_operands(map_u),
+            }
+        }
+        match &mut blk.term {
+            Term::Branch { cond, .. } => *cond = map_u(*cond),
+            Term::Switch { val, .. } => *val = map_u(*val),
+            Term::Return(v) => *v = map_u(*v),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &mut blk.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = map_u(*u);
+            }
+        }
+    }
+    for st in &mut f.states {
+        st.for_each_val_mut(|u| {
+            *u = map_u(*u);
+        });
+    }
+}
+
+/// Narrow single-preheader 2-input `Rep::Tagged` loop-induction phis
+/// `Phi([init, Box(step: I32)])` to `Rep::I32` when every real use accepts an
+/// exact `i32` (`TaggedToI32Exact`, `TaggedToI32`, `TaggedToF64`, or non-keyed
+/// `GetIndex`/`SetIndex` key; Step 49B). Speculates `TaggedToI32Exact(init)` in
+/// the preheader (blaming the loop's existing `TaggedToI32Exact(phi)` site so
+/// non-integer starts poison `SPEC_I32_BIT` cleanly with zero deopt loops) and
+/// lowers `CmpF(TaggedToF64(phi), rhs)` to `CmpI` when `rhs` is an exact `i32`
+/// constant, `I32ToF64`, or `b0`/`pre`-defined `TaggedToF64(end)`.
+fn narrow_tagged_i32_loop_phis(f: &mut Func) {
+    let nv = f.insts.len();
+    let mut real_uses = vec![0u32; nv];
+    let mut bad_use = vec![false; nv];
+    let mut t2i_exact_why: Vec<Option<u32>> = vec![None; nv];
+
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let inst = &f.insts[v as usize];
+            match &inst.op {
+                Op::Phi(ins) => {
+                    for &u in ins {
+                        if u != v {
+                            real_uses[u as usize] = real_uses[u as usize].saturating_add(1);
+                            bad_use[u as usize] = true;
+                        }
+                    }
+                }
+                Op::TaggedToI32Exact(a) => {
+                    real_uses[*a as usize] = real_uses[*a as usize].saturating_add(1);
+                    if t2i_exact_why[*a as usize].is_none() {
+                        if let Some(sid) = inst.fs {
+                            t2i_exact_why[*a as usize] = Some(f.states[sid as usize].why);
+                        }
+                    }
+                }
+                Op::TaggedToI32(a) | Op::TaggedToF64(a) => {
+                    real_uses[*a as usize] = real_uses[*a as usize].saturating_add(1);
+                }
+                Op::GetIndex {
+                    obj,
+                    key,
+                    keyed: None,
+                    ..
+                } => {
+                    real_uses[*obj as usize] = real_uses[*obj as usize].saturating_add(1);
+                    bad_use[*obj as usize] = true;
+                    real_uses[*key as usize] = real_uses[*key as usize].saturating_add(1);
+                }
+                Op::SetIndex {
+                    obj,
+                    key,
+                    val,
+                    keyed: None,
+                    ..
+                } => {
+                    real_uses[*obj as usize] = real_uses[*obj as usize].saturating_add(1);
+                    bad_use[*obj as usize] = true;
+                    real_uses[*key as usize] = real_uses[*key as usize].saturating_add(1);
+                    real_uses[*val as usize] = real_uses[*val as usize].saturating_add(1);
+                    bad_use[*val as usize] = true;
+                }
+                op => {
+                    op.for_each_operand(|u| {
+                        real_uses[u as usize] = real_uses[u as usize].saturating_add(1);
+                        bad_use[u as usize] = true;
+                    });
+                }
+            }
+        }
+        match blk.term {
+            Term::Branch { cond, .. } => {
+                real_uses[cond as usize] = real_uses[cond as usize].saturating_add(1);
+                bad_use[cond as usize] = true;
+            }
+            Term::Switch { val, .. } => {
+                real_uses[val as usize] = real_uses[val as usize].saturating_add(1);
+                bad_use[val as usize] = true;
+            }
+            Term::Return(v) => {
+                real_uses[v as usize] = real_uses[v as usize].saturating_add(1);
+                bad_use[v as usize] = true;
+            }
+            Term::Jump(_) | Term::Exit => {}
+        }
+    }
+
+    enum InitPlan {
+        Ready(V),
+        ConstInt(i32),
+        Speculate { raw: V, hdr_fs: u32, why: u32 },
+    }
+    struct Cand {
+        phi: V,
+        bi: usize,
+        pre: usize,
+        pre_idx: usize,
+        step: V,
+        init: InitPlan,
+        pre_spec_fs: Option<(u32, u32)>,
+    }
+
+    let dom_pre = |u: V, pre: usize, insts: &[super::build::Inst]| -> bool {
+        let b = insts[u as usize].block as usize;
+        b == 0 || b == pre
+    };
+
+    let build_pre_fs = |f: &Func, bi: usize, pre_idx: usize, hdr_fs: u32, why: u32| -> Option<super::build::FrameState> {
+        let mut st = f.states[hdr_fs as usize].clone();
+        st.why = why;
+        let mut remap_ok = true;
+        st.for_each_val_mut(|u| {
+            let inst = &f.insts[*u as usize];
+            if inst.block as usize == bi {
+                if let Op::Phi(ref ins) = inst.op {
+                    if let Some(&pv) = ins.get(pre_idx) {
+                        *u = pv;
+                        if f.insts[pv as usize].block as usize == bi {
+                            remap_ok = false;
+                        }
+                    } else {
+                        remap_ok = false;
+                    }
+                } else {
+                    remap_ok = false;
+                }
+            }
+        });
+        remap_ok.then_some(st)
+    };
+
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut narrowed = vec![false; nv];
+    for bi in 1..f.blocks.len() {
+        let preds = &f.blocks[bi].preds;
+        if preds.len() != 2 {
+            continue;
+        }
+        let (pre_idx, pre, latch_idx) =
+            if (preds[0] as usize) < bi && (preds[1] as usize) >= bi {
+                (0usize, preds[0] as usize, 1usize)
+            } else if (preds[1] as usize) < bi && (preds[0] as usize) >= bi {
+                (1usize, preds[1] as usize, 0usize)
+            } else {
+                continue;
+            };
+        if !matches!(f.blocks[pre].term, Term::Jump(t) if t as usize == bi) {
+            continue;
+        }
+        // Find the first non-Phi header instruction with a `FrameState` before
+        // any mutating/calling op so preheader speculation never precedes an effect.
+        let mut first_hdr_fs: Option<u32> = None;
+        for &hv in &f.blocks[bi].insts {
+            let hinst = &f.insts[hv as usize];
+            if matches!(hinst.op, Op::Phi(_)) {
+                continue;
+            }
+            if let Some(sid) = hinst.fs {
+                first_hdr_fs = Some(sid);
+                break;
+            }
+            if !super::emit::d3_op_never_deopts_pub(&hinst.op) {
+                break;
+            }
+        }
+        for &v in &f.blocks[bi].insts {
+            let inst = &f.insts[v as usize];
+            if inst.rep != Rep::Tagged || bad_use[v as usize] || real_uses[v as usize] == 0 {
+                continue;
+            }
+            let Op::Phi(ref ins) = inst.op else {
+                continue;
+            };
+            if ins.len() != 2 {
+                continue;
+            }
+            let init_v = ins[pre_idx];
+            let back_v = ins[latch_idx];
+            let Op::Box(step) = f.insts[back_v as usize].op else {
+                continue;
+            };
+            if f.insts[step as usize].rep != Rep::I32 || step == v {
+                continue;
+            }
+            let pre_spec_fs = first_hdr_fs
+                .zip(t2i_exact_why[v as usize])
+                .filter(|&(sid, why)| build_pre_fs(f, bi, pre_idx, sid, why).is_some());
+            let init_plan = match f.insts[init_v as usize].op {
+                Op::Box(x) if f.insts[x as usize].rep == Rep::I32 && x != v => InitPlan::Ready(x),
+                Op::ConstTagged(bits) if crate::Value::from_bits(bits).is_int() => {
+                    InitPlan::ConstInt(crate::Value::from_bits(bits).as_int())
+                }
+                _ if dom_pre(init_v, pre, &f.insts) => {
+                    let Some((sid, why)) = pre_spec_fs else {
+                        continue;
+                    };
+                    InitPlan::Speculate {
+                        raw: init_v,
+                        hdr_fs: sid,
+                        why,
+                    }
+                }
+                _ => continue,
+            };
+            narrowed[v as usize] = true;
+            cands.push(Cand {
+                phi: v,
+                bi,
+                pre,
+                pre_idx,
+                step,
+                init: init_plan,
+                pre_spec_fs,
+            });
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+
+    // Track single-use `TaggedToF64(phi)` instructions eligible for `CmpF -> CmpI`.
+    let mut t2f_phi_info: Vec<Option<(V, usize, usize, usize, Option<(u32, u32)>)>> =
+        vec![None; nv];
+    let mut cand_map: Vec<Option<usize>> = vec![None; nv];
+    for (ci, c) in cands.iter().enumerate() {
+        cand_map[c.phi as usize] = Some(ci);
+    }
+
+    // Materialize preheader `init_i32` values BEFORE modifying any `Phi` so
+    // `build_pre_fs` sees original preheader phi inputs cleanly.
+    let mut built_states: Vec<Option<u32>> = vec![None; cands.len()];
+    let mut new_inits: Vec<V> = Vec::with_capacity(cands.len());
+    let mut const_cache: Vec<(i32, V)> = Vec::new();
+    let mut get_ci32 = |f: &mut Func, k: i32| -> V {
+        if let Some(&(_, cv)) = const_cache.iter().find(|&&(ck, _)| ck == k) {
+            return cv;
+        }
+        let cv = push_const_i32_b0(f, k);
+        const_cache.push((k, cv));
+        cv
+    };
+
+    for (ci, c) in cands.iter().enumerate() {
+        let iv = match c.init {
+            InitPlan::Ready(x) => x,
+            InitPlan::ConstInt(k) => get_ci32(f, k),
+            InitPlan::Speculate { raw, hdr_fs, why } => {
+                let st = build_pre_fs(f, c.bi, c.pre_idx, hdr_fs, why).expect("pre-checked");
+                let sid = f.states.len() as u32;
+                f.states.push(st);
+                built_states[ci] = Some(sid);
+                let nv_id = f.insts.len() as V;
+                f.insts.push(super::build::Inst {
+                    op: Op::TaggedToI32Exact(raw),
+                    rep: Rep::I32,
+                    fs: Some(sid),
+                    block: c.pre as B,
+                });
+                f.blocks[c.pre].insts.push(nv_id);
+                nv_id
+            }
+        };
+        new_inits.push(iv);
+    }
+
+    // Lower `CmpF(TaggedToF64(phi), rhs)` -> `CmpI(phi, rhs_i)` where safe.
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            if (v as usize) >= nv {
+                continue;
+            }
+            if let Op::TaggedToF64(p) = f.insts[v as usize].op {
+                if (p as usize) < nv {
+                    if let Some(ci) = cand_map[p as usize] {
+                        let c = &cands[ci];
+                        t2f_phi_info[v as usize] =
+                            Some((p, c.bi, c.pre, c.pre_idx, c.pre_spec_fs));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut end_spec_cache: Vec<(usize, V, V)> = Vec::new();
+    let mut cmp_edits: Vec<(V, super::build::Cmp, V, V)> = Vec::new();
+    let mut t2f_lowered = vec![0u32; nv];
+    for bi in 0..f.blocks.len() {
+        let insts_copy = f.blocks[bi].insts.clone();
+        for v in insts_copy {
+            if (v as usize) >= nv {
+                continue;
+            }
+            let Op::CmpF(cmp, a, b) = f.insts[v as usize].op else {
+                continue;
+            };
+            if a == b {
+                continue;
+            }
+            let a_info = (a as usize) < nv
+                && t2f_phi_info[a as usize].is_some();
+            let b_info = (b as usize) < nv
+                && t2f_phi_info[b as usize].is_some();
+            if a_info == b_info {
+                continue;
+            }
+            let (t2f_v, other, phi_is_lhs) = if a_info { (a, b, true) } else { (b, a, false) };
+            let (phi, hdr_bi, pre, pre_idx, pre_spec_fs) = t2f_phi_info[t2f_v as usize].unwrap();
+            let ci = cand_map[phi as usize].unwrap();
+            let other_i = match f.insts[other as usize].op {
+                Op::I32ToF64(x) if f.insts[x as usize].rep == Rep::I32 => Some(x),
+                Op::ConstF64(c) if is_exact_nonnegzero_i32_f64(c) => {
+                    Some(get_ci32(f, ecma_to_int32_const(c)))
+                }
+                Op::TaggedToF64(end_raw)
+                    if dom_pre(end_raw, pre, &f.insts)
+                        && matches!(
+                            f.insts[end_raw as usize].op,
+                            Op::Param(_) | Op::Length { .. } | Op::LenOf { .. }
+                        ) =>
+                {
+                    if let Some(&(_, _, cached)) = end_spec_cache
+                        .iter()
+                        .find(|&&(p, er, _)| p == pre && er == end_raw)
+                    {
+                        Some(cached)
+                    } else if let Some(sid) = built_states[ci].or_else(|| {
+                        let (hdr_fs, why) = pre_spec_fs?;
+                        let st = build_pre_fs(f, hdr_bi, pre_idx, hdr_fs, why)?;
+                        let s = f.states.len() as u32;
+                        f.states.push(st);
+                        built_states[ci] = Some(s);
+                        Some(s)
+                    }) {
+                        let ev = f.insts.len() as V;
+                        f.insts.push(super::build::Inst {
+                            op: Op::TaggedToI32Exact(end_raw),
+                            rep: Rep::I32,
+                            fs: Some(sid),
+                            block: pre as B,
+                        });
+                        f.blocks[pre].insts.push(ev);
+                        end_spec_cache.push((pre, end_raw, ev));
+                        Some(ev)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(oi) = other_i {
+                let (lhs, rhs) = if phi_is_lhs { (phi, oi) } else { (oi, phi) };
+                cmp_edits.push((v, cmp, lhs, rhs));
+                t2f_lowered[t2f_v as usize] += 1;
+            }
+        }
+    }
+
+    for (ci, c) in cands.iter().enumerate() {
+        let mut ins = [0 as V; 2];
+        ins[c.pre_idx] = new_inits[ci];
+        ins[1 - c.pre_idx] = c.step;
+        f.insts[c.phi as usize].op = Op::Phi(ins.to_vec());
+        f.insts[c.phi as usize].rep = Rep::I32;
+    }
+    for (v, cmp, lhs, rhs) in cmp_edits {
+        f.insts[v as usize].op = Op::CmpI(cmp, lhs, rhs);
+    }
+
+    let mut subst: Vec<V> = (0..nv as V).collect();
+    let mut deleted = vec![false; nv];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            if (v as usize) >= nv {
+                continue;
+            }
+            match f.insts[v as usize].op {
+                Op::TaggedToI32Exact(a) | Op::TaggedToI32(a)
+                    if (a as usize) < nv && narrowed[a as usize] =>
+                {
+                    subst[v as usize] = a;
+                    deleted[v as usize] = true;
+                }
+                Op::TaggedToF64(a) if (a as usize) < nv && narrowed[a as usize] => {
+                    if real_uses[v as usize] == t2f_lowered[v as usize] {
+                        subst[v as usize] = a;
+                        deleted[v as usize] = true;
+                    } else {
+                        f.insts[v as usize].op = Op::I32ToF64(a);
+                        f.insts[v as usize].fs = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let map_u = |u: V| -> V {
+        if (u as usize) < nv {
+            subst[u as usize]
+        } else {
+            u
+        }
+    };
+    for blk in &mut f.blocks {
+        blk.insts
+            .retain(|&v| (v as usize) >= nv || !deleted[v as usize]);
+        for &v in &blk.insts {
+            let op = &mut f.insts[v as usize].op;
+            match op {
+                Op::Phi(ins) => {
+                    for u in ins.iter_mut() {
+                        *u = map_u(*u);
+                    }
+                }
+                _ => op.map_operands(map_u),
+            }
+        }
+        match &mut blk.term {
+            Term::Branch { cond, .. } => *cond = map_u(*cond),
+            Term::Switch { val, .. } => *val = map_u(*val),
+            Term::Return(v) => *v = map_u(*v),
+            Term::Jump(_) | Term::Exit => {}
+        }
+        if let Some((_, regs)) = &mut blk.entry_state {
+            for (_, u) in regs.iter_mut() {
+                *u = map_u(*u);
+            }
+        }
+    }
+    for st in &mut f.states {
+        st.for_each_val_mut(|u| {
+            *u = map_u(*u);
         });
     }
 }

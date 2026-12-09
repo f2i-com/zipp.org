@@ -751,6 +751,42 @@ env_off_switch! {
     fn opt_poly_false_thread_on() = "ZIPP_NO_OPT_POLY_FALSE_THREAD"
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_DV_INTR=1`: disable Tier-O direct `DataView` prototype
+    /// getter/setter intrinsic lane (`jit_dv_method_call`; same-binary A/B, Step 49A).
+    fn opt_dv_intr_on() = "ZIPP_NO_OPT_DV_INTR"
+}
+
+#[inline]
+pub(crate) fn opt_dv_intr_enabled() -> bool {
+    opt_dv_intr_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_NARROW_I32_PHIS=1`: disable Tier-O narrowing of
+    /// `F64` (`I32ToF64`/bitwise-only) and `Tagged` (`Box(I32)`) loop phis to
+    /// `Rep::I32` (same-binary A/B, Step 49B).
+    fn opt_narrow_i32_phis_on() = "ZIPP_NO_OPT_NARROW_I32_PHIS"
+}
+
+#[inline]
+pub(crate) fn opt_narrow_i32_phis_enabled() -> bool {
+    opt_narrow_i32_phis_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_TA_I32_FS_FUSE=1`: require zero `FrameState` references in
+    /// `fuse_get_index_i32` (blocking `TaggedToI32(GetIndex)` whenever its own
+    /// or a sibling bitwise guard's frame state retains the temp; same-binary
+    /// A/B, Step 49A).
+    fn opt_ta_i32_fs_fuse_on() = "ZIPP_NO_OPT_TA_I32_FS_FUSE"
+}
+
+#[inline]
+pub(crate) fn opt_ta_i32_fs_fuse_enabled() -> bool {
+    opt_ta_i32_fs_fuse_on()
+}
+
 #[inline]
 pub(crate) fn opt_poly_false_thread_enabled() -> bool {
     opt_poly_false_thread_on()

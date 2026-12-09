@@ -1601,6 +1601,17 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OBJ_POOL_SORT_THROTTLE=1` sorts `obj_pool` on every major GC
+    /// instead of majors `<= 3` plus every 4th major thereafter (keeps short
+    /// traversal benchmarks like `markdown-render` sorted while avoiding 75%
+    /// of full `driftsort`s on long multi-document runs; same-binary A/B,
+    /// Step 49C).
+    #[cfg(all(not(feature = "safe-sandbox"), not(target_arch = "wasm32")))]
+    #[inline]
+    fn obj_pool_sort_throttle_enabled() = "ZIPP_NO_OBJ_POOL_SORT_THROTTLE"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ARR_POOL_SORT=1` skips address-sorting `arr_pool` while keeping
     /// `obj_pool` address-sorted. Latched on first use.
     #[cfg(not(feature = "safe-sandbox"))]
@@ -21762,6 +21773,12 @@ impl Heap {
             let obj_refill_start = self.obj_pool_refill_start;
             let arr_refill_start = self.arr_pool_refill_start;
             let refill_prefix_sorted = self.pool_refill_prefixes_sorted;
+            #[cfg(not(target_arch = "wasm32"))]
+            let obj_sort_due = !obj_pool_sort_throttle_enabled()
+                || self.majors_done <= 3
+                || (self.majors_done & 3) == 0;
+            #[cfg(target_arch = "wasm32")]
+            let obj_sort_due = true;
             for b in 0..OBJ_POOL_BUCKETS {
                 let pops = self.obj_pool_pops[b];
                 self.obj_pool_pops[b] = 0;
@@ -21789,7 +21806,7 @@ impl Heap {
                     }
                     self.courier_batch.push(gc_courier::Item::Obj(m));
                 }
-                if is_major && address_sort && self.obj_pool[b].len() > 1 {
+                if is_major && address_sort && obj_sort_due && self.obj_pool[b].len() > 1 {
                     let run = sort_recycle_pool_by_address(
                         &mut self.obj_pool[b],
                         obj_refill_start[b],

@@ -1613,6 +1613,17 @@ impl Em<'_> {
                 );
                 answer(self);
             }
+            MethodIntr::DataView(slot, argc) => {
+                super::super::proto_mem::emit_guard_hot_mirror_clear(&mut self.ops, o, decline);
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; lea r8, [rbx + a0]
+                    ; mov r9d, (slot as i32) | ((argc as i32) << 8)
+                    ; mov rax, QWORD crate::vm::jit_dv_method_call as *const () as i64
+                    ; call rax
+                );
+                answer(self);
+            }
             MethodIntr::FnCall(argc) => {
                 if self.can_cross3_dyn() {
                     let stub = self.shared.fn_call_dyn as i64;
