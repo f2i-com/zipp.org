@@ -7,6 +7,25 @@ use crate::heap::{
 };
 use crate::value::Value;
 
+#[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+#[inline]
+fn dv_clean_ver_enabled() -> bool {
+    if crate::WASM_STATIC_SWITCHES {
+        return true;
+    }
+    use std::sync::atomic::Ordering;
+    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
+    match ON.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let v = crate::env_var_os("ZIPP_NO_DV_CLEAN_VER").is_none() as u8;
+            ON.store(v, Ordering::Relaxed);
+            v == 1
+        }
+    }
+}
+
 /// Practical upper bound on an ArrayBuffer/TypedArray byte length. A larger
 /// request is a RangeError rather than an attempted (process-aborting) alloc.
 ///
@@ -778,18 +797,48 @@ impl<'p> Vm<'p> {
         position: Value,
         little_endian: Value,
     ) -> Result<Option<Value>, Thrown> {
-        let pristine_version = match self.heap.get(view_idx) {
-            HeapObj::DataView {
-                pristine_version, ..
-            } => *pristine_version,
-            _ => return Ok(None),
-        };
         // Restrict this leaf to the main realm. Generic builtin dispatch installs
         // the callee realm around child-realm natives; falling back retains that
         // error-identity behaviour without burdening the main-only hot path.
         if !self.realm_global_objs.is_empty() || self.dataview_proto == 0 {
             return Ok(None);
         }
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        if dv_clean_ver_enabled()
+            && method < 8
+            && self.dataview_proto_clean_ver != u32::MAX
+            && self.heap.version_of(self.dataview_proto) == self.dataview_proto_clean_ver
+        {
+            let dv = self.dv_cache;
+            let view_pristine = if dv.view_idx == view_idx
+                && dv.pristine_ver != u32::MAX
+                && self.heap.version_of(view_idx) == dv.pristine_ver
+            {
+                true
+            } else {
+                matches!(
+                    self.heap.get(view_idx),
+                    HeapObj::DataView { pristine_version, .. }
+                        if self.heap.version_of(view_idx) == *pristine_version
+                )
+            };
+            if view_pristine {
+                // SAFETY: `dataview_proto_clean_ver` proves `dataview_proto_vals_ptr[0..20]`
+                // names the 20 boot non-accessor data slots (`DV_PROTO_METHODS[0..20]`);
+                // the live bits check detects any in-place overwrite.
+                let live_bits = unsafe { (*self.dataview_proto_vals_ptr.add(method)).bits() };
+                if live_bits == self.dataview_numeric_getter_bits[method] {
+                    return self.dataview_get_leaf(view_idx, method, position, little_endian);
+                }
+            }
+            return Ok(None);
+        }
+        let pristine_version = match self.heap.get(view_idx) {
+            HeapObj::DataView {
+                pristine_version, ..
+            } => *pristine_version,
+            _ => return Ok(None),
+        };
         // A fresh default-prototype DataView captures its heap version. Every
         // own named-property creation/deletion/definition and every later
         // [[Prototype]] change bumps it. Non-default construction is explicitly
@@ -902,15 +951,46 @@ impl<'p> Vm<'p> {
         // `getInt8`'s 0).
         let kind = DV_GET_KINDS[slot - 10];
         let name = native::DV_PROTO_METHODS[slot];
+        if !self.realm_global_objs.is_empty() || self.dataview_proto == 0 {
+            return Ok(None);
+        }
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        if dv_clean_ver_enabled()
+            && (10..=17).contains(&slot)
+            && self.dataview_proto_clean_ver != u32::MAX
+            && self.heap.version_of(self.dataview_proto) == self.dataview_proto_clean_ver
+        {
+            let dv = self.dv_cache;
+            let view_pristine = if dv.view_idx == view_idx
+                && dv.pristine_ver != u32::MAX
+                && self.heap.version_of(view_idx) == dv.pristine_ver
+            {
+                true
+            } else {
+                matches!(
+                    self.heap.get(view_idx),
+                    HeapObj::DataView { pristine_version, .. }
+                        if self.heap.version_of(view_idx) == *pristine_version
+                )
+            };
+            if view_pristine {
+                // SAFETY: `dataview_proto_clean_ver` proves `dataview_proto_vals_ptr[0..20]`
+                // names the 20 boot non-accessor data slots (`DV_PROTO_METHODS[0..20]`);
+                // the live bits check detects any in-place overwrite.
+                let live_bits = unsafe { (*self.dataview_proto_vals_ptr.add(slot)).bits() };
+                if live_bits == self.dataview_numeric_setter_bits[slot - 10] {
+                    return self.dataview_set_leaf(view_idx, kind, name, position, value, little_endian);
+                }
+            }
+            return Ok(None);
+        }
         let pristine_version = match self.heap.get(view_idx) {
             HeapObj::DataView {
                 pristine_version, ..
             } => *pristine_version,
             _ => return Ok(None),
         };
-        if !self.realm_global_objs.is_empty()
-            || self.dataview_proto == 0
-            || self.heap.version_of(view_idx) != pristine_version
+        if self.heap.version_of(view_idx) != pristine_version
             || self.dataview_proto_shape == crate::shape::DICT
         {
             return Ok(None);

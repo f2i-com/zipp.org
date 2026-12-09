@@ -312,6 +312,28 @@ pub(crate) fn proto_has_super_ctor(proto: &crate::bytecode::FuncProto) -> bool {
     })
 }
 
+/// Whether a body contains `new.target` (`Instr::LoadNewTarget`), which reads
+/// `Vm::frame_new_target()` and must therefore run frame-backed (or inside a
+/// matching `derived_ctor_stack` entry) rather than through a frame-free
+/// cross-call entry.
+pub(crate) fn proto_has_new_target(proto: &crate::bytecode::FuncProto) -> bool {
+    proto
+        .code
+        .iter()
+        .any(|i| matches!(i, Instr::LoadNewTarget { .. }))
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_JIT_NEW_TARGET=1`: revert Step 51C admission of
+    /// `Instr::LoadNewTarget` in Tier C and Tier O (same-binary A/B).
+    fn jit_new_target_on() = "ZIPP_NO_JIT_NEW_TARGET"
+}
+
+#[inline]
+pub(crate) fn jit_new_target_enabled() -> bool {
+    jit_new_target_on()
+}
+
 env_off_switch! {
     /// B213 latch: `ZIPP_NO_HANDLER_CALLEE_SKIP=1` restores the pre-B213
     /// planners (specialized attempts planned even for handler-excluded callees,
@@ -6568,6 +6590,7 @@ impl Jit {
                     || proto.is_generator
                     || proto_reads_legacy_fn_props(proto)
                     || proto_has_super_ctor(proto)
+                    || proto_has_new_target(proto)
                 {
                     self.clear_cross_entry(func_id);
                     return;

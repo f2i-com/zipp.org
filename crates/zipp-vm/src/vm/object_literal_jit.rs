@@ -800,6 +800,25 @@ pub(crate) extern "win64" fn jit_load_callee(vm: *mut core::ffi::c_void) -> u64 
     }
 }
 
+/// Read the active activation's `[[NewTarget]]` for Tier-C / Tier-O
+/// `Instr::LoadNewTarget` (Step 51C). Bodies containing `LoadNewTarget` are
+/// excluded from `activation_free`, `ctor_body_framefree`, and frame-free
+/// cross-entries (`proto_has_new_target`), so every call either runs under a
+/// real `Frame` or inside a matching `derived_ctor_stack` entry. Declines
+/// cleanly otherwise.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_load_new_target(vm: *mut core::ffi::c_void) -> u64 {
+    if vm.is_null() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    let vm = unsafe { &*(vm as *const Vm) };
+    let act = vm.jit_tierc_activation;
+    if !act.active || (act.frame_free && vm.active_derived_ctor().is_none()) {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    vm.frame_new_target().bits()
+}
+
 /// Append one compiler-proved-new static data property.
 ///
 /// `packed_name = (func_id << 32) | string_constant_index`.  All fallible

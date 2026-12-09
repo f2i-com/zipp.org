@@ -953,6 +953,8 @@ pub(crate) enum Op {
     LoadGlobalOrUndef(u32),
     /// Active callee value via `jit_load_callee`; plain bail on decline.
     LoadCallee { ip: u32 },
+    /// Active `[[NewTarget]]` via `jit_load_new_target`; plain bail on decline.
+    LoadNewTarget { ip: u32 },
     /// `TailCall` depth check: plain bail at `ip` when `call_depth >= native_call_cap`.
     TailCallGuard { ip: u32 },
     /// `CheckCoercible`: plain bail (or deopt when `inlined`) when `src` is null or undefined.
@@ -1227,6 +1229,7 @@ impl Op {
                 | Op::TypeOf(..)
                 | Op::TypeOfSame { .. }
                 | Op::LoadCallee { .. }
+                | Op::LoadNewTarget { .. }
                 | Op::LoadGlobalSlow { .. }
                 | Op::LoadGlobalOrUndefSlow { .. }
                 | Op::ConcatChain { .. }
@@ -1361,6 +1364,7 @@ impl Op {
                 | Op::IsArray { .. }
                 | Op::InstanceOf { .. }
                 | Op::LoadCallee { .. }
+                | Op::LoadNewTarget { .. }
                 | Op::LoadGlobalSlow { .. }
                 | Op::LoadGlobalOrUndefSlow { .. }
                 | Op::CellSet { checked: true, .. }
@@ -1399,6 +1403,7 @@ impl Op {
             | Op::LoadGlobalSlow { .. }
             | Op::LoadGlobalOrUndefSlow { .. }
             | Op::LoadCallee { .. }
+            | Op::LoadNewTarget { .. }
             | Op::TailCallGuard { .. }
             | Op::BailOnly { .. }
             | Op::MakeFunc { .. }
@@ -1664,6 +1669,7 @@ impl Op {
             | Op::LoadGlobalSlow { .. }
             | Op::LoadGlobalOrUndefSlow { .. }
             | Op::LoadCallee { .. }
+            | Op::LoadNewTarget { .. }
             | Op::TailCallGuard { .. }
             | Op::BailOnly { .. }
             | Op::MakeFunc { .. }
@@ -2339,6 +2345,9 @@ fn uses_def(i: &Instr, ip: usize, a: &Admit) -> Option<(Vec<u16>, Option<u16>)> 
         Instr::LoadGlobal { dst, .. } => (vec![], Some(dst)),
         Instr::LoadGlobalOrUndefined { dst, .. } => (vec![], Some(dst)),
         Instr::LoadCallee { dst } if top => (vec![], Some(dst)),
+        Instr::LoadNewTarget { dst } if top && super::super::jit_new_target_enabled() => {
+            (vec![], Some(dst))
+        }
         Instr::UpvalGet { dst, idx } if top || (a.callee_has_obj && (idx as usize) < p.upvalues.len()) => {
             (vec![], Some(dst))
         }
@@ -2890,6 +2899,7 @@ fn result_rep(i: &Instr, reps: &[Rep], p: &FuncProto, call: Rep, over: Option<Re
         | Instr::MakeArrow { .. }
         | Instr::CellGet { .. }
         | Instr::LoadCallee { .. }
+        | Instr::LoadNewTarget { .. }
         | Instr::TypeOf { .. }
         | Instr::StrConcatChain { .. }
         | Instr::StrAppendInPlace { .. }
@@ -3766,6 +3776,7 @@ fn dst_of(i: &Instr) -> Option<u16> {
         | Instr::LoadGlobal { dst, .. }
         | Instr::LoadGlobalOrUndefined { dst, .. }
         | Instr::LoadCallee { dst }
+        | Instr::LoadNewTarget { dst }
         | Instr::Move { dst, .. }
         | Instr::Add { dst, .. }
         | Instr::Sub { dst, .. }
@@ -7362,6 +7373,11 @@ fn translate(
         Instr::LoadCallee { dst } => {
             let s = fs.id(b, defs);
             defs[dst as usize] = b.push_out(Op::LoadCallee { ip: ip as u32 }, Rep::Tagged, Some(s));
+        }
+        Instr::LoadNewTarget { dst } => {
+            let s = fs.id(b, defs);
+            defs[dst as usize] =
+                b.push_out(Op::LoadNewTarget { ip: ip as u32 }, Rep::Tagged, Some(s));
         }
         Instr::BitNot { dst, a } => {
             let x = b.i32(defs[a as usize], fs, defs);

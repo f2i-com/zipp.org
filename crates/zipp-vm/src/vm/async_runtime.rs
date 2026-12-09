@@ -460,6 +460,26 @@ fn gen_inline_enabled() -> bool {
     }
 }
 
+/// `ZIPP_NO_GEN_FAST_PIPELINE=1`: revert Step 51D generator pipeline fast paths
+/// (16-entry `gen_next_memo`, in-place `copy_from_slice` park, `iter_result_shape` unwrap).
+#[inline]
+pub(crate) fn gen_fast_pipeline_enabled() -> bool {
+    if crate::WASM_STATIC_SWITCHES {
+        return true;
+    }
+    use std::sync::atomic::Ordering;
+    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
+    match ON.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let v = crate::env_var_os("ZIPP_NO_GEN_FAST_PIPELINE").is_none() as u8;
+            ON.store(v, Ordering::Relaxed);
+            v == 1
+        }
+    }
+}
+
 /// The most entries a combinator reserves ahead of stepping a dense array
 /// (see `promise_combine_rooted`): 4,096 results and flags are 36 KiB.
 const COMBINATOR_PRESIZE_MAX: usize = 4096;
@@ -1405,10 +1425,15 @@ impl<'p> Vm<'p> {
             self.closure_eval_scope.insert(&mut self.heap.hot.jit_slow_flags, crate::heap::JIT_SLOW_EVAL_SCOPE, idx, f.eval_scope);
         }
         if let HeapObj::Generator(g) = self.heap.get_mut(idx) {
-                let crate::heap::GeneratorData { state, regs, handlers, .. } = &mut **g;
+            let crate::heap::GeneratorData { state, regs, handlers, .. } = &mut **g;
             *state = GenState::Suspended(yield_ip);
-            regs.clear();
-            regs.extend_from_slice(&self.regs[f.base..]);
+            let src = &self.regs[f.base..];
+            if gen_fast_pipeline_enabled() && regs.len() == src.len() {
+                regs.copy_from_slice(src);
+            } else {
+                regs.clear();
+                regs.extend_from_slice(src);
+            }
             *handlers = f.handlers;
         }
         self.regs.truncate(f.base);
@@ -1498,6 +1523,16 @@ impl<'p> Vm<'p> {
         let HeapObj::Object(m) = self.heap.get(res.heap_index()) else {
             return None;
         };
+        if gen_fast_pipeline_enabled()
+            && self
+                .iter_result_shape
+                .is_some_and(|s| s != crate::shape::DICT && m.shape() == s)
+            && !m.has_holes()
+            && !m.may_deviate_attrs()
+            && m.slot_len() == 2
+        {
+            return Some((m.val_at(0), m.val_at(1)));
+        }
         if m.slot_len() != 2
             || m.has_holes()
             || m.key_at(0) != "value"

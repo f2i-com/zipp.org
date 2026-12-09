@@ -20218,6 +20218,23 @@ impl Heap {
         }
     }
 
+    /// Prefetch the leaf-flag table line (`gen` under nursery, else `hot_mirror`)
+    /// for slot `idx` ahead of `trace_edges` / `value_remset` mark checks.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn prefetch_leaf(&self, idx: usize) {
+        if self.nursery {
+            if let Some(g) = self.gen.get(idx) {
+                prefetch_line(g);
+            }
+        } else {
+            #[cfg(feature = "jit")]
+            if let Some(h) = self.hot_mirror.get(idx) {
+                prefetch_line(h);
+            }
+        }
+    }
+
     /// A sweep about to free slot `idx`: an ordinary object's map (both cache
     /// lines), which `free_slot_object` / `ready_reset` read to pool or ship it.
     #[inline(always)]

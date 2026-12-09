@@ -597,6 +597,19 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_OPT_TA_HOIST=1`: disable pure-loop preheader TypedArray record
+    /// validation/pinning and TA-first inline loads in Tier O / D3 (Step 51A).
+    fn opt_ta_hoist_enabled() = "ZIPP_NO_OPT_TA_HOIST"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_USHR_I32=1`: disable `F64ToI32(UshrF)` -> `Bit(Ushr)`,
+    /// wrap relaxation on bitwise-only `AddI`/`SubI`/`AddIK`, and identity
+    /// bitwise folding in Tier O (Step 51B).
+    fn opt_ushr_i32_enabled() = "ZIPP_NO_OPT_USHR_I32"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_D3_SELF_CALL_DIRECT=1`: route non-tail recursive dynamic D3
     /// calls through `d3_table[fid]` + indirect `call r11` instead of direct
     /// `call => d3_self_entry` when `fid == self_fid` (same-binary A/B, Step 47C).

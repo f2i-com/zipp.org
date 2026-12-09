@@ -63,6 +63,9 @@ pub(crate) fn optimize(f: &mut Func) {
         narrow_f64_i32_phis(f);
         narrow_tagged_i32_loop_phis(f);
     }
+    if super::opt_ushr_i32_enabled() {
+        simplify_ushr_and_i32_bits(f);
+    }
     dce_pure(f);
     hoist_commit_tail_guards(f);
     if super::opt_branch_fuse_const_enabled() {
@@ -70,6 +73,191 @@ pub(crate) fn optimize(f: &mut Func) {
     }
     if super::opt_const_key_no_ta_enabled() && f.ta_records > 0 {
         compact_const_key_ta_records(f);
+    }
+}
+
+/// Step 51B:
+/// 1. Rewrite `F64ToI32(UshrF(a, b))` -> `Op::Bit(BitwiseOp::Ushr, a, b)` (exact
+///    since `UshrF` yields `[0, 2^32 - 1]`, eliminating the u32->f64->i32 round-trip).
+/// 2. Relax `wrap: false -> true` on `AddI`/`SubI`/`AddIK` whose only readers are
+///    `ToInt32`-truncating ops (`Bit`, `BitNotI`, `UshrI`, `UshrF`, `ImulI`, or
+///    already-wrapping `AddI`/`SubI`/`AddIK`) and that appear in no `FrameState`,
+///    `Phi`, or block terminator (exact since `|a +/- b| <= 2^32 < 2^53`).
+/// 3. Fold identity `Rep::I32` bitwise ops (`x | 0`, `x ^ 0`, `x & -1`,
+///    `x << 0`, `x >> 0`, `x >>> 0`, and commutative left-identities for `|`, `^`, `&`).
+fn simplify_ushr_and_i32_bits(f: &mut Func) {
+    use crate::bytecode::BitwiseOp;
+    let nv = f.insts.len();
+    if nv == 0 {
+        return;
+    }
+    // Phase 1: `F64ToI32(UshrF(a, b))` -> `Bit(Ushr, a, b)` (non-deopting).
+    for v in 0..nv {
+        if let Op::F64ToI32(u) = f.insts[v].op {
+            if let Op::UshrF(a, b) = f.insts[u as usize].op {
+                f.insts[v].op = Op::Bit(BitwiseOp::Ushr, a, b);
+                f.insts[v].rep = Rep::I32;
+                f.insts[v].fs = None;
+            }
+        }
+    }
+    // Phase 2: fixed-point `wrap: false -> true` relaxation for `AddI`/`SubI`/`AddIK`.
+    let mut non_trunc_use = vec![false; nv];
+    let mut in_fs_or_ctrl = vec![false; nv];
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            let inst = &f.insts[v as usize];
+            if let Op::Phi(ins) = &inst.op {
+                for &u in ins {
+                    in_fs_or_ctrl[u as usize] = true;
+                }
+            }
+            if let Some(s) = inst.fs {
+                for &(_, u) in &f.states[s as usize].regs {
+                    in_fs_or_ctrl[u as usize] = true;
+                }
+            }
+        }
+        match blk.term {
+            Term::Branch { cond, .. } => in_fs_or_ctrl[cond as usize] = true,
+            Term::Switch { val, .. } => in_fs_or_ctrl[val as usize] = true,
+            Term::Return(u) => in_fs_or_ctrl[u as usize] = true,
+            Term::Jump(_) | Term::Exit => {}
+        }
+    }
+    let mut relaxed = true;
+    while relaxed {
+        relaxed = false;
+        non_trunc_use.copy_from_slice(&in_fs_or_ctrl);
+        let mut has_any_use = vec![false; nv];
+        for blk in &f.blocks {
+            for &v in &blk.insts {
+                let op = &f.insts[v as usize].op;
+                let trunc_reader = matches!(
+                    op,
+                    Op::Bit(..)
+                        | Op::BitNotI(_)
+                        | Op::UshrI(..)
+                        | Op::UshrF(..)
+                        | Op::ImulI(..)
+                        | Op::AddI(_, _, true)
+                        | Op::SubI(_, _, true)
+                        | Op::AddIK(_, _, true)
+                );
+                op.for_each_operand(|u| {
+                    has_any_use[u as usize] = true;
+                    if !trunc_reader {
+                        non_trunc_use[u as usize] = true;
+                    }
+                });
+            }
+        }
+        for blk in &f.blocks {
+            for &v in &blk.insts {
+                let vi = v as usize;
+                if non_trunc_use[vi] || !has_any_use[vi] {
+                    continue;
+                }
+                let changed = match &mut f.insts[vi].op {
+                    Op::AddI(_, _, wrap) | Op::SubI(_, _, wrap) | Op::AddIK(_, _, wrap)
+                        if !*wrap =>
+                    {
+                        *wrap = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if changed {
+                    f.insts[vi].fs = None;
+                    relaxed = true;
+                }
+            }
+        }
+    }
+    // Phase 3: identity bitwise folds (`x | 0`, `x ^ 0`, `x & -1`, `x << 0`, `x >> 0`, `x >>> 0`).
+    let mut subst: Vec<V> = (0..nv as V).collect();
+    let mut any_subst = false;
+    let const_i32 = |f: &Func, v: V| -> Option<i32> {
+        match f.insts[v as usize].op {
+            Op::ConstI32(k) => Some(k),
+            _ => None,
+        }
+    };
+    let resolve_v = |subst: &[V], mut v: V| -> V {
+        while subst[v as usize] != v {
+            v = subst[v as usize];
+        }
+        v
+    };
+    for blk in &f.blocks {
+        for &v in &blk.insts {
+            if let Op::Bit(op, a, b) = f.insts[v as usize].op {
+                let ra = resolve_v(&subst, a);
+                let rb = resolve_v(&subst, b);
+                let ca = const_i32(f, ra);
+                let cb = const_i32(f, rb);
+                let repl = match op {
+                    BitwiseOp::Or | BitwiseOp::Xor => {
+                        if cb == Some(0) && f.insts[ra as usize].rep == Rep::I32 {
+                            Some(ra)
+                        } else if ca == Some(0) && f.insts[rb as usize].rep == Rep::I32 {
+                            Some(rb)
+                        } else {
+                            None
+                        }
+                    }
+                    BitwiseOp::And => {
+                        if cb == Some(-1) && f.insts[ra as usize].rep == Rep::I32 {
+                            Some(ra)
+                        } else if ca == Some(-1) && f.insts[rb as usize].rep == Rep::I32 {
+                            Some(rb)
+                        } else {
+                            None
+                        }
+                    }
+                    BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::Ushr => {
+                        if cb.is_some_and(|k| (k & 31) == 0)
+                            && f.insts[ra as usize].rep == Rep::I32
+                        {
+                            Some(ra)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(r) = repl {
+                    subst[v as usize] = r;
+                    any_subst = true;
+                }
+            }
+        }
+    }
+    if any_subst {
+        for i in 0..nv {
+            let r = resolve_v(&subst, i as V);
+            subst[i] = r;
+        }
+        for inst in &mut f.insts {
+            inst.op.map_operands(|u| subst[u as usize]);
+            if let Op::Phi(ins) = &mut inst.op {
+                for u in ins {
+                    *u = subst[*u as usize];
+                }
+            }
+        }
+        for st in &mut f.states {
+            for (_, u) in &mut st.regs {
+                *u = subst[*u as usize];
+            }
+        }
+        for blk in &mut f.blocks {
+            match &mut blk.term {
+                Term::Branch { cond, .. } => *cond = subst[*cond as usize],
+                Term::Switch { val, .. } => *val = subst[*val as usize],
+                Term::Return(u) => *u = subst[*u as usize],
+                Term::Jump(_) | Term::Exit => {}
+            }
+        }
     }
 }
 

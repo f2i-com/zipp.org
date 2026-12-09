@@ -989,6 +989,7 @@ pub(crate) fn mem_can_compile(proto: &FuncProto, const_strs: &FxHashMap<u32, u64
             continue;
         }
         match *instr {
+            Instr::LoadNewTarget { .. } if crate::codegen::jit_new_target_enabled() => {}
             Instr::LoadInt { .. }
             | Instr::LoadBool { .. }
             | Instr::LoadNull { .. }
@@ -1953,6 +1954,7 @@ fn cross_ud(i: &Instr) -> Option<(smallvec::Uses, Option<u16>)> {
             | Instr::LoadGlobal { dst, .. }
             | Instr::LoadGlobalOrUndefined { dst, .. }
             | Instr::LoadCallee { dst }
+            | Instr::LoadNewTarget { dst }
             | Instr::NewObject { dst, .. }
             | Instr::NewPlannedObject { dst, .. }
             | Instr::MakeFunc { dst, .. } => (u0(), Some(dst)),
@@ -3933,6 +3935,7 @@ pub(crate) fn compile_proto_mem(
                 argc: 1,
                 ..
             } => true,
+            Instr::LoadNewTarget { .. } => crate::codegen::jit_new_target_enabled(),
             Instr::CallMethod { name, argc, .. } => proto
                 .string_constants
                 .get(*name as usize)
@@ -7112,6 +7115,19 @@ pub(crate) fn compile_proto_mem(
             }
             Instr::LoadCallee { dst } => {
                 let helper = crate::vm::jit_load_callee as *const () as usize;
+                dynasm!(ops
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD helper as i64
+                    ; call rax
+                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => bail
+                    ; mov [rbx + dreg(dst)], rax
+                );
+                emit_region_bail(&mut ops, ip, bail, epilogue);
+            }
+            Instr::LoadNewTarget { dst } => {
+                let helper = crate::vm::jit_load_new_target as *const () as usize;
                 dynasm!(ops
                     ; mov rcx, rdi
                     ; mov rax, QWORD helper as i64

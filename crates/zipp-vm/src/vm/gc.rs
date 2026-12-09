@@ -275,6 +275,25 @@ impl<V, S: std::hash::BuildHasher> SlotKeyed for std::collections::HashMap<u32, 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn gc_trace_prefetch2_enabled() -> bool {
+    if crate::WASM_STATIC_SWITCHES {
+        return true;
+    }
+    use std::sync::atomic::Ordering;
+    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
+    match ON.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let v = crate::env_var_os("ZIPP_NO_GC_TRACE_PREFETCH2").is_none() as u8;
+            ON.store(v, Ordering::Relaxed);
+            v == 1
+        }
+    }
+}
+
 #[inline(never)]
 fn hashset_remove_slice<S: std::hash::BuildHasher>(
     set: &mut std::collections::HashSet<u32, S>,
@@ -1718,12 +1737,28 @@ impl Vm<'_> {
         // never re-tracing.
         let (rem_len, scan_len) = self.heap.prepare_dirty_for_trace();
         let dirty_count = rem_len + scan_len;
+        #[cfg(not(target_arch = "wasm32"))]
+        let pf2 = gc_trace_prefetch2_enabled();
         for i in 0..rem_len {
-            if i + 8 < rem_len {
-                self.heap.prefetch_slot(self.heap.remset()[i + 8]);
-            }
-            if i + 4 < rem_len {
-                self.heap.prefetch_payload(self.heap.remset()[i + 4]);
+            #[cfg(not(target_arch = "wasm32"))]
+            if pf2 {
+                let rem = self.heap.remset();
+                if i + 16 < rem_len {
+                    self.heap.prefetch_slot(rem[i + 16]);
+                }
+                if i + 10 < rem_len {
+                    self.heap.prefetch_payload(rem[i + 10]);
+                }
+                if i + 4 < rem_len {
+                    self.heap.prefetch_objmap_vals(rem[i + 4]);
+                }
+            } else {
+                if i + 8 < rem_len {
+                    self.heap.prefetch_slot(self.heap.remset()[i + 8]);
+                }
+                if i + 4 < rem_len {
+                    self.heap.prefetch_payload(self.heap.remset()[i + 4]);
+                }
             }
             let h = self.heap.remset()[i];
             self.trace_edges(h, &mut marks, &mut stack, n);
@@ -1736,7 +1771,16 @@ impl Vm<'_> {
         // old-clean holder received this epoch — mark it directly and trace
         // from it. This is what replaced the dirty-holder full edge-list
         // re-trace for value-form stores (59.3ms/run on regex-log-scan).
-        for i in 0..self.heap.value_remset().len() {
+        let vrem_len = self.heap.value_remset().len();
+        for i in 0..vrem_len {
+            #[cfg(not(target_arch = "wasm32"))]
+            if pf2 && i + 12 < vrem_len {
+                let a = self.heap.value_remset()[i + 12] as usize;
+                if let Some(mp) = marks.get(a) {
+                    crate::heap::prefetch_line(mp);
+                }
+                self.heap.prefetch_leaf(a);
+            }
             let v = self.heap.value_remset()[i];
             if !marks[v as usize] {
                 marks[v as usize] = true;
@@ -2602,6 +2646,37 @@ impl Vm<'_> {
     /// them in cache: on a large heap each object's slot, map and values were
     /// a dependent miss apiece, and the mark ran at 34 ns an object.
     fn drain_mark_stack(&self, marks: &mut [bool], stack: &mut Vec<u32>, n: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if gc_trace_prefetch2_enabled() {
+            const DEPTH: usize = 32;
+            const MASK: usize = DEPTH - 1;
+            const STAGE2: usize = 10;
+            const STAGE3: usize = 20;
+            let mut ring = [0u32; DEPTH];
+            let mut next = 0usize;
+            let mut len = 0usize;
+            loop {
+                while len < DEPTH {
+                    let Some(i) = stack.pop() else { break };
+                    self.heap.prefetch_slot(i);
+                    ring[next & MASK] = i;
+                    next = next.wrapping_add(1);
+                    len += 1;
+                    if len > STAGE2 {
+                        self.heap.prefetch_payload(ring[next.wrapping_sub(STAGE2 + 1) & MASK]);
+                    }
+                    if len > STAGE3 {
+                        self.heap.prefetch_objmap_vals(ring[next.wrapping_sub(STAGE3 + 1) & MASK]);
+                    }
+                }
+                if len == 0 {
+                    return;
+                }
+                let i = ring[next.wrapping_sub(len) & MASK];
+                len -= 1;
+                self.trace_edges(i, marks, stack, n);
+            }
+        }
         const DEPTH: usize = 16;
         const MASK: usize = DEPTH - 1;
         const STAGE2: usize = 4;
@@ -2714,8 +2789,27 @@ impl Vm<'_> {
                 #[cfg(target_arch = "wasm32")]
                 rm.val_slice(slice);
                 #[cfg(not(target_arch = "wasm32"))]
-                for &v in slice {
-                    m_val!(v);
+                {
+                    let slen = slice.len();
+                    if slen > 16 && gc_trace_prefetch2_enabled() {
+                        for j in 0..slen {
+                            if j + 12 < slen {
+                                let pv = slice[j + 12];
+                                if pv.is_heap() {
+                                    let pi = pv.heap_index() as usize;
+                                    if pi < n {
+                                        crate::heap::prefetch_line(marks.as_ptr().wrapping_add(pi));
+                                        self.heap.prefetch_leaf(pi);
+                                    }
+                                }
+                            }
+                            m_val!(slice[j]);
+                        }
+                    } else {
+                        for &v in slice {
+                            m_val!(v);
+                        }
+                    }
                 }
             }};
         }

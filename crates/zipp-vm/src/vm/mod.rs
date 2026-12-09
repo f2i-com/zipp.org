@@ -2910,7 +2910,23 @@ impl RegisterFile {
 
     /// Append to the live prefix, reusing and overwriting initialized inactive
     /// storage before extending the high-water extent.
+    #[inline]
     pub(crate) fn extend_from_slice(&mut self, values: &[Value]) {
+        let old_logical = self.logical_len;
+        let n = values.len();
+        if n <= self.storage.len() - old_logical {
+            // Fast path: backing storage already initialized and cannot
+            // reallocate, so `ptr_mirror` is unchanged.
+            self.storage[old_logical..old_logical + n].copy_from_slice(values);
+            self.logical_len = old_logical + n;
+            return;
+        }
+        self.extend_from_slice_grow(values);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extend_from_slice_grow(&mut self, values: &[Value]) {
         let old_logical = self.logical_len;
         let new_len = old_logical
             .checked_add(values.len())
@@ -5618,7 +5634,7 @@ pub struct Vm<'p> {
     /// (`Vm::gen_method_pristine`), by the generator's first prototype,
     /// rechecked on every use. A pipeline of generators steps several
     /// generator functions in turn, and one proof was the other's each time.
-    gen_next_memo: [std::cell::Cell<construct::GenNextProof>; 4],
+    gen_next_memo: [std::cell::Cell<construct::GenNextProof>; 16],
     /// The same kind of memo for `builtin_iter_fast`'s holder half: per
     /// Array / Set / Map / String prototype, `(heap version + 1, slot)` of
     /// the own `@@iterator` data property last proven to be the default.

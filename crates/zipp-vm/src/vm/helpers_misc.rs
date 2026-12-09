@@ -5932,6 +5932,25 @@ fn ta_fast_set(vm: &mut Vm, ta_idx: u32, i: usize, val: Value) -> u64 {
 /// mirror missed, a length-tracking view, a BigInt or Float16 kind, a
 /// WebAssembly memory's view. Runs no user code and never allocates.
 ///
+/// Pure TypedArray record fill for loop-preheader hoisting (`ZIPP_NO_OPT_TA_HOIST`):
+/// populates the 40-byte stack record at `slot` for `obj_bits` with zero JS side
+/// effects, zero allocation, and no element read.
+///
+/// # Safety
+/// `vm` is a valid `*mut Vm`; `slot` points to 40 writable bytes.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_ta_cache_fill_only(
+    vm: *mut core::ffi::c_void,
+    obj_bits: u64,
+    slot: *mut u64,
+) {
+    if vm.is_null() || slot.is_null() {
+        return;
+    }
+    // SAFETY: as `ta_cache_fill`.
+    unsafe { ta_cache_fill(vm, obj_bits, slot) };
+}
+
 /// # Safety
 /// `vm` is a valid `*mut Vm`; `slot` points to 40 writable bytes.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]

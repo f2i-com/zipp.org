@@ -1288,7 +1288,12 @@ impl<'p> Vm<'p> {
         // the first prototype and the holder unchanged (versions) and the
         // holder's `next` still the same value (an in-place overwrite moves
         // no version).
-        let memo_cell = &self.gen_next_memo[first as usize & 3];
+        let memo_mask = if crate::vm::async_runtime::gen_fast_pipeline_enabled() {
+            15
+        } else {
+            3
+        };
+        let memo_cell = &self.gen_next_memo[first as usize & memo_mask];
         let memo = memo_cell.get();
         if id == GEN_NEXT
             && memo.first_ver != 0

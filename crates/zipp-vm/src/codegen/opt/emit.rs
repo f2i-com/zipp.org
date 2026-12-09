@@ -176,6 +176,11 @@ struct Em<'a> {
     /// tasks jump here instead of `done` so side-effecting getters still execute
     /// the un-bypassed successor block.
     poly_slow_done: Option<DynamicLabel>,
+    /// Step 51A: `(preheader_block, Vec<(ta_slot, obj_v)>)` for pure single-preheader
+    /// natural loops whose `TypedArray` records are validated/pinned once before entry.
+    ta_hoist_preheaders: Vec<(usize, Vec<(u8, V)>)>,
+    /// Step 51A: per-SSA-value flag marking `Op::GetIndex` inside a pinned TA loop.
+    ta_pinned_insts: Vec<bool>,
 }
 
 enum ColdTask {
@@ -1956,6 +1961,133 @@ impl Em<'_> {
     /// array appends stay zero-FFI before falling through to `fill`), a stale
     /// epoch/version jumps to `fill`, and a declined record jumps to `slow`.
     /// Uses rcx, r10 and r11 (after `miss_obj` check).
+    /// Step 51A: validate/fill every `(ta_slot, obj)` used in a pure natural loop
+    /// once at the single preheader (`preheader -> header`). Sets `BYTE [rec + 25] = 1`
+    /// for all records in `items` **only** when every single `obj` resolves to a valid
+    /// non-empty non-detached TypedArray (`kind <= 8`); otherwise clears `+25 = 0` on
+    /// all of them so no sibling Proxy/getter inside the loop can invalidate another.
+    fn emit_ta_hoist_preheader(&mut self, items: &[(u8, V)]) {
+        use crate::vm::host_api::{
+            JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET,
+            JIT_HOT_VALS_OFF, JIT_VERSIONS_RAW_OFFSET,
+        };
+        let fail_pin = self.ops.new_dynamic_label();
+        let pin_done = self.ops.new_dynamic_label();
+        let epoch = &crate::heap::TA_DATA_EPOCH as *const _ as i64;
+        let versions = JIT_VERSIONS_RAW_OFFSET as i32;
+        let arr_raw = JIT_ARR_MIRROR_RAW_OFFSET as i32;
+        let arr_len = JIT_ARR_MIRROR_LEN_OFFSET as i32;
+        let hot_raw = JIT_HOT_MIRROR_RAW_OFFSET as i32;
+        let hot_vals = JIT_HOT_VALS_OFF as i32;
+        let vs = self.vol_save;
+        for &(k, obj) in items {
+            let rec = self.ta_base + TA_RECORD * i32::from(k);
+            let need_fill = self.ops.new_dynamic_label();
+            let chk_filled = self.ops.new_dynamic_label();
+            let item_ok = self.ops.new_dynamic_label();
+            let ro = self.gpr(obj, RDX);
+            dynasm!(self.ops
+                ; mov rax, Rq(ro)
+                ; shr rax, 48
+                ; cmp eax, 0x7FFD
+                ; jne => fail_pin
+                ; cmp Rq(ro), [rsp + rec]
+                ; jne => need_fill
+                ; cmp QWORD [rsp + rec + 16], 0
+                ; je => fail_pin
+                ; mov r10, QWORD epoch
+                ; mov r10, [r10]
+                ; cmp r10, [rsp + rec + 32]
+                ; jne => need_fill
+                ; mov r10, [rdi + versions]
+                ; mov ecx, Rd(ro)
+                ; mov r10d, [r10 + rcx * 4]
+                ; cmp r10d, [rsp + rec + 28]
+                ; jne => need_fill
+                ; cmp BYTE [rsp + rec + 24], 8
+                ; ja => fail_pin
+                ; jmp => item_ok
+                ; => need_fill
+                ; mov ecx, Rd(ro)
+                ; cmp ecx, [rdi + arr_len]
+                ; jae => fail_pin
+                ; mov r10, [rdi + arr_raw]
+                ; shl rcx, 4
+                ; cmp QWORD [r10 + rcx], 0
+                ; jne => fail_pin
+                ; mov r10, [rdi + hot_raw]
+                ; cmp QWORD [r10 + rcx + hot_vals], 0
+                ; jne => fail_pin
+            );
+            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+            if crate::codegen::ta_read_cache_jit_enabled() {
+                if self.uses_r8 {
+                    dynasm!(self.ops ; mov [rsp + vs], r8);
+                }
+                if self.uses_r9 {
+                    dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                }
+                let ro_f = self.gpr(obj, RDX);
+                if ro_f != RDX {
+                    dynasm!(self.ops ; mov rdx, Rq(ro_f));
+                }
+                dynasm!(self.ops
+                    ; mov r8, QWORD Value::int(0).bits() as i64
+                    ; lea r9, [rsp + rec]
+                    ; mov r10, QWORD self.shared.ta_fill_cache as i64
+                    ; call r10
+                );
+                if self.uses_r8 {
+                    dynasm!(self.ops ; mov r8, [rsp + vs]);
+                }
+                if self.uses_r9 {
+                    dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                }
+                dynasm!(self.ops
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; jne => chk_filled
+                );
+            }
+            self.save_vol();
+            let ro_f2 = self.gpr(obj, RDX);
+            if ro_f2 != RDX {
+                dynasm!(self.ops ; mov rdx, Rq(ro_f2));
+            }
+            dynasm!(self.ops
+                ; lea r8, [rsp + rec]
+                ; mov rcx, rdi
+                ; mov rax, QWORD crate::vm::jit_ta_cache_fill_only as *const () as i64
+                ; call rax
+            );
+            self.restore_vol();
+            let ro_chk = self.gpr(obj, RDX);
+            dynasm!(self.ops
+                ; cmp Rq(ro_chk), [rsp + rec]
+                ; jne => fail_pin
+                ; => chk_filled
+                ; cmp QWORD [rsp + rec + 16], 0
+                ; je => fail_pin
+                ; cmp BYTE [rsp + rec + 24], 8
+                ; ja => fail_pin
+                ; => item_ok
+            );
+        }
+        for &(k, _) in items {
+            let rec = self.ta_base + TA_RECORD * i32::from(k);
+            dynasm!(self.ops ; mov BYTE [rsp + rec + 25], 1);
+        }
+        dynasm!(self.ops
+            ; jmp => pin_done
+            ; => fail_pin
+        );
+        for &(k, _) in items {
+            let rec = self.ta_base + TA_RECORD * i32::from(k);
+            dynasm!(self.ops ; mov BYTE [rsp + rec + 25], 0);
+        }
+        dynasm!(self.ops ; => pin_done);
+    }
+
     fn ta_record_check_split(
         &mut self,
         ro: u8,
@@ -2539,7 +2671,7 @@ impl Em<'_> {
                     BitwiseOp::Xor => dynasm!(self.ops ; mov eax, Rd(ra) ; xor eax, Rd(rb)),
                     BitwiseOp::Shl => dynasm!(self.ops ; mov ecx, Rd(rb) ; mov eax, Rd(ra) ; shl eax, cl),
                     BitwiseOp::Shr => dynasm!(self.ops ; mov ecx, Rd(rb) ; mov eax, Rd(ra) ; sar eax, cl),
-                    BitwiseOp::Ushr => unreachable!("`>>>` builds as UshrF"),
+                    BitwiseOp::Ushr => dynasm!(self.ops ; mov ecx, Rd(rb) ; mov eax, Rd(ra) ; shr eax, cl),
                 }
                 dynasm!(self.ops ; mov Rd(d), eax);
                 self.done_gpr(d, st);
@@ -8613,6 +8745,11 @@ impl Em<'_> {
                     ta
                 };
                 let ta_lane = ta.map(|k| (self.ta_base + TA_RECORD * i32::from(k), self.ops.new_dynamic_label()));
+                let is_ta_pinned = self
+                    .ta_pinned_insts
+                    .get(v as usize)
+                    .copied()
+                    .unwrap_or(false);
                 if i.rep == Rep::F64 {
                     let (d, st) = self.dst_xmm(v);
                     let stub = self.use_stub(fs);
@@ -8621,6 +8758,44 @@ impl Em<'_> {
                     let mut ta_fill = None;
                     let mut ta_other = None;
                     self.index_to_rax(key, slow);
+                    let pinned_other = if is_ta_pinned {
+                        if let Some((rec, _)) = ta_lane {
+                            let unpinned_arr = self.ops.new_dynamic_label();
+                            let p_chk_f32 = self.ops.new_dynamic_label();
+                            let p_chk_i32 = self.ops.new_dynamic_label();
+                            let p_other = self.ops.new_dynamic_label();
+                            dynasm!(self.ops
+                                ; cmp BYTE [rsp + rec + 25], 0
+                                ; je => unpinned_arr
+                                ; cmp rax, [rsp + rec + 16]
+                                ; jae => slow
+                                ; mov r10, [rsp + rec + 8]
+                                ; movzx ecx, BYTE [rsp + rec + 24]
+                                ; cmp ecx, 8
+                                ; jne => p_chk_f32
+                                ; movsd Rx(d), QWORD [r10 + rax * 8]
+                                ; jmp => done
+                                ; => p_chk_f32
+                                ; cmp ecx, 7
+                                ; jne => p_chk_i32
+                                ; movss Rx(d), DWORD [r10 + rax * 4]
+                                ; cvtss2sd Rx(d), Rx(d)
+                                ; jmp => done
+                                ; => p_chk_i32
+                                ; cmp ecx, 5
+                                ; jne => p_other
+                                ; xorps Rx(d), Rx(d)
+                                ; cvtsi2sd Rx(d), DWORD [r10 + rax * 4]
+                                ; jmp => done
+                                ; => unpinned_arr
+                            );
+                            Some(p_other)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let ro = self.gpr(obj, RDX);
                     self.mirror_entry_split(ro, slow, ta_lane.map_or(oob, |(_, l)| l));
                     dynasm!(self.ops
@@ -8640,7 +8815,7 @@ impl Em<'_> {
                     );
                     if let Some((rec, lane)) = ta_lane {
                         let fill = self.ops.new_dynamic_label();
-                        let other = self.ops.new_dynamic_label();
+                        let other = pinned_other.unwrap_or_else(|| self.ops.new_dynamic_label());
                         let chk_f64 = self.ops.new_dynamic_label();
                         let chk_i32 = self.ops.new_dynamic_label();
                         ta_fill = Some((fill, rec));
@@ -8745,6 +8920,42 @@ impl Em<'_> {
                     let mut ta_fill = None;
                     let mut ta_other = None;
                     self.index_to_rax(key, slow);
+                    let pinned_other = if is_ta_pinned {
+                        if let Some((rec, _)) = ta_lane {
+                            let unpinned_arr = self.ops.new_dynamic_label();
+                            let p_load_u8 = self.ops.new_dynamic_label();
+                            let p_load_32 = self.ops.new_dynamic_label();
+                            let p_other = self.ops.new_dynamic_label();
+                            dynasm!(self.ops
+                                ; cmp BYTE [rsp + rec + 25], 0
+                                ; je => unpinned_arr
+                                ; cmp rax, [rsp + rec + 16]
+                                ; jae => slow
+                                ; mov r10, [rsp + rec + 8]
+                                ; movzx ecx, BYTE [rsp + rec + 24]
+                                ; cmp ecx, 1
+                                ; je => p_load_u8
+                                ; cmp ecx, 6
+                                ; je => p_load_32
+                                ; cmp ecx, 5
+                                ; je => p_load_32
+                                ; cmp ecx, 2
+                                ; jne => p_other
+                                ; => p_load_u8
+                                ; movzx Rd(d), BYTE [r10 + rax]
+                                ; jmp => done
+                                ; => p_load_32
+                                ; mov Rd(d), DWORD [r10 + rax * 4]
+                                ; jmp => done
+                                ; => unpinned_arr
+                            );
+                            Some(p_other)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let ro = self.gpr(obj, RDX);
                     self.mirror_entry_split(ro, slow, ta_lane.map_or(oob, |(_, l)| l));
                     dynasm!(self.ops
@@ -8758,7 +8969,7 @@ impl Em<'_> {
                     let mut ta_check_i32 = None;
                     if let Some((rec, lane)) = ta_lane {
                         let fill = self.ops.new_dynamic_label();
-                        let other = self.ops.new_dynamic_label();
+                        let other = pinned_other.unwrap_or_else(|| self.ops.new_dynamic_label());
                         ta_fill = Some((fill, rec));
                         ta_other = Some(other);
                         if super::opt_ta_outline_enabled() {
@@ -9751,6 +9962,21 @@ impl Em<'_> {
                 dynasm!(self.ops
                     ; mov rcx, rdi
                     ; mov rax, QWORD crate::vm::jit_load_callee as *const () as i64
+                    ; call rax
+                    ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
+                    ; cmp rax, r10
+                    ; je => bail
+                );
+                let (d, st) = self.dst_gpr(v);
+                dynasm!(self.ops ; mov Rq(d), rax);
+                self.done_gpr(d, st);
+            }
+            Op::LoadNewTarget { ip } => {
+                let s = i.fs.expect("LoadNewTarget has a frame state");
+                let bail = self.add_plain_bail(s, ip);
+                dynasm!(self.ops
+                    ; mov rcx, rdi
+                    ; mov rax, QWORD crate::vm::jit_load_new_target as *const () as i64
                     ; call rax
                     ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
                     ; cmp rax, r10
@@ -17747,6 +17973,10 @@ impl Em<'_> {
             match &b.term {
                 Term::Jump(s) => {
                     let s = *s;
+                    if let Some(pos) = self.ta_hoist_preheaders.iter().position(|(pb, _)| *pb == bi) {
+                        let items = self.ta_hoist_preheaders[pos].1.clone();
+                        self.emit_ta_hoist_preheader(&items);
+                    }
                     self.edge_moves(bi, s as usize);
                     if s as usize != bi + 1 {
                         dynasm!(self.ops ; jmp => block_labels[s as usize]);
@@ -19189,6 +19419,185 @@ fn d3_op_makes_call(f: &Func, op: &Op) -> bool {
       || matches!(op, Op::AddStrPure(..))
 }
 
+/// Step 51A: detect single-preheader natural loops (`preheader < header`,
+/// `preheader.term == Jump(header)`, 2 predecessors) containing only pure
+/// non-calling/non-GC/non-detaching ops plus `Rep::I32 | Rep::F64` integer-keyed
+/// `Op::GetIndex { ta: Some(k), .. }` with loop-invariant `obj`.
+fn compute_ta_hoist_plan(
+    f: &Func,
+    a: &Alloc,
+    ta_base: i32,
+    d3_can_ret: Option<&[bool]>,
+) -> (Vec<(usize, Vec<(u8, V)>)>, Vec<bool>) {
+    if !super::opt_ta_hoist_enabled() || f.ta_records == 0 || ta_base == 0 || f.blocks.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    let nb = f.blocks.len();
+    let nv = f.insts.len();
+    let mut def_block = vec![usize::MAX; nv];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for &v in &blk.insts {
+            def_block[v as usize] = bi;
+        }
+    }
+    let mut claimed = vec![false; nb];
+    let mut preheaders: Vec<(usize, Vec<(u8, V)>)> = Vec::new();
+    let mut pinned_insts: Vec<bool> = Vec::new();
+    let mut body = vec![false; nb];
+    let mut work: Vec<usize> = Vec::new();
+    for hi in 1..nb {
+        if claimed[hi] {
+            continue;
+        }
+        let hpreds = &f.blocks[hi].preds;
+        if hpreds.len() != 2 {
+            continue;
+        }
+        let (p0, p1) = (hpreds[0] as usize, hpreds[1] as usize);
+        let (pre, latch) = if p0 < hi && p1 >= hi {
+            (p0, p1)
+        } else if p1 < hi && p0 >= hi {
+            (p1, p0)
+        } else {
+            continue;
+        };
+        if !matches!(f.blocks[pre].term, Term::Jump(t) if t as usize == hi) {
+            continue;
+        }
+        if d3_can_ret.is_some_and(|cr| !cr[pre] || !cr[hi]) {
+            continue;
+        }
+        if preheaders.iter().any(|&(pb, _)| pb == pre) {
+            continue;
+        }
+        body.fill(false);
+        body[hi] = true;
+        work.clear();
+        if !body[latch] {
+            body[latch] = true;
+            work.push(latch);
+        }
+        let mut natural = true;
+        while let Some(cur) = work.pop() {
+            if cur == 0 || claimed[cur] || f.blocks[cur].preds.is_empty() {
+                natural = false;
+                break;
+            }
+            for &pr in &f.blocks[cur].preds {
+                let pri = pr as usize;
+                if !body[pri] {
+                    if pri == 0 || claimed[pri] {
+                        natural = false;
+                        break;
+                    }
+                    body[pri] = true;
+                    work.push(pri);
+                }
+            }
+            if !natural {
+                break;
+            }
+        }
+        if !natural {
+            continue;
+        }
+        // Check every op inside reachable blocks of `body`.
+        let mut items: Vec<(u8, V)> = Vec::new();
+        let mut get_vs: Vec<V> = Vec::new();
+        let mut safe = true;
+        'scan: for bi in 0..nb {
+            if !body[bi] || d3_can_ret.is_some_and(|cr| !cr[bi]) {
+                continue;
+            }
+            for &v in &f.blocks[bi].insts {
+                let inst = &f.insts[v as usize];
+                match inst.op {
+                    Op::ConstI32(_)
+                    | Op::ConstF64(_)
+                    | Op::ConstBool(_)
+                    | Op::ConstTagged(_)
+                    | Op::Param(_)
+                    | Op::Phi(_)
+                    | Op::I32ToF64(_)
+                    | Op::TaggedToF64(_)
+                    | Op::F64ToI32(_)
+                    | Op::TaggedToI32(_)
+                    | Op::TaggedToI32Exact(_)
+                    | Op::UshrI(..)
+                    | Op::Box(_)
+                    | Op::I32Truthy(_)
+                    | Op::F64Truthy(_)
+                    | Op::AddF(..)
+                    | Op::SubF(..)
+                    | Op::MulF(..)
+                    | Op::DivF(..)
+                    | Op::NegF(_)
+                    | Op::AddI(..)
+                    | Op::SubI(..)
+                    | Op::AddIK(..)
+                    | Op::ImulI(..)
+                    | Op::Bit(..)
+                    | Op::BitNotI(_)
+                    | Op::UshrF(..)
+                    | Op::CmpF(..)
+                    | Op::CmpI(..)
+                    | Op::InRangeI(..)
+                    | Op::InBitmaskI(..)
+                    | Op::CmpB(..)
+                    | Op::NotB(_)
+                    | Op::StrictEqBits(..)
+                    | Op::IsNullish { .. }
+                    | Op::TypeOfIs { .. } => {}
+                    Op::GetIndex {
+                        obj,
+                        key,
+                        ta: Some(k),
+                        ..
+                    } if matches!(inst.rep, Rep::I32 | Rep::F64)
+                        && f.insts[key as usize].rep == Rep::I32
+                        && f.insts[obj as usize].rep == Rep::Tagged
+                        && !matches!(a.loc[obj as usize], Loc::Slot(u32::MAX)) =>
+                    {
+                        let db = def_block[obj as usize];
+                        if db == usize::MAX || body[db] {
+                            safe = false;
+                            break 'scan;
+                        }
+                        if let Some(&(_, prev_obj)) = items.iter().find(|&&(tk, _)| tk == k) {
+                            if prev_obj != obj {
+                                safe = false;
+                                break 'scan;
+                            }
+                        } else {
+                            items.push((k, obj));
+                        }
+                        get_vs.push(v);
+                    }
+                    _ => {
+                        safe = false;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if safe && !items.is_empty() {
+            for bi in 0..nb {
+                if body[bi] {
+                    claimed[bi] = true;
+                }
+            }
+            if pinned_insts.is_empty() {
+                pinned_insts.resize(nv, false);
+            }
+            for v in get_vs {
+                pinned_insts[v as usize] = true;
+            }
+            preheaders.push((pre, items));
+        }
+    }
+    (preheaders, pinned_insts)
+}
+
 fn d3_makes_any_call(f: &Func, can_ret: &[bool]) -> bool {
     f.blocks
         .iter()
@@ -19414,6 +19823,8 @@ pub(crate) fn emit(
     };
     #[cfg(feature = "safe-sandbox")]
     let bail_epilogue = epilogue;
+    let (ta_hoist_preheaders, ta_pinned_insts) =
+        compute_ta_hoist_plan(f, a, ta_base, None);
     let mut em = Em {
         ops,
         f,
@@ -19477,6 +19888,8 @@ pub(crate) fn emit(
         d3_undo_stores: &[],
         d3_undo_base: 0,
         poly_slow_done: None,
+        ta_hoist_preheaders,
+        ta_pinned_insts,
     };
     em.emit_all_blocks(&block_labels, &uses);
     // ── out-of-line cold paths ──
@@ -20237,6 +20650,8 @@ pub(crate) fn emit(
         }
         let d3_self_tainted = (d3_self_tail_loop.is_some() && d3_use_taint)
             .then(|| ops.new_dynamic_label());
+        let (d3_ta_hoist_preheaders, d3_ta_pinned_insts) =
+            compute_ta_hoist_plan(f, &d3_alloc, d3_ta_base, Some(&d3_can_ret));
         let mut d3_em = Em {
             ops,
             f,
@@ -20300,6 +20715,8 @@ pub(crate) fn emit(
             d3_undo_stores: &d3_undo_stores,
             d3_undo_base,
             poly_slow_done: None,
+            ta_hoist_preheaders: d3_ta_hoist_preheaders,
+            ta_pinned_insts: d3_ta_pinned_insts,
         };
         // Parallel move incoming register parameters `(rdx, r8, r9, r10)` into
         // their allocated locations for all live `Op::Param(0..=3)` in block 0.
