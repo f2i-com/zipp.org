@@ -1348,6 +1348,29 @@ pub(crate) enum PoolSlotName {
 /// function rather than a closure. Real heap indices are always `< u32::MAX`.
 const NO_CLOSURE: u32 = u32::MAX;
 
+/// One cached declaration-free direct `eval` entry inside `Vm::direct_eval_entries`,
+/// linked in an intrusive singly-linked bucket chain headed by `Vm::direct_eval_cache`.
+pub(crate) struct DirectEvalEntry {
+    pub(crate) func_id: u32,
+    pub(crate) site: u16,
+    pub(crate) flags: u8,
+    pub(crate) mask: u64,
+    pub(crate) source_hash: u64,
+    pub(crate) src: Box<str>,
+    pub(crate) base_func: u32,
+    pub(crate) next: u32,
+}
+
+#[inline(always)]
+pub(crate) fn pack_u32_pair(a: u32, b: u32) -> u64 {
+    (u64::from(a) << 32) | u64::from(b)
+}
+
+#[inline(always)]
+pub(crate) fn pack_deleted_intrinsic(idx: u32, bit: u8) -> u64 {
+    (u64::from(idx) << 1) | u64::from(bit)
+}
+
 /// Exact roots for one active Tier-C native activation.
 /// `active` is explicit because a compiled script/plain activation can have no
 /// Closure identity while still suspending an outer frame-free activation.
@@ -3489,7 +3512,7 @@ pub struct Vm<'p> {
     /// allocated). Bounded by `KEY_STR_CACHE_MAX_ENTRIES` short keys; the
     /// values are roots (`Vm::mark_roots`) and frozen, since many holders
     /// name each one.
-    pub(crate) key_str_cache: rustc_hash::FxHashMap<Box<str>, Value>,
+    pub(crate) key_str_cache: rustc_hash::FxHashMap<Box<str>, u64>,
     /// `key_str_cache`'s strings for the array indices `0..len`, by index
     /// (`Vm::index_key_strs_upto`): an array's keys are its index texts, and
     /// formatting each one to find it in the table was most of what
@@ -3641,7 +3664,8 @@ pub struct Vm<'p> {
     /// repeat re-runs that program over the caller's cells instead of
     /// parsing, compiling and installing the same code again (see the
     /// `DirectEval` arm of `dispatch_cold`).
-    direct_eval_cache: rustc_hash::FxHashMap<(u32, u16, u64, u8, u64), Vec<(Box<str>, u32)>>,
+    direct_eval_cache: rustc_hash::FxHashMap<u64, u32>,
+    direct_eval_entries: Vec<DirectEvalEntry>,
     direct_eval_cache_len: usize,
     /// One-shot request from that arm to `do_eval`: report in
     /// `direct_eval_installed` the base function of the program it installs,
@@ -3782,7 +3806,7 @@ pub struct Vm<'p> {
     /// GetTemplateObject memoization: the canonical frozen tagged-template object
     /// per source call site, keyed by (function id, per-function site index). The
     /// cached objects are permanent GC roots (they live as long as the realm).
-    template_cache: rustc_hash::FxHashMap<(u32, u32), Value>,
+    template_cache: rustc_hash::FxHashMap<u64, Value>,
     /// `(JIT ic site, receiver shape) -> slot`, for the JIT's named-property
     /// Get/Set MISS paths.
     ///
@@ -4308,7 +4332,7 @@ pub struct Vm<'p> {
     /// from the proto, not stored). They're `configurable: true`, so `delete
     /// fn.name` must make them vanish — recorded here as `(heap_idx, 0=name |
     /// 1=length)`. Empty in normal programs; only `delete` on these keys fills it.
-    deleted_callable_intrinsics: rustc_hash::FxHashSet<(u32, u8)>,
+    deleted_callable_intrinsics: rustc_hash::FxHashSet<u64>,
     /// Names of built-in globals (`Number`, `Date`, …) removed via
     /// `delete globalThis.X`. They live in `builtin_globals`/`globals`, not as own
     /// `global_this` entries, so deletion is recorded here and `global_by_name`
@@ -5042,7 +5066,7 @@ pub struct Vm<'p> {
     /// Per-ShadowRealm global bindings: realm object idx → name → live global
     /// slot. Slot values live in `globals` (rooted wholesale); the map is
     /// pruned when its realm object dies.
-    realm_globals: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<String, u32>>,
+    realm_globals: Vec<(u32, rustc_hash::FxHashMap<String, u32>)>,
     /// Canonical paths of modules whose BODY is currently executing — a
     /// deferred-namespace trigger targeting one is a TypeError (you cannot
     /// synchronously evaluate a module that is already mid-evaluation).
@@ -5189,7 +5213,7 @@ pub struct Vm<'p> {
     /// ids, so a memo computed on this VM's thread stays valid for its life;
     /// (fid, plan) keys are append-only over the program + eval tables, so an
     /// entry can never alias a different plan.
-    finalize_shapes: rustc_hash::FxHashMap<(u32, u32), u32>,
+    finalize_shapes: rustc_hash::FxHashMap<u64, u32>,
     /// `finalize_shapes`' direct-mapped front (`Vm::finalize_shape`):
     /// (function, plan, shape), `(u32::MAX, u16::MAX, _)` empty.
     finalize_memo: [(u32, u16, u32); natives::FINALIZE_MEMO_SLOTS],
@@ -5249,7 +5273,7 @@ pub struct Vm<'p> {
     /// by the capability promise heap index. Each disposer's result is awaited
     /// before the next runs (the DISPOSE_ASYNC_STEP reactions re-enter
     /// `dispose_async_drive`). GC: keys + held Values are roots (gc.rs).
-    dispose_async_state: rustc_hash::FxHashMap<u32, DisposeAsyncState>,
+    dispose_async_state: Vec<(u32, DisposeAsyncState)>,
     /// `SuppressedError` ctor + prototype (ES2026). Unlike the 8 standard errors,
     /// it carries `error` + `suppressed` own properties; its prototype chains to
     /// %Error.prototype% so `instanceof Error` holds.

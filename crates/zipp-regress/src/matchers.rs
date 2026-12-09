@@ -33,6 +33,7 @@ pub trait CharProperties {
 
     /// \return whether the bracket \p bc matches the given character \p c,
     /// respecting case. Respects 'invert'.
+    #[cfg_attr(feature = "compact-utf16", allow(dead_code))]
     #[inline(always)]
     fn bracket(bc: &BracketContents, cp: Self::Element) -> bool {
         let cp = cp.into();

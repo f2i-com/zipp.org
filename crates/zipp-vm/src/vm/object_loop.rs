@@ -359,7 +359,9 @@ impl<'p> Vm<'p> {
         let (keys, expected_shape) = {
             let proto = self.func(func_id as usize);
             let keys = exact_keys(proto, &plan)?;
-            let expected_shape = *self.finalize_shapes.get(&(func_id, u32::from(plan.plan)))?;
+            let expected_shape = *self
+                .finalize_shapes
+                .get(&crate::vm::pack_u32_pair(func_id, u32::from(plan.plan)))?;
             (keys, expected_shape)
         };
 

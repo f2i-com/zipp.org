@@ -1656,7 +1656,8 @@ impl<'p> Vm<'p> {
         plan: &crate::bytecode::StaticKeyPlan,
         slot: usize,
     ) -> u32 {
-        let shape = if let Some(&shape) = self.finalize_shapes.get(&(func_id, u32::from(plan_idx))) {
+        let fkey = crate::vm::pack_u32_pair(func_id, u32::from(plan_idx));
+        let shape = if let Some(&shape) = self.finalize_shapes.get(&fkey) {
             shape
         } else {
             let data = crate::shape::attr_bits(true, true, true, false);
@@ -1664,7 +1665,7 @@ impl<'p> Vm<'p> {
             for key in plan.keys() {
                 shape = crate::shape::add(shape, key, data);
             }
-            self.finalize_shapes.insert((func_id, u32::from(plan_idx)), shape);
+            self.finalize_shapes.insert(fkey, shape);
             shape
         };
         self.finalize_memo[slot] = (func_id, plan_idx, shape);
@@ -6540,8 +6541,10 @@ impl<'p> Vm<'p> {
             .or_insert_with(ObjMap::new_side_table);
         m.define("name", nv, attr);
         m.define("length", lv, attr);
-        self.deleted_callable_intrinsics.insert((idx, 0));
-        self.deleted_callable_intrinsics.insert((idx, 1));
+        self.deleted_callable_intrinsics
+            .insert(crate::vm::pack_deleted_intrinsic(idx, 0));
+        self.deleted_callable_intrinsics
+            .insert(crate::vm::pack_deleted_intrinsic(idx, 1));
         Ok(Value::heap(idx))
     }
 

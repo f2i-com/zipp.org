@@ -6,6 +6,7 @@ use crate::api::LimitedScanResult;
 use crate::api::MatchLimitError;
 use crate::api::{Match, MatchLimits, MatchUsage, ScanSink};
 use crate::bytesearch;
+#[cfg(not(feature = "compact-utf16"))]
 use crate::cursor;
 use crate::cursor::{Backward, Direction, Forward};
 use crate::exec;
@@ -1664,6 +1665,21 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                 }
 
                 match re.insns.iat(ip) {
+                    #[cfg(feature = "compact-utf16")]
+                    insn @ (Insn::Char(_)
+                    | Insn::CharICase(_)
+                    | Insn::CharSet(_)
+                    | Insn::ByteSet2(_)
+                    | Insn::ByteSet3(_)
+                    | Insn::ByteSet4(_)
+                    | Insn::ByteSeq(_)
+                    | Insn::AsciiBracket(_)
+                    | Insn::Bracket(_)
+                    | Insn::MatchAny
+                    | Insn::MatchAnyExceptLineTerminator) => {
+                        next_or_bt!(scm::Dyn { re, insn }.matches(input, dir, &mut pos))
+                    }
+                    #[cfg(not(feature = "compact-utf16"))]
                     &Insn::Char(c) => {
                         let m = match <<Input as InputIndexer>::Element as ElementType>::try_from(c)
                         {
@@ -1673,25 +1689,31 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         next_or_bt!(m);
                     }
 
+                    #[cfg(not(feature = "compact-utf16"))]
                     Insn::CharSet(chars) => {
                         let m = scm::CharSet { chars }.matches(input, dir, &mut pos);
                         next_or_bt!(m);
                     }
 
+                    #[cfg(not(feature = "compact-utf16"))]
                     &Insn::ByteSet2(bytes) => {
                         next_or_bt!(scm::MatchByteArraySet(bytes).matches(input, dir, &mut pos))
                     }
+                    #[cfg(not(feature = "compact-utf16"))]
                     &Insn::ByteSet3(bytes) => {
                         next_or_bt!(scm::MatchByteArraySet(bytes).matches(input, dir, &mut pos))
                     }
+                    #[cfg(not(feature = "compact-utf16"))]
                     &Insn::ByteSet4(bytes) => {
                         next_or_bt!(scm::MatchByteArraySet(bytes).matches(input, dir, &mut pos))
                     }
 
+                    #[cfg(not(feature = "compact-utf16"))]
                     Insn::ByteSeq(seq) => {
                         next_or_bt!(cursor::try_match_lit(input, dir, &mut pos, seq.bytes()))
                     }
 
+                    #[cfg(not(feature = "compact-utf16"))]
                     &Insn::CharICase(c) => {
                         let m = match <<Input as indexing::InputIndexer>::Element as indexing::ElementType>::try_from(c) {
                             Some(c) => scm::CharICase { c }.matches(input, dir, &mut pos),
@@ -1700,10 +1722,12 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         next_or_bt!(m)
                     }
 
+                    #[cfg(not(feature = "compact-utf16"))]
                     Insn::AsciiBracket(bitmap) => next_or_bt!(
                         scm::MatchByteSet { bytes: bitmap }.matches(input, dir, &mut pos)
                     ),
 
+                    #[cfg(not(feature = "compact-utf16"))]
                     &Insn::Bracket(idx) => {
                         next_or_bt!(
                             scm::Bracket {
@@ -1713,10 +1737,12 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         )
                     }
 
+                    #[cfg(not(feature = "compact-utf16"))]
                     Insn::MatchAny => {
                         next_or_bt!(scm::MatchAny::new().matches(input, dir, &mut pos))
                     }
 
+                    #[cfg(not(feature = "compact-utf16"))]
                     Insn::MatchAnyExceptLineTerminator => {
                         next_or_bt!(
                             scm::MatchAnyExceptLineTerminator::new().matches(input, dir, &mut pos)
@@ -1830,26 +1856,18 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         }
                     },
 
-                    &Insn::Lookahead {
+                    &(Insn::Lookahead {
                         negate,
                         start_group,
                         end_group,
                         continuation,
-                    } => {
-                        if self.run_lookaround(input, ip + 1, pos, start_group, end_group, negate) {
-                            ip = continuation as IP;
-                            continue 'nextinsn;
-                        } else {
-                            break 'backtrack;
-                        }
                     }
-
-                    &Insn::Lookbehind {
+                    | Insn::Lookbehind {
                         negate,
                         start_group,
                         end_group,
                         continuation,
-                    } => {
+                    }) => {
                         if self.run_lookaround(input, ip + 1, pos, start_group, end_group, negate) {
                             ip = continuation as IP;
                             continue 'nextinsn;

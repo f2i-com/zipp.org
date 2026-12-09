@@ -2272,12 +2272,30 @@ impl<'p> Vm<'p> {
                         h.finish()
                     };
                     if let Some((mask, cells)) = live_cells.as_ref() {
-                        let key = (func_id, site, *mask, flags, source_hash);
-                        let hit = self
-                            .direct_eval_cache
-                            .get(&key)
-                            .and_then(|v| v.iter().find(|(s, _)| **s == *code))
-                            .map(|&(_, base_func)| base_func);
+                        let key_hash = {
+                            use std::hash::{Hash, Hasher};
+                            let mut h = rustc_hash::FxHasher::default();
+                            (func_id, site, *mask, flags, source_hash).hash(&mut h);
+                            h.finish()
+                        };
+                        let mut hit = None;
+                        if let Some(&head) = self.direct_eval_cache.get(&key_hash) {
+                            let mut cur = head;
+                            while cur != u32::MAX {
+                                let e = &self.direct_eval_entries[cur as usize];
+                                if e.source_hash == source_hash
+                                    && e.func_id == func_id
+                                    && e.site == site
+                                    && e.mask == *mask
+                                    && e.flags == flags
+                                    && *e.src == *code
+                                {
+                                    hit = Some(e.base_func);
+                                    break;
+                                }
+                                cur = e.next;
+                            }
+                        }
                         if let Some(base_func) = hit {
                             // What `do_eval` charges every runtime compile.
                             self.require_external_code_enabled()?;
@@ -2378,10 +2396,27 @@ impl<'p> Vm<'p> {
                         if self.direct_eval_cache_len
                             < DIRECT_EVAL_CACHE_MAX_ENTRIES
                         {
-                            self.direct_eval_cache
-                                .entry((func_id, site, mask, flags, source_hash))
-                                .or_default()
-                                .push((code.as_str().into(), base_func));
+                            let key_hash = {
+                                use std::hash::{Hash, Hasher};
+                                let mut h = rustc_hash::FxHasher::default();
+                                (func_id, site, mask, flags, source_hash).hash(&mut h);
+                                h.finish()
+                            };
+                            let new_idx = self.direct_eval_entries.len() as u32;
+                            let prev = self
+                                .direct_eval_cache
+                                .insert(key_hash, new_idx)
+                                .unwrap_or(u32::MAX);
+                            self.direct_eval_entries.push(crate::vm::DirectEvalEntry {
+                                func_id,
+                                site,
+                                flags,
+                                mask,
+                                source_hash,
+                                src: code.as_str().into(),
+                                base_func,
+                                next: prev,
+                            });
                             self.direct_eval_cache_len += 1;
                         }
                     }
@@ -4498,7 +4533,7 @@ impl<'p> Vm<'p> {
             Instr::TemplateGetCached { dst, site } => {
                 let v = self
                     .template_cache
-                    .get(&(func_id, site))
+                    .get(&crate::vm::pack_u32_pair(func_id, site))
                     .copied()
                     .unwrap_or(Value::UNDEFINED);
                 self.set(base, dst, v);
@@ -4506,7 +4541,8 @@ impl<'p> Vm<'p> {
             }
             Instr::TemplateSetCached { site, src } => {
                 let v = self.get(base, src);
-                self.template_cache.insert((func_id, site), v);
+                self.template_cache
+                    .insert(crate::vm::pack_u32_pair(func_id, site), v);
                 ip += 1;
             }
             Instr::Yield { val, .. } => {

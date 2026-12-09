@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "compact-utf16", allow(dead_code))]
+
 use crate::bytesearch::{ByteArraySet, ByteSet, SmallArraySet, charset_contains};
 use crate::cursor;
 use crate::cursor::Direction;
@@ -192,7 +194,9 @@ fn dyn_matches_cp(re: &CompiledRegex, insn: &Insn, c: u32) -> bool {
 impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Dyn<'_> {
     fn matches(&self, input: &Input, dir: Dir, pos: &mut Input::Position) -> bool {
         match self.insn {
-            Insn::ByteSeq(seq) => MatchByteSeq(seq.bytes()).matches(input, dir, pos),
+            // `Dyn` also serves multi-byte `Insn::ByteSeq` literals from
+            // `try_at_pos` and `back_step` under `compact-utf16`.
+            Insn::ByteSeq(seq) => input.match_bytes(dir, pos, seq.bytes()),
             Insn::ByteSet2(_) | Insn::ByteSet3(_) | Insn::ByteSet4(_) => {
                 cursor::next_byte(input, dir, pos).is_some_and(|b| match self.insn {
                     Insn::ByteSet2(bytes) => bytes.contains(b),

@@ -2989,7 +2989,12 @@ impl<'p> Vm<'p> {
     /// shared main-realm builtin (stage-1: intrinsics without realm identity),
     /// else UNINITIALIZED (a read before any write is a ReferenceError).
     pub(crate) fn realm_global_slot(&mut self, rid: u32, name: &str) -> Result<u32, Thrown> {
-        if let Some(&s) = self.realm_globals.get(&rid).and_then(|m| m.get(name)) {
+        if let Some(&s) = self
+            .realm_globals
+            .iter()
+            .find(|&&(r, _)| r == rid)
+            .and_then(|(_, m)| m.get(name))
+        {
             return Ok(s);
         }
         let seed = if self.realm_global_objs.contains_key(&rid) {
@@ -3010,10 +3015,13 @@ impl<'p> Vm<'p> {
         let s = self.alloc_global_pool_slot(seed, "ShadowRealm global names")?;
         self.pool_slot_names
             .insert(s, crate::vm::PoolSlotName::Realm(name.into()));
-        self.realm_globals
-            .entry(rid)
-            .or_default()
-            .insert(name.to_string(), s);
+        if let Some((_, m)) = self.realm_globals.iter_mut().find(|(r, _)| *r == rid) {
+            m.insert(name.to_string(), s);
+        } else {
+            let mut m = rustc_hash::FxHashMap::default();
+            m.insert(name.to_string(), s);
+            self.realm_globals.push((rid, m));
+        }
         Ok(s)
     }
 

@@ -29,6 +29,7 @@ impl Direction for Backward {
 
 /// \return whether we match some literal bytes.
 /// If so, update the position. If not, the position is unspecified.
+#[cfg_attr(feature = "compact-utf16", allow(dead_code))]
 #[inline(always)]
 pub fn try_match_lit<Input: InputIndexer, Dir: Direction>(
     input: &Input,

@@ -949,7 +949,8 @@ impl<'p> Vm<'p> {
         // The explicit `name` IS the function's name — suppress the synthesized
         // intrinsic so it doesn't reappear if the explicit one is deleted (the
         // property is a single configurable own `name`, per SetFunctionName).
-        self.deleted_callable_intrinsics.insert((fi, 0));
+        self.deleted_callable_intrinsics
+            .insert(crate::vm::pack_deleted_intrinsic(fi, 0));
     }
 
     /// Does this callable expose `key` (`name`/`length`) as an own property right
@@ -963,7 +964,7 @@ impl<'p> Vm<'p> {
         if !obj.is_heap()
             || self
                 .deleted_callable_intrinsics
-                .contains(&(obj.heap_index(), bit))
+                .contains(&crate::vm::pack_deleted_intrinsic(obj.heap_index(), bit))
         {
             return false;
         }
@@ -1038,8 +1039,12 @@ impl<'p> Vm<'p> {
         };
         plain
             && (self.deleted_callable_intrinsics.is_empty()
-                || (!self.deleted_callable_intrinsics.contains(&(idx, 0))
-                    && !self.deleted_callable_intrinsics.contains(&(idx, 1))))
+                || (!self
+                    .deleted_callable_intrinsics
+                    .contains(&crate::vm::pack_deleted_intrinsic(idx, 0))
+                    && !self
+                        .deleted_callable_intrinsics
+                        .contains(&crate::vm::pack_deleted_intrinsic(idx, 1))))
             && !self
                 .fn_props
                 .get(&idx)
@@ -2047,7 +2052,12 @@ impl<'p> Vm<'p> {
                 && obj.heap_index() == self.global_this
                 && !self.realm_global_objs.contains_key(&rid)
             {
-                if let Some(&s) = self.realm_globals.get(&rid).and_then(|m| m.get(key)) {
+                if let Some(&s) = self
+                    .realm_globals
+                    .iter()
+                    .find(|&&(r, _)| r == rid)
+                    .and_then(|(_, m)| m.get(key))
+                {
                     let v = self
                         .globals
                         .get(s as usize)
@@ -2073,8 +2083,9 @@ impl<'p> Vm<'p> {
         {
             if let Some(&s) = self
                 .realm_globals
-                .get(&obj.heap_index())
-                .and_then(|m| m.get(key))
+                .iter()
+                .find(|&&(r, _)| r == obj.heap_index())
+                .and_then(|(_, m)| m.get(key))
             {
                 let v = self
                     .globals

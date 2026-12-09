@@ -271,7 +271,7 @@ impl<'p> Vm<'p> {
                         continue;
                     }
                     match self.key_str_cache.get(k) {
-                        Some(&v) => out.push(v),
+                        Some(&bits) => out.push(Value::from_bits(bits)),
                         None => {
                             misses.push((out.len(), k.to_owned()));
                             out.push(Value::UNDEFINED);
@@ -1260,8 +1260,8 @@ impl<'p> Vm<'p> {
     /// is short and the cache has room; a fresh one otherwise, as before.
     /// JavaScript strings have no identity, so which is not observable.
     pub(crate) fn alloc_key_str(&mut self, k: String) -> Value {
-        if let Some(&cached) = self.key_str_cache.get(k.as_str()) {
-            return cached;
+        if let Some(&bits) = self.key_str_cache.get(k.as_str()) {
+            return Value::from_bits(bits);
         }
         let cacheable = k.len() <= KEY_STR_CACHE_MAX_BYTES
             && self.key_str_cache.len() < KEY_STR_CACHE_MAX_ENTRIES;
@@ -1277,7 +1277,7 @@ impl<'p> Vm<'p> {
             // append's own, so no grower may take it for an accumulator.
             self.heap.freeze_shared_str(value.heap_index());
             self.key_str_fresh.push(value.heap_index());
-            self.key_str_cache.insert(k.into_boxed_str(), value);
+            self.key_str_cache.insert(k.into_boxed_str(), value.bits());
         }
         value
     }
@@ -1286,7 +1286,7 @@ impl<'p> Vm<'p> {
     /// snapshot asks this first, so a key seen before costs one lookup.
     #[inline]
     pub(crate) fn cached_key_str(&self, k: &str) -> Option<Value> {
-        self.key_str_cache.get(k).copied()
+        self.key_str_cache.get(k).map(|&b| Value::from_bits(b))
     }
 
     /// [`Self::cached_key_str`] through `key_value_front` for a key of at

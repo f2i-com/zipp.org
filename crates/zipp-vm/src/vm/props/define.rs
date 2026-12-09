@@ -1059,8 +1059,9 @@ impl<'p> Vm<'p> {
         // prop; suppress the synthesized intrinsic so it neither double-counts in
         // own-key enumeration nor reappears after a later `delete`.
         if (target == 1 || target == 2) && matches!(key, "name" | "length") {
-            self.deleted_callable_intrinsics
-                .insert((idx, if key == "name" { 0 } else { 1 }));
+            self.deleted_callable_intrinsics.insert(
+                crate::vm::pack_deleted_intrinsic(idx, if key == "name" { 0 } else { 1 }),
+            );
         }
         self.heap.bump_version(idx);
         Ok(())
@@ -1121,7 +1122,9 @@ impl<'p> Vm<'p> {
             _ => return false,
         };
         let bit = if key == "name" { 0u8 } else { 1u8 };
-        let had_intrinsic = self.deleted_callable_intrinsics.insert((idx, bit));
+        let had_intrinsic = self
+            .deleted_callable_intrinsics
+            .insert(crate::vm::pack_deleted_intrinsic(idx, bit));
         let attr = PropAttr {
             writable: wr,
             enumerable: en,

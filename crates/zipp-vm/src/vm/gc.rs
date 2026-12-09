@@ -912,8 +912,8 @@ impl Vm<'_> {
                 root_idx!(i);
             }
         } else {
-            for &v in self.key_str_cache.values() {
-                root_val!(v);
+            for &bits in self.key_str_cache.values() {
+                root_val!(Value::from_bits(bits));
             }
         }
         self.key_str_fresh.clear();
@@ -1259,7 +1259,7 @@ impl Vm<'_> {
         // In-flight disposeAsync drivers: the capability promise (key), the
         // not-yet-run disposers, and the accumulating error chain are live
         // across reaction jobs.
-        for (&cap, st) in &self.dispose_async_state {
+        for &(cap, ref st) in &self.dispose_async_state {
             root_idx!(cap);
             for &v in &st.remaining {
                 root_val!(v);
@@ -1570,7 +1570,7 @@ impl Vm<'_> {
         // report its name/length intrinsic deleted; a fresh array a frozen
         // length).
         self.deleted_callable_intrinsics
-            .retain(|&(k, _)| marks[k as usize]);
+            .retain(|&k| marks[(k >> 1) as usize]);
         self.array_length_nonwritable.retain(|&k| marks[k as usize]);
         // Virtual lengths of sparse arrays (u32 values — nothing to trace; the
         // sparse ELEMENTS live in arr_props, rooted above).
@@ -1638,7 +1638,7 @@ impl Vm<'_> {
         self.collection_index.retain(|&k, _| marks[k as usize]);
         self.async_stacks.retain_marked(&marks);
         self.shadow_realms.retain_marked(&marks);
-        self.realm_globals.retain_marked(&marks);
+        self.realm_globals.retain(|&(k, _)| marks[k as usize]);
 
         let free_after = self.heap.free_indices().len();
         if swept > 0 {
@@ -2019,7 +2019,7 @@ impl Vm<'_> {
         }
         if !self.deleted_callable_intrinsics.is_empty() {
             self.deleted_callable_intrinsics
-                .retain(|&(k, _)| live_bits[k as usize]);
+                .retain(|&k| live_bits[(k >> 1) as usize]);
         }
         if !self.brand_owner.is_empty() && self.brand_owner.has_young() {
             let owners = self.brand_owner.len();
@@ -2108,7 +2108,9 @@ impl Vm<'_> {
         prune_freed_only!(self.regexp_exact_source);
         prune_freed_only!(self.collection_index);
         prune_freed_only!(self.shadow_realms);
-        prune_freed_only!(self.realm_globals);
+        if !self.realm_globals.is_empty() {
+            self.realm_globals.retain(|&(k, _)| live_bits[k as usize]);
+        }
         prune_freed_only!(self.weak_containers);
     }
 

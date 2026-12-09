@@ -560,9 +560,16 @@ impl<'p> Vm<'p> {
     /// exhaustion the capability settles — rejected with the chain (a single
     /// error as-is), or resolved undefined after an extra Await(undefined)
     /// tick when only nullish resources were recorded.
+    fn dispose_async_get_mut(&mut self, cap: u32) -> Option<&mut DisposeAsyncState> {
+        self.dispose_async_state
+            .iter_mut()
+            .find(|(k, _)| *k == cap)
+            .map(|(_, v)| v)
+    }
+
     pub(crate) fn dispose_async_step(&mut self, cap: u32, rejection: Option<Value>) {
         if let Some(reason) = rejection {
-            if let Some(st) = self.dispose_async_state.get_mut(&cap) {
+            if let Some(st) = self.dispose_async_get_mut(cap) {
                 let prior = st.error_chain.take();
                 let folded = match prior {
                     Some(p) => self
@@ -570,7 +577,7 @@ impl<'p> Vm<'p> {
                         .unwrap_or(reason),
                     None => reason,
                 };
-                if let Some(st) = self.dispose_async_state.get_mut(&cap) {
+                if let Some(st) = self.dispose_async_get_mut(cap) {
                     st.error_chain = Some(folded);
                 }
             }
@@ -583,12 +590,12 @@ impl<'p> Vm<'p> {
         // hold GC for the synchronous stretch (dropped at each suspension).
         let _gc = self.gc_lock_guard();
         loop {
-            let Some(st) = self.dispose_async_state.get_mut(&cap) else {
+            let Some(pos) = self.dispose_async_state.iter().position(|&(k, _)| k == cap) else {
                 return;
             };
-            match st.remaining.pop() {
+            match self.dispose_async_state[pos].1.remaining.pop() {
                 None => {
-                    let st = self.dispose_async_state.remove(&cap).unwrap();
+                    let (_, st) = self.dispose_async_state.swap_remove(pos);
                     match st.error_chain {
                         Some(e) => self.reject(cap, e),
                         None if st.needs_await && !st.has_awaited => {
@@ -603,7 +610,7 @@ impl<'p> Vm<'p> {
                     return;
                 }
                 Some(d) if d == Value::NULL => {
-                    st.needs_await = true;
+                    self.dispose_async_state[pos].1.needs_await = true;
                     continue;
                 }
                 Some(d) => match self.call_value(d, Value::UNDEFINED, &[]) {
@@ -615,8 +622,7 @@ impl<'p> Vm<'p> {
                             .take()
                             .unwrap_or_else(|| self.make_error(1, None));
                         let prior = self
-                            .dispose_async_state
-                            .get_mut(&cap)
+                            .dispose_async_get_mut(cap)
                             .and_then(|st| st.error_chain.take());
                         let folded = match prior {
                             Some(p) => self
@@ -624,13 +630,13 @@ impl<'p> Vm<'p> {
                                 .unwrap_or(ev),
                             None => ev,
                         };
-                        if let Some(st) = self.dispose_async_state.get_mut(&cap) {
+                        if let Some(st) = self.dispose_async_get_mut(cap) {
                             st.error_chain = Some(folded);
                         }
                         continue;
                     }
                     Ok(r) => {
-                        if let Some(st) = self.dispose_async_state.get_mut(&cap) {
+                        if let Some(st) = self.dispose_async_get_mut(cap) {
                             st.has_awaited = true;
                         }
                         // Await(result): wrap in a promise (thenables adopt),
@@ -1048,15 +1054,17 @@ impl<'p> Vm<'p> {
                     Vec::new()
                 };
                 let cap = self.alloc_promise();
-                self.dispose_async_state.insert(
-                    cap,
-                    DisposeAsyncState {
-                        remaining: disposers,
-                        error_chain: None,
-                        has_awaited: false,
-                        needs_await: false,
-                    },
-                );
+                let state = DisposeAsyncState {
+                    remaining: disposers,
+                    error_chain: None,
+                    has_awaited: false,
+                    needs_await: false,
+                };
+                if let Some(slot) = self.dispose_async_get_mut(cap) {
+                    *slot = state;
+                } else {
+                    self.dispose_async_state.push((cap, state));
+                }
                 self.dispose_async_drive(cap);
                 Ok(Value::heap(cap))
             }

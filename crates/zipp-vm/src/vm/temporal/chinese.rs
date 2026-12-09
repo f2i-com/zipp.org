@@ -145,29 +145,19 @@ fn major_solar_term(dangi: bool, d: i64) -> i64 {
     (2 + (s / 30.0).floor() as i64).rem_euclid(12)
 }
 
-/// One solstice-to-solstice period: its months and which (if any) is leap.
-#[derive(Clone, Copy)]
-struct Sui {
-    /// New-moon index of month 11, the month containing the opening solstice.
-    first_nm: i64,
-    /// Months from that month 11 to the next one: 12, or 13 in a leap sui.
-    k: u8,
-    /// 0, or the position (1..=12) of the leap month after month 11.
-    leap: u8,
-    /// Epoch day each of the `k + 1` months opens on.
-    days: [i32; 15],
-}
-
-/// A calendar year: `n_months` months starting at `starts[0]`, with
-/// `starts[n_months]` the following new year.
+/// A calendar year (or solstice-to-solstice `sui`, sharing the exact same
+/// 4-field layout so both memoise inside a single `LUNAR_CACHE` table):
+/// `n_months` months starting at `starts[0]`, with `starts[n_months]` the
+/// following boundary.
 #[derive(Clone, Copy)]
 pub(crate) struct CnYear {
     pub(crate) n_months: u8,
-    /// 0, or the 1-based ordinal of the leap month. Its month CODE is the number
-    /// one lower, so ordinal 7 is `M06L`.
+    /// 0, or the 1-based ordinal of the leap month (1..=13). Its month CODE is
+    /// the number one lower, so ordinal 7 is `M06L`.
     pub(crate) leap_ord: u8,
-    /// New-moon index of month 1 — the global, monotone month index that makes
-    /// month arithmetic across 12- and 13-month years a subtraction.
+    /// New-moon index of the opening month (`month 1` for a year, `month 11`
+    /// for a sui) — the global, monotone month index that makes month
+    /// arithmetic across 12- and 13-month years a subtraction.
     pub(crate) first_nm: i64,
     pub(crate) starts: [i32; 15],
 }
@@ -182,26 +172,25 @@ impl CnYear {
 }
 
 thread_local! {
-    static SUI_CACHE: RefCell<FxHashMap<(bool, i64), Sui>> = RefCell::new(FxHashMap::default());
-    static YEAR_CACHE: RefCell<FxHashMap<(bool, i64), CnYear>> = RefCell::new(FxHashMap::default());
+    static LUNAR_CACHE: RefCell<FxHashMap<u64, CnYear>> = RefCell::new(FxHashMap::default());
+}
+
+#[inline]
+fn lunar_cache_key(is_year: bool, dangi: bool, y: i64) -> u64 {
+    ((y as u64) << 2) | (u64::from(dangi) << 1) | u64::from(is_year)
 }
 
 /// Recomputing a year costs ~30 evaluations of the two series, and every field
-/// accessor on a date needs one, so they are memoised. The cap keeps a loop over
-/// absurd year ranges from retaining unbounded memory; dropping the whole map is
-/// fine because the entries are pure functions of the key.
-fn cached<K: std::hash::Hash + Eq + Copy, V: Copy>(
-    cache: &'static std::thread::LocalKey<RefCell<FxHashMap<K, V>>>,
-    key: K,
-    compute: impl FnOnce() -> V,
-) -> V {
-    if let Some(v) = cache.with(|c| c.borrow().get(&key).copied()) {
+/// accessor on a date needs one, so both sui and year tables share one
+/// bounded memo.
+fn cached_lunar(key: u64, compute: impl FnOnce() -> CnYear) -> CnYear {
+    if let Some(v) = LUNAR_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return v;
     }
     let v = compute();
-    cache.with(|c| {
+    LUNAR_CACHE.with(|c| {
         let mut m = c.borrow_mut();
-        if m.len() > 4096 {
+        if m.len() > 8192 {
             m.clear();
         }
         m.insert(key, v);
@@ -209,8 +198,8 @@ fn cached<K: std::hash::Hash + Eq + Copy, V: Copy>(
     v
 }
 
-fn sui(dangi: bool, g: i64) -> Sui {
-    cached(&SUI_CACHE, (dangi, g), || {
+fn sui(dangi: bool, g: i64) -> CnYear {
+    cached_lunar(lunar_cache_key(false, dangi, g), || {
         let s1 = winter_solstice_on_or_before(dangi, iso_to_epoch_days(g, 12, 31));
         let s2 = winter_solstice_on_or_before(dangi, iso_to_epoch_days(g + 1, 12, 31));
         let i0 = month_index_of(dangi, s1);
@@ -239,11 +228,11 @@ fn sui(dangi: bool, g: i64) -> Sui {
                 leap = 13;
             }
         }
-        Sui {
+        CnYear {
+            n_months: k,
+            leap_ord: leap,
             first_nm: i0,
-            k,
-            leap,
-            days,
+            starts: days,
         }
     })
 }
@@ -295,27 +284,27 @@ pub(crate) fn year(dangi: bool, y: i64) -> CnYear {
     if y.unsigned_abs() > ASTRO_YEAR_LIMIT as u64 {
         return synthetic_year(y);
     }
-    cached(&YEAR_CACHE, (dangi, y), || {
+    cached_lunar(lunar_cache_key(true, dangi, y), || {
         let a = sui(dangi, y - 1);
         let b = sui(dangi, y);
         // Month 1 is two months after month 11 — three when the leap month is
         // one of those two, since a leap 11th or 12th month delays the new year.
-        let ia = if a.k == 13 && a.leap <= 2 { 3usize } else { 2 };
-        let ib = if b.k == 13 && b.leap <= 2 { 3usize } else { 2 };
+        let ia = if a.n_months == 13 && a.leap_ord <= 2 { 3usize } else { 2 };
+        let ib = if b.n_months == 13 && b.leap_ord <= 2 { 3usize } else { 2 };
         let mut starts = [0i32; 15];
         let mut n = 0usize;
-        for i in ia..a.k as usize {
-            starts[n] = a.days[i];
+        for i in ia..a.n_months as usize {
+            starts[n] = a.starts[i];
             n += 1;
         }
         for i in 0..=ib {
-            starts[n] = b.days[i];
+            starts[n] = b.starts[i];
             n += 1;
         }
-        let leap_ord = if a.k == 13 && a.leap as usize > ia {
-            a.leap as usize - ia + 1
-        } else if b.k == 13 && (b.leap as usize) < ib {
-            a.k as usize - ia + b.leap as usize + 1
+        let leap_ord = if a.n_months == 13 && a.leap_ord as usize > ia {
+            a.leap_ord as usize - ia + 1
+        } else if b.n_months == 13 && (b.leap_ord as usize) < ib {
+            a.n_months as usize - ia + b.leap_ord as usize + 1
         } else {
             0
         };

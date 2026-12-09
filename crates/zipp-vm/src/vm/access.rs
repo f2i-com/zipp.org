@@ -697,8 +697,9 @@ impl<'p> Vm<'p> {
                     }
                     self.heap.bump_version(idx);
                 }
-                self.deleted_callable_intrinsics
-                    .insert((idx, if key == "name" { 0 } else { 1 }));
+                self.deleted_callable_intrinsics.insert(
+                    crate::vm::pack_deleted_intrinsic(idx, if key == "name" { 0 } else { 1 }),
+                );
                 return Value::bool(true);
             }
         }
@@ -1824,8 +1825,9 @@ impl<'p> Vm<'p> {
         {
             if let Some(&s) = self
                 .realm_globals
-                .get(&obj.heap_index())
-                .and_then(|m| m.get(key))
+                .iter()
+                .find(|&&(r, _)| r == obj.heap_index())
+                .and_then(|(_, m)| m.get(key))
             {
                 self.globals[s as usize] = val;
                 self.bump_global_gen(s);

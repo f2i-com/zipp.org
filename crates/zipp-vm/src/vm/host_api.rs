@@ -1100,7 +1100,7 @@ fn retained_class_bytes(c: &crate::bytecode::ClassDef) -> usize {
 /// come together, so a copy is looked up only where it changes.
 fn shared_source_bytes<'a>(
     texts: impl Iterator<Item = &'a crate::bytecode::SourceText>,
-    seen: &mut rustc_hash::FxHashSet<*const u8>,
+    seen: &mut rustc_hash::FxHashSet<usize>,
 ) -> usize {
     let mut last = std::ptr::null();
     let mut bytes = 0;
@@ -1108,7 +1108,7 @@ fn shared_source_bytes<'a>(
         let (copy, len) = text.shared();
         if copy != last {
             last = copy;
-            if seen.insert(copy) {
+            if seen.insert(copy as usize) {
                 bytes += len;
             }
         }

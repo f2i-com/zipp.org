@@ -514,6 +514,7 @@ impl<'p> Vm<'p> {
             pending_fn_ctor_eval: false,
             fn_ctor_cache: rustc_hash::FxHashMap::default(),
             direct_eval_cache: rustc_hash::FxHashMap::default(),
+            direct_eval_entries: Vec::new(),
             direct_eval_cache_len: 0,
             direct_eval_want: false,
             direct_eval_installed: None,
@@ -766,7 +767,7 @@ impl<'p> Vm<'p> {
             #[cfg(not(feature = "wasm-no-fs-loader"))]
             module_tla_cache: std::collections::HashMap::new(),
             active_realm: None,
-            realm_globals: rustc_hash::FxHashMap::default(),
+            realm_globals: Vec::new(),
             realm_global_objs: crate::vm::RealmGuardedMap::new(),
             realm_fns: Default::default(),
             native_callee_realm: None,
@@ -943,7 +944,7 @@ impl<'p> Vm<'p> {
             disposablestack_ctor: 0,
             disposablestack_proto: 0,
             dispose_stacks: rustc_hash::FxHashMap::default(),
-            dispose_async_state: rustc_hash::FxHashMap::default(),
+            dispose_async_state: Vec::new(),
             asyncdisposablestack_ctor: 0,
             asyncdisposablestack_proto: 0,
             async_stacks: Default::default(),
@@ -1614,14 +1615,13 @@ impl<'p> Vm<'p> {
             n.saturating_add(Self::hash_map_resident_bytes(&self.fn_ctor_cache)),
             |n, key| n.saturating_add(key.len()),
         );
-        n = self.direct_eval_cache.values().fold(
-            n.saturating_add(Self::hash_map_resident_bytes(&self.direct_eval_cache)),
-            |n, sources| {
-                sources.iter().fold(
-                    n.saturating_add(sources.capacity() * std::mem::size_of::<(Box<str>, u32)>()),
-                    |n, (src, _)| n.saturating_add(src.len()),
-                )
-            },
+        n = self.direct_eval_entries.iter().fold(
+            n.saturating_add(Self::hash_map_resident_bytes(&self.direct_eval_cache))
+                .saturating_add(
+                    self.direct_eval_entries.capacity()
+                        * std::mem::size_of::<crate::vm::DirectEvalEntry>(),
+                ),
+            |n, e| n.saturating_add(e.src.len()),
         );
         n = self.pool_slot_names.values().fold(
             n.saturating_add(Self::hash_map_resident_bytes(&self.pool_slot_names)),
