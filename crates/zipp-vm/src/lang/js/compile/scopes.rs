@@ -41,8 +41,9 @@ impl Slot {
 #[derive(Default)]
 pub(crate) struct ScopeBindings {
     list: Vec<(String, Slot)>,
-    /// Name -> positions in `list` of its first and its latest entry.
-    index: Option<rustc_hash::FxHashMap<String, (usize, usize)>>,
+    /// Name -> index into `index_spans`, holding positions in `list` of its first and latest entry.
+    index: Option<rustc_hash::FxHashMap<String, u32>>,
+    index_spans: Vec<(usize, usize)>,
     /// Entries backed by a register: what popping the scope gives back.
     regs: usize,
 }
@@ -72,16 +73,31 @@ impl ScopeBindings {
         self.push_slot(name, Slot::Spill(idx));
     }
 
+    fn record_index(
+        index: &mut rustc_hash::FxHashMap<String, u32>,
+        spans: &mut Vec<(usize, usize)>,
+        name: &str,
+        at: usize,
+    ) {
+        if let Some(&si) = index.get(name) {
+            spans[si as usize].1 = at;
+        } else {
+            let si = spans.len() as u32;
+            spans.push((at, at));
+            index.insert(name.to_owned(), si);
+        }
+    }
+
     fn push_slot(&mut self, name: String, slot: Slot) {
         let at = self.list.len();
         if let Some(index) = self.index.as_mut() {
-            index.entry(name.clone()).or_insert((at, at)).1 = at;
+            Self::record_index(index, &mut self.index_spans, &name, at);
         }
         self.list.push((name, slot));
         if self.index.is_none() && self.list.len() >= SCOPE_INDEX_MIN {
             let mut index = rustc_hash::FxHashMap::default();
             for (at, (n, _)) in self.list.iter().enumerate() {
-                index.entry(n.clone()).or_insert((at, at)).1 = at;
+                Self::record_index(&mut index, &mut self.index_spans, n, at);
             }
             self.index = Some(index);
         }
@@ -91,7 +107,9 @@ impl ScopeBindings {
     /// end finds).
     pub(crate) fn slot_of(&self, name: &str) -> Option<Slot> {
         match &self.index {
-            Some(index) => index.get(name).map(|&(_, last)| self.list[last].1),
+            Some(index) => index
+                .get(name)
+                .map(|&si| self.list[self.index_spans[si as usize].1].1),
             None => self.list.iter().rev().find(|(n, _)| n == name).map(|(_, s)| *s),
         }
     }
@@ -100,7 +118,9 @@ impl ScopeBindings {
     /// start finds).
     pub(crate) fn first_slot_of(&self, name: &str) -> Option<Slot> {
         match &self.index {
-            Some(index) => index.get(name).map(|&(first, _)| self.list[first].1),
+            Some(index) => index
+                .get(name)
+                .map(|&si| self.list[self.index_spans[si as usize].0].1),
             None => self.list.iter().find(|(n, _)| n == name).map(|(_, s)| *s),
         }
     }

@@ -626,61 +626,47 @@ pub(super) const GEN_KEYS: [&str; 14] = [
 #[inline]
 pub(crate) fn py_seq_static_plan() -> &'static crate::bytecode::StaticKeyPlan {
     static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        crate::bytecode::StaticKeyPlan::new(SEQ_KEYS.iter().map(|&s| s.to_owned()).collect())
-    })
+    crate::bytecode::StaticKeyPlan::get_or_init_keys(&PLAN, &SEQ_KEYS)
 }
 
 #[inline]
 pub(crate) fn py_inst_static_plan() -> &'static crate::bytecode::StaticKeyPlan {
     static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        crate::bytecode::StaticKeyPlan::new(INST_KEYS.iter().map(|&s| s.to_owned()).collect())
-    })
+    crate::bytecode::StaticKeyPlan::get_or_init_keys(&PLAN, &INST_KEYS)
 }
 
 #[inline]
 pub(crate) fn py_exc_static_plan() -> &'static crate::bytecode::StaticKeyPlan {
     static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        crate::bytecode::StaticKeyPlan::new(EXC_KEYS.iter().map(|&s| s.to_owned()).collect())
-    })
+    crate::bytecode::StaticKeyPlan::get_or_init_keys(&PLAN, &EXC_KEYS)
 }
 
 #[cfg_attr(feature = "safe-sandbox", allow(dead_code))]
 #[inline]
 pub(crate) fn py_dict_static_plan() -> &'static crate::bytecode::StaticKeyPlan {
     static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        crate::bytecode::StaticKeyPlan::new(DICT_KEYS.iter().map(|&s| s.to_owned()).collect())
-    })
+    crate::bytecode::StaticKeyPlan::get_or_init_keys(&PLAN, &DICT_KEYS)
 }
 
 #[cfg_attr(feature = "safe-sandbox", allow(dead_code))]
 #[inline]
 pub(crate) fn py_slice_static_plan() -> &'static crate::bytecode::StaticKeyPlan {
     static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        crate::bytecode::StaticKeyPlan::new(SLICE_KEYS.iter().map(|&s| s.to_owned()).collect())
-    })
+    crate::bytecode::StaticKeyPlan::get_or_init_keys(&PLAN, &SLICE_KEYS)
 }
 
 #[cfg_attr(feature = "safe-sandbox", allow(dead_code))]
 #[inline]
 pub(crate) fn py_frame_static_plan() -> &'static crate::bytecode::StaticKeyPlan {
     static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        crate::bytecode::StaticKeyPlan::new(FRAME_KEYS.iter().map(|&s| s.to_owned()).collect())
-    })
+    crate::bytecode::StaticKeyPlan::get_or_init_keys(&PLAN, &FRAME_KEYS)
 }
 
 #[cfg_attr(feature = "safe-sandbox", allow(dead_code))]
 #[inline]
 pub(crate) fn py_gen_static_plan() -> &'static crate::bytecode::StaticKeyPlan {
     static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        crate::bytecode::StaticKeyPlan::new(GEN_KEYS.iter().map(|&s| s.to_owned()).collect())
-    })
+    crate::bytecode::StaticKeyPlan::get_or_init_keys(&PLAN, &GEN_KEYS)
 }
 
 /// Read a class record's own non-accessor field at `slot` expecting `name`.

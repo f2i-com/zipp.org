@@ -169,32 +169,44 @@ pub struct Dyn<'a> {
     pub insn: &'a Insn,
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn dyn_matches_cp(re: &CompiledRegex, insn: &Insn, c: u32) -> bool {
+    match insn {
+        &Insn::Char(target) => c == target,
+        &Insn::Bracket(idx) => {
+            let bc = &re.brackets[idx];
+            if bc.cps.contains(c) {
+                !bc.invert
+            } else {
+                bc.invert
+            }
+        }
+        Insn::AsciiBracket(bytes) => c < 128 && bytes.contains(c as u8),
+        Insn::MatchAny => true,
+        Insn::MatchAnyExceptLineTerminator => !matches!(c, 0x000A | 0x000D | 0x2028 | 0x2029),
+        Insn::CharSet(chars) => charset_contains(chars, c),
+        _ => unreachable!("Missing SCM"),
+    }
+}
+
 impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Dyn<'_> {
     fn matches(&self, input: &Input, dir: Dir, pos: &mut Input::Position) -> bool {
         match self.insn {
-            &Insn::Char(c) => match <Input::Element as ElementType>::try_from(c) {
-                Some(c) => Char::<Input> { c }.matches(input, dir, pos),
-                None => false,
-            },
+            Insn::ByteSeq(seq) => MatchByteSeq(seq.bytes()).matches(input, dir, pos),
+            Insn::ByteSet2(_) | Insn::ByteSet3(_) | Insn::ByteSet4(_) => {
+                cursor::next_byte(input, dir, pos).is_some_and(|b| match self.insn {
+                    Insn::ByteSet2(bytes) => bytes.contains(b),
+                    Insn::ByteSet3(bytes) => bytes.contains(b),
+                    Insn::ByteSet4(bytes) => bytes.contains(b),
+                    _ => unreachable!(),
+                })
+            }
             &Insn::CharICase(c) => match <Input::Element as ElementType>::try_from(c) {
                 Some(c) => CharICase::<Input> { c }.matches(input, dir, pos),
                 None => false,
             },
-            &Insn::Bracket(idx) => Bracket {
-                bc: &self.re.brackets[idx],
-            }
-            .matches(input, dir, pos),
-            Insn::AsciiBracket(bytes) => MatchByteSet { bytes }.matches(input, dir, pos),
-            Insn::MatchAny => MatchAny::new().matches(input, dir, pos),
-            Insn::MatchAnyExceptLineTerminator => {
-                MatchAnyExceptLineTerminator::new().matches(input, dir, pos)
-            }
-            Insn::CharSet(chars) => CharSet { chars }.matches(input, dir, pos),
-            &Insn::ByteSet2(bytes) => MatchByteArraySet(bytes).matches(input, dir, pos),
-            &Insn::ByteSet3(bytes) => MatchByteArraySet(bytes).matches(input, dir, pos),
-            &Insn::ByteSet4(bytes) => MatchByteArraySet(bytes).matches(input, dir, pos),
-            Insn::ByteSeq(seq) => MatchByteSeq(seq.bytes()).matches(input, dir, pos),
-            _ => unreachable!("Missing SCM"),
+            insn => cursor::next(input, dir, pos)
+                .is_some_and(|c| dyn_matches_cp(self.re, insn, c.as_u32())),
         }
     }
 }

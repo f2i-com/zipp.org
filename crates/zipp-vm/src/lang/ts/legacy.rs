@@ -491,14 +491,20 @@ var __metadata = function (k, v) {
     /// than a link error, and the name's own import is elided as it would be.
     fn ts_ref_expr(&mut self, path: &[String], depth: u32) -> Expr {
         if let [single] = path {
-            if let Some(&(start, end)) = self.ts_state.type_aliases.get(single.as_str()) {
+            if let Some(&(_, start, end)) = self
+                .ts_state
+                .type_aliases
+                .iter()
+                .rev()
+                .find(|(n, _, _)| &**n == single.as_str())
+            {
                 if depth < 8 {
                     let ser = classify(self.src_text(start, end));
                     return self.ts_ser_expr(&ser, depth + 1);
                 }
                 return Expr::Ident("Object".into());
             }
-            if let Some(members) = self.ts_state.enums.get(single.as_str()) {
+            if let Some(members) = self.ts_state.enum_members(single.as_str()) {
                 let nums = members
                     .iter()
                     .all(|(_, c)| matches!(c, super::lower::Const::Num(_)));
@@ -516,7 +522,14 @@ var __metadata = function (k, v) {
             }
         }
         let first: Name = path[0].as_str().into();
-        let (base, guard_first) = match self.ts_state.import_from.get(&first).cloned() {
+        let (base, guard_first) = match self
+            .ts_state
+            .import_from
+            .iter()
+            .rev()
+            .find(|(n, _, _)| n == &first)
+            .map(|(_, s, i)| (s.clone(), i.clone()))
+        {
             Some((source, imported)) => {
                 let ns = self.ts_meta_namespace(&source);
                 let prop = Expr::Member(Box::new(Member {

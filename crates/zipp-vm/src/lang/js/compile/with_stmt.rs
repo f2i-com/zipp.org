@@ -88,7 +88,7 @@ impl<'a> FnCompiler<'a> {
         let bound_here = self.scopes.iter().any(|s| s.binds(name))
             || self.self_name.as_ref().is_some_and(|(n, _)| n == name);
         if !bound_here {
-            if let Some(chain) = self.inherited_with_shadows.get(name).cloned() {
+            if let Some(chain) = self.inherited_with_chain(name).map(<[String]>::to_vec) {
                 for wname in chain {
                     if let Some(idx) = self.resolve_upvalue(&wname) {
                         let t = self.temp();
@@ -99,6 +99,14 @@ impl<'a> FnCompiler<'a> {
             }
         }
         out
+    }
+
+    #[inline]
+    pub(crate) fn inherited_with_chain(&self, name: &str) -> Option<&[String]> {
+        self.inherited_with_shadows
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, chain)| chain.as_slice())
     }
 
     /// Emit the per-with-object probe+read chain for a READ of `nidx`: for each

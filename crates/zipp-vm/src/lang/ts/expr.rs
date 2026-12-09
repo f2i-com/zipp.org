@@ -516,7 +516,7 @@ impl<'s> Parser<'s> {
         if !self.ts_state.const_enums.contains(enum_name) || self.scopes.shadowed(enum_name) {
             return;
         }
-        let value = self.ts_state.enums.get(enum_name).and_then(|members| {
+        let value = self.ts_state.enum_members(enum_name).and_then(|members| {
             members
                 .iter()
                 .rev()

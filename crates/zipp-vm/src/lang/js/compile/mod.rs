@@ -147,7 +147,8 @@ pub(super) enum ChildCaptures {
 pub(crate) struct CellLocals {
     /// `(name, reg, is_const, is_val)` weakest-binding-first.
     list: Vec<(String, Reg, bool, bool)>,
-    index: rustc_hash::FxHashMap<String, (Reg, bool, bool)>,
+    /// Name -> index in `list` of its strongest (last) entry.
+    index: rustc_hash::FxHashMap<String, u32>,
     has_val: bool,
 }
 
@@ -156,8 +157,8 @@ impl CellLocals {
         let mut index = rustc_hash::FxHashMap::default();
         index.reserve(list.len());
         let mut has_val = false;
-        for (n, r, is_const, is_val) in &list {
-            index.insert(n.clone(), (*r, *is_const, *is_val));
+        for (i, (n, _, _, is_val)) in list.iter().enumerate() {
+            index.insert(n.clone(), i as u32);
             has_val |= *is_val;
         }
         CellLocals { list, index, has_val }
@@ -166,7 +167,10 @@ impl CellLocals {
     /// The register, const-ness, and direct-value flag of the strongest
     /// binding of `name` (a backward scan's first match).
     fn get(&self, name: &str) -> Option<(Reg, bool, bool)> {
-        self.index.get(name).copied()
+        self.index.get(name).map(|&i| {
+            let (_, r, is_const, is_val) = self.list[i as usize];
+            (r, is_const, is_val)
+        })
     }
 }
 
@@ -403,7 +407,7 @@ struct Compiler {
     /// function about to be compiled, the ordered (innermost-first) chain of
     /// enclosing with-object binding names that may shadow it at runtime.
     /// Stashed by `stash_child_with_shadows` right before the nested compile.
-    pending_with_shadows: rustc_hash::FxHashMap<String, Vec<String>>,
+    pending_with_shadows: Vec<(String, Vec<String>)>,
     /// Transient: set by the object-literal compiler right before compiling a concise
     /// method / get-set accessor value, so that function's body compiles with
     /// `super_home_obj = true` (object-method super). Consumed (taken) when the
@@ -871,7 +875,7 @@ struct FnCompiler<'a> {
     /// (`stash_child_with_shadows`) with its floor-vs-depth logic, so a name
     /// bound INSIDE a with body never appears. Empty for code not nested in a
     /// `with` (zero cost on the common path).
-    inherited_with_shadows: rustc_hash::FxHashMap<String, Vec<String>>,
+    inherited_with_shadows: Vec<(String, Vec<String>)>,
     /// Annex B B.3.3: names of functions declared inside BLOCKS of this (sloppy,
     /// non-script) function body that also get a function-scoped `var` binding,
     /// synced to the function value when the block declaration executes. Excludes

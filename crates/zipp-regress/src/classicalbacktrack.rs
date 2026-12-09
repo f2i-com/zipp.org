@@ -29,7 +29,7 @@ use core::ops::Range;
 /// possessify pass — how many match attempts ran, how many GreedyLoop1Char
 /// backtrack entries were pushed vs elided as possessive, how many retry
 /// iterations the pushed entries cost, and how many failed-run skips fired.
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) mod rxstats {
     use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -65,38 +65,61 @@ pub(crate) mod rxstats {
     }
 }
 
+#[cfg(all(feature = "std", target_arch = "wasm32"))]
+pub(crate) mod rxstats {
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn enabled() -> bool {
+        false
+    }
+}
+
 /// `ZIPP_RXSTATS=1` counters: (attempts, greedy 1-char backtrack pushes,
 /// retry iterations, possessive pushes elided, failed-run skips).
 #[cfg(feature = "std")]
 pub fn rx_stats() -> (u64, u64, u64, u64, u64) {
-    use core::sync::atomic::Ordering::Relaxed;
-    (
-        rxstats::ATTEMPTS.load(Relaxed),
-        rxstats::GREEDY1_PUSHES.load(Relaxed),
-        rxstats::GREEDY1_RETRIES.load(Relaxed),
-        rxstats::POSSESSIVE_ELIDED.load(Relaxed),
-        rxstats::SKIPS.load(Relaxed),
-    )
+    #[cfg(target_arch = "wasm32")]
+    {
+        (0, 0, 0, 0, 0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        (
+            rxstats::ATTEMPTS.load(Relaxed),
+            rxstats::GREEDY1_PUSHES.load(Relaxed),
+            rxstats::GREEDY1_RETRIES.load(Relaxed),
+            rxstats::POSSESSIVE_ELIDED.load(Relaxed),
+            rxstats::SKIPS.load(Relaxed),
+        )
+    }
 }
 
 /// Local `ZIPP_RXSTATS=1` counters for the ASCII suffix-start mechanism:
 /// (derived-literal hits, engine candidates, cap-triggered incumbent fallbacks).
 #[cfg(feature = "std")]
 pub fn rx_suffix_start_stats() -> (u64, u64, u64) {
-    use core::sync::atomic::Ordering::Relaxed;
-    (
-        rxstats::SUFFIX_LITERAL_HITS.load(Relaxed),
-        rxstats::SUFFIX_CANDIDATES.load(Relaxed),
-        rxstats::SUFFIX_CAP_FALLBACKS.load(Relaxed),
-    )
+    #[cfg(target_arch = "wasm32")]
+    {
+        (0, 0, 0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        (
+            rxstats::SUFFIX_LITERAL_HITS.load(Relaxed),
+            rxstats::SUFFIX_CANDIDATES.load(Relaxed),
+            rxstats::SUFFIX_CAP_FALLBACKS.load(Relaxed),
+        )
+    }
 }
 
-/// No-op counter bump for no_std builds.
-#[cfg(not(feature = "std"))]
+/// No-op counter bump for no_std and wasm32 builds.
+#[cfg(any(not(feature = "std"), target_arch = "wasm32"))]
 macro_rules! rxstat {
     ($name:ident) => {};
 }
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 macro_rules! rxstat {
     ($name:ident) => {
         rxstats::bump(&rxstats::$name)
@@ -104,18 +127,18 @@ macro_rules! rxstat {
 }
 
 #[derive(Clone, Debug)]
-enum BacktrackInsn<Input: InputIndexer> {
+enum BacktrackInsn<Pos: PositionType> {
     /// Restore the IP and position.
-    SetPosition { ip: IP, pos: Input::Position },
+    SetPosition { ip: IP, pos: Pos },
 
     SetLoopData {
         id: LoopID,
-        data: LoopData<Input::Position>,
+        data: LoopData<Pos>,
     },
 
     SetCaptureGroup {
         id: CaptureGroupID,
-        data: GroupData<Input::Position>,
+        data: GroupData<Pos>,
     },
 
     EnterNonGreedyLoop {
@@ -124,14 +147,14 @@ enum BacktrackInsn<Input: InputIndexer> {
         ip: IP,
         // The input position of the loop before entering it.
         // This is used to set up backtracking that restores this position.
-        orig_pos: Input::Position,
-        data: LoopData<Input::Position>,
+        orig_pos: Pos,
+        data: LoopData<Pos>,
     },
 
     GreedyLoop1Char {
         continuation: IP,
-        min: Input::Position,
-        max: Input::Position,
+        min: Pos,
+        max: Pos,
     },
 
     /// A lazy one-character loop at `loop_ip` stopped at `pos`: backtracking
@@ -139,7 +162,7 @@ enum BacktrackInsn<Input: InputIndexer> {
     /// the body matches, and resumes after the loop.
     NonGreedyLoop1Char {
         loop_ip: IP,
-        pos: Input::Position,
+        pos: Pos,
         remaining: usize,
     },
 
@@ -148,13 +171,13 @@ enum BacktrackInsn<Input: InputIndexer> {
     /// other way.
     GreedyLoop1CharBack {
         continuation: IP,
-        min: Input::Position,
-        max: Input::Position,
+        min: Pos,
+        max: Pos,
     },
 
     NonGreedyLoop1CharBack {
         loop_ip: IP,
-        pos: Input::Position,
+        pos: Pos,
         remaining: usize,
     },
 }
@@ -407,10 +430,261 @@ enum SuffixSearch<Position> {
     Fallback,
 }
 
+#[cfg(feature = "bounded-backtracking")]
+#[cold]
+#[inline(never)]
+fn grow_backtrack_vec<Pos: PositionType>(
+    bts: &mut Vec<BacktrackInsn<Pos>>,
+    budget: &mut MatchBudget,
+) -> bool {
+    let bytes = core::mem::size_of::<BacktrackInsn<Pos>>();
+    let old_capacity = bts.capacity();
+    let available_bytes = budget
+        .max_scratch_bytes
+        .saturating_sub(budget.reserved_scratch_bytes)
+        .min(
+            budget
+                .max_memory_bytes
+                .saturating_sub(budget.reserved_memory_bytes),
+        );
+    let available_entries = available_bytes / bytes.max(1);
+    let grow_by = if old_capacity == 0 {
+        4.min(available_entries)
+    } else {
+        old_capacity.min(available_entries)
+    };
+    if grow_by == 0 {
+        budget.allocation_failed();
+        return false;
+    }
+    if !budget.can_reserve_scratch(grow_by.saturating_mul(bytes)) {
+        return false;
+    }
+    // Geometric but hard-capped growth avoids a realloc per push.
+    // `try_reserve_exact` converts allocator failure into the same
+    // fail-closed resource result rather than aborting the process.
+    if bts.try_reserve_exact(grow_by).is_err() {
+        budget.allocation_failed();
+        return false;
+    }
+    let capacity_growth = bts.capacity().saturating_sub(old_capacity);
+    let allocated_bytes = capacity_growth.saturating_mul(bytes);
+    if allocated_bytes
+        > budget
+            .max_scratch_bytes
+            .saturating_sub(budget.reserved_scratch_bytes)
+            .min(
+                budget
+                    .max_memory_bytes
+                    .saturating_sub(budget.reserved_memory_bytes),
+            )
+    {
+        // The allocator granted more than `reserve_exact` asked
+        // for. We cannot make that allocation disappear without a
+        // second allocation, so fail closed and never expose a
+        // match. Standard allocators take the exact path here.
+        budget.allocation_failed();
+        return false;
+    }
+    budget.reserve_scratch(allocated_bytes);
+    true
+}
+
+#[cfg_attr(feature = "compact-utf16", inline(never))]
+#[cfg_attr(not(feature = "compact-utf16"), inline(always))]
+fn push_backtrack_pos<Pos: PositionType>(
+    bts: &mut Vec<BacktrackInsn<Pos>>,
+    budget: &mut MatchBudget,
+    bt: BacktrackInsn<Pos>,
+) -> bool {
+    #[cfg(not(feature = "bounded-backtracking"))]
+    let _ = budget;
+    #[cfg(feature = "bounded-backtracking")]
+    if bts.len() == bts.capacity() && !grow_backtrack_vec(bts, budget) {
+        return false;
+    }
+    bts.push(bt);
+    true
+}
+
+#[cold]
+#[cfg_attr(feature = "compact-utf16", inline(never))]
+fn ensure_state_cold_pos<Pos: PositionType>(
+    s: &mut State<Pos>,
+    budget: &mut MatchBudget,
+    entry: Pos,
+    need_loops: usize,
+    need_groups: usize,
+) -> bool {
+    #[cfg(feature = "bounded-backtracking")]
+    {
+        if !budget.consume(need_loops.saturating_add(need_groups)) {
+            return false;
+        }
+        if need_loops > 0 && s.loops.is_empty() {
+            let Some(v) = budget.try_vec_filled(need_loops, LoopData::new(entry)) else {
+                return false;
+            };
+            s.loops = v;
+        }
+        if need_groups > 0 && s.groups.is_empty() {
+            let Some(v) = budget.try_vec_filled(need_groups, GroupData::new()) else {
+                return false;
+            };
+            s.groups = v;
+        }
+        true
+    }
+    #[cfg(not(feature = "bounded-backtracking"))]
+    {
+        let _ = budget;
+        if need_loops > 0 && s.loops.is_empty() {
+            s.loops = vec![LoopData::new(entry); need_loops];
+        }
+        if need_groups > 0 && s.groups.is_empty() {
+            s.groups = vec![GroupData::new(); need_groups];
+        }
+        true
+    }
+}
+
+#[cfg_attr(feature = "compact-utf16", inline(never))]
+fn prepare_to_enter_loop_pos<Pos: PositionType>(
+    bts: &mut Vec<BacktrackInsn<Pos>>,
+    s: &mut State<Pos>,
+    budget: &mut MatchBudget,
+    pos: Pos,
+    loop_fields: &LoopFields,
+) -> bool {
+    let index = loop_fields.loop_id as usize;
+    let old = s.loops[index];
+    if !push_backtrack_pos(
+        bts,
+        budget,
+        BacktrackInsn::SetLoopData {
+            id: loop_fields.loop_id,
+            data: old,
+        },
+    ) {
+        return false;
+    }
+    let loop_data = &mut s.loops[index];
+    loop_data.iters += 1;
+    loop_data.entry = pos;
+    true
+}
+
+#[cfg_attr(feature = "compact-utf16", inline(never))]
+fn run_loop_pos<Pos: PositionType>(
+    bts: &mut Vec<BacktrackInsn<Pos>>,
+    s: &mut State<Pos>,
+    budget: &mut MatchBudget,
+    loop_fields: &LoopFields,
+    pos: Pos,
+    ip: IP,
+) -> Option<IP> {
+    let loop_index = loop_fields.loop_id as usize;
+    let loop_data = s.loops[loop_index];
+    let iteration = loop_data.iters;
+
+    let do_taken = iteration < loop_fields.max_iters;
+    let do_not_taken = iteration >= loop_fields.min_iters;
+
+    let loop_taken_ip = ip + 1;
+    let loop_not_taken_ip = loop_fields.exit as IP;
+
+    // If we have looped more than the minimum number of iterations, reject empty
+    // matches. ES6 21.2.2.5.1 Note 4: "once the minimum number of
+    // repetitions has been satisfied, any more expansions of Atom that match the
+    // empty character sequence are not considered for further repetitions."
+    if loop_data.entry == pos && iteration > loop_fields.min_iters {
+        return None;
+    }
+
+    match (do_taken, do_not_taken) {
+        (false, false) => None,
+        (false, true) => Some(loop_not_taken_ip),
+        (true, false) => prepare_to_enter_loop_pos(bts, s, budget, pos, loop_fields)
+            .then_some(loop_taken_ip),
+        (true, true) if !loop_fields.greedy => {
+            // Both arms are viable; backtrack into the loop.
+            let orig_pos = loop_data.entry;
+            let mut pushed_data = loop_data;
+            pushed_data.entry = pos;
+            if !push_backtrack_pos(
+                bts,
+                budget,
+                BacktrackInsn::EnterNonGreedyLoop {
+                    ip,
+                    orig_pos,
+                    data: pushed_data,
+                },
+            ) {
+                return None;
+            }
+            s.loops[loop_index].entry = pos;
+            Some(loop_not_taken_ip)
+        }
+        (true, true) => {
+            debug_assert!(loop_fields.greedy, "Should be greedy");
+            // Both arms are viable; backtrack out of the loop.
+            if !push_backtrack_pos(
+                bts,
+                budget,
+                BacktrackInsn::SetPosition {
+                    ip: loop_not_taken_ip,
+                    pos,
+                },
+            ) {
+                return None;
+            }
+            prepare_to_enter_loop_pos(bts, s, budget, pos, loop_fields).then_some(loop_taken_ip)
+        }
+    }
+}
+
+#[cfg_attr(feature = "compact-utf16", inline(never))]
+#[cfg_attr(not(feature = "compact-utf16"), inline(always))]
+fn enter_group_pos<Pos: PositionType>(
+    bts: &mut Vec<BacktrackInsn<Pos>>,
+    s: &mut State<Pos>,
+    budget: &mut MatchBudget,
+    cg_idx: CaptureGroupID,
+    pos: Pos,
+    forward: bool,
+) -> bool {
+    let old = s.groups[cg_idx as usize];
+    if !push_backtrack_pos(
+        bts,
+        budget,
+        BacktrackInsn::SetCaptureGroup {
+            id: cg_idx,
+            data: old,
+        },
+    ) {
+        return false;
+    }
+    let cg = s.groups.mat(cg_idx as usize);
+    if forward {
+        cg.start = Some(pos);
+        debug_assert!(
+            cg.end.is_none(),
+            "Should not have already exited capture group we are entering"
+        )
+    } else {
+        cg.end = Some(pos);
+        debug_assert!(
+            cg.start.is_none(),
+            "Should not have already exited capture group we are entering"
+        )
+    }
+    true
+}
+
 #[derive(Debug)]
 pub(crate) struct MatchAttempter<'a, Input: InputIndexer> {
     re: &'a CompiledRegex,
-    bts: Vec<BacktrackInsn<Input>>,
+    bts: Vec<BacktrackInsn<Input::Position>>,
     s: State<Input::Position>,
     // PATCH (see possessify.rs): end of the maximal run consumed by the
     // pattern's first-atom possessive unbounded loop during the current
@@ -477,35 +751,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         need_loops: usize,
         need_groups: usize,
     ) -> bool {
-        #[cfg(feature = "bounded-backtracking")]
-        {
-            if !self.budget.consume(need_loops.saturating_add(need_groups)) {
-                return false;
-            }
-            if need_loops > 0 && self.s.loops.is_empty() {
-                let Some(v) = self.budget.try_vec_filled(need_loops, LoopData::new(entry)) else {
-                    return false;
-                };
-                self.s.loops = v;
-            }
-            if need_groups > 0 && self.s.groups.is_empty() {
-                let Some(v) = self.budget.try_vec_filled(need_groups, GroupData::new()) else {
-                    return false;
-                };
-                self.s.groups = v;
-            }
-            true
-        }
-        #[cfg(not(feature = "bounded-backtracking"))]
-        {
-            if need_loops > 0 && self.s.loops.is_empty() {
-                self.s.loops = vec![LoopData::new(entry); need_loops];
-            }
-            if need_groups > 0 && self.s.groups.is_empty() {
-                self.s.groups = vec![GroupData::new(); need_groups];
-            }
-            true
-        }
+        ensure_state_cold_pos(&mut self.s, &mut self.budget, entry, need_loops, need_groups)
     }
 
     #[inline]
@@ -514,75 +760,17 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     }
 
     #[inline(always)]
-    fn push_backtrack(&mut self, bt: BacktrackInsn<Input>) -> bool {
+    fn push_backtrack(&mut self, bt: BacktrackInsn<Input::Position>) -> bool {
         Self::push_backtrack_parts(&mut self.bts, &mut self.budget, bt)
     }
 
     #[inline(always)]
     fn push_backtrack_parts(
-        bts: &mut Vec<BacktrackInsn<Input>>,
+        bts: &mut Vec<BacktrackInsn<Input::Position>>,
         budget: &mut MatchBudget,
-        bt: BacktrackInsn<Input>,
+        bt: BacktrackInsn<Input::Position>,
     ) -> bool {
-        #[cfg(not(feature = "bounded-backtracking"))]
-        let _ = budget;
-        #[cfg(feature = "bounded-backtracking")]
-        {
-            let bytes = core::mem::size_of::<BacktrackInsn<Input>>();
-            if bts.len() == bts.capacity() {
-                let old_capacity = bts.capacity();
-                let available_bytes = budget
-                    .max_scratch_bytes
-                    .saturating_sub(budget.reserved_scratch_bytes)
-                    .min(
-                        budget
-                            .max_memory_bytes
-                            .saturating_sub(budget.reserved_memory_bytes),
-                    );
-                let available_entries = available_bytes / bytes.max(1);
-                let grow_by = if old_capacity == 0 {
-                    4.min(available_entries)
-                } else {
-                    old_capacity.min(available_entries)
-                };
-                if grow_by == 0 {
-                    budget.allocation_failed();
-                    return false;
-                }
-                if !budget.can_reserve_scratch(grow_by.saturating_mul(bytes)) {
-                    return false;
-                }
-                // Geometric but hard-capped growth avoids a realloc per push.
-                // `try_reserve_exact` converts allocator failure into the same
-                // fail-closed resource result rather than aborting the process.
-                if bts.try_reserve_exact(grow_by).is_err() {
-                    budget.allocation_failed();
-                    return false;
-                }
-                let capacity_growth = bts.capacity().saturating_sub(old_capacity);
-                let allocated_bytes = capacity_growth.saturating_mul(bytes);
-                if allocated_bytes
-                    > budget
-                        .max_scratch_bytes
-                        .saturating_sub(budget.reserved_scratch_bytes)
-                        .min(
-                            budget
-                                .max_memory_bytes
-                                .saturating_sub(budget.reserved_memory_bytes),
-                        )
-                {
-                    // The allocator granted more than `reserve_exact` asked
-                    // for. We cannot make that allocation disappear without a
-                    // second allocation, so fail closed and never expose a
-                    // match. Standard allocators take the exact path here.
-                    budget.allocation_failed();
-                    return false;
-                }
-                budget.reserve_scratch(allocated_bytes);
-            }
-        }
-        bts.push(bt);
-        true
+        push_backtrack_pos(bts, budget, bt)
     }
 
     #[inline(always)]
@@ -604,87 +792,14 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         self.bts.truncate(len);
     }
 
-    fn prepare_to_enter_loop(&mut self, pos: Input::Position, loop_fields: &LoopFields) -> bool {
-        let index = loop_fields.loop_id as usize;
-        let old = self.s.loops[index];
-        if !self.push_backtrack(BacktrackInsn::SetLoopData {
-            id: loop_fields.loop_id,
-            data: old,
-        }) {
-            return false;
-        }
-        let loop_data = &mut self.s.loops[index];
-        loop_data.iters += 1;
-        loop_data.entry = pos;
-        true
-    }
-
+    #[inline(always)]
     fn run_loop(
         &mut self,
         loop_fields: &'a LoopFields,
         pos: Input::Position,
         ip: IP,
     ) -> Option<IP> {
-        let loop_index = loop_fields.loop_id as usize;
-        let loop_data = self.s.loops[loop_index];
-        let iteration = loop_data.iters;
-
-        let do_taken = iteration < loop_fields.max_iters;
-        let do_not_taken = iteration >= loop_fields.min_iters;
-
-        let loop_taken_ip = ip + 1;
-        let loop_not_taken_ip = loop_fields.exit as IP;
-
-        // If we have looped more than the minimum number of iterations, reject empty
-        // matches. ES6 21.2.2.5.1 Note 4: "once the minimum number of
-        // repetitions has been satisfied, any more expansions of Atom that match the
-        // empty character sequence are not considered for further repetitions."
-        if loop_data.entry == pos && iteration > loop_fields.min_iters {
-            return None;
-        }
-
-        match (do_taken, do_not_taken) {
-            (false, false) => {
-                // No arms viable.
-                None
-            }
-            (false, true) => {
-                // Only skipping is viable.
-                Some(loop_not_taken_ip)
-            }
-            (true, false) => {
-                // Only entering is viable.
-                self.prepare_to_enter_loop(pos, loop_fields)
-                    .then_some(loop_taken_ip)
-            }
-            (true, true) if !loop_fields.greedy => {
-                // Both arms are viable; backtrack into the loop.
-                let orig_pos = loop_data.entry;
-                let mut pushed_data = loop_data;
-                pushed_data.entry = pos;
-                if !self.push_backtrack(BacktrackInsn::EnterNonGreedyLoop {
-                    ip,
-                    orig_pos,
-                    data: pushed_data,
-                }) {
-                    return None;
-                }
-                self.s.loops[loop_index].entry = pos;
-                Some(loop_not_taken_ip)
-            }
-            (true, true) => {
-                debug_assert!(loop_fields.greedy, "Should be greedy");
-                // Both arms are viable; backtrack out of the loop.
-                if !self.push_backtrack(BacktrackInsn::SetPosition {
-                    ip: loop_not_taken_ip,
-                    pos,
-                }) {
-                    return None;
-                }
-                self.prepare_to_enter_loop(pos, loop_fields)
-                    .then_some(loop_taken_ip)
-            }
-        }
+        run_loop_pos(&mut self.bts, &mut self.s, &mut self.budget, loop_fields, pos, ip)
     }
 
     // Single-character matchers cannot re-enter the budget or allocate a
@@ -1132,7 +1247,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
             core::mem::swap(&mut self.bts, &mut saved_bts);
             let inner_bytes = saved_bts
                 .capacity()
-                .saturating_mul(core::mem::size_of::<BacktrackInsn<Input>>());
+                .saturating_mul(core::mem::size_of::<BacktrackInsn<Input::Position>>());
             drop(saved_bts);
             self.budget.release_scratch_capacity(inner_bytes);
 
@@ -1352,28 +1467,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         cg_idx: CaptureGroupID,
         pos: Input::Position,
     ) -> bool {
-        let old = self.s.groups[cg_idx as usize];
-        if !self.push_backtrack(BacktrackInsn::SetCaptureGroup {
-            id: cg_idx,
-            data: old,
-        }) {
-            return false;
-        }
-        let cg = self.s.groups.mat(cg_idx as usize);
-        if Dir::FORWARD {
-            cg.start = Some(pos);
-            debug_assert!(
-                cg.end.is_none(),
-                "Should not have already exited capture group we are entering"
-            )
-        } else {
-            cg.end = Some(pos);
-            debug_assert!(
-                cg.start.is_none(),
-                "Should not have already exited capture group we are entering"
-            )
-        }
-        true
+        enter_group_pos(&mut self.bts, &mut self.s, &mut self.budget, cg_idx, pos, Dir::FORWARD)
     }
 
     /// Leave capture group `cg_idx` at `pos` (the other end from `enter_group`).
@@ -1433,31 +1527,56 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     ) -> BackStep {
         let dir = Backward;
         let matched = match insn {
+            #[cfg(feature = "compact-utf16")]
+            Insn::Char(_)
+            | Insn::CharICase(_)
+            | Insn::CharSet(_)
+            | Insn::ByteSet2(_)
+            | Insn::ByteSet3(_)
+            | Insn::ByteSet4(_)
+            | Insn::ByteSeq(_)
+            | Insn::AsciiBracket(_)
+            | Insn::Bracket(_)
+            | Insn::MatchAny
+            | Insn::MatchAnyExceptLineTerminator => {
+                scm::Dyn { re: self.re, insn }.matches(input, dir, pos)
+            }
+            #[cfg(not(feature = "compact-utf16"))]
             &Insn::Char(c) => {
                 match <<Input as InputIndexer>::Element as ElementType>::try_from(c) {
                     Some(c) => scm::Char { c }.matches(input, dir, pos),
                     None => false,
                 }
             }
+            #[cfg(not(feature = "compact-utf16"))]
             &Insn::CharICase(c) => {
                 match <<Input as InputIndexer>::Element as ElementType>::try_from(c) {
                     Some(c) => scm::CharICase { c }.matches(input, dir, pos),
                     None => false,
                 }
             }
+            #[cfg(not(feature = "compact-utf16"))]
             Insn::CharSet(chars) => scm::CharSet { chars }.matches(input, dir, pos),
+            #[cfg(not(feature = "compact-utf16"))]
             &Insn::ByteSet2(bytes) => scm::MatchByteArraySet(bytes).matches(input, dir, pos),
+            #[cfg(not(feature = "compact-utf16"))]
             &Insn::ByteSet3(bytes) => scm::MatchByteArraySet(bytes).matches(input, dir, pos),
+            #[cfg(not(feature = "compact-utf16"))]
             &Insn::ByteSet4(bytes) => scm::MatchByteArraySet(bytes).matches(input, dir, pos),
+            #[cfg(not(feature = "compact-utf16"))]
             Insn::ByteSeq(seq) => input.match_bytes(dir, pos, seq.bytes()),
+            #[cfg(not(feature = "compact-utf16"))]
             Insn::AsciiBracket(bitmap) => {
                 scm::MatchByteSet { bytes: bitmap }.matches(input, dir, pos)
             }
+            #[cfg(not(feature = "compact-utf16"))]
             &Insn::Bracket(idx) => scm::Bracket {
                 bc: &self.re.brackets[idx],
             }
             .matches(input, dir, pos),
+            #[cfg(not(feature = "compact-utf16"))]
             Insn::MatchAny => scm::MatchAny::new().matches(input, dir, pos),
+            #[cfg(not(feature = "compact-utf16"))]
             Insn::MatchAnyExceptLineTerminator => {
                 scm::MatchAnyExceptLineTerminator::new().matches(input, dir, pos)
             }

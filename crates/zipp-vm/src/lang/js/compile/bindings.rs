@@ -397,8 +397,7 @@ impl<'a> FnCompiler<'a> {
     pub(crate) fn tagged_tail_callable(&mut self, tag: &Expr) -> bool {
         match tag {
             Expr::Ident(id) => {
-                self.with_objs_for(id).is_empty()
-                    && !self.inherited_with_shadows.contains_key(&**id)
+                self.with_objs_for(id).is_empty() && self.inherited_with_chain(id).is_none()
             }
             Expr::Call(inner) => !inner.optional,
             _ => false,

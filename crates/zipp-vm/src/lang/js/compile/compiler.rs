@@ -206,7 +206,7 @@ impl Compiler {
             module_ns_reexports: Vec::new(),
             module_imports: Vec::new(),
             with_name_counter: 0,
-            pending_with_shadows: rustc_hash::FxHashMap::default(),
+            pending_with_shadows: Vec::new(),
             obj_method_super: false,
             lazy_mode: super::lazy::lazy_mode(),
             lazy_jobs: std::collections::VecDeque::new(),

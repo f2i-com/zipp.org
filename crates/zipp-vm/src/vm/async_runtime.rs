@@ -1527,9 +1527,7 @@ impl<'p> Vm<'p> {
         }
         static PLAN: std::sync::OnceLock<crate::bytecode::StaticKeyPlan> =
             std::sync::OnceLock::new();
-        let plan = PLAN.get_or_init(|| {
-            crate::bytecode::StaticKeyPlan::new(vec!["value".into(), "done".into()])
-        });
+        let plan = crate::bytecode::StaticKeyPlan::get_or_init_keys(&PLAN, &["value", "done"]);
         let shape = match self.iter_result_shape {
             Some(shape) => shape,
             None => {

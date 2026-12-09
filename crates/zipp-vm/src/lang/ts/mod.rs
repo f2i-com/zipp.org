@@ -34,7 +34,7 @@
 use crate::parse::ast::{Expr, Goal, Name, Program};
 use crate::parse::parser::{PResult, ParseOptions, Parser};
 use crate::parse::token::{Keyword, Punct, TokenKind};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::path::Path;
 
 mod class;
@@ -157,14 +157,15 @@ pub(crate) struct TsState {
     /// class whose constructor it is to declare as fields.
     pub(crate) ctor_props: Vec<Name>,
     /// The module's import bindings, by their interned name's address, and
-    /// whether a value reference to each has been read.
-    pub(crate) imports: FxHashMap<usize, bool>,
+    /// which of them have had a value reference read. Shares `FxHashSet<usize>`.
+    pub(crate) imports: FxHashSet<usize>,
+    pub(crate) used_imports: FxHashSet<usize>,
     /// An import came after a statement that may have referred to it, so
     /// references are counted from the finished tree instead.
     pub(crate) late_import: bool,
     /// Constant members of the enums read so far, for the initializers of
     /// later members and enums (`B = A << 1`, `X = Other.Y`).
-    pub(crate) enums: FxHashMap<Name, Vec<(Name, lower::Const)>>,
+    pub(crate) enums: Vec<(Name, Vec<(Name, lower::Const)>)>,
     /// The `const enum`s among them, whose constant members are inlined
     /// where they are read (`Kind.A` is `0`), as tsc inlines them.
     pub(crate) const_enums: FxHashSet<Name>,
@@ -196,11 +197,33 @@ pub(crate) struct TsState {
     /// Temporaries named so far (computed member names).
     pub(crate) legacy_temps: u32,
     /// The type aliases read so far, by the source range of their type.
-    pub(crate) type_aliases: FxHashMap<Name, (u32, u32)>,
+    pub(crate) type_aliases: Vec<(Name, u32, u32)>,
     /// Each import binding's module and the name it imports.
-    pub(crate) import_from: FxHashMap<Name, (crate::parse::token::StrVal, String)>,
+    pub(crate) import_from: Vec<(Name, crate::parse::token::StrVal, String)>,
     /// The namespace imports metadata reads imported types through.
     pub(crate) meta_ns: Vec<(crate::parse::token::StrVal, Name)>,
+}
+
+impl TsState {
+    pub(crate) fn track_import(&mut self, key: usize) {
+        self.imports.insert(key);
+        self.used_imports.remove(&key);
+    }
+
+    pub(crate) fn enum_members(&self, name: &str) -> Option<&[(Name, lower::Const)]> {
+        self.enums
+            .iter()
+            .find(|(n, _)| &**n == name)
+            .map(|(_, m)| m.as_slice())
+    }
+
+    pub(crate) fn extend_enum(&mut self, name: &Name, consts: Vec<(Name, lower::Const)>) {
+        if let Some((_, existing)) = self.enums.iter_mut().find(|(n, _)| n == name) {
+            existing.extend(consts);
+        } else {
+            self.enums.push((name.clone(), consts));
+        }
+    }
 }
 
 /// The address an interned identifier is known by: the lexer gives every
@@ -219,8 +242,11 @@ impl<'s> Parser<'s> {
             return;
         }
         let key = name_key(name);
-        if self.ts_state.imports.get(&key) == Some(&false) && !self.scopes.shadowed(name) {
-            self.ts_state.imports.insert(key, true);
+        if self.ts_state.imports.contains(&key)
+            && !self.ts_state.used_imports.contains(&key)
+            && !self.scopes.shadowed(name)
+        {
+            self.ts_state.used_imports.insert(key);
         }
     }
 

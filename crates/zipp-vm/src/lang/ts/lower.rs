@@ -7,7 +7,6 @@
 
 use crate::parse::ast::*;
 use crate::parse::token::{Span, StrVal};
-use rustc_hash::FxHashMap;
 
 /// An enum member's value when it is a compile-time constant.
 #[derive(Debug, Clone)]
@@ -224,7 +223,7 @@ pub(crate) struct EnumMember {
 pub(crate) fn enum_body(
     e: &Name,
     members: Vec<EnumMember>,
-    known: &FxHashMap<Name, Vec<(Name, Const)>>,
+    known: &[(Name, Vec<(Name, Const)>)],
 ) -> (Vec<Stmt>, Vec<(Name, Const)>) {
     let names: Vec<Name> = members.iter().map(|m| m.name.clone()).collect();
     let mut consts: Vec<(Name, Const)> = Vec::new();
@@ -288,7 +287,7 @@ fn fold(
     x: &Expr,
     e: &Name,
     consts: &[(Name, Const)],
-    known: &FxHashMap<Name, Vec<(Name, Const)>>,
+    known: &[(Name, Vec<(Name, Const)>)],
 ) -> Option<Const> {
     let num = |x: &Expr| match fold(x, e, consts, known)? {
         Const::Num(n) => Some(n),
@@ -326,7 +325,8 @@ fn fold(
             if obj == e {
                 lookup(consts, &prop)?
             } else {
-                lookup(known.get(obj)?, &prop)?
+                let members = known.iter().find(|(n, _)| n == obj).map(|(_, m)| m.as_slice())?;
+                lookup(members, &prop)?
             }
         }
         Expr::Unary { op, arg } => {

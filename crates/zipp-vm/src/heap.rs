@@ -3296,7 +3296,7 @@ const READY_BATCH_MAX: usize = 256;
 #[cfg(not(feature = "safe-sandbox"))]
 fn empty_key_plan() -> &'static StaticKeyPlan {
     static EMPTY: std::sync::OnceLock<StaticKeyPlan> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(|| StaticKeyPlan::new(Vec::new()))
+    StaticKeyPlan::get_or_init_keys(&EMPTY, &[])
 }
 
 /// [`ReadyLayout`], from a map in the form a ready object has.
@@ -14383,13 +14383,7 @@ pub struct Heap {
 /// (`ObjMap::arguments_side_table`), shared by all of them.
 fn arguments_side_plan() -> &'static StaticKeyPlan {
     static PLAN: std::sync::OnceLock<StaticKeyPlan> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        StaticKeyPlan::new(vec![
-            "length".to_string(),
-            "@@iterator".to_string(),
-            "callee".to_string(),
-        ])
-    })
+    StaticKeyPlan::get_or_init_keys(&PLAN, &["length", "@@iterator", "callee"])
 }
 
 /// Stage-3 generation states (low two bits of a `Heap::gen` byte).

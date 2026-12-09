@@ -55,6 +55,7 @@ pub(crate) enum RunLazy {
 
 /// `ZIPP_LAZY`, latched for the process: 1-3 the compile modes, 4-5 the
 /// [`RunLazy`] ones (4, `run`, unless it says otherwise), 6 none.
+#[inline(always)]
 fn lazy_setting() -> u8 {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
@@ -83,6 +84,7 @@ fn lazy_setting() -> u8 {
 
 /// The mode every compile runs in (`run` and `run-all` leave it off: they
 /// apply to the main program alone, through [`compile_main_program_lazy`]).
+#[inline(always)]
 pub(crate) fn lazy_mode() -> LazyMode {
     match lazy_setting() {
         1 => LazyMode::Seeded,
@@ -579,6 +581,7 @@ fn is_arguments_read(node: Node<'_>) -> bool {
     matches!(node, Node::Expr(ast::Expr::Ident(name)) if &**name == "arguments")
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 thread_local! {
     /// Verify mode's census of what kept bodies eager: per reason, the
     /// bodies and their source bytes (a body inside another counts in both).
@@ -588,6 +591,11 @@ thread_local! {
 
 /// Count a body `why` kept eager, `bytes` of source long (verify mode only).
 fn note_eager(why: Option<&'static str>, bytes: u32) {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let _ = (why, bytes);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if let Some(why) = why {
         if lazy_setting() == 3 {
             EAGER_WHY.with(|m| {
@@ -602,10 +610,17 @@ fn note_eager(why: Option<&'static str>, bytes: u32) {
 
 /// Verify mode's census so far, most source bytes first, and cleared.
 pub(super) fn take_eager_census() -> Vec<(&'static str, u64, u64)> {
-    let mut v: Vec<(&'static str, u64, u64)> =
-        EAGER_WHY.with(|m| m.borrow_mut().drain().map(|(k, (n, b))| (k, n, b)).collect());
-    crate::cold_sort::sort_by(&mut v, |a, b| b.2.cmp(&a.2));
-    v
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        Vec::new()
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let mut v: Vec<(&'static str, u64, u64)> =
+            EAGER_WHY.with(|m| m.borrow_mut().drain().map(|(k, (n, b))| (k, n, b)).collect());
+        crate::cold_sort::sort_by(&mut v, |a, b| b.2.cmp(&a.2));
+        v
+    }
 }
 
 /// A function or arrow node of the program being compiled.

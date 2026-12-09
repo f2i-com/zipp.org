@@ -351,10 +351,11 @@ pub(crate) struct Scope {
     pub kind: ScopeKind,
     lex: Vec<(Name, BindKind, u32)>,
     var: Vec<(Name, u32)>,
-    /// `lex`'s names once it holds `NAME_INDEX_MIN` of them, each with
-    /// whether every entry of it is a plain FunctionDeclaration (the Annex B
-    /// duplicate carve-out, `declare_lexical`).
-    lex_index: Option<rustc_hash::FxHashMap<Name, bool>>,
+    /// `lex`'s names once it holds `NAME_INDEX_MIN` of them: `(all, non_fn)`,
+    /// where `non_fn` tracks names with any non-FunctionDeclaration entry (the
+    /// Annex B duplicate carve-out, `declare_lexical`). Shares `FxHashSet<Name>`
+    /// with `var_index`.
+    lex_index: Option<(rustc_hash::FxHashSet<Name>, rustc_hash::FxHashSet<Name>)>,
     /// `var`'s names once it holds `NAME_INDEX_MIN` of them.
     var_index: Option<rustc_hash::FxHashSet<Name>>,
     /// `var` stops here: Script, Module, Function, ClassStaticBlock.
@@ -376,9 +377,13 @@ impl Scope {
     /// or, with `annexb_dup_ok`, one that is not a plain FunctionDeclaration.
     fn lex_conflict(&self, name: &str, annexb_dup_ok: bool) -> bool {
         match &self.lex_index {
-            Some(index) => index
-                .get(name)
-                .is_some_and(|all_functions| !(annexb_dup_ok && *all_functions)),
+            Some((all, non_fn)) => {
+                if annexb_dup_ok {
+                    non_fn.contains(name)
+                } else {
+                    all.contains(name)
+                }
+            }
             None => self
                 .lex
                 .iter()
@@ -392,12 +397,15 @@ impl Scope {
             return false;
         }
         self.lex.retain(|(n, k, _)| !(&**n == name && *k == BindKind::Import));
-        if let Some(index) = self.lex_index.as_mut() {
-            index.remove(name);
+        if let Some((all, non_fn)) = self.lex_index.as_mut() {
+            all.remove(name);
+            non_fn.remove(name);
             for (n, k, _) in &self.lex {
                 if &**n == name {
-                    let all_functions = index.entry(n.clone()).or_insert(true);
-                    *all_functions &= *k == BindKind::Function;
+                    all.insert(n.clone());
+                    if *k != BindKind::Function {
+                        non_fn.insert(n.clone());
+                    }
                 }
             }
         }
@@ -406,7 +414,7 @@ impl Scope {
 
     fn has_lex(&self, name: &str) -> bool {
         match &self.lex_index {
-            Some(index) => index.contains_key(name),
+            Some((all, _)) => all.contains(name),
             None => self.lex.iter().any(|(n, _, _)| &**n == name),
         }
     }
@@ -420,20 +428,23 @@ impl Scope {
 
     fn push_lex(&mut self, name: &str, kind: BindKind, pos: u32) {
         let owned: Name = name.into();
-        if self.lex_index.is_some() {
-            if let Some(index) = self.lex_index.as_mut() {
-                let all_functions = index.entry(owned.clone()).or_insert(true);
-                *all_functions &= kind == BindKind::Function;
+        if let Some((all, non_fn)) = self.lex_index.as_mut() {
+            all.insert(owned.clone());
+            if kind != BindKind::Function {
+                non_fn.insert(owned.clone());
             }
         }
         self.lex.push((owned, kind, pos));
         if self.lex_index.is_none() && self.lex.len() >= NAME_INDEX_MIN {
-            let mut index = rustc_hash::FxHashMap::default();
+            let mut all = rustc_hash::FxHashSet::default();
+            let mut non_fn = rustc_hash::FxHashSet::default();
             for (n, k, _) in &self.lex {
-                let all_functions = index.entry(n.clone()).or_insert(true);
-                *all_functions &= *k == BindKind::Function;
+                all.insert(n.clone());
+                if *k != BindKind::Function {
+                    non_fn.insert(n.clone());
+                }
             }
-            self.lex_index = Some(index);
+            self.lex_index = Some((all, non_fn));
         }
     }
 

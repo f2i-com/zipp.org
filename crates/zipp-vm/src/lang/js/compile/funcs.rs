@@ -2275,18 +2275,18 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn stash_child_free_names(&mut self, free_names: HashSet<String>) {
-        let mut map = rustc_hash::FxHashMap::default();
+        let mut map = Vec::new();
         for name in free_names {
             let mut chain = self.with_names_for(&name);
             if !self.scopes.iter().any(|s| s.binds(&name))
                 && self.self_name.as_ref().map_or(true, |(n, _)| *n != name)
             {
-                if let Some(inh) = self.inherited_with_shadows.get(&name) {
+                if let Some(inh) = self.inherited_with_chain(&name) {
                     chain.extend(inh.iter().cloned());
                 }
             }
             if !chain.is_empty() {
-                map.insert(name, chain);
+                map.push((name, chain));
             }
         }
         self.cx.pending_with_shadows = map;

@@ -780,7 +780,7 @@ impl<'a> FnCompiler<'a> {
         }
         let bound_here = self.scopes.iter().any(|s| s.binds("Math"))
             || self.self_name.as_ref().is_some_and(|(n, _)| n == "Math");
-        if !bound_here && self.inherited_with_shadows.contains_key("Math") {
+        if !bound_here && self.inherited_with_chain("Math").is_some() {
             return None;
         }
         // The slot must also sit below the provisional class-register range:
@@ -806,7 +806,7 @@ impl<'a> FnCompiler<'a> {
         }
         let bound_here = self.scopes.iter().any(|s| s.binds(name))
             || self.self_name.as_ref().is_some_and(|(n, _)| n == name);
-        if !bound_here && self.inherited_with_shadows.contains_key(name) {
+        if !bound_here && self.inherited_with_chain(name).is_some() {
             return false;
         }
         let Binding::Local(reg) = self.resolve(name) else {
@@ -2275,7 +2275,7 @@ impl<'a> FnCompiler<'a> {
         }
         let bound_here = self.scopes.iter().any(|s| s.binds(name))
             || self.self_name.as_ref().is_some_and(|(n, _)| n == name);
-        if !bound_here && self.inherited_with_shadows.contains_key(name) {
+        if !bound_here && self.inherited_with_chain(name).is_some() {
             return false;
         }
         match self.resolve(name) {

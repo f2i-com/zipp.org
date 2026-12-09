@@ -209,7 +209,7 @@ fn str_switches(f: &FuncProto, fused: &[Instr]) -> Box<[StrSwitch]> {
             continue;
         };
         let mut cases = Vec::with_capacity(n as usize);
-        let mut index: Option<rustc_hash::FxHashMap<Box<[u8]>, u16>> = Some(Default::default());
+        let mut index: Option<rustc_hash::FxHashMap<Box<[u8]>, u32>> = Some(Default::default());
         for k in 0..n as usize {
             let at = ip + 3 * k;
             let (Some(&Instr::LoadConst { idx, .. }), Some(&Instr::JumpIfTrue { target, .. })) =
@@ -221,7 +221,7 @@ fn str_switches(f: &FuncProto, fused: &[Instr]) -> Box<[StrSwitch]> {
             cases.push((idx, target));
             match (literal(idx), index.as_mut()) {
                 (Some(text), Some(map)) => {
-                    map.entry(text.as_bytes().into()).or_insert(k as u16);
+                    map.entry(text.as_bytes().into()).or_insert(k as u32);
                 }
                 _ => index = None,
             }
@@ -274,7 +274,7 @@ fn int_switches(code: &[Instr], fused: &[Instr]) -> Box<[IntSwitch]> {
             }
         } else {
             for (k, &(val, _)) in cases.iter().enumerate() {
-                sparse.entry(val).or_insert(k as u16);
+                sparse.entry(val as u32).or_insert(k as u32);
             }
         }
         out.push(IntSwitch {

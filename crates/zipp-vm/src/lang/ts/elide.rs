@@ -72,9 +72,10 @@ impl<'s> Parser<'s> {
         if self.ts_state.imports.is_empty() {
             return;
         }
-        let mut used = std::mem::take(&mut self.ts_state.imports);
+        let all = std::mem::take(&mut self.ts_state.imports);
+        let mut used = std::mem::take(&mut self.ts_state.used_imports);
         if self.ts_state.late_import {
-            count_references(body, &mut used);
+            count_references(body, &all, &mut used);
         }
         for s in body.iter_mut() {
             let Stmt::Import(d) = s else { continue };
@@ -86,7 +87,8 @@ impl<'s> Parser<'s> {
                     ImportSpecifier::Default(n) | ImportSpecifier::Namespace(n) => n,
                     ImportSpecifier::Named { local, .. } => local,
                 };
-                used.get(&name_key(local)).copied().unwrap_or(true)
+                let key = name_key(local);
+                !all.contains(&key) || used.contains(&key)
             });
             if d.specifiers.is_empty() {
                 *s = Stmt::Empty;
@@ -95,11 +97,16 @@ impl<'s> Parser<'s> {
     }
 }
 
-/// Mark each import binding of `used` the tree refers to.
-fn count_references(body: &[Stmt], used: &mut rustc_hash::FxHashMap<usize, bool>) {
+/// Mark each import binding of `all` the tree refers to in `used`.
+fn count_references(
+    body: &[Stmt],
+    all: &rustc_hash::FxHashSet<usize>,
+    used: &mut rustc_hash::FxHashSet<usize>,
+) {
     let mut mark = |n: &Name| {
-        if let Some(u) = used.get_mut(&name_key(n)) {
-            *u = true;
+        let key = name_key(n);
+        if all.contains(&key) {
+            used.insert(key);
         }
     };
     for s in body {

@@ -10,9 +10,9 @@ fn fn_intrinsic_key_plan(key: &str) -> &'static crate::bytecode::StaticKeyPlan {
     static NAME_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
     static LEN_PLAN: OnceLock<crate::bytecode::StaticKeyPlan> = OnceLock::new();
     if key == "name" {
-        NAME_PLAN.get_or_init(|| crate::bytecode::StaticKeyPlan::new(vec!["name".into()]))
+        crate::bytecode::StaticKeyPlan::get_or_init_keys(&NAME_PLAN, &["name"])
     } else {
-        LEN_PLAN.get_or_init(|| crate::bytecode::StaticKeyPlan::new(vec!["length".into()]))
+        crate::bytecode::StaticKeyPlan::get_or_init_keys(&LEN_PLAN, &["length"])
     }
 }
 

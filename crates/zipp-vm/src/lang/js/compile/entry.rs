@@ -503,7 +503,7 @@ pub fn compile_eval(
             for n in eval_var_and_fn_names(prog) {
                 names.insert(n);
             }
-            let mut map = rustc_hash::FxHashMap::default();
+            let mut map = Vec::new();
             for name in names {
                 if name.starts_with(" with-object-") {
                     continue;
@@ -515,7 +515,7 @@ pub fn compile_eval(
                     .map(|(_, n)| n.clone())
                     .collect();
                 if !chain.is_empty() {
-                    map.insert(name, chain);
+                    map.push((name, chain));
                 }
             }
             c.pending_with_shadows = map;

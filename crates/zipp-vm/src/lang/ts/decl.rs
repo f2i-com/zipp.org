@@ -148,7 +148,7 @@ impl<'s> Parser<'s> {
         self.ts_type()?;
         if self.ts_state.decorator_metadata {
             let end = self.prev_end();
-            self.ts_state.type_aliases.insert(name, (start, end));
+            self.ts_state.type_aliases.push((name, start, end));
         }
         self.semicolon()
     }
@@ -320,7 +320,7 @@ impl<'s> Parser<'s> {
         self.expect(Punct::RBrace, false)?;
         let span = Span::new(start, self.prev_end());
         let (body, consts) = lower::enum_body(&name, members, &self.ts_state.enums);
-        self.ts_state.enums.entry(name.clone()).or_default().extend(consts);
+        self.ts_state.extend_enum(&name, consts);
         let mut out = Vec::with_capacity(2);
         out.extend(self.ts_merge_decl(&name, pos)?);
         out.push(lower::iife(&name, body, lower::merge_arg(&name, exported_in), span));
@@ -596,7 +596,7 @@ impl<'s> Parser<'s> {
             if self.goal == Goal::Module {
                 self.declare(&local, BindKind::Import, lpos)?;
                 if !exported {
-                    self.ts_state.imports.insert(super::name_key(&local), false);
+                    self.ts_state.track_import(super::name_key(&local));
                 }
                 return Ok(Stmt::Import(Box::new(ImportDecl {
                     specifiers: vec![ImportSpecifier::Namespace(local)],
@@ -731,7 +731,7 @@ impl<'s> Parser<'s> {
                 };
                 self.ts_state
                     .import_from
-                    .insert(local.clone(), (source.clone(), imported));
+                    .push((local.clone(), source.clone(), imported));
             }
         }
         // tsc's `resolveJsonModule`: `import data from "./data.json"` is the
@@ -767,7 +767,7 @@ impl<'s> Parser<'s> {
     /// Bind an import's local name, which elision watches for value uses.
     fn ts_import_binding(&mut self, local: Name, pos: u32) -> PResult<()> {
         self.declare(&local, BindKind::Import, pos)?;
-        self.ts_state.imports.insert(super::name_key(&local), false);
+        self.ts_state.track_import(super::name_key(&local));
         Ok(())
     }
 

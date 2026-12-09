@@ -3454,7 +3454,7 @@ pub struct IntSwitch {
     pub cases: Box<[(i32, u32)]>,
     pub min: i32,
     pub dense: Box<[u16]>,
-    pub sparse: rustc_hash::FxHashMap<i32, u16>,
+    pub sparse: rustc_hash::FxHashMap<u32, u32>,
 }
 
 impl IntSwitch {
@@ -3465,7 +3465,7 @@ impl IntSwitch {
             let k = *self.dense.get((val as i64 - self.min as i64) as usize)?;
             return (k != u16::MAX).then_some(k as usize);
         }
-        self.sparse.get(&val).map(|&k| k as usize)
+        self.sparse.get(&(val as u32)).map(|&k| k as usize)
     }
 }
 
@@ -3477,7 +3477,7 @@ pub struct StrSwitch {
     pub ip: u32,
     pub after: u32,
     pub cases: Box<[(u32, u32)]>,
-    pub index: Option<rustc_hash::FxHashMap<Box<[u8]>, u16>>,
+    pub index: Option<rustc_hash::FxHashMap<Box<[u8]>, u32>>,
 }
 
 impl StrSwitch {
@@ -3556,6 +3556,13 @@ impl StaticKeyPlan {
             has_element_key,
             has_sym_key,
         }))
+    }
+
+    /// Initialize a `OnceLock<StaticKeyPlan>` from static key names via a single
+    /// non-generic closure so each call site does not monomorphize `OnceLock::initialize`.
+    #[inline]
+    pub fn get_or_init_keys<'a>(cell: &'a std::sync::OnceLock<Self>, keys: &[&str]) -> &'a Self {
+        cell.get_or_init(|| Self::new(keys.iter().map(|&s| s.to_owned()).collect()))
     }
 
     /// Precomputed "any key names an array element" bit — see the field doc.
