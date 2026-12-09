@@ -1609,6 +1609,15 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_SKIP_ARR_POOL_SORT=1` restores address-sorting `arr_pool` on
+    /// major GCs (`arr_pool` run-sort hit rate is 0% on app workloads and full
+    /// `driftsort` costs ~0.5% CPU; same-binary A/B, Step 47B).
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn skip_arr_pool_sort_enabled() = "ZIPP_NO_SKIP_ARR_POOL_SORT"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_ARR_POOL_DEMAND_BORROW=1`: skip miss-demand accounting and
     /// next-size-class borrowing on empty `arr_pool` pops in `take_arr_buf`
     /// (same-binary A/B).
@@ -3423,6 +3432,14 @@ env_off_switch! {
     /// (same-binary A/B).
     #[cfg(not(feature = "safe-sandbox"))]
     fn sweep_prefetch_tune_enabled() = "ZIPP_NO_SWEEP_PREFETCH_TUNE"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_SWEEP_EARLY_PF_UNCHECKED=1`: revert `sweep_young_classes` to
+    /// delayed `slot_ahead=12/map_ahead=6` prefetching and skip dead-string
+    /// `GEN_STR_PINNED` mirror prefetches (same-binary A/B, Step 47A).
+    #[cfg(not(feature = "safe-sandbox"))]
+    fn sweep_early_pf_unchecked_enabled() = "ZIPP_NO_SWEEP_EARLY_PF_UNCHECKED"
 }
 
 env_off_switch! {
@@ -19759,14 +19776,31 @@ impl Heap {
         let mut swept_any_array = false;
         self.free.reserve(log.len());
         let n_objs = self.len();
-        assert!(marks.len() >= n_objs && self.objs.len() >= n_objs && self.gen.len() >= n_objs);
+        assert!(
+            marks.len() >= n_objs
+                && self.objs.len() >= n_objs
+                && self.gen.len() >= n_objs
+                && self.versions.len() >= n_objs
+                && self.cell_vals_mirror.len() >= n_objs
+        );
+        #[cfg(feature = "jit")]
+        assert!(
+            self.hot_mirror.len() >= n_objs
+                && self.this_mirror.len() >= n_objs
+                && self.upvals_mirror.len() >= n_objs
+        );
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        assert!(self.arr_mirror.len() >= n_objs);
         // The log is in allocation order, which recycled slots scatter, so
         // each dead entry's slot is a cold line, and an ordinary object's map
         // behind its Box a second one (the two hottest lines of `free_slot`).
-        // Ask for the slot, version, gen, and hot_mirror eight entries ahead and,
-        // once it has had time to arrive, a dead object's map four ahead.
+        // Since young mortality is 85-95% on typical workloads, prefetching
+        // versions/gen/hot_mirror early at `slot_ahead = 20` avoids DRAM stalls
+        // compared to waiting until `map_ahead = 6` (Step 47A).
         #[cfg(not(feature = "safe-sandbox"))]
-        let tune_pf = sweep_prefetch_tune_enabled();
+        let early_pf = sweep_early_pf_unchecked_enabled();
+        #[cfg(not(feature = "safe-sandbox"))]
+        let tune_pf = !early_pf && sweep_prefetch_tune_enabled();
         #[cfg(feature = "safe-sandbox")]
         let tune_pf = false;
         let slot_ahead: usize = if tune_pf { 12 } else { 20 };
@@ -19834,6 +19868,21 @@ impl Heap {
                         }
                         HeapObj::Cell => {
                             prefetch_line(self.cell_vals_mirror.as_ptr().wrapping_add(near));
+                        }
+                        #[cfg(feature = "jit")]
+                        HeapObj::Str(_) => {
+                            if tune_pf {
+                                prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
+                            }
+                            #[cfg(not(feature = "safe-sandbox"))]
+                            if early_pf && nursery {
+                                // SAFETY: `near < n_objs <= self.gen.len()`, prefetched at `slot_ahead`.
+                                let ng = unsafe { *self.gen.get_unchecked(near) };
+                                if (ng & GEN_STR_PINNED) != 0 {
+                                    prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(near));
+                                    prefetch_line(self.this_mirror.as_ptr().wrapping_add(near));
+                                }
+                            }
                         }
                         #[cfg(feature = "jit")]
                         HeapObj::Func(_) => {
@@ -20605,6 +20654,9 @@ impl Heap {
     /// Single-dispatch dead-young-slot reclamation used by `sweep_young_classes`.
     /// Returns `2` if recycled in-place into a `ready` buffer, `1` if a freed
     /// `HeapObj::Class`, or `0` otherwise.
+    ///
+    /// Caller contract: `sweep_young_classes` has asserted `idx < n_objs` across
+    /// all slot/mirror tables and reserved `self.free` and every active `ready*.buf`.
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -20624,8 +20676,19 @@ impl Heap {
         ready_arr_want: &mut usize,
         #[cfg(all(feature = "jit", target_arch = "x86_64"))] swept_any_array: &mut bool,
     ) -> u8 {
+        #[inline(always)]
+        unsafe fn push_reserved<T>(v: &mut Vec<T>, item: T) {
+            debug_assert!(v.len() < v.capacity());
+            let len = v.len();
+            unsafe {
+                v.as_mut_ptr().add(len).write(item);
+                v.set_len(len + 1);
+            }
+        }
         let i = idx as usize;
-        match &mut self.objs[i] {
+        debug_assert!(i < self.objs.len());
+        // SAFETY: `sweep_young_classes` asserted `n_objs` covers all slot/mirror tables.
+        match unsafe { self.objs.get_unchecked_mut(i) } {
             HeapObj::Object(m) => {
                 if *ready_obj_mask != 0 {
                     if let Some(empty) = recycle {
@@ -20643,24 +20706,30 @@ impl Heap {
                                 let map_ptr =
                                     std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance();
                                 let r = &mut self.ready[class];
-                                r.buf.push(ReadyObj {
-                                    map: map_ptr,
-                                    vals: base,
-                                    idx,
-                                });
+                                // SAFETY: `ready_recycle_begin` reserved `r.demand`; mask bit clears at `r.demand`.
+                                unsafe {
+                                    push_reserved(
+                                        &mut r.buf,
+                                        ReadyObj {
+                                            map: map_ptr,
+                                            vals: base,
+                                            idx,
+                                        },
+                                    );
+                                }
                                 if r.buf.len() >= r.demand {
                                     *ready_obj_mask &= !(1u8 << class);
                                 }
                                 #[cfg(feature = "jit")]
-                                {
-                                    self.hot_mirror[i] = HotMirror {
+                                unsafe {
+                                    *self.hot_mirror.get_unchecked_mut(i) = HotMirror {
                                         shape: crate::shape::EMPTY,
                                         fid: FID_MIRROR_NONE,
                                         vals: base as u64,
                                     };
                                 }
-                                self.version_retire(idx);
                                 unsafe {
+                                    self.version_retire_unchecked(idx);
                                     *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
                                 }
                                 return 2;
@@ -20672,11 +20741,12 @@ impl Heap {
                     self.clear_payload_charge(idx);
                 }
                 #[cfg(feature = "jit")]
-                let was_settled = self.hot_mirror[i].shape != crate::shape::DICT;
-                #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
-                }
+                let was_settled = unsafe {
+                    let hm = self.hot_mirror.get_unchecked_mut(i);
+                    let s = hm.shape != crate::shape::DICT;
+                    *hm = HotMirror::CLEAR;
+                    s
+                };
                 // SAFETY: move `Box<ObjMap>` out by bitwise read and immediately
                 // overwrite the slot with a Drop-free tombstone.
                 let mut m: Box<ObjMap> = unsafe {
@@ -20733,8 +20803,8 @@ impl Heap {
                     if *this_val != Value::UNDEFINED {
                         *this_val = Value::UNDEFINED;
                         #[cfg(feature = "jit")]
-                        {
-                            self.this_mirror[i] = Value::UNDEFINED.bits();
+                        unsafe {
+                            *self.this_mirror.get_unchecked_mut(i) = Value::UNDEFINED.bits();
                         }
                     } else {
                         #[cfg(feature = "jit")]
@@ -20749,23 +20819,23 @@ impl Heap {
                         debug_assert_eq!(self.hot_mirror[i].shape, 0);
                         debug_assert_eq!(self.hot_mirror[i].vals, 0);
                     }
-                    self.ready_closures.buf.push(idx);
-                    self.version_retire(idx);
                     unsafe {
+                        push_reserved(&mut self.ready_closures.buf, idx);
+                        self.version_retire_unchecked(idx);
                         *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
                     }
                     *ready_clo_want -= 1;
                     return 2;
                 }
                 #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
+                unsafe {
+                    *self.hot_mirror.get_unchecked_mut(i) = HotMirror::CLEAR;
                     if *this_val != Value::UNDEFINED {
-                        self.this_mirror[i] = Value::UNDEFINED.bits();
+                        *self.this_mirror.get_unchecked_mut(i) = Value::UNDEFINED.bits();
                     } else {
                         debug_assert_eq!(self.this_mirror[i], Value::UNDEFINED.bits());
                     }
-                    self.upvals_mirror[i] = 0;
+                    *self.upvals_mirror.get_unchecked_mut(i) = 0;
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
@@ -20779,7 +20849,7 @@ impl Heap {
                     let HeapObj::Closure {
                         upvalues: Upvals::Heap(upvalues),
                         ..
-                    } = std::mem::replace(&mut self.objs[i], HeapObj::Date(f64::NAN))
+                    } = std::mem::replace(unsafe { self.objs.get_unchecked_mut(i) }, HeapObj::Date(f64::NAN))
                     else {
                         unreachable!()
                     };
@@ -20802,20 +20872,20 @@ impl Heap {
                 if *ready_arr_want > 0 && (READY_ARRAY_CAP..=8).contains(&items.capacity()) {
                     items.clear();
                     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                    {
-                        self.arr_mirror[i] = [items.as_ptr() as u64, 0];
-                    }
-                    self.ready_arrays.buf.push(idx);
-                    self.version_retire(idx);
                     unsafe {
+                        *self.arr_mirror.get_unchecked_mut(i) = [items.as_ptr() as u64, 0];
+                    }
+                    unsafe {
+                        push_reserved(&mut self.ready_arrays.buf, idx);
+                        self.version_retire_unchecked(idx);
                         *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
                     }
                     *ready_arr_want -= 1;
                     return 2;
                 }
                 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                {
-                    self.arr_mirror[i] = [0, 0];
+                unsafe {
+                    *self.arr_mirror.get_unchecked_mut(i) = [0, 0];
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
@@ -20840,11 +20910,13 @@ impl Heap {
                 0
             }
             HeapObj::Cell => {
-                self.cell_vals_mirror[i] = Value::UNDEFINED.bits();
+                unsafe {
+                    *self.cell_vals_mirror.get_unchecked_mut(i) = Value::UNDEFINED.bits();
+                }
                 if *ready_cell_want > 0 {
-                    self.ready_cells.buf.push(idx);
-                    self.version_retire(idx);
                     unsafe {
+                        push_reserved(&mut self.ready_cells.buf, idx);
+                        self.version_retire_unchecked(idx);
                         *self.gen.get_unchecked_mut(i) = GEN_YOUNG;
                     }
                     *ready_cell_want -= 1;
@@ -20868,17 +20940,17 @@ impl Heap {
                         debug_assert_eq!(self.hot_mirror[i].shape, crate::shape::DICT);
                         debug_assert_eq!(self.hot_mirror[i].vals, 0);
                     }
-                    self.ready_funcs.buf.push(idx);
-                    self.version_retire(idx);
                     unsafe {
+                        push_reserved(&mut self.ready_funcs.buf, idx);
+                        self.version_retire_unchecked(idx);
                         *self.gen.get_unchecked_mut(i) = GEN_YOUNG | GEN_LEAF;
                     }
                     *ready_func_want -= 1;
                     return 2;
                 }
                 #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
+                unsafe {
+                    *self.hot_mirror.get_unchecked_mut(i) = HotMirror::CLEAR;
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
@@ -20893,8 +20965,8 @@ impl Heap {
             #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
             HeapObj::Str(js) if js.is_inline() && js.marks.get().is_none() => {
                 #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
+                unsafe {
+                    *self.hot_mirror.get_unchecked_mut(i) = HotMirror::CLEAR;
                 }
                 if nursery {
                     let g = unsafe { *self.gen.get_unchecked(i) };
@@ -20906,9 +20978,11 @@ impl Heap {
                     }
                 } else {
                     #[cfg(feature = "jit")]
-                    if self.upvals_mirror[i] != 0 {
-                        self.this_mirror[i] = Value::UNDEFINED.bits();
-                        self.upvals_mirror[i] = 0;
+                    unsafe {
+                        if *self.upvals_mirror.get_unchecked(i) != 0 {
+                            *self.this_mirror.get_unchecked_mut(i) = Value::UNDEFINED.bits();
+                            *self.upvals_mirror.get_unchecked_mut(i) = 0;
+                        }
                     }
                     self.clear_atom(idx);
                 }
@@ -20933,8 +21007,8 @@ impl Heap {
                     } =>
             {
                 #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
+                unsafe {
+                    *self.hot_mirror.get_unchecked_mut(i) = HotMirror::CLEAR;
                 }
                 if nursery {
                     let g = unsafe { *self.gen.get_unchecked(i) };
@@ -20946,9 +21020,11 @@ impl Heap {
                     }
                 } else {
                     #[cfg(feature = "jit")]
-                    if self.upvals_mirror[i] != 0 {
-                        self.this_mirror[i] = Value::UNDEFINED.bits();
-                        self.upvals_mirror[i] = 0;
+                    unsafe {
+                        if *self.upvals_mirror.get_unchecked(i) != 0 {
+                            *self.this_mirror.get_unchecked_mut(i) = Value::UNDEFINED.bits();
+                            *self.upvals_mirror.get_unchecked_mut(i) = 0;
+                        }
                     }
                     self.clear_atom(idx);
                 }
@@ -20982,8 +21058,8 @@ impl Heap {
             | HeapObj::BigInt(_)
             | HeapObj::Boxed { .. } => {
                 #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
+                unsafe {
+                    *self.hot_mirror.get_unchecked_mut(i) = HotMirror::CLEAR;
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
@@ -20996,8 +21072,8 @@ impl Heap {
             }
             HeapObj::Bound { args, .. } if args.capacity() == 0 => {
                 #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
+                unsafe {
+                    *self.hot_mirror.get_unchecked_mut(i) = HotMirror::CLEAR;
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
@@ -21010,8 +21086,8 @@ impl Heap {
             }
             HeapObj::Iterator { items, .. } if items.capacity() == 0 => {
                 #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[i] = HotMirror::CLEAR;
+                unsafe {
+                    *self.hot_mirror.get_unchecked_mut(i) = HotMirror::CLEAR;
                 }
                 if accounting {
                     self.clear_payload_charge(idx);
@@ -21647,7 +21723,10 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(always)]
     fn free_slot_tail_reserved(&mut self, idx: u32, nursery: bool) {
-        self.version_retire(idx);
+        // SAFETY: caller asserted `self.versions.len() >= n_objs > idx`.
+        unsafe {
+            self.version_retire_unchecked(idx);
+        }
         if nursery {
             // SAFETY: caller asserted `self.gen.len() >= n_objs > idx`.
             unsafe {
@@ -21780,7 +21859,12 @@ impl Heap {
                         self.courier_stats[4] += bytes as u64;
                     }
                 }
-                if is_major && address_sort && arr_pool_sort_enabled() && self.arr_pool[cls].len() > 1 {
+                if is_major
+                    && address_sort
+                    && !skip_arr_pool_sort_enabled()
+                    && arr_pool_sort_enabled()
+                    && self.arr_pool[cls].len() > 1
+                {
                     let run = sort_recycle_pool_by_address(
                         &mut self.arr_pool[cls],
                         arr_refill_start[cls],
@@ -22144,6 +22228,19 @@ impl Heap {
             self.version_retire_guarded(idx, v);
         } else {
             self.versions[idx as usize].set(v.wrapping_add(1) & !VERSION_FLAGS_MASK);
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    unsafe fn version_retire_unchecked(&mut self, idx: u32) {
+        debug_assert!((idx as usize) < self.versions.len());
+        let cell = unsafe { self.versions.get_unchecked(idx as usize) };
+        let v = cell.get();
+        if v & VERSION_FLAGS_MASK != 0 {
+            self.version_retire_guarded(idx, v);
+        } else {
+            cell.set(v.wrapping_add(1) & !VERSION_FLAGS_MASK);
         }
     }
 
@@ -22609,6 +22706,54 @@ impl Heap {
         }
     }
 
+    /// Pack `1..=8` ASCII bytes little-endian with [`STR_MIRROR_INLINE_BIT`] set
+    /// using overlapping 1/4-byte loads (no per-byte loop; Step 47G).
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    fn pack_ascii_le8(bytes: &[u8]) -> u64 {
+        let len = bytes.len();
+        debug_assert!((1..=8).contains(&len) && bytes.is_ascii());
+        let w = if len >= 4 {
+            let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+            let s = len - 4;
+            let hi = u32::from_le_bytes([bytes[s], bytes[s + 1], bytes[s + 2], bytes[s + 3]]) as u64;
+            lo | (hi << (s * 8))
+        } else {
+            let m = len >> 1;
+            let e = len - 1;
+            u64::from(bytes[0])
+                | (u64::from(bytes[m]) << (m * 8))
+                | (u64::from(bytes[e]) << (e * 8))
+        };
+        STR_MIRROR_INLINE_BIT | w
+    }
+
+    /// Allocate and pin a `1..=8`-byte flat ASCII string whose `(packed, slot)`
+    /// hash probe in `packed_ascii_slots` has already missed (avoids re-packing
+    /// and re-probing in `ascii_slice_value` and `try_concat_flat_wellformed`; Step 47G).
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn alloc_str_settled_packed_ascii_known(
+        &mut self,
+        mut js: JsStr,
+        packed: u64,
+        slot: usize,
+    ) -> u32 {
+        let len = js.units();
+        debug_assert!(js.is_ascii() && (1..=8).contains(&len));
+        debug_assert_eq!(packed, Self::pack_ascii_le8(js.as_bytes()));
+        js.freeze_shared();
+        let idx = self.alloc_str_settled(js);
+        let i = idx as usize;
+        self.this_mirror[i] = len as u64;
+        self.upvals_mirror[i] = packed;
+        if self.nursery {
+            self.gen[i] |= GEN_STR_PINNED;
+        }
+        self.packed_ascii_slots[slot] = idx;
+        idx
+    }
+
     /// Allocate a `1..=8`-byte flat-ASCII string (e.g. from `slice`/`substring`)
     /// with its packed `STR_MIRROR_INLINE_BIT | bytes_le` mirror populated at
     /// creation so `===`, `toLowerCase`/`toUpperCase`, and `charCodeAt` hit
@@ -22616,19 +22761,16 @@ impl Heap {
     /// SSO buffer onto the Rust heap (`mi_malloc`).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
-    pub(crate) fn alloc_str_settled_packed_ascii(&mut self, mut js: JsStr) -> u32 {
+    pub(crate) fn alloc_str_settled_packed_ascii(&mut self, js: JsStr) -> u32 {
         let len = js.units();
         if !js.is_ascii() || !(1..=8).contains(&len) {
             return self.alloc_str_settled(js);
         }
-        let mut packed = STR_MIRROR_INLINE_BIT;
-        for (k, &b) in js.as_bytes().iter().enumerate() {
-            packed |= u64::from(b) << (k * 8);
-        }
-        #[cfg(not(feature = "safe-sandbox"))]
-        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
+        let packed = Self::pack_ascii_le8(js.as_bytes());
         #[cfg(not(feature = "safe-sandbox"))]
         {
+            let slot =
+                (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
             let idx = self.packed_ascii_slots[slot];
             let i = idx as usize;
             // The mirrors are cleared on death/replacement. A closure can
@@ -22639,20 +22781,21 @@ impl Heap {
             {
                 return idx;
             }
+            return self.alloc_str_settled_packed_ascii_known(js, packed, slot);
         }
-        js.freeze_shared();
-        let idx = self.alloc_str_settled(js);
-        let i = idx as usize;
-        self.this_mirror[i] = len as u64;
-        self.upvals_mirror[i] = packed;
-        if self.nursery {
-            self.gen[i] |= GEN_STR_PINNED;
-        }
-        #[cfg(not(feature = "safe-sandbox"))]
+        #[cfg(feature = "safe-sandbox")]
         {
-            self.packed_ascii_slots[slot] = idx;
+            let mut js = js;
+            js.freeze_shared();
+            let idx = self.alloc_str_settled(js);
+            let i = idx as usize;
+            self.this_mirror[i] = len as u64;
+            self.upvals_mirror[i] = packed;
+            if self.nursery {
+                self.gen[i] |= GEN_STR_PINNED;
+            }
+            idx
         }
-        idx
     }
 
     #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
@@ -22666,20 +22809,30 @@ impl Heap {
     /// one: the same answer, without building the `JsStr` to ask with.
     #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
     #[inline(always)]
-    pub(crate) fn packed_ascii_hit(&self, bytes: &[u8]) -> Option<u32> {
+    pub(crate) fn packed_ascii_probe(&self, bytes: &[u8]) -> Result<u32, (u64, usize)> {
         let len = bytes.len();
-        debug_assert!((1..=8).contains(&len) && bytes.is_ascii());
-        let mut packed = STR_MIRROR_INLINE_BIT;
-        for (k, &b) in bytes.iter().enumerate() {
-            packed |= u64::from(b) << (k * 8);
-        }
-        let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
+        let packed = Self::pack_ascii_le8(bytes);
+        let slot =
+            (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
         let idx = self.packed_ascii_slots[slot];
         let i = idx as usize;
-        (self.upvals_mirror[i] == packed
+        if self.upvals_mirror[i] == packed
             && self.this_mirror[i] == len as u64
-            && self.hot_mirror[i].fid == FID_MIRROR_STR)
-            .then_some(idx)
+            && self.hot_mirror[i].fid == FID_MIRROR_STR
+        {
+            Ok(idx)
+        } else {
+            Err((packed, slot))
+        }
+    }
+
+    /// The live string [`Self::alloc_str_settled_packed_ascii`] would hand
+    /// back for these one to eight ASCII bytes, if its table still holds
+    /// one: the same answer, without building the `JsStr` to ask with.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn packed_ascii_hit(&self, bytes: &[u8]) -> Option<u32> {
+        self.packed_ascii_probe(bytes).ok()
     }
 
     /// `alloc_str` for an already-built `JsStr` (the WTF-8 creation sites):
@@ -22794,7 +22947,13 @@ impl Heap {
                 {
                     return Some(idx);
                 }
+                return Some(self.alloc_str_settled_packed_ascii_known(
+                    JsStr::from_ascii_slice(&[b0, b1]),
+                    packed,
+                    slot,
+                ));
             }
+            #[cfg(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))))]
             return Some(
                 self.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(&[b0, b1])),
             );

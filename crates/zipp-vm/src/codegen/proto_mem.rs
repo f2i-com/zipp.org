@@ -12190,39 +12190,81 @@ pub(crate) fn emit_strict_eq_stub(
         ; => check_obj_id
         ; mov r11, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r8, [r11 + rdx * 8]
-        ; cmp DWORD [r8 + rdx * 8], 0
-        ; jne => ret_false
-        ; cmp QWORD [r8 + rdx * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
-        ; jne => ret_false
-        ; mov r9d, DWORD [r8 + rdx * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
-        ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
-        ; je => check_b_str
-        ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
-        ; jne => ret_false
-        ; => check_b_obj
-        ; lea r8, [r11 + r10 * 8]
-        ; cmp DWORD [r8 + r10 * 8], 0
-        ; jne => ret_false
-        ; cmp QWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
-        ; jne => ret_false
-        ; mov r9d, DWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
-        ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
-        ; je => call_helper
-        ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
-        ; je => call_helper
-        ; jmp => ret_false
-        ; => check_b_str
-        ; lea r8, [r11 + r10 * 8]
-        ; cmp DWORD [r8 + r10 * 8], 0
-        ; jne => ret_false
-        ; cmp QWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
-        ; jne => ret_false
-        ; mov r9d, DWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
-        ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
-        ; je => both_str
-        ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
-        ; je => call_helper
-        ; jmp => ret_false
+    );
+    if crate::codegen::opt::opt_strict_eq_fid_first_enabled() {
+        dynasm!(ops
+            ; mov r9d, DWORD [r8 + rdx * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+            ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
+            ; je => check_b_str
+            ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
+            ; jne => ret_false
+            ; cmp DWORD [r8 + rdx * 8], 0
+            ; jne => ret_false
+            ; cmp QWORD [r8 + rdx * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
+            ; jne => ret_false
+            ; => check_b_obj
+            ; lea r8, [r11 + r10 * 8]
+            ; mov r9d, DWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+            ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
+            ; je => call_helper
+            ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
+            ; jne => ret_false
+            ; cmp DWORD [r8 + r10 * 8], 0
+            ; jne => ret_false
+            ; cmp QWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
+            ; jne => ret_false
+            ; jmp => call_helper
+            ; => check_b_str
+            ; lea r8, [r11 + r10 * 8]
+            ; mov r9d, DWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+            ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
+            ; je => both_str
+            ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
+            ; jne => ret_false
+            ; cmp DWORD [r8 + r10 * 8], 0
+            ; jne => ret_false
+            ; cmp QWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
+            ; jne => ret_false
+            ; jmp => call_helper
+        );
+    } else {
+        dynasm!(ops
+            ; cmp DWORD [r8 + rdx * 8], 0
+            ; jne => ret_false
+            ; cmp QWORD [r8 + rdx * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
+            ; jne => ret_false
+            ; mov r9d, DWORD [r8 + rdx * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+            ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
+            ; je => check_b_str
+            ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
+            ; jne => ret_false
+            ; => check_b_obj
+            ; lea r8, [r11 + r10 * 8]
+            ; cmp DWORD [r8 + r10 * 8], 0
+            ; jne => ret_false
+            ; cmp QWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
+            ; jne => ret_false
+            ; mov r9d, DWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+            ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
+            ; je => call_helper
+            ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
+            ; je => call_helper
+            ; jmp => ret_false
+            ; => check_b_str
+            ; lea r8, [r11 + r10 * 8]
+            ; cmp DWORD [r8 + r10 * 8], 0
+            ; jne => ret_false
+            ; cmp QWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_VALS_OFF as i32], 0
+            ; jne => ret_false
+            ; mov r9d, DWORD [r8 + r10 * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32]
+            ; cmp r9d, crate::heap::FID_MIRROR_STR as i32
+            ; je => both_str
+            ; cmp r9d, crate::heap::FID_MIRROR_NONE as i32
+            ; je => call_helper
+            ; jmp => ret_false
+        );
+    }
+    dynasm!(ops
         // Both sides are non-empty flat `HeapObj::Str`: check inline-packed
         // 8-byte ASCII `upvals_mirror` FIRST so short-string mismatches avoid
         // loading `this_mirror` completely; only load `this_mirror` on a packed
@@ -15885,19 +15927,24 @@ pub(crate) fn emit_arr_search_stub(
     let heap_str_eq = ops.new_dynamic_label();
     let heap_str_ne = ops.new_dynamic_label();
     let heap_str_next = ops.new_dynamic_label();
+    let found_pop_rcx = ops.new_dynamic_label();
     let found_pop = ops.new_dynamic_label();
     let found_pop2 = ops.new_dynamic_label();
     let found_zero = ops.new_dynamic_label();
     let found = ops.new_dynamic_label();
     let ret_true = ops.new_dynamic_label();
+    let not_found_pop_rcx = ops.new_dynamic_label();
     let not_found_pop = ops.new_dynamic_label();
     let not_found_pop2 = ops.new_dynamic_label();
     let not_found = ops.new_dynamic_label();
     let ret_false = ops.new_dynamic_label();
+    let decline_pop_rcx = ops.new_dynamic_label();
     let decline_pop = ops.new_dynamic_label();
     let decline_pop2 = ops.new_dynamic_label();
     let decline = ops.new_dynamic_label();
+    let bit_loop_from1 = ops.new_dynamic_label();
     let atom_opt = crate::codegen::opt::stub_arr_search_atom_opt_enabled();
+    let micro_trim = crate::codegen::opt::stub_micro_trim_enabled();
 
     dynasm!(ops
         ; => stub
@@ -15962,6 +16009,11 @@ pub(crate) fn emit_arr_search_stub(
         ; cmp rdx, r10
         ; jb => bit_loop
         ; jmp => not_found
+        ; => bit_loop_from1
+        ; mov edx, 1
+        ; cmp r10, 1
+        ; ja => bit_loop
+        ; jmp => not_found
 
         // `undefined`: `includes` also matches holes (`ARR_HOLE_BITS`), `indexOf` skips them.
         ; => needle_undef
@@ -15992,6 +16044,11 @@ pub(crate) fn emit_arr_search_stub(
             ; je => found_zero
         );
     }
+    let id_loop_lbl = if atom_opt && micro_trim {
+        bit_loop_from1
+    } else {
+        bit_loop_init
+    };
     dynasm!(ops
         ; mov eax, r8d
         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
@@ -15999,12 +16056,12 @@ pub(crate) fn emit_arr_search_stub(
         ; mov edx, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
         ; cmp edx, crate::heap::FID_MIRROR_STR as i32
         ; je => needle_str
-        ; cmp DWORD [r11 + rax * 8], 0
-        ; jne => bit_loop_init
-        ; cmp QWORD [r11 + rax * 8 + JIT_HOT_VALS_OFF as i32], 0
-        ; jne => bit_loop_init
         ; cmp edx, crate::heap::FID_MIRROR_NONE as i32
-        ; jne => bit_loop_init
+        ; jne => id_loop_lbl
+        ; cmp DWORD [r11 + rax * 8], 0
+        ; jne => id_loop_lbl
+        ; cmp QWORD [r11 + rax * 8 + JIT_HOT_VALS_OFF as i32], 0
+        ; jne => id_loop_lbl
         ; jmp => decline
 
         // Flat non-empty string needle (`eax = nidx`).
@@ -16069,14 +16126,15 @@ pub(crate) fn emit_arr_search_stub(
         // Non-atom heap element: skip non-strings (objects/closures/classes), decline strings/ropes.
         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r11, [r11 + rax * 8]
-        ; cmp DWORD [r11 + rax * 8], 0
-        ; jne => atom_next
-        ; cmp QWORD [r11 + rax * 8 + JIT_HOT_VALS_OFF as i32], 0
-        ; jne => atom_next
         ; mov eax, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
         ; cmp eax, crate::heap::FID_MIRROR_STR as i32
         ; je => atom_decline
         ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
+        ; jne => atom_next
+        ; mov eax, DWORD [r9 + rdx * 8]
+        ; cmp DWORD [r11 + rax * 8], 0
+        ; jne => atom_next
+        ; cmp QWORD [r11 + rax * 8 + JIT_HOT_VALS_OFF as i32], 0
         ; je => atom_decline
         ; => atom_next
         ; inc rdx
@@ -16095,19 +16153,37 @@ pub(crate) fn emit_arr_search_stub(
         ; push rbx
         ; push rsi
         ; push rbp
-        ; mov rbx, rdx
-        ; mov rbp, r11
-        ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
-        ; mov rsi, [r11 + rax * 8]
-        ; xor edx, edx
-        ; test rbx, rbx
-        ; jns => heap_str_loop
-
+    );
+    let (str_found, str_not_found, str_decline) = if micro_trim {
+        dynasm!(ops
+            ; push rcx
+            ; mov rbx, rdx
+            ; mov rbp, r11
+            ; mov rcx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+            ; mov rsi, [rcx + rax * 8]
+            ; xor edx, edx
+            ; test rbx, rbx
+            ; jns => heap_str_loop
+        );
+        (found_pop_rcx, not_found_pop_rcx, decline_pop_rcx)
+    } else {
+        dynasm!(ops
+            ; mov rbx, rdx
+            ; mov rbp, r11
+            ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+            ; mov rsi, [r11 + rax * 8]
+            ; xor edx, edx
+            ; test rbx, rbx
+            ; jns => heap_str_loop
+        );
+        (found_pop, not_found_pop, decline_pop)
+    };
+    dynasm!(ops
         // Packed 1..=8-byte ASCII needle (`rbx < 0`, `rsi = len`, `rbp = upvals_mirror`).
         ; => packed_loop
         ; mov rax, [r9 + rdx * 8]
         ; cmp rax, r8
-        ; je => found_pop
+        ; je => str_found
         ; mov r11, rax
         ; shr r11, 48
         ; cmp r11d, TAG_HEAP_HI as i32
@@ -16120,11 +16196,23 @@ pub(crate) fn emit_arr_search_stub(
         ; js => packed_next
         ; jz => packed_chk_zero
         ; cmp r11, 1
-        ; je => decline_pop
-        ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
-        ; cmp [r11 + rax * 8], rsi
-        ; jne => packed_next
-        ; jmp => decline_pop
+        ; je => str_decline
+    );
+    if micro_trim {
+        dynasm!(ops
+            ; cmp [rcx + rax * 8], rsi
+            ; jne => packed_next
+            ; jmp => str_decline
+        );
+    } else {
+        dynasm!(ops
+            ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+            ; cmp [r11 + rax * 8], rsi
+            ; jne => packed_next
+            ; jmp => str_decline
+        );
+    }
+    dynasm!(ops
         ; => packed_chk_zero
         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r11, [r11 + rax * 8]
@@ -16134,25 +16222,36 @@ pub(crate) fn emit_arr_search_stub(
         ; jne => packed_next
         ; mov eax, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
         ; cmp eax, crate::heap::FID_MIRROR_STR as i32
-        ; je => decline_pop
+        ; je => str_decline
         ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
-        ; je => decline_pop
+        ; je => str_decline
         ; jmp => packed_next
         ; => packed_chk_len
-        ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
-        ; cmp [r11 + rax * 8], rsi
-        ; je => found_pop
+    );
+    if micro_trim {
+        dynasm!(ops
+            ; cmp [rcx + rax * 8], rsi
+            ; je => str_found
+        );
+    } else {
+        dynasm!(ops
+            ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+            ; cmp [r11 + rax * 8], rsi
+            ; je => str_found
+        );
+    }
+    dynasm!(ops
         ; => packed_next
         ; inc rdx
         ; cmp rdx, r10
         ; jb => packed_loop
-        ; jmp => not_found_pop
+        ; jmp => str_not_found
 
         // Heap-backed flat ASCII needle (`rbx > 1`, `rsi = len`, `rbp = upvals_mirror`).
         ; => heap_str_loop
         ; mov rax, [r9 + rdx * 8]
         ; cmp rax, r8
-        ; je => found_pop
+        ; je => str_found
         ; mov r11, rax
         ; shr r11, 48
         ; cmp r11d, TAG_HEAP_HI as i32
@@ -16163,12 +16262,23 @@ pub(crate) fn emit_arr_search_stub(
         ; js => heap_str_chk_packed
         ; jz => heap_str_chk_zero
         ; cmp r11, 1
-        ; je => decline_pop
-        ; push r11
-        ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
-        ; cmp [r11 + rax * 8], rsi
-        ; pop r11
-        ; jne => heap_str_next
+        ; je => str_decline
+    );
+    if micro_trim {
+        dynasm!(ops
+            ; cmp [rcx + rax * 8], rsi
+            ; jne => heap_str_next
+        );
+    } else {
+        dynasm!(ops
+            ; push r11
+            ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+            ; cmp [r11 + rax * 8], rsi
+            ; pop r11
+            ; jne => heap_str_next
+        );
+    }
+    dynasm!(ops
         // Same byte length `rsi`: compare `[rbx]` vs `[r11]` in 8B + 1B chunks.
         ; push rdx
         ; xor edx, edx
@@ -16191,14 +16301,14 @@ pub(crate) fn emit_arr_search_stub(
         ; jmp => heap_str_cmp1
         ; => heap_str_eq
         ; pop rdx
-        ; jmp => found_pop
+        ; jmp => str_found
         ; => heap_str_ne
         ; pop rdx
         ; jmp => heap_str_next
         ; => heap_str_chk_packed
         ; cmp rsi, 8
         ; ja => heap_str_next
-        ; jmp => decline_pop
+        ; jmp => str_decline
         ; => heap_str_chk_zero
         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; lea r11, [r11 + rax * 8]
@@ -16208,15 +16318,17 @@ pub(crate) fn emit_arr_search_stub(
         ; jne => heap_str_next
         ; mov eax, DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32]
         ; cmp eax, crate::heap::FID_MIRROR_STR as i32
-        ; je => decline_pop
+        ; je => str_decline
         ; cmp eax, crate::heap::FID_MIRROR_NONE as i32
-        ; je => decline_pop
+        ; je => str_decline
         ; => heap_str_next
         ; inc rdx
         ; cmp rdx, r10
         ; jb => heap_str_loop
-        ; jmp => not_found_pop
+        ; jmp => str_not_found
 
+        ; => found_pop_rcx
+        ; pop rcx
         ; => found_pop
         ; pop rbp
         ; => found_pop2
@@ -16238,6 +16350,8 @@ pub(crate) fn emit_arr_search_stub(
         ; mov rax, QWORD Value::TRUE.bits() as i64
         ; ret
 
+        ; => not_found_pop_rcx
+        ; pop rcx
         ; => not_found_pop
         ; pop rbp
         ; => not_found_pop2
@@ -16252,6 +16366,8 @@ pub(crate) fn emit_arr_search_stub(
         ; mov rax, QWORD Value::FALSE.bits() as i64
         ; ret
 
+        ; => decline_pop_rcx
+        ; pop rcx
         ; => decline_pop
         ; pop rbp
         ; => decline_pop2
@@ -18724,50 +18840,97 @@ fn emit_coll_lookup_stub(
         ; mov eax, edx
         ; cmp eax, 0x4000_0000
         ; jae => slow
-        ; shl eax, 2
-        ; or eax, r9d
-        ; imul eax, eax, 0x9E37_79B1u32 as i32
-        ; mov r10, r11
-        ; shr r10, 32
-        ; xor r10d, r11d
-        ; imul r10d, r10d, 0xC2B2_AE35u32 as i32
-        ; xor eax, r10d
-        ; shr eax, 21
-        ; shl rax, 6
-        ; mov r10, [rdi + JIT_COLL_LOOKUP_MEMO_RAW_OFFSET as i32]
-        ; test r10, r10
-        ; jz => slow
-        ; add r10, rax
-        ; mov eax, edx
-        ; shl eax, 2
-        ; or eax, r9d
-        ; cmp DWORD [r10], eax
-        ; jne > try_way1
-        ; cmp QWORD [r10 + 8], r11
-        ; jne > try_way1
-        ; cmp QWORD [r10 + 16], rcx
-        ; je > way_hit
-        ; try_way1:
-        ; add r10, 32
-        ; cmp DWORD [r10], eax
-        ; jne => slow
-        ; cmp QWORD [r10 + 8], r11
-        ; jne => slow
-        ; cmp QWORD [r10 + 16], rcx
-        ; jne => slow
-        ; way_hit:
-        ; mov ecx, edx
-        ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-        ; mov eax, DWORD [r11 + rcx * 4]
-        ; cmp DWORD [r10 + 4], eax
-        ; jne => slow
-        ; mov rax, [r10 + 24]
-        ; ret
-        ; => slow
-        ; mov rcx, rdi
-        ; mov rax, QWORD coll_lookup_direct as i64
-        ; jmp rax
     );
+    if crate::codegen::opt::stub_micro_trim_enabled() {
+        dynasm!(ops
+            ; lea r9d, [r9 + rax * 4]
+            ; imul eax, r9d, 0x9E37_79B1u32 as i32
+            ; mov r10, r11
+            ; shr r10, 32
+            ; xor r10d, r11d
+            ; imul r10d, r10d, 0xC2B2_AE35u32 as i32
+            ; xor eax, r10d
+            ; shr eax, 21
+            ; shl rax, 6
+            ; mov r10, [rdi + JIT_COLL_LOOKUP_MEMO_RAW_OFFSET as i32]
+            ; test r10, r10
+            ; jz => slow
+            ; add r10, rax
+            ; cmp DWORD [r10], r9d
+            ; jne > try_way1
+            ; cmp QWORD [r10 + 8], r11
+            ; jne > try_way1
+            ; cmp QWORD [r10 + 16], rcx
+            ; je > way_hit
+            ; try_way1:
+            ; add r10, 32
+            ; cmp DWORD [r10], r9d
+            ; jne => slow
+            ; cmp QWORD [r10 + 8], r11
+            ; jne => slow
+            ; cmp QWORD [r10 + 16], rcx
+            ; jne => slow
+            ; way_hit:
+            ; mov ecx, edx
+            ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; mov eax, DWORD [r11 + rcx * 4]
+            ; cmp DWORD [r10 + 4], eax
+            ; jne => slow
+            ; mov rax, [r10 + 24]
+            ; ret
+            ; => slow
+            ; and r9d, 3
+            ; mov rcx, rdi
+            ; mov rax, QWORD coll_lookup_direct as i64
+            ; jmp rax
+        );
+    } else {
+        dynasm!(ops
+            ; shl eax, 2
+            ; or eax, r9d
+            ; imul eax, eax, 0x9E37_79B1u32 as i32
+            ; mov r10, r11
+            ; shr r10, 32
+            ; xor r10d, r11d
+            ; imul r10d, r10d, 0xC2B2_AE35u32 as i32
+            ; xor eax, r10d
+            ; shr eax, 21
+            ; shl rax, 6
+            ; mov r10, [rdi + JIT_COLL_LOOKUP_MEMO_RAW_OFFSET as i32]
+            ; test r10, r10
+            ; jz => slow
+            ; add r10, rax
+            ; mov eax, edx
+            ; shl eax, 2
+            ; or eax, r9d
+            ; cmp DWORD [r10], eax
+            ; jne > try_way1
+            ; cmp QWORD [r10 + 8], r11
+            ; jne > try_way1
+            ; cmp QWORD [r10 + 16], rcx
+            ; je > way_hit
+            ; try_way1:
+            ; add r10, 32
+            ; cmp DWORD [r10], eax
+            ; jne => slow
+            ; cmp QWORD [r10 + 8], r11
+            ; jne => slow
+            ; cmp QWORD [r10 + 16], rcx
+            ; jne => slow
+            ; way_hit:
+            ; mov ecx, edx
+            ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; mov eax, DWORD [r11 + rcx * 4]
+            ; cmp DWORD [r10 + 4], eax
+            ; jne => slow
+            ; mov rax, [r10 + 24]
+            ; ret
+            ; => slow
+            ; mov rcx, rdi
+            ; mov rax, QWORD coll_lookup_direct as i64
+            ; jmp rax
+        );
+    }
 }
 
 /// Whether `ZIPP_PERF_MAP=ops` (Linux) or `ZIPP_PROF_PC_CODE` (the sampler's

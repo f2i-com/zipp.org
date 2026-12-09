@@ -123,7 +123,9 @@ struct Em<'a> {
     d3_self_tail_loop: Option<DynamicLabel>,
     d3_self_tail_used: bool,
     /// Direct block-0 label and shared tainted-return label for inline
-    /// same-param D3 self-tail loops (Step 46B).
+    /// same-param D3 self-tail loops (Step 46B), plus direct prologue entry
+    /// label for non-tail recursive dynamic D3 self-calls (Step 47C).
+    d3_self_entry: Option<DynamicLabel>,
     d3_self_b0: Option<DynamicLabel>,
     d3_self_tainted: Option<DynamicLabel>,
     d3_self_tainted_used: bool,
@@ -609,6 +611,58 @@ enum ColdTask {
 }
 
 impl Em<'_> {
+    #[inline]
+    fn emit_load_slot_disp(&mut self, dst: u8, base: u8, off: i32) {
+        if super::opt_disp8_loads_enabled() {
+            match off {
+                0 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base)]); return; }
+                8 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 8]); return; }
+                16 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 16]); return; }
+                24 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 24]); return; }
+                32 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 32]); return; }
+                40 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 40]); return; }
+                48 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 48]); return; }
+                56 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 56]); return; }
+                64 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 64]); return; }
+                72 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 72]); return; }
+                80 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 80]); return; }
+                88 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 88]); return; }
+                96 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 96]); return; }
+                104 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 104]); return; }
+                112 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 112]); return; }
+                120 => { dynasm!(self.ops ; mov Rq(dst), [Rq(base) + 120]); return; }
+                _ => {}
+            }
+        }
+        dynasm!(self.ops ; mov Rq(dst), [Rq(base) + off]);
+    }
+
+    #[inline]
+    fn emit_store_slot_disp(&mut self, base: u8, off: i32, src: u8) {
+        if super::opt_disp8_loads_enabled() {
+            match off {
+                0 => { dynasm!(self.ops ; mov [Rq(base)], Rq(src)); return; }
+                8 => { dynasm!(self.ops ; mov [Rq(base) + 8], Rq(src)); return; }
+                16 => { dynasm!(self.ops ; mov [Rq(base) + 16], Rq(src)); return; }
+                24 => { dynasm!(self.ops ; mov [Rq(base) + 24], Rq(src)); return; }
+                32 => { dynasm!(self.ops ; mov [Rq(base) + 32], Rq(src)); return; }
+                40 => { dynasm!(self.ops ; mov [Rq(base) + 40], Rq(src)); return; }
+                48 => { dynasm!(self.ops ; mov [Rq(base) + 48], Rq(src)); return; }
+                56 => { dynasm!(self.ops ; mov [Rq(base) + 56], Rq(src)); return; }
+                64 => { dynasm!(self.ops ; mov [Rq(base) + 64], Rq(src)); return; }
+                72 => { dynasm!(self.ops ; mov [Rq(base) + 72], Rq(src)); return; }
+                80 => { dynasm!(self.ops ; mov [Rq(base) + 80], Rq(src)); return; }
+                88 => { dynasm!(self.ops ; mov [Rq(base) + 88], Rq(src)); return; }
+                96 => { dynasm!(self.ops ; mov [Rq(base) + 96], Rq(src)); return; }
+                104 => { dynasm!(self.ops ; mov [Rq(base) + 104], Rq(src)); return; }
+                112 => { dynasm!(self.ops ; mov [Rq(base) + 112], Rq(src)); return; }
+                120 => { dynasm!(self.ops ; mov [Rq(base) + 120], Rq(src)); return; }
+                _ => {}
+            }
+        }
+        dynasm!(self.ops ; mov [Rq(base) + off], Rq(src));
+    }
+
     fn invalidate_window_reg(&mut self, reg: u16) {
         self.window_known.retain(|&(r, _)| r != reg);
     }
@@ -7062,7 +7116,7 @@ impl Em<'_> {
             Op::LoadSlot { vals, slot } => {
                 let rv = self.gpr(vals, RDX);
                 let (d, st) = self.dst_gpr(v);
-                dynasm!(self.ops ; mov Rq(d), [Rq(rv) + 8 * slot as i32]);
+                self.emit_load_slot_disp(d, rv, 8 * slot as i32);
                 self.done_gpr(d, st);
             }
             Op::LoadSlotOrSlow { vals, obj, slot, slow } => {
@@ -7076,8 +7130,8 @@ impl Em<'_> {
                 dynasm!(self.ops
                     ; test Rq(rv), Rq(rv)
                     ; jz => miss
-                    ; mov Rq(d), [Rq(rv) + off]
                 );
+                self.emit_load_slot_disp(d, rv, off);
                 match slow {
                     PropSlow::Deopt => {}
                     PropSlow::Top { ip, packed } => {
@@ -7153,8 +7207,8 @@ impl Em<'_> {
                     let ro = self.gpr(obj, R10);
                     let uoff = self.d3_undo_base + 16 * uk as i32;
                     let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
+                    self.emit_load_slot_disp(RAX, rv, 8 * slot as i32);
                     dynasm!(self.ops
-                        ; mov rax, [Rq(rv) + 8 * slot as i32]
                         ; mov [rsp + uoff + 8], rax
                         ; shr rax, 48
                         ; cmp eax, 0x7FFD
@@ -7162,7 +7216,7 @@ impl Em<'_> {
                         ; mov DWORD [rsp + uoff], Rd(ro)
                     );
                 }
-                dynasm!(self.ops ; mov [Rq(rv) + 8 * slot as i32], Rq(rx));
+                self.emit_store_slot_disp(rv, 8 * slot as i32, rx);
                 if !self.is_known_non_heap(val) {
                     let barrier = self.ops.new_dynamic_label();
                     let done = self.ops.new_dynamic_label();
@@ -7203,8 +7257,8 @@ impl Em<'_> {
                     let ro = self.gpr(obj, R10);
                     let uoff = self.d3_undo_base + 16 * uk as i32;
                     let undo_deopt = self.d3_deopt_transient.expect("D3 undo requires transient deopt");
+                    self.emit_load_slot_disp(RAX, rvals, (slot as i32) * 8);
                     dynasm!(self.ops
-                        ; mov rax, [Rq(rvals) + (slot as i32) * 8]
                         ; mov [rsp + uoff + 8], rax
                         ; shr rax, 48
                         ; cmp eax, 0x7FFD
@@ -7212,9 +7266,7 @@ impl Em<'_> {
                         ; mov DWORD [rsp + uoff], Rd(ro)
                     );
                 }
-                dynasm!(self.ops
-                    ; mov [Rq(rvals) + (slot as i32) * 8], Rq(rval)
-                );
+                self.emit_store_slot_disp(rvals, (slot as i32) * 8, rval);
                 if !self.is_known_non_heap(val) {
                     let barrier = self.ops.new_dynamic_label();
                     dynasm!(self.ops
@@ -7856,19 +7908,40 @@ impl Em<'_> {
                             ; shr rax, 2
                             ; xor r11, rax
                             ; bts r11, 63
-                            ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
-                            ; mov r10, [r10 + rcx * 8]
-                            ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
-                            ; imul rax, r11
-                            ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
-                            ; mov rdx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
-                            ; mov ecx, DWORD [rdx + rax * 4]
-                            ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-                            ; cmp [rax + rcx * 8], r11
-                            ; jne => slow
-                            ; mov rax, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
-                            ; cmp [rax + rcx * 8], r10
-                            ; jne => slow
+                        );
+                        if super::opt_strict_eq_fid_first_enabled() {
+                            dynasm!(self.ops
+                                ; mov rdx, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                                ; mov r10, [rdx + rcx * 8]
+                                ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
+                                ; imul rax, r11
+                                ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
+                                ; mov rcx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
+                                ; mov ecx, DWORD [rcx + rax * 4]
+                                ; cmp [rdx + rcx * 8], r10
+                                ; jne => slow
+                                ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                ; cmp [rax + rcx * 8], r11
+                                ; jne => slow
+                            );
+                        } else {
+                            dynasm!(self.ops
+                                ; mov r10, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                                ; mov r10, [r10 + rcx * 8]
+                                ; mov rax, QWORD 0x9e37_79b9_7f4a_7c15u64 as i64
+                                ; imul rax, r11
+                                ; shr rax, crate::heap::PACKED_ASCII_SLOTS_SHIFT as i8
+                                ; mov rdx, [rdi + crate::vm::host_api::JIT_PACKED_ASCII_SLOTS_RAW_OFFSET as i32]
+                                ; mov ecx, DWORD [rdx + rax * 4]
+                                ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+                                ; cmp [rax + rcx * 8], r11
+                                ; jne => slow
+                                ; mov rax, [rdi + crate::vm::host_api::JIT_THIS_MIRROR_RAW_OFFSET as i32]
+                                ; cmp [rax + rcx * 8], r10
+                                ; jne => slow
+                            );
+                        }
+                        dynasm!(self.ops
                             ; mov rax, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
                             ; lea rax, [rax + rcx * 8]
                             ; cmp DWORD [rax + rcx * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
@@ -9281,7 +9354,7 @@ impl Em<'_> {
             }
             Op::StrictEqH(eq, x, y) => {
                 let (d, st) = self.dst_gpr(v);
-                self.emit_strict_eq_h(eq, x, y, Some(d), None);
+                self.emit_strict_eq_h(eq, x, y, Some(d), None, None);
                 self.done_gpr(d, st);
             }
             Op::StrictEqBits(eq, a, bits) => {
@@ -12598,10 +12671,10 @@ impl Em<'_> {
             } => {
                 dynasm!(self.ops ; => lbl);
                 if let Some((d, done)) = dst {
-                    self.emit_strict_eq_h(eq, a, b, Some(d), None);
+                    self.emit_strict_eq_h(eq, a, b, Some(d), None, None);
                     dynasm!(self.ops ; jmp => done);
                 } else if let Some((lt, lf)) = branch {
-                    self.emit_strict_eq_h(eq, a, b, None, Some((lt, lf)));
+                    self.emit_strict_eq_h(eq, a, b, None, Some((lt, lf)), None);
                 }
             }
             ColdTask::TaggedTruthy {
@@ -14741,6 +14814,7 @@ impl Em<'_> {
         y: V,
         dst: Option<u8>,
         branch: Option<(DynamicLabel, DynamicLabel)>,
+        fallthrough: Option<DynamicLabel>,
     ) {
         let ra = self.gpr(x, RDX);
         let rb = self.gpr(y, R11);
@@ -14748,6 +14822,7 @@ impl Em<'_> {
         let chk_other = self.ops.new_dynamic_label();
         let chk_atoms = self.ops.new_dynamic_label();
         let do_stub = self.ops.new_dynamic_label();
+        let fid_first = super::opt_strict_eq_fid_first_enabled();
         let (eq_lbl, ne_lbl, done_opt) = if let Some((lt, lf)) = branch {
             if eq {
                 (lt, lf, None)
@@ -14783,11 +14858,6 @@ impl Em<'_> {
             ; and edx, r8d
             ; test dl, 4
             ; jz => ne_lbl
-            // Both operands are distinct `0x7FFD` heap values. Shaped objects
-            // (`shape != 0`) resolve `!==` in one L1 load; flat strings
-            // (`shape == 0, fid == FID_MIRROR_STR`) stay inline for 1..=8B
-            // packed-ASCII compares; other `shape == 0` heap values (BigInt,
-            // Symbol, non-packed strings, arrays) defer to `ColdTask`.
             ; mov edx, eax
             ; mov r10, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
             ; lea r11, [r10 + rdx * 8]
@@ -14795,6 +14865,8 @@ impl Em<'_> {
             ; jne => ne_lbl
             ; cmp DWORD [r11 + rdx * 8 + crate::vm::host_api::JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
             ; jne => chk_other
+        );
+        dynasm!(self.ops
             ; mov r10, [rdi + crate::vm::host_api::JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
             ; mov r8, [r10 + rdx * 8]
             ; mov r9d, ecx
@@ -14808,11 +14880,11 @@ impl Em<'_> {
             ; mov r8d, ecx
             ; mov r11, [r10 + rdx * 8]
             ; cmp r11, [r10 + r8 * 8]
-            ; je => eq_lbl
         );
         if let Some(d) = dst {
             let done = done_opt.expect("dst mode allocates done label");
             dynasm!(self.ops
+                ; je => eq_lbl
                 ; => ne_lbl
                 ; mov Rd(d), i32::from(!eq)
                 ; jmp => done
@@ -14831,7 +14903,16 @@ impl Em<'_> {
             });
         } else {
             let _ = branch.expect("branch mode");
-            dynasm!(self.ops ; jmp => ne_lbl);
+            if fid_first && fallthrough == Some(ne_lbl) {
+                dynasm!(self.ops ; je => eq_lbl);
+            } else if fid_first && fallthrough == Some(eq_lbl) {
+                dynasm!(self.ops ; jne => ne_lbl);
+            } else {
+                dynasm!(self.ops
+                    ; je => eq_lbl
+                    ; jmp => ne_lbl
+                );
+            }
             self.deferred_cold.push(ColdTask::StrictEqHSlow {
                 lbl: do_stub,
                 chk_other,
@@ -15843,7 +15924,7 @@ impl Em<'_> {
         if let Some(lbl) = known_fid_lbl {
             dynasm!(self.ops ; => lbl);
         }
-        self.emit_d3_invoke_known_fid(
+        self.emit_d3_invoke_known_fid_opt(
             this_v,
             args_v,
             argc,
@@ -15851,6 +15932,7 @@ impl Em<'_> {
             miss,
             call_deopt_miss,
             check_taint,
+            true,
         );
     }
 
@@ -15865,7 +15947,114 @@ impl Em<'_> {
         call_deopt_miss: Option<DynamicLabel>,
         check_taint: bool,
     ) {
-        use crate::vm::host_api::{JIT_D3_TABLE_LEN_OFFSET, JIT_D3_TABLE_RAW_OFFSET};
+        self.emit_d3_invoke_known_fid_opt(
+            this_v,
+            args_v,
+            argc,
+            check_rare_flags,
+            miss,
+            call_deopt_miss,
+            check_taint,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_d3_invoke_known_fid_opt(
+        &mut self,
+        this_v: Option<V>,
+        args_v: [Option<V>; 3],
+        argc: u16,
+        check_rare_flags: bool,
+        miss: DynamicLabel,
+        call_deopt_miss: Option<DynamicLabel>,
+        check_taint: bool,
+        allow_self_direct: bool,
+    ) {
+        use crate::vm::host_api::{
+            JIT_D3_TABLE_LEN_OFFSET, JIT_D3_TABLE_RAW_OFFSET, JIT_SLOW_FLAGS_OFFSET,
+        };
+        if allow_self_direct && super::opt_d3_self_call_direct_enabled() {
+            if let Some(self_entry) = self.d3_self_entry {
+                let non_self = self.ops.new_dynamic_label();
+                let after_call = self.ops.new_dynamic_label();
+                dynasm!(self.ops
+                    ; cmp r10d, self.f.func_id as i32
+                    ; jne => non_self
+                );
+                if check_rare_flags {
+                    dynasm!(self.ops
+                        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_CALL_MASK as i8
+                        ; jnz => miss
+                    );
+                }
+                let slim_self_01 = !self.d3_reads_this
+                    && self.d3_param_v[0].is_none()
+                    && self.d3_param_v[2].is_none()
+                    && self.d3_param_v[3].is_none()
+                    && match self.d3_param_v[1] {
+                        None => true,
+                        Some(_) => {
+                            argc == 0
+                                || args_v[0]
+                                    .is_some_and(|a0| self.rep(a0) == Rep::Tagged)
+                        }
+                    };
+                if slim_self_01 {
+                    if self.d3_param_v[1].is_some() {
+                        if argc >= 1 {
+                            if let Some(a0) = args_v[0] {
+                                let ra0 = self.gpr(a0, 8);
+                                if ra0 != 8 {
+                                    dynasm!(self.ops ; mov r8, Rq(ra0));
+                                }
+                            }
+                        } else {
+                            dynasm!(self.ops ; mov r8, QWORD Value::UNDEFINED.bits() as i64);
+                        }
+                    }
+                } else {
+                    self.emit_d3_marshal_args(this_v, args_v, argc);
+                }
+                if !self.d3_prologue_depth {
+                    let depth_miss = self.d3_deopt_transient.unwrap_or(miss);
+                    let depth_off = crate::vm::host_api::JIT_CALL_DEPTH_OFFSET as i32;
+                    let cap = crate::vm::native_call_cap().saturating_sub(1) as i32;
+                    dynasm!(self.ops
+                        ; mov eax, DWORD [rdi + depth_off]
+                        ; cmp eax, cap
+                        ; jae => depth_miss
+                        ; inc eax
+                        ; mov DWORD [rdi + depth_off], eax
+                        ; call => self_entry
+                        ; dec DWORD [rdi + depth_off]
+                    );
+                } else {
+                    dynasm!(self.ops ; call => self_entry);
+                }
+                dynasm!(self.ops
+                    ; jmp => after_call
+                    ; => non_self
+                    ; cmp r10d, DWORD [rdi + JIT_D3_TABLE_LEN_OFFSET as i32]
+                    ; jae => miss
+                    ; mov r11, [rdi + JIT_D3_TABLE_RAW_OFFSET as i32]
+                    ; mov r11, [r11 + r10 * 8]
+                    ; test r11, r11
+                    ; jz => miss
+                );
+                self.emit_d3_invoke_entry_r11_after(
+                    this_v,
+                    args_v,
+                    argc,
+                    check_rare_flags,
+                    miss,
+                    call_deopt_miss,
+                    check_taint,
+                    Some(after_call),
+                );
+                return;
+            }
+        }
         dynasm!(self.ops
             ; cmp r10d, DWORD [rdi + JIT_D3_TABLE_LEN_OFFSET as i32]
             ; jae => miss
@@ -15895,6 +16084,30 @@ impl Em<'_> {
         miss: DynamicLabel,
         call_deopt_miss: Option<DynamicLabel>,
         check_taint: bool,
+    ) {
+        self.emit_d3_invoke_entry_r11_after(
+            this_v,
+            args_v,
+            argc,
+            check_rare_flags,
+            miss,
+            call_deopt_miss,
+            check_taint,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_d3_invoke_entry_r11_after(
+        &mut self,
+        this_v: Option<V>,
+        args_v: [Option<V>; 3],
+        argc: u16,
+        check_rare_flags: bool,
+        miss: DynamicLabel,
+        call_deopt_miss: Option<DynamicLabel>,
+        check_taint: bool,
+        after_call: Option<DynamicLabel>,
     ) {
         use crate::vm::host_api::{JIT_D3_TAIL_BUDGET_OFFSET, JIT_SLOW_FLAGS_OFFSET};
         if self.d3_deopt.is_some() {
@@ -15958,6 +16171,9 @@ impl Em<'_> {
             );
         } else {
             dynasm!(self.ops ; call r11);
+        }
+        if let Some(ac) = after_call {
+            dynasm!(self.ops ; => ac);
         }
         dynasm!(self.ops
             ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
@@ -16138,6 +16354,30 @@ impl Em<'_> {
             return;
         }
         let rcal = self.gpr(callee_v, RAX);
+        if self.d3_deopt == Some(miss) && rcal != RAX && super::opt_d3_self_call_direct_enabled() {
+            use crate::vm::host_api::{JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET};
+            dynasm!(self.ops
+                ; mov r10, Rq(rcal)
+                ; shr r10, 48
+                ; cmp r10d, 0x7FFD
+                ; jne => miss
+                ; mov ecx, Rd(rcal)
+                ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+                ; lea r11, [r11 + rcx * 8]
+                ; mov r10d, DWORD [r11 + rcx * 8 + JIT_HOT_FID_OFF as i32]
+            );
+            self.emit_d3_invoke_known_fid_opt(
+                this_v,
+                args_v,
+                argc,
+                check_rare_flags,
+                miss,
+                call_deopt_miss,
+                true,
+                true,
+            );
+            return;
+        }
         if rcal != RAX {
             dynasm!(self.ops ; mov rax, Rq(rcal));
         }
@@ -17276,7 +17516,18 @@ impl Em<'_> {
                         explicit_both = true;
                     }
                     &Op::StrictEqH(eq, x, y) => {
-                        self.emit_strict_eq_h(eq, x, y, None, Some((lt, lf)));
+                        let se_fallthrough = if t_moves {
+                            Some(lt)
+                        } else if f_moves {
+                            Some(lf)
+                        } else if t_idx == bi + 1 {
+                            Some(lt)
+                        } else if f_idx == bi + 1 {
+                            Some(lf)
+                        } else {
+                            None
+                        };
+                        self.emit_strict_eq_h(eq, x, y, None, Some((lt, lf)), se_fallthrough);
                         explicit_both = true;
                     }
                     &Op::StrictEqId { eq, a, b, b_id } => {
@@ -19191,6 +19442,7 @@ pub(crate) fn emit(
         d3_tail_used: false,
         d3_self_tail_loop: None,
         d3_self_tail_used: false,
+        d3_self_entry: None,
         d3_self_b0: None,
         d3_self_tainted: None,
         d3_self_tainted_used: false,
@@ -19370,6 +19622,11 @@ pub(crate) fn emit(
             dynasm!(ops ; nop);
         }
         let d3_off = ops.offset();
+        let d3_self_entry_lbl = (d3_kind != D3Kind::CommitTailMut).then(|| {
+            let l = ops.new_dynamic_label();
+            dynasm!(ops ; => l);
+            l
+        });
         let d3_block_labels: Vec<DynamicLabel> = f.blocks.iter().map(|_| ops.new_dynamic_label()).collect();
         let d3_deopt = ops.new_dynamic_label();
         let d3_deopt_transient = ops.new_dynamic_label();
@@ -20008,6 +20265,7 @@ pub(crate) fn emit(
             d3_tail_used: false,
             d3_self_tail_loop,
             d3_self_tail_used: false,
+            d3_self_entry: d3_self_entry_lbl,
             d3_self_b0: Some(d3_block_labels[0]),
             d3_self_tainted,
             d3_self_tainted_used: false,

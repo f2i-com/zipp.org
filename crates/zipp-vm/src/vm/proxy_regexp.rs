@@ -6232,6 +6232,8 @@ impl<'p> Vm<'p> {
         if r.start == r.end {
             return Value::heap(crate::heap::INTERN_EMPTY);
         }
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        let mut packed_miss: Option<(u64, usize)> = None;
         let (whole, interned, subject_ascii, len) = match self.heap.get(s_idx) {
             HeapObj::Str(js) => {
                 let b = js.as_bytes();
@@ -6255,8 +6257,9 @@ impl<'p> Vm<'p> {
                 // matches repeat: keywords, identifiers, small numbers).
                 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
                 if !whole && intern.is_none() && subject_ascii && sl.len() <= 8 && self.jit_enabled {
-                    if let Some(idx) = self.heap.packed_ascii_hit(sl) {
-                        return Value::heap(idx);
+                    match self.heap.packed_ascii_probe(sl) {
+                        Ok(idx) => return Value::heap(idx),
+                        Err(miss) => packed_miss = Some(miss),
                     }
                 }
                 (whole, intern, subject_ascii, sl.len())
@@ -6274,17 +6277,26 @@ impl<'p> Vm<'p> {
             if !self.packed_slice_lane(len) {
                 return Value::heap(self.heap.alloc_ascii_piece_settled(s_idx, r));
             }
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            if let Some((packed, slot)) = packed_miss {
+                let raw = (packed & !crate::heap::STR_MIRROR_INLINE_BIT).to_le_bytes();
+                let js = crate::heap::JsStr::from_ascii_slice(&raw[..len]);
+                return Value::heap(
+                    self.heap
+                        .alloc_str_settled_packed_ascii_known(js, packed, slot),
+                );
+            }
             let js = match self.heap.get(s_idx) {
                 HeapObj::Str(js) => crate::heap::JsStr::from_ascii_slice(&js.as_bytes()[r]),
                 _ => return Value::heap(crate::heap::INTERN_EMPTY),
             };
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(feature = "jit", target_arch = "x86_64", feature = "safe-sandbox"))]
             let idx = if len <= 8 && self.jit_enabled {
                 self.heap.alloc_str_settled_packed_ascii(js)
             } else {
                 self.heap.alloc_str_settled(js)
             };
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            #[cfg(not(all(feature = "jit", target_arch = "x86_64", feature = "safe-sandbox")))]
             let idx = self.heap.alloc_str_settled(js);
             return Value::heap(idx);
         }

@@ -597,6 +597,43 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_D3_SELF_CALL_DIRECT=1`: route non-tail recursive dynamic D3
+    /// calls through `d3_table[fid]` + indirect `call r11` instead of direct
+    /// `call => d3_self_entry` when `fid == self_fid` (same-binary A/B, Step 47C).
+    fn opt_d3_self_call_direct_enabled() = "ZIPP_NO_D3_SELF_CALL_DIRECT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_STRICT_EQ_FID_FIRST=1`: revert `HotMirror::fid`-first checks
+    /// in `<stub:strict_eq>`, `emit_strict_eq_h` branch fallthrough elision,
+    /// and `Op::StrCase` mirror-base reuse (same-binary A/B, Step 47D).
+    fn opt_strict_eq_fid_first_on() = "ZIPP_NO_OPT_STRICT_EQ_FID_FIRST"
+}
+
+#[inline]
+pub(crate) fn opt_strict_eq_fid_first_enabled() -> bool {
+    opt_strict_eq_fid_first_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_STUB_MICRO_TRIM=1`: disable `<stub:arr_search>` loop-hoisted
+    /// `this_mirror` base + `fid`-first checks and `<stub:coll_lookup>` single
+    /// `(coll_idx << 2) | op` tag computation (same-binary A/B, Step 47E).
+    fn stub_micro_trim_on() = "ZIPP_NO_STUB_MICRO_TRIM"
+}
+
+#[inline]
+pub(crate) fn stub_micro_trim_enabled() -> bool {
+    stub_micro_trim_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_DISP8_LOADS=1`: emit 4-byte `disp32` encodings for Tier-O
+    /// `LoadSlot` / `StoreSlot` offsets even when `0..=127` (same-binary A/B, Step 47F).
+    fn opt_disp8_loads_enabled() = "ZIPP_NO_OPT_DISP8_LOADS"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_STUB_MICRO_OPT=1`: disable `<stub:arr_search>` `atom_loop`
     /// push/reload trimming and index-0 heap identity fast path
     /// (same-binary A/B, Step 45E).
