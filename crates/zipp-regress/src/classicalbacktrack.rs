@@ -816,6 +816,19 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         budget: &mut MatchBudget,
     ) -> Option<(Input::Position, Input::Position)> {
         let (min, max) = bounds;
+        // In size-constrained `compact-utf16` builds, dispatch forward SCM loops
+        // through `scm::Dyn` just like `back_loop_body`, collapsing 11×N
+        // `scan_scm_loop` monomorphizations into one per `Input` with identical
+        // matching and budget-exhaustion boundaries.
+        #[cfg(feature = "compact-utf16")]
+        {
+            let insn = re.insns.iat(ip + 1);
+            if let &Insn::Char(c) | &Insn::CharICase(c) = insn {
+                <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
+            }
+            Self::run_scm_loop_impl(input, pos, min, max, dir, scm::Dyn { re, insn }, budget)
+        }
+        #[cfg(not(feature = "compact-utf16"))]
         match re.insns.iat(ip + 1) {
             &Insn::Char(c) => {
                 let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;

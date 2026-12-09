@@ -3661,9 +3661,12 @@ impl<'p> Vm<'p> {
                         regress::CompileError::ProgramTooLarge => Thrown::from_static(
                             "RangeError: compiled regular expression exceeds the sandbox limit",
                         ),
-                        regress::CompileError::Syntax(e) => Thrown(format!(
-                            "SyntaxError: Invalid regular expression: /{source}/: {e}"
-                        )),
+                        regress::CompileError::Syntax(e) => Thrown::join(&[
+                            "SyntaxError: Invalid regular expression: /",
+                            &source,
+                            "/: ",
+                            &e.to_string(),
+                        ]),
                     })?;
                     self.preflight_regex_program(&r)?;
                     let rc = std::sync::Arc::new(r);

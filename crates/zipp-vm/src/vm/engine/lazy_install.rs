@@ -68,7 +68,11 @@ impl<'p> Vm<'p> {
     /// adds. A compile error is thrown where the call is.
     pub(crate) fn lazy_install(&mut self, fid: u32) -> Result<(), Thrown> {
         let Some(mut session) = self.lazy.take() else {
-            return Err(Thrown(format!("internal: function {fid} is a stub but nothing compiles it")));
+            return Err(Thrown::join(&[
+                "internal: function ",
+                &fid.to_string(),
+                " is a stub but nothing compiles it",
+            ]));
         };
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::Compile);
         let footprint = crate::heap::footprint_bytes();
@@ -92,7 +96,14 @@ impl<'p> Vm<'p> {
         let crate::compile::LazyBody { base, mut root, nested } = body;
         let stub = self.func(fid as usize);
         if let Some(why) = crate::compile::stub_mismatch(stub, &root) {
-            return Err(Thrown(format!("internal: stub {fid} ({}) does not match its body: {why}", stub.name)));
+            return Err(Thrown::join(&[
+                "internal: stub ",
+                &fid.to_string(),
+                " (",
+                &stub.name,
+                ") does not match its body: ",
+                &why.to_string(),
+            ]));
         }
         // What the stub's maker set on it after its compile call.
         root.name = stub.name.clone();
@@ -224,7 +235,13 @@ impl<'p> Vm<'p> {
         }
         let name = session
             .global_name(slot)
-            .ok_or_else(|| Thrown(format!("internal: deferred code names global slot {slot}, which has no name")))?
+            .ok_or_else(|| {
+                Thrown::join(&[
+                    "internal: deferred code names global slot ",
+                    &slot.to_string(),
+                    ", which has no name",
+                ])
+            })?
             .to_string();
         let realm = self.active_realm.take();
         let live = self.eval_global_slot(&name);

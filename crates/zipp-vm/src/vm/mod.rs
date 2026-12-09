@@ -3501,7 +3501,7 @@ pub struct Vm<'p> {
     /// receiving a fresh literal representation, so none of its literals enter
     /// the shared cache.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-    const_string_cache_funcs: rustc_hash::FxHashMap<u32, bool>,
+    const_string_cache_funcs: rustc_hash::FxHashMap<u32, u32>,
     /// Latched at VM construction so `ZIPP_NO_CONST_STRING_CACHE=1` is a
     /// same-binary ablation with no environment lookup in the dispatch loop.
     const_string_cache_enabled: bool,
@@ -3819,7 +3819,7 @@ pub struct Vm<'p> {
     opt_poly_obs: rustc_hash::FxHashMap<(u32, u32), Vec<(u32, u32)>>,
     /// Number of poly-shape replans performed per Tier O caller `func_id` (capped at 2).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    opt_poly_replans: rustc_hash::FxHashMap<u32, u8>,
+    opt_poly_replans: rustc_hash::FxHashMap<u32, u32>,
     /// Callers that observed at least one new `(shape, slot)` during their current
     /// poly-harvest budget window and should replan once their budget hits 0.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -4105,7 +4105,7 @@ pub struct Vm<'p> {
     /// keyed by heap index; an entry leaves when its twin is built. A reused
     /// index only moves when a twin gets built. Holds no `Value`s; cleared
     /// wholesale at a small cap.
-    regex_twin_defer: rustc_hash::FxHashMap<u32, u8>,
+    regex_twin_defer: rustc_hash::FxHashMap<u32, u32>,
     /// Emptied `Frame::handlers` buffers for the next frame's first `try`
     /// push (see `handler_pool`). Holds no `Value`s.
     handler_pool: Vec<Vec<Handler>>,
@@ -5173,7 +5173,7 @@ pub struct Vm<'p> {
     /// ids, so a memo computed on this VM's thread stays valid for its life;
     /// (fid, plan) keys are append-only over the program + eval tables, so an
     /// entry can never alias a different plan.
-    finalize_shapes: rustc_hash::FxHashMap<(u32, u16), u32>,
+    finalize_shapes: rustc_hash::FxHashMap<(u32, u32), u32>,
     /// `finalize_shapes`' direct-mapped front (`Vm::finalize_shape`):
     /// (function, plan, shape), `(u32::MAX, u16::MAX, _)` empty.
     finalize_memo: [(u32, u16, u32); natives::FINALIZE_MEMO_SLOTS],
@@ -5557,7 +5557,7 @@ pub struct Vm<'p> {
     /// *ISO* date in `fields`; the calendar is the view applied on read
     /// (see `vm/temporal/calendar.rs`).
     #[cfg(not(feature = "wasm-lite"))]
-    temporal_cal: rustc_hash::FxHashMap<u32, u8>,
+    temporal_cal: rustc_hash::FxHashMap<u32, u32>,
     intl_ns: u32,
     intl_ctors: [u32; native::INTL_KINDS],
     intl_protos: [u32; native::INTL_KINDS],

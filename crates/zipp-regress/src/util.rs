@@ -166,6 +166,60 @@ impl<T> SliceHelp for [T] {
     }
 }
 
+#[inline(never)]
+fn sift_down(mut root: usize, end: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
+    loop {
+        let mut child = root * 2 + 1;
+        if child >= end {
+            break;
+        }
+        if child + 1 < end && op(child, child + 1, false) {
+            child += 1;
+        }
+        if !op(root, child, false) {
+            break;
+        }
+        op(root, child, true);
+        root = child;
+    }
+}
+
+/// Zero-allocation, worst-case `O(n log n)` iterative heapsort driven through
+/// one `dyn` callback (`do_swap == false` tests `a < b`; `do_swap == true`
+/// swaps `a` and `b`). Replaces stdlib `ipnsort` (~4–9 KB per monomorphization)
+/// on cold sort sites while keeping anti-DoS `O(n log n)` bounds and OOM safety.
+#[inline(never)]
+fn heapsort_by_op(n: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
+    if n < 2 {
+        return;
+    }
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(start, n, op);
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        op(0, end, true);
+        sift_down(0, end, op);
+    }
+}
+
+/// In-place unstable `O(n log n)` sort with zero heap allocations for cold
+/// call sites (including OOM-sensitive sandbox paths).
+#[doc(hidden)]
+pub fn cold_sort_unstable_by<T>(s: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    heapsort_by_op(s.len(), &mut |a, b, do_swap| {
+        if do_swap {
+            s.swap(a, b);
+            false
+        } else {
+            cmp(&s[a], &s[b]) == Ordering::Less
+        }
+    });
+}
+
 /// Sort `order`, a permutation of positions, by `cmp`, ties by position.
 ///
 /// Each `sort_by` with its own closure, and each `sort()` on its own element
@@ -176,7 +230,15 @@ impl<T> SliceHelp for [T] {
 #[doc(hidden)]
 #[inline(never)]
 pub fn sort_positions(order: &mut [usize], cmp: &mut dyn FnMut(usize, usize) -> Ordering) {
-    order.sort_unstable_by(|&a, &b| cmp(a, b).then(a.cmp(&b)));
+    heapsort_by_op(order.len(), &mut |a, b, do_swap| {
+        if do_swap {
+            order.swap(a, b);
+            false
+        } else {
+            let (oa, ob) = (order[a], order[b]);
+            cmp(oa, ob).then(oa.cmp(&ob)) == Ordering::Less
+        }
+    });
 }
 
 #[inline(never)]
@@ -200,6 +262,11 @@ fn apply_permutation(mut order: Vec<usize>, swap: &mut dyn FnMut(usize, usize)) 
     }
 }
 
+#[inline(never)]
+fn apply_permutation_slice<T>(v: &mut [T], order: Vec<usize>) {
+    apply_permutation(order, &mut |a, b| v.swap(a, b));
+}
+
 /// `v.sort_by(cmp)`, stable, through [`sort_positions`]. For cold call
 /// sites only: each comparison is an indirect call, and a sort of two or more
 /// elements allocates a single position vector and permutes `v` in place.
@@ -210,7 +277,7 @@ pub fn cold_sort_by<T>(v: &mut Vec<T>, mut cmp: impl FnMut(&T, &T) -> Ordering) 
         return;
     }
     let order = sorted_order(n, &mut |a, b| cmp(&v[a], &v[b]));
-    apply_permutation(order, &mut |a, b| v.swap(a, b));
+    apply_permutation_slice(v, order);
 }
 
 // Given a byte \p b, keep its low \p mask bits, and then shift left by \p shift.

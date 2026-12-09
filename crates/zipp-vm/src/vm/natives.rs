@@ -1656,7 +1656,7 @@ impl<'p> Vm<'p> {
         plan: &crate::bytecode::StaticKeyPlan,
         slot: usize,
     ) -> u32 {
-        let shape = if let Some(&shape) = self.finalize_shapes.get(&(func_id, plan_idx)) {
+        let shape = if let Some(&shape) = self.finalize_shapes.get(&(func_id, u32::from(plan_idx))) {
             shape
         } else {
             let data = crate::shape::attr_bits(true, true, true, false);
@@ -1664,7 +1664,7 @@ impl<'p> Vm<'p> {
             for key in plan.keys() {
                 shape = crate::shape::add(shape, key, data);
             }
-            self.finalize_shapes.insert((func_id, plan_idx), shape);
+            self.finalize_shapes.insert((func_id, u32::from(plan_idx)), shape);
             shape
         };
         self.finalize_memo[slot] = (func_id, plan_idx, shape);

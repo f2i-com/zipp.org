@@ -15,6 +15,42 @@ const MODULE_NOT_FOUND: &str = "TypeError: module not found";
 const CONFINED_MODULE_COUNT_LIMIT: usize = 256;
 const CONFINED_MODULE_TOTAL_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 const CONFINED_MODULE_RECURSION_LIMIT: u32 = 64;
+const _: () = {
+    assert!(CONFINED_MODULE_COUNT_LIMIT == 256);
+    assert!(CONFINED_MODULE_TOTAL_BYTES_LIMIT == 67_108_864);
+    assert!(CONFINED_MODULE_RECURSION_LIMIT == 64);
+};
+
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+#[cold]
+#[inline(never)]
+fn err_module_size_limit(limit: u64) -> Thrown {
+    Thrown::join(&[
+        "RangeError: module exceeds the sandbox size limit of ",
+        &limit.to_string(),
+        " bytes",
+    ])
+}
+
+#[allow(dead_code)]
+#[cold]
+#[inline(never)]
+fn err_resolve_spec(spec: &str) -> Thrown {
+    Thrown::join(&["TypeError: Failed to resolve module specifier '", spec, "'"])
+}
+
+#[allow(dead_code)]
+#[cold]
+#[inline(never)]
+fn err_no_export(spec: &str, name: &str) -> Thrown {
+    Thrown::join(&[
+        "SyntaxError: The requested module '",
+        spec,
+        "' does not provide an export named '",
+        name,
+        "'",
+    ])
+}
 
 /// An absolute path as a `file:` URL, as Node's `url.pathToFileURL(path).href`
 /// writes it (and so `import.meta.url`): on Windows `\` is a separator and a
@@ -373,9 +409,9 @@ impl<'p> Vm<'p> {
             return f(self);
         }
         if self.module_load_depth >= CONFINED_MODULE_RECURSION_LIMIT {
-            return Err(Thrown(format!(
-                "RangeError: sandbox module recursion limit of {CONFINED_MODULE_RECURSION_LIMIT} exceeded"
-            )));
+            return Err(Thrown::from_static(
+                "RangeError: sandbox module recursion limit of 64 exceeded",
+            ));
         }
         self.module_load_depth += 1;
         let result = f(self);
@@ -389,25 +425,21 @@ impl<'p> Vm<'p> {
         };
         let already_seen = self.module_read_bytes.contains_key(path);
         if !already_seen && self.module_read_bytes.len() >= CONFINED_MODULE_COUNT_LIMIT {
-            return Err(Thrown(format!(
-                "RangeError: sandbox module count limit of {CONFINED_MODULE_COUNT_LIMIT} exceeded"
-            )));
+            return Err(Thrown::from_static(
+                "RangeError: sandbox module count limit of 256 exceeded",
+            ));
         }
-        let meta = std::fs::metadata(path).map_err(|_| Thrown(MODULE_NOT_FOUND.into()))?;
+        let meta = std::fs::metadata(path).map_err(|_| Thrown::from_static(MODULE_NOT_FOUND))?;
         if meta.len() > limit {
-            return Err(Thrown(format!(
-                "RangeError: module exceeds the sandbox size limit of {limit} bytes"
-            )));
+            return Err(err_module_size_limit(limit));
         }
-        let file = std::fs::File::open(path).map_err(|_| Thrown(MODULE_NOT_FOUND.into()))?;
+        let file = std::fs::File::open(path).map_err(|_| Thrown::from_static(MODULE_NOT_FOUND))?;
         let mut bytes = Vec::new();
         file.take(limit + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| Thrown(MODULE_NOT_FOUND.into()))?;
+            .map_err(|_| Thrown::from_static(MODULE_NOT_FOUND))?;
         if bytes.len() as u64 > limit {
-            return Err(Thrown(format!(
-                "RangeError: module exceeds the sandbox size limit of {limit} bytes"
-            )));
+            return Err(err_module_size_limit(limit));
         }
 
         // Charge a canonical path once at its observed high-water mark. This
@@ -421,9 +453,9 @@ impl<'p> Vm<'p> {
             .checked_add(growth)
             .filter(|&n| n <= CONFINED_MODULE_TOTAL_BYTES_LIMIT)
             .ok_or_else(|| {
-                Thrown(format!(
-                    "RangeError: sandbox aggregate module size limit of {CONFINED_MODULE_TOTAL_BYTES_LIMIT} bytes exceeded"
-                ))
+                Thrown::from_static(
+                    "RangeError: sandbox aggregate module size limit of 67108864 bytes exceeded",
+                )
             })?;
         if !already_seen || observed > previous {
             self.module_read_bytes
@@ -840,7 +872,7 @@ impl<'p> Vm<'p> {
                         _ => self.alloc_str(text),
                     }
                 }
-                _ => return Err(Thrown(format!("TypeError: unsupported module type '{t}'"))),
+                _ => return Err(Thrown::join(&["TypeError: unsupported module type '", t, "'"])),
             };
             // Keep the globals backing allocation immovable. Native code pins
             // its base for an activation and JIT property ways may point at a
@@ -1210,10 +1242,7 @@ impl<'p> Vm<'p> {
                     if confined {
                         err
                     } else {
-                        Thrown(format!(
-                            "TypeError: Failed to resolve module specifier '{}'",
-                            e.specifier
-                        ))
+                        err_resolve_spec(&e.specifier)
                     }
                 })?;
                 resolved_specs.insert(e.specifier.as_str(), (dep_raw, dep_canon));
@@ -1265,10 +1294,11 @@ impl<'p> Vm<'p> {
                             let mut seen = std::collections::HashSet::new();
                             self.prescan_module_requests(&dep_canon, &mut seen)?;
                         }
-                        return Err(Thrown(format!(
-                            "SyntaxError: The requested module '{}' does not provide a module source",
-                            e.specifier
-                        )));
+                        return Err(Thrown::join(&[
+                            "SyntaxError: The requested module '",
+                            &e.specifier,
+                            "' does not provide a module source",
+                        ]));
                     }
                     IN::DeferNamespace => {
                         let ns = self.deferred_namespace_for(&dep_raw, e.mtype.as_deref())?;
@@ -1295,10 +1325,7 @@ impl<'p> Vm<'p> {
                                             import_aliases.insert(e.local_slot, slot);
                                         }
                                         None => {
-                                            return Err(Thrown(format!(
-                                                "SyntaxError: The requested module '{}' does not provide an export named '{n}'",
-                                                e.specifier
-                                            )))
+                                            return Err(err_no_export(&e.specifier, n))
                                         }
                                     }
                                 }
@@ -1313,10 +1340,7 @@ impl<'p> Vm<'p> {
                                     import_aliases.insert(e.local_slot, slot);
                                 }
                                 None => {
-                                    return Err(Thrown(format!(
-                                        "SyntaxError: The requested module '{}' does not provide an export named '{n}'",
-                                        e.specifier
-                                    )))
+                                    return Err(err_no_export(&e.specifier, n))
                                 }
                             }
                         } else {
@@ -1325,10 +1349,7 @@ impl<'p> Vm<'p> {
                                     import_aliases.insert(e.local_slot, slot);
                                 }
                                 None => {
-                                    return Err(Thrown(format!(
-                                        "SyntaxError: The requested module '{}' does not provide an export named '{n}'",
-                                        e.specifier
-                                    )))
+                                    return Err(err_no_export(&e.specifier, n))
                                 }
                             }
                         }
@@ -1345,10 +1366,7 @@ impl<'p> Vm<'p> {
                                             import_aliases.insert(e.local_slot, slot);
                                         }
                                         None => {
-                                            return Err(Thrown(format!(
-                                                "SyntaxError: The requested module '{}' does not provide an export named 'default'",
-                                                e.specifier
-                                            )))
+                                            return Err(err_no_export(&e.specifier, "default"))
                                         }
                                     }
                                 }
@@ -1360,10 +1378,7 @@ impl<'p> Vm<'p> {
                                     import_aliases.insert(e.local_slot, slot);
                                 }
                                 None => {
-                                    return Err(Thrown(format!(
-                                        "SyntaxError: The requested module '{}' does not provide an export named 'default'",
-                                        e.specifier
-                                    )))
+                                    return Err(err_no_export(&e.specifier, "default"))
                                 }
                             }
                         } else {
@@ -1372,10 +1387,7 @@ impl<'p> Vm<'p> {
                                     import_aliases.insert(e.local_slot, slot);
                                 }
                                 None => {
-                                    return Err(Thrown(format!(
-                                        "SyntaxError: The requested module '{}' does not provide an export named 'default'",
-                                        e.specifier
-                                    )))
+                                    return Err(err_no_export(&e.specifier, "default"))
                                 }
                             }
                         }
@@ -1706,9 +1718,7 @@ impl<'p> Vm<'p> {
             if let Some(slot) = self.resolve_export(&dep, imported, None)? {
                 full.push((exported.clone(), slot));
             } else if !typescript {
-                return Err(Thrown(format!(
-                    "SyntaxError: The requested module '{spec}' does not provide an export named '{imported}'"
-                )));
+                return Err(err_no_export(spec, imported));
             }
             // `resolve_export` answers from the namespace maps without
             // re-entering the loader: the evaluation edge is taken here.
@@ -1771,9 +1781,11 @@ impl<'p> Vm<'p> {
                 .get(&ns_idx)
                 .is_some_and(|s| s.contains(name))
             {
-                return Err(Thrown(format!(
-                    "SyntaxError: The requested module contains conflicting star exports for name '{name}'"
-                )));
+                return Err(Thrown::join(&[
+                    "SyntaxError: The requested module contains conflicting star exports for name '",
+                    name,
+                    "'",
+                ]));
             }
             Ok(())
         };
@@ -1827,10 +1839,7 @@ impl<'p> Vm<'p> {
             if confined {
                 err
             } else {
-                Thrown(format!(
-                    "TypeError: Failed to resolve module specifier '{}'",
-                    raw_path.display()
-                ))
+                err_resolve_spec(&raw_path.to_string_lossy())
             }
         })?;
         // Keyed by (path, type): the same file imported with and without
@@ -2156,10 +2165,7 @@ impl<'p> Vm<'p> {
             if confined || err.0 != MODULE_NOT_FOUND {
                 err
             } else {
-                Thrown(format!(
-                    "TypeError: Failed to resolve module specifier '{}'",
-                    path.display()
-                ))
+                err_resolve_spec(&path.to_string_lossy())
             }
         })?;
         let ast = crate::lang::ts::parse_module_file(&path, &code).map_err(Thrown)?;
@@ -2198,9 +2204,7 @@ impl<'p> Vm<'p> {
                     if confined {
                         err
                     } else {
-                        Thrown(format!(
-                            "TypeError: Failed to resolve module specifier '{spec}'"
-                        ))
+                        err_resolve_spec(&spec)
                     }
                 })?;
                 out.push((canon, phase));

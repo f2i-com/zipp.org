@@ -1674,6 +1674,9 @@ where
         // roughly ascending order once the pool runs dry), which the
         // run-detecting stable sort merges in about linear time; the
         // unstable sort paid the full n log n for it.
+        #[cfg(target_arch = "wasm32")]
+        crate::cold_sort::sort_unstable_by(pool, |a, b| addr(a).cmp(&addr(b)));
+        #[cfg(not(target_arch = "wasm32"))]
         pool.sort_by_key(|item| addr(item));
         false
     }

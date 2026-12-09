@@ -13225,12 +13225,12 @@ pub(crate) extern "win64" fn jit_opt_poly_harvest(
     if remaining == 0 {
         if vm.opt_poly_harvest_gained.remove(&caller_fid) {
             let entry = vm.opt_poly_replans.entry(caller_fid).or_insert(0);
-            if *entry < MAX_POLY_REPLANS {
+            if *entry < u32::from(MAX_POLY_REPLANS) {
                 *entry += 1;
                 vm.jit.opt_poly_replan(caller_fid);
             }
         } else {
-            vm.opt_poly_replans.insert(caller_fid, MAX_POLY_REPLANS);
+            vm.opt_poly_replans.insert(caller_fid, u32::from(MAX_POLY_REPLANS));
         }
     }
 }
@@ -13269,12 +13269,12 @@ pub(crate) extern "win64" fn jit_opt_keyed_get_harvest(
     if remaining == 0 {
         if vm.opt_poly_harvest_gained.remove(&caller_fid) {
             let entry = vm.opt_poly_replans.entry(caller_fid).or_insert(0);
-            if *entry < MAX_POLY_REPLANS {
+            if *entry < u32::from(MAX_POLY_REPLANS) {
                 *entry += 1;
                 vm.jit.opt_poly_replan(caller_fid);
             }
         } else {
-            vm.opt_poly_replans.insert(caller_fid, MAX_POLY_REPLANS);
+            vm.opt_poly_replans.insert(caller_fid, u32::from(MAX_POLY_REPLANS));
         }
     }
 }

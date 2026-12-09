@@ -3305,7 +3305,11 @@ impl<'p> Vm<'p> {
             } else {
                 let deleted = self.delete_property(this, &to.to_string())?;
                 if !self.truthy(deleted) {
-                    return Err(Thrown(format!("TypeError: cannot delete property '{to}'")));
+                    return Err(Thrown::join(&[
+                        "TypeError: cannot delete property '",
+                        &to.to_string(),
+                        "'",
+                    ]));
                 }
             }
             from += dir;
@@ -3398,9 +3402,11 @@ impl<'p> Vm<'p> {
     fn al_del(&mut self, this: Value, i: i64) -> Result<(), Thrown> {
         let r = self.delete_property(this, &i.to_string())?;
         if !self.truthy(r) {
-            return Err(Thrown(format!(
-                "TypeError: Cannot delete property '{i}' of an array-like object"
-            )));
+            return Err(Thrown::join(&[
+                "TypeError: Cannot delete property '",
+                &i.to_string(),
+                "' of an array-like object",
+            ]));
         }
         Ok(())
     }

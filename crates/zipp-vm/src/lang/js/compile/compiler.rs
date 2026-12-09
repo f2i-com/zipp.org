@@ -825,31 +825,10 @@ impl Compiler {
             // `arguments` as a genuine FORMAL PARAMETER is unaffected: the params
             // loop above puts it in both sets, which is correct, because then
             // paramNames really does contain it and the whole extension is skipped.
-            for s in body {
-                match s {
-                    ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
-                        for decl in &d.decls {
-                            capture::collect_pattern_names(&decl.id, &mut blockers);
-                            capture::collect_pattern_names(&decl.id, &mut protect);
-                        }
-                    }
-                    ast::Stmt::ClassDecl(c) => {
-                        if let Some(id) = &c.name {
-                            blockers.insert(id.to_string());
-                            protect.insert(id.to_string());
-                        }
-                    }
-                    // (Labelled top-level declarations too — see the hoist above.)
-                    _ => {
-                        if let Some(id) = labelled_fn_decl(s).and_then(|f| f.name.as_ref()) {
-                            blockers.insert(id.to_string());
-                        }
-                    }
-                }
-            }
+            collect_b33_body_blockers(body, &mut blockers, &mut protect);
             fc.protect_names = protect;
-            let mut b33 = rustc_hash::FxHashSet::default();
-            if is_script {
+            let b33 = if is_script {
+                let mut b33 = rustc_hash::FxHashSet::default();
                 // SCRIPT level: an existing top-level FUNCTION name is NOT a
                 // blocker — the block function UPDATES its global binding at
                 // declaration evaluation (B.3.3.3 SetMutableBinding; the
@@ -886,32 +865,10 @@ impl Compiler {
                         fc.cx.record_hoisted_global(slot);
                     }
                 }
+                b33
             } else {
-                for s in body {
-                    collect_b33_block_fns(s, false, &blockers, &mut b33);
-                }
-                // Sorted: declare_local() below allocates registers in this order.
-                for name in &sorted_name_vec(&b33) {
-                    if name == "arguments" && fc.arguments_reg.is_some() {
-                        // FunctionDeclarationInstantiation already created this
-                        // binding. Keep the arguments object until the block's
-                        // declaration evaluates; b33_names still makes a lexical
-                        // block function and emits its later outer update. An
-                        // arrow has no own arguments object and needs a var.
-                        continue;
-                    }
-                    // CreateMutableBinding + InitializeBinding(undefined) at entry.
-                    let reg = fc.declare_local(name);
-                    if fc.cell_regs.contains(&reg) {
-                        let t = fc.temp();
-                        fc.emit(Instr::LoadUndefined { dst: t });
-                        fc.emit(Instr::CellSet { cell: reg, src: t });
-                        fc.dec_next_reg(1);
-                    } else {
-                        fc.emit(Instr::LoadUndefined { dst: reg });
-                    }
-                }
-            }
+                fc.declare_b33_local_fns(body, &blockers, true)
+            };
             fc.b33_names = b33;
         }
 
@@ -1114,43 +1071,10 @@ impl Compiler {
         // `typeof x; let x;` throws ReferenceError. The textual declaration
         // reuses the cell (entry_lexicals), ending the TDZ.
         if is_script && fc.cx.eval_locals {
-            let mut lex = rustc_hash::FxHashSet::default();
-            let mut const_lex = rustc_hash::FxHashSet::default();
-            for s in body {
-                match s {
-                    ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
-                        let is_const = matches!(
-                            d.kind,
-                            ast::VarKind::Const | ast::VarKind::Using | ast::VarKind::AwaitUsing
-                        );
-                        for decl in &d.decls {
-                            capture::collect_pattern_names(&decl.id, &mut lex);
-                            if is_const {
-                                capture::collect_pattern_names(&decl.id, &mut const_lex);
-                            }
-                        }
-                    }
-                    ast::Stmt::ClassDecl(c) => {
-                        if let Some(id) = &c.name {
-                            lex.insert(id.to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let (lex, const_lex) = collect_direct_lexicals(body, true);
             // Sorted: alloc_reg() below, so raw HashSet order would permute cell registers.
             for name in &crate::compile::helpers::sorted_name_vec(&lex) {
-                if !fc.scopes[0].binds(name) {
-                    let r = fc.alloc_reg();
-                    fc.scopes[0].push((name.clone(), r));
-                    fc.emit(Instr::MakeCellTdz { reg: r });
-                    fc.cell_regs.insert(r);
-                    fc.entry_lexicals.insert(name.clone());
-                    fc.entry_tdz_cells.insert(r);
-                    if const_lex.contains(name) {
-                        fc.pre_const_cells.insert(r);
-                    }
-                }
+                fc.emit_entry_tdz_cell(name, const_lex.contains(name));
             }
         }
 
@@ -1212,31 +1136,7 @@ impl Compiler {
                 if let Some(areg) = fc.arguments_reg {
                     fc.uses_arguments = true;
                     let body_reg = fc.declare_local("arguments");
-                    match (
-                        fc.cell_regs.contains(&areg),
-                        fc.cell_regs.contains(&body_reg),
-                    ) {
-                        (false, false) => fc.emit(Instr::Move {
-                            dst: body_reg,
-                            src: areg,
-                        }),
-                        (false, true) => fc.emit(Instr::CellSet {
-                            cell: body_reg,
-                            src: areg,
-                        }),
-                        (true, false) => fc.emit(Instr::CellGet {
-                            dst: body_reg,
-                            cell: areg,
-                        }),
-                        (true, true) => {
-                            let t = fc.alloc_reg();
-                            fc.emit(Instr::CellGet { dst: t, cell: areg });
-                            fc.emit(Instr::CellSet {
-                                cell: body_reg,
-                                src: t,
-                            });
-                        }
-                    }
+                    fc.copy_binding_reg(areg, body_reg);
                 }
             }
         }
@@ -1834,43 +1734,10 @@ impl Compiler {
                 if !is_strict {
                     let mut blockers: HashSet<String> = fc.param_names.iter().cloned().collect();
                     blockers.extend(param_pattern_leaves(&a.params));
-                    for s in &b.stmts {
-                        match s {
-                            ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
-                                for decl in &d.decls {
-                                    capture::collect_pattern_names(&decl.id, &mut blockers);
-                                }
-                            }
-                            ast::Stmt::ClassDecl(c) => {
-                                if let Some(id) = &c.name {
-                                    blockers.insert(id.to_string());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    fc.protect_names = blockers.clone();
-                    for s in &b.stmts {
-                        if let Some(id) = labelled_fn_decl(s).and_then(|f| f.name.as_ref()) {
-                            blockers.insert(id.to_string());
-                        }
-                    }
-                    let mut b33 = HashSet::default();
-                    for s in &b.stmts {
-                        collect_b33_block_fns(s, false, &blockers, &mut b33);
-                    }
-                    for name in &sorted_name_vec(&b33) {
-                        let reg = fc.declare_local(name);
-                        if fc.cell_regs.contains(&reg) {
-                            let t = fc.temp();
-                            fc.emit(Instr::LoadUndefined { dst: t });
-                            fc.emit(Instr::CellSet { cell: reg, src: t });
-                            fc.dec_next_reg(1);
-                        } else {
-                            fc.emit(Instr::LoadUndefined { dst: reg });
-                        }
-                    }
-                    fc.b33_names = b33;
+                    let mut protect = blockers.clone();
+                    collect_b33_body_blockers(&b.stmts, &mut blockers, &mut protect);
+                    fc.protect_names = protect;
+                    fc.b33_names = fc.declare_b33_local_fns(&b.stmts, &blockers, false);
                 }
                 // hoist nested function declarations (same as a normal body)
                 for s in &b.stmts {
@@ -1908,21 +1775,7 @@ impl Compiler {
                 // this — it is why react-router could not resolve its own helpers.
                 {
                     let (lex, early_cell) = capture::arrow_entry_lexicals(&b.stmts);
-                    let mut const_lex = rustc_hash::FxHashSet::default();
-                    for s in &b.stmts {
-                        if let ast::Stmt::VarDecl(d) = s {
-                            if matches!(
-                                d.kind,
-                                ast::VarKind::Const
-                                    | ast::VarKind::Using
-                                    | ast::VarKind::AwaitUsing
-                            ) {
-                                for decl in &d.decls {
-                                    capture::collect_pattern_names(&decl.id, &mut const_lex);
-                                }
-                            }
-                        }
-                    }
+                    let (_, const_lex) = collect_direct_lexicals(&b.stmts, false);
                     // Sorted: alloc_reg() below, so raw HashSet order would permute cell registers.
                     for name in &crate::compile::helpers::sorted_name_vec(&lex) {
                         // Captures/direct eval need address-stable storage;
@@ -1934,20 +1787,8 @@ impl Compiler {
                             || fc.captured.contains(name)
                             || fc.box_all_locals
                             || early_cell.contains(name);
-                        if needs_cell && !fc.scopes[0].binds(name) {
-                            let r = fc.alloc_reg();
-                            fc.scopes[0].push((name.clone(), r));
-                            fc.emit(Instr::MakeCellTdz { reg: r });
-                            fc.cell_regs.insert(r);
-                            fc.entry_lexicals.insert(name.clone());
-                            // The cell now EXISTS, so an assignment before the
-                            // textual declaration resolves to it and would emit a
-                            // plain `CellSet`, writing straight through the TDZ.
-                            // A read always threw, which is why this looked fine.
-                            fc.entry_tdz_cells.insert(r);
-                            if const_lex.contains(name) {
-                                fc.pre_const_cells.insert(r);
-                            }
+                        if needs_cell {
+                            fc.emit_entry_tdz_cell(name, const_lex.contains(name));
                         }
                     }
                 }
@@ -2102,7 +1943,132 @@ mod m1_tests {
     }
 }
 
+#[inline(never)]
+fn collect_b33_body_blockers(
+    body: &[ast::Stmt],
+    blockers: &mut HashSet<String>,
+    protect: &mut HashSet<String>,
+) {
+    for s in body {
+        match s {
+            ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
+                for decl in &d.decls {
+                    capture::collect_pattern_names(&decl.id, blockers);
+                    capture::collect_pattern_names(&decl.id, protect);
+                }
+            }
+            ast::Stmt::ClassDecl(c) => {
+                if let Some(id) = &c.name {
+                    blockers.insert(id.to_string());
+                    protect.insert(id.to_string());
+                }
+            }
+            _ => {
+                if let Some(id) = labelled_fn_decl(s).and_then(|f| f.name.as_ref()) {
+                    blockers.insert(id.to_string());
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn collect_direct_lexicals(
+    body: &[ast::Stmt],
+    collect_all: bool,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut lex = HashSet::default();
+    let mut const_lex = HashSet::default();
+    for s in body {
+        match s {
+            ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
+                let is_const = matches!(
+                    d.kind,
+                    ast::VarKind::Const | ast::VarKind::Using | ast::VarKind::AwaitUsing
+                );
+                for decl in &d.decls {
+                    if collect_all {
+                        capture::collect_pattern_names(&decl.id, &mut lex);
+                    }
+                    if is_const {
+                        capture::collect_pattern_names(&decl.id, &mut const_lex);
+                    }
+                }
+            }
+            ast::Stmt::ClassDecl(c) if collect_all => {
+                if let Some(id) = &c.name {
+                    lex.insert(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    (lex, const_lex)
+}
+
 impl<'a> FnCompiler<'a> {
+    #[inline(never)]
+    fn declare_b33_local_fns(
+        &mut self,
+        body: &[ast::Stmt],
+        blockers: &HashSet<String>,
+        skip_arguments: bool,
+    ) -> HashSet<String> {
+        let mut b33 = HashSet::default();
+        for s in body {
+            collect_b33_block_fns(s, false, blockers, &mut b33);
+        }
+        // Sorted: declare_local() below allocates registers in this order.
+        for name in &sorted_name_vec(&b33) {
+            if skip_arguments && name == "arguments" && self.arguments_reg.is_some() {
+                continue;
+            }
+            let reg = self.declare_local(name);
+            if self.cell_regs.contains(&reg) {
+                let t = self.temp();
+                self.emit(Instr::LoadUndefined { dst: t });
+                self.emit(Instr::CellSet { cell: reg, src: t });
+                self.dec_next_reg(1);
+            } else {
+                self.emit(Instr::LoadUndefined { dst: reg });
+            }
+        }
+        b33
+    }
+
+    #[inline(never)]
+    fn emit_entry_tdz_cell(&mut self, name: &str, is_const: bool) {
+        if !self.scopes[0].binds(name) {
+            let r = self.alloc_reg();
+            self.scopes[0].push((name.to_string(), r));
+            self.emit(Instr::MakeCellTdz { reg: r });
+            self.cell_regs.insert(r);
+            self.entry_lexicals.insert(name.to_string());
+            self.entry_tdz_cells.insert(r);
+            if is_const {
+                self.pre_const_cells.insert(r);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn copy_binding_reg(&mut self, src: u16, dst: u16) {
+        match (
+            self.cell_regs.contains(&src),
+            self.cell_regs.contains(&dst),
+        ) {
+            (false, false) => self.emit(Instr::Move { dst, src }),
+            (false, true) => self.emit(Instr::CellSet { cell: dst, src }),
+            (true, false) => self.emit(Instr::CellGet { dst, cell: src }),
+            (true, true) => {
+                let t = self.temp();
+                self.emit(Instr::CellGet { dst: t, cell: src });
+                self.emit(Instr::CellSet { cell: dst, src: t });
+                self.dec_next_reg(1);
+            }
+        }
+    }
+
     /// FunctionDeclarationInstantiation step 28: a parameter list with
     /// expressions gives the body a SEPARATE var environment, where a `var`
     /// (or top-level function) re-declaring a parameter is a new binding that
@@ -2114,6 +2080,7 @@ impl<'a> FnCompiler<'a> {
     /// every other function keeps one binding per name. (`arguments` has its
     /// own split in `compile_function_body`; a direct eval keeps the shared
     /// binding its site map was built for.)
+    #[inline(never)]
     fn split_param_scope_vars(&mut self, params_ast: Option<&ast::Params>, body: &[ast::Stmt]) {
         let Some(pa) = params_ast else {
             return;
@@ -2146,58 +2113,14 @@ impl<'a> FnCompiler<'a> {
                 continue;
             };
             let breg = self.declare_local(name);
-            match (
-                self.cell_regs.contains(&preg),
-                self.cell_regs.contains(&breg),
-            ) {
-                (false, false) => self.emit(Instr::Move {
-                    dst: breg,
-                    src: preg,
-                }),
-                (false, true) => self.emit(Instr::CellSet {
-                    cell: breg,
-                    src: preg,
-                }),
-                (true, false) => self.emit(Instr::CellGet {
-                    dst: breg,
-                    cell: preg,
-                }),
-                (true, true) => {
-                    let t = self.temp();
-                    self.emit(Instr::CellGet { dst: t, cell: preg });
-                    self.emit(Instr::CellSet { cell: breg, src: t });
-                    self.dec_next_reg(1);
-                }
-            }
+            self.copy_binding_reg(preg, breg);
         }
     }
 
     /// Allocate function-body lexical cells before hoisted closures capture them.
+    #[inline(never)]
     fn predeclare_body_lexicals(&mut self, body: &[ast::Stmt]) {
-        let mut lex = rustc_hash::FxHashSet::default();
-        let mut const_lex = rustc_hash::FxHashSet::default();
-        for s in body {
-            match s {
-                ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
-                    let is_const = matches!(
-                        d.kind,
-                        ast::VarKind::Const | ast::VarKind::Using | ast::VarKind::AwaitUsing
-                    );
-                    for decl in &d.decls {
-                        capture::collect_pattern_names(&decl.id, &mut lex);
-                        if is_const {
-                            capture::collect_pattern_names(&decl.id, &mut const_lex);
-                        }
-                    }
-                }
-                ast::Stmt::ClassDecl(c) => {
-                    if let Some(id) = &c.name {
-                        lex.insert(id.to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
+        let (lex, const_lex) = collect_direct_lexicals(body, true);
         // A lexical that earlier code of the body references can be reached in
         // its TDZ. Without a binding from entry, that reference resolved past it
         // (`q = 1; let q;` wrote, and `typeof c; let c;` read, an outer or
@@ -2207,42 +2130,12 @@ impl<'a> FnCompiler<'a> {
         // Sorted: this loop calls alloc_reg(), so raw HashSet order would
         // hand out CELL REGISTERS in a different order per compile.
         for name in &crate::compile::helpers::sorted_name_vec(&lex) {
-            // `box_all_locals` here means "this body references `eval`". A
-            // direct eval may name any of these lexicals, but
-            // `capture::captured_locals` cannot see inside the eval STRING, so
-            // `self.captured` does not list them. Without the cell at entry, the
-            // function declarations materialised just below — they compile
-            // BEFORE the body's textual statements — snapshot an environment
-            // with no such binding, and the eval inside one resolved the name
-            // as a global:
-            //   (function(){ let a=1; function f(){ return eval("a"); }
-            //                return f(); })()   // ReferenceError
-            // while the same code with a function EXPRESSION worked. That is
-            // what killed every sm/expressions/destructuring-array-default-*
-            // (their harness evals `class D extends C` from a nested function
-            // declaration, with `C` a lexical of the enclosing IIFE).
-            if (self.captured.contains(name)
+            if self.captured.contains(name)
                 || self.box_all_locals
                 || forward.contains(name)
-                || matches!(name.as_str(), "undefined" | "NaN" | "Infinity"))
-                && !self.scopes[0].binds(name)
+                || matches!(name.as_str(), "undefined" | "NaN" | "Infinity")
             {
-                // Box a TDZ cell: a read before the textual declaration runs
-                // (e.g. via a forward-materialised function) throws a
-                // ReferenceError rather than reading undefined.
-                let r = self.alloc_reg();
-                self.scopes[0].push((name.clone(), r));
-                self.emit(Instr::MakeCellTdz { reg: r });
-                self.cell_regs.insert(r);
-                self.entry_lexicals.insert(name.clone());
-                // A WRITE before the declaration takes the checked store, as
-                // in an arrow body (`entry_tdz_cells`); the declaration clears it.
-                self.entry_tdz_cells.insert(r);
-                if const_lex.contains(name) {
-                    self.pre_const_cells.insert(r);
-                }
-                // `const`-ness is also recorded by the textual declaration (which
-                // reuses this reg), so an assignment after it still TypeErrors.
+                self.emit_entry_tdz_cell(name, const_lex.contains(name));
             }
         }
     }

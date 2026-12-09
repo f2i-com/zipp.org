@@ -6434,7 +6434,7 @@ impl<'p> Vm<'p> {
                 400
             };
             let replans = self.opt_poly_replans.get(&func_id).copied().unwrap_or(0);
-            if replans < MAX_POLY_REPLANS
+            if replans < u32::from(MAX_POLY_REPLANS)
                 && self.func(func_id as usize).code.len() <= poly_harvest_max_ops
                 && !crate::vm::icstats_enabled()
             {

@@ -1155,7 +1155,7 @@ impl<'p> Vm<'p> {
         }
         for ((ip, kbits, _), mut ways) in targets.into_iter().zip(per_target) {
             if !ways.is_empty() {
-                ways.sort_by_key(|w| match *w {
+                crate::cold_sort::sort_by_key(&mut ways, |w| match *w {
                     HasPropWay::Own { shape, .. } => (0u8, shape, 0u32),
                     HasPropWay::Class { shape, fid, .. } => (1u8, shape, fid),
                     HasPropWay::PlainAbsentDefault { shape, .. } => (2u8, shape, 0u32),

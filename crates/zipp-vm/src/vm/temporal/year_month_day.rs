@@ -422,7 +422,7 @@ impl<'p> Vm<'p> {
             Cal::Iso
         }
         #[cfg(not(feature = "wasm-lite"))]
-        Cal::from_u8(self.temporal_cal.get(&idx).copied().unwrap_or(0))
+        Cal::from_u8(self.temporal_cal.get(&idx).copied().unwrap_or(0) as u8)
     }
 
     /// Tag a freshly built Temporal instance with its calendar and return it.
@@ -430,7 +430,7 @@ impl<'p> Vm<'p> {
     pub(crate) fn tag_cal(&mut self, v: Value, cal: Cal) -> Value {
         #[cfg(not(feature = "wasm-lite"))]
         if cal != Cal::Iso && v.is_heap() {
-            self.temporal_cal.insert(v.heap_index(), cal as u8);
+            self.temporal_cal.insert(v.heap_index(), cal as u32);
         }
         #[cfg(feature = "wasm-lite")]
         let _ = cal;

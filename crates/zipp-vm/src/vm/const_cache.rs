@@ -118,7 +118,7 @@ impl<'p> Vm<'p> {
     #[inline]
     fn const_string_func_shareable(&mut self, func_id: u32) -> bool {
         if let Some(&safe) = self.const_string_cache_funcs.get(&func_id) {
-            return safe;
+            return safe != 0;
         }
         // Keep the VM-internal side table resource-bounded even under an eval
         // stream producing infinitely many distinct functions. Failure to memo
@@ -132,7 +132,7 @@ impl<'p> Vm<'p> {
             return false;
         }
         let safe = function_literals_shareable(self.func(func_id as usize));
-        self.const_string_cache_funcs.insert(func_id, safe);
+        self.const_string_cache_funcs.insert(func_id, u32::from(safe));
         safe
     }
 
@@ -400,7 +400,7 @@ mod tests {
                 | Instr::StrAppendIndex { .. }
                 | Instr::AddRightPair { in_place: true, .. }
         )));
-        assert_eq!(vm.const_string_cache_funcs.get(&func_id), Some(&false));
+        assert_eq!(vm.const_string_cache_funcs.get(&func_id), Some(&0));
         assert!(!vm
             .const_string_cache
             .contains_key(&slot_key(func_id, const_idx)));

@@ -463,7 +463,7 @@ impl MultiLitDfa {
             }
             lits.push(v);
         }
-        lits.sort_unstable();
+        crate::util::cold_sort_unstable_by(&mut lits, |a, b| a.cmp(b));
         // Drop duplicates and any literal subsumed by an earlier prefix:
         // if "ad" is in the set, "advert" adds zero new candidate starts.
         let mut minimal: Vec<Vec<u8>> = Vec::with_capacity(lits.len());

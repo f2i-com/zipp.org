@@ -26,6 +26,10 @@
 /// `v.sort_by(cmp)`, stable, through the shared instantiation.
 pub(crate) use regress::cold_sort_by as sort_by;
 
+/// `s.sort_unstable_by(cmp)`, in-place with zero heap allocations, through the
+/// shared iterative heapsort instantiation.
+pub(crate) use regress::cold_sort_unstable_by as sort_unstable_by;
+
 /// `v.sort_by_key(key)`, stable, through the shared instantiation.
 pub(crate) fn sort_by_key<T, K: Ord>(v: &mut Vec<T>, mut key: impl FnMut(&T) -> K) {
     sort_by(v, |a, b| key(a).cmp(&key(b)));

@@ -846,11 +846,11 @@ impl ScriptState {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            writes.sort_by(|a, b| a.0.cmp(&b.0));
+            crate::cold_sort::sort_by(&mut writes, |a, b| a.0.cmp(&b.0));
             let mut deleted: Vec<String> = st.vfs_deleted.iter().cloned().collect();
-            deleted.sort();
+            crate::cold_sort::sort(&mut deleted);
             let mut dirs: Vec<String> = st.vfs_dirs.iter().cloned().collect();
-            dirs.sort();
+            crate::cold_sort::sort(&mut dirs);
             (writes, deleted, dirs)
         })
         .unwrap_or_default()

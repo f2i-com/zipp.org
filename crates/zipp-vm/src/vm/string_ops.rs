@@ -13,6 +13,12 @@ use crate::value::Value;
 /// program keeps; a smaller one is usually a temporary (a row's fields).
 const SPLIT_PRETENURE_MIN_PARTS: usize = 128;
 
+#[cold]
+#[inline(never)]
+fn err_invalid_code_point(n: f64) -> Thrown {
+    Thrown::join2("RangeError: Invalid code point ", &n.to_string())
+}
+
 /// `ZIPP_NO_MATCHALL_PRISTINE=1` disables the pristine dispatch shortcut for
 /// `String.prototype.matchAll` (the B77 retry), restoring the fully observable
 /// preamble on every call — the rollback switch and one side of a one-binary
@@ -2557,13 +2563,13 @@ impl<'p> Vm<'p> {
         let cp = if v.is_int() {
             let i = v.as_int();
             if !(0..=0x10FFFF).contains(&i) {
-                return Err(Thrown(format!("RangeError: Invalid code point {i}")));
+                return Err(err_invalid_code_point(i as f64));
             }
             i as u32
         } else {
             let n = self.to_number_strict(v)?;
             if !n.is_finite() || n < 0.0 || n > 0x10FFFF as f64 || n.fract() != 0.0 {
-                return Err(Thrown(format!("RangeError: Invalid code point {n}")));
+                return Err(err_invalid_code_point(n));
             }
             n as u32
         };
@@ -2599,7 +2605,7 @@ impl<'p> Vm<'p> {
             for &v in args {
                 let n = self.to_number_strict(v)?;
                 if !n.is_finite() || n < 0.0 || n > 0x10FFFF as f64 || n.fract() != 0.0 {
-                    return Err(Thrown(format!("RangeError: Invalid code point {n}")));
+                    return Err(err_invalid_code_point(n));
                 }
                 crate::heap::wtf8_push_cp(&mut out, n as u32);
             }

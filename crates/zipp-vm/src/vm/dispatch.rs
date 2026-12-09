@@ -4778,7 +4778,7 @@ impl<'p> Vm<'p> {
                         pending.push((f.alloc_ip, PendingAlloc::Finalized(i)));
                     }
                 }
-                pending.sort_by_key(|(ip, _)| *ip);
+                crate::cold_sort::sort_by_key(&mut pending, |(ip, _)| *ip);
                 for (_, alloc) in pending {
                     match alloc {
                         PendingAlloc::Object(i) => {

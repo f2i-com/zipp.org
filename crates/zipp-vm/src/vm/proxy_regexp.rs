@@ -7038,7 +7038,7 @@ impl<'p> Vm<'p> {
                 self.regex_twin_defer.clear();
             }
             let seen = self.regex_twin_defer.entry(re_idx).or_insert(0);
-            if *seen < TWIN_DEFER_EXECS {
+            if *seen < u32::from(TWIN_DEFER_EXECS) {
                 *seen += 1;
                 return;
             }

@@ -364,7 +364,7 @@ pub fn unfold_char(c: u32) -> Vec<u32> {
             }
         }
     }
-    res.sort_unstable();
+    crate::util::cold_sort_unstable_by(&mut res, |a, b| a.cmp(b));
     res.dedup();
     res
 }
@@ -399,7 +399,7 @@ pub(crate) fn unfold_uppercase_char(c: u32) -> Vec<u32> {
             }
         }
     }
-    res.sort_unstable();
+    crate::util::cold_sort_unstable_by(&mut res, |a, b| a.cmp(b));
     res.dedup();
     res
 }

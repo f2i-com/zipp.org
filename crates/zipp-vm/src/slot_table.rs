@@ -283,6 +283,157 @@ fn rebuild_bloom_paged(pages: &mut [Option<Page>], keys: &[u32]) {
     }
 }
 
+#[inline]
+fn pos_index<const FLAT: bool>(pages: &[Option<Page>], flat: &[u32], k: u32) -> Option<usize> {
+    let p = if FLAT {
+        *flat.get(k as usize)?
+    } else {
+        let page = pages.get((k >> PAGE_BITS) as usize)?.as_ref()?;
+        page.pos[(k & PAGE_MASK) as usize]
+    };
+    if p == EMPTY {
+        None
+    } else {
+        Some(p as usize)
+    }
+}
+
+#[inline]
+fn clear_pos_index<const FLAT: bool>(
+    pages: &mut [Option<Page>],
+    flat: &mut [u32],
+    free_pages: &mut Vec<Box<[u32; PAGE_LEN]>>,
+    k: u32,
+) {
+    if FLAT {
+        if let Some(cell) = flat.get_mut(k as usize) {
+            *cell = EMPTY;
+        }
+        return;
+    }
+    clear_pos_paged(pages, free_pages, k);
+}
+
+#[inline(never)]
+fn remove_key_index<const FLAT: bool>(
+    pages: &mut [Option<Page>],
+    flat: &mut [u32],
+    keys: &mut Vec<u32>,
+    free_pages: &mut Vec<Box<[u32; PAGE_LEN]>>,
+    bloom: &mut [u64],
+    nonempty: &mut u8,
+    k: u32,
+) -> Option<usize> {
+    let p = pos_index::<FLAT>(pages, flat, k)?;
+    clear_pos_index::<FLAT>(pages, flat, free_pages, k);
+    unlink_key::<FLAT>(keys, pages, flat, bloom, nonempty, p);
+    Some(p)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn retain_live_index<const FLAT: bool>(
+    pages: &mut [Option<Page>],
+    flat: &mut [u32],
+    keys: &mut Vec<u32>,
+    free_pages: &mut Vec<Box<[u32; PAGE_LEN]>>,
+    fresh_keys: &mut Vec<u32>,
+    fresh_overflow: &mut bool,
+    nonempty: &mut u8,
+    bloom: &mut [u64],
+    live: &[bool],
+    on_swap_remove: &mut dyn FnMut(usize),
+) {
+    let mut i = 0;
+    while i < keys.len() {
+        let k = keys[i];
+        if live[k as usize] {
+            i += 1;
+        } else {
+            clear_pos_index::<FLAT>(pages, flat, free_pages, k);
+            unlink_key::<FLAT>(keys, pages, flat, bloom, nonempty, i);
+            on_swap_remove(i);
+        }
+    }
+    if FLAT {
+        rebuild_bloom_flat(bloom, keys);
+    } else {
+        rebuild_bloom_paged(pages, keys);
+    }
+    fresh_keys.clear();
+    *fresh_overflow = false;
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prune_freed_slices_index<const FLAT: bool>(
+    pages: &mut [Option<Page>],
+    flat: &mut [u32],
+    keys: &mut Vec<u32>,
+    free_pages: &mut Vec<Box<[u32; PAGE_LEN]>>,
+    fresh_keys: &mut Vec<u32>,
+    fresh_overflow: &mut bool,
+    nonempty: &mut u8,
+    bloom: &mut [u64],
+    freed: &[u32],
+    ready: &[u32],
+    live: &[bool],
+    on_swap_remove: &mut dyn FnMut(usize),
+) {
+    if keys.is_empty() {
+        fresh_keys.clear();
+        *fresh_overflow = false;
+        return;
+    }
+    let total_dead = freed.len() + ready.len();
+    if !*fresh_overflow {
+        if fresh_keys.is_empty() {
+            return;
+        }
+        if fresh_keys.len() <= total_dead.min(keys.len()) {
+            let mut fresh = std::mem::take(fresh_keys);
+            for &k in &fresh {
+                if !live[k as usize] {
+                    if let Some(p) =
+                        remove_key_index::<FLAT>(pages, flat, keys, free_pages, bloom, nonempty, k)
+                    {
+                        on_swap_remove(p);
+                    }
+                }
+            }
+            fresh.clear();
+            *fresh_keys = fresh;
+            return;
+        }
+    }
+    if keys.len() <= total_dead {
+        retain_live_index::<FLAT>(
+            pages,
+            flat,
+            keys,
+            free_pages,
+            fresh_keys,
+            fresh_overflow,
+            nonempty,
+            bloom,
+            live,
+            on_swap_remove,
+        );
+    } else {
+        for slice in [freed, ready] {
+            for &i in slice {
+                if let Some(p) =
+                    remove_key_index::<FLAT>(pages, flat, keys, free_pages, bloom, nonempty, i)
+                {
+                    on_swap_remove(p);
+                }
+            }
+        }
+        fresh_keys.clear();
+        *fresh_overflow = false;
+    }
+}
+
 impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     /// Reserved bytes owned directly by the table (including allocated index
     /// pages, but excluding allocations owned inside each `V`).
@@ -583,9 +734,16 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
 
     #[inline(never)]
     pub(crate) fn remove(&mut self, k: &u32) -> Option<V> {
-        let p = self.pos(*k)?;
-        self.clear_pos(*k);
-        Some(self.unlink(p))
+        let p = remove_key_index::<FLAT>(
+            &mut self.pages,
+            &mut self.flat,
+            &mut self.keys,
+            &mut self.free_pages,
+            &mut self.bloom,
+            &mut self.nonempty,
+            *k,
+        )?;
+        Some(self.vals.swap_remove(p))
     }
 
     #[inline]
@@ -643,17 +801,19 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
 
     #[inline(never)]
     fn retain_live_dyn(&mut self, live: &[bool], on_drop: &mut dyn FnMut(V)) {
-        let mut i = 0;
-        while i < self.vals.len() {
-            let k = self.keys[i];
-            if live[k as usize] {
-                i += 1;
-            } else {
-                self.clear_pos(k);
-                on_drop(self.unlink(i));
-            }
-        }
-        self.finish_retain();
+        let vals = &mut self.vals;
+        retain_live_index::<FLAT>(
+            &mut self.pages,
+            &mut self.flat,
+            &mut self.keys,
+            &mut self.free_pages,
+            &mut self.fresh_keys,
+            &mut self.fresh_overflow,
+            &mut self.nonempty,
+            &mut self.bloom,
+            live,
+            &mut |i| on_drop(vals.swap_remove(i)),
+        );
     }
 
     pub(crate) fn retain_with_drop<F: FnMut(&u32, &mut V) -> bool, D: FnMut(V)>(
@@ -713,43 +873,21 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
         live: &[bool],
         on_drop: &mut dyn FnMut(V),
     ) {
-        if self.vals.is_empty() {
-            self.fresh_keys.clear();
-            self.fresh_overflow = false;
-            return;
-        }
-        let total_dead = freed.len() + ready.len();
-        if !self.fresh_overflow {
-            if self.fresh_keys.is_empty() {
-                return;
-            }
-            if self.fresh_keys.len() <= total_dead.min(self.vals.len()) {
-                let mut fresh = std::mem::take(&mut self.fresh_keys);
-                for &k in &fresh {
-                    if !live[k as usize] {
-                        if let Some(old) = self.remove(&k) {
-                            on_drop(old);
-                        }
-                    }
-                }
-                fresh.clear();
-                self.fresh_keys = fresh;
-                return;
-            }
-        }
-        if self.vals.len() <= total_dead {
-            self.retain_live_dyn(live, on_drop);
-        } else {
-            for slice in [freed, ready] {
-                for i in slice {
-                    if let Some(old) = self.remove(i) {
-                        on_drop(old);
-                    }
-                }
-            }
-            self.fresh_keys.clear();
-            self.fresh_overflow = false;
-        }
+        let vals = &mut self.vals;
+        prune_freed_slices_index::<FLAT>(
+            &mut self.pages,
+            &mut self.flat,
+            &mut self.keys,
+            &mut self.free_pages,
+            &mut self.fresh_keys,
+            &mut self.fresh_overflow,
+            &mut self.nonempty,
+            &mut self.bloom,
+            freed,
+            ready,
+            live,
+            &mut |p| on_drop(vals.swap_remove(p)),
+        );
     }
 }
 
