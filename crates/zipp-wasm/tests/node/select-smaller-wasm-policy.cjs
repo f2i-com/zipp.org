@@ -40,13 +40,14 @@ try {
     assert.deepEqual(zlib.brotliDecompressSync(br), expected);
     assert.ok(br.length <= zlib.brotliCompressSync(expected).length);
     const c = zlib.constants;
-    for (const [block, mode, win = 22] of [
+    for (const [block, mode, win = 22, direct = 0] of [
       [17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT],
       [17, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT, window],
+      [17, c.BROTLI_MODE_GENERIC, Math.max(22, window), window === 23 ? 8 : 12],
     ]) {
       const trial = zlib.brotliCompressSync(expected, {params: {
         [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block, [c.BROTLI_PARAM_MODE]: mode,
-        [c.BROTLI_PARAM_LGWIN]: win,
+        [c.BROTLI_PARAM_LGWIN]: win, [c.BROTLI_PARAM_NDIRECT]: direct,
       }});
       assert.ok(br.length <= trial.length);
     }

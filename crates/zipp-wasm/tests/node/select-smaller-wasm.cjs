@@ -31,9 +31,9 @@ if (require.main === module) {
     assert.deepEqual(describe(modules[1]), describe(modules[0]), `optimizer changed ${surface}`);
   }
   const c = zlib.constants;
-  const compress = (bytes, block = 0, mode = c.BROTLI_MODE_GENERIC, window = 22) => zlib.brotliCompressSync(bytes, {
+  const compress = (bytes, block = 0, mode = c.BROTLI_MODE_GENERIC, window = 22, direct = 0) => zlib.brotliCompressSync(bytes, {
     params: { [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block,
-      [c.BROTLI_PARAM_MODE]: mode, [c.BROTLI_PARAM_LGWIN]: window },
+      [c.BROTLI_PARAM_MODE]: mode, [c.BROTLI_PARAM_LGWIN]: window, [c.BROTLI_PARAM_NDIRECT]: direct },
   });
   const originalBr = compress(original);
   const candidateBr = compress(candidate);
@@ -49,11 +49,13 @@ if (require.main === module) {
     // Try one adjacent window. Only larger modules can use references
     // beyond the default 4 MiB, and a shorter window can help Lite.
     const adjacent = selected.length > (1 << 22) ? 23 : 21;
-    for (const [block, mode, window] of [
+    for (const [block, mode, window, direct] of [
       [17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT],
       [17, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT, adjacent],
+      // Reserve direct distance codes for short repeated instruction sequences.
+      [17, c.BROTLI_MODE_GENERIC, Math.max(22, adjacent), adjacent === 23 ? 8 : 12],
     ]) {
-      const trial = compress(selected, block, mode, window);
+      const trial = compress(selected, block, mode, window, direct);
       if (trial.length < download.length) download = trial;
     }
     assert.ok(zlib.brotliDecompressSync(download).equals(selected));
