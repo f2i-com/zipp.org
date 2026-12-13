@@ -4772,7 +4772,7 @@ impl<'p> Vm<'p> {
         Ok((input_val, li_v, li, b, is_ascii, ascii_units))
     }
 
-    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
     fn regexp_compact_result(
         &mut self,
         elems: Vec<Value>,
@@ -4781,17 +4781,25 @@ impl<'p> Vm<'p> {
         groups: Value,
     ) -> Value {
         let arr_idx = self.alloc_array_current_realm(elems).heap_index();
+        self.regexp_publish_result(arr_idx, mstart, input_val, groups, Value::UNDEFINED)
+    }
+
+    /// Publish the standard properties after allocating any indices arrays.
+    /// Reflection and mutation can materialize these as ordinary properties.
+    fn regexp_publish_result(
+        &mut self,
+        arr_idx: u32,
+        mstart: usize,
+        input_val: Value,
+        groups: Value,
+        indices: Value,
+    ) -> Value {
         debug_assert!(!self.arr_props.contains_key(&arr_idx));
         debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
         self.regexp_result_props.insert_fresh(
             arr_idx,
             RegexpResultProps {
-                values: [
-                    Value::num(mstart as f64),
-                    input_val,
-                    groups,
-                    Value::UNDEFINED,
-                ],
+                values: [Value::num(mstart as f64), input_val, groups, indices],
             },
         );
         rxstats::count_compact();
@@ -5469,6 +5477,26 @@ impl<'p> Vm<'p> {
             };
             elems.push(v);
         }
+        // Most matches have only numbered captures. The Match carries its
+        // own names, so these need neither a RegExp lookup nor the scratch
+        // arrays for groups and indices.
+        if !has_indices && m.named_groups().len() == 0 {
+            return self.regexp_compact_result(elems, mstart, input_val, Value::UNDEFINED);
+        }
+        self.regexp_grouped_result(re_idx, m, input_val, mstart, mend, has_indices, elems)
+    }
+
+    #[inline(never)]
+    fn regexp_grouped_result(
+        &mut self,
+        re_idx: Option<u32>,
+        m: &regress::Match,
+        input_val: Value,
+        mstart: usize,
+        mend: usize,
+        has_indices: bool,
+        elems: Vec<Value>,
+    ) -> Value {
         let re_core = re_idx.and_then(|idx| match self.heap.get(idx) {
             HeapObj::RegExp(re) if re.core.regex.has_named_groups() => {
                 Some(std::sync::Arc::clone(&re.core))
@@ -5534,7 +5562,6 @@ impl<'p> Vm<'p> {
             v
         };
         let arr_idx = self.alloc_array_current_realm(elems).heap_index();
-        let index_v = Value::num(mstart as f64);
         // index/input/groups are real own data properties of the result array
         // (writable, enumerable, configurable) so reflection sees them.
         let attr = PropAttr {
@@ -5613,28 +5640,7 @@ impl<'p> Vm<'p> {
         } else {
             Value::UNDEFINED
         };
-        // `arr_idx` is a fresh heap slot. GC prunes both property tables against
-        // the mark bits before a slot can be recycled, so neither can carry a
-        // stale entry from the previous occupant.
-        // Keep the pristine standard fields in one fixed record: this removes
-        // the per-result ObjMap, three key-string allocations, and three Vec
-        // allocations. Mutation/reflection materialises the exact ordinary
-        // data properties lazily; direct reads and presence checks stay compact.
-        debug_assert!(!self.arr_props.contains_key(&arr_idx));
-        debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
-        self.regexp_result_props.insert_fresh(
-            arr_idx,
-            RegexpResultProps {
-                values: [index_v, input_val, groups, indices_v],
-            },
-        );
-        rxstats::count_compact();
-        if !match_variant_enabled() {
-            // Off-switch: reproduce the eager representation (an ordinary
-            // `ObjMap` in `arr_props`) so the compact form is A/B-able.
-            self.materialize_regexp_result_props(arr_idx);
-        }
-        Value::heap(arr_idx)
+        self.regexp_publish_result(arr_idx, mstart, input_val, groups, indices_v)
     }
 
     /// The SLIM per-call exec for the fused matchAll step (B124): the same
@@ -5836,25 +5842,10 @@ impl<'p> Vm<'p> {
                             };
                             elems.push(v);
                         }
-                        let arr_idx = self.alloc_array_current_realm(elems).heap_index();
-                        debug_assert!(!self.arr_props.contains_key(&arr_idx));
-                        debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
-                        self.regexp_result_props.insert_fresh(
-                            arr_idx,
-                            RegexpResultProps {
-                                values: [
-                                    Value::num(mstart as f64),
-                                    input_val,
-                                    Value::UNDEFINED,
-                                    Value::UNDEFINED,
-                                ],
-                            },
+                        let out = self.regexp_compact_result(
+                            elems, mstart, input_val, Value::UNDEFINED,
                         );
-                        rxstats::count_compact();
-                        if !match_variant_enabled() {
-                            self.materialize_regexp_result_props(arr_idx);
-                        }
-                        (Value::heap(arr_idx), (mstart == mend).then_some(mend))
+                        (out, (mstart == mend).then_some(mend))
                     }
                 };
             }
@@ -6239,85 +6230,67 @@ impl<'p> Vm<'p> {
         if r.start == r.end {
             return Value::heap(crate::heap::INTERN_EMPTY);
         }
-        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-        let mut packed_miss: Option<(u64, usize)> = None;
-        let (whole, interned, subject_ascii, len) = match self.heap.get(s_idx) {
-            HeapObj::Str(js) => {
-                let b = js.as_bytes();
-                let sl = &b[r.clone()];
-                let whole = r.start == 0 && r.end == b.len();
-                let intern = if sl.len() == 1 && sl[0] < 128 {
-                    Some(sl[0] as u32)
-                } else if sl.len() == 2
-                    && sl[0].is_ascii_digit()
-                    && sl[1].is_ascii_digit()
-                {
-                    Some(
-                        crate::heap::INTERN_PAD2_START
-                            + ((sl[0] - b'0') as u32 * 10 + (sl[1] - b'0') as u32),
-                    )
-                } else {
-                    None
-                };
-                let subject_ascii = js.is_ascii() && ascii_slice_fast();
-                // A short slice the heap already holds a copy of (a scan's
-                // matches repeat: keywords, identifiers, small numbers).
-                #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-                if !whole && intern.is_none() && subject_ascii && sl.len() <= 8 && self.jit_enabled {
-                    match self.heap.packed_ascii_probe(sl) {
-                        Ok(idx) => return Value::heap(idx),
-                        Err(miss) => packed_miss = Some(miss),
-                    }
-                }
-                (whole, intern, subject_ascii, sl.len())
-            }
-            _ => return Value::heap(crate::heap::INTERN_EMPTY),
+        let HeapObj::Str(js) = self.heap.get(s_idx) else {
+            return Value::heap(crate::heap::INTERN_EMPTY);
         };
-        if whole {
+        let b = js.as_bytes();
+        if r.start == 0 && r.end == b.len() {
             return Value::heap(s_idx);
         }
-        if let Some(id) = interned {
-            return Value::heap(id);
-        }
-        #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
-        if subject_ascii && len > 8 && self.jit_enabled {
-            if let Some(id) = self.heap.memo_ascii_piece(s_idx, r.clone()) {
-                return Value::heap(id);
+        let sl = &b[r.clone()];
+        match sl {
+            [byte] if *byte < 128 => return Value::heap(*byte as u32),
+            [a, b] if a.is_ascii_digit() && b.is_ascii_digit() => {
+                let n = (*a - b'0') * 10 + (*b - b'0');
+                return Value::heap(crate::heap::INTERN_PAD2_START + n as u32);
             }
+            _ => {}
         }
-        if subject_ascii && len <= crate::heap::STR_INLINE_CAP {
-            #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
-            if !self.packed_slice_lane(len) {
+        let subject_ascii = js.is_ascii() && ascii_slice_fast();
+        #[cfg(feature = "safe-sandbox")]
+        {
+            // The sandbox stores well-formed text as String and has no byte
+            // pool. Copy the checked slice directly, avoiding a second heap
+            // lookup and UTF-8 validation of a newly allocated byte buffer.
+            let slice = if subject_ascii {
+                crate::heap::JsStr::from_str_slice(&js.as_str_wf()[r])
+            } else {
+                crate::heap::JsStr::from_wtf8(sl.to_vec())
+            };
+            Value::heap(self.heap.alloc_str_settled(slice))
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        {
+            let len = sl.len();
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if subject_ascii && self.jit_enabled {
+                if len <= 8 {
+                    match self.heap.packed_ascii_probe(sl) {
+                        Ok(idx) => return Value::heap(idx),
+                        Err((packed, slot)) => {
+                            return Value::heap(self.heap.alloc_packed_ascii_word(packed, len, slot));
+                        }
+                    }
+                }
+                if let Some(id) = self.heap.memo_ascii_piece(s_idx, r.clone()) {
+                    return Value::heap(id);
+                }
+            }
+            #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+            if subject_ascii && len <= crate::heap::STR_INLINE_CAP {
                 return Value::heap(self.heap.alloc_ascii_piece_settled(s_idx, r));
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-            if let Some((packed, slot)) = packed_miss {
-                return Value::heap(self.heap.alloc_packed_ascii_word(packed, len, slot));
+            let mut bytes = self.heap.take_byte_buf(len);
+            if let HeapObj::Str(js) = self.heap.get(s_idx) {
+                bytes.extend_from_slice(&js.as_bytes()[r]);
             }
-            let js = match self.heap.get(s_idx) {
-                HeapObj::Str(js) => crate::heap::JsStr::from_ascii_slice(&js.as_bytes()[r]),
-                _ => return Value::heap(crate::heap::INTERN_EMPTY),
-            };
-            #[cfg(all(feature = "jit", target_arch = "x86_64", feature = "safe-sandbox"))]
-            let idx = if len <= 8 && self.jit_enabled {
-                self.heap.alloc_str_settled_packed_ascii(js)
+            let js = if subject_ascii {
+                crate::heap::JsStr::from_ascii(bytes)
             } else {
-                self.heap.alloc_str_settled(js)
+                crate::heap::JsStr::from_wtf8(bytes)
             };
-            #[cfg(not(all(feature = "jit", target_arch = "x86_64", feature = "safe-sandbox")))]
-            let idx = self.heap.alloc_str_settled(js);
-            return Value::heap(idx);
+            Value::heap(self.heap.alloc_str_settled(js))
         }
-        let mut bytes = self.heap.take_byte_buf(len);
-        if let HeapObj::Str(js) = self.heap.get(s_idx) {
-            bytes.extend_from_slice(&js.as_bytes()[r]);
-        }
-        let js = if subject_ascii {
-            crate::heap::JsStr::from_ascii(bytes)
-        } else {
-            crate::heap::JsStr::from_wtf8(bytes)
-        };
-        Value::heap(self.heap.alloc_str_settled(js))
     }
 
     /// Slice `r` out of flat string `s_idx` where the caller has ALREADY proven
@@ -6896,25 +6869,9 @@ impl<'p> Vm<'p> {
         } else {
             Value::UNDEFINED
         };
-        let arr_idx = self.alloc_array_current_realm(elems).heap_index();
-        debug_assert!(!self.arr_props.contains_key(&arr_idx));
-        debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
-        self.regexp_result_props.insert_fresh(
-            arr_idx,
-            RegexpResultProps {
-                values: [
-                    Value::num(self.exec_spans.match_index_u16 as f64),
-                    input_val,
-                    groups,
-                    Value::UNDEFINED,
-                ],
-            },
+        let out = self.regexp_compact_result(
+            elems, self.exec_spans.match_index_u16 as usize, input_val, groups,
         );
-        rxstats::count_compact();
-        if !match_variant_enabled() {
-            self.materialize_regexp_result_props(arr_idx);
-        }
-        let out = Value::heap(arr_idx);
         self.exec_spans.materialized = out;
         out
     }
@@ -9432,28 +9389,13 @@ impl<'p> Vm<'p> {
                                 };
                                 elems.push(v);
                             }
-                            let arr_idx = self.alloc_array_current_realm(elems).heap_index();
-                            debug_assert!(!self.arr_props.contains_key(&arr_idx));
-                            debug_assert!(!self.regexp_result_props.contains_key(&arr_idx));
-                            self.regexp_result_props.insert_fresh(
-                                arr_idx,
-                                RegexpResultProps {
-                                    values: [
-                                        Value::num(mstart as f64),
-                                        string,
-                                        Value::UNDEFINED,
-                                        Value::UNDEFINED,
-                                    ],
-                                },
+                            let out = self.regexp_compact_result(
+                                elems, mstart, string, Value::UNDEFINED,
                             );
-                            rxstats::count_compact();
-                            if !match_variant_enabled() {
-                                self.materialize_regexp_result_props(arr_idx);
-                            }
                             if mstart == mend {
                                 self.set_regexp_last_index(regexp, mend as u64 + 1);
                             }
-                            return Some(Ok((Value::heap(arr_idx), false)));
+                            return Some(Ok((out, false)));
                         }
                         // The capture Vec cycles through the scratch slot
                         // (`fused_publish` returns it there cleared), so the

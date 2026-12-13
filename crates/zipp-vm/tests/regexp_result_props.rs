@@ -51,6 +51,37 @@ fn pristine_reads_and_presence_checks_keep_all_standard_fields() {
 }
 
 #[test]
+fn numbered_slices_keep_exact_text_and_result_fields() {
+    let out = run_ok(
+        r#"
+        var src = "!7-09-123-abcdefgh\u0000!";
+        var re = /(\d)-(\d\d)-(\d+)-([a-z]+\x00)(\?)?/g;
+        var m = re.exec(src);
+        re.lastIndex = 0;
+        var all = Array.from(src.matchAll(re))[0];
+        for (var result of [m, all]) {
+          console.log([
+            result.index, result[1], result[2], result[3],
+            result[4].length, result[4].charCodeAt(8),
+            result[5] === undefined, result.input === src,
+            Object.hasOwn(result, "groups"), !Object.hasOwn(result, "indices")
+          ].join(":"));
+        }
+        var unicode = /(.)(.)(.)/.exec("z\uD800\u00E9");
+        console.log([unicode[2].charCodeAt(0), unicode[3].charCodeAt(0)].join(":"));
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "1:7:09:123:9:0:true:true:true:true",
+            "1:7:09:123:9:0:true:true:true:true",
+            "55296:233"
+        ]
+    );
+}
+
+#[test]
 fn reflection_materializes_descriptors_order_and_a_sparse_overlay() {
     let out = run_ok(
         r#"
