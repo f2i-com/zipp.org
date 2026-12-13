@@ -1232,14 +1232,8 @@ fn regex_owned_utf16_lossy(
     units: &[u16],
 ) -> Result<String, Thrown> {
     let prepaid = units.len().saturating_mul(3);
-    vm.instrument_grow_regex_transient(reservation, prepaid)
-        .map_err(|m| Thrown(m.into()))?;
     let mut owned = String::new();
-    if owned.try_reserve_exact(prepaid).is_err() {
-        vm.instrument_shrink_regex_transient(reservation, prepaid);
-        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
-    }
-    regex_reconcile_transient(vm, reservation, prepaid, owned.capacity())?;
+    regex_try_reserve_string_exact(vm, reservation, &mut owned, prepaid)?;
     for decoded in char::decode_utf16(units.iter().copied()) {
         owned.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
@@ -1253,14 +1247,8 @@ fn regex_owned_str(
     value: &str,
 ) -> Result<String, Thrown> {
     let prepaid = value.len();
-    vm.instrument_grow_regex_transient(reservation, prepaid)
-        .map_err(|m| Thrown(m.into()))?;
     let mut owned = String::new();
-    if owned.try_reserve_exact(prepaid).is_err() {
-        vm.instrument_shrink_regex_transient(reservation, prepaid);
-        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
-    }
-    regex_reconcile_transient(vm, reservation, prepaid, owned.capacity())?;
+    regex_try_reserve_string_exact(vm, reservation, &mut owned, prepaid)?;
     owned.push_str(value);
     Ok(owned)
 }
@@ -1279,18 +1267,28 @@ fn regex_owned_flat_text(
         _ => return Ok(None),
     };
     vm.regex_subject_units = None;
-    vm.instrument_grow_regex_transient(reservation, prepaid)
-        .map_err(|message| Thrown(message.into()))?;
     let mut owned = String::new();
-    if owned.try_reserve_exact(prepaid).is_err() {
-        vm.instrument_shrink_regex_transient(reservation, prepaid);
-        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
-    }
-    regex_reconcile_transient(vm, reservation, prepaid, owned.capacity())?;
+    regex_try_reserve_string_exact(vm, reservation, &mut owned, prepaid)?;
     if let HeapObj::Str(value) = vm.heap.get(index) {
         owned.push_str(value.as_str_wf());
     }
     Ok(Some(owned))
+}
+
+/// Capture and static slices have already prepaid their backing as a group.
+/// Reconcile only the difference from actual capacity, without charging twice.
+#[cfg(feature = "safe-sandbox")]
+fn regex_precharged_bytes(
+    vm: &mut Vm<'_>,
+    reservation: &mut super::instrument::RegexTransientReservation,
+    prepaid: usize,
+) -> Result<Vec<u8>, Thrown> {
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(prepaid).is_err() {
+        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
+    }
+    regex_reconcile_transient(vm, reservation, prepaid, bytes.capacity())?;
+    Ok(bytes)
 }
 
 /// Build one deferred ASCII static under an aggregate reservation that already
@@ -1305,11 +1303,7 @@ fn regex_ascii_slice_precharged(
     range: std::ops::Range<usize>,
 ) -> Result<Value, Thrown> {
     let prepaid = range.end.saturating_sub(range.start);
-    let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(prepaid).is_err() {
-        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
-    }
-    regex_reconcile_transient(vm, reservation, prepaid, bytes.capacity())?;
+    let mut bytes = regex_precharged_bytes(vm, reservation, prepaid)?;
     if let HeapObj::Str(subject) = vm.heap.get(index) {
         bytes.extend_from_slice(&subject.as_bytes()[range]);
     }
@@ -1336,12 +1330,7 @@ fn regex_ascii_str_slice_precharged(
         _ => {}
     }
 
-    let prepaid = bytes.len();
-    let mut owned = Vec::new();
-    if owned.try_reserve_exact(prepaid).is_err() {
-        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
-    }
-    regex_reconcile_transient(vm, reservation, prepaid, owned.capacity())?;
+    let mut owned = regex_precharged_bytes(vm, reservation, bytes.len())?;
     owned.extend_from_slice(bytes);
     let retained = owned.capacity();
     let value = Value::heap(vm.heap.alloc_js(crate::heap::JsStr::from_ascii(owned)));
@@ -1367,16 +1356,9 @@ fn regex_units_value_precharged(
     }
 
     let prepaid = units.len().saturating_mul(3);
-    let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(prepaid).is_err() {
-        return Err(Thrown(vm.instrument_regex_memory_exhausted().into()));
-    }
-    regex_reconcile_transient(vm, reservation, prepaid, bytes.capacity())?;
+    let mut bytes = regex_precharged_bytes(vm, reservation, prepaid)?;
     push_units(&mut bytes, units);
-    let retained = bytes.capacity();
-    let value = Value::heap(vm.heap.alloc_js(crate::heap::JsStr::from_wtf8(bytes)));
-    vm.instrument_shrink_regex_transient(reservation, retained);
-    Ok(value)
+    Ok(regex_wtf8_to_heap(vm, reservation, bytes))
 }
 
 #[cfg(feature = "safe-sandbox")]
@@ -11652,6 +11634,13 @@ impl<'p> Vm<'p> {
                 matches.capacity(),
             ))
             .map_err(|m| Thrown(m.into()))?;
+        // The metered search has already completed. ToString on a string
+        // primitive is the identity, so a miss needs no owned template.
+        // Keep other values on the coercion path (including throwing Symbols).
+        #[cfg(feature = "safe-sandbox")]
+        if matches.is_empty() && repl.is_heap() && self.heap.is_str_like(repl.heap_index()) {
+            return Ok(Value::heap(s_idx));
+        }
         // IsCallable(replaceValue) — the full predicate, not just a compiled
         // Func/Closure: a bound function, a native, a class, or a Proxy of any
         // of them is a functional replacer too, and testing only the two

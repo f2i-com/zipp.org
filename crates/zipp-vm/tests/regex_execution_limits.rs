@@ -779,6 +779,34 @@ fn left_deep_rope_scratch_is_bounded_and_released() {
 }
 
 #[test]
+fn ascii_replace_miss_skips_only_unobservable_template_copies() {
+    let source = r#"
+        const template = "x".repeat(131072);
+        function replaceMiss() {
+            const rx = /z/g;
+            rx.lastIndex = 1;
+            if ("abc".replace(rx, template) !== "abc" || rx.lastIndex !== 0)
+                throw new Error("miss result or lastIndex");
+            let calls = 0;
+            "abc".replace(rx, {toString() { calls++; return "y"; }});
+            if (calls !== 1) throw new Error("miss dropped ToString");
+            try {
+                "abc".replace(rx, Symbol());
+            } catch (e) {
+                if (e instanceof TypeError) return true;
+                throw e;
+            }
+            throw new Error("miss accepted Symbol");
+        }
+        function replaceHit() {
+            return "abc".replace(/b/g, template);
+        }
+    "#;
+    assert_regex_completes(source, "replaceMiss", 64 * 1024);
+    assert_regex_memory_failure(source, "replaceHit", 64 * 1024);
+}
+
+#[test]
 fn generic_replace_retains_template_across_exec_and_releases_on_throw() {
     let source = r#"
         const retainedTemplate = "x".repeat(32768);
