@@ -520,7 +520,7 @@ function hoistConstants(input, lite = false) {
     for (const entry of chosen) gains.delete(entry)
     const wide = [...gains.keys()].filter(e => gains.get(e) > 0)
       .sort((a, b) => gains.get(b) - gains.get(a) || order(a, b))
-      .slice(0, lite ? 192 : 640)
+      .slice(0, lite ? 384 : 1024)
     // Full groups wide constants by type and high bytes first, placing
     // nearby addresses together even across LEB continuation boundaries.
     if (!lite) for (const e of wide) e.reversed = Buffer.from(e.bytes).reverse()

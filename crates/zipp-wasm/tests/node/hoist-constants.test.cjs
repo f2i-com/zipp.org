@@ -255,19 +255,19 @@ assert.equal(many.length - pooled.length, 120 * (4 * repetitions - 9) - 1)
   assert(shifted.includes(Buffer.from(Array(5).fill([0x42, 1, 0x42, 48, 0x86, 0x7c]).flat())))
 
   // Leave one profitable literal beyond the cap. The last selected
-  // global must use index 767 and the rest remain inline.
-  const terms = Array.from({ length: 642 }, (_, i) => add(0x12345679n + 2n * BigInt(i), 5))
+  // global must use index 1151 and the rest remain inline.
+  const terms = Array.from({ length: 1026 }, (_, i) => add(0x12345679n + 2n * BigInt(i), 5))
   const large = singleLiteral([...literal(0n), ...terms.flat()], 0, 127)
   const capped = hoistConstants(large)
   assert.equal(run(capped), run(large))
-  assert(capped.includes(Buffer.from([0x23, ...leb(767), 0x7c])))
-  assert(!capped.includes(Buffer.from([0x23, ...leb(768), 0x7c])))
+  assert(capped.includes(Buffer.from([0x23, ...leb(1151), 0x7c])))
+  assert(!capped.includes(Buffer.from([0x23, ...leb(1152), 0x7c])))
 }
 
-// Lite keeps the last short slot and adds at most 192 wide i32 globals,
+// Lite keeps the last short slot and adds at most 384 wide i32 globals,
 // even when one more literal would save space.
 {
-  const terms = Array.from({ length: 194 }, (_, i) => {
+  const terms = Array.from({ length: 386 }, (_, i) => {
     const n = literal(0x12345679n + BigInt(i))
     n[0] = 0x41 // Fits signed i32.
     return Array(5).fill([...n, 0xad, 0x7c]).flat() // Extend to i64 and add.
@@ -275,8 +275,8 @@ assert.equal(many.length - pooled.length, 120 * (4 * repetitions - 9) - 1)
   const src = singleLiteral([...literal(0n), ...terms.flat()], 0, 127)
   const packed = hoistConstants(src, true)
   assert.equal(run(packed), run(src))
-  assert(packed.includes(Buffer.from([0x23, ...leb(319), 0xad, 0x7c])))
-  assert(!packed.includes(Buffer.from([0x23, ...leb(320), 0xad, 0x7c])))
+  assert(packed.includes(Buffer.from([0x23, ...leb(511), 0xad, 0x7c])))
+  assert(!packed.includes(Buffer.from([0x23, ...leb(512), 0xad, 0x7c])))
   assert.deepEqual(hoistConstants(packed, true), packed)
 }
 
