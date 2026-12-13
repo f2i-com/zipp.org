@@ -6234,8 +6234,8 @@ mod array_copy_elision_tests {
         "#).expect("script compiles");
         assert_eq!(out.error, None);
         assert_eq!(out.output, vec![
-            +out[0]+,
-            +out[1]+,
+            "-12,-2,-2147483648,1,s10,10,2,s2,2147483647",
+            "55296 57344 undefined",
         ]);
     }
 
