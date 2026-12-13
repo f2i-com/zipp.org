@@ -5972,6 +5972,17 @@ impl<'p> Vm<'p> {
         // there is no trace/fid location channel in this artifact profile.
         // Every other profile admits the fast path only with no recorder
         // (`exact_numeric_sub_sort_cmp`), so it has no tick to replay.
+        // Full Wasm can charge this pure pair together away from meter
+        // stops. Lite keeps the smaller scalar path. At either stop, use
+        // the original ticks below for precise budget and heap checks.
+        #[cfg(all(feature = "safe-sandbox", feature = "meter-only", not(any(feature = "jit", feature = "wasm-lite", test))))]
+        if let Some(rec) = self.instr_rec.as_mut() {
+            if rec.remaining > 2 && rec.remaining - 2 > rec.stop {
+                rec.remaining -= 2;
+                self.tail_reuse_streak = 0;
+                return Ok(left.as_number_f64() - right.as_number_f64());
+            }
+        }
         #[cfg(all(feature = "safe-sandbox", feature = "meter-only", not(feature = "jit")))]
         if self.instr_rec.is_some() {
             self.instrument_step(0, 0, &code[0])

@@ -55,6 +55,40 @@ try {
   assert.deepEqual(engine.takeOutput(), ['ordering contracts passed']);
 } finally { engine.dispose(); engine.free(); }
 
+// Each merge of two equal, sorted runs consumes the left run first.
+// That gives n / 2 comparisons per level and two ticks per comparison.
+// Measure the fixed cost on a singleton, which never calls the comparator.
+function numericSort(n, budget, exhausted = false) {
+  const vm = new Engine();
+  try {
+    vm.initScript(`
+      const a = Array.from({length: ${n}}, (_, i) => i);
+      function sortNumbers() {
+        a.sort((x, y) => x - y);
+        return a[0] + a[a.length - 1];
+      }
+    `);
+    assert.equal(vm.setInstructionBudget(budget), true);
+    const call = () => vm.callFunction('sortNumbers', []);
+    if (exhausted) {
+      assert.throws(call);
+      assert.equal(vm.lastErrorKind(), 'resource');
+      assert.equal(vm.renewInstructionBudget(), false);
+    } else {
+      assert.equal(call(), n - 1);
+      return vm.resourceUsage().stepsUsed;
+    }
+  } finally { vm.dispose(); vm.free(); }
+}
+const fixed = numericSort(1, 100);
+for (const n of [2, 8, 8192]) {
+  const exact = fixed + n * Math.log2(n);
+  assert.equal(numericSort(n, exact), exact);
+  numericSort(n, exact - 1, true);
+}
+// Stop on both sides of a heap poll while inside the comparison loop.
+for (let budget = 65533; budget <= 65539; ++budget) numericSort(8192, budget, true);
+
 if (JSON.parse(zippProfile()).languages.includes('python')) {
   // More than 32 candidates, mixing immediate and allocating integers, with
   // repeated constants and negatives. Hoisting must preserve the result even
