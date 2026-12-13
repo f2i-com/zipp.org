@@ -86,3 +86,41 @@ fn dynamic_windows_preserve_receivers_rest_and_throws() {
     assert!(out.error.is_none(), "{:?}", out.error);
     assert_eq!(out.output, ["6284280 6000 -40"]);
 }
+
+// Nested calls alternate captured state with an activation-free reader.
+// The late getter changes the exit path after the windows have been reused.
+#[test]
+fn nested_dynamic_calls_restore_live_captures_after_unwinding() {
+    let out = zipp_vm::run(
+        r#"
+        "use strict";
+        function plain(obj, b, c, d) { return obj.n + b + c + d; }
+        function captured(k) {
+            return function(obj, b, c, d) { return obj.n + b + c + d + k; };
+        }
+        function makeCaller(base) {
+            return function(f, obj, x, y) {
+                const a = f(obj, x, y, 3);
+                const b = f(obj, 7, 8, 9);
+                return a + b + base;
+            };
+        }
+        const readers = [plain, captured(5), captured(17)];
+        const callers = [makeCaller(31), makeCaller(43)];
+        const obj = { n: 1 };
+        let hits = 0, caught = 0, total = 0;
+        function invoke(f, g, i) { return f(g, obj, i, 2); }
+        for (let i = 0; i < 15000; ++i) {
+            if (i === 12000) Object.defineProperty(obj, "n", {
+                get() { if (++hits % 11 === 0) throw 13; return 19; }
+            });
+            try { total += invoke(callers[i & 1], readers[i % 3], i); }
+            catch (e) { if (e !== 13) throw e; ++caught; }
+        }
+        console.log(total, hits, caught);
+        "#,
+    )
+    .unwrap();
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.output, ["107017500 5500 500"]);
+}

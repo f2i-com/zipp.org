@@ -14432,17 +14432,14 @@ pub(crate) fn emit_cross3_dyn_stub(
 
     let act = JIT_ACTIVATION_OFFSET as i32;
     let depth = JIT_CALL_DEPTH_OFFSET as i32;
-    // With the return address, 104 bytes keeps the stack 16-byte aligned.
+    // With the return address, 88 bytes keeps the stack 16-byte aligned.
     // [0..32] Win64 shadow space
-    // [32]    saved CrossEntryRec pointer only across the four-argument
-    //         enter / three-argument rest helpers, then finish's fifth arg
-    // [40..64] saved prior activation
+    // [32]    argument pointer, already in place as finish's fifth arg
+    // [40..64] saved prior activation, or just callee index when act-free
     // [64]    this during growth, then window | flags (fresh=1, rooted=2, act-free=4)
-    // [72]    callee bits
-    // [80]    argc for growth, rest and bail, [84] bail ip
-    // [88]    argument pointer
-    // [96]    CrossEntryRec's packed reg_count, param_count and fid
-    const STUB_FRAME: i32 = 104;
+    // [72]    caller's register length for a clean return
+    // [80]    finish's packed fid (24 bits), argc (8 bits) and bail ip (32 bits)
+    const STUB_FRAME: i32 = 88;
 
     // The two dynamic entry points use a signed byte displacement.
     const _: () = assert!(JIT_HOT_FID_OFF <= i8::MAX as usize);
@@ -14474,7 +14471,6 @@ pub(crate) fn emit_cross3_dyn_stub(
             JIT_D3_TAIL_BUDGET_OFFSET, JIT_D3_TAINTED_OFFSET,
         };
         let d3_skip = ops.new_dynamic_label();
-        let d3_restore_rax = ops.new_dynamic_label();
         let d3_args_zero = ops.new_dynamic_label();
         let d3_args_one = ops.new_dynamic_label();
         let d3_args_two = ops.new_dynamic_label();
@@ -14493,7 +14489,7 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; jz => d3_skip
             ; movzx eax, r10b
             ; cmp DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], r10d
-            ; je => d3_restore_rax
+            ; je => d3_skip
             // 40B = 8 mod 16: with the 8B return address from `call => stub`,
             // `rsp` is 16-byte aligned for the D3 callee.
             ; sub rsp, 40
@@ -14560,9 +14556,6 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; movzx eax, r10b
             ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], r10d
             ; => d3_no_taint
-            ; => d3_restore_rax
-            ; mov rax, QWORD (0x7FFDu64 << 48) as i64
-            ; or rax, r10
             ; => d3_skip
         );
     }
@@ -14576,8 +14569,12 @@ pub(crate) fn emit_cross3_dyn_stub(
 
         // 2. Allocate stub frame and resolve `this` before mutating VM state.
         ; sub rsp, STUB_FRAME
-        ; mov [rsp + 72], rax
-        ; mov [rsp + 88], r8
+        ; mov [rsp + 32], r8
+        // CROSS_DYN_OK limits fid to 24 bits. Only a bail needs to
+        // read the combined word. The growth and rest paths read argc.
+        ; mov eax, DWORD [BYTE r11 + 28]
+        ; mov DWORD [rsp + 80], eax
+        ; mov BYTE [rsp + 83], cl
         // Route-epoch guard against `dyn_flags` (already in r9d; eax is free here).
         ; test r9b, CROSS_DYN_NO_GLOBALS as i8
         ; jnz BYTE => dyn_route_ok
@@ -14614,9 +14611,9 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; => this_ready
         // Keep this (rdx) and the callee index (r10d) live until all
         // guards pass. Only a growing window needs a call before the fill.
-        ; mov BYTE [rsp + 80], cl
         ; mov rax, [rdi + JIT_REGS_PTR_OFFSET as i32]
         ; mov r8, [rdi + JIT_REGS_LEN_OFFSET as i32]
+        ; mov [rsp + 72], r8
         ; lea r9, [rax + r8 * 8]
     );
     // Leave argc and the caller's rooting permission live in ecx until
@@ -14629,10 +14626,7 @@ pub(crate) fn emit_cross3_dyn_stub(
     dynasm!(ops
         ; cmp r9, rax
         ; jne => decline_pop
-        // Save both the register count and bail fid with one load/store.
-        ; mov rax, [r11 + 24]
-        ; mov [rsp + 96], rax
-        ; movzx eax, ax
+        ; movzx eax, WORD [BYTE r11 + 24]
         ; add r8, rax
         ; cmp r8, [rdi + JIT_REGS_HW_OFFSET as i32]
         ; ja => grow
@@ -14642,13 +14636,16 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; jnz => inline_act_free
         ; => not_act_free
 
+        // Both install and restore write the same 16-byte payload. Nested
+        // calls can forward that store directly to the save below. The low
+        // two words are the closure and callee indices, also the GC root.
+        ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+        ; movd xmm1, r10d
+        ; pshufd xmm1, xmm1, 0
+        ; movhps xmm1, [rax + r10 * 8]
         ; mov rax, [rdi + act]
         ; mov [rsp + 40], rax
-        // Match the two 8-byte stores that install an activation. A single
-        // 16-byte load can stall on a nested call until both stores retire.
-        // The low word pair still supplies the previous activation's GC root.
-        ; movq xmm0, [rdi + act + 8]
-        ; movhps xmm0, [rdi + act + 16]
+        ; movdqu xmm0, [rdi + act + 8]
         ; movdqu [rsp + 48], xmm0
         ; cmp ax, 0x0101
         ; jne BYTE => inline_noroot
@@ -14673,18 +14670,13 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; and r9, -8
         ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
         ; mov QWORD [rdi + act], 0x0101
-        ; mov rax, r10
-        ; shl rax, 32
-        ; or rax, r10
-        ; mov [rdi + act + 8], rax
-        ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-        ; mov rax, [rax + r10 * 8]
-        ; mov [rdi + act + 16], rax
+        ; movdqu [rdi + act + 8], xmm1
         ; jmp BYTE => inline_fill_done
 
         // Activation-free callee: caller's activation stays installed (bit 2
         // marks skip so exit jumps straight to `noroot`).
         ; => inline_act_free
+        ; mov DWORD [rsp + 40], r10d
         ; lea rax, [r9 + 4]
         ; mov [rsp + 64], rax
         ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
@@ -14703,7 +14695,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; => entered_fast
         ; mov [r9], rdx
         ; movzx ecx, cl
-        ; mov r8, [rsp + 88]
+        ; mov r8, [rsp + 32]
     );
     let fill = emit_cross_dyn_args(ops, fast_fill);
     let rest_apply_cold = ops.new_dynamic_label();
@@ -14734,10 +14726,12 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
         ; => noroot
 
-        // Clean native return: logical truncate without reloading `regs_ptr`.
+        // Clean native return restores the checked caller top directly.
+        // Avoid chaining read/modify/write operations on regs.len as
+        // nested calls unwind. The finish helper owns the bail path.
         ; dec DWORD [rdi + depth]
-        ; movzx r11d, WORD [rsp + 96]
-        ; sub QWORD [rdi + JIT_REGS_LEN_OFFSET as i32], r11
+        ; mov r11, [rsp + 72]
+        ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r11
     );
     // The normal exit and a completed mid-body bail return a Value in rax.
     // Only the compatibility path that calls helpers needs to spill it.
@@ -14761,13 +14755,10 @@ pub(crate) fn emit_cross3_dyn_stub(
         // Mid-body bail: capture live callee (may differ after a self-tail
         // call), restore caller activation, then complete through `jit_cross3_finish`.
         ; => slow_finish
-        ; mov r10d, DWORD [rsp + 84]
+        ; mov r9d, DWORD [rsp + 40]
         ; test dl, 4
         ; jnz => slow_act_done
-        ; mov eax, DWORD [rdi + act + 12]
-        ; mov r11, QWORD (0x7FFDu64 << 48) as i64
-        ; or rax, r11
-        ; mov [rsp + 72], rax
+        ; mov r9d, DWORD [rdi + act + 12]
         ; mov r11, [rsp + 40]
         ; mov [rdi + act], r11
         ; movdqu xmm0, [rsp + 48]
@@ -14779,15 +14770,9 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov rcx, rdi
         ; mov rdx, [rsp + 64]
         ; and rdx, -8
-        ; mov r8, r10
-        ; shl r8, 32
-        ; movzx eax, BYTE [rsp + 80]
-        ; shl eax, 24
-        ; or eax, DWORD [rsp + 100]
-        ; or r8, rax
-        ; mov r9, [rsp + 72]
-        ; mov r11, [rsp + 88]
-        ; mov [rsp + 32], r11
+        ; mov r8, [rsp + 80]
+        ; mov r11, QWORD (0x7FFDu64 << 48) as i64
+        ; or r9, r11
         ; mov rax, QWORD heap.cross3_finish as i64
         ; call rax
         ; jmp => return_value
@@ -14980,6 +14965,19 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; => check_builtin_plain
         );
     }
+    // Keep the entry pointer only across the two cold helper calls.
+    // Both take at most four arguments. Temporarily extending the frame
+    // by 16 bytes leaves their full shadow space below the saved pointer.
+    let call_preserve_entry = |ops: &mut crate::codegen::X64Asm, target: i64| {
+        dynasm!(ops
+            ; sub rsp, 16
+            ; mov [rsp + 32], r11
+            ; mov rax, QWORD target
+            ; call rax
+            ; mov r11, [rsp + 32]
+            ; add rsp, 16
+        );
+    };
     dynasm!(ops
         ; => fast_decline
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
@@ -14993,30 +14991,27 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov [rsp + 48], rax
         ; mov rax, [rdi + act + 16]
         ; mov [rsp + 56], rax
-        ; mov [rsp + 32], r11
         ; mov [rsp + 64], rdx
         ; mov rcx, rdi
         ; mov rdx, r9
         ; movzx r8d, WORD [r11 + 24]
         ; mov r9d, r10d
-        ; mov rax, QWORD heap.cross3_enter as i64
-        ; call rax
+        ;; call_preserve_entry(ops, heap.cross3_enter as i64)
         ; test rax, rax
         ; jz => decline_pop
         ; mov rdx, [rsp + 64]
         ; mov [rsp + 64], rax
         ; mov r9, rax
         ; and r9, -8
-        ; mov r11, [rsp + 32]
-        ; movzx ecx, BYTE [rsp + 80]
+        ; movzx ecx, BYTE [rsp + 83]
         ; jmp => entered_fast
 
         ; => rest_apply_cold
-        ; movzx eax, BYTE [rsp + 80]
+        ; movzx eax, BYTE [rsp + 83]
         ; movzx ecx, WORD [r11 + 26]
         ; sub eax, ecx
         ; jbe => rest_empty
-        ; mov r8, [rsp + 88]
+        ; mov r8, [rsp + 32]
         ; lea r8, [r8 + rcx * 8]
     );
     if allow_rest_slice {
@@ -15051,15 +15046,12 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov [r9 + rcx * 8 + 8], rax
         ; jmp => rest_done
         ; => rest_alloc
-        ; mov [rsp + 32], r11
         ; mov rcx, rdi
         ; mov rdx, r8
         ; mov r8d, eax
-        ; mov rax, QWORD crate::vm::jit_alloc_rest_from_ptr as *const () as i64
-        ; call rax
+        ;; call_preserve_entry(ops, crate::vm::jit_alloc_rest_from_ptr as *const () as i64)
         ; mov r9, [rsp + 64]
         ; and r9, -8
-        ; mov r11, [rsp + 32]
         ; movzx ecx, WORD [r11 + 26]
         ; mov [r9 + rcx * 8 + 8], rax
         ; jmp => rest_done
