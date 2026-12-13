@@ -59,7 +59,8 @@ if (require.main === module) {
     consider(17, c.BROTLI_MODE_FONT);
     consider(17, c.BROTLI_MODE_FONT, adjacent);
     // Reserve direct codes for short distances between repeated instructions.
-    // One postfix bit lets the larger window use more direct distance codes.
+    // Test the adjacent window with a larger block for modules over 4 MiB.
+    consider(adjacent === 23 ? 18 : 17, c.BROTLI_MODE_GENERIC, adjacent, 12);
     if (adjacent === 23) {
       consider(17, c.BROTLI_MODE_GENERIC, adjacent, 8);
       consider(17, c.BROTLI_MODE_GENERIC, adjacent, 22, 1);
