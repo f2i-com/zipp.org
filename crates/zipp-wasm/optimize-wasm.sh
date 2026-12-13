@@ -46,6 +46,14 @@ wasm-opt "$optimized" "${levels[@]}" "${refine[@]}" --inlining --always-inline-m
 node "$root/tests/node/order-functions.cjs" "$work/refined.wasm" "$work/keyed.wasm" "${@:2}"
 wasm-opt "$work/keyed.wasm" --reorder-functions-by-name --strip-debug "${finish[@]}" "${features[@]}" \
   -o "$work/ordered.wasm"
+# The emitted stack form exposes more redundant branches in Full. Read
+# it back before the last cleanup so the block and local passes see them.
+if [[ ${2:-} != --prefer-raw-size ]]; then
+  wasm-opt "$work/ordered.wasm" "${levels[@]}" "${branches[@]}" \
+    --simplify-locals-nostructure --code-folding --merge-locals --optimize-stack-ir \
+    "${features[@]}" -o "$work/cleaned.wasm"
+  mv "$work/cleaned.wasm" "$work/ordered.wasm"
+fi
 # Shorten comparisons, numeric literals and repeated arguments to trap helpers.
 node "$root/tests/node/hoist-constants.cjs" "$work/ordered.wasm" "$work/candidate.wasm" "${@:2}"
 node "$root/tests/node/select-smaller-wasm.cjs" "$input" "$work/candidate.wasm" "${@:2}"

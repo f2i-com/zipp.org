@@ -62,6 +62,7 @@ if (require.main === module) {
     (preferRawSize ? ' with bodies below 1 KiB first, then signature and 4 KiB size groups, grouping shared sequences in larger bodies' : ' with shared byte sequences grouped') +
     ', followed by block and local cleanup, folding, ' + (preferRawSize ? 'branch cleanup, ' : '') +
     'local merging and reordering and stack IR optimization at shrink level 2' +
+    (preferRawSize ? '' : ', with a final branch, block and local cleanup on the emitted module') +
     ', then shortening masked comparisons and unsigned power-of-two bounds, pooling numeric constants in private immutable globals' +
     ' and compacting unpooled i64 literals with shifts or rotations and f64 literals with exact conversions' +
     (preferRawSize ? ', including i32.ctz for sign-bit equality tests' : '') +
