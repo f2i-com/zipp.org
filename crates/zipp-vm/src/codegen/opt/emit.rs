@@ -135,12 +135,13 @@ struct CallTarget {
     pool: bool,
     label: Option<DynamicLabel>,
     near: bool,
+    scratch: u8,
     calls: Vec<usize>,
 }
 
 impl CallTarget {
     fn new(addr: usize, pool: bool) -> Self {
-        Self { addr, pool, label: None, near: false, calls: Vec::new() }
+        Self { addr, pool, label: None, near: false, scratch: R10, calls: Vec::new() }
     }
 
     /// The scratch register must be volatile and not an input to the target.
@@ -148,7 +149,7 @@ impl CallTarget {
         if self.near || self.pool {
             let label = *self.label.get_or_insert_with(|| ops.new_dynamic_label());
             if self.near {
-                debug_assert_eq!(scratch, R10);
+                debug_assert_eq!(scratch, self.scratch);
                 self.calls.push(ops.offset().0);
                 dynasm!(ops ; call => label);
             } else {
@@ -164,7 +165,9 @@ impl CallTarget {
 
     fn finish(&self, ops: &mut Asm) {
         if let Some(label) = self.label {
-            if self.near {
+            if self.near && self.scratch == RAX {
+                dynasm!(ops ; => label ; mov rax, QWORD self.addr as i64 ; jmp rax);
+            } else if self.near {
                 dynasm!(ops ; => label ; mov r10, QWORD self.addr as i64 ; jmp r10);
             } else {
                 ops.align(8, 0x90);
@@ -184,6 +187,41 @@ impl CallTarget {
             bytes[site + 1..next].copy_from_slice(&disp.to_le_bytes());
         }
         true
+    }
+}
+
+/// Share one fallback trampoline per stub and scratch register across both
+/// entries. A stub may receive an input in rax at one site and r10 at
+/// another, so even a distant target must use the caller's chosen scratch.
+struct StubCalls {
+    near: bool,
+    targets: Vec<CallTarget>,
+}
+
+impl StubCalls {
+    fn call(&mut self, ops: &mut Asm, addr: i64, scratch: u8) {
+        let addr = addr as usize;
+        if let Some(target) = self.targets.iter_mut().find(|t| {
+            t.addr == addr && (!t.near || t.scratch == scratch)
+        }) {
+            target.call(ops, scratch);
+            return;
+        }
+        let mut target = CallTarget { near: self.near, scratch, ..CallTarget::new(addr, false) };
+        target.call(ops, scratch);
+        if self.near {
+            self.targets.push(target);
+        }
+    }
+
+    fn finish(&self, ops: &mut Asm) {
+        for target in &self.targets {
+            target.finish(ops);
+        }
+    }
+
+    fn link(&self, bytes: &mut [u8], base: usize) -> bool {
+        self.targets.iter().all(|target| target.link(bytes, base))
     }
 }
 
@@ -234,8 +272,7 @@ struct Em<'a> {
     c3: i32,
     /// VM-wide shared JIT helper stub addresses (compiled once per `Jit`).
     shared: &'a super::super::proto_mem::SharedStubAddrs,
-    cross3_dyn: CallTarget,
-    mega_prop_probe: CallTarget,
+    stub_calls: StubCalls,
     deopt: CallTarget,
     /// Deferred non-deopt bail stubs: `(label, fs_id, ip)`.
     plain_bails: Vec<(DynamicLabel, u32, u32)>,
@@ -918,7 +955,7 @@ impl Em<'_> {
     /// accessor clears both flags and leaves its callable in r11.
     fn probe_mega_prop(&mut self, key: u32, miss: DynamicLabel, getter: Option<DynamicLabel>) {
         dynasm!(self.ops ; mov ecx, key as i32);
-        self.mega_prop_probe.call(&mut self.ops, R10);
+        self.stub_calls.call(&mut self.ops, self.shared.mega_prop_probe as i64, R10);
         if let Some(accessor) = getter {
             dynasm!(self.ops ; js => miss ; jnz => accessor);
         } else {
@@ -951,7 +988,7 @@ impl Em<'_> {
     }
 
     fn call_cross3_dyn(&mut self, miss: DynamicLabel, bail: DynamicLabel) {
-        self.cross3_dyn.call(&mut self.ops, R10);
+        self.stub_calls.call(&mut self.ops, self.shared.cross3_dyn as i64, R10);
         crate::codegen::emit_call_exits(&mut self.ops, miss, bail);
     }
 }
@@ -1574,8 +1611,7 @@ impl Em<'_> {
                 dynasm!(self.ops
                     ; mov rdx, [rbx + 8 * obj as i32]
                     ; mov r8, [rbx + 8 * key as i32]
-                    ; mov r10, QWORD keyed_stub
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, keyed_stub, R10)
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; je => lookup_miss
                     ; mov rdx, [rbx + 8 * obj as i32]
@@ -1796,8 +1832,7 @@ impl Em<'_> {
                         dynasm!(self.ops
                             ; mov rax, [rbx + o]
                             ; mov ecx, reg_hi
-                            ; mov r10, QWORD stub
-                            ; call r10
+                            ;; self.stub_calls.call(&mut self.ops, stub, R10)
                         );
                     } else {
                         dynasm!(self.ops
@@ -1805,8 +1840,7 @@ impl Em<'_> {
                             ; mov rdx, [rbx + a0]
                             ; lea r8, [rbx + a0 + 8]
                             ; mov ecx, (reg_hi | 0x100 | (argc - 1) as i32)
-                            ; mov r10, QWORD stub
-                            ; call r10
+                            ;; self.stub_calls.call(&mut self.ops, stub, R10)
                         );
                     }
                     dynasm!(self.ops
@@ -2162,8 +2196,7 @@ impl Em<'_> {
                 dynasm!(self.ops
                     ; mov r8, QWORD Value::int(0).bits() as i64
                     ; lea r9, [rsp + rec]
-                    ; mov r10, QWORD self.shared.ta_fill_cache as i64
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, self.shared.ta_fill_cache as i64, R10)
                 );
                 self.restore_vol_gprs();
                 dynasm!(self.ops
@@ -3501,8 +3534,7 @@ impl Em<'_> {
                                     dynasm!(self.ops
                                         ; mov [rsp + 0], rdx
                                         ; mov rax, rdx
-                                        ; mov r10, QWORD stub
-                                        ; call r10
+                                        ;; self.stub_calls.call(&mut self.ops, stub, R10)
                                         ; mov rdx, [rsp + 0]
                                     );
                                     if self.uses_r9 {
@@ -3616,8 +3648,7 @@ impl Em<'_> {
                                                     self.emit_d3_load_arg_non_f64(Some(a0), 8);
                                                 }
                                                 dynasm!(self.ops
-                                                    ; mov rax, QWORD self.shared.arr_push as i64
-                                                    ; call rax
+                                                    ;; self.stub_calls.call(&mut self.ops, self.shared.arr_push as i64, RAX)
                                                 );
                                                 self.restore_vol();
                                                 dynasm!(self.ops
@@ -3801,8 +3832,7 @@ impl Em<'_> {
                                                     self.emit_d3_load_arg_non_f64(Some(a0), 8);
                                                     dynasm!(self.ops
                                                         ; mov ecx, is_inc as i32
-                                                        ; mov rax, QWORD self.shared.arr_search as i64
-                                                        ; call rax
+                                                        ;; self.stub_calls.call(&mut self.ops, self.shared.arr_search as i64, RAX)
                                                     );
                                                     self.restore_vol();
                                                     dynasm!(self.ops
@@ -3865,8 +3895,7 @@ impl Em<'_> {
                                                     self.emit_d3_load_arg_non_f64(Some(a0), 8);
                                                     dynasm!(self.ops
                                                         ; mov r9d, ecx
-                                                        ; mov rax, QWORD self.shared.coll_lookup as i64
-                                                        ; call rax
+                                                        ;; self.stub_calls.call(&mut self.ops, self.shared.coll_lookup as i64, RAX)
                                                     );
                                                     self.restore_vol();
                                                     dynasm!(self.ops
@@ -4078,8 +4107,7 @@ impl Em<'_> {
                                         self.shared.arr_pop
                                     };
                                     dynasm!(self.ops
-                                        ; mov rax, QWORD stub as i64
-                                        ; call rax
+                                        ;; self.stub_calls.call(&mut self.ops, stub as i64, RAX)
                                     );
                                     self.restore_vol();
                                     dynasm!(self.ops
@@ -4260,8 +4288,7 @@ impl Em<'_> {
                                                         ; cmp [r10], r11
                                                         ; jne => restore_str
                                                         ; xor ecx, ecx
-                                                        ; mov rax, QWORD self.shared.arr_search as i64
-                                                        ; call rax
+                                                        ;; self.stub_calls.call(&mut self.ops, self.shared.arr_search as i64, RAX)
                                                         ; .bytes crate::codegen::CMP_DEOPT
                                                         ; jne => idx_done
                                                         ; => restore_str
@@ -4329,8 +4356,7 @@ impl Em<'_> {
                                                             ; cmp [r10], r11
                                                             ; jne => fallback_rust
                                                             ; mov ecx, is_inc as i32
-                                                            ; mov rax, QWORD self.shared.arr_search as i64
-                                                            ; call rax
+                                                            ;; self.stub_calls.call(&mut self.ops, self.shared.arr_search as i64, RAX)
                                                             ; .bytes crate::codegen::CMP_DEOPT
                                                             ; jne => arr_done
                                                             ; => fallback_rust
@@ -4892,8 +4918,7 @@ impl Em<'_> {
                             let stub = if is_apply { self.shared.fn_get_apply } else { self.shared.fn_get_call };
                             frame_mov!(self.ops, rbx, 8 * obj as i32, RAX, load);
                             dynasm!(self.ops
-                                ; mov r10, QWORD stub as i64
-                                ; call r10
+                                ;; self.stub_calls.call(&mut self.ops, stub as i64, R10)
                                 ; .bytes crate::codegen::CMP_DEOPT
                                 ; jne => join
                             );
@@ -5123,8 +5148,7 @@ impl Em<'_> {
                             self.emit_d3_load_arg_non_f64(Some(arg0_v), 8);
                             dynasm!(self.ops
                                 ; mov ecx, is_inc as i32
-                                ; mov rax, QWORD self.shared.arr_search as i64
-                                ; call rax
+                                ;; self.stub_calls.call(&mut self.ops, self.shared.arr_search as i64, RAX)
                             );
                             self.restore_vol();
                             dynasm!(self.ops
@@ -5303,8 +5327,7 @@ impl Em<'_> {
                                     self.emit_d3_load_arg_non_f64(Some(recv_v), RDX);
                                     self.emit_d3_load_arg_non_f64(Some(arg0_v), 8);
                                     dynasm!(self.ops
-                                        ; mov rax, QWORD self.shared.arr_push as i64
-                                        ; call rax
+                                        ;; self.stub_calls.call(&mut self.ops, self.shared.arr_push as i64, RAX)
                                     );
                                     self.restore_vol();
                                 }
@@ -5329,8 +5352,7 @@ impl Em<'_> {
                                     self.emit_d3_load_arg_non_f64(Some(recv_v), RDX);
                                     self.emit_d3_load_arg_non_f64(Some(arg0_v), 8);
                                     dynasm!(self.ops
-                                        ; mov rax, QWORD self.shared.arr_push as i64
-                                        ; call rax
+                                        ;; self.stub_calls.call(&mut self.ops, self.shared.arr_push as i64, RAX)
                                     );
                                     self.restore_vol();
                                 }
@@ -5353,8 +5375,7 @@ impl Em<'_> {
                                     self.save_vol();
                                     self.emit_d3_load_arg_non_f64(Some(recv_v), RDX);
                                     dynasm!(self.ops
-                                        ; mov rax, QWORD self.shared.arr_pop as i64
-                                        ; call rax
+                                        ;; self.stub_calls.call(&mut self.ops, self.shared.arr_pop as i64, RAX)
                                     );
                                     self.restore_vol();
                                 }
@@ -5379,8 +5400,7 @@ impl Em<'_> {
                                     self.emit_d3_load_arg_non_f64(Some(recv_v), RDX);
                                     self.emit_d3_load_arg_non_f64(Some(arg0_v), 8);
                                     dynasm!(self.ops
-                                        ; mov rax, QWORD self.shared.arr_at as i64
-                                        ; call rax
+                                        ;; self.stub_calls.call(&mut self.ops, self.shared.arr_at as i64, RAX)
                                     );
                                     self.restore_vol();
                                 }
@@ -5467,8 +5487,7 @@ impl Em<'_> {
                                 self.emit_d3_load_arg_non_f64(Some(a0), 8);
                                 dynasm!(self.ops
                                     ; mov r9d, ecx
-                                    ; mov rax, QWORD self.shared.coll_lookup as i64
-                                    ; call rax
+                                    ;; self.stub_calls.call(&mut self.ops, self.shared.coll_lookup as i64, RAX)
                                 );
                                 self.restore_vol();
                                 dynasm!(self.ops
@@ -6790,8 +6809,7 @@ impl Em<'_> {
                     ; mov rax, [rbx + 8 * callee as i32]
                     ; lea r8, [rbx + 8 * arg_base as i32]
                     ; mov ecx, (reg_hi | argc as i32)
-                    ; mov r10, QWORD stub
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, stub, R10)
                     ;; crate::codegen::emit_call_exits(&mut self.ops, miss, bail)
                     ; => join
                 );
@@ -6984,8 +7002,7 @@ impl Em<'_> {
                         ; mov r9, QWORD packed_fn as i64
                         ; mov QWORD [rsp + 32], ic_site as i32
                         ; mov ecx, key_id as i32
-                        ; mov r10, QWORD mega_addr
-                        ; call r10
+                        ;; self.stub_calls.call(&mut self.ops, mega_addr, R10)
                         ; test rax, rax
                         ; jnz => miss
                         ; => done
@@ -9111,8 +9128,7 @@ impl Em<'_> {
                             dynasm!(self.ops
                                 ; mov r9, [rsp + rec + 8]
                                 ; movzx ecx, BYTE [rsp + rec + 24]
-                                ; mov r10, QWORD stub_ta
-                                ; call r10
+                                ;; self.stub_calls.call(&mut self.ops, stub_ta, R10)
                             );
                             if self.uses_r9 {
                                 frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
@@ -9309,8 +9325,7 @@ impl Em<'_> {
                             dynasm!(self.ops
                                 ; mov r9, [rsp + rec + 8]
                                 ; movzx ecx, BYTE [rsp + rec + 24]
-                                ; mov r10, QWORD stub_ta
-                                ; call r10
+                                ;; self.stub_calls.call(&mut self.ops, stub_ta, R10)
                             );
                             self.restore_vol_gprs();
                             dynasm!(self.ops
@@ -9325,8 +9340,7 @@ impl Em<'_> {
                                 ; mov rdx, rax
                                 ; mov r9, [rsp + rec + 8]
                                 ; movzx ecx, BYTE [rsp + rec + 24]
-                                ; mov r10, QWORD stub_ta
-                                ; call r10
+                                ;; self.stub_calls.call(&mut self.ops, stub_ta, R10)
                             );
                             self.restore_vol_gprs();
                             dynasm!(self.ops
@@ -9746,8 +9760,7 @@ impl Em<'_> {
                             ; mov r11, Rq(rc)
                             ; mov rdx, rax
                             ; mov r8, r11
-                            ; mov r10, QWORD stub
-                            ; call r10
+                            ;; self.stub_calls.call(&mut self.ops, stub, R10)
                             ; .bytes crate::codegen::CMP_DEOPT
                             ; je => d3_deopt
                             ; mov Rq(d), rax
@@ -9770,8 +9783,7 @@ impl Em<'_> {
                         ; mov r11, Rq(rc)
                         ; mov rdx, rax
                         ; mov r8, r11
-                        ; mov r10, QWORD stub
-                        ; call r10
+                        ;; self.stub_calls.call(&mut self.ops, stub, R10)
                         ; .bytes crate::codegen::CMP_DEOPT
                         ; je => miss
                         ; mov Rq(d), rax
@@ -10598,8 +10610,7 @@ impl Em<'_> {
                     ; mov rdx, QWORD (plan as *const crate::codegen::SuperCtorPlan as usize) as i64
                     ; lea r8, [rbx + 8 * arg_base as i32]
                     ; mov ecx, (reg_hi | argc as i32)
-                    ; mov r10, QWORD stub
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, stub, R10)
                     ;; crate::codegen::emit_call_exits(&mut self.ops, miss, bail)
                     ; => join
                 );
@@ -11020,8 +11031,7 @@ impl Em<'_> {
                     }
                     dynasm!(self.ops
                         ; mov ecx, is_includes as i32
-                        ; mov rax, QWORD self.shared.arr_search as i64
-                        ; call rax
+                        ;; self.stub_calls.call(&mut self.ops, self.shared.arr_search as i64, RAX)
                         ; .bytes crate::codegen::CMP_DEOPT
                         ; jne => done
                         ; => miss
@@ -12548,8 +12558,7 @@ impl Em<'_> {
                     ; bt r9, rcx
                     ; jc => ne_lbl
                     ; => lbl
-                    ; mov r10, QWORD stub
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, stub, R10)
                 );
                 if let Some((d, done)) = dst {
                     if !eq {
@@ -12584,8 +12593,7 @@ impl Em<'_> {
                     ; mov r11, Rq(ro)
                     ; mov rdx, rax
                     ; mov r8, r11
-                    ; mov rax, QWORD stub
-                    ; call rax
+                    ;; self.stub_calls.call(&mut self.ops, stub, RAX)
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
@@ -12694,8 +12702,7 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov rax, Rq(ra));
                 self.save_vol();
                 dynasm!(self.ops
-                    ; mov r10, QWORD stub
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, stub, R10)
                 );
                 self.restore_vol();
                 if let Some((d, done)) = dst {
@@ -13047,8 +13054,7 @@ impl Em<'_> {
                         ; mov r9, QWORD packed_fn as i64
                         ; mov QWORD [rsp + 32], ic_site as i32
                         ; mov ecx, key_id as i32
-                        ; mov r10, QWORD mega_addr
-                        ; call r10
+                        ;; self.stub_calls.call(&mut self.ops, mega_addr, R10)
                         ; test rax, rax
                         ; jz => mega_ok
                     );
@@ -13123,8 +13129,7 @@ impl Em<'_> {
                             ; mov r8d, site as i32
                             ; mov r9, QWORD packed_fn as i64
                             ; mov ecx, key_id as i32
-                            ; mov r10, QWORD maddr
-                            ; call r10
+                            ;; self.stub_calls.call(&mut self.ops, maddr, R10)
                         );
                     } else {
                         let miss_fn = heap.get_prop_miss;
@@ -13219,8 +13224,7 @@ impl Em<'_> {
                         ; mov r9, QWORD packed_fn as i64
                         ; mov QWORD [rsp + 32], ic_site as i32
                         ; mov ecx, key_id as i32
-                        ; mov r10, QWORD maddr
-                        ; call r10
+                        ;; self.stub_calls.call(&mut self.ops, maddr, R10)
                     );
                 } else {
                     let miss_fn = heap.set_prop_miss;
@@ -13471,8 +13475,7 @@ impl Em<'_> {
                     dynasm!(self.ops
                         ; mov r9, [rsp + rec + 8]
                         ; movzx ecx, BYTE [rsp + rec + 24]
-                        ; mov r10, QWORD stub_ta
-                        ; call r10
+                        ;; self.stub_calls.call(&mut self.ops, stub_ta, R10)
                     );
                     if self.uses_r9 {
                         frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
@@ -13574,8 +13577,7 @@ impl Em<'_> {
                         self.key_to_r8(key);
                         dynasm!(self.ops
                             ; lea r9, [rsp + rec]
-                            ; mov r10, QWORD self.shared.ta_fill_cache as i64
-                            ; call r10
+                            ;; self.stub_calls.call(&mut self.ops, self.shared.ta_fill_cache as i64, R10)
                         );
                         self.restore_vol_gprs();
                         dynasm!(self.ops
@@ -13612,8 +13614,7 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov rdx, Rq(ro));
                 self.key_to_r8(key);
                 dynasm!(self.ops
-                    ; mov r10, QWORD kstub_pure
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, kstub_pure, R10)
                 );
                 self.restore_vol_gprs();
                 dynasm!(self.ops
@@ -13683,8 +13684,7 @@ impl Em<'_> {
                     dynasm!(self.ops
                         ; mov rdx, rax
                         ; mov r9, r10
-                        ; mov r10, QWORD stub_ta
-                        ; call r10
+                        ;; self.stub_calls.call(&mut self.ops, stub_ta, R10)
                     );
                     if self.uses_r9 {
                         frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
@@ -13711,8 +13711,7 @@ impl Em<'_> {
                         self.key_to_r8(key);
                         dynasm!(self.ops
                             ; lea r9, [rsp + rec]
-                            ; mov r10, QWORD self.shared.ta_fill_cache as i64
-                            ; call r10
+                            ;; self.stub_calls.call(&mut self.ops, self.shared.ta_fill_cache as i64, R10)
                         );
                         self.restore_vol_gprs();
                         dynasm!(self.ops
@@ -13744,8 +13743,7 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov rdx, Rq(ro));
                 self.key_to_r8(key);
                 dynasm!(self.ops
-                    ; mov r10, QWORD kstub_pure
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, kstub_pure, R10)
                 );
                 self.restore_vol_gprs();
                 dynasm!(self.ops
@@ -13833,8 +13831,7 @@ impl Em<'_> {
                     dynasm!(self.ops
                         ; mov rdx, rax
                         ; mov r9, r10
-                        ; mov r10, QWORD stub_ta
-                        ; call r10
+                        ;; self.stub_calls.call(&mut self.ops, stub_ta, R10)
                     );
                     if self.uses_r9 {
                         frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
@@ -13861,8 +13858,7 @@ impl Em<'_> {
                         self.key_to_r8(key);
                         dynasm!(self.ops
                             ; lea r9, [rsp + rec]
-                            ; mov r10, QWORD self.shared.ta_fill_cache as i64
-                            ; call r10
+                            ;; self.stub_calls.call(&mut self.ops, self.shared.ta_fill_cache as i64, R10)
                         );
                         self.restore_vol_gprs();
                         dynasm!(self.ops
@@ -13894,8 +13890,7 @@ impl Em<'_> {
                 dynasm!(self.ops ; mov rdx, Rq(ro));
                 self.key_to_r8(key);
                 dynasm!(self.ops
-                    ; mov r10, QWORD kstub_pure
-                    ; call r10
+                    ;; self.stub_calls.call(&mut self.ops, kstub_pure, R10)
                 );
                 self.restore_vol_gprs();
                 dynasm!(self.ops
@@ -13979,8 +13974,7 @@ impl Em<'_> {
                     dynasm!(self.ops
                         ; mov rdx, Rq(ro)
                         ; mov r8, r10
-                        ; mov r10, QWORD pstub
-                        ; call r10
+                        ;; self.stub_calls.call(&mut self.ops, pstub, R10)
                     );
                     self.restore_vol_gprs();
                     dynasm!(self.ops
@@ -14863,8 +14857,7 @@ impl Em<'_> {
                 ; mov r11, Rq(ro)
                 ; mov rdx, rax
                 ; mov r8, r11
-                ; mov rax, QWORD stub
-                ; call rax
+                ;; self.stub_calls.call(&mut self.ops, stub, RAX)
                 ; .bytes crate::codegen::CMP_DEOPT
                 ; je => bail
             );
@@ -19928,7 +19921,6 @@ pub(crate) fn emit(
     let near = pool && opt_near_calls() && crate::codegen::code_slab_enabled();
     #[cfg(not(windows))]
     let near = false;
-    let stub = |addr, sites| CallTarget { near, ..CallTarget::new(addr, pool && sites >= 2) };
     let (mut cross_sites, mut probe_sites) = (0usize, 0usize);
     for b in &f.blocks {
         for &v in &b.insts {
@@ -20000,6 +19992,14 @@ pub(crate) fn emit(
     let bail_epilogue = epilogue;
     let (ta_hoist_preheaders, ta_pinned_insts) =
         compute_ta_hoist_plan(f, a, ta_base, None);
+    let mut stub_calls = StubCalls { near, targets: Vec::new() };
+    if pool && !near {
+        for (addr, sites) in [(shared.cross3_dyn, cross_sites), (shared.mega_prop_probe, probe_sites)] {
+            if sites >= 2 {
+                stub_calls.targets.push(CallTarget::new(addr, true));
+            }
+        }
+    }
     let mut em = Em {
         ops,
         f,
@@ -20023,8 +20023,7 @@ pub(crate) fn emit(
         ta_base,
         c3,
         shared,
-        cross3_dyn: stub(shared.cross3_dyn, cross_sites),
-        mega_prop_probe: stub(shared.mega_prop_probe, probe_sites),
+        stub_calls,
         deopt: CallTarget::new(crate::vm::jit_opt_deopt as *const () as usize, false),
         plain_bails: Vec::new(),
         raw_bails: Vec::new(),
@@ -20202,7 +20201,7 @@ pub(crate) fn emit(
     );
     // ── D3 direct Tier-O-to-Tier-O register-call entry (`d3_fast_entry`) ──
     let mut ops = em.ops;
-    let (mut cross3_dyn, mut mega_prop_probe, mut deopt) = (em.cross3_dyn, em.mega_prop_probe, em.deopt);
+    let (mut stub_calls, mut deopt) = (em.stub_calls, em.deopt);
     let (d3_kind, d3_can_ret, d3_is_partial, d3_undo_stores) = if super::opt_d3_enabled() {
         d3_eligibility(f)
     } else {
@@ -20894,8 +20893,7 @@ pub(crate) fn emit(
             ta_base: d3_ta_base,
             c3: 0,
             shared,
-            cross3_dyn,
-            mega_prop_probe,
+            stub_calls,
             deopt,
             plain_bails: Vec::new(),
             raw_bails: Vec::new(),
@@ -21262,7 +21260,7 @@ pub(crate) fn emit(
         }
         let d3_switch_tail = d3_has_switch && d3_mut_tail_jmp && d3_em.d3_tail_used;
         ops = d3_em.ops;
-        (cross3_dyn, mega_prop_probe, deopt) = (d3_em.cross3_dyn, d3_em.mega_prop_probe, d3_em.deopt);
+        (stub_calls, deopt) = (d3_em.stub_calls, d3_em.deopt);
         Some((d3_off, d3_arg_mask_local, d3_switch_tail))
     } else {
         None
@@ -21271,18 +21269,16 @@ pub(crate) fn emit(
     let buf = if near {
         deopt.finish(&mut ops);
         let end = ops.offset().0;
-        cross3_dyn.finish(&mut ops);
-        mega_prop_probe.finish(&mut ops);
+        stub_calls.finish(&mut ops);
         crate::codegen::finalize_linked_code(ops, &|bytes, base| {
-            if cross3_dyn.link(bytes, base) && mega_prop_probe.link(bytes, base) {
+            if stub_calls.link(bytes, base) {
                 end
             } else {
                 bytes.len()
             }
         })?
     } else {
-        cross3_dyn.finish(&mut ops);
-        mega_prop_probe.finish(&mut ops);
+        stub_calls.finish(&mut ops);
         deopt.finish(&mut ops);
         crate::codegen::finalize_code(ops)?
     };
@@ -21344,6 +21340,38 @@ fn tier_o_call_literals_share_aligned_targets() {
     assert_eq!(&bytes[28..31], &[0xff, 0xd0, 0xc3]);
     assert_eq!(&bytes[32..40], &0x1122_3344_5566_7788u64.to_le_bytes());
     assert_eq!(&bytes[40..48], &0x8877_6655_4433_2211u64.to_le_bytes());
+}
+
+#[test]
+fn tier_o_mixed_stub_calls_preserve_live_inputs_on_distant_targets() {
+    let mut ops = Asm::new(0);
+    let mut calls = StubCalls { near: true, targets: Vec::new() };
+    let far = 0x1_0000_0000i64;
+    calls.call(&mut ops, 0x2000, R10);
+    calls.call(&mut ops, far, RAX);
+    calls.call(&mut ops, far, R10);
+    calls.call(&mut ops, far, RAX);
+    dynasm!(ops ; ret);
+    calls.finish(&mut ops);
+    let mut bytes = ops.finalize().unwrap();
+    assert!(!calls.link(&mut bytes, 0x1000));
+    let target = |site: usize| {
+        let next = site + 5;
+        assert_eq!(bytes[site], 0xe8);
+        let disp = i32::from_le_bytes(bytes[site + 1..next].try_into().unwrap());
+        (next as i32 + disp) as usize
+    };
+    assert_eq!(target(0), 0x1000); // already linked directly
+    let a = target(5);
+    let b = target(10);
+    assert_eq!(target(15), a);
+    assert_eq!(&bytes[a..a + 2], &[0x48, 0xb8]); // movabs rax
+    assert_eq!(&bytes[b..b + 2], &[0x49, 0xba]); // movabs r10
+    for pos in [a, b] {
+        assert_eq!(&bytes[pos + 2..pos + 10], &far.to_le_bytes());
+    }
+    assert_eq!(&bytes[a + 10..a + 12], &[0xff, 0xe0]); // jmp rax
+    assert_eq!(&bytes[b + 10..b + 13], &[0x41, 0xff, 0xe2]); // jmp r10
 }
 
 #[test]
