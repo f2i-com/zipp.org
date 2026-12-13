@@ -2009,6 +2009,14 @@ fn regex_code_point_start(units: &[u16], start: usize) -> usize {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecOutput {
+    Array,
+    Test,
+    #[cfg(feature = "safe-sandbox")]
+    MatchedString,
+}
+
 impl<'p> Vm<'p> {
     /// Capture the final setup-time main-realm RegExp protocol functions. Called
     /// once after the species accessor is installed; the resulting indices are
@@ -3396,6 +3404,22 @@ impl<'p> Vm<'p> {
         self.regexp_exec(re, input)
     }
 
+    // The global @@match loop only reads the full match. Recheck exec
+    // each time because a user callback can replace it during the loop.
+    // The unchecked profile already has a separate drained scan.
+    fn regexp_match_element(&mut self, re: u32, input: Value) -> Result<Value, Thrown> {
+        #[cfg(feature = "safe-sandbox")]
+        if matches!(self.heap.get(re), HeapObj::RegExp(_)) && self.regexp_exec_fast_ok(re) {
+            return self.regexp_exec_for(re, input, ExecOutput::MatchedString, None);
+        }
+        let result = self.regexp_exec_abstract(re, input)?;
+        if result == Value::NULL {
+            return Ok(Value::NULL);
+        }
+        let first = self.get_prop(result, "0")?;
+        self.to_str_value(first)
+    }
+
     /// RegExp.prototype[Symbol.match] core: a non-global regex returns the exec
     /// result (array or null); a global regex returns the array of matched
     /// substrings (or null) and resets lastIndex. Shared by String.match.
@@ -3475,14 +3499,10 @@ impl<'p> Vm<'p> {
         loop {
             native_work = native_work.saturating_add(1);
             self.preflight_native_iteration_work(native_work)?;
-            let result = self.regexp_exec_abstract(re, s_val)?;
-            if result == Value::NULL {
+            let m0_val = self.regexp_match_element(re, s_val)?;
+            if m0_val == Value::NULL {
                 break;
             }
-            let m0 = self.get_prop(result, "0")?;
-            // ToString(Get(result,"0")) — IDENTITY for a string value, so a
-            // lone-surrogate match survives into the result array.
-            let m0_val = self.to_str_value(m0)?;
             let is_empty = self.heap.str_units(m0_val.heap_index()) == Some(0);
             #[cfg(feature = "safe-sandbox")]
             regex_push_value(self, &mut elems_reservation, &mut elems, m0_val)?;
@@ -4514,6 +4534,17 @@ impl<'p> Vm<'p> {
         build: bool,
         prebits: Option<u8>,
     ) -> Result<Value, Thrown> {
+        let output = if build { ExecOutput::Array } else { ExecOutput::Test };
+        self.regexp_exec_for(re_idx, input_v, output, prebits)
+    }
+
+    fn regexp_exec_for(
+        &mut self,
+        re_idx: u32,
+        input_v: Value,
+        output: ExecOutput,
+        prebits: Option<u8>,
+    ) -> Result<Value, Thrown> {
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::RegexExec);
         // Flat strings and integer lastIndex cannot re-enter JS. Keep the
         // common miss path clear of coercion, capture storage and UTF-16 setup.
@@ -4650,7 +4681,7 @@ impl<'p> Vm<'p> {
                         self.regexp_record_statics_literal(
                             input_val, s_idx, mstart, mend, units, is_ascii,
                         );
-                        if !build {
+                        if output == ExecOutput::Test {
                             return Ok(Value::TRUE);
                         }
                         let whole = if is_ascii {
@@ -4670,7 +4701,7 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        self.regexp_exec_general(re_idx, input_val, build, b, start, is_ascii, ascii_units)
+        self.regexp_exec_general(re_idx, input_val, output, b, start, is_ascii, ascii_units)
     }
 
     /// Perform the observable ToString and ToLength steps in specification
@@ -4815,7 +4846,7 @@ impl<'p> Vm<'p> {
         &mut self,
         re_idx: u32,
         input_val: Value,
-        build: bool,
+        output: ExecOutput,
         b: u8,
         mut start: usize,
         is_ascii: bool,
@@ -4910,7 +4941,7 @@ impl<'p> Vm<'p> {
                                 &m, input_val, s_idx, mstart, mend, subj_units, false, true, &mk,
                             );
                         }
-                        if !build {
+                        if output == ExecOutput::Test {
                             return Ok(Value::TRUE);
                         }
                         let whole = self.ascii_slice_value(s_idx, mstart..mend);
@@ -5143,33 +5174,35 @@ impl<'p> Vm<'p> {
         // the same bytes cannot consume heap headroom twice.
         #[cfg(feature = "safe-sandbox")]
         drop(statics_reservation);
-        if !build {
-            #[cfg(not(feature = "safe-sandbox"))]
-            if !is_ascii {
-                self.regex_subject_units_put(input_val, u16s);
-            }
-            #[cfg(feature = "safe-sandbox")]
-            self.regex_subject_units_put(input_val, u16s, subject_units_reservation.take());
-            // `test`: nothing below is reachable, and with slot 1 deferred there is
-            // no longer any string to build here at all.
-            return Ok(Value::TRUE);
-        }
+        // Statics, lastIndex, matcher limits and the subject reservation
+        // are common to every output. Charge only the data materialized.
         #[cfg(feature = "safe-sandbox")]
-        let result_bytes = regexp_result_materialization_bytes(&m, mstart, mend, has_indices, |range| {
+        let slice_bytes = |range| {
             if is_ascii {
                 ascii_slice_heap_bytes(range)
             } else {
                 utf16_slice_heap_bytes(&u16s, range)
             }
-        });
-        #[cfg(feature = "safe-sandbox")]
-        let result_reservation = self
-            .instrument_reserve_regex_transient(result_bytes)
-            .map_err(|message| Thrown(message.into()))?;
-        let result =
-            self.regexp_build_result(Some(re_idx), &m, input_val, mstart, mend, has_indices, &mk);
-        #[cfg(feature = "safe-sandbox")]
-        drop(result_reservation);
+        };
+        let result = match output {
+            ExecOutput::Test => Value::TRUE,
+            #[cfg(feature = "safe-sandbox")]
+            ExecOutput::MatchedString => {
+                let _reservation = self
+                    .instrument_reserve_regex_transient(slice_bytes(mstart..mend))
+                    .map_err(|message| Thrown(message.into()))?;
+                mk(self, mstart..mend)
+            }
+            ExecOutput::Array => {
+                #[cfg(feature = "safe-sandbox")]
+                let _reservation = self
+                    .instrument_reserve_regex_transient(regexp_result_materialization_bytes(
+                        &m, mstart, mend, has_indices, slice_bytes,
+                    ))
+                    .map_err(|message| Thrown(message.into()))?;
+                self.regexp_build_result(Some(re_idx), &m, input_val, mstart, mend, has_indices, &mk)
+            }
+        };
         #[cfg(not(feature = "safe-sandbox"))]
         if !is_ascii {
             self.regex_subject_units_put(input_val, u16s);

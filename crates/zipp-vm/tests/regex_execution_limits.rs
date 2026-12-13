@@ -978,3 +978,29 @@ fn deferred_legacy_statics_preflight_aggregate_and_handoff_to_heap() {
     }
     assert_eq!(admitted.resource_limit_error(), None);
 }
+
+#[test]
+fn global_match_preserves_statics_code_units_and_exec_overrides() {
+    let out = zipp_vm::run(r#"
+    const r = /(?<w>k|s|σ)+/dgiu;
+    const hits = 'Kſ!ςΣ'.match(r);
+    console.log(hits.join('|'), r.lastIndex, RegExp.$1, RegExp.lastMatch);
+    console.log('Kſks'.match(/[ks]/gi).join(''));
+    console.log('A😀B'.match(/(?:)/gu).length, 'a'.match(/z/g));
+    console.log('\ud801A'.match(/./g)[0].charCodeAt(0));
+    const custom = /b/g;
+    let calls = 0;
+    custom.exec = function () {
+        delete this.exec;
+        return {get 0() { calls++; return null; }};
+    };
+    console.log('abc'.match(custom).join('|'), calls, custom.lastIndex);
+    const another = /a/gi;
+    another.exec = () => ({get 0() { throw 42; }});
+    try { 'a'.match(another); } catch (marker) { console.log(marker); }
+"#).expect("script compiles");
+    assert_eq!(out.error, None);
+    assert_eq!(out.output, vec![
+        "Kſ|ςΣ 0 Σ ςΣ", "ks", "4 null", "55297", "null|b 1 0", "42",
+    ]);
+}
