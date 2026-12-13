@@ -55,9 +55,9 @@ if (require.main === module) {
   const optimizer = 'Binaryen 125 DAE, three rounds of precompute + RSE + -O1' +
     ' with code folding before the second and third -O1' +
     (preferRawSize
-      ? ', GUFA and a fourth folding round, then dead argument and duplicate function elimination and inlining at size 1'
+      ? ', GUFA and a fourth folding round, then dead argument and duplicate function elimination and inlining at size 1 or 14 for single callers'
       : ', merged similar functions, DAE, fourth folding round and inlining at size 1 or 34 for single callers') +
-    ', then a fifth folding round' +
+    ', then a fifth folding round with ' + (preferRawSize ? '-O1' : '-Os') +
     ', ordered by reference count then by content within each index width' +
     (preferRawSize ? ' with bodies below 1 KiB first, then signature and 4 KiB size groups, grouping shared sequences in larger bodies' : ' with shared byte sequences grouped') +
     ', followed by block and local cleanup, folding, ' + (preferRawSize ? 'branch cleanup, ' : '') +

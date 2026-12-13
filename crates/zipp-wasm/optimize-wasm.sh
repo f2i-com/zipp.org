@@ -22,6 +22,7 @@ fold=("${cleanup[@]}" --code-folding -O1)
 extra=(--merge-similar-functions --dae)
 refine=()
 single_caller=34
+last_level=-Os
 levels=(--shrink-level=2 --optimize-level=2)
 branches=(--remove-unused-brs --merge-blocks --vacuum)
 locals=(--merge-locals --simplify-locals-nostructure --vacuum)
@@ -31,16 +32,18 @@ if [[ ${2:-} == --prefer-raw-size ]]; then
   # Lite's interpreter is faster without the extra calls from merging.
   extra=(--gufa-optimizing)
   refine=(--dae-optimizing --duplicate-function-elimination --vacuum)
-  single_caller=1
+  single_caller=14
+  last_level=-O1
   finish+=("${branches[@]}")
 fi
 finish+=("${locals[@]}" --reorder-locals --optimize-stack-ir)
 wasm-opt "$input" --dae "${cleanup[@]}" -O1 "${fold[@]}" "${fold[@]}" "${extra[@]}" "${fold[@]}" --reorder-functions \
   "${features[@]}" -o "$optimized"
-# Limit duplication to tiny wrappers. Full builds can also inline larger
-# single-use helpers, which exposes additional folding opportunities.
+# Limit duplication to tiny wrappers. Inlining small single-use helpers
+# also exposes common tails. Use -Os for the last Full pass. Lite keeps
+# -O1 here to limit the cost of extra function calls.
 wasm-opt "$optimized" "${levels[@]}" "${refine[@]}" --inlining --always-inline-max-function-size=1 \
-  --one-caller-inline-max-function-size="$single_caller" "${fold[@]}" --reorder-functions \
+  --one-caller-inline-max-function-size="$single_caller" "${cleanup[@]}" --code-folding "$last_level" --reorder-functions \
   "${features[@]}" -o "$work/refined.wasm"
 # The temporary names that carry the order are not kept.
 node "$root/tests/node/order-functions.cjs" "$work/refined.wasm" "$work/keyed.wasm" "${@:2}"
