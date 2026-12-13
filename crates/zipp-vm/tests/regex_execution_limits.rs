@@ -785,6 +785,10 @@ fn generic_replace_retains_template_across_exec_and_releases_on_throw() {
         const nestedUtf16Subject = "é".repeat(65536);
         const releaseUtf16Subject = "é".repeat(49152);
 
+        function scanWithoutTemplate() {
+            return /z/.test(nestedUtf16Subject);
+        }
+
         function templateAcrossCustomExec() {
             const receiver = {
                 flags: "",
@@ -819,15 +823,18 @@ fn generic_replace_retains_template_across_exec_and_releases_on_throw() {
         }
     "#;
 
-    // Template construction itself fits. Its retained host buffer plus the
-    // nested custom-exec subject copy does not.
-    assert_regex_memory_failure(source, "templateAcrossCustomExec", 200 * 1024);
+    // The 128 KiB subject copy fits by itself. The flat ASCII template now
+    // retains its exact 32 KiB instead of reserving three bytes per unit.
+    assert_regex_completes(source, "scanWithoutTemplate", 148 * 1024);
+    assert_regex_memory_failure(source, "templateAcrossCustomExec", 148 * 1024);
+    assert_regex_completes(source, "templateAcrossCustomExec", 200 * 1024);
 
     let mut state = embed::compile_script(source).expect("script compiles");
     state.run_init().expect("script initializes");
     state.set_limits(10_000_000, None);
     let baseline = state.heap_bytes();
-    state.set_heap_limit(baseline + 190 * 1024);
+    // Enough for the 96 KiB subject only if the template was released.
+    state.set_heap_limit(baseline + 112 * 1024);
     let value = state
         .call_slot(slot(&state, "templateThrowThenScan"), &[])
         .expect("guest throw releases the retained template reservation");
@@ -837,8 +844,7 @@ fn generic_replace_retains_template_across_exec_and_releases_on_throw() {
 
 #[test]
 fn generic_replace_counts_accumulated_output_across_nested_replacer() {
-    assert_regex_memory_failure(
-        r#"
+    let source = r#"
         const nestedReplacementChunk = "x".repeat(32768);
 
         function nestedAccumulatedReplace(depth) {
@@ -869,10 +875,16 @@ fn generic_replace_counts_accumulated_output_across_nested_replacer() {
         function accumulatedAcrossNestedReplacer() {
             return nestedAccumulatedReplace(0);
         }
-        "#,
-        "accumulatedAcrossNestedReplacer",
-        216 * 1024,
-    );
+
+        function replaceWithoutNesting() {
+            return nestedAccumulatedReplace(1);
+        }
+    "#;
+    // One replacement fits. The outer 32 KiB of accumulated output must
+    // still count while the inner replacement builds its own result.
+    assert_regex_completes(source, "replaceWithoutNesting", 112 * 1024);
+    assert_regex_memory_failure(source, "accumulatedAcrossNestedReplacer", 112 * 1024);
+    assert_regex_completes(source, "accumulatedAcrossNestedReplacer", 216 * 1024);
 }
 
 #[test]
