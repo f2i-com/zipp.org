@@ -950,15 +950,16 @@ fn regex_subject_units(
         .instrument_reserve_regex_transient(0)
         .map_err(|message| Thrown(message.into()))?;
     let mut pending = Vec::new();
-    regex_try_reserve_exact(vm, &mut traversal_reservation, &mut pending, 1)?;
-    pending.push(index);
+    // Keep the current part in a local. Only deferred right children need
+    // stack space, so flat strings need no traversal allocation.
+    let mut part = index;
 
     // Push units only inside the pre-reserved logical length. Even if a
     // corrupted cached unit count disagreed with the decoder, this loop cannot
     // fall back to Vec's infallible growth path.
     let mut overflow = false;
     let mut malformed = false;
-    while let Some(part) = pending.pop() {
+    loop {
         let children = match vm.heap.get(part) {
             HeapObj::Str(js) if js.is_ascii() => {
                 for &byte in js.as_bytes() {
@@ -988,12 +989,15 @@ fn regex_subject_units(
                 vm,
                 &mut traversal_reservation,
                 &mut pending,
-                2,
+                1,
                 expected_units.max(2),
             )?;
-            // LIFO: visit the left side first to preserve string order.
             pending.push(right);
-            pending.push(left);
+            part = left;
+        } else if let Some(next) = pending.pop() {
+            part = next;
+        } else {
+            break;
         }
     }
     drop(pending);
@@ -1158,6 +1162,9 @@ fn regex_owned_capture_string(
 ) -> Result<String, Thrown> {
     let primitive = regex_capture_primitive(vm, value)?;
     if primitive.is_heap() && vm.heap.is_str_like(primitive.heap_index()) {
+        if let Some(text) = regex_owned_flat_text(vm, reservation, primitive.heap_index())? {
+            return Ok(text);
+        }
         let (units, _units_reservation) = regex_subject_units(vm, primitive)?;
         return regex_owned_utf16_lossy(vm, reservation, &units);
     }
@@ -1177,6 +1184,9 @@ fn regex_owned_wtf8_string(
 ) -> Result<Vec<u8>, Thrown> {
     let primitive = regex_capture_primitive(vm, value)?;
     if primitive.is_heap() && vm.heap.is_str_like(primitive.heap_index()) {
+        if let Some(text) = regex_owned_flat_text(vm, reservation, primitive.heap_index())? {
+            return Ok(text.into_bytes());
+        }
         let (units, _units_reservation) = regex_subject_units(vm, primitive)?;
         let mut owned = Vec::new();
         regex_append_units(vm, reservation, &mut owned, &units)?;
@@ -1255,16 +1265,20 @@ fn regex_owned_str(
     Ok(owned)
 }
 
+/// Flat, well-formed text has identical exact and lossy bytes. Copy them
+/// directly under the reservation instead of round-tripping through UTF-16.
+/// Ropes and lone surrogates still use the caller's unit-wise conversion.
 #[cfg(feature = "safe-sandbox")]
-fn regex_owned_flat_ascii(
+fn regex_owned_flat_text(
     vm: &mut Vm<'_>,
     reservation: &mut super::instrument::RegexTransientReservation,
     index: u32,
-) -> Result<String, Thrown> {
+) -> Result<Option<String>, Thrown> {
     let prepaid = match vm.heap.get(index) {
-        HeapObj::Str(value) if value.is_ascii() => value.as_bytes().len(),
-        _ => 0,
+        HeapObj::Str(value) if value.is_wellformed() => value.as_bytes().len(),
+        _ => return Ok(None),
     };
+    vm.regex_subject_units = None;
     vm.instrument_grow_regex_transient(reservation, prepaid)
         .map_err(|message| Thrown(message.into()))?;
     let mut owned = String::new();
@@ -1276,7 +1290,7 @@ fn regex_owned_flat_ascii(
     if let HeapObj::Str(value) = vm.heap.get(index) {
         owned.push_str(value.as_str_wf());
     }
-    Ok(owned)
+    Ok(Some(owned))
 }
 
 /// Build one deferred ASCII static under an aggregate reservation that already
@@ -11791,7 +11805,8 @@ impl<'p> Vm<'p> {
             .instrument_reserve_regex_transient(0)
             .map_err(|message| Thrown(message.into()))?;
         #[cfg(feature = "safe-sandbox")]
-        let subject = regex_owned_flat_ascii(self, &mut subject_reservation, s_idx)?;
+        let subject = regex_owned_flat_text(self, &mut subject_reservation, s_idx)?
+            .ok_or_else(|| Thrown(self.instrument_regex_memory_exhausted().into()))?;
         #[cfg(not(feature = "safe-sandbox"))]
         let subject: String = match self.heap.get(s_idx) {
             HeapObj::Str(js) => js.as_str_wf().to_string(),

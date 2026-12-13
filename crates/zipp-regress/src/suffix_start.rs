@@ -219,100 +219,50 @@ impl Plan {
                     fail_resume,
                 }
             }
-            Self::RunLiteral {
-                literal,
-                class,
-                min,
-                max,
-            } => {
-                let Some(mut literal_resume) = start.checked_add(*min).filter(|&p| p <= bytes.len())
-                else {
+            Self::RunLiteral { class, min, max, .. } | Self::RunSet { class, min, max, .. } => {
+                // A delimiter needs at least min bytes to its left. With a
+                // disjoint delimiter, only the contiguous class run matters.
+                if *min > bytes.len() - start {
                     return ByteSuffixSearch::Exhausted;
-                };
-                let proof_limit = max.unwrap_or(usize::MAX);
-                let scan_limit = proof_limit.min(MAX_BACKSCAN);
-                loop {
-                    let Some(rel) = literal.finder().find(&bytes[literal_resume..]) else {
-                        return ByteSuffixSearch::Exhausted;
-                    };
-                    let delimiter = literal_resume + rel;
-                    let fail_resume = delimiter + 1;
-                    let mut candidate = delimiter;
-                    let mut run_len = 0usize;
-                    while candidate > start && run_len < scan_limit {
-                        let b = bytes[candidate - 1];
-                        if !class.contains(b) {
-                            break;
-                        }
-                        candidate -= 1;
-                        run_len += 1;
-                    }
-                    if scan_limit == MAX_BACKSCAN
-                        && proof_limit > scan_limit
-                        && candidate > start
-                        && class.contains(bytes[candidate - 1])
-                    {
-                        return ByteSuffixSearch::Fallback;
-                    }
-                    if run_len >= *min {
-                        return ByteSuffixSearch::Found {
-                            candidate,
-                            fail_resume,
-                        };
-                    }
-                    literal_resume = fail_resume;
                 }
-            }
-            Self::RunSet {
-                set,
-                set_len,
-                class,
-                min,
-                max,
-            } => {
-                let Some(mut literal_resume) = start.checked_add(*min).filter(|&p| p <= bytes.len())
-                else {
-                    return ByteSuffixSearch::Exhausted;
-                };
+                let mut resume = start + *min;
                 let proof_limit = max.unwrap_or(usize::MAX);
                 let scan_limit = proof_limit.min(MAX_BACKSCAN);
                 loop {
-                    let tail = &bytes[literal_resume..];
-                    let rel = match *set_len {
-                        1 => memchr::memchr(set[0], tail),
-                        2 => memchr::memchr2(set[0], set[1], tail),
-                        3 => crate::bytesearch::find_three(set[0], set[1], set[2], tail),
-                        _ => None,
+                    let tail = &bytes[resume..];
+                    let rel = match self {
+                        Self::RunLiteral { literal, .. } => literal.finder().find(tail),
+                        Self::RunSet { set, set_len, .. } => match *set_len {
+                            1 => memchr::memchr(set[0], tail),
+                            2 => memchr::memchr2(set[0], set[1], tail),
+                            3 => crate::bytesearch::find_three(set[0], set[1], set[2], tail),
+                            _ => None,
+                        },
+                        _ => unreachable!(),
                     };
                     let Some(rel) = rel else {
                         return ByteSuffixSearch::Exhausted;
                     };
-                    let delimiter = literal_resume + rel;
-                    let fail_resume = delimiter + 1;
+                    let delimiter = resume + rel;
+                    let floor = start.max(delimiter.saturating_sub(scan_limit));
                     let mut candidate = delimiter;
-                    let mut run_len = 0usize;
-                    while candidate > start && run_len < scan_limit {
-                        let b = bytes[candidate - 1];
-                        if !class.contains(b) {
-                            break;
-                        }
+                    while candidate > floor && class.contains(bytes[candidate - 1]) {
                         candidate -= 1;
-                        run_len += 1;
                     }
-                    if scan_limit == MAX_BACKSCAN
-                        && proof_limit > scan_limit
+                    if proof_limit > MAX_BACKSCAN
+                        && candidate == floor
                         && candidate > start
                         && class.contains(bytes[candidate - 1])
                     {
                         return ByteSuffixSearch::Fallback;
                     }
-                    if run_len >= *min {
+                    resume = delimiter + 1;
+                    if delimiter - candidate >= *min {
                         return ByteSuffixSearch::Found {
                             candidate,
-                            fail_resume,
+                            fail_resume: resume,
                         };
                     }
-                    literal_resume = fail_resume;
                 }
             }
             Self::WordBoundedRunLiteral {
@@ -903,6 +853,34 @@ mod tests {
             panic!("wrong plan");
         };
         assert_eq!((min, max), (2, Some(4)));
+    }
+
+    #[test]
+    fn run_candidates_respect_min_max_and_backscan_limit() {
+        let bounded = plan(r"([ab]{2,4}):x", "").unwrap();
+        assert_eq!(
+            bounded.next_candidate(b"!a:xaaaaa:x", 0),
+            ByteSuffixSearch::Found {
+                candidate: 5,
+                fail_resume: 10,
+            }
+        );
+        for (pattern, run, delimiter) in [
+            (r"([a-z]+)=(\d+)", b'a', b'='),
+            (r"\s*[,;]\s*", b' ', b';'),
+        ] {
+            let p = plan(pattern, "").unwrap();
+            let mut bytes = vec![run; MAX_BACKSCAN + 1];
+            bytes.push(delimiter);
+            assert_eq!(p.next_candidate(&bytes, 0), ByteSuffixSearch::Fallback);
+            assert_eq!(
+                p.next_candidate(&bytes, 1),
+                ByteSuffixSearch::Found {
+                    candidate: 1,
+                    fail_resume: bytes.len(),
+                }
+            );
+        }
     }
 
     #[test]
