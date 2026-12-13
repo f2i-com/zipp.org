@@ -598,6 +598,47 @@ for (const aligned of [false, true]) for (const lite of [false, true]) {
     }
   }
 }
+// A second private helper uses a different cluster of source locations.
+// Its first and last dense offsets span exactly the signed byte range.
+// The final computed call must also recover its original argument.
+{
+  const arg = n => [0x41, ...literal(BigInt(n)).slice(1)]
+  const values = [
+    ...Array(40).fill(0x1000001),
+    ...Array.from({ length: 38 }, (_, i) => 0x2000001 + i),
+    0x2000080, 0x2002040,
+  ]
+  const helper = [0, 0x20, 0, 0x24, 0, 11]
+  const body = [
+    0,
+    ...values.flatMap((v, i) => [
+      0x20, 0, ...arg(i), 0x46, 4, 64, ...arg(v), 16, i < 40 ? 0 : 1, 0, 11,
+    ]),
+    0x20, 0, 16, 1, 11,
+  ]
+  const input = Buffer.from([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [1, 96, 1, 127, 0]),
+    ...section(3, [3, 0, 0, 0]),
+    ...section(6, [1, 127, 1, 65, 0, 11]),
+    ...section(7, [2, 1, 102, 0, 2, 1, 103, 3, 0]),
+    ...section(10, [3, helper.length, ...helper, helper.length, ...helper, ...leb(body.length), ...body]),
+  ])
+  for (const lite of [false, true]) {
+    const packed = hoistConstants(input, lite)
+    assert(input.length - packed.length >= 200)
+    const { f, g } = new WebAssembly.Instance(new WebAssembly.Module(packed)).exports
+    for (const [i, value] of values.entries()) {
+      assert.throws(() => f(i), WebAssembly.RuntimeError)
+      assert.equal(g.value, value)
+    }
+    for (const value of [-2147483648, -1, 2147483647]) {
+      f(value)
+      assert.equal(g.value, value)
+    }
+  }
+}
+
 // Cold offsets use only spare one-byte indices, including the final one.
 for (const lite of [false, true]) {
   const last = trapFixture('constant', true, 127).bytes

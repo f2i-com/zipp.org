@@ -221,9 +221,35 @@ function privateCalls(sections) {
   return candidates
 }
 
+// Keep the shared base for helpers that use it. Otherwise, count the
+// offsets that fit a signed one- or two-byte LEB at each possible base.
+// A value fits in one byte for bases in [value - 63, value + 64], and
+// similarly at 14 bits. Overlapping both intervals saves two bytes.
+function trapOrigin(calls, base, rotate) {
+  if (calls.some(c => c.value === base)) return rotate(base)
+  const events = new Map()
+  for (const { value } of calls) {
+    if (value === undefined) continue
+    const n = rotate(value)
+    for (const radius of [64, 8192]) {
+      const start = n - radius + 1, end = n + radius + 1
+      events.set(start, (events.get(start) || 0) + 1)
+      events.set(end, (events.get(end) || 0) - 1)
+    }
+  }
+  let score = 0, best = 0, origin = rotate(base)
+  for (const [at, delta] of [...events].sort((a, b) => a[0] - b[0])) {
+    score += delta
+    if (score > best) {
+      best = score
+      origin = at | 0
+    }
+  }
+  return origin
+}
+
 // A direct call followed by unreachable is a common Rust panic path.
-// Encode the final i32 relative to the most frequent value across helpers
-// and restore the original argument in the existing frame.
+// Encode the final i32 as an offset and restore it in the existing frame.
 function compactTrapCalls(candidates, bodies, offsets, lite) {
   if (!candidates) return
   // Require a frequent helper with at least 90% terminal callers.
@@ -243,7 +269,7 @@ function compactTrapCalls(candidates, bodies, offsets, lite) {
     const bits = calls.reduce((mask, c) => mask | (c.value ?? 0), base)
     const shift = bits ? 31 - Math.clz32(bits & -bits) : 0
     const rotate = x => (x >>> shift) | (x << (32 - shift))
-    const origin = rotate(base)
+    const origin = trapOrigin(calls, base, rotate)
     const add = shortInt(0x41, origin)
     const encode = Buffer.from([...(shift ? [0x41, shift, 0x78] : []), ...add, 0x6b]) // rotr, sub
     const restore = Buffer.from([0x20, last, ...add, 0x6a,
