@@ -3089,54 +3089,50 @@ impl<'p> Vm<'p> {
         p
     }
 
+    /// Inspecting an arbitrary await operand must not invalidate an array's
+    /// JIT snapshots. Only a rejected promise needs a write here.
+    fn settled_await(&mut self, p: u32) -> Option<Resume> {
+        match self.heap.get(p) {
+            HeapObj::Promise { state: PromiseState::Fulfilled, result, .. } => {
+                Some(Resume::Value(*result))
+            }
+            HeapObj::Promise { state: PromiseState::Rejected, result, .. } => {
+                let reason = *result;
+                if let HeapObj::Promise { handled, .. } = self.heap.get_mut(p) {
+                    *handled = true;
+                }
+                Some(Resume::Throw(reason))
+            }
+            _ => None,
+        }
+    }
+
     /// Subscribe a suspended async `activation` to promise `p`: when `p` settles,
     /// the activation resumes with the value, or has the reason thrown back in at
     /// the await point. If `p` is already settled, schedule the resume as a
     /// microtask (so `await` always yields to the queue, per spec).
     pub(crate) fn settle_subscribe(&mut self, p: u32, activation: u32) {
-        let (state, result) = match self.heap.get(p) {
-            HeapObj::Promise { state, result, .. } => (*state, *result),
-            _ => {
-                self.microtasks.push_back(Microtask::AsyncResume {
-                    activation,
-                    input: Resume::Value(Value::UNDEFINED),
+        let input = if let Some(input) = self.settled_await(p) {
+            input
+        } else if matches!(self.heap.get(p), HeapObj::Promise { .. }) {
+            self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, Value::heap(activation));
+            if let HeapObj::Promise { reactions, handled, .. } = self.heap.get_mut(p) {
+                asyncstats::subscribe(reactions.is_empty());
+                reactions.push(ReactionPair {
+                    on_fulfilled: Value::UNDEFINED,
+                    on_rejected: Value::UNDEFINED,
+                    dependent: activation,
+                    finally: false,
+                    is_async: true,
+                    is_combinator_all: false,
                 });
-                return;
+                *handled = true;
             }
+            return;
+        } else {
+            Resume::Value(Value::UNDEFINED)
         };
-        match state {
-            PromiseState::Pending => {
-                self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, Value::heap(activation));
-                if let HeapObj::Promise {
-                    reactions, handled, ..
-                } = self.heap.get_mut(p)
-                {
-                    asyncstats::subscribe(reactions.is_empty());
-                    reactions.push(ReactionPair {
-                        on_fulfilled: Value::UNDEFINED,
-                        on_rejected: Value::UNDEFINED,
-                        dependent: activation,
-                        finally: false,
-                        is_async: true,
-                        is_combinator_all: false,
-                    });
-                    *handled = true; // an `await` consumes the rejection
-                }
-            }
-            PromiseState::Fulfilled => self.microtasks.push_back(Microtask::AsyncResume {
-                activation,
-                input: Resume::Value(result),
-            }),
-            PromiseState::Rejected => {
-                if let HeapObj::Promise { handled, .. } = self.heap.get_mut(p) {
-                    *handled = true;
-                }
-                self.microtasks.push_back(Microtask::AsyncResume {
-                    activation,
-                    input: Resume::Throw(result),
-                });
-            }
-        }
+        self.microtasks.push_back(Microtask::AsyncResume { activation, input });
     }
 
     /// Register the resolve-element reaction for the already-proven intrinsic
@@ -4338,16 +4334,7 @@ impl<'p> Vm<'p> {
             // needed for the next job. Read it once, including when another
             // job is waiting and the continuation must go to the queue.
             let settled = if awaited.is_heap() {
-                match self.heap.get_mut(awaited.heap_index()) {
-                    HeapObj::Promise { state: PromiseState::Fulfilled, result, .. } => {
-                        Some(Resume::Value(*result))
-                    }
-                    HeapObj::Promise { state: PromiseState::Rejected, result, handled, .. } => {
-                        *handled = true;
-                        Some(Resume::Throw(*result))
-                    }
-                    _ => None,
-                }
+                self.settled_await(awaited.heap_index())
             } else {
                 None
             };

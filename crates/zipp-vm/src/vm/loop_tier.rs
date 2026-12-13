@@ -1128,6 +1128,38 @@ int_cmp_jump!(h_int_le_jump, s_int_le_jump, <=);
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 h!(
+    /// `d + (a & k)` and an optional `| 0`. On overflow the unfused
+    /// addition must still put its exact double result in the sum register.
+    h_mask_add<const TRUNC: usize>,
+    |cx| {
+        let (x, y) = (cx.get(cx.a()), cx.get(cx.d()));
+        if !ints(x, y) {
+            return again!(cx, h_li_and);
+        }
+        let mask = cx.k();
+        let part = (x & mask) as i32;
+        let Some(sum) = (y as i32).checked_add(part) else {
+            return again!(cx, h_li_and);
+        };
+        let add = Cx { op: cx.after(2), ..cx };
+        cx.put(cx.b(), mask);
+        if TRUNC != 0 {
+            // The zero literal overwrites the masked temporary. Nothing
+            // observes it between the integer addition and the cast.
+            let cast = Cx { op: cx.after(3), ..cx };
+            cx.put(add.c(), int(sum));
+            cx.put(cx.c(), int(0));
+            cx.put(cast.c(), int(sum));
+            return go(cx, cx.after(5));
+        }
+        cx.put(cx.c(), int(part));
+        cx.put(add.c(), int(sum));
+        go(cx, cx.after(3))
+    }
+);
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+h!(
     /// A mask and the following strict literal comparison branch. The
     /// comparison keeps its normal position, including its relative target.
     h_mask_branch<const WHEN: usize>,
@@ -5258,6 +5290,19 @@ fn decode(
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             if let Some(&next) = code.get(ip + 2).filter(|_| !jump_targets[ip + 2]) {
                 match (bop, next) {
+                    (BitwiseOp::And, Instr::Add { dst: sum, a: lhs, b: rhs })
+                        if rhs == dst && lhs != dst && lhs != ldst =>
+                    {
+                        let h: Handler = if matches!(code.get(ip + 3),
+                            Some(&Instr::FuseLoadIntBitwise { ldst: tmp, val: 0, a: x, b: y, op: BitwiseOp::Or, .. })
+                                if x == sum && tmp == dst && y == tmp && x != tmp && !jump_targets[ip + 3])
+                        {
+                            h_mask_add::<1>
+                        } else {
+                            h_mask_add::<0>
+                        };
+                        return op(h, a, ldst, dst, lhs as u32, lit(val));
+                    }
                     (BitwiseOp::And, Instr::FuseIntEqJump { ldst: tmp, a: x, target, .. }
                         | Instr::FuseIntNeJump { ldst: tmp, a: x, target, .. })
                         if x == dst && x != tmp && fits(target) && target as usize > ip + 4 =>
@@ -7245,6 +7290,34 @@ console.log(hash, state, hits);
         vm.set_jit_enabled(false);
         vm.run().expect("run");
         assert_eq!(vm.output, ["1497884273 941563386 14"]);
+    }
+
+    #[test]
+    fn masked_add_keeps_coercion_order_and_exact_overflow() {
+        let src = r#"
+function sum(n) {
+  var s = 2147483500, hits = 0, text = "", exact = 0;
+  var lhs = {valueOf(){ hits = hits * 10 + 1; return 5; }};
+  var rhs = {valueOf(){ hits = hits * 10 + 2; return 7; }};
+  for (var i = 0; i < n; i++) {
+    var x = i === 3100 ? lhs : i === 7000 ? "9" : i === 5017 ? 2147483600 : s;
+    var y = i === 3100 ? rhs : i === 4500 ? 3.5 : i;
+    var v = x + (y & 255);
+    if (i === 5017) exact = v;
+    if (i === 7000) text = v;
+    s = (x + (y & 255)) | 0;
+  }
+  return [s, hits, text, exact].join(",");
+}
+console.log(sum(9000));
+"#;
+        let ast = crate::front::parse_auto(src).expect("parse");
+        let program = crate::compile::compile_program(&ast, src).expect("compile");
+        let mut vm = Vm::new(&program);
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        vm.set_jit_enabled(false);
+        vm.run().expect("run");
+        assert_eq!(vm.output, ["258972,2121,988,2147483753"]);
     }
 
     #[test]

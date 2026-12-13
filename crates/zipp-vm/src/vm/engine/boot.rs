@@ -455,10 +455,12 @@ impl<'p> Vm<'p> {
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             static_append_shape_cache: vec![(0, 0, 0); 2048].into_boxed_slice(),
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             mi_recv: rustc_hash::FxHashMap::default(),
             idx_key_scratch: String::new(),
             keyed_slot_memo: Vec::new(),
+            #[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+            own_slot_cache: crate::vm::ic::new_own_slot_cache(),
+            #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
             own_slot_cache: (0..crate::vm::ic::OWN_SLOT_CACHE_SLOTS)
                 .map(|_| std::cell::Cell::new(crate::vm::ic::OwnSlot::EMPTY))
                 .collect(),

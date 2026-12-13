@@ -133,6 +133,7 @@ const fn pack_shape_len(shape: u32, len: usize) -> u32 {
 }
 
 impl OwnSlot {
+    #[cfg(not(all(feature = "jit", not(feature = "safe-sandbox"))))]
     pub(crate) const EMPTY: OwnSlot = OwnSlot {
         shape_len: crate::shape::DICT,
         slot: 0,
@@ -146,6 +147,15 @@ impl OwnSlot {
     /// In `slot`: the data property there is not writable.
     const READONLY: u32 = 1 << 30;
     const FLAGS: u32 = Self::ACCESSOR | Self::READONLY;
+}
+
+/// Let the native allocator supply zeroed pages for the 512 KiB table.
+/// Short scripts often touch only a few of them before dropping the VM.
+#[cfg(all(feature = "jit", not(feature = "safe-sandbox")))]
+pub(crate) fn new_own_slot_cache() -> Box<[std::cell::Cell<OwnSlot>]> {
+    // SAFETY: Cell is transparent, and every OwnSlot field is an unsigned
+    // integer. A zero shape is DICT (asserted above), never a cacheable key.
+    unsafe { Box::new_zeroed_slice(OWN_SLOT_CACHE_SLOTS).assume_init() }
 }
 
 /// A key of at most 24 bytes as three little-endian words, zero-padded.

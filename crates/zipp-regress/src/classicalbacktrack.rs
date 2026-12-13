@@ -1685,7 +1685,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         }
     }
 
-    /// A backreference to the first of `groups` that participated (a name
+    /// A backreference to the first group that participated (a name
     /// shared by groups in distinct alternatives lists them all; at most one
     /// can have participated). A backreference to a group that did not
     /// participate matches the empty string (ES 22.2.2.9). \return whether
@@ -1695,24 +1695,27 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         &mut self,
         input: &Input,
         dir: Dir,
-        groups: &[u32],
-        icase: bool,
+        insn: &Insn,
         pos: &mut Input::Position,
     ) -> Option<bool> {
-        for &g in groups {
-            // Note we may be in the capture group we are examining, e.g. /(abc\1)/.
-            if let Some(orig_range) = self.s.groups.mat(g as usize).as_range() {
-                if !self.budget.consume(orig_range.end - orig_range.start) {
-                    return None;
-                }
-                return Some(if icase {
-                    matchers::backref_icase(input, dir, orig_range, pos)
-                } else {
-                    matchers::backref(input, dir, orig_range, pos)
-                });
-            }
+        // Share the budget and comparison paths without turning an ordinary
+        // numbered reference into a group search.
+        let capture = |&g: &u32| self.s.groups.iat(g as usize).as_range();
+        let (range, icase) = match insn {
+            Insn::BackRef { group, icase } => (capture(group), *icase),
+            Insn::BackRefMulti { groups, icase } => (groups.iter().find_map(capture), *icase),
+            _ => unreachable!(),
+        };
+        // The group may still be open, e.g. /(abc\1)/.
+        let Some(range) = range else { return Some(true) };
+        if !self.budget.consume(range.end - range.start) {
+            return None;
         }
-        Some(true)
+        Some(if icase {
+            matchers::backref_icase(input, dir, range, pos)
+        } else {
+            matchers::backref(input, dir, range, pos)
+        })
     }
 
     /// Run the right-to-left instruction `insn` (the content of `Insn::Back`
@@ -1792,13 +1795,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                 self.exit_group::<Backward>(cg_idx, *pos);
                 true
             }
-            &Insn::BackRef { group, icase } => match self.backref(input, dir, &[group], icase, pos)
-            {
-                Some(matched) => matched,
-                None => return BackStep::Abort,
-            },
-            Insn::BackRefMulti { groups, icase } => {
-                match self.backref(input, dir, groups, *icase, pos) {
+            Insn::BackRef { .. } | Insn::BackRefMulti { .. } => {
+                match self.backref(input, dir, insn, pos) {
                     Some(matched) => matched,
                     None => return BackStep::Abort,
                 }
@@ -2016,19 +2014,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         next_or_bt!(true)
                     }
 
-                    &Insn::BackRef {
-                        group: cg_idx,
-                        icase,
-                    } => match self.backref(input, dir, &[cg_idx], icase, &mut pos) {
-                        Some(matched) => next_or_bt!(matched),
-                        None => {
-                            self.truncate_backtrack(0);
-                            return None;
-                        }
-                    },
-
-                    Insn::BackRefMulti { groups, icase } => {
-                        match self.backref(input, dir, groups, *icase, &mut pos) {
+                    insn @ (Insn::BackRef { .. } | Insn::BackRefMulti { .. }) => {
+                        match self.backref(input, dir, insn, &mut pos) {
                             Some(matched) => next_or_bt!(matched),
                             None => {
                                 self.truncate_backtrack(0);
@@ -2189,6 +2176,19 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
             #[cfg(feature = "compact-utf16")]
             if self.bts.is_empty() {
                 self.budget.consume(1);
+                return None;
+            }
+            // A failed captured prefix often leaves just one undo and no
+            // alternative. Charge both the undo and the empty stack probe.
+            #[cfg(feature = "compact-utf16")]
+            if Input::ASCII_ELEMENTS
+                && let &[BacktrackInsn::SetCaptureGroup { id, data }] = self.bts.as_slice()
+            {
+                if self.budget.consume(1) {
+                    *self.s.groups.mat(id as usize) = data;
+                    self.pop_backtrack();
+                    self.budget.consume(1);
+                }
                 return None;
             }
             // A failed greedy iteration leaves a loop undo above its exit.

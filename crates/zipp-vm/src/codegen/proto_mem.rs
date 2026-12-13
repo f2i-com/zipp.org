@@ -13279,13 +13279,47 @@ fn emit_mega_shape_probe(
     );
 }
 
+/// Shared dictionary probe. Keep r10 on the receiver's hot mirror so special
+/// loads and function stores can use its kind without reloading the base.
+/// On a hit r11 points at the memo. Both exits preserve the key in ecx.
+fn emit_mega_dict_probe(
+    ops: &mut crate::codegen::X64Asm,
+    dict_shift: i8,
+    slow: dynasmrt::DynamicLabel,
+) {
+    use crate::vm::host_api::{JIT_DICT_PROP_MEMO_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET};
+    dynasm!(ops
+        ; imul eax, edx, 0x9E37_79B1u32 as i32
+        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
+        ; xor eax, r11d
+        ; shr eax, dict_shift
+        ; shl eax, 5
+        ; mov r11, [rdi + JIT_DICT_PROP_MEMO_RAW_OFFSET as i32]
+        ; test r11, r11
+        ; jz => slow
+        ; add r11, rax
+        ; cmp DWORD [r11], edx
+        ; jne => slow
+        ; cmp DWORD [BYTE r11 + 4], ecx
+        ; jne => slow
+        // The identity check proves the stored key can restore ecx even
+        // on a version miss. No guest code runs during the probe.
+        ; mov rax, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; mov ecx, edx
+        ; mov eax, DWORD [rax + rcx * 4]
+        ; mov ecx, DWORD [BYTE r11 + 4]
+        ; cmp DWORD [BYTE r11 + 8], eax
+        ; jne => slow
+    );
+}
+
 fn emit_mega_get_prop_body(
     ops: &mut crate::codegen::X64Asm,
     fallback: Option<(dynasmrt::DynamicLabel, usize)>,
 ) {
     use crate::vm::host_api::{
         JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROP_MEMO_RAW_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
-        JIT_DEFERRED_NS_NONEMPTY_OFFSET, JIT_DICT_PROP_MEMO_RAW_OFFSET,
+        JIT_DEFERRED_NS_NONEMPTY_OFFSET,
         JIT_ES5_PROTO_MEMO_RAW_OFFSET, JIT_FN_PROTO_IDX_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET,
         JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_PROTO_IDX_OFFSET,
         JIT_OBJ_PROTO_SETUP_VER_OFFSET, JIT_PROTO_BLOOM_RAW_OFFSET, JIT_PROTO_LEN_OFFSET,
@@ -13296,7 +13330,6 @@ fn emit_mega_get_prop_body(
     let fn_check_absent = ops.new_dynamic_label();
     let fn_proto_ok = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
-    let dict_special = ops.new_dynamic_label();
     let getter = ops.new_dynamic_label();
     let shape_special = ops.new_dynamic_label();
     let shape_special_raw = ops.new_dynamic_label();
@@ -13551,29 +13584,12 @@ fn emit_mega_get_prop_body(
     }
     dynasm!(ops
         ; => dict_body
-        ; imul eax, edx, 0x9E37_79B1u32 as i32
-        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
-        ; xor eax, r11d
-        ; shr eax, dict_shift
-        ; shl rax, 5
-        ; mov r11, [rdi + JIT_DICT_PROP_MEMO_RAW_OFFSET as i32]
-        ; test r11, r11
-        ; jz => slow
-        ; add r11, rax
-        ; mov eax, ecx
-        ; shl rax, 32
-        ; mov r10d, edx
-        ; or rax, r10
-        ; cmp QWORD [r11], rax
-        ; jne => slow
-        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-        ; mov eax, edx
-        ; mov eax, DWORD [r10 + rax * 4]
-        ; cmp DWORD [r11 + 8], eax
-        ; jne => slow
+    );
+    emit_mega_dict_probe(ops, dict_shift, slow);
+    dynasm!(ops
         ; mov eax, DWORD [r11 + 12]
         ; test eax, eax
-        ; js => dict_special
+        ; js => shape_special_raw
         ; mov r10, [r11 + 16]
         ; mov rax, [r10 + rax * 8]
         ; mov r11, QWORD Value::UNINITIALIZED.bits() as i64
@@ -13582,13 +13598,6 @@ fn emit_mega_get_prop_body(
     );
     data_hit(ops);
     dynasm!(ops
-        ; => dict_special
-        ; mov r11d, edx
-        ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; shl r11, 4
-        ; add r10, r11
-        ; jmp => shape_special_raw
-
         ; => slow_hi
     );
     let Some((_, get_prop_miss_helper)) = fallback else {
@@ -13638,14 +13647,13 @@ pub(crate) fn emit_mega_set_prop_stub(
 ) {
     use crate::vm::host_api::{
         JIT_ADD_MEMO_RAW_OFFSET, JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
-        JIT_DICT_PROP_MEMO_RAW_OFFSET, JIT_FN_PROPS_GEN_OFFSET,
+        JIT_FN_PROPS_GEN_OFFSET,
         JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF,
         JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
         JIT_VERSIONS_RAW_OFFSET,
     };
     let rl = crate::heap::ready_layout();
     let check_fn_dict = ops.new_dynamic_label();
-    let fn_dict_body = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
     let add_way_packed = ops.new_dynamic_label();
     let add_way_try = ops.new_dynamic_label();
@@ -13683,35 +13691,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
         ; jz => check_fn_dict
         ; cmp DWORD [r10], 0
-        ; jne => add_way_try
-
-        ; => dict_body
-        ; imul eax, edx, 0x9E37_79B1u32 as i32
-        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
-        ; xor eax, r11d
-        ; shr eax, dict_shift
-        ; shl rax, 5
-        ; mov r11, [rdi + JIT_DICT_PROP_MEMO_RAW_OFFSET as i32]
-        ; test r11, r11
-        ; jz => slow
-        ; add r11, rax
-        ; mov eax, ecx
-        ; shl rax, 32
-        ; mov r10d, edx
-        ; or rax, r10
-        ; cmp QWORD [r11], rax
-        ; jne => slow
-        ; cmp QWORD [r11 + 24], 1
-        ; jne => slow
-        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-        ; mov eax, edx
-        ; mov eax, DWORD [r10 + rax * 4]
-        ; cmp DWORD [r11 + 8], eax
-        ; jne => slow
-        ; mov r10, [r11 + 16]
-        ; mov ecx, DWORD [r11 + 12]
-        ; mov [r10 + rcx * 8], r8
-        ; jmp => barrier
+        ; jz BYTE => dict_body
+        ; jmp => add_way_try
 
         ; => check_fn_dict
         ; cmp DWORD [r10 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_FUNC_MAX as i32
@@ -13729,32 +13710,19 @@ pub(crate) fn emit_mega_set_prop_stub(
         );
     }
     dynasm!(ops
-        ; => fn_dict_body
-        ; imul eax, edx, 0x9E37_79B1u32 as i32
-        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
-        ; xor eax, r11d
-        ; shr eax, dict_shift
-        ; shl rax, 5
-        ; mov r11, [rdi + JIT_DICT_PROP_MEMO_RAW_OFFSET as i32]
-        ; test r11, r11
-        ; jz => slow
-        ; add r11, rax
-        ; mov eax, ecx
-        ; shl rax, 32
-        ; mov r10d, edx
-        ; or rax, r10
-        ; cmp QWORD [r11], rax
+        ; => dict_body
+    );
+    emit_mega_dict_probe(ops, dict_shift, slow);
+    dynasm!(ops
+        ; cmp QWORD [BYTE r11 + 24], 1
         ; jne => slow
-        ; cmp QWORD [r11 + 24], 1
-        ; jne => slow
-        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-        ; mov eax, edx
-        ; mov eax, DWORD [r10 + rax * 4]
-        ; cmp DWORD [r11 + 8], eax
-        ; jne => slow
-        ; mov r10, [r11 + 16]
-        ; mov ecx, DWORD [r11 + 12]
+        // The two entries above admit only ordinary objects (negative fid)
+        // and functions. Only function stores invalidate the fn_props cache.
+        ; cmp DWORD [BYTE r10 + JIT_HOT_FID_OFF as i8], 0
+        ; mov r10, [BYTE r11 + 16]
+        ; mov ecx, DWORD [BYTE r11 + 12]
         ; mov [r10 + rcx * 8], r8
+        ; js => barrier
         ; inc DWORD [rdi + JIT_FN_PROPS_GEN_OFFSET as i32]
         ; jmp => barrier
 
@@ -14875,9 +14843,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; cmp rax, [rdi + JIT_FN_CALL_NATIVE_BITS_OFFSET as i32]
         ; jne => check_fn_apply
         ; mov rax, rdx
-        ; mov r10d, ecx
-        ; and r10d, 0xFF
-        ; test r10d, r10d
+        ; test cl, cl
         ; jz => fn_call_no_args
         ; mov rdx, [r8]
         ; add r8, 8
@@ -14888,12 +14854,10 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; cmp rax, [rdi + JIT_FN_APPLY_NATIVE_BITS_OFFSET as i32]
         ; jne => fast_decline
         ; mov rax, rdx
-        ; mov r10d, ecx
-        ; and r10d, 0xFF
-        ; test r10d, r10d
+        ; test cl, cl
         ; jz => fn_call_no_args
         ; mov rdx, [r8]
-        ; cmp r10d, 1
+        ; cmp cl, 1
         ; je => fn_apply_one_arg
         ; mov r8, [r8 + 8]
     );
@@ -18525,11 +18489,30 @@ fn emit_coll_lookup_stub(
     };
     let slow = ops.new_dynamic_label();
     let long_str_memo = crate::vm::coll_memo_str_long_enabled();
+    let trim = crate::codegen::opt::stub_micro_trim_enabled();
     dynasm!(ops
         ; => stub
-        ; mov rax, r8
-        ; shr rax, 48
-        ; cmp eax, TAG_HEAP_HI as i32
+        ; cmp edx, 0x4000_0000
+        ; jae => slow
+    );
+    if trim {
+        // Compute the receiver half independently of the key mirror loads.
+        // r9 packs (coll_op, coll_ver), little-endian. Its bottom two bits
+        // still carry the original op on every miss, including key declines.
+        dynasm!(ops
+            ; mov eax, edx
+            ; lea r9d, [r9 + rax * 4]
+            ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; mov r10d, DWORD [r10 + rax * 4]
+            ; imul eax, r9d, 0x9E37_79B1u32 as i32
+            ; shl r10, 32
+            ; or r9, r10
+        );
+    }
+    dynasm!(ops
+        ; mov rcx, r8
+        ; shr rcx, 48
+        ; cmp ecx, TAG_HEAP_HI as i32
         ; jne > not_heap
         ; mov ecx, r8d
         ; cmp ecx, DWORD [rdi + JIT_HOT_MIRROR_LEN_OFFSET as i32]
@@ -18564,7 +18547,7 @@ fn emit_coll_lookup_stub(
     }
     dynasm!(ops
         ; not_heap:
-        ; cmp eax, INT_TAG_HI as i32
+        ; cmp ecx, INT_TAG_HI as i32
         ; jne => slow
         ; jmp BYTE > raw_key
         ; try_obj_key:
@@ -18574,20 +18557,9 @@ fn emit_coll_lookup_stub(
         ; mov r11, r8
         ; xor ecx, ecx
         ; have_key:
-        ; mov eax, edx
-        ; cmp eax, 0x4000_0000
-        ; jae => slow
     );
-    if crate::codegen::opt::stub_micro_trim_enabled() {
+    if trim {
         dynasm!(ops
-            ; lea r9d, [r9 + rax * 4]
-            // Load the collection version alongside the key hash. The first
-            // two u32s of either way are (coll_op, coll_ver), little-endian.
-            ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-            ; mov r10d, DWORD [r10 + rax * 4]
-            ; imul eax, r9d, 0x9E37_79B1u32 as i32
-            ; shl r10, 32
-            ; or r9, r10
             ; mov r10, r11
             ; shr r10, 32
             ; xor r10d, r11d
@@ -18624,6 +18596,7 @@ fn emit_coll_lookup_stub(
         );
     } else {
         dynasm!(ops
+            ; mov eax, edx
             ; shl eax, 2
             ; or eax, r9d
             ; imul eax, eax, 0x9E37_79B1u32 as i32

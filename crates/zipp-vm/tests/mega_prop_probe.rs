@@ -105,3 +105,41 @@ fn mixed_shape_writes_respect_new_accessors_and_recreated_keys() {
     assert_eq!(out.error, None, "{:?}", out.errput);
     assert_eq!(out.output, ["500 500 23959 4"]);
 }
+
+#[test]
+fn mixed_function_and_dictionary_stores_survive_version_misses() {
+    let out = zipp_vm::run(
+        r#"
+        "use strict";
+        const list = [];
+        for (let i = 0; i < 24; i++) {
+            const o = i & 1 ? function () { return i; } : {};
+            o.anchor = i;
+            o.payload = 0;
+            o['extra' + i] = i;
+            delete o['extra' + i];
+            list.push(o);
+        }
+        function store(o, v) { o.payload = v; return o.payload; }
+        function walk() {
+            for (let i = 0; i < 24000; i++) {
+                const o = list[i % 24];
+                if (store(o, i) !== i || o.anchor !== i % 24) throw i;
+            }
+        }
+        walk();
+        let hits = 0, saved;
+        Object.defineProperty(list[5], 'payload', {
+            get() { hits++; return saved; },
+            set(v) { saved = v; }
+        });
+        delete list[8].payload;
+        delete list[11].payload;
+        walk();
+        console.log(hits, saved, list[8].payload, list[11].payload, list[5]());
+        "#,
+    )
+    .expect("compiles");
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, ["1000 23981 23984 23987 5"]);
+}

@@ -27,6 +27,9 @@ const CASES: &[(&str, &str, &str, Mode, u64, u64, usize)] = &[
     (r"[a-z]+\d", "", "abc1 de2 fgh", Mode::Ascii, 20, 20, 2),
     (r"(\d{1,3})\.(\d{1,3})", "", "ip 10.0.0.1 and 192.168.1.1", Mode::Ascii, 61, 61, 4),
     (r"\b(\w+)\s+\1\b", "", "the cat cat sat on on the mat", Mode::Ascii, 141, 141, 2),
+    (r"(?:(?<d>ab)|(?<d>cd))\k<d>", "", "cdab cdcd abab abcd", Mode::Ascii, 81, 81, 2),
+    (r"(?:(?<d>ab)|(?<d>cd))\k<d>", "i", "CDcd AbaB cdab", Mode::Ascii, 58, 58, 2),
+    (r"(?:(?<d>x)|(?<d>y)|z)\k<d>", "", "zyyxxz", Mode::Ascii, 59, 57, 4),
     (r"<b>(.*?)</b>", "", "x <b>bold</b> y <b>more</b> z", Mode::Ascii, 49, 49, 2),
     (r"<(\w+)>.*?</\1>", "", "<i>a</i> <em>b</em>", Mode::Ascii, 39, 39, 2),
     (r"(?:foo|bar|baz)+qux", "", "foobarbazqux barqux fooqu", Mode::Ascii, 73, 70, 2),
@@ -149,6 +152,36 @@ fn literal_alternatives_preserve_every_budget_boundary() {
             assert_eq!(usage.steps, max_steps.min(required), "{context}");
             assert_eq!(usage.exhaustion, exhausted.then_some(MatchLimitError::Steps), "{context}");
             assert_eq!(found.map(|m| m.range), (matched && !exhausted).then_some(0..units.len()), "{context}");
+        }
+    }
+}
+
+#[test]
+fn ascii_backreferences_charge_full_spans_and_failed_capture_undos() {
+    // Baseline costs include the final empty stack probe. The backreference
+    // charges the entire capture before comparing even the first byte.
+    for (pattern, text, start, charge, required, end) in [
+        (r"^(abc)\1", "abcxyz", 0, 6..9, 11, None),
+        (r"^(abc)\1", "abcabz", 0, 6..9, 11, None),
+        (r"^(abc)\1", "abcab", 0, 6..9, 11, None),
+        (r"^(abc)\1", "abcabc", 0, 6..9, 11, Some(6)),
+        (r"^(a)\1", "aa", 0, 6..7, 9, Some(2)),
+        (r"^()\1", "", 0, 5..5, 7, Some(0)),
+        (r"^(\w+)\s+\1\b", "cat dog", 0, 13..16, 25, None),
+        (r"(?<=\1(ab))x", "ababx", 4, 7..9, 13, Some(5)),
+        (r"(?<=\1(ab))x", "xbabx", 4, 7..9, 12, None),
+    ] {
+        let re = Regex::from_unicode_byteopt(pattern.chars().map(u32::from), "").unwrap();
+        for max_steps in 0..=required + 1 {
+            let limits = MatchLimits { max_steps, ..MatchLimits::SANDBOX };
+            let (found, usage) = re.match_at_ascii_with_limits(text, start, limits);
+            let exhausted = max_steps < required;
+            let spent = if charge.contains(&max_steps) { charge.start } else { max_steps.min(required) };
+            let context = format!("{pattern} {text:?}, budget {max_steps}");
+            assert_eq!(usage.steps, spent, "{context}");
+            assert_eq!(usage.exhaustion, exhausted.then_some(MatchLimitError::Steps), "{context}");
+            let expected = end.filter(|_| !exhausted).map(|end| start..end);
+            assert_eq!(found.map(|m| m.range), expected, "{context}");
         }
     }
 }

@@ -867,26 +867,11 @@ impl<'a> InputIndexer for AsciiInput<'a> {
             return false;
         };
 
-        #[cfg(any(feature = "index-positions", feature = "prohibit-unsafe"))]
-        let new_range = &self.contents()[core::ops::Range {
-            start: self.pos_to_offset(start),
-            end: self.pos_to_offset(end),
-        }];
-
-        #[cfg(all(not(feature = "index-positions"), not(feature = "prohibit-unsafe")))]
-        let new_range = unsafe { core::slice::from_raw_parts(start.ptr(), end - start) };
-
-        #[cfg(any(feature = "index-positions", feature = "prohibit-unsafe"))]
-        let old_range = &self.contents()[core::ops::Range {
-            start: self.pos_to_offset(range.start),
-            end: self.pos_to_offset(range.end),
-        }];
-
-        #[cfg(all(not(feature = "index-positions"), not(feature = "prohibit-unsafe")))]
-        let old_range =
-            unsafe { core::slice::from_raw_parts(range.start.ptr(), range.end - range.start) };
-
-        new_range == old_range
+        // Captures usually differ at the first byte. Rule that out before
+        // building slices, keeping the cursor movement above on a mismatch.
+        len == 0
+            || (self.getb(start) == self.getb(range.start)
+                && (len == 1 || self.slice(start, end) == self.slice(range.start, range.end)))
     }
 
     fn match_bytes<Dir: Direction>(
