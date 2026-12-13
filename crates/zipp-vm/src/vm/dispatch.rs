@@ -556,18 +556,44 @@ impl<'p> Vm<'p> {
             self.charge_steps(count * steps);
             return Some(if end == bound.as_int() { exit } else { head + 1 });
         }
+        // A direct global accumulator can be held in its temporary for
+        // an allocation-free counter sum. Both instructions must take the
+        // ordinary slot path and no other operation can observe the slot.
+        let (terms, global) = match terms {
+            [Instr::LoadGlobal { dst, idx }, inner @ ..,
+             Instr::StoreGlobal { idx: slot, src } | Instr::StoreGlobalStrict { idx: slot, src }]
+                if idx == slot && dst == src && !reload
+                    && self.global_route_epoch == 0 && self.eval_const_globals.is_empty()
+                    && matches!(inner, [Instr::Add { dst: out, .. }]
+                        | [Instr::Await { .. }, Instr::Add { dst: out, .. }] if out == dst) =>
+            {
+                (inner, Some(*idx as usize))
+            }
+            _ => (terms, None),
+        };
         let [ops @ .., Instr::Add { dst: acc, a, b }] = terms else { return None };
         if *acc != *a || *acc == index || *acc == limit
             || (reload && !matches!(ops, [Instr::GetIndex { .. }, ..]))
         {
             return None;
         }
-        let sum = self.get(base, *acc);
+        let sum = match global {
+            Some(slot) => self.globals[slot],
+            None => self.get(base, *acc),
+        };
         if !sum.is_number() { return None; }
         let mut total = sum.as_number_f64();
         // A temporary must not alias any live loop input or the accumulator.
         let temp = |r| r != index && r != limit && r != *acc;
         match ops {
+            [Instr::Await { dst, val }] if val == &index && dst == b && temp(*dst) => {
+                let n = self.take_numeric_awaits(count as u32)?;
+                end = start + n as i32;
+                for n in start..end {
+                    total += n as f64;
+                }
+                self.set(base, *dst, Value::int(end - 1));
+            }
             [] if *b == index => {
                 for n in start..end {
                     total += n as f64;
@@ -725,7 +751,11 @@ impl<'p> Vm<'p> {
             }
             _ => return None,
         }
-        self.set(base, *acc, Value::num(total));
+        let result = Value::num(total);
+        if let Some(slot) = global {
+            self.globals[slot] = result;
+        }
+        self.set(base, *acc, result);
         self.set(base, index, Value::int(end));
         self.charge_steps(i64::from(end - start) * steps);
         Some(if end == bound.as_int() { exit } else { head + 1 })

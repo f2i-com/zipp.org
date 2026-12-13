@@ -48,7 +48,7 @@ mod asyncstats {
     static INLINE_AWAITS: AtomicU64 = AtomicU64::new(0);
 
     #[inline]
-    fn enabled() -> bool {
+    pub(super) fn enabled() -> bool {
         match ON.load(Ordering::Relaxed) {
             0 => false,
             1 => true,
@@ -4166,17 +4166,6 @@ impl<'p> Vm<'p> {
     /// is a Get) suspend as before.
     #[inline]
     pub(crate) fn await_continue_in_place(&mut self, frame_idx: usize, v: Value) -> Option<Value> {
-        // In browser Wasm these independent reads otherwise compile to three
-        // consecutive conditional branches per resumed await. Only the final
-        // decision can have effects (consuming budget or inspecting a value).
-        #[cfg(all(feature = "safe-sandbox", target_arch = "wasm32", target_os = "unknown"))]
-        if (frame_idx != self.async_inline_frame)
-            | (self.async_inline_budget == 0)
-            | !self.microtasks.is_empty()
-        {
-            return None;
-        }
-        #[cfg(not(all(feature = "safe-sandbox", target_arch = "wasm32", target_os = "unknown")))]
         if frame_idx != self.async_inline_frame
             || self.async_inline_budget == 0
             || !self.microtasks.is_empty()
@@ -4187,6 +4176,23 @@ impl<'p> Vm<'p> {
         self.async_inline_budget -= 1;
         asyncstats::inline_await();
         Some(r)
+    }
+
+    /// Consecutive awaits of numeric primitives can only resume in the
+    /// current job window. The caller has ruled out callbacks and GC polls
+    /// inside this prefix. Leave traced awaits to normal dispatch.
+    #[cfg(all(feature = "meter-only", feature = "safe-sandbox", not(feature = "jit"), not(test)))]
+    pub(super) fn take_numeric_awaits(&mut self, requested: u32) -> Option<u32> {
+        if self.frames.len() - 1 != self.async_inline_frame
+            || self.async_inline_budget == 0
+            || !self.microtasks.is_empty()
+            || asyncstats::enabled()
+        {
+            return None;
+        }
+        let n = requested.min(self.async_inline_budget);
+        self.async_inline_budget -= n;
+        Some(n)
     }
 
     /// The settled value of `v` for [`Self::await_continue_in_place`].
