@@ -107,14 +107,18 @@ function compactLiteral(bytes) {
       return Buffer.from([0x42, 127, 0x42, 64 - n.toString(2).length, 0x88])
     }
   }
-  if (bytes.length !== 11) return
-  // Many 10-byte i64 immediates have all their nonzero bits near the
-  // ends. Rotate left by 16 while packing, then rotate the bits back with
-  // i64.rotr. Keep only signed immediates fitting in three bytes.
+  if (bytes.length < 7) return
+  // A mask or tagged value may straddle the sign bit. Try each byte
+  // boundary, keeping a rotation only when the entire expression shrinks.
   const n = BigInt.asUintN(64, signed(bytes, 1, bytes.length))
-  const rotated = BigInt.asIntN(64, (n << 16n) | (n >> 48n))
-  if (rotated < -1048576n || rotated >= 1048576n) return
-  return shortInt(0x42, Number(rotated), 0x42, 16, 0x8a)
+  let best = bytes
+  for (let k = 8n; k < 64n; k += 8n) {
+    const rotated = BigInt.asIntN(64, (n << k) | (n >> (64n - k)))
+    if (rotated !== BigInt.asIntN(32, rotated)) continue
+    const ops = shortInt(0x42, Number(rotated), 0x42, Number(k), 0x8a) // i64.rotr
+    if (ops.length < best.length) best = ops
+  }
+  if (best !== bytes) return best
 }
 
 // Reduce unsigned bounds to x < 2^k or its complement.
@@ -315,10 +319,10 @@ function scan(body, pool, lite, candidates) {
       // For (x & 255) compared with a byte, sign-extend both operands.
       // In unsigned order, 0..127 stay put and 128..255 become the
       // highest 128 i32 values in the same order. Signed comparisons
-      // would reverse the two groups. Lite also benefits at 16 bits.
+      // would reverse the two groups. The same holds at 16 bits.
       if (op === 0x41 && next === 0x71 && body[r.at + 1] === 0x41) {
         const mask = Number(signed(body, at + 1, r.at))
-        if (mask === 255 || (lite && mask === 65535)) {
+        if (mask === 255 || mask === 65535) {
           const rhs = new Reader(body, r.at + 2)
           rhs.skipLeb()
           const cmp = body[rhs.at]
@@ -355,7 +359,7 @@ function scan(body, pool, lite, candidates) {
         }
       }
       // INT32_MIN alone has exactly 31 trailing zero bits. ctz(0) is 32.
-      if (lite && op === 0x41 && (next === 0x46 || next === 0x47) &&
+      if (op === 0x41 && (next === 0x46 || next === 0x47) &&
           r.at - at === 6 && signed(body, at + 1, r.at) === -2147483648n) {
         // Reuse a global selected by other sites. The ctz fallback
         // consumes the left operand and only applies to these equalities.

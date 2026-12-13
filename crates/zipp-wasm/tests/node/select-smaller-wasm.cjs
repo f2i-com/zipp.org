@@ -65,7 +65,7 @@ if (require.main === module) {
     (preferRawSize ? '' : ', with a final branch, block and local cleanup on the emitted module') +
     ', then shortening masked comparisons and unsigned power-of-two bounds, pooling numeric constants in private immutable globals' +
     ' and compacting unpooled i64 literals with shifts or rotations and f64 literals with exact conversions' +
-    (preferRawSize ? ', including i32.ctz for sign-bit equality tests' : '') +
+    ', including i32.ctz for sign-bit equality tests' +
     ', and encoding repeated arguments to private trap helpers as relative offsets';
   console.log(JSON.stringify({ optimizer, preferRawSize, accepted, before, candidate: after }));
 }

@@ -302,13 +302,12 @@ for (const n of [0, -0, -1, 1, 63, 64, -64, -65, 127, -128, 0.5, -1.75, 1 / 3,
 }
 
 // One literal, no pool. Include nonzero low bits and both signs of the
-// rotated immediate. A fourth immediate byte is outside the cutoff.
+// rotated immediate, including values requiring a fourth immediate byte.
 for (const n of [0x7ffd000000000001n, 0x7ff900000000000fn, 0x8000fffffffffff0n,
                  0x8000ffffffffffffn, 0x7ffd000000000010n, 0x8000ffffffffffefn]) {
   const src = singleLiteral(n)
   const dst = hoistConstants(src)
-  const low = n & 255n
-  assert.equal(dst.length < src.length, low < 16n || low >= 240n)
+  assert(dst.length < src.length)
   assert.equal(run(dst), BigInt.asIntN(64, n))
   const small = singleLiteral(n, 127)
   assert.deepEqual(hoistConstants(small, true), hoistConstants(small))
@@ -316,6 +315,19 @@ for (const n of [0x7ffd000000000001n, 0x7ff900000000000fn, 0x8000fffffffffff0n,
   const large = singleLiteral(n, 128)
   assert.deepEqual(hoistConstants(large, true), hoistConstants(large))
 }
+// Byte rotations must preserve the entire sign-extended value.
+for (let k = 8n; k < 64n; k += 8n) {
+  for (const n of [-2147483648n, -8193n, 8192n, 2147483647n]) {
+    const bits = BigInt.asUintN(64, n)
+    const value = BigInt.asIntN(64, (bits >> k) | (bits << (64n - k)))
+    const src = singleLiteral(value)
+    const dst = hoistConstants(src)
+    if (literal(n).length + 3 < literal(value).length) assert(dst.length < src.length)
+    assert.equal(run(dst), value)
+  }
+}
+const dense = singleLiteral(0x123456789abcdef0n)
+assert.deepEqual(hoistConstants(dense), dense)
 
 // A left shift can factor out trailing zeros in the multiplier.
 // Low masks can use an unsigned right shift of -1.
@@ -324,10 +336,12 @@ for (const k of [30n, 32n, 48n, 55n]) {
     const value = n << k
     const src = singleLiteral(value)
     const dst = hoistConstants(src)
-    assert.equal(dst.length < src.length, n >= -64n && n <= 64n)
+    assert.equal(dst.length < src.length, n !== -65n || k >= 48n)
     assert.equal(run(dst), value)
     const odd = singleLiteral(value + 1n)
-    assert.deepEqual(hoistConstants(odd), odd)
+    const packed = hoistConstants(odd)
+    assert.equal(packed.length < odd.length, k >= 48n)
+    assert.equal(run(packed), value + 1n)
     assert.deepEqual(hoistConstants(src, true), dst)
     const large = singleLiteral(value, 128)
     const lite = hoistConstants(large, true)
@@ -387,7 +401,7 @@ for (let op = 0x46; op <= 0x4f; ++op) {
         const packed = hoistConstants(src, lite)
         // The RHS may independently shrink via compactBound.
         const extend = mask === 255 ? 0xc0 : 0xc1
-        assert.equal(packed.includes(Buffer.from([0x20, 0, extend])), compact && (lite || mask === 255))
+        assert.equal(packed.includes(Buffer.from([0x20, 0, extend])), compact)
         const after = evaluateI32(packed)
         for (let x = 0; x <= mask; ++x) assert.equal(after(x | ~mask), before(x | ~mask))
       }
@@ -401,7 +415,7 @@ for (const op of [0x46, 0x47, 0x48]) {
   const src = i32Comparison([...i32, op])
   const dst = hoistConstants(src, true)
   assert.equal(dst.length < src.length, op !== 0x48)
-  assert.deepEqual(hoistConstants(src), src)
+  assert.deepEqual(hoistConstants(src), dst)
   const before = evaluateI32(src), after = evaluateI32(dst)
   for (const x of [0, 1, -1, 1 << 30, 1 << 31, -2147483647, 2147483647]) {
     assert.equal(after(x), before(x))
