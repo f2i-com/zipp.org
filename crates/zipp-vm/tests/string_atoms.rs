@@ -8,7 +8,8 @@
 //! once, under GC stress, with no literal marked and with the switch bits test
 //! off; the expected lines are Node 24's.
 
-const EXPECTED: &str = r####"acc 6545200
+const EXPECTED: &str = r####"branches 12000 2000
+acc 6545200
 found 256
 digits 07,42,99"####;
 
@@ -64,6 +65,27 @@ const PROGRAM: &str = r####"// `===` and `!==` between string literals (each tex
 // enough to be compiled, and through Map keys, `includes`, `indexOf` and
 // `switch`.
 const out = [];
+// Exercise both equality branches with live values on each edge. Distinct
+// strings can still have equal text, and objects must never be coerced.
+function choose(v, a, b) {
+  if (v === "longer than eight") return a;
+  return b;
+}
+function differs(v) {
+  if ("déjà" !== v) return 0;
+  return 1;
+}
+const words = [
+  "longer than eight", ["longer", "than", "eight"].join(" "), "longer than eigHt",
+  "déjà", "xdéjà".slice(1), { toString() { throw 42; } }, null, 2.5
+];
+let chosen = 0, accents = 0;
+for (let i = 0; i < 8000; ++i) {
+  const word = words[i & 7];
+  chosen += choose(word, 3, 1);
+  accents += differs(word);
+}
+out.push("branches " + chosen + " " + accents);
 const lits = ["num", "var", "bin", "call", "", "a", "z", "07", "42", "number", "string", "undefined", "key", "é", "€uro", "x".repeat(0)];
 function builtFor(s, i) {
   switch (i % 9) {

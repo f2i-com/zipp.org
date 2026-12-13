@@ -9509,19 +9509,8 @@ impl Em<'_> {
                 let yes = self.ops.new_dynamic_label();
                 let no = self.ops.new_dynamic_label();
                 let done = self.ops.new_dynamic_label();
+                self.test_atom(ra, yes, no);
                 dynasm!(self.ops
-                    ; mov rax, Rq(ra)
-                    ; shr rax, 48
-                    ; cmp eax, 0x7FFD
-                    ; jne => yes
-                    ; mov ecx, Rd(ra)
-                    ; mov r10, rcx
-                    ; shr r10, 6
-                    ; cmp r10, [rdi + crate::vm::host_api::JIT_ATOMS_WORDS_OFFSET as i32]
-                    ; jae => no
-                    ; mov r11, [rdi + crate::vm::host_api::JIT_ATOMS_RAW_OFFSET as i32]
-                    ; mov r10, [r11 + r10 * 8]
-                    ; bt r10, rcx
                     ; setc al
                     ; movzx eax, al
                     ; mov Rd(d), eax
@@ -14703,6 +14692,25 @@ impl Em<'_> {
         }
     }
 
+    /// Branch on non-heap values and out-of-range indices. Otherwise CF
+    /// is the atom bit. Keep rcx intact for the string comparison fallback.
+    fn test_atom(&mut self, ra: u8, primitive: DynamicLabel, outside: DynamicLabel) {
+        dynasm!(self.ops
+            ; mov rax, Rq(ra)
+            ; shr rax, 48
+            ; cmp eax, 0x7FFD
+            ; jne => primitive
+            ; mov eax, Rd(ra)
+            ; mov r10d, eax
+            ; shr r10d, 6
+            ; cmp r10, [rdi + crate::vm::host_api::JIT_ATOMS_WORDS_OFFSET as i32]
+            ; jae => outside
+            ; mov r11, [rdi + crate::vm::host_api::JIT_ATOMS_RAW_OFFSET as i32]
+            ; mov r10, [r11 + r10 * 8]
+            ; bt r10, rax
+        );
+    }
+
     /// Emit `Op::StrictEqH(eq, x, y)` either producing a `0/1` boolean in `dst`
     /// or branching directly to `branch = Some((lt, lf))`. Fast-paths equal
     /// non-float bits, mixed non-float tags, and distinct interned string atoms
@@ -16932,6 +16940,19 @@ impl Em<'_> {
                 }
             }
             let fuse = fused(b);
+            // An immediately preceding, single-use atom test can feed the
+            // branch directly. Equal strings then bypass the bitmap entirely.
+            // Shared and hoisted tests keep their materialized boolean.
+            let atom_guard = fuse.and_then(|c| {
+                let Op::StrictEqAtom { a, atom_ok, .. } = f.insts[c as usize].op else {
+                    return None;
+                };
+                let [.., prev, _] = b.insts.as_slice() else { return None };
+                let guard = &f.insts[atom_ok as usize];
+                (*prev == atom_ok && uses[atom_ok as usize] == 1 && guard.fs.is_none()
+                    && matches!(guard.op, Op::IsAtomOrPrim(x) if x == a))
+                    .then_some(atom_ok)
+            });
             let d3_tail_v: Option<(V, bool)> = if self.d3_tail_epilogue.is_some() {
                 b.insts.last().copied().and_then(|lv| {
                     let inst = &f.insts[lv as usize];
@@ -17209,7 +17230,7 @@ impl Em<'_> {
             });
             let mut guarded_obj = None;
             for &v in &b.insts {
-                if Some(v) != fuse && Some(v) != d3_tail_inst
+                if Some(v) != fuse && Some(v) != atom_guard && Some(v) != d3_tail_inst
                     && !prepared.is_some_and(|(callee, _)| callee == v)
                 {
                     self.d3_cur_commit_tail =
@@ -17514,17 +17535,23 @@ impl Em<'_> {
                         atom_ok,
                     } => {
                         let ra = self.gpr(a, RDX);
-                        let rok = self.gpr(atom_ok, R11);
                         let cold = self.ops.new_dynamic_label();
                         let (eq_lbl, ne_lbl) = if eq { (lt, lf) } else { (lf, lt) };
                         dynasm!(self.ops
                             ; mov rcx, QWORD atom_bits as i64
                             ; cmp Rq(ra), rcx
                             ; je => eq_lbl
-                            ; test Rd(rok), Rd(rok)
-                            ; jz => cold
-                            ; jmp => ne_lbl
                         );
+                        if atom_guard.is_some() {
+                            self.test_atom(ra, ne_lbl, cold);
+                            dynasm!(self.ops ; jnc => cold);
+                        } else {
+                            let rok = self.gpr(atom_ok, R11);
+                            dynasm!(self.ops ; test Rd(rok), Rd(rok) ; jz => cold);
+                        }
+                        if t_moves || f_moves || (if eq { f_idx } else { t_idx }) != bi + 1 {
+                            dynasm!(self.ops ; jmp => ne_lbl);
+                        }
                         self.deferred_cold.push(ColdTask::StrictEqAtom {
                             lbl: cold,
                             a,
