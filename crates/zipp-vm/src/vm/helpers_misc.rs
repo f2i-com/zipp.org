@@ -12472,17 +12472,10 @@ fn coll_lookup_memo_put(
     };
     let b = coll_lookup_memo_bucket(coll_op, key_a);
     let e0 = vm.coll_lookup_memo[b];
-    if e0.coll_op == coll_op && e0.key_a == key_a && e0.key_b == key_b {
-        vm.coll_lookup_memo[b] = entry;
-        return;
-    }
-    let e1 = vm.coll_lookup_memo[b + 1];
-    if e1.coll_op == coll_op && e1.key_a == key_a && e1.key_b == key_b {
+    // A second-way hit and a miss both move the previous MRU entry down.
+    if e0.coll_op != coll_op || e0.key_a != key_a || e0.key_b != key_b {
         vm.coll_lookup_memo[b + 1] = e0;
-        vm.coll_lookup_memo[b] = entry;
-        return;
     }
-    vm.coll_lookup_memo[b + 1] = e0;
     vm.coll_lookup_memo[b] = entry;
 }
 
