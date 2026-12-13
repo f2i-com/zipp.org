@@ -324,6 +324,16 @@ function scan(body, pool, lite, candidates) {
       if (op <= 0x42) r.skipLeb()
       else if (!Number.isFinite(op === 0x43 ? r.take(4).readFloatLE() : r.take(8).readDoubleLE())) continue
       const next = body[r.at]
+      // x != 0 is eqz followed by i32.eqz, saving the literal byte.
+      // The first eqz produces an i32 even when x is an i64. Keep the
+      // i32 form in Full, where it compressed better than two i32.eqz.
+      if (body[at + 1] === 0 &&
+          ((op === 0x42 && next === 0x52) || (lite && op === 0x41 && next === 0x47))) {
+        const get = Buffer.from([op === 0x41 ? 0x45 : 0x50, 0x45])
+        r.at++
+        sites.push({ at, entry: { bytes: body.subarray(at, r.at), get } })
+        continue
+      }
       // Nearby static loads can share one address and use a single unsigned
       // LEB byte for the offset. Wasm adds the offset without wrapping, so
       // check the full effective address before extracting its low bits.

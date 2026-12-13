@@ -161,6 +161,22 @@ function singleLiteral(n, size = 0, globals = 1) {
   ])
 }
 
+// Compare the actual boolean value. A high bit alone is nonzero for i64
+// but disappears when the input is wrapped to i32.
+for (const lite of [false, true]) {
+  for (const [cast, op, ne] of [[[0xa7], 0x41, 0x47], [[], 0x42, 0x52]]) {
+    const high = [0x42, 1, 0x42, 32, 0x86] // 1n << 32n
+    for (const x of [literal(0n), literal(-1n), literal(2n), high]) {
+      for (const rhs of [0, 1]) {
+        const src = singleLiteral([...x, ...cast, op, rhs, ne, 0xad])
+        const packed = hoistConstants(src, lite)
+        assert.equal(src.length - packed.length, rhs === 0 && (lite || op === 0x42) ? 1 : 0)
+        assert.equal(run(packed), run(src))
+      }
+    }
+  }
+}
+
 // A repeated narrowed mask comparison can pool its synthesized tag.
 for (const op of [0x51, 0x52]) {
   const expr = [0x42, 127, ...literal(-1n << 48n), 0x83, ...literal(-1n << 48n), op, 0xad, 0x7c]
