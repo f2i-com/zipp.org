@@ -174,6 +174,9 @@ fn follow_insn(re: &CompiledRegex, mut j: usize) -> Option<usize> {
                 j += 1
             }
             &Insn::Jump { target } => j = target as usize,
+            // A required repeat must consume its body at least once.
+            // An optional repeat could reach the next instruction instead.
+            Insn::Loop1CharBody { min_iters: 1.., .. } => return Some(j + 1),
             _ => return Some(j),
         }
     }
@@ -183,16 +186,14 @@ fn follow_insn(re: &CompiledRegex, mut j: usize) -> Option<usize> {
 /// Run the pass over a freshly emitted regex, marking eligible loops
 /// possessive and (when safe) recording the Phase 2 skip hint.
 pub(crate) fn apply(re: &mut CompiledRegex) {
-    // Exclude any pattern with lookaround or backreferences: the Phase 2
-    // argument requires "rest of pattern matches from a position" to be a
-    // function of the position alone, and lookbehinds additionally execute
-    // instructions right-to-left, which would invert the follow relation.
+    // Lookbehinds can invert the follow relation. Backreferences only
+    // preclude Phase 2: a disjoint required character still fails before
+    // any later instruction can observe the changed capture.
+    let mut has_backref = false;
     for insn in &re.insns {
         match insn {
-            Insn::Lookahead { .. }
-            | Insn::Lookbehind { .. }
-            | Insn::BackRef { .. }
-            | Insn::BackRefMulti { .. } => return,
+            Insn::Lookahead { .. } | Insn::Lookbehind { .. } => return,
+            Insn::BackRef { .. } | Insn::BackRefMulti { .. } => has_backref = true,
             _ => {}
         }
     }
@@ -242,6 +243,11 @@ pub(crate) fn apply(re: &mut CompiledRegex) {
     // the pattern fails exactly as before. Two or more peeled atoms could
     // consume past e from q = e-1, which would break the argument, so only
     // one is allowed.
+    // A later start can change a backreference even if the maximal run
+    // ends at the same position, e.g. /([a-z]+)=\1/ on "abc=bc".
+    if has_backref {
+        return;
+    }
     let mut k = 0usize;
     let mut peeled = false;
     while k < re.insns.len() {
@@ -354,7 +360,35 @@ mod tests {
     }
 
     #[test]
-    fn lookaround_and_backref_excluded() {
+    fn disjoint_repeats_allow_local_elision_but_not_a_backref_skip() {
+        let re = compiled(r"([a-z]+)\s+\1");
+        assert_eq!(possessive_loops(&re), [true, false]);
+        assert_eq!(re.skip_hint_ip, None);
+
+        // Giving back a character matters when the follower overlaps
+        // or is optional. Neither can make the preceding loop possessive.
+        for pattern in [r"([a-z]+)[a-f]+\1", r"([a-z]+)\s*\1"] {
+            assert_eq!(possessive_loops(&compiled(pattern)), [false, false]);
+        }
+    }
+
+    #[test]
+    fn captures_are_retried_at_later_starts_and_shorter_endpoints() {
+        for (pattern, text, expected, capture) in [
+            (r"([a-z]+)=\1", "abc=bc", 1..6, 1..3),
+            (r"([a-z]+)\s+\1", "abc  bc", 1..7, 1..3),
+            (r"([a-z]+)\s*\1", "abab", 0..4, 0..2),
+            (r"([a-z]+)[a-f]+\1", "abdab", 0..5, 0..2),
+        ] {
+            let re = crate::api::Regex::new(pattern).unwrap();
+            let m = re.find(text).unwrap();
+            assert_eq!(m.range, expected, "{pattern}");
+            assert_eq!(m.captures[0], Some(capture), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn lookaround_and_immediate_backref_excluded() {
         assert_eq!(possessive_loops(&compiled(r"([a-z]+)(?==)")), [false]);
         assert_eq!(possessive_loops(&compiled(r"([a-z]+)\1=")), [false]);
     }
