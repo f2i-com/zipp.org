@@ -31,8 +31,9 @@ if (require.main === module) {
     assert.deepEqual(describe(modules[1]), describe(modules[0]), `optimizer changed ${surface}`);
   }
   const c = zlib.constants;
-  const compress = (bytes, block = 0, mode = c.BROTLI_MODE_GENERIC) => zlib.brotliCompressSync(bytes, {
-    params: { [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block, [c.BROTLI_PARAM_MODE]: mode },
+  const compress = (bytes, block = 0, mode = c.BROTLI_MODE_GENERIC, window = 22) => zlib.brotliCompressSync(bytes, {
+    params: { [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block,
+      [c.BROTLI_PARAM_MODE]: mode, [c.BROTLI_PARAM_LGWIN]: window },
   });
   const originalBr = compress(original);
   const candidateBr = compress(candidate);
@@ -45,8 +46,14 @@ if (require.main === module) {
     // mode also works well on binary tables embedded in Wasm.
     const selected = accepted ? candidate : original;
     let download = accepted ? candidateBr : originalBr;
-    for (const [block, mode] of [[17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT]]) {
-      const trial = compress(selected, block, mode);
+    // Try one adjacent window. Only larger modules can use references
+    // beyond the default 4 MiB, and a shorter window can help Lite.
+    const adjacent = selected.length > (1 << 22) ? 23 : 21;
+    for (const [block, mode, window] of [
+      [17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT],
+      [17, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT, adjacent],
+    ]) {
+      const trial = compress(selected, block, mode, window);
       if (trial.length < download.length) download = trial;
     }
     assert.ok(zlib.brotliDecompressSync(download).equals(selected));

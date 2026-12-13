@@ -23,20 +23,30 @@ try {
   const padded = Buffer.concat([empty, Buffer.from([0, 65, 0]), Buffer.alloc(64)]);
   const input = path.join(dir, 'in.wasm');
   const candidate = path.join(dir, 'candidate.wasm');
-  for (const accepted of [true, false]) {
-    fs.writeFileSync(input, accepted ? padded : empty);
-    fs.writeFileSync(candidate, accepted ? empty : padded);
+  // A custom section with an empty name and a 4 MiB payload exercises
+  // the window above the default as well as the smaller Lite window.
+  const wide = Buffer.concat([empty, Buffer.from([0, 0x81, 0x80, 0x80, 2, 0]), Buffer.alloc(1 << 22)]);
+  for (const [original, trialBytes, accepted, window] of [
+    [padded, empty, true, 21], [empty, padded, false, 21], [wide, wide, false, 23],
+  ]) {
+    const expected = accepted ? trialBytes : original;
+    fs.writeFileSync(input, original);
+    fs.writeFileSync(candidate, trialBytes);
     const output = execFileSync(process.execPath, [require.resolve('./select-smaller-wasm.cjs'), input, candidate],
       {env: {...process.env, ZIPP_WASM_PRECOMPRESS: '1'}});
     assert.equal(JSON.parse(output).accepted, accepted);
-    assert.deepEqual(fs.readFileSync(input), empty);
+    assert.deepEqual(fs.readFileSync(input), expected);
     const br = fs.readFileSync(input + '.br');
-    assert.deepEqual(zlib.brotliDecompressSync(br), empty);
-    assert.ok(br.length <= zlib.brotliCompressSync(empty).length);
+    assert.deepEqual(zlib.brotliDecompressSync(br), expected);
+    assert.ok(br.length <= zlib.brotliCompressSync(expected).length);
     const c = zlib.constants;
-    for (const [block, mode] of [[17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT]]) {
-      const trial = zlib.brotliCompressSync(empty, {params: {
+    for (const [block, mode, win = 22] of [
+      [17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT],
+      [17, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT, window],
+    ]) {
+      const trial = zlib.brotliCompressSync(expected, {params: {
         [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block, [c.BROTLI_PARAM_MODE]: mode,
+        [c.BROTLI_PARAM_LGWIN]: win,
       }});
       assert.ok(br.length <= trial.length);
     }
