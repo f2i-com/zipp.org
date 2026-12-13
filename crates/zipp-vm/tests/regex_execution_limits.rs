@@ -597,19 +597,19 @@ fn aliased_capture_materialization_is_bounded_in_a_subprocess() {
 
 #[test]
 fn exec_result_and_intrinsic_replacement_capture_copies_are_bounded() {
-    // Every lookahead capture aliases the same long subject range. The match
-    // engine's compact ranges are cheap; materializing each range is not —
-    // and materializing is now what a consumer ASKS for. GetSubstitution
-    // resolves `$N` from the subject's own units, so a template that names no
-    // capture copies nothing; `exec` must still hand every capture to the
-    // guest, and a replacement FUNCTION receives them as arguments.
+    // Capture a long prefix so every returned string needs its own storage.
+    // Captures of the entire subject can instead reuse the input value.
     let ascii_pattern = "(?=(x*))".repeat(64);
     let ascii_source = format!(
         r#"
         const captureSubject = "x".repeat(8192);
+        const longerSubject = captureSubject + "!";
         const capturePattern = new RegExp("{ascii_pattern}");
+        function reuseWholeCaptures() {{
+            return capturePattern.exec(captureSubject).length;
+        }}
         function materializeExecResult() {{
-            return capturePattern.exec(captureSubject);
+            return capturePattern.exec(longerSubject).length;
         }}
         function materializeAsciiReplacement() {{
             return captureSubject.replace(capturePattern, "$1$2$3$4$5$6$7$8$9");
@@ -629,6 +629,7 @@ fn exec_result_and_intrinsic_replacement_capture_copies_are_bounded() {
     ] {
         assert_regex_memory_failure(&ascii_source, function, 160 * 1024);
     }
+    assert_regex_completes(&ascii_source, "reuseWholeCaptures", 160 * 1024);
     // The other side of the same rule: within the SAME headroom that the three
     // above exhaust, a template naming no capture completes, because nothing
     // is copied. If this ever fails, the substitution has gone back to
@@ -977,6 +978,26 @@ fn deferred_legacy_statics_preflight_aggregate_and_handoff_to_heap() {
         assert_eq!(value, HostValue::String("32768,32768".into()));
     }
     assert_eq!(admitted.resource_limit_error(), None);
+}
+
+#[test]
+fn whole_match_and_capture_preserve_utf16_units_and_indices() {
+    let out = zipp_vm::run(
+        r#"
+    const text = '\ud801' + '😀'.repeat(100) + '\udc00';
+    const m = /^(?<all>(.)(?:😀)+(.))$/du.exec(text);
+    console.log(m[0] === text, m.groups.all === text, m.indices.groups.all.join(','));
+    console.log(m[2].charCodeAt(0), m[3].charCodeAt(0), m.indices[3].join(','));
+    console.log(text.match(/.+/gu)[0] === text, RegExp.lastMatch === text);
+    console.log(/(.*)/du.exec("")[1].length, /(abc)/d.exec("abc")[1]);
+"#,
+    )
+    .expect("script compiles");
+    assert_eq!(out.error, None);
+    assert_eq!(
+        out.output,
+        ["true true 0,202", "55297 56320 201,202", "true true", "0 abc"]
+    );
 }
 
 #[test]

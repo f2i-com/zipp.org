@@ -5119,6 +5119,12 @@ impl<'p> Vm<'p> {
         // A unit-range slice of the subject: a byte slice of the heap string
         // for an ASCII subject, else a slice of the encoded unit buffer.
         let mk = |vm: &mut Self, r: std::ops::Range<usize>| -> Value {
+            // A complete match or capture already has an immutable
+            // JavaScript string with exactly these code units.
+            #[cfg(feature = "safe-sandbox")]
+            if r.start == 0 && r.end == subj_units {
+                return input_val;
+            }
             if is_ascii {
                 vm.ascii_slice_value(s_idx, r)
             } else {
@@ -5177,8 +5183,10 @@ impl<'p> Vm<'p> {
         // Statics, lastIndex, matcher limits and the subject reservation
         // are common to every output. Charge only the data materialized.
         #[cfg(feature = "safe-sandbox")]
-        let slice_bytes = |range| {
-            if is_ascii {
+        let slice_bytes = |range: std::ops::Range<usize>| {
+            if range.start == 0 && range.end == subj_units {
+                0
+            } else if is_ascii {
                 ascii_slice_heap_bytes(range)
             } else {
                 utf16_slice_heap_bytes(&u16s, range)
