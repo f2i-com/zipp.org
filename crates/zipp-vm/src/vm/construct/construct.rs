@@ -306,7 +306,7 @@ impl<'p> Vm<'p> {
         if !obj.is_heap() {
             return Ok(());
         }
-        let Some(nt) = self.pending_ctor_proto.remove(&obj.heap_index()) else {
+        let Some(&nt) = self.pending_ctor_proto.get(&obj.heap_index()) else {
             return Ok(());
         };
         let p = self.get_prop(nt, "prototype")?;
@@ -320,6 +320,8 @@ impl<'p> Vm<'p> {
             };
             self.newtarget_intrinsic_fallback(nt, intrinsic)?
         };
+        // A throwing prototype getter must run again on a super() retry.
+        self.pending_ctor_proto.remove(&obj.heap_index());
         self.note_class_instance_reproto(obj.heap_index());
         self.note_regexp_custom_proto(obj.heap_index());
         self.proto_of.insert(obj.heap_index(), p);

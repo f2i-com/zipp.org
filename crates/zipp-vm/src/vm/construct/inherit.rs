@@ -1266,6 +1266,20 @@ impl<'p> Vm<'p> {
                     c.parent,
                     c.extends_null,
                 ),
+                // Ordinary functions need neither intrinsic branding nor a
+                // constructor identity scan. Honour the original new.target
+                // and the parent's object return override.
+                HeapObj::Func(_) | HeapObj::Closure { .. } => {
+                    self.settle_pending_ctor_proto(obj, cval)?;
+                    if !self.is_constructor(cval) {
+                        return Err(Thrown::from_static(
+                            "TypeError: the superclass is not a constructor",
+                        ));
+                    }
+                    self.pending_new_target = new_target;
+                    let r = self.call_value(cval, obj, args)?;
+                    return Ok(if self.is_object_value(r) { r } else { obj });
+                }
                 // `super(...)` to a BUILT-IN parent (`class X extends Error`). We model
                 // the Error family: set `message` on the instance from the argument
                 // (AggregateError takes it as the 2nd arg). The instance's prototype
@@ -1300,13 +1314,17 @@ impl<'p> Vm<'p> {
                         || self.proxy_parts(index).is_some()
                         || matches!(self.heap.get(index), HeapObj::Bound { .. })
                     {
-                        self.pending_ctor_proto.remove(&obj.heap_index());
                         if !self.is_constructor(cval) {
                             return Err(Thrown::from_static(
                                 "TypeError: the superclass is not a constructor",
                             ));
                         }
-                        return self.construct_with_newtarget(cval, args, new_target);
+                        // A failed super() can be caught and retried, even
+                        // with a different parent. Keep new.target until
+                        // construction has actually succeeded.
+                        let result = self.construct_with_newtarget(cval, args, new_target)?;
+                        self.pending_ctor_proto.remove(&obj.heap_index());
+                        return Ok(result);
                     }
                     self.settle_pending_ctor_proto(obj, cval)?;
                     // `super(...)` to a BUILT-IN EXOTIC parent (`class X extends Set/…`):
@@ -1388,25 +1406,6 @@ impl<'p> Vm<'p> {
                         if k == 7 {
                             let errors_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
                             self.install_agg_errors(obj, errors_arg)?;
-                        }
-                    }
-                    // `class X extends f` where f is a PLAIN user function: super(...)
-                    // must actually INVOKE the parent with this = the instance and the
-                    // subclass new.target (a non-constructor parent is a TypeError; an
-                    // object return is the return-override instance).
-                    if matches!(
-                        self.heap.get(cval.heap_index()),
-                        HeapObj::Func(_) | HeapObj::Closure { .. }
-                    ) {
-                        if !self.is_constructor(cval) {
-                            return Err(Thrown::from_static(
-                                "TypeError: the superclass is not a constructor",
-                            ));
-                        }
-                        self.pending_new_target = new_target;
-                        let r = self.call_value(cval, obj, args)?;
-                        if self.is_object_value(r) {
-                            return Ok(r);
                         }
                     }
                     return Ok(obj);

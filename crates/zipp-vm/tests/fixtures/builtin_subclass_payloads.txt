@@ -26,5 +26,9 @@ function-syntax:4:0
 grown:12
 view-order:offset,length,proto
 shrink:RangeError
+retry-coercion:1:true
+retry-getter:2:true
+retry-retarget:1:true
+retry-ordinary:2:true
 async:true:9
 async-generator:true:10

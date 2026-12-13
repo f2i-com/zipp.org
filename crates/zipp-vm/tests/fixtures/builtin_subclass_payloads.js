@@ -84,3 +84,49 @@
     console.log('shrink accepted');
   } catch (e) { console.log('shrink:' + e.name); }
 })();
+(() => {
+  const b = new ArrayBuffer(4);
+  function Target() {}
+  function check(name, C, failFirst) {
+    let reads = 0;
+    const nt = new Proxy(Target, {
+      get(t, k) {
+        if (k === "prototype" && ++reads === 1 && failFirst) throw 123;
+        return t[k];
+      }
+    });
+    const obj = Reflect.construct(C, [], nt);
+    const ok = Object.getPrototypeOf(obj) === Target.prototype;
+    console.log("retry-" + name + ":" + reads + ":" + ok);
+  }
+  class RetryView extends DataView {
+    constructor() {
+      try { super(b, 0, { valueOf() { throw 123; } }); } catch {}
+      super(b);
+    }
+  }
+  class RetryGetter extends DataView {
+    constructor() {
+      try { super(b); } catch {}
+      super(b);
+    }
+  }
+  class Retarget extends Function {
+    constructor() {
+      try { super("return )"); } catch {}
+      Object.setPrototypeOf(Retarget, DataView);
+      super(b);
+    }
+  }
+  function Parent() {}
+  class RetryParent extends Parent {
+    constructor() {
+      try { super(); } catch {}
+      super();
+    }
+  }
+  check("coercion", RetryView, false);
+  check("getter", RetryGetter, true);
+  check("retarget", Retarget, false);
+  check("ordinary", RetryParent, true);
+})();
