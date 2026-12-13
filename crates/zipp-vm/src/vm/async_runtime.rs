@@ -2326,7 +2326,7 @@ impl<'p> Vm<'p> {
             return vec![Value::UNDEFINED; n];
         }
         match self.activation_regs_pool.pop() {
-            Some(mut v) => {
+            Some((mut v, _)) => {
                 v.resize(n, Value::UNDEFINED);
                 v
             }
@@ -2338,15 +2338,22 @@ impl<'p> Vm<'p> {
     /// [`Self::take_activation_regs`]; a large one is simply dropped.
     #[inline]
     pub(crate) fn give_activation_regs(&mut self, mut v: Vec<Value>) {
+        const MAX_WINDOWS: usize = 256;
         if cfg!(feature = "meter-only")
-            || v.capacity() == 0
-            || v.capacity() > 256
-            || self.activation_regs_pool.len() >= 64
+            || !(1..=256).contains(&v.capacity())
+            || self.activation_regs_pool.len() >= MAX_WINDOWS
         {
             return;
         }
+        // Share the previous 64 x 256 register allowance across differently
+        // sized windows. Reserve space for the full outer Vec even after
+        // a burst of small activations has been followed by large windows.
+        let slots = self.activation_regs_pool.last().map_or(0, |entry| entry.1) + v.capacity();
+        if slots * size_of::<Value>() + MAX_WINDOWS * size_of::<(Vec<Value>, usize)>() > 128 * 1024 {
+            return;
+        }
         v.clear();
-        self.activation_regs_pool.push(v);
+        self.activation_regs_pool.push((v, slots));
     }
 
     pub(crate) fn alloc_async(
@@ -3651,12 +3658,10 @@ impl<'p> Vm<'p> {
             // dense inline lane cannot perform that observable lookup. Demote
             // at the hole's CURRENT position so the ordinary live iterator
             // handles it exactly once.
-            if let Some(pos) = fast_pos {
-                let hole = matches!(
-                    self.heap.get(iterable.heap_index()),
-                    HeapObj::Array(items) if pos < items.len() && items[pos].is_hole()
-                );
-                if hole {
+            let dense = if let Some(pos) = fast_pos {
+                let HeapObj::Array(items) = self.heap.get(iterable.heap_index()) else { break };
+                let Some(&value) = items.get(pos) else { break };
+                if value.is_hole() {
                     iter = Value::heap(self.heap.alloc(HeapObj::Iterator {
                         items: Vec::new(),
                         index: pos,
@@ -3665,20 +3670,17 @@ impl<'p> Vm<'p> {
                     }));
                     self.host_result_roots[iter_slot] = iter;
                     fast_pos = None;
+                    None
+                } else {
+                    fast_pos = Some(pos + 1);
+                    Some(value)
                 }
-            }
+            } else {
+                None
+            };
             // IteratorStep; a throwing next() leaves the iterator done → no close.
-            let val = if let Some(pos) = fast_pos {
-                // Inline intrinsic array-iterator step for the dense case.
-                let stepped = match self.heap.get(iterable.heap_index()) {
-                    HeapObj::Array(items) if pos < items.len() => Some(items[pos]),
-                    _ => None,
-                };
-                fast_pos = Some(pos + usize::from(stepped.is_some()));
-                match stepped {
-                    Some(v) => v,
-                    None => break,
-                }
+            let val = if let Some(v) = dense {
+                v
             } else {
                 match self.iterator_step(iter) {
                     Ok(Some(v)) => v,
@@ -3706,16 +3708,15 @@ impl<'p> Vm<'p> {
             // array iterator parked at the current position, so any user
             // code that patches the iterator protocol from here on is
             // honoured by the generic loop.
+            let plain = fast_pos.is_some() && intrinsic_resolve && val.is_heap()
+                && self.promise_instance_plain(val.heap_index());
             if let Some(pos) = fast_pos {
                 // `intrinsic_resolve` holds the prototype-and-constructor
                 // proof, taken once above. Nothing between two elements of
                 // this lane can run user code (whatever could demotes first),
                 // so that half cannot have changed; what differs from element
                 // to element is the instance half.
-                if !intrinsic_resolve
-                    || (val.is_heap() && !self.promise_instance_plain(val.heap_index())
-                        && self.is_object_value(val))
-                {
+                if !intrinsic_resolve || (!plain && self.is_object_value(val)) {
                     iter = Value::heap(self.heap.alloc(HeapObj::Iterator {
                         items: Vec::new(),
                         index: pos,
@@ -3746,7 +3747,8 @@ impl<'p> Vm<'p> {
             // user code and cannot collect. A demotion above takes the rooted
             // path for this and all following elements.
             if direct_all && fast_pos.is_some() && index <= i32::MAX as u32 {
-                let p = self.to_promise(val);
+                // The instance check above already proved the heap kind.
+                let p = if plain { val.heap_index() } else { self.adopt_into_new_promise(val) };
                 self.then_combinator_all_direct(p, comb, index, cap_reject, result);
                 continue;
             }
@@ -5074,5 +5076,32 @@ fn async_completion_returns_detached_windows_to_pool() {
     vm.drain_microtasks();
     assert_eq!(vm.output, ["41,42"]);
     assert!(vm.activation_regs_pool.len() >= 2);
-    assert!(vm.activation_regs_pool.iter().all(|v| v.is_empty() && v.capacity() > 0));
+    assert!(vm.activation_regs_pool.iter().all(|(v, _)| v.is_empty() && v.capacity() > 0));
+}
+
+#[cfg(all(test, not(feature = "meter-only")))]
+#[test]
+fn activation_pool_bounds_mixed_windows_and_clears_reused_slots() {
+    let ast = crate::front::parse_auto("").unwrap();
+    let program = crate::compile::compile_program(&ast, "").unwrap();
+    let mut vm = Vm::new(&program);
+    for _ in 0..300 {
+        vm.give_activation_regs(vec![Value::int(7); 16]);
+    }
+    assert!(vm.activation_regs_pool.len() > 128);
+    while !vm.activation_regs_pool.is_empty() {
+        let regs = vm.take_activation_regs(12);
+        assert!(regs.iter().all(|v| v.is_undefined()));
+    }
+    // The outer vector keeps its capacity when the next batch is larger.
+    for _ in 0..128 {
+        vm.give_activation_regs(vec![Value::int(8); 256]);
+    }
+    let mut slots = 0;
+    for (window, cumulative) in &vm.activation_regs_pool {
+        slots += window.capacity();
+        assert_eq!(slots, *cumulative);
+    }
+    let metadata = vm.activation_regs_pool.capacity() * size_of::<(Vec<Value>, usize)>();
+    assert!(slots > 0 && slots * size_of::<Value>() + metadata <= 128 * 1024);
 }

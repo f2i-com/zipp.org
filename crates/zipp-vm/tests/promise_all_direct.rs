@@ -180,6 +180,21 @@ fn promise_all_direct_child() {
     );
     assert_eq!(arguments, ["3,9,16,25,18"]);
 
+    // Heap-backed primitives wrap like numbers. The first thenable switches
+    // to live iteration before reading `then`, which changes the next slot.
+    let mixed = run_ok(
+        r#"
+        "use strict";
+        let reads = 0;
+        const sym = Symbol();
+        const delayed = { get then() { reads++; values[6] = 33; return r => r(9); } };
+        const values = [Promise.resolve(1), "x", 2n, sym, Promise.resolve(7), delayed, 0];
+        Promise.all(values).then(v =>
+          console.log(v[0], v[1], v[2] === 2n, v[3] === sym, v[4], v[5], v[6], reads));
+        "#,
+    );
+    assert_eq!(mixed, ["1 x true true 7 9 33 1"]);
+
     let rejected = run_ok(
         r#"
         "use strict";
