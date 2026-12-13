@@ -20553,6 +20553,7 @@ impl Heap {
     /// the objects' payloads.
     fn resident_table_bytes(&self) -> usize {
         self.charged_slot_bytes(&self.objs)
+            .saturating_add(vec_capacity_bytes(&self.cp_strs))
             .saturating_add(self.resident_payload_charged.get().map_or_else(
                 // Quote the table that a ceiling would materialize. It
                 // grows in lockstep with the other slot tables.

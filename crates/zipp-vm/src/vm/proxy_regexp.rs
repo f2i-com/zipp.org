@@ -5188,6 +5188,9 @@ impl<'p> Vm<'p> {
             ExecOutput::Test => Value::TRUE,
             #[cfg(feature = "safe-sandbox")]
             ExecOutput::MatchedString => {
+                // Statics have copied their ranges. Release the matcher's
+                // capture storage before reserving the string allocation.
+                drop(m);
                 let _reservation = self
                     .instrument_reserve_regex_transient(slice_bytes(mstart..mend))
                     .map_err(|message| Thrown(message.into()))?;
