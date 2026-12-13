@@ -1284,9 +1284,13 @@ impl<'p> Vm<'p> {
                     // the original newTarget. The Proxy intrinsic also creates
                     // its own result, even when given a writable .prototype
                     // that aliases another intrinsic's prototype.
+                    // Dynamic functions also create their own result. Keep
+                    // its identity and realm, and parse before the observable
+                    // newTarget.prototype read.
                     let index = cval.heap_index();
                     let main = self.realm_ctor_main.get(&index).copied().unwrap_or(index);
                     if (main == self.proxy_ctor && main != 0)
+                        || self.realm_main_ctor_is_fn_like(main)
                         || self.proxy_parts(index).is_some()
                         || matches!(self.heap.get(index), HeapObj::Bound { .. })
                     {

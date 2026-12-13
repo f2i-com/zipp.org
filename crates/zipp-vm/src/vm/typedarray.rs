@@ -3770,8 +3770,13 @@ impl<'p> Vm<'p> {
         })
     }
 
-    /// `new DataView(buffer, byteOffset?, byteLength?)`.
-    pub(crate) fn build_data_view(&mut self, args: &[Value]) -> Result<Value, Thrown> {
+    /// `new DataView(buffer, byteOffset?, byteLength?)`. A derived constructor
+    /// already has a rooted instance slot for its view.
+    pub(crate) fn build_data_view(
+        &mut self,
+        args: &[Value],
+        subclass: Option<u32>,
+    ) -> Result<Value, Thrown> {
         let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
         let buf = self
             .as_array_buffer(a0)
@@ -3806,22 +3811,28 @@ impl<'p> Vm<'p> {
         if byte_length > buf_len - byte_offset {
             return Err(Thrown::from_static("RangeError: invalid DataView offset/length"));
         }
-        let idx = self.heap.alloc(HeapObj::DataView {
+        let view = HeapObj::DataView {
             buffer: buf,
-            pristine_version: 0,
+            // Only a default view can use guarded intrinsic methods. A
+            // subclass gets the old slot version, retired by heap.replace.
+            pristine_version: subclass.map_or(0, |idx| self.heap.version_of(idx)),
             byte_offset,
             byte_length,
-        });
-        if self.dataview_proto != 0 {
-            self.proto_of.insert(idx, Value::heap(self.dataview_proto));
-        }
-        let born = self.heap.version_of(idx);
-        if let HeapObj::DataView {
-            pristine_version, ..
-        } = self.heap.get_mut(idx)
-        {
-            *pristine_version = born;
-        }
+        };
+        let idx = if let Some(idx) = subclass {
+            self.heap.replace(idx, view);
+            idx
+        } else {
+            let idx = self.heap.alloc(view);
+            if self.dataview_proto != 0 {
+                self.proto_of.insert(idx, Value::heap(self.dataview_proto));
+            }
+            let born = self.heap.version_of(idx);
+            if let HeapObj::DataView { pristine_version, .. } = self.heap.get_mut(idx) {
+                *pristine_version = born;
+            }
+            idx
+        };
         // An auto-length DataView (no explicit byteLength) over a resizable /
         // growable buffer tracks the buffer's current size (byteLength follows it,
         // and byteLength/byteOffset throw once the offset is out of bounds).

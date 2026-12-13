@@ -17,8 +17,11 @@ typed:BigInt64Array:true:1,2,3:view
 typed:BigUint64Array:true:1,2,3:view
 views:8:6:6:4
 grown:14:14:4
+fixed-view:true:4:8
 shrunk:1:1:0
 buffer:true:6:8
 functions:true:7:true:8
+function-identity:true:true:true:4:5
+function-syntax:4:0
 async:true:9
 async-generator:true:10

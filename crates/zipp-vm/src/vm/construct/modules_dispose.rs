@@ -124,9 +124,13 @@ impl<'p> Vm<'p> {
         // (invalid-parameter-list.js). Lexer-level messages carry no
         // "SyntaxError:" prefix — add it so the error classifies correctly.
         // (A RangeError — the nesting budget — keeps its own kind.)
-        let as_syntax_error =
-            |e: crate::parse::parser::SyntaxError| Thrown::from_compile_error(e.msg);
-        crate::parse::stmt::parse_standalone_params(&params).map_err(as_syntax_error)?;
+        // A comma-separated list of literal IdentifierNames cannot consume
+        // any wrapper delimiter. The assembled parse still enforces reserved
+        // words, strictness, duplicate names and the function kind's grammar.
+        if !params.is_empty() && !params.split(',').all(crate::parse::lexer::Lexer::is_identifier_name) {
+            crate::parse::stmt::parse_standalone_params(&params)
+                .map_err(|e| Thrown::from_compile_error(e.msg))?;
+        }
         // The BODY is not parsed on its own (step 18): `do_eval` requires the
         // assembled source to be exactly the one bare function expression, so
         // a body that closes the wrapper early (`}); evil(); (function(){`)

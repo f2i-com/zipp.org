@@ -23,10 +23,12 @@
   const buffer = new ArrayBuffer(8, {maxByteLength: 32});
   const tracking = new T(buffer, 2), fixed = new T(buffer, 2, 4);
   const view = new D(buffer, 2);
+  const fixedView = new D(buffer, 2, 4);
   tracking[0] = 7;
   console.log('views:' + view.getUint8(0) + ':' + view.byteLength + ':' + tracking.length + ':' + fixed.length);
   buffer.resize(16);
   console.log('grown:' + view.byteLength + ':' + tracking.length + ':' + fixed.length);
+  console.log('fixed-view:' + (fixedView instanceof D) + ':' + fixedView.byteLength + ':' + fixedView.getUint8(0));
   buffer.resize(3);
   console.log('shrunk:' + view.byteLength + ':' + tracking.length + ':' + fixed.length);
   class B extends ArrayBuffer {}
@@ -38,6 +40,22 @@
   const f = new F('x', 'return x + 2;');
   const g = new G('x', 'yield x + 3;');
   console.log('functions:' + (f instanceof F) + ':' + f(5) + ':' + (g instanceof G) + ':' + g(5).next().value);
+  class Sum extends Function {
+    field = 4;
+    constructor() { super('a,b', 'return a+b'); }
+  }
+  const add = new Sum();
+  console.log('function-identity:' + (add instanceof Sum) + ':' + (add.prototype.constructor === add)
+    + ':' + (add !== new Sum()) + ':' + add.field + ':' + add(2, 3));
+  let reads = 0, failures = 0;
+  const target = new Proxy(function(){}, {
+    get(obj, key) { if (key === 'prototype') reads++; return obj[key]; }
+  });
+  for (const args of [['a,a', '"use strict";'], ['if', ''], ['a/*', '*/'], ['x', 'return )']]) {
+    try { Reflect.construct(F, args, target); }
+    catch (e) { if (e.name === 'SyntaxError') failures++; }
+  }
+  console.log('function-syntax:' + failures + ':' + reads);
   const AF = Object.getPrototypeOf(async function(){}).constructor;
   const AGF = Object.getPrototypeOf(async function*(){}).constructor;
   class AsyncF extends AF {}

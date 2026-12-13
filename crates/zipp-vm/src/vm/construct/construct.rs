@@ -799,7 +799,7 @@ impl<'p> Vm<'p> {
             return Ok(self.set_ctor_proto(Value::heap(idx), over));
         }
         if ci == self.dataview_ctor && ci != 0 {
-            let r = self.build_data_view(args)?;
+            let r = self.build_data_view(args, None)?;
             self.push_host_root(r);
             let over = self.newtarget_proto_override(new_target, cv, self.dataview_proto)?;
             // OrdinaryCreateFromConstructor read newTarget.prototype (a user
@@ -1620,6 +1620,8 @@ impl<'p> Vm<'p> {
             if let Some(n) = sparse {
                 self.array_js_len.insert(oidx, n);
             }
+        } else if ci == self.dataview_ctor {
+            self.build_data_view(args, Some(oidx))?;
         } else if let Some((kind, value)) = self.boxed_ctor_value(pidx, args)? {
             self.heap.replace(oidx, HeapObj::Boxed { kind, value });
         } else if pidx != 0 && pidx == self.date_proto {
@@ -1754,27 +1756,6 @@ impl<'p> Vm<'p> {
             }
             return Ok(true);
         }
-        // `class D extends DataView`: build a real DataView through the builtin
-        // ctor and move it into the instance (the buffer heap index is shared
-        // correctly by the clone; the dv_tracking side-set flag is carried like
-        // the TypedArray arm carries ta_tracking).
-        if ci == self.dataview_ctor {
-            let tv = self.build_data_view(args)?;
-            let tvi = tv.heap_index();
-            let cloned = clone_builtin_instance(self.heap.get(tvi));
-            self.heap.replace(oidx, cloned);
-            if self.dv_tracking.contains(&tvi) {
-                self.dv_tracking.insert(oidx);
-            }
-            if sub_proto.is_heap() {
-                self.proto_of.insert(oidx, sub_proto);
-            }
-            // Never inherit the temporary view's birth token: `oidx` is a
-            // different (possibly recycled) slot and its subclass prototype
-            // must remain observable even if numeric versions happen to match.
-            self.invalidate_dataview_pristine(oidx);
-            return Ok(true);
-        }
         // `class M extends Intl.<service>`: the service instance is an exotic
         // `HeapObj::Intl`, and every prototype method brand-checks for it, so
         // build the real one and move it into the subclass instance (`new
@@ -1808,50 +1789,6 @@ impl<'p> Vm<'p> {
             }
             if sub_proto.is_heap() {
                 self.proto_of.insert(oidx, sub_proto);
-            }
-            return Ok(true);
-        }
-        // `class F extends Function/GeneratorFunction/Async(Generator)Function`:
-        // build the dynamic function through the builtin ctor (construct routes
-        // each ctor to its build_function_kind) and move it into the instance,
-        // carrying the function-keyed side tables so name/length/prototype and
-        // callability follow the instance's heap index.
-        if [
-            self.function_ctor,
-            self.gen_fn_ctor,
-            self.async_fn_ctor,
-            self.asyncgen_fn_ctor,
-        ]
-        .contains(&ci)
-        {
-            let tv = self.construct(cval, args)?;
-            let tvi = tv.heap_index();
-            let cloned = clone_builtin_instance(self.heap.get(tvi));
-            self.heap.replace(oidx, cloned);
-            self.fn_props_gen = self.fn_props_gen.wrapping_add(1);
-            if let Some(m) = self.fn_props.remove(&tvi) {
-                self.heap.clear_leaf(oidx);
-                self.heap.mark_has_side_props(oidx);
-                self.fn_props.insert(oidx, m);
-                self.heap.bump_version(tvi);
-            }
-            if let Some(p) = self.prototypes.remove(&tvi) {
-                self.heap.clear_leaf(oidx);
-                self.prototypes.insert(oidx, p);
-                self.prototypes_fresh.push(p);
-            }
-            if let Some(v) = self.fn_proto_override.remove(&tvi) {
-                self.fn_proto_override.insert(oidx, v);
-            }
-            if self.fn_proto_readonly.remove(&tvi) {
-                self.fn_proto_readonly.insert(oidx);
-            }
-            if sub_proto.is_heap() {
-                self.heap.clear_leaf(oidx);
-                self.fn_custom_proto = 1;
-                self.proto_of.insert(oidx, sub_proto);
-            } else if self.proto_of.has(oidx) {
-                self.fn_custom_proto = 1;
             }
             return Ok(true);
         }
@@ -2011,18 +1948,10 @@ impl<'p> Vm<'p> {
 /// that derive's one caller, 13 KB of a full module.
 fn clone_builtin_instance(obj: &HeapObj) -> HeapObj {
     match obj {
-        HeapObj::Func(func) => HeapObj::Func(*func),
-        HeapObj::Closure { func, upvalues, this_val } => HeapObj::Closure {
-            func: *func, upvalues: upvalues.clone(), this_val: *this_val,
-        },
         HeapObj::TextCodec(c) => HeapObj::TextCodec(*c),
         HeapObj::RegExp(re) => HeapObj::RegExp(re.clone()),
         HeapObj::TypedArray { buffer, kind, byte_offset, length } => HeapObj::TypedArray {
             buffer: *buffer, kind: *kind, byte_offset: *byte_offset, length: *length,
-        },
-        HeapObj::DataView { buffer, pristine_version, byte_offset, byte_length } => HeapObj::DataView {
-            buffer: *buffer, pristine_version: *pristine_version,
-            byte_offset: *byte_offset, byte_length: *byte_length,
         },
         // The two the full profile's guarded constructors add: the eight
         // Temporal types and the ten Intl services.
