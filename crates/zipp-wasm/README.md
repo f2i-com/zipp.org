@@ -741,6 +741,27 @@ a function or a symbol result is `undefined`; `NaN` and the infinities are
 replaced `JSON.stringify` gets a `SyntaxError` rather than a silent `undefined`.
 Poll state through the slot/batch APIs, which neither compile nor project.
 
+### Encoding binary data in JavaScript
+
+Full and Lite support native Base64 conversion inside the guest. For a
+typed array that shares a larger buffer, use its exact byte range.
+
+```js
+function encodeView(view) {
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  return bytes.toBase64();
+}
+
+const encoded = encodeView(new Uint8Array([1, 2, 3]));
+const decoded = Uint8Array.fromBase64(encoded);
+```
+
+This avoids building intermediate strings one character at a time. The
+encoded string and any retained buffers still count toward the heap limit.
+When measuring retained strings, read `engine.resourceUsage().heapBytes`
+before accessing their characters. Reading a character can flatten a string
+and release references to its intermediate fragments.
+
 ## Resource limits
 
 Every `Engine` has fixed fail-closed ceilings. Cumulative counters are lifetime
