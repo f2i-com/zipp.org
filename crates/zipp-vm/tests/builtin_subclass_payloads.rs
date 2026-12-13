@@ -4,14 +4,12 @@ fn run_fixture() {
     assert!(out.error.is_none(), "{:?}", out.error);
     let expected: Vec<&str> = include_str!("fixtures/builtin_subclass_payloads.txt").lines().collect();
     assert_eq!(out.output, expected);
-    #[cfg(feature = "wasm-lite")]
-    {
-        let out = zipp_vm::run(include_str!("fixtures/builtin_subclass_identity.js"))
-            .expect("identity fixture compiles");
-        assert!(out.error.is_none(), "{:?}", out.error);
-        let expected: Vec<&str> = include_str!("fixtures/builtin_subclass_identity.txt").lines().collect();
-        assert_eq!(out.output, expected);
-    }
+
+    let out = zipp_vm::run(include_str!("fixtures/builtin_subclass_identity.js"))
+        .expect("identity fixture compiles");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let expected: Vec<&str> = include_str!("fixtures/builtin_subclass_identity.txt").lines().collect();
+    assert_eq!(out.output, expected);
 }
 
 #[test]
