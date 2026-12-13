@@ -31,9 +31,10 @@ if (require.main === module) {
     assert.deepEqual(describe(modules[1]), describe(modules[0]), `optimizer changed ${surface}`);
   }
   const c = zlib.constants;
-  const compress = (bytes, block = 0, mode = c.BROTLI_MODE_GENERIC, window = 22, direct = 0) => zlib.brotliCompressSync(bytes, {
+  const compress = (bytes, block = 0, mode = c.BROTLI_MODE_GENERIC, window = 22, direct = 0, postfix = 0) => zlib.brotliCompressSync(bytes, {
     params: { [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block,
-      [c.BROTLI_PARAM_MODE]: mode, [c.BROTLI_PARAM_LGWIN]: window, [c.BROTLI_PARAM_NDIRECT]: direct },
+      [c.BROTLI_PARAM_MODE]: mode, [c.BROTLI_PARAM_LGWIN]: window,
+      [c.BROTLI_PARAM_NDIRECT]: direct, [c.BROTLI_PARAM_NPOSTFIX]: postfix },
   });
   const originalBr = compress(original);
   const candidateBr = compress(candidate);
@@ -49,8 +50,8 @@ if (require.main === module) {
     // Try one adjacent window. Only larger modules can use references
     // beyond the default 4 MiB, and a shorter window can help Lite.
     const adjacent = selected.length > (1 << 22) ? 23 : 21;
-    function consider(block, mode, window, direct) {
-      const trial = compress(selected, block, mode, window, direct);
+    function consider(...options) {
+      const trial = compress(selected, ...options);
       if (trial.length < download.length) download = trial;
     }
     consider(17, c.BROTLI_MODE_GENERIC);
@@ -58,10 +59,10 @@ if (require.main === module) {
     consider(17, c.BROTLI_MODE_FONT);
     consider(17, c.BROTLI_MODE_FONT, adjacent);
     // Reserve direct codes for short distances between repeated instructions.
-    // Larger modules can benefit from either the narrow or wider set.
+    // One postfix bit lets the larger window use more direct distance codes.
     if (adjacent === 23) {
       consider(17, c.BROTLI_MODE_GENERIC, adjacent, 8);
-      consider(17, c.BROTLI_MODE_GENERIC, adjacent, 13);
+      consider(17, c.BROTLI_MODE_GENERIC, adjacent, 22, 1);
     } else {
       consider(17, c.BROTLI_MODE_GENERIC, 22, 12);
     }
