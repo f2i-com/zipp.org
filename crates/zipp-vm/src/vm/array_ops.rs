@@ -5849,27 +5849,40 @@ impl<'p> Vm<'p> {
     /// 0xD800..) sorted after U+E000..U+FFFF instead of before it, and every
     /// lone surrogate became U+FFFD and compared equal to the others.
     fn default_sort(&mut self, values: Vec<Value>) -> Result<Vec<Value>, Thrown> {
-        // `plain`: no byte >= 0xED, so no surrogate, no astral character and
-        // nothing at or above U+E000 — byte order IS code-unit order, and the
-        // comparison stays a memcmp.
-        let mut keyed: Vec<(Option<(Vec<u8>, bool)>, Value)> = Vec::with_capacity(values.len());
+        // Integer keys fit in the sort record. Keep their decimal bytes
+        // inline, using the same lexicographic ordering as ordinary strings.
+        enum Key {
+            Int([u8; 12], u8),
+            Text(Vec<u8>, bool),
+        }
+        impl Key {
+            fn bytes(&self) -> (&[u8], bool) {
+                match self {
+                    Self::Int(buf, start) => (&buf[*start as usize..], true),
+                    Self::Text(bytes, plain) => (bytes, *plain),
+                }
+            }
+        }
+        let mut keyed = Vec::with_capacity(values.len());
         for v in values {
-            let key = if v == Value::UNDEFINED {
+            let key = if v.is_int() {
+                let (buf, start) = super::coerce::fmt_i32_buf(v.as_int());
+                Some(Key::Int(buf, start as u8))
+            } else if v == Value::UNDEFINED {
                 None
             } else {
                 let bytes = self.to_wtf8_string(v)?;
+                // Byte order is code-unit order below the surrogate range.
                 let plain = !bytes.iter().any(|&b| b >= 0xED);
-                Some((bytes, plain))
+                Some(Key::Text(bytes, plain))
             };
             keyed.push((key, v));
         }
         keyed.sort_by(|(ka, _), (kb, _)| match (ka, kb) {
-            (Some((a, pa)), Some((b, pb))) => {
-                if *pa && *pb {
-                    a.cmp(b)
-                } else {
-                    wtf8_code_unit_cmp(a, b)
-                }
+            (Some(a), Some(b)) => {
+                let (a, pa) = a.bytes();
+                let (b, pb) = b.bytes();
+                if pa && pb { a.cmp(b) } else { wtf8_code_unit_cmp(a, b) }
             }
             (None, None) => std::cmp::Ordering::Equal,
             (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -6211,6 +6224,21 @@ fn exact_numeric_sub_sort_proto(p: &crate::bytecode::FuncProto) -> bool {
 
 #[cfg(test)]
 mod array_copy_elision_tests {
+    #[test]
+    fn default_sort_orders_mixed_integer_and_string_keys_stably() {
+        let out = crate::run(r#"
+        const a = [2, '10', -2, 10, 1, -12, -2147483648, 2147483647, undefined, '2', '\ud800', '\ue000'];
+        const b = a.sort();
+        console.log(b.slice(0, 9).map(v => typeof v === 'string' ? 's' + v : v).join(','));
+        console.log(b[9].charCodeAt(0), b[10].charCodeAt(0), b[11]);
+        "#).expect("script compiles");
+        assert_eq!(out.error, None);
+        assert_eq!(out.output, vec![
+            +out[0]+,
+            +out[1]+,
+        ]);
+    }
+
     #[test]
     fn comparator_sort_move_keeps_success_and_abrupt_completion_semantics() {
         let outcome = crate::run(
