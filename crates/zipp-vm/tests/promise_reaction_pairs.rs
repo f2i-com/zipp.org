@@ -45,6 +45,31 @@ fn a_single_subscriber_still_runs() {
     assert_eq!(out, vec!["A1"]);
 }
 
+/// A chain of single subscribers still schedules one job per link. A job
+/// queued by a handler gets its turn before either outcome reaches the next.
+#[test]
+fn single_reactions_respect_jobs_queued_by_the_callback() {
+    let out = run_ok(
+        r#""use strict";
+        const log = [];
+        let p = Promise.resolve({n: 1});
+        for (let i = 0; i < 4; i++) {
+            p = p.then(o => {
+                log.push("main" + i);
+                Promise.resolve().then(() => log.push("side" + i));
+                if (i === 2) throw o.n;
+                return {n: o.n + i};
+            }, reason => {
+                log.push("catch" + reason);
+                return {n: reason + 10};
+            });
+        }
+        p.then(o => console.log(log.join(","), o.n));
+        "#,
+    );
+    assert_eq!(out, ["main0,side0,main1,side1,main2,side2,catch2 12"]);
+}
+
 /// `One -> Many` must keep the FIRST registration first. Settlement drains in
 /// registration order onto a FIFO queue, so an upgrade that prepended — or that
 /// drained a spilled `Vec` before the inline slot — would reorder ticks.

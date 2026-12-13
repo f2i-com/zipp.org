@@ -1630,6 +1630,26 @@ impl<'p> Vm<'p> {
                 {
                     return;
                 }
+                // A chain link has one ordinary reaction. Queue it directly
+                // from the inline record, dropping both handlers together.
+                // Keep the same FIFO turn and the drain's per-job GC poll.
+                #[cfg(not(feature = "meter-only"))]
+                if state == PromiseState::Fulfilled {
+                    if let Reactions::One(r) = reactions {
+                        if !r.is_async && !r.is_combinator_all {
+                            let job = Microtask::Reaction {
+                                callback: r.on_fulfilled,
+                                arg: val,
+                                dependent: r.dependent,
+                                kind: ReactionKind::Fulfill,
+                                finally: r.finally,
+                            };
+                            *reactions = Reactions::None;
+                            self.microtasks.push_back(job);
+                            return;
+                        }
+                    }
+                }
                 // Both handlers of every subscription leave together. The two
                 // parallel Vecs used to drain only the MATCHING one, so a settled
                 // promise kept its opposite-kind reactions -- and the GC kept
@@ -2088,47 +2108,41 @@ impl<'p> Vm<'p> {
         into: Option<u32>,
     ) -> u32 {
         let dep = into.unwrap_or_else(|| self.alloc_promise());
-        let (state, result) = match self.heap.get(p) {
-            HeapObj::Promise { state, result, .. } => (*state, *result),
-            _ => return dep,
+        let HeapObj::Promise { state, result, reactions, handled } = self.heap.get_mut(p) else {
+            return dep;
         };
-        if state == PromiseState::Pending {
-            // Only a pending promise stores the handlers and dependent.
-            // For a settled promise the new edge belongs to the job queue.
+        if *state == PromiseState::Pending {
+            asyncstats::subscribe(reactions.is_empty());
+            reactions.push(ReactionPair {
+                on_fulfilled: on_f,
+                on_rejected: on_r,
+                dependent: dep,
+                finally: false,
+                is_async: false,
+                is_combinator_all: false,
+            });
+            // Even an omitted reject handler forwards to the dependent.
+            *handled = true;
+            // No collection or user code between the store and its barriers.
+            // All three edges share a holder. Check its generation once on
+            // the usual young promise, retaining the independent GC oracle.
+            #[cfg(all(feature = "jit", not(any(feature = "meter-only", feature = "safe-sandbox"))))]
+            if !self.heap.holder_needs_barrier(p) && !self.heap.oracle_on() {
+                return dep;
+            }
             self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, on_f);
             self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, on_r);
             self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, Value::heap(dep));
-            if let HeapObj::Promise {
-                reactions, handled, ..
-            } = self.heap.get_mut(p)
-            {
-                asyncstats::subscribe(reactions.is_empty());
-                reactions.push(ReactionPair {
-                    on_fulfilled: on_f,
-                    on_rejected: on_r,
-                    dependent: dep,
-                    finally: false,
-                    is_async: false,
-                    is_combinator_all: false,
-                });
-                // PerformPromiseThen marks the promise handled with or
-                // without an onRejected: a rejection then flows to the
-                // dependent, and that is the promise that goes unhandled
-                // (internal adoption passes no handlers at all).
-                *handled = true;
-            }
         } else {
-            let (callback, kind) = if state == PromiseState::Fulfilled {
+            let (callback, kind) = if *state == PromiseState::Fulfilled {
                 (on_f, ReactionKind::Fulfill)
             } else {
-                if let HeapObj::Promise { handled, .. } = self.heap.get_mut(p) {
-                    *handled = true;
-                }
+                *handled = true;
                 (on_r, ReactionKind::Reject)
             };
             self.microtasks.push_back(Microtask::Reaction {
                 callback,
-                arg: result,
+                arg: *result,
                 dependent: dep,
                 kind,
                 finally: false,
@@ -5053,6 +5067,34 @@ impl<'p> Vm<'p> {
     }
 
     // ── property / index access ──
+}
+
+#[cfg(all(test, not(feature = "meter-only")))]
+#[test]
+fn old_promise_keeps_both_young_handlers_and_the_dependent() {
+    let src = "var keep = 1;";
+    let ast = crate::front::parse_auto(src).unwrap();
+    let program = crate::compile::compile_program(&ast, src).unwrap();
+    let mut vm = Vm::new(&program);
+    vm.run().unwrap();
+    vm.heap.set_nursery(true);
+    let parent = vm.alloc_promise();
+    vm.host_result_roots.push(Value::heap(parent));
+    vm.collect_minor_now();
+    assert!(!vm.heap.is_young(parent));
+
+    let yes = vm.heap.alloc(HeapObj::Func(0));
+    let no = vm.heap.alloc(HeapObj::Func(0));
+    let dep = vm.then_internal(parent, Value::heap(yes), Value::heap(no), None);
+    vm.collect_minor_now();
+    for idx in [yes, no, dep] {
+        assert!(!vm.heap.free_indices().contains(&idx));
+    }
+    vm.resolve(parent, Value::int(42));
+    assert!(matches!(vm.microtasks.pop_front(), Some(Microtask::Reaction {
+        callback, dependent, arg, kind: ReactionKind::Fulfill, finally: false
+    }) if callback == Value::heap(yes) && dependent == dep && arg == Value::int(42)));
+    assert!(matches!(vm.heap.get(parent), HeapObj::Promise { reactions: Reactions::None, .. }));
 }
 
 #[cfg(all(test, not(feature = "meter-only")))]
