@@ -103,6 +103,61 @@ fn promise_all_direct_child() {
         ["tick-a|tick-b|empty:0|all:1,2,3|sparse:3:undefined:7:undefined"]
     );
 
+    // Repeated inputs and reversed completion order create adjacent
+    // fulfillment jobs. The array's then getter observes precisely when
+    // the result is resolved, before its own then callback runs.
+    let adjacent = run_ok(
+        r#"
+        "use strict";
+        const log = [];
+        Object.defineProperty(Array.prototype, "then", {
+          configurable: true,
+          get() { log.push("array:" + this.map(v => v.id).join(",")); }
+        });
+        let a, b, c;
+        const one = new Promise(resolve => a = resolve);
+        const two = new Promise(resolve => b = resolve);
+        const three = new Promise(resolve => c = resolve);
+        Promise.all([one, two, one, three]).then(values => {
+          log.push("same:" + (values[0] === values[2]));
+          console.log(log.join("|"));
+        });
+        Promise.resolve().then(() => log.push("before"));
+        a({id:1});
+        Promise.resolve().then(() => log.push("between"));
+        c({id:3});
+        b({id:2});
+        Promise.resolve().then(() => log.push("after"));
+        "#,
+    );
+    assert_eq!(adjacent, ["before|between|array:1,2,1,3|after|same:true"]);
+
+    let arguments = run_ok(
+        r#"
+        "use strict";
+        const thing = {
+          offset: 1,
+          async foo(a, b) {
+            await Promise.resolve();
+            return this.offset + a + b;
+          },
+          *gen(a, b) { yield this.offset + a * b; },
+          async *many(...args) {
+            yield this.offset + args.length + args[8];
+          }
+        };
+        async function f(a,b) { await 0; return a-b; }
+        const name = "foo";
+        const pending = [
+          f(7,4), thing.foo(3,5), thing[name](9,6),
+          thing.gen(3,8).next().value,
+          thing["many"](0,1,2,3,4,5,6,7,8).next().then(v => v.value)
+        ];
+        Promise.all(pending).then(v => console.log(v.join(",")));
+        "#,
+    );
+    assert_eq!(arguments, ["3,9,16,25,18"]);
+
     let rejected = run_ok(
         r#"
         "use strict";
@@ -259,13 +314,16 @@ fn promise_all_direct_modes_match() {
         return;
     }
     let exe = std::env::current_exe().expect("test binary path");
-    for mode in ["default", "off", "eager", "nojit", "gc"] {
+    for mode in ["default", "off", "queued", "eager", "nojit", "gc"] {
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(["--exact", "promise_all_direct_child", "--nocapture"])
             .env("ZIPP_PROMISE_ALL_DIRECT_CHILD", "1");
         match mode {
             "off" => {
                 cmd.env("ZIPP_NO_PROMISE_ALL_DIRECT", "1");
+            }
+            "queued" => {
+                cmd.env("ZIPP_NO_EAGER_COMB", "1");
             }
             "eager" => {
                 cmd.env("ZIPP_JIT_THRESHOLD", "1");

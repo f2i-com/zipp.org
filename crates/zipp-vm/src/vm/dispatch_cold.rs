@@ -4206,30 +4206,13 @@ impl<'p> Vm<'p> {
                 } else {
                     self.resolve_callable_named(method, &kstr)?
                 };
-                if self.func(fid as usize).is_generator && self.func(fid as usize).is_async
-                {
-                    let argv = self.copy_args_vec(base, arg_base, argc);
-                    self.pending_gen_callee = method;
-                    let ag = self.alloc_async_generator(fid, closure, recv, &argv)?;
-                    self.set(base, dst, ag);
-                    ip += 1;
-                    return Ok(ColdFlow::Next(ip));
-                }
-                if self.func(fid as usize).is_generator {
-                    let argv = self.copy_args_vec(base, arg_base, argc);
-                    self.pending_gen_callee = method;
-                    let g = self.alloc_generator(fid, closure, recv, &argv)?;
-                    self.set(base, dst, g);
-                    ip += 1;
-                    return Ok(ColdFlow::Next(ip));
-                }
-                if self.func(fid as usize).is_async {
-                    let argv = self.copy_args_vec(base, arg_base, argc);
-                    self.pending_gen_callee = method;
-                    let p = self.alloc_async(fid, closure, recv, &argv);
-                    self.set(base, dst, p);
-                    ip += 1;
-                    return Ok(ColdFlow::Next(ip));
+                let fp = self.func(fid as usize);
+                if fp.is_generator || fp.is_async {
+                    let res = self.start_suspending_call(
+                        fid, closure, method, recv, base, arg_base, argc,
+                    )?;
+                    self.set(base, dst, res);
+                    return Ok(ColdFlow::Next(ip + 1));
                 }
                 self.setup_call(
                     fid,
@@ -5076,6 +5059,34 @@ impl<'p> Vm<'p> {
         self.regs[start..start + argc as usize].to_vec()
     }
 
+    /// A generator or async function copies its parameters into its own
+    /// register window. Snapshot short argument lists on the stack, as in
+    /// call_value_regs, so reentrant calls cannot invalidate the slice.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn start_suspending_call(
+        &mut self,
+        fid: u32,
+        closure: u32,
+        callee: Value,
+        recv: Value,
+        base: usize,
+        arg_base: u16,
+        argc: u16,
+    ) -> Result<Value, Thrown> {
+        self.with_argv(base, arg_base, argc, |vm, argv| {
+            vm.pending_gen_callee = callee;
+            let fp = vm.func(fid as usize);
+            if !fp.is_generator {
+                Ok(vm.alloc_async(fid, closure, recv, argv))
+            } else if fp.is_async {
+                vm.alloc_async_generator(fid, closure, recv, argv)
+            } else {
+                vm.alloc_generator(fid, closure, recv, argv)
+            }
+        })
+    }
+
     #[inline(never)]
     pub(crate) fn call_value_regs(
         &mut self,
@@ -5685,16 +5696,9 @@ impl<'p> Vm<'p> {
         };
         let fp = self.func(fid as usize);
         if fp.is_generator || fp.is_async {
-            let (is_gen, is_async) = (fp.is_generator, fp.is_async);
-            let argv = self.copy_args_vec(base, arg_base, argc);
-            self.pending_gen_callee = callee_v;
-            let res = if is_gen && is_async {
-                self.alloc_async_generator(fid, closure, Value::UNDEFINED, &argv)?
-            } else if is_gen {
-                self.alloc_generator(fid, closure, Value::UNDEFINED, &argv)?
-            } else {
-                self.alloc_async(fid, closure, Value::UNDEFINED, &argv)
-            };
+            let res = self.start_suspending_call(
+                fid, closure, callee_v, Value::UNDEFINED, base, arg_base, argc,
+            )?;
             self.set(base, dst, res);
             return Ok(ColdFlow::Next(ip + 1));
         }
@@ -5973,16 +5977,9 @@ impl<'p> Vm<'p> {
         let (fid, closure) = self.resolve_callable_named(prop, key)?;
         let fp = self.func(fid as usize);
         if fp.is_generator || fp.is_async {
-            let (is_gen, is_async) = (fp.is_generator, fp.is_async);
-            let argv = self.copy_args_vec(base, arg_base, argc);
-            self.pending_gen_callee = prop;
-            let res = if is_gen && is_async {
-                self.alloc_async_generator(fid, closure, recv, &argv)?
-            } else if is_gen {
-                self.alloc_generator(fid, closure, recv, &argv)?
-            } else {
-                self.alloc_async(fid, closure, recv, &argv)
-            };
+            let res = self.start_suspending_call(
+                fid, closure, prop, recv, base, arg_base, argc,
+            )?;
             self.set(base, dst, res);
             return Ok(ColdFlow::Next(ip + 1));
         }
@@ -6259,7 +6256,12 @@ impl<'p> Vm<'p> {
         use crate::bytecode::StaticFn as S;
         let callee = self.get(base, callee);
         let this_v = self.get(base, this_v);
-        if argc == 1 && self.static_fn_is_intrinsic(op, callee, this_v) {
+        if !self.static_fn_is_intrinsic(op, callee, this_v) {
+            let v = self.call_value_regs(callee, this_v, base, arg_base, argc)?;
+            self.set(base, dst, v);
+            return Ok(());
+        }
+        if argc == 1 {
             let a0 = self.get(base, arg_base);
             let fast = match op {
                 S::StringFromCodePoint => Some(self.string_from_code_point_1(a0)?),
@@ -6275,13 +6277,7 @@ impl<'p> Vm<'p> {
                 return Ok(());
             }
         }
-        if !self.static_fn_is_intrinsic(op, callee, this_v) {
-            let v = self.call_value_regs(callee, this_v, base, arg_base, argc)?;
-            self.set(base, dst, v);
-            return Ok(());
-        }
-        let args = self.copy_args_vec(base, arg_base, argc);
-        let v = self.static_fn_exec(op, &args)?;
+        let v = self.with_argv(base, arg_base, argc, |vm, args| vm.static_fn_exec(op, args))?;
         self.set(base, dst, v);
         Ok(())
     }

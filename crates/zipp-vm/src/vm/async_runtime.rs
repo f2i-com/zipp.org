@@ -173,9 +173,8 @@ env_off_switch! {
 }
 
 env_off_switch! {
-    /// An already fulfilled Promise.all element can be recorded immediately
-    /// when its job would be next and runs no user code. A CombinatorFinish
-    /// job keeps the result promise's settlement in FIFO order.
+    /// Record intrinsic Promise.all fulfillments eagerly while retaining
+    /// the observable result settlement in the correct FIFO position.
     #[inline]
     fn eager_combinator_enabled() = "ZIPP_NO_EAGER_COMB"
 }
@@ -1665,12 +1664,7 @@ impl<'p> Vm<'p> {
                 debug_assert!(matches!(self.heap.get(r.dependent), HeapObj::Combinator(_)));
                 match kind {
                     ReactionKind::Fulfill => {
-                        self.microtasks.push_back(Microtask::CombinatorStep {
-                            combinator: r.dependent,
-                            index: r.on_fulfilled.as_int() as u32,
-                            kind,
-                            arg: val,
-                        });
+                        self.queue_all_fulfillment(r.dependent, r.on_fulfilled.as_int() as u32, val);
                     }
                     ReactionKind::Reject => {
                         // Admission proves `on_rejected` is the intrinsic
@@ -3135,12 +3129,39 @@ impl<'p> Vm<'p> {
         self.microtasks.push_back(Microtask::AsyncResume { activation, input });
     }
 
+    /// Adjacent intrinsic Promise.all fulfillments have only one observable
+    /// effect: the final step resolves the result array. If the previous
+    /// step is still at the queue tail, it owns a distinct outstanding
+    /// count. Recording this value now cannot finish the combinator. Leave
+    /// that queued step to perform the settle at the same FIFO position,
+    /// before any later job. An intervening callback or rejection breaks
+    /// the run, and user-visible resolve-element functions never enter here.
+    fn queue_all_fulfillment(&mut self, combinator: u32, index: u32, arg: Value) {
+        if eager_combinator_enabled()
+            && matches!(self.microtasks.back(),
+                Some(Microtask::CombinatorStep {
+                    combinator: prior, kind: ReactionKind::Fulfill, ..
+                }) if *prior == combinator)
+        {
+            debug_assert!(matches!(self.heap.get(combinator),
+                HeapObj::Combinator(c) if c.remaining >= 2));
+            self.combinator_step(combinator, index, ReactionKind::Fulfill, arg);
+        } else {
+            self.microtasks.push_back(Microtask::CombinatorStep {
+                combinator,
+                index,
+                kind: ReactionKind::Fulfill,
+                arg,
+            });
+        }
+    }
+
     /// Register the resolve-element reaction for the already-proven intrinsic
     /// `Promise.all` dense-Array lane without allocating a
     /// `HeapObj::CombinatorResolver`. The admission proof lives in
     /// `promise_combine`: constructor/resolve/prototype and iterator are
     /// pristine, and `p` is a plain native promise. Pending and already-settled
-    /// inputs both retain the ordinary path's one-job-per-element FIFO shape.
+    /// inputs both preserve FIFO order through `queue_all_fulfillment`.
     /// Returns `true` when the element's resolve-element job ran EAGERLY at
     /// subscription (already-fulfilled element, empty queue — see
     /// `eager_combinator_enabled`); the caller then owes the result promise a
@@ -3222,12 +3243,7 @@ impl<'p> Vm<'p> {
                         return true;
                     }
                 }
-                self.microtasks.push_back(Microtask::CombinatorStep {
-                    combinator,
-                    index,
-                    kind: ReactionKind::Fulfill,
-                    arg: value,
-                });
+                self.queue_all_fulfillment(combinator, index, value);
             }
             PromiseState::Rejected => {
                 if let HeapObj::Promise { handled, .. } = self.heap.get_mut(p) {
@@ -3677,6 +3693,7 @@ impl<'p> Vm<'p> {
         // `eager_combinator_enabled`): the result promise then owes its settle
         // to a queued CombinatorFinish instead of the synchronous tail call.
         let mut eager_used = false;
+        let direct_all = arr_fast && intrinsic_resolve && kind == CombKind::All && promise_all_direct_enabled();
         loop {
             self.host_result_roots.truncate(element_roots);
             // Array iteration does NOT skip holes: it performs Get(array,
@@ -3723,7 +3740,6 @@ impl<'p> Vm<'p> {
                     }
                 }
             };
-            self.host_result_roots.push(val);
             native_work = native_work.saturating_add(1);
             if let Err(Thrown(msg)) = self.preflight_native_iteration_work(native_work) {
                 let err = self.alloc_error_from_message(&msg);
@@ -3777,6 +3793,15 @@ impl<'p> Vm<'p> {
                 }
                 _ => break,
             };
+            // The dense array already roots val. Direct subscription runs no
+            // user code and cannot collect. A demotion above takes the rooted
+            // path for this and all following elements.
+            if direct_all && fast_pos.is_some() && index <= i32::MAX as u32 {
+                let p = self.to_promise(val);
+                eager_used |= self.then_combinator_all_direct(p, comb, index, cap_reject, result);
+                continue;
+            }
+            self.host_result_roots.push(val);
             // nextPromise = Call(promiseResolve, C, «val») — OBSERVABLE. An abrupt
             // here closes the (still-open) iterator, then rejects with the ORIGINAL
             // error (IteratorClose preserves the throw).
@@ -3807,20 +3832,6 @@ impl<'p> Vm<'p> {
                 }
             };
             self.host_result_roots.push(next);
-            if fast_pos.is_some()
-                && matches!(kind, CombKind::All)
-                && index <= i32::MAX as u32
-                && promise_all_direct_enabled()
-            {
-                eager_used |= self.then_combinator_all_direct(
-                    next.heap_index(),
-                    comb,
-                    index,
-                    cap_reject,
-                    result,
-                );
-                continue;
-            }
             // onFulfilled / onRejected per PerformPromise{All,AllSettled,Race,Any}: a
             // per-index "resolveElement"/"rejectElement" (CombinatorResolver) is used
             // only where the algorithm collects a per-input outcome; otherwise the
