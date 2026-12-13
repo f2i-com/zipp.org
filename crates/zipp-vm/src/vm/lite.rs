@@ -1759,9 +1759,9 @@ impl<'p> Vm<'p> {
                 self.maybe_gc();
                 top = self.frames.len() - 1;
                 let caller = self.frames[top].func;
-                // A recursive caller in the small loop shares this code.
+                // A recursive caller in either loop shares this code.
                 // Its frame and captured variables still change as usual.
-                if FULL || caller != func_id {
+                if caller != func_id {
                     func_id = caller;
                     if !self.lite_eligible(func_id) {
                         short_entry!();
@@ -2665,7 +2665,7 @@ impl<'p> Vm<'p> {
                     steps += LITE_CALL_STEPS;
                     // The main loop's frame-transition safe point.
                     self.maybe_gc();
-                    if FULL || fid != func_id {
+                    if fid != func_id {
                         if !self.lite_eligible(fid) {
                             // The callee runs in the main loop, and the caller
                             // after it until its next frame transition.
