@@ -784,9 +784,12 @@ fn ascii_replace_miss_skips_only_unobservable_template_copies() {
         const template = "x".repeat(131072);
         function replaceMiss() {
             const rx = /z/g;
-            rx.lastIndex = 1;
+            // A nonzero lastIndex takes the generic replacement path.
             if ("abc".replace(rx, template) !== "abc" || rx.lastIndex !== 0)
                 throw new Error("miss result or lastIndex");
+            rx.lastIndex = 1;
+            if ("abc".replace(rx, "x") !== "abc" || rx.lastIndex !== 0)
+                throw new Error("generic replacement did not reset lastIndex");
             let calls = 0;
             "abc".replace(rx, {toString() { calls++; return "y"; }});
             if (calls !== 1) throw new Error("miss dropped ToString");
