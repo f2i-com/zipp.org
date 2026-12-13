@@ -1172,9 +1172,12 @@ impl<'a> Emitter<'a> {
     /// not accept, which then raises) takes [`Emitter::call_positional`].
     pub fn call_with(&mut self, f: Reg, regs: &[Reg]) -> R<Reg> {
         let ctor_site = std::mem::replace(&mut self.ctor_site, false) && regs.len() < 17 && regs.len() < MAX_DIRECT;
-        if !self.fast || regs.len() > MAX_DIRECT {
+        if regs.len() > MAX_DIRECT {
             let args = self.array(regs)?;
             return self.call_positional(f, args);
+        }
+        if !self.fast {
+            return self.call_with_entry(f, regs, false);
         }
         if ctor_site && py_call_op() {
             return self.construct(f, regs);
@@ -1267,7 +1270,20 @@ impl<'a> Emitter<'a> {
         let dst = self.alloc()?;
         let entry = self.alloc()?;
         let name = self.string_index(&format!("c{}", regs.len()));
-        let at = self.emit(Instr::PyCallEntry { dst: entry, f, name, slow: 0 })?;
+        // The plugin runs on a standard-bytecode host. Probe the same c<N>
+        // positional entry there, keeping array allocation on the miss path.
+        let mut jumps = Vec::new();
+        let mut slow_edges = Vec::new();
+        if self.fast {
+            slow_edges.push(self.emit(Instr::PyCallEntry { dst: entry, f, name, slow: 0 })?);
+        } else {
+            jumps.push(self.jump_if_false(f)?);
+            let object = self.typeof_is(f, "object")?;
+            jumps.push(self.jump_if_false(object)?);
+            self.emit(Instr::GetProp { dst: entry, obj: f, name })?;
+            let callable = self.typeof_is(entry, "function")?;
+            jumps.push(self.jump_if_false(callable)?);
+        }
         // At a site that likely constructs (`ctor_site`): a class whose entry
         // is the runtime's plain construction (`R.CTOR<n>`) is constructed
         // here instead, out of line (`PyNew`, then its `__init__` called
@@ -1331,7 +1347,7 @@ impl<'a> Emitter<'a> {
             });
         }
         // No entry for the count: the positional-array path, out of line.
-        self.defer_cold(Vec::new(), vec![at], move |e| {
+        self.defer_cold(jumps, slow_edges, move |e| {
             let args = e.array(&regs)?;
             let r = e.call_positional(f, args)?;
             e.emit(Instr::Move { dst, src: r })?;

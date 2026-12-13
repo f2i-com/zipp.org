@@ -11,6 +11,24 @@ const e = new Engine();
 try {
   e.initScript(String.raw`
     function check(ok, name) { if (!ok) throw new Error(name); }
+    // Reuse one property site for several slot offsets, then change a
+    // descriptor and remove an own property to expose a prototype value.
+    function readX(obj) { return obj.x; }
+    const shapes = [{x: 1}, {a: 0, x: 2}, {b: 0, c: 0, x: 3}];
+    for (let i = 0; i < 60; i++) {
+      check(readX(shapes[i % 3]) === (i % 3) + 1, "polymorphic field");
+    }
+    let reads = 0;
+    Object.defineProperty(shapes[1], "x", { get() { return ++reads + 10; } });
+    check(readX(shapes[1]) === 11 && reads === 1, "own accessor");
+    Object.setPrototypeOf(shapes[2], {x: 9});
+    delete shapes[2].x;
+    check(readX(shapes[2]) === 9 && readX(shapes[0]) === 1, "prototype fallback");
+    function argumentsOf(a, b, c) { return [a, b, c].join(","); }
+    for (let i = 0; i < 8; i++) {
+      check(argumentsOf(1, 2, 3, 4) === "1,2,3" && argumentsOf(5) === "5,," &&
+            argumentsOf() === ",,", "reused argument window");
+    }
     check(typeof Intl === ${JSON.stringify(lite ? "undefined" : "object")}, "Intl presence");
     check(typeof Temporal === ${JSON.stringify(lite ? "undefined" : "object")}, "Temporal presence");
     check(("Intl" in globalThis) === ${!lite}, "Intl global descriptor");

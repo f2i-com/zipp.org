@@ -153,12 +153,7 @@ impl<'p> Vm<'p> {
     /// miss is strictly read-only and returns to `get_index`, which retains the
     /// full coercion, exotic-object and prototype semantics.
     ///
-    /// Only a present ordinary dense slot is authoritative on its own. An
-    /// `arr_props` entry can carry a defineProperty'd data/accessor override (or
-    /// a sparse element), while an `arguments_objs` entry can make the slot
-    /// alias a live formal register; both receiver classes therefore decline as
-    /// a whole. Holes and out-of-range indices also decline because they must
-    /// consult the actual prototype chain.
+    /// The shared element read also handles the array callback drivers.
     #[inline]
     pub(crate) fn interp_dense_int_get(&self, obj: Value, key: Value) -> Option<Value> {
         if !obj.is_heap() || !key.is_int() {
@@ -168,14 +163,30 @@ impl<'p> Vm<'p> {
         if i < 0 {
             return None;
         }
-        let idx = obj.heap_index();
+        self.array_live_element(obj.heap_index(), i as usize)
+    }
+
+    /// A guest call can truncate, reallocate or install a getter on the
+    /// receiver. Read the current mirror for each visit. A live mirror
+    /// excludes indexed overrides, mapped arguments and virtual lengths.
+    #[inline]
+    pub(crate) fn array_live_element(&self, idx: u32, i: usize) -> Option<Value> {
         #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-        if let Some(v) = self.heap.arr_mirror_get_fast(idx, i as usize) {
-            return Some(v);
+        if self.heap.arr_mirror_live(idx) {
+            return self.heap.arr_mirror_get_fast(idx, i);
         }
+        self.unmirrored_element(idx, i)
+    }
+
+    #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), inline(always))]
+    fn unmirrored_element(&self, idx: u32, i: usize) -> Option<Value> {
         let HeapObj::Array(items) = self.heap.get(idx) else {
             return None;
         };
+        let value = *items.get(i)?;
+        if value.is_hole() {
+            return None;
+        }
         // Named metadata on an array (`a.meta = 1`) lives in `arr_props` too,
         // and used to decline every read; only an ELEMENT key there — a
         // defineProperty'd index or a sparse element — can override a present
@@ -189,8 +200,7 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
-        let value = *items.get(i as usize)?;
-        (!value.is_hole()).then_some(value)
+        Some(value)
     }
 
     /// The own data slot that the flat string key `kidx` names on the plain
@@ -1019,7 +1029,7 @@ impl<'p> Vm<'p> {
             return out;
         }
         let code = &self.func(func_id as usize).code;
-        let mut targets: Vec<(usize, u64, String)> = Vec::new();
+        let mut targets: Vec<(usize, u64, &str)> = Vec::new();
         for (ip, instr) in code.iter().enumerate() {
             let Instr::HasProp {
                 key, brand: false, ..
@@ -1049,7 +1059,7 @@ impl<'p> Vm<'p> {
             if !js.is_wellformed() || kb.starts_with(b"@@") || matches!(kb.first(), Some(b'#')) {
                 continue;
             }
-            targets.push((ip, kbits, js.as_str_wf().to_owned()));
+            targets.push((ip, kbits, js.as_str_wf()));
         }
         if targets.is_empty() {
             return out;
@@ -1081,7 +1091,7 @@ impl<'p> Vm<'p> {
                 continue;
             }
             let ekey = ejs.as_str_wf();
-            if !targets.iter().any(|(_, _, s)| s == ekey) {
+            if !targets.iter().any(|&(_, _, s)| s == ekey) {
                 continue;
             }
             let way = if (e.flags & KSM_PURE_SHAPE != 0) && (e.flags & KSM_ABSENT_MASK == 0) {
@@ -1141,7 +1151,7 @@ impl<'p> Vm<'p> {
                 }
             };
             let nk = way_key(way);
-            for (ti, (_, _, s)) in targets.iter().enumerate() {
+            for (ti, &(_, _, s)) in targets.iter().enumerate() {
                 if s == ekey && per_target[ti].len() < MAX_WAYS {
                     let dup = per_target[ti].iter().any(|&w| {
                         let wk = way_key(w);
@@ -1170,6 +1180,8 @@ impl<'p> Vm<'p> {
     /// object `oidx` (and on `%Object.prototype%` when using the default
     /// prototype), so repeated missing lookups (e.g. `visitor[node.type]`)
     /// resolve to `undefined` in O(1) via `keyed_memo_get`.
+    /// Call immediately after a full chain miss in `plain_string_key_miss`
+    /// or `plain_string_key_has_detail`. Inherited `undefined` is present.
     #[inline]
     pub(crate) fn keyed_memo_put_absent(&mut self, oidx: u32, kidx: u32) {
         if !self.deferred_ns_state.is_empty()
@@ -1191,49 +1203,29 @@ impl<'p> Vm<'p> {
             }
             _ => return,
         };
-        let (need_freeze, absent_flag, guard_word) = {
-            let (key_str, need_freeze): (&str, bool) = match self.heap.get(kidx) {
-                HeapObj::Str(js) => {
-                    let kb = js.as_bytes();
-                    if kb.starts_with(b"@@")
-                        || kb == b"__proto__"
-                        || !kb
-                            .first()
-                            .is_some_and(|b| !(b.is_ascii_digit() || *b == b'-' || *b == b'#'))
-                    {
-                        return;
-                    }
-                    let Ok(s) = std::str::from_utf8(kb) else {
-                        return;
-                    };
-                    (s, !(self.heap.is_atom(kidx) || js.frozen()))
+        let need_freeze = match self.heap.get(kidx) {
+            HeapObj::Str(js) => {
+                let kb = js.as_bytes();
+                if !js.is_wellformed()
+                    || kb.starts_with(b"@@")
+                    || kb == b"__proto__"
+                    || !kb
+                        .first()
+                        .is_some_and(|b| !(b.is_ascii_digit() || *b == b'-' || *b == b'#'))
+                {
+                    return;
                 }
-                HeapObj::Symbol { prop_key, .. } => {
-                    if prop_key == "@@iterator" {
-                        return;
-                    }
-                    (prop_key.as_str(), false)
-                }
-                _ => return,
-            };
-            let (absent_flag, guard_word) = match self.proto_of.get_copied(oidx) {
-                Some(p) if !p.is_heap() => (KSM_ABSENT_NULL_PROTO, 0u32),
-                Some(_) => return,
-                None => {
-                    if self.obj_proto == 0 || self.proto_of.has(self.obj_proto) {
-                        return;
-                    }
-                    let absent_on_proto = match self.heap.get(self.obj_proto) {
-                        HeapObj::Object(pm) => self.own_pos(pm, key_str).is_none(),
-                        _ => false,
-                    };
-                    if !absent_on_proto {
-                        return;
-                    }
-                    (KSM_ABSENT_DEFAULT_PROTO, self.heap.version_of(self.obj_proto))
-                }
-            };
-            (need_freeze, absent_flag, guard_word)
+                !(self.heap.is_atom(kidx) || js.frozen())
+            }
+            HeapObj::Symbol { prop_key, .. } if prop_key != "@@iterator" => false,
+            _ => return,
+        };
+        let (absent_flag, guard_word) = match self.proto_of.get_copied(oidx) {
+            Some(p) if !p.is_heap() => (KSM_ABSENT_NULL_PROTO, 0u32),
+            None if self.obj_proto != 0 && !self.proto_of.has(self.obj_proto) => {
+                (KSM_ABSENT_DEFAULT_PROTO, self.heap.version_of(self.obj_proto))
+            }
+            _ => return,
         };
         if need_freeze {
             self.heap.freeze_shared_str(kidx);
@@ -1354,8 +1346,9 @@ impl<'p> Vm<'p> {
     }
 
     /// `o[k]` where the flat string `key` is not among the plain object
-    /// `idx`'s own keys (`map` is its map): what the prototype chain answers,
-    /// when that is a data property or nothing. `None` leaves it to the
+    /// `idx`'s own keys (`map` is its map). Returns `(value, absent)` to
+    /// distinguish a full chain miss from inherited `undefined` without a
+    /// second prototype lookup when filling the memo. `None` leaves it to the
     /// general path, which builds the key as a `String` and runs `get_prop`.
     ///
     /// The walk is `jit_get_prop_miss`'s for a named key, link for link and
@@ -1365,7 +1358,9 @@ impl<'p> Vm<'p> {
     /// can spell is declined before it: `__proto__`, a `#` name, the empty
     /// string, and anything that begins like an index (a digit or `-`).
     /// Compiled code takes the same answer (`jit_get_index`).
-    pub(crate) fn plain_string_key_miss(&self, idx: u32, map: &ObjMap, key: &str) -> Option<Value> {
+    pub(crate) fn plain_string_key_miss(
+        &self, idx: u32, map: &ObjMap, key: &str,
+    ) -> Option<(Value, bool)> {
         if key == "__proto__"
             || !key
                 .as_bytes()
@@ -1381,7 +1376,7 @@ impl<'p> Vm<'p> {
             if self.realm_global_objs.is_empty() {
                 let mut hops = [(0u32, 0u32); 5];
                 if self.class_chain_proof(idx, cls, key, &mut hops, true).is_some() {
-                    return Some(Value::UNDEFINED);
+                    return Some((Value::UNDEFINED, true));
                 }
             }
             return None;
@@ -1391,10 +1386,10 @@ impl<'p> Vm<'p> {
             let next = match self.proto_of.get_copied(cur) {
                 Some(p) if p.is_heap() => p.heap_index(),
                 // Explicit null prototype: a true chain miss.
-                Some(_) => return Some(Value::UNDEFINED),
+                Some(_) => return Some((Value::UNDEFINED, true)),
                 None => {
                     if self.obj_proto == 0 || cur == self.obj_proto {
-                        return Some(Value::UNDEFINED);
+                        return Some((Value::UNDEFINED, true));
                     }
                     self.obj_proto
                 }
@@ -1404,12 +1399,12 @@ impl<'p> Vm<'p> {
             }
             match self.heap.get(next) {
                 HeapObj::Object(m2) if !m2.is_ctor && m2.class.is_none() => {
-                    if let Some(i) = m2.pos(key) {
+                    if let Some(i) = self.own_pos(m2, key) {
                         if m2.attr_at(i).accessor {
                             return None; // the getter is user code
                         }
                         let v = m2.val_at(i);
-                        return (!v.is_uninitialized()).then_some(v);
+                        return (!v.is_uninitialized()).then_some((v, false));
                     }
                 }
                 _ => return None, // exotic link
@@ -1705,8 +1700,8 @@ impl<'p> Vm<'p> {
                         let key_str: Option<&str> = match self.heap.get(kidx) {
                             HeapObj::Str(js) => {
                                 let b = js.as_bytes();
-                                if !b.starts_with(b"@@") {
-                                    std::str::from_utf8(b).ok()
+                                if js.is_wellformed() && !b.starts_with(b"@@") {
+                                    Some(js.as_str_wf())
                                 } else {
                                     None
                                 }
@@ -1722,10 +1717,10 @@ impl<'p> Vm<'p> {
                                         own_hit = Some((i, v));
                                     }
                                 }
-                            } else if let Some(v) = self.plain_string_key_miss(oidx, m, k) {
+                            } else if let Some((v, absent)) = self.plain_string_key_miss(oidx, m, k) {
                                 // `counts[w] || 0` for a word not seen yet: the
                                 // general path built `w` as a `String` first.
-                                if v.is_undefined() {
+                                if absent {
                                     self.keyed_memo_put_absent(oidx, kidx);
                                 }
                                 return Ok(v);

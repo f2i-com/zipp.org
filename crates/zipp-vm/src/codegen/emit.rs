@@ -693,11 +693,9 @@ pub(crate) fn emit_acc_lane(
         ; mov r9, QWORD packed2 as i64
         ; mov rax, QWORD helper as i64
         ; call rax
-        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_DEOPT
         ; je => bail
-        ; mov r10, QWORD CALL_THREW as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_THREW
         ; je => bail
     );
     if let Some(dst) = get_dst {

@@ -27,6 +27,27 @@ fn ascii_matches(re: &Regex, text: &str, start: usize) -> Vec<Snapshot> {
         .collect()
 }
 
+#[test]
+fn lookbehind_at_eof_can_match_or_end_the_search() {
+    let text = "aaaa";
+    for (pattern, expected) in [
+        (r"(?<=a)b", vec![]),
+        (r"(?<=aa)b", vec![]),
+        (r"(?<=aa)$", vec![text.len()..text.len()]),
+        (r"(?<=aa)a", vec![2..3, 3..4]),
+    ] {
+        let re = byteopt(pattern, "");
+        for start in 0..=text.len() {
+            let want: Vec<_> = expected.iter().filter(|r| r.start >= start).cloned().collect();
+            let got: Vec<_> = re.find_from_ascii(text, start).map(|m| m.range).collect();
+            assert_eq!(got, want, "{pattern} at {start}");
+            let mut drained = Vec::new();
+            assert!(re.scan_ascii(text, start, 16, &mut |range, _| drained.push(range)));
+            assert_eq!(drained, want, "drain {pattern} at {start}");
+        }
+    }
+}
+
 fn incumbent_matches(re: &Regex, text: &str, start: usize) -> Vec<Snapshot> {
     re.find_from(text, start).map(Snapshot::from).collect()
 }

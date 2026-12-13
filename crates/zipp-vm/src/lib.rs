@@ -1211,17 +1211,28 @@ pub fn run_with_harness(
     }
 }
 
-/// Run `src` as an ES MODULE entry: the top level is an async context (top-level
-/// `await`), declarations are module-scoped, and the event loop drains to
-/// completion. `base_dir` resolves relative imports. Like [`run_with_base`] but
-/// for `flags:[module]` test262 tests and `.mjs` entry points.
 /// Run the module FILE at `path` through the module loader: dependencies link
 /// before evaluation, and top-level await (in the entry or a dependency)
 /// suspends and finishes through the event loop.
-#[cfg(not(feature = "wasm-no-fs-loader"))]
 pub fn run_module_file(
     path: &std::path::Path,
     harness_path: Option<&str>,
+) -> Result<Outcome, String> {
+    run_module_entry_file(path, harness_path, false)
+}
+
+/// Like [`run_module_file`] for a command that exits immediately afterwards.
+/// As with [`run_file_then_exit`], the OS can reclaim the heap in one step.
+/// Hosts that keep running must use [`run_module_file`].
+pub fn run_module_file_then_exit(path: &std::path::Path) -> Result<Outcome, String> {
+    run_module_entry_file(path, None, true)
+}
+
+#[cfg(not(feature = "wasm-no-fs-loader"))]
+fn run_module_entry_file(
+    path: &std::path::Path,
+    harness_path: Option<&str>,
+    leave_heap: bool,
 ) -> Result<Outcome, String> {
     let src = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
     let base_dir = path.parent().map(|p| p.to_path_buf());
@@ -1270,26 +1281,27 @@ pub fn run_module_file(
     }
     #[cfg(feature = "census")]
     vm.record_census();
-    match entry_result {
-        Ok(_) => Ok(Outcome {
-            output: vm.output,
-            errput: vm.errput,
-            error: None,
-        }),
-        Err(thrown) => Ok(Outcome {
-            output: std::mem::take(&mut vm.output),
-            errput: std::mem::take(&mut vm.errput),
-            error: Some(thrown.0),
-        }),
+    let outcome = Outcome {
+        output: std::mem::take(&mut vm.output),
+        errput: std::mem::take(&mut vm.errput),
+        error: entry_result.err().map(|thrown| thrown.0),
+    };
+    // Keep normal destruction for plugin state callbacks and heap diagnostics.
+    #[cfg(feature = "plugin-host")]
+    let leave_heap = leave_heap && vm.plugin_states.is_empty();
+    if leave_heap && crate::env_var_os("ZIPP_GCSTATS").is_none() {
+        std::mem::forget(vm);
     }
+    Ok(outcome)
 }
 
 /// The artifact-only WebAssembly profile cannot grant filesystem module-loader
 /// authority. Fail before reading either the entry or harness path.
 #[cfg(feature = "wasm-no-fs-loader")]
-pub fn run_module_file(
+fn run_module_entry_file(
     _path: &std::path::Path,
     _harness_path: Option<&str>,
+    _leave_heap: bool,
 ) -> Result<Outcome, String> {
     Err("filesystem module loader is disabled in this build".into())
 }

@@ -17,6 +17,86 @@ fn run_ok(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn numeric_reactions_keep_fifo_order_and_observable_calls() {
+    let log = run_ok(r#"
+        const events = ["sync"];
+        const log = x => events.push(String(x));
+        Promise.resolve(7).then(x => x + 17).then(log);
+        Promise.resolve().then(() => log("tick"));
+        Promise.reject(10).catch(x => x - 4).then(log);
+        Promise.resolve(-0).then(x => x * 2).then(x => log(Object.is(x, -0)));
+        Promise.resolve(18).then(x => x % 7 === 4).then(log);
+        Promise.resolve(5).then((x, y) => x + y).then(log);
+        Promise.resolve("5").then(x => x + 1).then(log);
+        Promise.resolve({ valueOf() { throw "coercion"; } }).then(x => x + 1).catch(log);
+        const proxied = new Proxy(x => x + 1, {
+          apply(target, self, args) { return self === undefined ? args[0] * 3 : -1; }
+        });
+        Promise.resolve(9).then(proxied).then(log);
+        Promise.resolve().then(() => {}).then(() => console.log(events.join("|")));
+        events.push("queued");
+    "#);
+    assert_eq!(log, ["sync|queued|tick|24|6|true|true|NaN|51|coercion|27"]);
+}
+
+#[test]
+fn numeric_reactions_publish_all_subscribers_in_job_order() {
+    let lines = run_ok(r#"
+        const events = [];
+        const result = Promise.resolve(3).then(x => x * 4);
+        result.then(x => x + 1).then(v => events.push("a" + v));
+        result.then(v => events.push("b" + v));
+        Promise.resolve().then(() => events.push("tick"));
+        Promise.reject(6).catch(x => x + 2).then(v => events.push("c" + v));
+        Promise.resolve().then(() => {}).then(() => {}).then(() => {
+            console.log(events.join(","));
+        });
+    "#);
+    assert_eq!(lines, ["tick,b12,c8,a13"]);
+}
+
+#[test]
+fn capabilities_preserve_custom_settlers_and_first_resolution() {
+    let log = run_ok(r#"
+        const events = [];
+        function Cap(executor) {
+          executor(x => events.push("ok" + x), x => events.push("err" + x));
+        }
+        const c = Promise.withResolvers();
+        c.resolve({ then(resolve, reject) { resolve(4); reject(2); throw 7; } });
+        c.reject(5);
+        c.promise.then(v => console.log(v));
+        Promise.reject.call(Cap, 6);
+        Promise.try.call(Cap, (a, b) => { throw a + b; }, 1, 2);
+        Promise.try.call(Cap, (a, b) => a + b, 3, 5);
+        console.log(events.join("|"));
+    "#);
+    assert_eq!(log, ["err6|err3|ok8", "4"]);
+}
+
+#[cfg(feature = "meter-only")]
+#[test]
+fn unary_reaction_has_the_same_meter_boundaries_as_coerced_input() {
+    // Both scripts execute the same operations. Only the number input
+    // qualifies for frame-free evaluation. The Boolean takes the JS frame.
+    let run = |input: &str, budget| {
+        let program = format!(
+            "Promise.resolve({input}).then(x => x + 17).then(v => console.log(v));"
+        );
+        let mut state = zipp_vm::embed::compile_script(&program).expect("compiles");
+        state.set_limits(budget, None);
+        let completed = state.run_init().is_ok();
+        (completed, state.steps_used(), state.take_output())
+    };
+    let (completed, steps, output) = run("true", u64::MAX);
+    assert!(completed);
+    assert_eq!(output, ["18"]);
+    for budget in 0..=steps + 1 {
+        assert_eq!(run("1", budget), run("true", budget), "budget {budget}");
+    }
+}
+
+#[test]
 fn promise_resolve_direct_child() {
     if std::env::var_os("ZIPP_PROMISE_RESOLVE_DIRECT_CHILD").is_none() {
         return;
@@ -74,6 +154,67 @@ fn promise_resolve_direct_child() {
         "#,
     );
     assert_eq!(promise_adoption, ["identity:true:1|fresh:true:2|adopted:3"]);
+
+    // An intrinsic adoption still takes both FIFO turns, whether the
+    // source is already fulfilled or waits for a later rejection.
+    let ticks = run_ok(
+        r#"
+        "use strict";
+        const log = [];
+        const ready = Promise.resolve(7);
+        let release;
+        const delayed = new Promise(resolve => { release = resolve; });
+        const adopted = new Promise(resolve => resolve(ready));
+        adopted.then(v => log.push("value" + v));
+        new Promise(resolve => resolve(delayed)).catch(e => log.push("error" + e));
+        Promise.resolve().then(() => {
+          log.push("one");
+          release(Promise.reject(8));
+        }).then(() => log.push("two")).then(() => log.push("three"))
+          .then(() => log.push("four")).then(() => console.log(log.join("/")));
+        "#,
+    );
+    assert_eq!(ticks, ["one/two/value7/three/four/error8"]);
+
+    // The job calls the captured then and checks species at call time.
+    // Both operations differ from reading the current method at job time.
+    let overrides = run_ok(
+        r#"
+        "use strict";
+        const p = Promise.resolve(1);
+        const q = Promise.resolve(2);
+        q.then = function(resolve) { console.log("custom"); resolve(3); };
+        new Promise(resolve => resolve(p)).then(
+          v => console.log("unexpected", v), e => console.log("error", e));
+        new Promise(resolve => resolve(q)).then(v => console.log("captured", v));
+        delete q.then;
+        Object.defineProperty(p, "constructor", {
+          configurable: true,
+          get() { console.log("lookup"); throw "poisoned"; }
+        });
+        console.log("sync");
+        "#,
+    );
+    assert_eq!(overrides, ["sync", "lookup", "custom", "error poisoned", "captured 3"]);
+
+    // A fulfilled value can gain a then getter before it is forwarded.
+    let forwarding = run_ok(
+        r#"
+        "use strict";
+        const obj = {tag:1};
+        const inner = Promise.resolve(obj);
+        const outer = new Promise(resolve => resolve(inner));
+        outer.then(v => console.log("adopted", v));
+        Object.defineProperty(obj, "then", {
+          get() {
+            console.log("then getter");
+            return function (resolve, reject) {resolve("first"); reject("second");};
+          }
+        });
+        Promise.resolve().then(() => console.log("tick"));
+        "#,
+    );
+    assert_eq!(forwarding, ["tick", "then getter", "adopted first"]);
 
     let thenable_adoption = run_ok(
         r#"

@@ -5,6 +5,8 @@ use crate::api::MatchLimitError;
 use crate::api::{Match, MatchUsage};
 use crate::insn::CompiledRegex;
 use crate::position::PositionType;
+#[cfg(all(feature = "bounded-backtracking", not(feature = "std")))]
+use alloc::vec::Vec;
 
 /// A trait for finding the next match in a regex.
 /// This is broken out from Executor to avoid needing to thread lifetimes

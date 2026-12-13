@@ -208,9 +208,7 @@ pub(crate) fn compile_main_program_lazy<'a>(
 /// The program compiler `c` has compiled, its tables moved out of it.
 fn finish_program(c: &mut Compiler) -> Program {
     for (i, f) in c.functions.iter_mut().enumerate() {
-        rewrite_string_accumulators(f, i == 0);
-        rewrite_local_accumulators(f);
-        rewrite_append_indexes(f);
+        rewrite_accumulators(f, i == 0);
     }
     let module_decl_globals = c.collect_module_decl_globals();
     Program {
@@ -329,86 +327,61 @@ pub fn compile_eval(
         for s in &prog.body {
             collect_hoisted_vars(s, &mut vars);
         }
-        let mut lexical: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        let add_lexical =
-            |n: String, lexical: &mut rustc_hash::FxHashSet<String>| -> Result<(), String> {
-                if !lexical.insert(n.clone()) || vars.contains(&n) {
-                    return Err(format!("duplicate declaration of '{n}' in module code"));
-                }
-                Ok(())
-            };
-        // `export <decl>` keeps the declaration it wraps, so the exported form
-        // goes through the same three cases as a bare one.
-        let check_decl = |d: &ast::Stmt,
-                          lexical: &mut rustc_hash::FxHashSet<String>|
-         -> Result<(), String> {
-            match d {
-                ast::Stmt::VarDecl(vd) if vd.kind.is_lexical() => {
-                    let mut names = rustc_hash::FxHashSet::default();
-                    for decl in &vd.decls {
-                        capture::collect_pattern_names(&decl.id, &mut names);
-                    }
-                    // Sorted, so a repeated name is reported the same way every run.
-                    for n in super::helpers::sorted_name_vec(&names) {
-                        add_lexical(n, lexical)?;
-                    }
-                }
-                ast::Stmt::FnDecl(f) => {
-                    if let Some(id) = &f.name {
-                        add_lexical(id.to_string(), lexical)?;
-                    }
-                }
-                ast::Stmt::ClassDecl(cd) => {
-                    if let Some(id) = &cd.name {
-                        add_lexical(id.to_string(), lexical)?;
-                    }
-                }
-                _ => {}
+        let mut lexical = rustc_hash::FxHashSet::default();
+        let mut add = |name: &str| -> R<()> {
+            if vars.contains(name) || !lexical.insert(name.to_string()) {
+                return Err(format!("duplicate declaration of '{name}' in module code"));
             }
             Ok(())
         };
-        for s in &prog.body {
-            match s {
-                ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
-                    let mut names = rustc_hash::FxHashSet::default();
-                    for decl in &d.decls {
-                        capture::collect_pattern_names(&decl.id, &mut names);
+        for stmt in &prog.body {
+            // An exported declaration binds the same names as a bare one.
+            let decl = match stmt {
+                ast::Stmt::Export(e) => match &**e {
+                    ast::ExportDecl::Decl(d) => &**d,
+                    ast::ExportDecl::Default(k) => {
+                        let name = match k {
+                            ast::ExportDefault::Function(f) => &f.name,
+                            ast::ExportDefault::Class(c) => &c.name,
+                            ast::ExportDefault::Expr(_) => continue,
+                        };
+                        if let Some(id) = name {
+                            add(id)?;
+                        }
+                        continue;
                     }
-                    // Sorted, as in `check_decl` above.
-                    for n in super::helpers::sorted_name_vec(&names) {
-                        add_lexical(n, &mut lexical)?;
+                    _ => continue,
+                },
+                _ => stmt,
+            };
+            match decl {
+                ast::Stmt::VarDecl(vd) if vd.kind.is_lexical() => {
+                    // A simple binding needs neither a temporary set nor a sort.
+                    if let [d] = vd.decls.as_slice() {
+                        if let ast::Pattern::Ident(id) = &d.id {
+                            add(id)?;
+                            continue;
+                        }
+                    }
+                    let mut names = rustc_hash::FxHashSet::default();
+                    for d in &vd.decls {
+                        capture::collect_pattern_names(&d.id, &mut names);
+                    }
+                    // Keep the first duplicate diagnostic deterministic.
+                    for name in super::helpers::sorted_name_vec(&names) {
+                        add(&name)?;
                     }
                 }
                 ast::Stmt::FnDecl(f) => {
                     if let Some(id) = &f.name {
-                        add_lexical(id.to_string(), &mut lexical)?;
+                        add(id)?;
                     }
                 }
-                ast::Stmt::ClassDecl(cd) => {
-                    if let Some(id) = &cd.name {
-                        add_lexical(id.to_string(), &mut lexical)?;
+                ast::Stmt::ClassDecl(c) => {
+                    if let Some(id) = &c.name {
+                        add(id)?;
                     }
                 }
-                // The named-with-declaration and default forms are one statement
-                // variant now; `export {…}` / `export * from …` declare nothing
-                // locally, so they still fall through.
-                ast::Stmt::Export(e) => match &**e {
-                    ast::ExportDecl::Decl(d) => check_decl(&**d, &mut lexical)?,
-                    ast::ExportDecl::Default(k) => match k {
-                        ast::ExportDefault::Function(f) => {
-                            if let Some(id) = &f.name {
-                                add_lexical(id.to_string(), &mut lexical)?;
-                            }
-                        }
-                        ast::ExportDefault::Class(cd) => {
-                            if let Some(id) = &cd.name {
-                                add_lexical(id.to_string(), &mut lexical)?;
-                            }
-                        }
-                        ast::ExportDefault::Expr(_) => {}
-                    },
-                    _ => {}
-                },
                 _ => {}
             }
         }
@@ -546,9 +519,7 @@ pub fn compile_eval(
     c.eval_visible_privates = visible_privates;
     c.compile(prog)?;
     for (i, f) in c.functions.iter_mut().enumerate() {
-        rewrite_string_accumulators(f, i == 0);
-        rewrite_local_accumulators(f);
-        rewrite_append_indexes(f);
+        rewrite_accumulators(f, i == 0);
     }
     let module_decl_globals = c.collect_module_decl_globals();
     Ok(Program {

@@ -528,7 +528,7 @@ impl<'p> Vm<'p> {
             async_inline_budget: 0,
             cap_capture: None,
             microtasks: std::collections::VecDeque::new(),
-            current_microtask: None,
+            active_microtasks: Vec::new(),
             microtasks_old: 0,
             promise_resolution_roots: Vec::new(),
             unhandled_rejections: Vec::new(),
@@ -877,7 +877,6 @@ impl<'p> Vm<'p> {
             shared_buffers: Default::default(),
             immutable_buffers: Default::default(),
             pinned_buffers: Default::default(),
-            error_data: crate::slot_table::SlotSet::default(),
             error_stacks: Default::default(),
             script_name: None,
             jit_new_site: (super::super::error_stack::NO_JIT_SITE, 0),
@@ -1354,6 +1353,7 @@ impl<'p> Vm<'p> {
             .saturating_add(
                 self.microtasks
                     .capacity()
+                    .saturating_add(self.active_microtasks.capacity())
                     .saturating_mul(std::mem::size_of::<Microtask>()),
             )
             .saturating_add(Self::hash_set_resident_bytes(&self.weak_containers))
@@ -1568,11 +1568,14 @@ impl<'p> Vm<'p> {
         }
         n = n
             .saturating_add(self.proto_of.resident_bytes())
-            .saturating_add(self.error_data.resident_bytes())
+            .saturating_add(self.error_stacks.resident_bytes())
             .saturating_add(self.array_length_nonwritable.resident_bytes())
             .saturating_add(self.regexp_result_props.resident_bytes())
             .saturating_add(self.array_js_len.resident_bytes())
             .saturating_add(self.arguments_objs.resident_bytes());
+        // The table accounts for inline frames. Longer stacks and cached
+        // text own their payloads outside the table.
+        n = self.error_stacks.values().fold(n, |n, stack| n.saturating_add(stack.payload_bytes()));
         // WebAssembly memories and tables, outside every heap object: what
         // their runtime's limiter granted.
         #[cfg(feature = "webassembly")]
@@ -1601,7 +1604,12 @@ impl<'p> Vm<'p> {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u32>()),
             )
-            .saturating_add(self.gc_ephemerons.resident_bytes());
+            .saturating_add(self.gc_ephemerons.resident_bytes())
+            .saturating_add(
+                self.weak_young_entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, usize)>()),
+            );
         n = self.eval_global_map.keys().fold(
             n.saturating_add(Self::hash_map_resident_bytes(&self.eval_global_map)),
             |n, key| n.saturating_add(key.capacity()),

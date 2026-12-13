@@ -31,13 +31,11 @@ impl<'p> Vm<'p> {
         if self.define_field_append(target, key, value) {
             return Ok(());
         }
-        let mut m = ObjMap::new();
-        m.set("value", value);
-        m.set("writable", Value::TRUE);
-        m.set("enumerable", Value::TRUE);
-        m.set("configurable", Value::TRUE);
-        let desc = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m))));
-        self.object_define_property(target, key, desc)
+        self.define_property_record(
+            target,
+            key,
+            &(Some(value), None, None, Some(true), Some(true), Some(true)),
+        )
     }
 
     /// CreateDataPropertyOrThrow where it is an append: an ordinary
@@ -154,7 +152,44 @@ impl<'p> Vm<'p> {
         key: &str,
         desc: Value,
     ) -> Result<(), Thrown> {
-        self.object_define_property_inner(obj, key, desc)?;
+        if !obj.is_heap() {
+            return Err(Thrown::from_static(
+                "TypeError: Object.defineProperty called on non-object",
+            ));
+        }
+        let obj_idx = obj.heap_index();
+        if matches!(key, "name" | "length")
+            && crate::vm::define_fn_name_fast_enabled()
+            && matches!(self.heap.get(obj_idx), HeapObj::Func(_) | HeapObj::Closure { .. })
+            && !self.heap.has_side_props(obj_idx)
+            && (self.arr_props.is_empty() || !self.arr_props.has_bloom(obj_idx))
+            && self.try_define_fresh_fn_intrinsic(obj_idx, key, desc)
+        {
+            return Ok(());
+        }
+        let fields = self.read_descriptor(desc)?;
+        self.define_property_record(obj, key, &fields)
+    }
+
+    /// Apply a validated descriptor. Guest code can run while looking up a
+    /// Proxy trap or coercing an array length. Keep the original fields alive,
+    /// even if they came from getters or the trap mutates its descriptor.
+    pub(crate) fn define_property_record(
+        &mut self,
+        obj: Value,
+        key: &str,
+        fields: &PropertyDescriptor,
+    ) -> Result<(), Thrown> {
+        let (value, get, set, ..) = *fields;
+        self.with_host_roots(
+            &[
+                obj,
+                value.unwrap_or(Value::UNDEFINED),
+                get.unwrap_or(Value::UNDEFINED),
+                set.unwrap_or(Value::UNDEFINED),
+            ],
+            |vm| vm.object_define_property_inner(obj, key, fields),
+        )?;
         if self.global_this != 0 && obj.is_heap() && obj.heap_index() == self.global_this {
             self.sync_global_slot_from_property(key);
         }
@@ -198,7 +233,7 @@ impl<'p> Vm<'p> {
         &mut self,
         obj: Value,
         key: &str,
-        desc: Value,
+        fields: &PropertyDescriptor,
     ) -> Result<(), Thrown> {
         self.defer_check(obj, key)?;
         if !obj.is_heap() {
@@ -207,15 +242,6 @@ impl<'p> Vm<'p> {
             ));
         }
         let obj_idx = obj.heap_index();
-        if matches!(key, "name" | "length")
-            && crate::vm::define_fn_name_fast_enabled()
-            && matches!(self.heap.get(obj_idx), HeapObj::Func(_) | HeapObj::Closure { .. })
-            && !self.heap.has_side_props(obj_idx)
-            && (self.arr_props.is_empty() || !self.arr_props.has_bloom(obj_idx))
-            && self.try_define_fresh_fn_intrinsic(obj_idx, key, desc)
-        {
-            return Ok(());
-        }
         self.note_array_proto_index(obj_idx, key);
         // …and the sibling protector: a real own descriptor on the GLOBAL object
         // shadowing a slot-backed binding turns every store to that slot into an
@@ -251,7 +277,7 @@ impl<'p> Vm<'p> {
         // Reflect.defineProperty maps the throw to false).
         if self.module_namespaces.contains_key(&obj.heap_index()) {
             let nsidx = obj.heap_index();
-            let (value, get, set, wr, en, cf) = self.read_descriptor(desc)?;
+            let (value, get, set, wr, en, cf) = *fields;
             let reject = |k: &str| -> Result<(), Thrown> {
                 Err(Thrown::join3("TypeError: Cannot redefine property: '", &*k, "' of a module namespace"))
             };
@@ -311,9 +337,9 @@ impl<'p> Vm<'p> {
             }
             return match self.proxy_trap(handler, "defineProperty")? {
                 None => self
-                    .with_native_recursion_guard(|vm| vm.object_define_property(target, key, desc)),
+                    .with_native_recursion_guard(|vm| vm.define_property_record(target, key, fields)),
                 Some(trap) => {
-                    let (value, get, set, wr, en, cf) = self.read_descriptor(desc)?;
+                    let (value, get, set, wr, en, cf) = *fields;
                     let mut m = ObjMap::new();
                     if let Some(v) = value {
                         m.set("value", v);
@@ -339,12 +365,7 @@ impl<'p> Vm<'p> {
                     if !self.truthy(r) {
                         return Err(Thrown::join3("TypeError: proxy 'defineProperty' trap returned falsish for property '", &*key, "'"));
                     }
-                    // The descriptor object references the trap-visible value and
-                    // accessors; after the trap returns it is reachable from nothing
-                    // the collector traces, while the target's own traps run below.
-                    self.with_host_roots(&[desc_obj], |vm| {
-                        vm.proxy_define_property_invariants(target, key, (value, get, set, wr, en, cf))
-                    })
+                    self.proxy_define_property_invariants(target, key, *fields)
                 }
             };
         }
@@ -358,174 +379,169 @@ impl<'p> Vm<'p> {
         // dense slot for reads/writes/descriptors (the dense slot is kept as a
         // placeholder so `length` still counts the index).
         if let HeapObj::Array(_) = self.heap.get(idx) {
-            // Only a CANONICAL decimal (`"0"`, `"10"`) is an array index; `"00"` /
-            // `" 1"` are ordinary named properties → generic path.
-            if let Ok(i) = key.parse::<usize>() {
-                // A canonical ARRAY index is 0..2^32-2; `"4294967295"` (2^32-1) and
-                // beyond are ORDINARY named properties → fall through to the generic
-                // arr_props path (not a dense slot, no dense-limit error).
-                if i.to_string() == key && i < 0xFFFF_FFFF {
-                    let (value, get, set, d_wr, d_en, d_cf) = self.read_descriptor(desc)?;
-                    let key_i = i.to_string();
-                    // Current descriptor of index i: a special arr_props entry wins;
-                    // else the dense slot (a default data property) if in range.
-                    let (dense_len, dense_val) = match self.heap.get(idx) {
-                        HeapObj::Array(items) => (items.len(), items.get(i).copied()),
-                        _ => (0, None),
-                    };
-                    // Array [[DefineOwnProperty]] for an array index P=n: if n >= the
-                    // current JS length and `length` is non-writable (defineProperty /
-                    // freeze), the define fails — it would grow `length` (ArraySetLength
-                    // forbidden). A sparse array's length is the VIRTUAL one (an index
-                    // below it doesn't grow anything). A TypeError from
-                    // DefinePropertyOrThrow; the array is left unchanged.
-                    if i >= self.js_array_len(idx) && self.array_length_nonwritable.contains(&idx) {
-                        return Err(Thrown(format!(
-                            "TypeError: Cannot define property {i}: array length is not writable"
-                        )));
-                    }
-                    // A dense slot's attributes are implicit: the default data
-                    // property, narrowed by Object.seal/freeze — which record only
-                    // the arr_props integrity flags, never a per-index entry. The
-                    // current descriptor must match what getOwnPropertyDescriptor
-                    // reports, or a frozen array accepts a redefinition.
-                    let (frozen, sealed) = self
-                        .arr_props
-                        .get(&idx)
-                        .map_or((false, false), |m| (m.frozen, m.sealed));
-                    let plain = PropAttr {
-                        writable: !frozen,
-                        enumerable: true,
-                        configurable: !(frozen || sealed),
-                        accessor: false,
-                        setter: Value::UNDEFINED,
-                    };
-                    // A HOLE is an absent index, not a default data property: the
-                    // define is a NEW property (rejected on a non-extensible array,
-                    // and its unspecified attributes default to false).
-                    let existing = self
-                        .array_index_override(idx, i)
-                        .or_else(|| dense_val.filter(|v| !v.is_hole()).map(|v| (plain, v)));
-                    // ArgumentsObject [[DefineOwnProperty]] on a LIVE-mapped
-                    // index: the formal's register is the property's CURRENT
-                    // value (validation against a non-configurable existing
-                    // must compare against it), and a data redefine to
-                    // writable:false with NO [[Value]] freezes AT that live
-                    // value (newArgDesc.[[Value]] = map.Get(P)).
-                    let mapped_v = self.args_mapped_get(idx, i);
-                    let existing = match (existing, mapped_v) {
-                        (Some((a, _)), Some(mv)) => Some((a, mv)),
-                        (e, _) => e,
-                    };
-                    let desc_value = value;
-                    let value = if mapped_v.is_some()
-                        && get.is_none()
-                        && set.is_none()
-                        && value.is_none()
-                        && d_wr == Some(false)
-                    {
-                        mapped_v
-                    } else {
-                        value
-                    };
-                    let extensible = self.arr_props.get(&idx).map_or(true, |m| m.extensible);
-                    let (attr, stored) = self.merge_property_descriptor(
-                        &key_i, existing, extensible, value, get, set, d_wr, d_en, d_cf,
-                    )?;
-                    if mapped_v.is_some() {
-                        if get.is_some() || set.is_some() {
-                            // An accessor redefine severs the alias (no flush —
-                            // the accessor replaces the data value entirely).
-                            self.args_unmap(idx, i, false);
-                        } else {
-                            // map.Set BEFORE a writable:false sever, so the
-                            // formal observes the final defined value.
-                            if let Some(v) = desc_value {
-                                self.args_mapped_set(idx, i, v);
-                            }
-                            if d_wr == Some(false) {
-                                // `stored` (merged above) already carries the
-                                // correct frozen value into the ordinary store.
-                                self.args_unmap(idx, i, false);
-                            }
-                        }
-                    }
-                    // "Default" relative to the integrity level: a sealed or
-                    // frozen array's flags already imply the element's
-                    // non-configurable (non-writable) bits.
-                    let is_default_data = !attr.accessor
-                        && attr.writable == plain.writable
-                        && attr.enumerable
-                        && attr.configurable == plain.configurable;
-                    // An ARGUMENTS object: an index define past the dense
-                    // window is an ordinary named own property — `length`
-                    // (items.len()) must stay argc, so never grow the Vec.
-                    let args_past = i >= dense_len && self.arguments_objs.contains_key(&idx);
-                    // Past the dense prefix and either the eager-materialization
-                    // cap or the widest gap the Vec opens: a SPARSE define — the
-                    // entry lives in arr_props with NO dense placeholder (the
-                    // Vec is never resized over a long run of holes); `length`
-                    // comes from the virtual side table.
-                    let sparse_target = i >= dense_len
-                        && !args_past
-                        && self.array_new_index_sparse(idx, i, dense_len);
-                    // Nursery barrier: this array-index arm returns before the
-                    // generic define route's barrier below; both its stores
-                    // (the dense element and an arr_props override's
-                    // value/setter) hang off holder `idx` — holder-grain card
-                    // (defineProperty is rare; the sidecar is also
-                    // root-rescanned every minor).
-                    self.heap.write_barrier(idx);
-                    // The Vec grows to take index `i` (as an element or as an
-                    // override's placeholder): settle a virtual length and the
-                    // overlay it now reaches (`array_dense_grew`).
-                    let grows = i >= dense_len && !args_past && !sparse_target;
-                    if is_default_data && !args_past && !sparse_target {
-                        // Lives in the dense Vec; drop any stale special override.
-                        if let Some(m) = self.arr_props.get_mut(&idx) {
-                            m.remove(&key_i);
-                        }
-                        if let HeapObj::Array(items) = self.heap.get_mut(idx) {
-                            if i >= items.len() {
-                                // Intervening slots are HOLES (absent), per spec.
-                                items.resize(i + 1, Value::HOLE);
-                            }
-                            items[i] = stored;
-                        }
-                        if grows {
-                            self.array_dense_grew(idx, dense_len);
-                        }
-                    } else {
-                        // Special: store in arr_props and keep a dense placeholder so
-                        // `length` counts the index (NOT for arguments or a sparse
-                        // index — see above).
-                        if i >= dense_len && !args_past && !sparse_target {
-                            if let HeapObj::Array(items) = self.heap.get_mut(idx) {
-                                // Intervening slots are HOLES; the slot at `i`
-                                // itself is only a placeholder (presence comes
-                                // from the arr_props override entry).
-                                items.resize(i + 1, Value::HOLE);
-                            }
-                        }
-                        self.arr_props
-                            .entry(idx)
-                            .or_insert_with(ObjMap::new_side_table)
-                            .define(&key_i, stored, attr);
-                        if sparse_target {
-                            self.array_grow_js_len(idx, i);
-                        } else if grows {
-                            self.array_dense_grew(idx, dense_len);
-                        }
-                    }
-                    self.heap.bump_version(idx);
-                    return Ok(());
+            // Reuse the canonical key for index overrides. Leading zeroes
+            // and 2^32-1 or larger denote ordinary named properties.
+            if let Some(i) = canonical_u32_key(key) {
+                let i = i as usize;
+                let (value, get, set, d_wr, d_en, d_cf) = *fields;
+                // Current descriptor of index i: a special arr_props entry wins;
+                // else the dense slot (a default data property) if in range.
+                let (dense_len, dense_val) = match self.heap.get(idx) {
+                    HeapObj::Array(items) => (items.len(), items.get(i).copied()),
+                    _ => (0, None),
+                };
+                // Array [[DefineOwnProperty]] for an array index P=n: if n >= the
+                // current JS length and `length` is non-writable (defineProperty /
+                // freeze), the define fails — it would grow `length` (ArraySetLength
+                // forbidden). A sparse array's length is the VIRTUAL one (an index
+                // below it doesn't grow anything). A TypeError from
+                // DefinePropertyOrThrow; the array is left unchanged.
+                if i >= self.js_array_len(idx) && self.array_length_nonwritable.contains(&idx) {
+                    return Err(Thrown(format!(
+                        "TypeError: Cannot define property {i}: array length is not writable"
+                    )));
                 }
+                // A dense slot's attributes are implicit: the default data
+                // property, narrowed by Object.seal/freeze — which record only
+                // the arr_props integrity flags, never a per-index entry. The
+                // current descriptor must match what getOwnPropertyDescriptor
+                // reports, or a frozen array accepts a redefinition.
+                let (frozen, sealed) = self
+                    .arr_props
+                    .get(&idx)
+                    .map_or((false, false), |m| (m.frozen, m.sealed));
+                let plain = PropAttr {
+                    writable: !frozen,
+                    enumerable: true,
+                    configurable: !(frozen || sealed),
+                    accessor: false,
+                    setter: Value::UNDEFINED,
+                };
+                // A HOLE is an absent index, not a default data property: the
+                // define is a NEW property (rejected on a non-extensible array,
+                // and its unspecified attributes default to false).
+                let existing = self
+                    .array_index_override(idx, i)
+                    .or_else(|| dense_val.filter(|v| !v.is_hole()).map(|v| (plain, v)));
+                // ArgumentsObject [[DefineOwnProperty]] on a LIVE-mapped
+                // index: the formal's register is the property's CURRENT
+                // value (validation against a non-configurable existing
+                // must compare against it), and a data redefine to
+                // writable:false with NO [[Value]] freezes AT that live
+                // value (newArgDesc.[[Value]] = map.Get(P)).
+                let mapped_v = self.args_mapped_get(idx, i);
+                let existing = match (existing, mapped_v) {
+                    (Some((a, _)), Some(mv)) => Some((a, mv)),
+                    (e, _) => e,
+                };
+                let desc_value = value;
+                let value = if mapped_v.is_some()
+                    && get.is_none()
+                    && set.is_none()
+                    && value.is_none()
+                    && d_wr == Some(false)
+                {
+                    mapped_v
+                } else {
+                    value
+                };
+                let extensible = self.arr_props.get(&idx).map_or(true, |m| m.extensible);
+                let (attr, stored) = self.merge_property_descriptor(
+                    key, existing, extensible, value, get, set, d_wr, d_en, d_cf,
+                )?;
+                if mapped_v.is_some() {
+                    if get.is_some() || set.is_some() {
+                        // An accessor redefine severs the alias (no flush —
+                        // the accessor replaces the data value entirely).
+                        self.args_unmap(idx, i, false);
+                    } else {
+                        // map.Set BEFORE a writable:false sever, so the
+                        // formal observes the final defined value.
+                        if let Some(v) = desc_value {
+                            self.args_mapped_set(idx, i, v);
+                        }
+                        if d_wr == Some(false) {
+                            // `stored` (merged above) already carries the
+                            // correct frozen value into the ordinary store.
+                            self.args_unmap(idx, i, false);
+                        }
+                    }
+                }
+                // "Default" relative to the integrity level: a sealed or
+                // frozen array's flags already imply the element's
+                // non-configurable (non-writable) bits.
+                let is_default_data = !attr.accessor
+                    && attr.writable == plain.writable
+                    && attr.enumerable
+                    && attr.configurable == plain.configurable;
+                // An ARGUMENTS object: an index define past the dense
+                // window is an ordinary named own property — `length`
+                // (items.len()) must stay argc, so never grow the Vec.
+                let args_past = i >= dense_len && self.arguments_objs.contains_key(&idx);
+                // Past the dense prefix and either the eager-materialization
+                // cap or the widest gap the Vec opens: a SPARSE define — the
+                // entry lives in arr_props with NO dense placeholder (the
+                // Vec is never resized over a long run of holes); `length`
+                // comes from the virtual side table.
+                let sparse_target = i >= dense_len
+                    && !args_past
+                    && self.array_new_index_sparse(idx, i, dense_len);
+                // Nursery barrier: this array-index arm returns before the
+                // generic define route's barrier below; both its stores
+                // (the dense element and an arr_props override's
+                // value/setter) hang off holder `idx` — holder-grain card
+                // (defineProperty is rare; the sidecar is also
+                // root-rescanned every minor).
+                self.heap.write_barrier(idx);
+                // The Vec grows to take index `i` (as an element or as an
+                // override's placeholder): settle a virtual length and the
+                // overlay it now reaches (`array_dense_grew`).
+                let grows = i >= dense_len && !args_past && !sparse_target;
+                if is_default_data && !args_past && !sparse_target {
+                    // Lives in the dense Vec; drop any stale special override.
+                    if let Some(m) = self.arr_props.get_mut(&idx) {
+                        m.remove(key);
+                    }
+                    if let HeapObj::Array(items) = self.heap.get_mut(idx) {
+                        if i >= items.len() {
+                            // Intervening slots are HOLES (absent), per spec.
+                            items.resize(i + 1, Value::HOLE);
+                        }
+                        items[i] = stored;
+                    }
+                    if grows {
+                        self.array_dense_grew(idx, dense_len);
+                    }
+                } else {
+                    // Special: store in arr_props and keep a dense placeholder so
+                    // `length` counts the index (NOT for arguments or a sparse
+                    // index — see above).
+                    if i >= dense_len && !args_past && !sparse_target {
+                        if let HeapObj::Array(items) = self.heap.get_mut(idx) {
+                            // Intervening slots are HOLES; the slot at `i`
+                            // itself is only a placeholder (presence comes
+                            // from the arr_props override entry).
+                            items.resize(i + 1, Value::HOLE);
+                        }
+                    }
+                    self.arr_props
+                        .entry(idx)
+                        .or_insert_with(ObjMap::new_side_table)
+                        .define(key, stored, attr);
+                    if sparse_target {
+                        self.array_grow_js_len(idx, i);
+                    } else if grows {
+                        self.array_dense_grew(idx, dense_len);
+                    }
+                }
+                self.heap.bump_version(idx);
+                return Ok(());
             }
             if key == "length" && self.arguments_objs.contains_key(&idx) {
                 // An ARGUMENTS object's `length`: ORDINARY define on the
                 // arr_props prop; a plain numeric [[Value]] also resizes the
                 // dense store so iteration/concat (which read it) follow.
-                let (value, get, set, d_wr, d_en, d_cf) = self.read_descriptor(desc)?;
+                let (value, get, set, d_wr, d_en, d_cf) = *fields;
                 let cur = self
                     .arr_props
                     .get(&idx)
@@ -584,25 +600,11 @@ impl<'p> Vm<'p> {
             if key == "length" && !self.arguments_objs.contains_key(&idx) {
                 // `length` is a non-configurable, non-enumerable data property
                 // (ArraySetLength, 15.4.5.1) — writable by default.
-                let (value, get, set, d_wr, d_en, d_cf) = self.read_descriptor(desc)?;
-                // ArraySetLength steps 2-5: with a [[Value]], newLen = ToUint32(value)
-                // and numberLen = ToNumber(value) are BOTH computed (so valueOf runs
-                // TWICE), and `newLen != numberLen` (a non-uint32 length like -1 / NaN
-                // / >=2^32) is a RangeError — BEFORE the attribute / writability checks.
-                let new_len: Option<usize> = if let Some(v) = value {
-                    let nu = self.to_number_strict(v)?; // ToNumber inside ToUint32
-                    let u = if nu.is_finite() {
-                        (nu.trunc() as i64 as u32) as f64
-                    } else {
-                        0.0
-                    };
-                    let number_len = self.to_number_strict(v)?; // numberLen = ToNumber(value)
-                    if u != number_len {
-                        return Err(Thrown::from_static("RangeError: Invalid array length"));
-                    }
-                    Some(u as usize)
-                } else {
-                    None
+                let (value, get, set, d_wr, d_en, d_cf) = *fields;
+                // Both conversions precede any descriptor or writability check.
+                let new_len = match value {
+                    Some(v) => Some(self.coerce_array_length(v)? as usize),
+                    None => None,
                 };
                 // Reject making `length` configurable or enumerable, or an accessor.
                 if get.is_some() || set.is_some() || d_cf == Some(true) || d_en == Some(true) {
@@ -680,7 +682,7 @@ impl<'p> Vm<'p> {
         if matches!(self.heap.get(idx), HeapObj::TypedArray { .. })
             && self.is_canonical_numeric_index(key)
         {
-            let (value, get, set, wr, en, cf) = self.read_descriptor(desc)?;
+            let (value, get, set, wr, en, cf) = *fields;
             let valid_i = self.ta_valid_index(idx, key);
             // An immutable buffer's element: ValidateAndApplyPropertyDescriptor
             // against its { value, writable: false, enumerable: true,
@@ -731,7 +733,7 @@ impl<'p> Vm<'p> {
                     } else {
                         Value::num(len as f64)
                     };
-                    let (value, get, set, wr, en, cf) = self.read_descriptor(desc)?;
+                    let (value, get, set, wr, en, cf) = *fields;
                     let bad = get.is_some()
                         || set.is_some()
                         || cf == Some(true)
@@ -788,7 +790,7 @@ impl<'p> Vm<'p> {
             // configurable:false}: converting it to an ACCESSOR — or making it
             // configurable/enumerable — is an illegal non-configurable
             // redefinition (a data-value redefine stays accepted-but-unmodelled).
-            let (v, get, set, wr, d_en, d_cf) = self.read_descriptor(desc)?;
+            let (v, get, set, wr, d_en, d_cf) = *fields;
             if get.is_some() || set.is_some() || d_cf == Some(true) || d_en == Some(true) {
                 return Err(Thrown::from_static(
                     "TypeError: Cannot redefine property: prototype",
@@ -831,7 +833,7 @@ impl<'p> Vm<'p> {
             }
             return Ok(());
         }
-        let (value, get, set, d_wr, d_en, d_cf) = self.read_descriptor(desc)?;
+        let (value, get, set, d_wr, d_en, d_cf) = *fields;
         // The existing descriptor lives wherever `target` writes (below).
         let mut existing_slot: Option<usize> = None;
         let mut existing = match target {
@@ -1270,14 +1272,7 @@ impl<'p> Vm<'p> {
         &mut self,
         target: Value,
         key: &str,
-        parts: (
-            Option<Value>,
-            Option<Value>,
-            Option<Value>,
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ),
+        parts: PropertyDescriptor,
     ) -> Result<(), Thrown> {
         let (value, get, set, wr, en, cf) = parts;
         // [[DefineOwnProperty]] invariant (10.5.6 steps 16-21): validate

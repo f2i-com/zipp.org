@@ -16,6 +16,84 @@ fn run(src: &str, name: Option<&str>) -> Vec<String> {
 }
 
 #[test]
+fn thrown_and_constructed_errors_have_independent_message_descriptors() {
+    let out = run(
+        r#"function fail(C) {
+    try { new C(-1); } catch (e) { return e; }
+}
+const a = fail(Array), b = fail(Uint8Array);
+const c = new RangeError("π", { cause: b });
+for (const e of [a, b, c]) {
+    const d = Object.getOwnPropertyDescriptor(e, "message");
+    console.log(e instanceof RangeError, e.name, d.value === e.message,
+                d.writable, d.enumerable, d.configurable);
+}
+const before = b.message;
+a.message = "edited";
+console.log(a.stack.split("\n")[0]);
+Object.defineProperty(a, "message", { get() { return "getter"; } });
+console.log(String(a), delete a.message, a.message === "");
+a.extra = 1;
+a.message = "visible";
+console.log(Object.keys(a).join(","), b.message === before, c.message, c.cause === b);
+console.log(Object.hasOwn(new Error(undefined), "message"));
+"#,
+        Some("errors.js"),
+    );
+    assert_eq!(
+        out,
+        [
+            "true RangeError true true false true",
+            "true RangeError true true false true",
+            "true RangeError true true false true",
+            "RangeError: edited",
+            "RangeError: getter true true",
+            "extra,message true π true",
+            "false",
+        ]
+    );
+}
+
+#[test]
+fn rethrows_preserve_short_and_long_stacks_and_ignore_forged_brands() {
+    // Direct eval keeps the recursive calls in interpreter frames. Compiled
+    // calls without a frame can disappear from the recorded stack.
+    let out = run(
+        r#"function fail(n) {
+    if (eval("n") > 0) { fail(n - 1); return; }
+    new Array(-1);
+}
+function relay(n) {
+    try { fail(n); } catch (e) {
+        e.message = "changed";
+        throw e;
+    }
+}
+for (const depth of [0, 2, 12]) {
+    try { relay(depth); } catch (e) {
+        const stack = e.stack;
+        e.message = "later";
+        console.log(Error.isError(e), Object.prototype.toString.call(e),
+                    stack.split("\n")[0], stack.split("\n").length, e.stack === stack);
+    }
+}
+const fake = Object.create(RangeError.prototype);
+console.log(Error.isError(fake), Object.prototype.toString.call(fake), fake.stack === undefined);
+"#,
+        Some("relay.js"),
+    );
+    assert_eq!(
+        out,
+        [
+            "true [object Error] RangeError: changed 4 true",
+            "true [object Error] RangeError: changed 6 true",
+            "true [object Error] RangeError: changed 11 true",
+            "false [object Object] true",
+        ]
+    );
+}
+
+#[test]
 fn the_issue_example() {
     let out = run(
         "function inner() { return new Error(\"boom\").stack; }\n\

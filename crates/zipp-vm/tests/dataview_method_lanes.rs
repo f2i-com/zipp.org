@@ -43,6 +43,7 @@ fn dataview_calls_match_the_interpreter() {
     for (mode, env) in [
         ("interpreter", Some(("ZIPP_NOJIT", "1"))),
         ("default-thresholds", None),
+        ("dictionary-only", Some(("ZIPP_NO_SHAPES", "1"))),
         ("compile-at-once", Some(("ZIPP_JIT_THRESHOLD", "1"))),
         ("gc-stress", Some(("ZIPP_GC_STRESS", "1"))),
         ("osr-off", Some(("ZIPP_NO_TIERC_OSR", "1"))),
@@ -51,6 +52,7 @@ fn dataview_calls_match_the_interpreter() {
         cmd.args(["--exact", "dataview_method_lanes_child", "--nocapture"])
             .env("ZIPP_DV_LANES_CHILD", "1")
             .env_remove("ZIPP_NOJIT")
+            .env_remove("ZIPP_NO_SHAPES")
             .env_remove("ZIPP_JIT_THRESHOLD")
             .env_remove("ZIPP_GC_STRESS");
         if let Some((k, v)) = env {

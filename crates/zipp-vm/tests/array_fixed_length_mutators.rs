@@ -83,6 +83,61 @@ fn array_fixed_length_mutators_answers_as_node() {
     assert_eq!(got.len(), expected.len());
 }
 
+#[test]
+fn array_fixed_length_mutators_answers_with_inherited_indices() {
+    let got = run_ok(
+        r#"
+        "use strict";
+        function push(a, value) { return a.push(value); }
+        for (let i = 0; i < 400; i++) push([], i);
+        const own = (a) => Object.prototype.hasOwnProperty.call(a, "1");
+        const proto = Object.create(Array.prototype);
+        Object.defineProperty(proto, "1", {set(v) { console.log("set", v, this[0], this.length); }});
+        const make = () => Object.setPrototypeOf([4], proto);
+        const a = make();
+        console.log(push(a, 7), own(a));
+        const b = make();
+        console.log(b.unshift(8), own(b), b[0]);
+        const c = make();
+        c.splice(1, 0, 9);
+        console.log(c.length, own(c));
+        const d = make();
+        Object.defineProperty(d, "length", {writable: false});
+        try { Array.prototype.push.call(d, 10); } catch (e) { console.log("fixed", e instanceof TypeError, d.length); }
+        const readOnly = Object.create(Array.prototype);
+        Object.defineProperty(readOnly, "1", {value: 17, writable: false});
+        const e = Object.setPrototypeOf([4], readOnly);
+        try { push(e, 11); } catch (err) { console.log("readonly", err instanceof TypeError, e.length, own(e)); }
+        const f = [4];
+        Object.setPrototypeOf(f, new Proxy(proto, {
+            set(t, k, v, receiver) { console.log("trap", k, v, receiver === f); return true; }
+        }));
+        console.log(f.push(12, 13), own(f));
+        let log = "";
+        const proxy = new Proxy([], {set(t, k, v) { log += k + ","; t[k] = v; return true; }});
+        console.log(push(proxy, 14), log, proxy[0]);
+        "#,
+    );
+    assert_eq!(
+        got,
+        [
+            "set 7 4 1",
+            "2 false",
+            "set 4 4 1",
+            "2 false 8",
+            "set 9 4 1",
+            "2 false",
+            "set 10 4 1",
+            "fixed true 1",
+            "readonly true 1 false",
+            "trap 1 12 true",
+            "trap 2 13 true",
+            "3 false",
+            "1 0,length, 14",
+        ]
+    );
+}
+
 /// The same answers with the JIT compiling at once, with no native code, with
 /// Tier O leaving its code at every third guard, with a collection at every
 /// safe point, and with each switch below.

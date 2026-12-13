@@ -116,6 +116,117 @@ fn emit_region_general_method(
     );
 }
 
+/// RegExp construction and literal tests in a Tier C body or a MEM loop.
+/// A probe miss replays just the probe. An object conversion can call user
+/// code, so the IC route must refresh any region pins as well as the IC bases.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_regexp_op(
+    ops: &mut crate::codegen::X64Asm,
+    instr: &Instr,
+    func_id: u32,
+    ip: usize,
+    bail: dynasmrt::DynamicLabel,
+    epilogue: dynasmrt::DynamicLabel,
+    refetch: Option<(usize, usize)>,
+    ta_refetch: Option<(usize, &TaPinPlan, Option<i32>)>,
+) {
+    match *instr {
+        Instr::NewRegExp {
+            dst,
+            pattern,
+            flags,
+            is_construct,
+        } => {
+            let packed_fip = ((func_id as u64) << 32) | ip as u64;
+            emit_region_call_ic(
+                ops,
+                ip,
+                bail,
+                epilogue,
+                crate::vm::jit_new_regexp_ic as *const () as usize,
+                packed_fip,
+                pattern as u64 | (flags as u64) << 16 | (is_construct as u64) << 32,
+                0,
+                dst,
+                refetch,
+                ta_refetch,
+            );
+        }
+        Instr::RegExpLitProbe {
+            dst,
+            pattern,
+            flags,
+        } => {
+            // `/re/.test(x)`'s probe: a pure read, no call protocol. A
+            // literal whose core is not built yet replays the probe in
+            // the interpreter, which builds it.
+            dynasm!(ops
+                ; mov rcx, rdi
+                ; mov edx, func_id as i32
+                ; mov r8d, pattern as i32
+                ; mov r9d, flags as i32
+                ; mov rax, QWORD crate::vm::jit_regexp_lit_probe as *const () as i64
+                ; call rax
+                ; .bytes crate::codegen::CMP_DEOPT
+                ; je => bail
+                ; mov [rbx + dreg(dst)], rax
+            );
+            emit_region_bail(ops, ip, bail, epilogue);
+        }
+        Instr::RegExpLitTest {
+            dst,
+            arg,
+            pattern,
+            flags,
+        } => {
+            // The direct lane first, as `RegExpMethod`'s: a decline has
+            // done nothing and takes the interpreter's arm with the call
+            // protocol; a committed throw bails.
+            let slow = ops.new_dynamic_label();
+            let direct_bail = ops.new_dynamic_label();
+            let done = ops.new_dynamic_label();
+            let consts = pattern as u64 | (flags as u64) << 32;
+            dynasm!(ops
+                ; mov rcx, rdi
+                ; mov edx, func_id as i32
+                ; mov r8, QWORD consts as i64
+                ; mov r9, [rbx + dreg(arg)]
+                ; mov rax, QWORD crate::vm::jit_regexp_lit_test as *const () as i64
+                ; call rax
+                ;; crate::codegen::emit_call_exits(ops, slow, direct_bail)
+                ; mov [rbx + dreg(dst)], rax
+            );
+            if let Some((vb, icb)) = refetch {
+                emit_refetch_pinned(ops, vb, Some(icb));
+            }
+            if let Some((snap, plan, cache)) = ta_refetch {
+                emit_cross_refetch_ta(ops, snap, plan, cache);
+            }
+            emit_region_bail(ops, ip, direct_bail, epilogue);
+            dynasm!(ops
+                ; jmp => done
+                ; => slow
+            );
+            let packed_fip = ((func_id as u64) << 32) | ip as u64;
+            emit_region_call_ic(
+                ops,
+                ip,
+                bail,
+                epilogue,
+                crate::vm::jit_regexp_lit_test_ic as *const () as usize,
+                packed_fip,
+                arg as u64 | (pattern as u64) << 16 | (flags as u64) << 40,
+                0,
+                dst,
+                refetch,
+                ta_refetch,
+            );
+            dynasm!(ops ; => done);
+        }
+        _ => unreachable!("not a RegExp construction or literal test"),
+    }
+}
+
 pub(crate) fn emit_cross_refetch_ta(
     ops: &mut crate::codegen::X64Asm,
     snapshot_helper: usize,
@@ -261,6 +372,7 @@ pub(crate) fn compile_region_mem(
     end: u32,
     globals_base_helper: usize,
     heap: HeapHelpers,
+    shared: &mut Option<proto_mem::SharedStubs>,
     const_strs: &FxHashMap<u32, u64>,
     ta_plan: &TaPinPlan,
     leaf_plan: &FxHashMap<usize, LeafInlinePlan>,
@@ -638,8 +750,7 @@ pub(crate) fn compile_region_mem(
             ; mov r9, QWORD packed as i64
             ; mov rax, QWORD heap.get_prop_miss as i64
             ; call rax
-            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_DEOPT
             ; je => entry_len_bail
             ; mov r10, QWORD PROP_VIA_IC as i64       // accessor `length` etc.
             ; cmp rax, r10
@@ -684,24 +795,9 @@ pub(crate) fn compile_region_mem(
             _ => None,
         }
     };
-    let cmp_const_operand = |ip: usize, a: u16, b: u16, cmp: Cmp| -> Option<(u16, i32, Cmp)> {
-        if ip <= s || jump_target[ip] || a == b || !crate::codegen::emit_misc::const_cmp_enabled() {
-            return None;
-        }
-        let Instr::LoadInt { dst, val } = proto.code[ip - 1] else {
-            return None;
-        };
-        if dst == b {
-            Some((a, val, cmp))
-        } else if dst == a {
-            let flipped = match cmp {
-                Cmp::Lt => Cmp::Gt,
-                Cmp::Le => Cmp::Ge,
-                Cmp::Gt => Cmp::Lt,
-                Cmp::Ge => Cmp::Le,
-                other => other,
-            };
-            Some((b, val, flipped))
+    let cmp_const_operand = |ip: usize, a, b, cmp| {
+        if ip > s && !jump_target[ip] {
+            fused_cmp_imm(proto, ip, a, b, cmp)
         } else {
             None
         }
@@ -994,11 +1090,9 @@ pub(crate) fn compile_region_mem(
                         ; mov r8, [rbx + dreg(b)]
                         ; mov rax, QWORD heap.concat as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail                          // IC-style redo (nothing ran)
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_THREW
                         ; je => bail                          // threw (pending_throw set) → unwind, NOT redo
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -1063,7 +1157,11 @@ pub(crate) fn compile_region_mem(
                 let rem_signed = ops.new_dynamic_label();
                 if crate::codegen::int_mod_enabled() {
                     let dbl_mod = ops.new_dynamic_label();
-                    emit_int_mod_fast(&mut ops, dst, a, b, dbl_mod, mod_done);
+                    if let Some(d) = prev_load_int(ip, b).filter(|&d| d > 0 && a != b) {
+                        emit_int_mod_imm(&mut ops, dst, a, d, dbl_mod, mod_done);
+                    } else {
+                        emit_int_mod_fast(&mut ops, dst, a, b, dbl_mod, mod_done);
+                    }
                     dynasm!(ops ; => dbl_mod);
                 }
                 load_num_xmm(&mut ops, a, 0, bail); // xmm0 = a
@@ -1357,8 +1455,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, [rbx + dreg(cell)]        // cell Value bits
                     ; mov rax, QWORD heap.cell_get as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                         // TDZ → interpreter throws
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -1384,8 +1481,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r9, [rbx + dreg(key)]          // key bits
                     ; mov rax, QWORD heap.get_index_concat as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                         // miss / exotic → interpreter
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -1400,8 +1496,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, [rbx + dreg(src)]         // value bits
                     ; mov rax, QWORD heap.to_concat_key as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                         // object key → interpreter
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -1428,8 +1523,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r8, [rbx + dreg(key)]          // key bits
                     ; mov rax, QWORD heap.delete_index as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                         // untouched → interpreter
                     ; mov [rbx + dreg(dst)], rax         // Value::TRUE
                 );
@@ -1476,8 +1570,7 @@ pub(crate) fn compile_region_mem(
                     ; mov [rsp + 32], rax                // 5th arg: strict flag
                     ; mov rax, QWORD heap.delete_index_concat as i64
                     ; call rax
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_THREW
                     ; je => bail                         // threw: unwind, do NOT re-execute
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -1522,11 +1615,9 @@ pub(crate) fn compile_region_mem(
                     ; mov [rsp + 32], rax                // 5th arg: value bits
                     ; mov rax, QWORD heap.set_index_concat as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                         // exotic/non-Int key → interpreter
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_THREW
                     ; je => bail                         // threw: unwind, do NOT re-execute
                 );
                 if let Some(target) = pure_target {
@@ -1598,8 +1689,7 @@ pub(crate) fn compile_region_mem(
                         ; mov rdx, rax                       // value bits
                         ; mov rax, QWORD heap.to_num as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail                         // non-string → interp ToNumber
                         ; mov [rbx + dreg(dst)], rax
                         ; jmp => tn_done
@@ -1640,8 +1730,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r8, [rbx + dreg(src)]          // value bits
                     ; mov rax, QWORD heap.upval_set as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                         // malformed closure → interp
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -1943,8 +2032,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r8, [rbx + dreg(obj)]          // obj bits (arg2)
                     ; mov rax, QWORD heap.has_property as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                         // proxy / coercion / throw → interp
                     ; mov [rbx + dreg(dst)], rax         // Bool Value bits
                 );
@@ -2188,8 +2276,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r8, QWORD packed_fip as i64     // (func_id<<32)|ip
                         ; mov rax, QWORD crate::vm::jit_getter_callee as *const () as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => lookup_miss
                         ; mov [rsp + c3_off + 48], rax        // the arms' callee
                     );
@@ -2592,8 +2679,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r8d, plan.capture as i32
                         ; mov rax, QWORD heap.regexp_scalar_capture_num as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => scalar_decline
                         // The helper already performed the exact unary-plus
                         // grammar, so write the following ToNum's destination.
@@ -2727,6 +2813,38 @@ pub(crate) fn compile_region_mem(
                 // Symbol/String keys on shaped/DICT JS objects before
                 // tail-jumping to `jit_get_index`.
                 let mirror_done = ops.new_dynamic_label();
+                // Reuse the immutable flat-ASCII snapshot already taken
+                // for this global's loop-invariant length. A declined pin
+                // has zero length, so even +0 cannot pass both guards.
+                if let Some((get_ip, _, g, _)) = hoisted_len {
+                    if ip > s && matches!(proto.code[ip - 1], Instr::LoadGlobal { idx, dst } if idx == g && dst == obj) {
+                        if let Some(&j) = ta_plan.access.get(&get_ip)
+                            .filter(|&&j| ta_plan.pins[j as usize].kind == STR_PIN_KIND)
+                        {
+                            let off = ta_slot_off(j as usize);
+                            let miss = ops.new_dynamic_label();
+                            // The unsigned range check also rejects non-Int
+                            // keys and negative i32 payloads.
+                            dynasm!(ops
+                                ; mov rax, [rbx + dreg(obj)]
+                                ; cmp rax, [rsp + off]
+                                ; jne => miss
+                                ; mov rcx, [rbx + dreg(key)]
+                                ; mov r10, QWORD INT_TAG as i64
+                                ; sub rcx, r10
+                                ; cmp rcx, [rsp + off + 16]
+                                ; jae => miss
+                                ; mov rdx, [rsp + off + 8]
+                                ; movzx eax, BYTE [rdx + rcx]
+                                ; mov r10, QWORD HEAP_TAG as i64
+                                ; or rax, r10
+                                ; mov [rbx + dreg(dst)], rax
+                                ; jmp => mirror_done
+                                ; => miss
+                            );
+                        }
+                    }
+                }
                 emit_arr_mirror_get(&mut ops, dst, obj, key, mirror_done);
                 if meter.is_none() && !py {
                     let stub = *keyed_get_stub.get_or_insert_with(|| ops.new_dynamic_label());
@@ -2734,8 +2852,7 @@ pub(crate) fn compile_region_mem(
                         ; mov rdx, [rbx + dreg(obj)]          // array/object bits
                         ; mov r8, [rbx + dreg(key)]           // index/key bits
                         ; call => stub
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                         ; => mirror_done
@@ -2747,8 +2864,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r8, [rbx + dreg(key)]           // index bits
                         ; mov rax, QWORD heap.get_index as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                         ; => mirror_done
@@ -2961,8 +3077,7 @@ pub(crate) fn compile_region_mem(
                         ; call => stub
                         ; cmp rax, 1
                         ; je => set_done
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                     );
                 } else {
@@ -2973,8 +3088,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r9, [rbx + dreg(val)]           // value bits
                         ; mov rax, QWORD heap.set_index as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                     );
                 }
@@ -3049,8 +3163,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r9, [rbx + dreg(arg_base + 1)]
                         ; mov rax, QWORD heap.has_own_call as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => hasown_slow
                         ; mov [rbx + dreg(dst)], rax
                         ; jmp => hasown_done
@@ -3125,8 +3238,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r9d, mode
                         ; mov rax, QWORD heap.str_substring as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -3184,8 +3296,7 @@ pub(crate) fn compile_region_mem(
                         ; mov rdx, [rbx + dreg(obj)]            // receiver bits
                         ; mov rax, QWORD heap.coll_mutate as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; jne => mutate_done
                     );
                     if op == 3 {
@@ -3201,8 +3312,7 @@ pub(crate) fn compile_region_mem(
                             ; mov rdx, [rbx + dreg(obj)]
                             ; mov rax, QWORD heap.coll_mutate as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => general
                         );
                     } else {
@@ -3231,8 +3341,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r9d, opsel
                         ; mov rax, QWORD heap.coll_lookup as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                     );
                     let done = ops.new_dynamic_label();
@@ -3251,8 +3360,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r8, [rbx + dreg(arg_base)]        // needle bits
                         ; mov rax, QWORD heap.str_index_of as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -3278,8 +3386,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r9d, packed as i32
                         ; mov rax, QWORD crate::vm::jit_str_method as *const () as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -3416,8 +3523,7 @@ pub(crate) fn compile_region_mem(
                         ; mov QWORD [rsp + 32], kindid as i32 // 5th arg: kind
                         ; mov rax, QWORD heap.dv_get as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -3454,8 +3560,7 @@ pub(crate) fn compile_region_mem(
                         ; mov rdx, [rbx + dreg(obj)]          // receiver bits
                         ; mov rax, QWORD crate::vm::jit_array_pop as *const () as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -3554,8 +3659,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r8, [rbx + dreg(arg_base)]      // arg0 bits
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => decline                       // not the builtin: a user method
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -3586,8 +3690,7 @@ pub(crate) fn compile_region_mem(
                             ; mov r9d, packed as i32
                             ; mov rax, QWORD crate::vm::jit_str_method as *const () as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => general
                             ; mov [rbx + dreg(dst)], rax
                             // An array's `at` reads an element: nothing is
@@ -3620,8 +3723,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r8, [rbx + dreg(arg_base)]
                         ; mov rax, QWORD crate::vm::jit_str_match_regex as *const () as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -3858,8 +3960,7 @@ pub(crate) fn compile_region_mem(
                                 ; mov ecx, mega_method_key_id as i32
                                 ; mov r8d, -1
                                 ; call => full_lbl
-                                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                                ; cmp rax, r10
+                                ; .bytes crate::codegen::CMP_DEOPT
                             );
                             if dyn_only {
                                 dynasm!(ops ; je => lookup_miss);
@@ -3874,8 +3975,7 @@ pub(crate) fn compile_region_mem(
                                 ; mov r8, QWORD packed_fip as i64     // (func_id<<32)|ip
                                 ; mov rax, QWORD crate::vm::jit_method_callee as *const () as i64
                                 ; call rax
-                                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                                ; cmp rax, r10
+                                ; .bytes crate::codegen::CMP_DEOPT
                                 ; je => lookup_miss
                                 ; => have_callee
                                 ; mov [rsp + c3_off + 48], rax        // the arms' callee
@@ -3914,12 +4014,7 @@ pub(crate) fn compile_region_mem(
                                 ; lea r8, [rbx + dreg(arg_base)]
                                 ; mov ecx, (0x100 | argc as i32)
                                 ; call => dyn_lbl
-                                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                                ; cmp rax, r10
-                                ; je => dyn_fb
-                                ; mov r10, QWORD CALL_THREW as i64
-                                ; cmp rax, r10
-                                ; je => cl_bail
+                                ;; crate::codegen::emit_call_exits(&mut ops, dyn_fb, cl_bail)
                                 ; mov [rbx + dreg(dst)], rax
                             );
                             if let Some((snap, plan, _)) = ta_refetch {
@@ -4030,12 +4125,7 @@ pub(crate) fn compile_region_mem(
                             ; lea r8, [rbx + dreg(arg_base)]
                             ; mov ecx, argc as i32
                             ; call => dyn_lbl
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
-                            ; je => dyn_fb
-                            ; mov r10, QWORD CALL_THREW as i64
-                            ; cmp rax, r10
-                            ; je => bail
+                            ;; crate::codegen::emit_call_exits(&mut ops, dyn_fb, bail)
                             ; mov [rbx + dreg(dst)], rax
                         );
                         if let Some((snap, plan, _)) = ta_refetch {
@@ -4070,11 +4160,9 @@ pub(crate) fn compile_region_mem(
                         ; mov [rsp + 32], rax                 // 5th arg: callee bits
                         ; mov rax, QWORD cross_helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => cross_fallback                // not eligible → call_ic
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_THREW
                         ; je => bail                          // threw → exit; unwind
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -4099,12 +4187,7 @@ pub(crate) fn compile_region_mem(
                         ; lea r8, [rbx + dreg(arg_base)]
                         ; mov ecx, argc as i32
                         ; call => dyn_lbl
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => dyn_fb
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => bail
+                        ;; crate::codegen::emit_call_exits(&mut ops, dyn_fb, bail)
                         ; mov [rbx + dreg(dst)], rax
                     );
                     if let Some((snap, plan, _)) = ta_refetch {
@@ -4284,8 +4367,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r8, QWORD packed as i64
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -4309,8 +4391,7 @@ pub(crate) fn compile_region_mem(
                     ; mov edx, hint as i32
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -4336,8 +4417,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, QWORD packed as i64
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -4362,8 +4442,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r9, [rbx + dreg(val)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -4427,8 +4506,7 @@ pub(crate) fn compile_region_mem(
                             ; mov r9, QWORD packed as i64
                             ; mov rax, QWORD helper as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => bail
                             ; mov [rbx + dreg(dst)], rax
                         );
@@ -4442,8 +4520,7 @@ pub(crate) fn compile_region_mem(
                             ; mov DWORD [rsp + 32], proto.reg_count as i32
                             ; mov rax, QWORD helper as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => bail
                             ; mov [rbx + dreg(dst)], rax
                         );
@@ -4460,8 +4537,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r9, QWORD packed_window as i64
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -4495,8 +4571,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r9, QWORD window as i64
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -4530,8 +4605,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r9, QWORD window as i64
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 if refetch_pinned {
@@ -4565,8 +4639,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, [rbx + dreg(src)]
                     ; mov rax, QWORD crate::vm::jit_iter_to_array_plain as *const () as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => general
                     ; mov [rbx + dreg(dst)], rax
                     ; jmp => plain_done
@@ -4599,8 +4672,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r8, [rbx + dreg(val)]           // value bits
                     ; mov rax, QWORD crate::vm::jit_array_append_plain as *const () as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 if let Some((snap, plan, cache)) = ta_refetch {
@@ -4781,6 +4853,20 @@ pub(crate) fn compile_region_mem(
                     ta_refetch,
                 );
             }
+            Instr::NewRegExp { .. } | Instr::RegExpLitProbe { .. } | Instr::RegExpLitTest { .. }
+                if !py =>
+            {
+                emit_regexp_op(
+                    &mut ops,
+                    &proto.code[ip],
+                    heap.func_id,
+                    ip,
+                    bail,
+                    epilogue,
+                    refetch_pinned.then_some((heap.versions_base, heap.ic_base)),
+                    ta_refetch,
+                );
+            }
             Instr::RegExpMethod {
                 dst,
                 op,
@@ -4807,8 +4893,7 @@ pub(crate) fn compile_region_mem(
                         ; lea r9, [rsp + scalar_exec_scratch_off]
                         ; mov rax, QWORD heap.regexp_scalar_exec as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail                        // pure prefix; replay RegExpMethod
                         ; mov [rbx + dreg(dst)], rax        // TRUE success / NULL miss
                     );
@@ -4868,11 +4953,9 @@ pub(crate) fn compile_region_mem(
                         ; mov r10, [rbx + dreg(callee)]
                         ; mov [rsp + 32], r10               // captured callee (5th arg)
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => slow                        // pure exact-guard miss
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_THREW
                         ; je => direct_bail                 // committed throw
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -4959,7 +5042,9 @@ pub(crate) fn compile_region_mem(
                 // the receiver as `this` (Tier C's twin); not ahead of a
                 // method inline, whose fallback is its own helper block.
                 // Metered regions keep the helper route.
-                let cwt_cross = (blocks.is_none() && lane_done.is_none() && !method_plan.contains_key(&ip))
+                // A builtin name can also denote a user method. On an intrinsic miss,
+                // try the guarded plan with the original captured callee and receiver.
+                let cwt_cross = (blocks.is_none() && !method_plan.contains_key(&ip))
                     .then(|| cross_plan.get(&ip).copied())
                     .flatten()
                     .filter(|site| !site.cross3.is_empty());
@@ -4997,12 +5082,7 @@ pub(crate) fn compile_region_mem(
                         ; lea r8, [rbx + dreg(arg_base)]
                         ; mov ecx, (0x100 | argc as i32)
                         ; call => dyn_lbl
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => dyn_fb
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => bail
+                        ;; crate::codegen::emit_call_exits(&mut ops, dyn_fb, bail)
                         ; mov [rbx + dreg(dst)], rax
                     );
                     if let Some((snap, plan, _)) = ta_refetch {
@@ -5082,12 +5162,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r8, [rbx + dreg(b)]             // b bits
                     ; mov rax, QWORD heap.concat as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail                          // threw (pending_throw set) → unwind, NOT redo
+                    ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)                          // threw (pending_throw set) → unwind, NOT redo
                     ; mov [rbx + dreg(dst)], rax
                 );
                 if refetch_pinned {
@@ -5124,11 +5199,9 @@ pub(crate) fn compile_region_mem(
                     ; mov r9, [rbx + dreg(c)]             // inner right bits
                     ; mov rax, QWORD pair_helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // helper never returns redo; defensive
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_THREW
                     ; je => bail                          // pending_throw set: unwind
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5183,11 +5256,9 @@ pub(crate) fn compile_region_mem(
                     ; mov r8d, zero as i32                // literal prefix selector
                     ; mov rax, QWORD crate::vm::jit_pad2_concat as *const () as usize as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // defensive; helper never redoes
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_THREW
                     ; je => bail                          // pending_throw set: unwind
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5231,12 +5302,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, [rbx + dreg(src)]
                     ; mov rax, QWORD crate::vm::jit_pad2_conditional as *const () as usize as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)
                     ; mov [rbx + dreg(dst)], rax
                 );
                 if refetch_pinned {
@@ -5297,12 +5363,7 @@ pub(crate) fn compile_region_mem(
                     }
                     dynasm!(ops
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => bail
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => bail                          // threw (pending_throw set) → unwind, NOT redo
+                        ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)                          // threw (pending_throw set) → unwind, NOT redo
                         ; mov r10, [rbx + dreg(a)]            // pre-call acc bits (dst not yet stored)
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -5345,12 +5406,7 @@ pub(crate) fn compile_region_mem(
                         ; mov r8, [rbx + dreg(b)]             // leaf bits
                         ; mov rax, QWORD crate::vm::jit_concat_chain as *const () as usize as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => bail
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => bail                          // threw (pending_throw set) → unwind, NOT redo
+                        ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)                          // threw (pending_throw set) → unwind, NOT redo
                         ; mov [rbx + dreg(dst)], rax
                     );
                     if refetch_pinned {
@@ -5441,8 +5497,7 @@ pub(crate) fn compile_region_mem(
                     ; mov [rsp + 32], rax
                     ; mov rax, QWORD heap.static_fn as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // heap arg → interp protocol
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5469,8 +5524,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r8, [rbx + dreg(b)]             // b (appended) bits
                     ; mov rax, QWORD heap.str_append as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // needs ToPrimitive → interp
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5495,8 +5549,7 @@ pub(crate) fn compile_region_mem(
                     ; mov r9, [rbx + dreg(key)]            // key bits
                     ; mov rax, QWORD heap.str_append_index as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // pristine miss
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5600,8 +5653,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, [rbx + dreg(src)]
                     ; mov rax, QWORD heap.regexp_scalar_get_iterator as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // pure guard miss → original GetIterator
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5616,8 +5668,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, [rbx + dreg(iter)]
                     ; mov rax, QWORD heap.regexp_scalar_iter_prime as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // pure guard miss → original observable Get
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5655,8 +5706,7 @@ pub(crate) fn compile_region_mem(
                         ; mov [rsp + 32], rax
                         ; mov rax, QWORD heap.regexp_scalar_step as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail                      // no visible step committed
                         // Success returns false. Exhaustion returns true while
                         // retaining the range-only km across the unobservable
@@ -5705,11 +5755,9 @@ pub(crate) fn compile_region_mem(
                     ; mov r9d, (idx as u32 | (proto.reg_count.max(1) as u32) << 16) as i32 // cursor reg | window size << 16
                     ; mov rax, QWORD heap.iter_next as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // non-intrinsic → redo in interp
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_THREW
                     ; je => bail                          // threw (pending_throw set) → unwind, NOT redo
                 );
                 if refetch_pinned {
@@ -5773,8 +5821,7 @@ pub(crate) fn compile_region_mem(
                     ; mov rdx, [rbx + dreg(kind_reg)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -6053,42 +6100,15 @@ pub(crate) fn compile_region_mem(
         ; pop rbx
         ; ret
     );
-    if let Some(lbl) = keyed_get_stub {
-        super::proto_mem::emit_keyed_memo_get_stub(&mut ops, lbl, heap.get_index, None);
-    }
-    if let Some(lbl) = keyed_set_stub {
-        super::proto_mem::emit_keyed_memo_set_stub(
-            &mut ops,
-            lbl,
-            heap.inline_store_lane_ok,
-            heap.set_index,
-        );
-    }
-    if let Some((full_lbl, dict_lbl)) = mega_prop_stubs {
-        super::proto_mem::emit_mega_get_prop_stub(&mut ops, full_lbl, dict_lbl, heap.get_prop_miss);
-    }
-    if let Some((full_lbl, dict_lbl)) = mega_set_stubs {
-        super::proto_mem::emit_mega_set_prop_stub(
-            &mut ops,
-            full_lbl,
-            dict_lbl,
-            heap.inline_store_lane_ok,
-            heap.set_prop_miss,
-        );
-    }
+    proto_mem::emit_mem_property_stubs(
+        &mut ops, shared, &heap, keyed_get_stub, keyed_set_stub, mega_prop_stubs, mega_set_stubs,
+        proto_mem::shared_mem_stubs_enabled(),
+    )?;
     if let Some(lbl) = cross3_dyn_stub {
-        let allow_rest_slice = !(proto.arguments_reg.is_some()
-            && !proto.is_strict
-            && proto.simple_params
-            && !proto.args_count_only);
-        super::proto_mem::emit_cross3_dyn_stub(
-            &mut ops,
-            lbl,
-            proto.reg_count.max(1),
-            &heap,
+        proto_mem::emit_mem_cross3_dyn(
+            &mut ops, lbl, shared, &heap, proto,
             refetch_pinned.then_some((heap.versions_base, heap.ic_base)),
-            allow_rest_slice,
-        );
+        )?;
     }
     for cold in deferred_prop_cold {
         emit_region_deferred_prop_cold(&mut ops, cold, &heap, ta_refetch);
@@ -6204,8 +6224,7 @@ fn emit_region_deferred_prop_cold(
                     ; mov rdx, rax
                     ; mov rax, QWORD heap.quick_len as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => ql_miss
                     ; mov [rbx + dreg(dst)], rax
                     ; jmp => cont
@@ -6242,12 +6261,7 @@ fn emit_region_deferred_prop_cold(
                     ; lea r8, [rbx + dreg(obj)]
                     ; mov ecx, 0x100
                     ; call => dyn_lbl
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => via_ic
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(ops, via_ic, bail)
                     ; mov [rbx + dreg(dst)], rax
                 );
                 if let Some((snap, plan, cache)) = ta_refetch {
@@ -6265,8 +6279,7 @@ fn emit_region_deferred_prop_cold(
                 );
             }
             dynasm!(ops
-                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                ; cmp rax, r10
+                ; .bytes crate::codegen::CMP_DEOPT
                 ; je => bail
                 ; mov r10, QWORD PROP_VIA_IC as i64
                 ; cmp rax, r10
@@ -6280,12 +6293,7 @@ fn emit_region_deferred_prop_cold(
                 ; mov r9, QWORD (((name as u64) << 32) | obj as u64) as i64
                 ; mov rax, QWORD heap.get_prop_slow as i64
                 ; call rax
-                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                ; cmp rax, r10
-                ; je => bail
-                ; mov r10, QWORD CALL_THREW as i64
-                ; cmp rax, r10
-                ; je => bail
+                ;; crate::codegen::emit_call_exits(ops, bail, bail)
                 ; mov [rbx + dreg(dst)], rax
             );
             if let Some(acc) = acc {
@@ -6300,12 +6308,7 @@ fn emit_region_deferred_prop_cold(
                     ; mov r9, QWORD (((name as u64) << 32) | obj as u64) as i64
                     ; mov rax, QWORD heap.get_prop_acc as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(ops, bail, bail)
                     ; mov [rbx + dreg(dst)], rax
                     ; => join
                 );
@@ -6357,8 +6360,7 @@ fn emit_region_deferred_prop_cold(
                 );
             }
             dynasm!(ops
-                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                ; cmp rax, r10
+                ; .bytes crate::codegen::CMP_DEOPT
                 ; je => bail
                 ; mov r10, QWORD PROP_VIA_IC as i64
                 ; cmp rax, r10
@@ -6369,12 +6371,7 @@ fn emit_region_deferred_prop_cold(
                 ; mov r9, QWORD (((name as u64) << 32) | ((obj as u64) << 16) | val as u64) as i64
                 ; mov rax, QWORD heap.set_prop_slow as i64
                 ; call rax
-                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                ; cmp rax, r10
-                ; je => bail
-                ; mov r10, QWORD CALL_THREW as i64
-                ; cmp rax, r10
-                ; je => bail
+                ;; crate::codegen::emit_call_exits(ops, bail, bail)
             );
             if let Some(acc) = acc {
                 let join = ops.new_dynamic_label();
@@ -6388,12 +6385,7 @@ fn emit_region_deferred_prop_cold(
                     ; mov r9, QWORD (((name as u64) << 32) | ((obj as u64) << 16) | val as u64) as i64
                     ; mov rax, QWORD heap.set_prop_acc as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(ops, bail, bail)
                     ; => join
                 );
             }
@@ -6614,6 +6606,9 @@ pub(crate) enum Cross3This {
 pub(crate) enum Cross3Callee {
     /// The call's callee register (`Call`, `CallWithThis`).
     Reg(u16),
+    /// The same rooted register on a Tier O direct-call miss. The caller
+    /// already tried D3 and wants the windowed entry on this edge.
+    RegAfterD3(u16),
     /// The scratch's callee-bits word (`c3 + 48`), where the class-method
     /// lane leaves the method its lookup helper resolved; the invoke stores
     /// the same bits there again.
@@ -6652,7 +6647,9 @@ pub(crate) fn emit_cross3_call(
     use crate::vm::host_api::{JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET};
     let fb = ops.new_dynamic_label();
     match callee {
-        Cross3Callee::Reg(r) => dynasm!(ops ; mov rax, [rbx + dreg(r)]),
+        Cross3Callee::Reg(r) | Cross3Callee::RegAfterD3(r) => {
+            dynasm!(ops ; mov rax, [rbx + dreg(r)]);
+        }
         Cross3Callee::Stash | Cross3Callee::StashWithKnown(_) => {
             dynasm!(ops ; mov rax, [rsp + c3 + 48]);
         }
@@ -6724,7 +6721,9 @@ pub(crate) fn emit_cross3_call(
             // while the callee runs without an activation naming it. A
             // stashed callee, or one in a scratch window above the caller's,
             // has no such root.
-            act_free: plan.act_free && matches!(callee, Cross3Callee::Reg(r) if r < caller_regs),
+            act_free: plan.act_free && matches!(callee,
+                Cross3Callee::Reg(r) | Cross3Callee::RegAfterD3(r) if r < caller_regs),
+            skip_d3: matches!(callee, Cross3Callee::RegAfterD3(_)),
             direct_target: None,
             no_globals: false,
         },
@@ -6811,6 +6810,7 @@ pub(crate) fn emit_cross3_method_call(
             caller_regs,
             c3,
             act_free: false,
+            skip_d3: false,
             direct_target: None,
             no_globals: false,
         },
@@ -6840,6 +6840,8 @@ pub(crate) struct Cross3Invoke {
     /// no root-stack duplicate): the callee never reads it and its value is
     /// rooted by the caller's window. See `SameProtoCross3Plan::act_free`.
     pub act_free: bool,
+    /// Skip the optional D3 probe on a direct-call miss, as the dynamic stub does.
+    pub skip_d3: bool,
     /// When `Some(label)`, call `label` directly via PC-relative `call rel32`
     /// (self-recursive Tier-C call) instead of loading through `cross_table`.
     pub direct_target: Option<dynasmrt::DynamicLabel>,
@@ -6904,6 +6906,7 @@ pub(crate) fn emit_cross3_self_call(
             caller_regs,
             c3,
             act_free: act_free && callee < caller_regs,
+            skip_d3: false,
             direct_target: Some(self_entry_lbl),
             no_globals,
         },
@@ -6990,6 +6993,7 @@ fn emit_cross3_invoke(
         ; jae => fb
     );
     if crate::codegen::opt::opt_d3_enabled()
+        && !iv.skip_d3
         && iv.direct_target.is_none()
         && iv.argc <= 3
         && !matches!(iv.this_src, Cross3This::ArrowMirror)
@@ -7045,8 +7049,7 @@ fn emit_cross3_invoke(
         dynasm!(ops
             ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
             ; call r11
-            ; mov r10, QWORD crate::codegen::SELF_CALL_DEOPT as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_DEOPT
             ; je => d3_missed
             ; mov [rbx + dreg(iv.dst)], rax
             ; jmp => d3_ret_done
@@ -7473,8 +7476,7 @@ fn emit_cross3_invoke(
         ; mov [rsp + 32], r11
         ; mov rax, QWORD heap.cross3_finish as i64
         ; call rax
-        ; mov r10, QWORD CALL_THREW as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_THREW
         ; je => bail
         ; mov [rbx + dreg(iv.dst)], rax
     );

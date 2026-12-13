@@ -6,7 +6,7 @@
 
 #![cfg(all(feature = "bounded-backtracking", feature = "utf16"))]
 
-use regress::{MatchLimits, Regex};
+use regress::{Match, MatchLimitError, MatchLimits, MatchUsage, Regex};
 
 /// How the engine runs a subject: the ASCII twin over one-byte text, or the
 /// unicode program over UTF-16 code points (`u`/`v`) or code units.
@@ -76,6 +76,201 @@ fn steps(pattern: &str, flags: &str, subject: &str, mode: Mode) -> (u64, usize) 
 }
 
 #[test]
+fn repeated_classes_stop_at_the_scalar_budget_boundary() {
+    // One loop instruction and one goal instruction, plus the attempted
+    // characters. A bounded repeat does not try a character beyond its cap.
+    for (pattern, flags, text, mode, end, attempts) in [
+        (r"[a-z]+", "", "abcd!", Mode::Ascii, 4, 5),
+        (r"[a-z]{2,4}", "", "abcdef", Mode::Ascii, 4, 4),
+        (r"[Α-Ω]+", "", "ΩΣΑ!", Mode::Ucs2, 3, 4),
+        (r"[Α-Ω]+", "u", "ΩΣΑ😀", Mode::Utf16, 3, 4),
+        (r"[\ue000-\uffff]+", "u", "\u{e000}\u{ffff}😀", Mode::Utf16, 2, 3),
+        (r"[\ud800-\udfff]+", "", "😀!", Mode::Ucs2, 2, 3),
+        (r"[αζψ😀🙏]+", "u", "αζψ😀🙏αζψ😀🙏!", Mode::Utf16, 14, 11),
+        (r"[😀-🙏]+", "u", "😀😃🙏!", Mode::Utf16, 6, 4),
+        (r"[^α]+", "u", "😀bα", Mode::Utf16, 3, 3),
+        (r"[sk]+", "iu", "ſKsk!", Mode::Utf16, 4, 5),
+        (r"[sk]+", "iu", "ſKskKSKſKſ!", Mode::Utf16, 10, 11),
+        (r"[αβζκπχψ]+", "u", "αψβχπκζαβ!", Mode::Utf16, 9, 10),
+        (r"[αγεηιμπσ]+", "u", "αγεηιμπσα!", Mode::Utf16, 9, 10),
+        (r".+", "", "😀a\n", Mode::Ucs2, 3, 4),
+        (r".+", "u", "😀a\u{2028}", Mode::Utf16, 3, 3),
+        (r".+", "su", "😀a\n", Mode::Utf16, 4, 4),
+        (r".+", "u", "a😀😃😄\u{2029}", Mode::Utf16, 7, 5),
+        (r".{1,3}", "u", "a😀😃😄\n", Mode::Utf16, 5, 3),
+        (r".{1,3}", "", "a😀😃😄\n", Mode::Ucs2, 3, 3),
+        (r"α+", "", "αααα!", Mode::Ucs2, 4, 5),
+        (r"😀+", "u", "😀😀😀!", Mode::Utf16, 6, 4),
+    ] {
+        let chars = pattern.chars().map(u32::from);
+        let re = match mode {
+            Mode::Ascii => Regex::from_unicode_byteopt(chars, flags),
+            _ => Regex::from_unicode(chars, flags),
+        }
+        .unwrap();
+        let units = text.encode_utf16().collect::<Vec<_>>();
+        let required = 2 + attempts;
+        for max_steps in 0..=required + 1 {
+            let limits = MatchLimits { max_steps, ..MatchLimits::SANDBOX };
+            let (found, usage) = match mode {
+                Mode::Ascii => re.find_first_ascii_with_limits(text, 0, true, limits),
+                _ => re.find_first_units_with_limits(
+                    &units, 0, matches!(mode, Mode::Utf16), true, limits,
+                ),
+            };
+            let ok = max_steps >= required;
+            let context = format!("{pattern}/{flags} {text:?}, budget {max_steps}");
+            assert_eq!(usage.steps, max_steps.min(required), "{context}");
+            assert_eq!(usage.exhaustion, (!ok).then_some(MatchLimitError::Steps), "{context}");
+            assert_eq!(found.map(|m| m.range), ok.then_some(0..end), "{context}");
+        }
+    }
+}
+
+#[test]
+fn literal_alternatives_preserve_every_budget_boundary() {
+    // The first arm can fail immediately, or match and need a later retry.
+    // Include the final failed attempt at EOF and an astral character.
+    for (pattern, flags, text, required, matched) in [
+        ("^(?:α|αβ)+γ$", "", "αβαβγ", 42, true),
+        ("^(?:😀|😀β)+γ$", "u", "😀β😀βγ", 42, true),
+        ("^(?:α|βα)+γ$", "", "βααγ", 21, true),
+        ("^(?:😀|β😀)+γ$", "u", "β😀😀γ", 21, true),
+        ("^(?:α|αβ)+γ$", "", "αβαβ", 45, false),
+        ("^(?:😀|😀β)+γ$", "u", "😀β😀β", 45, false),
+    ] {
+        let re = Regex::from_unicode(pattern.chars().map(u32::from), flags).unwrap();
+        let units = text.encode_utf16().collect::<Vec<_>>();
+        for max_steps in 0..=required + 1 {
+            let limits = MatchLimits { max_steps, ..MatchLimits::SANDBOX };
+            let (found, usage) = re.find_first_units_with_limits(&units, 0, flags == "u", true, limits);
+            let exhausted = max_steps < required;
+            let context = format!("{pattern}/{flags} {text:?}, budget {max_steps}");
+            assert_eq!(usage.steps, max_steps.min(required), "{context}");
+            assert_eq!(usage.exhaustion, exhausted.then_some(MatchLimitError::Steps), "{context}");
+            assert_eq!(found.map(|m| m.range), (matched && !exhausted).then_some(0..units.len()), "{context}");
+        }
+    }
+}
+
+#[test]
+fn retrying_nested_alternatives_restores_loop_counts_and_capture_offsets() {
+    // The greedy repeat must give back a complete iteration for the next
+    // group. The lazy repeat must instead extend its group after a failed exit.
+    for (pattern, flags, text, capture) in [
+        ("^((?:😀|😀β){2,3})+γ$", "u", "😀β😀β😀β😀βγ", 6..12),
+        ("^((?:α|αβ){2,3})+γ$", "", "αβαβαβαβγ", 4..8),
+        ("^((?:😀|😀β){2,3}?)+γ$", "u", "😀β😀β😀βγ", 0..9),
+        ("^((?:α|αβ){2,3}?)+γ$", "", "αβαβαβγ", 0..6),
+    ] {
+        let re = Regex::from_unicode(pattern.chars().map(u32::from), flags).unwrap();
+        let units: Vec<_> = text.encode_utf16().collect();
+        let (found, usage) =
+            re.find_first_units_with_limits(&units, 0, flags == "u", true, MatchLimits::SANDBOX);
+        let found = found.unwrap();
+        assert_eq!(found.range, 0..units.len());
+        assert_eq!(found.captures, [Some(capture)]);
+        assert_eq!(usage.exhaustion, None);
+        for max_steps in 0..usage.steps {
+            let limits = MatchLimits { max_steps, ..MatchLimits::SANDBOX };
+            let (partial, used) = re.find_first_units_with_limits(&units, 0, flags == "u", true, limits);
+            assert!(partial.is_none());
+            // Initial state charges two loop slots and one capture together.
+            assert_eq!(used.steps, if max_steps < 3 { 0 } else { max_steps });
+            assert_eq!(used.exhaustion, Some(MatchLimitError::Steps));
+        }
+    }
+}
+
+#[test]
+fn single_search_preserves_matches_and_meter_at_every_offset() {
+    let extra = [
+        (r"[#!?]", "", "no punctuation", Mode::Ascii, 0, 0, 0),
+        (r"[#!?]", "", "trailing!", Mode::Ascii, 0, 0, 0),
+        (r"^|$", "", "abc", Mode::Ascii, 0, 0, 0),
+        (r"^(.)x", "", "abx", Mode::Ascii, 0, 0, 0),
+        (r"//+(\w+)", "", "///? //ok", Mode::Ascii, 0, 0, 0),
+        (r"([a-z]+)=(\d+)", "", "x=? a=42", Mode::Ascii, 0, 0, 0),
+        (r"(.)", "u", "a🌐b", Mode::Utf16, 0, 0, 0),
+        (r"(.)", "", "a🌐b", Mode::Ucs2, 0, 0, 0),
+        (r"^(.)x", "u", "a🌐x", Mode::Utf16, 0, 0, 0),
+        (r"^(.)x", "", "a🌐x", Mode::Ucs2, 0, 0, 0),
+    ];
+    for &(pattern, flags, subject, mode, ..) in CASES.iter().chain(&extra) {
+        let chars = pattern.chars().map(u32::from);
+        let re = match mode {
+            Mode::Ascii => Regex::from_unicode_byteopt(chars, flags),
+            _ => Regex::from_unicode(chars, flags),
+        }
+        .unwrap();
+        let units = subject.encode_utf16().collect::<Vec<_>>();
+        for start in 0..=units.len() + 1 {
+            let spans = |m: Match| (m.range, m.captures);
+            // The limited match_at wrappers call the very entry under test.
+            // The original single-attempt APIs take a separate path.
+            let at = match mode {
+                Mode::Ascii => re.match_at_ascii(subject, start),
+                Mode::Utf16 => re.match_at_utf16(&units, start),
+                Mode::Ucs2 => re.match_at_ucs2(&units, start),
+            }
+            .map(spans);
+            for limits in [
+                MatchLimits::SANDBOX,
+                MatchLimits {
+                    max_steps: 1,
+                    ..MatchLimits::SANDBOX
+                },
+                MatchLimits {
+                    max_memory_bytes: 0,
+                    ..MatchLimits::SANDBOX
+                },
+            ] {
+                let expected = match mode {
+                    Mode::Ascii => {
+                        let mut it = re.find_from_ascii_with_limits(subject, start, limits);
+                        (it.next().map(spans), it.match_usage())
+                    }
+                    Mode::Utf16 => {
+                        let mut it = re.find_from_utf16_with_limits(&units, start, limits);
+                        (it.next().map(spans), it.match_usage())
+                    }
+                    Mode::Ucs2 => {
+                        let mut it = re.find_from_ucs2_with_limits(&units, start, limits);
+                        (it.next().map(spans), it.match_usage())
+                    }
+                };
+                let search = |sticky| {
+                    let (found, spent) = match mode {
+                        Mode::Ascii => match re.ascii_attempt_start(subject.as_bytes(), start, sticky) {
+                            Some(pos) => re.find_first_ascii_with_limits(subject, pos, sticky, limits),
+                            None => (None, MatchUsage::UNMETERED),
+                        },
+                        Mode::Utf16 | Mode::Ucs2 => re.find_first_units_with_limits(
+                            &units, start, matches!(mode, Mode::Utf16), sticky, limits,
+                        ),
+                    };
+                    (found.map(spans), spent)
+                };
+                let context = format!("{pattern:?} {mode:?} at {start}, {limits:?}");
+                assert_eq!(search(false), expected, "{context}");
+                let sticky = search(true);
+                if limits == MatchLimits::SANDBOX || sticky.1.exhaustion.is_none() {
+                    assert_eq!(sticky.0, at, "sticky {context}");
+                }
+                // At an immediate hit or an anchored attempt the ordinary
+                // iterator tries exactly the same candidate, even under
+                // tight limits. Other misses can search farther than sticky.
+                if at.is_some() || (start == 0 && re.start_anchored()) || start > units.len() {
+                    assert_eq!(
+                        sticky, expected, "single attempt {context}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn step_counts_are_as_recorded() {
     let print = std::env::var_os("STEP_COUNTS_PRINT").is_some();
     let mut wrong = Vec::new();
@@ -92,4 +287,72 @@ fn step_counts_are_as_recorded() {
         }
     }
     assert!(wrong.is_empty(), "step counts changed:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn lazy_retry_and_class_scan_step_limits() {
+    // Counts from the scalar interpreter, including misses and partial
+    // literal matches. Try every budget to cover interrupted retries.
+    for (pattern, flags, text, required, end) in [
+        (r"^.*?Z", "", "aaaaaaaaaaaaaaaaaaaZ", 62, Some(20)),
+        (r"^.*?literal", "", "aaaaaaaaaaaaalitxaliteral", 59, Some(25)),
+        (r"^.{2,5}?Z", "", "aaaaaZ", 16, Some(6)),
+        (r"^.{2,5}?Z", "", "aaaaaaZ", 17, None),
+        (r"^.*?Z", "", "aaaa\r..Z", 19, None),
+        (r"^.*?Z", "s", "aaaa\r..Z", 26, Some(8)),
+        (r"^.*?Z", "", "aaaaaaaaaa", 37, None),
+        (r"^(.*?)END", "", "abcdefghEND", 41, Some(11)),
+        (r"^(.+?)abc", "", "aaaaaaxabc", 34, Some(10)),
+        (r"^([a-z]+)\s\1$", "", "alphabet!", 39, None),
+        (r"a*?b", "", "aaaaaaaaab", 31, Some(10)),
+        (r"a*?b", "", "aaaaXb", 18, None),
+        (r"a+?aa", "", "aaaaaa", 5, Some(3)),
+        (r"(a{1,4}?)xyz", "", "aaaaaxyz", 22, None),
+        (r"(a{1,4}?)xyz", "", "aaaaxyz", 21, Some(7)),
+        (r"^([0-9]{1,3})\.[0-9]{1,3}", "", "10.123.", 15, Some(6)),
+        (r"^[0-9]{2,5}9", "", "1239.", 11, Some(4)),
+        (r"^[0-9]{2,5}9", "", "1.", 4, None),
+    ] {
+        let re = Regex::from_unicode_byteopt(pattern.chars().map(u32::from), flags).unwrap();
+        for max_steps in 0..=required + 1 {
+            let limits = MatchLimits { max_steps, ..MatchLimits::SANDBOX };
+            let (found, usage) = re.find_first_ascii_with_limits(text, 0, true, limits);
+            let exhausted = max_steps < required;
+            let context = format!("{pattern}/{flags} {text:?}, budget {max_steps}");
+            assert_eq!(usage.steps, max_steps.min(required), "{context}");
+            assert_eq!(usage.exhaustion, exhausted.then_some(MatchLimitError::Steps), "{context}");
+            let expected = end.filter(|_| !exhausted).map(|end| 0..end);
+            assert_eq!(found.map(|m| m.range), expected, "{context}");
+        }
+    }
+}
+
+#[test]
+fn literal_assertions_keep_their_two_inner_steps_without_scratch() {
+    for (pattern, text, start, required, end) in [
+        (r"(?<=ab)c", "abc", 2, 5, Some(3)),
+        (r"(?<!ab)c", "abc", 2, 4, None),
+        (r"(?<!ab)c", "axc", 2, 5, Some(3)),
+        (r"^(?=abc)a", "abc", 0, 6, Some(1)),
+        (r"^(?=abc)a", "axc", 0, 5, None),
+        (r"^(?!abc)a", "axc", 0, 6, Some(1)),
+        (r"^(?!abc)a", "abc", 0, 5, None),
+        (r"(?<=aa)$", "aaaa", 4, 5, Some(4)),
+    ] {
+        let re = Regex::from_unicode_byteopt(pattern.chars().map(u32::from), "").unwrap();
+        for max_steps in 0..=required + 1 {
+            let limits = MatchLimits {
+                max_steps,
+                max_memory_bytes: 0,
+                max_backtrack_bytes: 0,
+            };
+            let (found, usage) = re.find_first_ascii_with_limits(text, start, true, limits);
+            let exhausted = max_steps < required;
+            let context = format!("{pattern} {text:?} at {start}, budget {max_steps}");
+            assert_eq!(usage.steps, max_steps.min(required), "{context}");
+            assert_eq!(usage.exhaustion, exhausted.then_some(MatchLimitError::Steps), "{context}");
+            let expected = end.filter(|_| !exhausted).map(|end| start..end);
+            assert_eq!(found.map(|m| m.range), expected, "{context}");
+        }
+    }
 }

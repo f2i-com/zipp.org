@@ -628,7 +628,7 @@ fn has_own_call_proven(vm: &mut Vm, this_bits: u64, key_bits: u64) -> u64 {
 /// -> jit_region_call_impl -> try_builtin_method -> dispatch_builtin_method ->
 /// string_method) to reach ~5ns of actual work.
 ///
-/// Handles the ASCII/ASCII, one-argument case and returns the Int Value bits of
+/// Handles an ASCII receiver and one well-formed string argument. Returns the Int Value bits of
 /// the result; anything else returns the deopt sentinel and the region bails to
 /// the interpreter at this ip, which runs the full method unchanged.
 ///
@@ -653,13 +653,8 @@ pub(crate) extern "win64" fn jit_str_index_of(
     // A rope receiver must be materialised before its bytes can be read.
     vm.heap.flatten(r.heap_index());
     match (vm.heap.get(r.heap_index()), vm.heap.get(n.heap_index())) {
-        (crate::heap::HeapObj::Str(hay), crate::heap::HeapObj::Str(ned))
-            if hay.is_ascii() && ned.is_ascii() =>
-        {
-            let (hc, nc) = (hay.as_str_lossy(), ned.as_str_lossy());
-            let (h, nd): (&str, &str) = (&hc, &nc);
-            Value::int(h.find(nd).map_or(-1, |b| b as i32)).bits()
-        }
+        (HeapObj::Str(hay), HeapObj::Str(needle)) => Vm::flat_string_search("indexOf", hay, needle)
+            .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits),
         _ => crate::codegen::SELF_CALL_DEOPT,
     }
 }
@@ -671,9 +666,9 @@ pub(crate) extern "win64" fn jit_str_index_of(
 /// 0 and SWAPS a reversed pair); `mode & 2` means the end argument is absent and
 /// therefore defaults to the receiver length.
 ///
-/// Restricted to an ASCII flat receiver with one or two integral Number
-/// arguments, where UTF-16 unit offsets are byte offsets; anything else returns
-/// the deopt sentinel and the interpreter runs the full method at that ip.
+/// Whole and empty ranges need only the string's UTF-16 length. Partial
+/// ranges require ASCII, where UTF-16 unit offsets are byte offsets.
+/// An argument needing coercion declines to the interpreter.
 ///
 /// # Safety
 /// `vm` is the live `Vm`; the operands are raw Value bits from the reg file.
@@ -698,8 +693,8 @@ pub(crate) extern "win64" fn jit_str_substring(
 /// emitted code compared with those bits (`emit_captured_method_lane`), or
 /// one `jit_captured_method` proved. Calling that function on the receiver is
 /// the call, whatever the prototype holds by now, so the proof by name is
-/// not asked again; a receiver that is not a flat ASCII string, or an
-/// argument that is not an integral Number, still declines with nothing done.
+/// not asked again. A non-string receiver or an argument that could run
+/// guest code still declines with nothing done.
 ///
 /// # Safety
 /// As [`jit_str_substring`].
@@ -724,38 +719,14 @@ fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64
         return crate::codegen::SELF_CALL_DEOPT;
     }
     let a = Value::from_bits(unsafe { *(packed_args as *const u64) });
-    // Int OR an exactly-integral double. Accepting only Int-tagged values was a
-    // deopt storm: the memory path deliberately keeps `Mul` off its integer fast
-    // path (hot integer multiplies overflow i32), so an ordinary `s.substring(0,
-    // n * 2)` hands this a DOUBLE and every call bailed — 150 deopts in
-    // markdown-render, enough to evict the region permanently.
-    let as_i64 = |v: Value| -> Option<i64> {
-        if v.is_int() {
-            Some(v.as_int() as i64)
-        } else if v.is_number() {
-            let d = v.as_f64();
-            (d.fract() == 0.0 && d.abs() < 9.007_199_254_740_992e15).then_some(d as i64)
-        } else {
-            None
-        }
-    };
-    let Some(ax) = (if a == Value::UNDEFINED { Some(0) } else { as_i64(a) }) else {
-        return crate::codegen::SELF_CALL_DEOPT;
-    };
-    // Do not even read args[1] for a one-argument call: the bytecode's argument
-    // window only promises `argc` initialized slots.
-    let bx = if mode & 2 != 0 {
-        None
+    // Only argc initialized slots exist in the register window.
+    let b = if mode & 2 != 0 {
+        Value::UNDEFINED
     } else {
-        let b = Value::from_bits(unsafe { *((packed_args as *const u64).add(1)) });
-        if b == Value::UNDEFINED {
-            None
-        } else {
-            let Some(bx) = as_i64(b) else {
-                return crate::codegen::SELF_CALL_DEOPT;
-            };
-            Some(bx)
-        }
+        Value::from_bits(unsafe { *((packed_args as *const u64).add(1)) })
+    };
+    let Some(bounds) = str_slice_indices(a, b) else {
+        return crate::codegen::SELF_CALL_DEOPT;
     };
     // The loop's safe point, as in `jit_concat`: `"abc".substring(i)` in a
     // compiled loop that makes no call ran one collection in a million and a
@@ -764,41 +735,86 @@ fn str_substring_proven(vm: &mut Vm, recv_bits: u64, packed_args: u64, mode: u64
     // afterwards for the result's allocation; a collection moves nothing
     // else they hold.
     vm.maybe_gc();
-    vm.heap.flatten(r.heap_index());
-    let len = match vm.heap.get(r.heap_index()) {
-        crate::heap::HeapObj::Str(js) if js.is_ascii() => js.units() as i64,
-        _ => return crate::codegen::SELF_CALL_DEOPT,
+    str_slice_result(vm, r.heap_index(), bounds, mode & 1 != 0, true)
+}
+
+/// Accept exact integral doubles as well as tagged integers. A multiplication
+/// in the compiled memory path can produce either. Undefined end clamps to
+/// the length, even for a negative start.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn str_slice_indices(a: Value, b: Value) -> Option<(i64, i64)> {
+    let index = |v: Value, default: i64| {
+        if v.is_int() {
+            Some(v.as_int() as i64)
+        } else if v == Value::UNDEFINED {
+            Some(default)
+        } else if v.is_number() {
+            let d = v.as_f64();
+            (d.fract() == 0.0 && d.abs() < 9.007_199_254_740_992e15).then_some(d as i64)
+        } else {
+            None
+        }
     };
-    let (mut x, mut y) = (ax, bx.unwrap_or(len));
-    if mode & 1 != 0 {
-        // slice: negative counts from the end, then clamp; empty if start >= end.
+    Some((index(a, 0)?, index(b, i64::MAX)?))
+}
+
+/// All three lanes have already checked the callee and handled their GC policy.
+/// Whole slices need no flattening or byte conversion.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[inline]
+fn str_slice_result(
+    vm: &mut Vm,
+    idx: u32,
+    (mut x, mut y): (i64, i64),
+    is_slice: bool,
+    flatten: bool,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT;
+    // A direct whole-string request needs only a brand check. The mirror
+    // proves a nonempty flat string without touching the larger heap record.
+    if x == 0 && y == i64::MAX && vm.heap.is_flat_str_mirror(idx as usize) {
+        return Value::heap(idx).bits();
+    }
+    let (len, ascii) = match vm.heap.get(idx) {
+        HeapObj::Str(s) => (s.units() as i64, s.is_ascii()),
+        HeapObj::Cons { len, .. } => (*len as i64, false),
+        _ => return SELF_CALL_DEOPT,
+    };
+    if is_slice {
         if x < 0 {
             x += len;
         }
         if y < 0 {
             y += len;
         }
-        x = x.clamp(0, len);
-        y = y.clamp(0, len);
-        if x >= y {
-            return Value::heap(crate::heap::INTERN_EMPTY).bits();
+    }
+    x = x.clamp(0, len);
+    y = y.clamp(0, len);
+    if !is_slice && x > y {
+        core::mem::swap(&mut x, &mut y);
+    }
+    if x >= y {
+        return Value::heap(crate::heap::INTERN_EMPTY).bits();
+    }
+    if x == 0 && y == len {
+        return Value::heap(idx).bits();
+    }
+    if !ascii {
+        if !flatten {
+            return SELF_CALL_DEOPT;
         }
-    } else {
-        // substring: clamp both to [0, len], then order them.
-        x = x.clamp(0, len);
-        y = y.clamp(0, len);
-        if x > y {
-            core::mem::swap(&mut x, &mut y);
+        vm.heap.flatten(idx);
+        if !matches!(vm.heap.get(idx), HeapObj::Str(s) if s.is_ascii()) {
+            return SELF_CALL_DEOPT;
         }
     }
-    vm.ascii_slice_value(r.heap_index(), x as usize..y as usize)
-        .bits()
+    vm.ascii_slice_value(idx, x as usize..y as usize).bits()
 }
 
 /// Zero-GC D3 helper body for `str.slice(a[, b])` and `str.substring(a[, b])`.
-/// Declines (`SELF_CALL_DEOPT`) on GC demand, multi-realm execution, overridden
-/// `%String.prototype%` method, non-flat/non-ASCII receivers (`Cons`), or
-/// non-integral numeric arguments so D3 callers never trigger a collection.
+/// Declines on GC demand, multi-realm execution, overridden methods and
+/// partial slices of ropes or non-ASCII strings. Never runs a collection.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline(always)]
 fn d3_str_sub_impl(
@@ -819,55 +835,10 @@ fn d3_str_sub_impl(
     if !r.is_heap() {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    let len = match vm.heap.get(r.heap_index()) {
-        crate::heap::HeapObj::Str(js) if js.is_ascii() => js.units() as i64,
-        _ => return crate::codegen::SELF_CALL_DEOPT,
-    };
-    let as_i64 = |v: Value| -> Option<i64> {
-        if v.is_int() {
-            Some(v.as_int() as i64)
-        } else if v.is_number() {
-            let d = v.as_f64();
-            (d.fract() == 0.0 && d.abs() < 9.007_199_254_740_992e15).then_some(d as i64)
-        } else {
-            None
-        }
-    };
-    let a = Value::from_bits(arg0_bits);
-    let Some(ax) = (if a == Value::UNDEFINED { Some(0) } else { as_i64(a) }) else {
+    let Some(bounds) = str_slice_indices(Value::from_bits(arg0_bits), Value::from_bits(arg1_bits)) else {
         return crate::codegen::SELF_CALL_DEOPT;
     };
-    let b = Value::from_bits(arg1_bits);
-    let bx = if b == Value::UNDEFINED {
-        None
-    } else {
-        let Some(v) = as_i64(b) else {
-            return crate::codegen::SELF_CALL_DEOPT;
-        };
-        Some(v)
-    };
-    let (mut x, mut y) = (ax, bx.unwrap_or(len));
-    if is_slice {
-        if x < 0 {
-            x += len;
-        }
-        if y < 0 {
-            y += len;
-        }
-        x = x.clamp(0, len);
-        y = y.clamp(0, len);
-        if x >= y {
-            return Value::heap(crate::heap::INTERN_EMPTY).bits();
-        }
-    } else {
-        x = x.clamp(0, len);
-        y = y.clamp(0, len);
-        if x > y {
-            core::mem::swap(&mut x, &mut y);
-        }
-    }
-    vm.ascii_slice_value(r.heap_index(), x as usize..y as usize)
-        .bits()
+    str_slice_result(vm, r.heap_index(), bounds, is_slice, false)
 }
 
 /// D3 zero-GC Win64 helper for `str.slice(a[, b])` (`arg1_bits = UNDEFINED` for 1-arg).
@@ -1020,16 +991,19 @@ pub(crate) extern "win64" fn jit_coll_lookup_direct(
         }
         return match (vm.heap.get(idx), op) {
             (HeapObj::WeakMap { .. }, 3) => {
+                // A fresh key cannot be in any weak collection. Avoid writing a
+                // negative memo entry that an immediate set would invalidate.
+                // Check the receiver brand above before returning a miss.
+                if !key.is_heap() || !vm.heap.is_weak_key(key.heap_index()) {
+                    return Value::UNDEFINED.bits();
+                }
                 let ans = vm.weak_lookup_proven_fast(idx, key, 0);
                 if crate::vm::coll_lookup_memo_enabled()
                     && crate::vm::weakmap_get_memo_enabled()
                     && idx < (1 << 30)
-                    && key.is_heap()
+                    && vm.heap.hot_mirror_of(key.heap_index()).vals != 0
                 {
-                    let kidx = key.heap_index();
-                    if (kidx as usize) < vm.heap.len() && vm.heap.hot_mirror_of(kidx).vals != 0 {
-                        coll_lookup_memo_put(vm, idx, 3, key_bits, 0, ans);
-                    }
+                    coll_lookup_memo_put(vm, idx, 3, key_bits, 0, ans);
                 }
                 ans
             }
@@ -1174,10 +1148,8 @@ fn coll_lookup_proven(vm: &mut Vm, idx: u32, key_bits: u64, op: u64) -> u64 {
 /// realm prototype, accessor, deletion, replacement, malformed Value, or wrong
 /// arity route returns `SELF_CALL_DEOPT` so ordinary Get+Call runs exactly once.
 ///
-/// The two admitted intrinsics cannot invoke user code.  `map_method` remains
-/// the single implementation of zero normalization, collection indexing, GC
-/// barriers, tombstones and return values.  Once that call begins, an unwind is
-/// fail-stop rather than replaying a possibly committed mutation.
+/// The admitted intrinsics cannot invoke user code. Once a mutation
+/// begins, an unwind is fail-stop to prevent replaying a committed write.
 ///
 /// # Safety
 /// `vm` is the live VM and the remaining arguments are raw Value bits supplied
@@ -1258,12 +1230,17 @@ fn coll_mutate_name(op: u64) -> (&'static str, u8) {
     }
 }
 
+env_off_switch! {
+    /// Use the general method dispatcher for proven Map.set and Set.add.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn direct_coll_insert_enabled() = "ZIPP_NO_DIRECT_COLL_INSERT"
+}
+
 /// [`jit_coll_mutate`]'s mutation itself, for a caller that has already
 /// proved the method is the intrinsic and the receiver `idx` the collection
 /// `op` names (see [`coll_lookup_proven`]). Runs no user code.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 fn coll_mutate_proven(vm: &mut Vm, idx: u32, key_bits: u64, val_bits: u64, op: u64) -> u64 {
-    let (name, kind) = coll_mutate_name(op);
     let key = Value::from_bits(key_bits);
     let val = Value::from_bits(val_bits);
     if (key.is_heap() && key.heap_index() as usize >= vm.heap.len())
@@ -1272,6 +1249,19 @@ fn coll_mutate_proven(vm: &mut Vm, idx: u32, key_bits: u64, val_bits: u64, op: u
         return crate::codegen::SELF_CALL_DEOPT;
     }
     catch_effectful_jit_u64(|| {
+        // The caller checked the receiver brand and intrinsic. Use the
+        // same insertion and barrier code as map_method and set_method.
+        #[cfg(not(feature = "safe-sandbox"))]
+        if matches!(op, 0 | 2) && direct_coll_insert_enabled() {
+            let key = normalize_zero(key);
+            if op == 0 {
+                vm.map_set_fast(idx, key, val);
+            } else {
+                vm.set_add_fast(idx, key);
+            }
+            return Value::heap(idx).bits();
+        }
+        let (name, kind) = coll_mutate_name(op);
         let args = [key, val];
         let args = match op {
             0 => &args[..2],
@@ -1607,7 +1597,8 @@ pub(crate) extern "win64" fn jit_captured_method(
             if is_arr {
                 arr_lane_call(vm, recv, memo, &buf[..argc])
             } else {
-                str_lane_call(vm, recv, memo, &buf[..argc])
+                // proto_intrinsic_bits already checked both the callee and the slot.
+                str_lane_call(vm, recv, memo, &buf[..argc], true)
             }
         }
     }
@@ -3365,7 +3356,7 @@ pub(crate) extern "win64" fn jit_iter_to_array_ic(
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
-        vm.jit_region_spread_op_impl(0, caller_base_ptr, packed_args)
+        vm.jit_region_spread_op_impl::<0>(caller_base_ptr, packed_args)
     })
 }
 
@@ -3557,7 +3548,7 @@ pub(crate) extern "win64" fn jit_array_append_ic(
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
-        vm.jit_region_spread_op_impl(1, caller_base_ptr, packed_args)
+        vm.jit_region_spread_op_impl::<1>(caller_base_ptr, packed_args)
     })
 }
 
@@ -3575,7 +3566,7 @@ pub(crate) extern "win64" fn jit_call_spread_ic(
 ) -> u64 {
     catch_effectful_jit_u64(|| unsafe {
         let vm = &mut *(vm as *mut Vm);
-        vm.jit_region_spread_op_impl(2, caller_base_ptr, packed_args)
+        vm.jit_region_spread_op_impl::<2>(caller_base_ptr, packed_args)
     })
 }
 
@@ -4699,7 +4690,7 @@ env_off_switch! {
 /// string, and anything that begins like an index (a digit or `-`), as that
 /// helper's store side declines them.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-fn jit_string_key_miss(vm: &Vm<'_>, idx: u32, map: &ObjMap, key: &str) -> Option<Value> {
+fn jit_string_key_miss(vm: &Vm<'_>, idx: u32, map: &ObjMap, key: &str) -> Option<(Value, bool)> {
     if !jit_strkey_lane_enabled() {
         return None;
     }
@@ -4951,8 +4942,8 @@ pub(crate) extern "win64" fn jit_get_index(
                                 return v.bits();
                             }
                         }
-                    } else if let Some(v) = jit_string_key_miss(vm, oidx, m, prop_key) {
-                        if v.is_undefined() {
+                    } else if let Some((v, absent)) = jit_string_key_miss(vm, oidx, m, prop_key) {
+                        if absent {
                             // SAFETY: exclusive view; shared `vm` is not used again on this path.
                             unsafe { (*vm_raw).keyed_memo_put_absent(oidx, kidx) };
                         }
@@ -4999,8 +4990,8 @@ pub(crate) extern "win64" fn jit_get_index(
                                     return v.bits();
                                 }
                             }
-                        } else if let Some(v) = jit_string_key_miss(vm, oidx, m, k) {
-                            if v.is_undefined() {
+                        } else if let Some((v, absent)) = jit_string_key_miss(vm, oidx, m, k) {
+                            if absent {
                                 // SAFETY: the helper's own pointer, as for
                                 // `keyed_memo_put` above; shared `vm` is not
                                 // used again on this path.
@@ -5119,7 +5110,9 @@ pub(crate) extern "win64" fn jit_get_index(
                 // override in the side table, then a present dense element.
                 // An accessor and a miss (the chain) keep the interpreter's
                 // path.
-                if sparse_get && vm.arguments_objs.contains_key(&arr.heap_index()) {
+                if sparse_get && !vm.arguments_objs.is_empty()
+                    && vm.arguments_objs.contains_key(&arr.heap_index())
+                {
                     let aidx = arr.heap_index();
                     if let Some(v) = vm.args_mapped_get(aidx, i) {
                         return v.bits();
@@ -6840,6 +6833,87 @@ env_off_switch! {
     fn arr_mutate_lane_enabled() = "ZIPP_NO_ARR_MUTATE_LANE"
 }
 
+env_off_switch! {
+    /// Compare Tier O callback dispatch against the ordinary method route.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn arr_callback_direct_enabled() = "ZIPP_NO_ARR_CALLBACK_DIRECT"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+fn arr_callback_name(memo: u8) -> Option<&'static str> {
+    Some(match memo {
+        8 => "map",
+        9 => "forEach",
+        10 => "filter",
+        11 => "reduce",
+        12 => "some",
+        13 => "every",
+        14 => "find",
+        15 => "findIndex",
+        _ => return None,
+    })
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) fn arr_callback_memo(key: &str, argc: u16) -> Option<u8> {
+    if !(1..=2).contains(&argc) || !arr_callback_direct_enabled() || !super::array_arm_plain_fast_enabled() {
+        return None;
+    }
+    let memo = super::builtins::arr_memo_id(key)? as u8;
+    (arr_callback_name(memo)? == key).then_some(memo)
+}
+
+/// A fused CallMethod with the full frame state in the window. A pending
+/// collection or a non-plain receiver keeps the normal call route. Once the
+/// driver starts, a throw must leave the compiled body without replay.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_array_callback(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    args: *const u64,
+    packed: u32,
+) -> u64 {
+    use crate::codegen::SELF_CALL_DEOPT as DECLINE;
+    let recv = Value::from_bits(recv_bits);
+    let memo = packed as u8;
+    let argc = packed >> 8;
+    let Some(name) = arr_callback_name(memo) else { return DECLINE };
+    if !recv.is_heap() || !(1..=2).contains(&argc) {
+        return DECLINE;
+    }
+    // SAFETY: the emitter passes a live VM and argc argument slots in its
+    // pinned register window. Copy them before borrowing the VM for reentry.
+    catch_effectful_jit_u64(|| unsafe {
+        let cb = Value::from_bits(*args);
+        // The second argument is the seed for reduce and thisArg otherwise.
+        let second = if argc == 2 { Value::from_bits(*args.add(1)) } else { Value::UNDEFINED };
+        let vm = &mut *(vm as *mut Vm);
+        let idx = recv.heap_index();
+        #[cfg(feature = "instrument")]
+        if vm.jit.metered() {
+            return DECLINE;
+        }
+        if vm.heap.gc_requested() || vm.gc_stress || vm.at_call_cap()
+            || !vm.realm_global_objs.is_empty() || vm.proto_of.has(idx)
+            || (!vm.arguments_objs.is_empty() && vm.arguments_objs.contains_key(&idx))
+        {
+            return DECLINE;
+        }
+        // The lane requires a real, non-virtual array with no side table,
+        // excluding own shadows. Check the prototype's version AND slot bits.
+        let Some(lane) = vm.array_cb_lane(idx, name) else { return DECLINE };
+        if !vm.array_memo_is_intrinsic(memo as usize, name) {
+            return DECLINE;
+        }
+        super::builtins::builtin_stats_count(vm, recv, name);
+        match vm.array_cb_run_plain(idx, lane, &[cb, second][..argc as usize]) {
+            Ok(Some(v)) => v.bits(),
+            Ok(None) => DECLINE,
+            Err(t) => vm.jit_thrown_to_sentinel(t),
+        }
+    })
+}
+
 /// [`jit_array_mutate`]'s operations, by the method name and argument count
 /// of a compiled call (`None` for any other, or with the lane off).
 #[cfg(not(feature = "meter-only"))]
@@ -7477,7 +7551,7 @@ pub(crate) extern "win64" fn jit_str_method(
         // here so a site that also sees arrays makes one call, not two.
         return str_unit_string(vm as *mut Vm as *mut core::ffi::c_void, recv_bits, buf[0].bits(), true);
     }
-    str_lane_call(vm, recv, memo, &buf[..argc])
+    str_lane_call(vm, recv, memo, &buf[..argc], false)
 }
 
 /// Direct Win64 helper for `str.match(re)` on a primitive string + pristine
@@ -7566,14 +7640,35 @@ const ARR_LANE_AT: u8 = 27;
 
 /// [`jit_str_method`]'s String half, for a string receiver.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-fn str_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value]) -> u64 {
+fn str_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value], proven: bool) -> u64 {
     let Some(name) = str_lane_name(memo) else {
         return crate::codegen::SELF_CALL_DEOPT;
     };
-    if args.iter().any(|a| a.is_heap() && !vm.heap.is_str_like(a.heap_index())) {
+    if !proven && !vm.string_memo_is_intrinsic(memo as usize, name) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
-    if !vm.string_memo_is_intrinsic(memo as usize, name) {
+    // Primitive flat strings need neither coercion nor a RegExp lookup.
+    // A positioned byte comparison is valid only at a known UTF-16 boundary.
+    if matches!(memo, 2 | 8..=10 | 15) && args.first().is_some_and(|v| v.is_heap()) {
+        if let (HeapObj::Str(hay), HeapObj::Str(needle)) =
+            (vm.heap.get(recv.heap_index()), vm.heap.get(args[0].heap_index()))
+        {
+            if args.len() == 1 {
+                if let Some(v) = Vm::flat_string_search(name, hay, needle) {
+                    return v.bits();
+                }
+            } else if matches!(memo, 9 | 10) && args[1].is_int() && hay.is_ascii() {
+                let h = hay.as_bytes();
+                let pos = (args[1].as_int().max(0) as usize).min(h.len());
+                return Value::bool(if memo == 9 {
+                    h[pos..].starts_with(needle.as_bytes())
+                } else {
+                    h[..pos].ends_with(needle.as_bytes())
+                }).bits();
+            }
+        }
+    }
+    if args.iter().any(|a| a.is_heap() && !vm.heap.is_str_like(a.heap_index())) {
         return crate::codegen::SELF_CALL_DEOPT;
     }
     match vm.string_method(recv.heap_index(), name, args) {
@@ -7595,9 +7690,30 @@ fn arr_lane_call(vm: &mut Vm<'_>, recv: Value, memo: u8, args: &[Value]) -> u64 
         .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits)
 }
 
-/// Zero-allocation, GC-free helper for Tier O D3 `str.includes/startsWith/endsWith/indexOf/lastIndexOf(s)`
-/// and `arr.includes/indexOf(x)` (1-arg). Declines to `SELF_CALL_DEOPT` on ropes,
-/// non-well-formed strings, non-ASCII indexOf, overridden prototypes, or non-plain arrays.
+/// A primitive ASCII needle cannot be a RegExp and never matches inside
+/// a multibyte WTF-8 sequence. No flattening, allocation or user code here.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_str_includes_byte(
+    vm: *mut core::ffi::c_void,
+    recv_bits: u64,
+    byte: u32,
+) -> u64 {
+    let recv = Value::from_bits(recv_bits);
+    // SAFETY: as for jit_str_method, with no borrowed argument window.
+    let vm = unsafe { &mut *(vm as *mut Vm) };
+    if recv.is_heap()
+        && vm.realm_global_objs.is_empty()
+        && vm.string_memo_is_intrinsic(super::builtins::STR_MEMO_INCLUDES, "includes")
+    {
+        if let HeapObj::Str(s) = vm.heap.get(recv.heap_index()) {
+            return Value::bool(s.as_bytes().contains(&(byte as u8))).bits();
+        }
+    }
+    crate::codegen::SELF_CALL_DEOPT
+}
+
+/// Tier O D3 one-argument searches over strings and arrays. A lone-surrogate
+/// needle or a non-ASCII string index needs the full code-unit search.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_d3_str_arr_search(
     vm: *mut core::ffi::c_void,
@@ -7740,7 +7856,7 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
                     Value::UNDEFINED.bits()
                 };
             }
-            if !arg0.is_heap() {
+            if argc != 1 || !arg0.is_heap() {
                 return crate::codegen::SELF_CALL_DEOPT;
             }
             let (HeapObj::Str(hay), HeapObj::Str(needle)) =
@@ -7748,22 +7864,8 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
             else {
                 return crate::codegen::SELF_CALL_DEOPT;
             };
-            if !hay.is_wellformed() || !needle.is_wellformed() {
-                return crate::codegen::SELF_CALL_DEOPT;
-            }
-            let (hs, ns) = (hay.as_str_wf(), needle.as_str_wf());
-            match str_memo {
-                8 => Value::bool(hs.contains(ns)).bits(),
-                9 => Value::bool(hs.starts_with(ns)).bits(),
-                10 => Value::bool(hs.ends_with(ns)).bits(),
-                2 if hay.is_ascii() && needle.is_ascii() => {
-                    Value::int(hs.find(ns).map_or(-1, |p| p as i32)).bits()
-                }
-                15 if hay.is_ascii() && needle.is_ascii() => {
-                    Value::int(hs.rfind(ns).map_or(-1, |p| p as i32)).bits()
-                }
-                _ => crate::codegen::SELF_CALL_DEOPT,
-            }
+            Vm::flat_string_search(name, hay, needle)
+                .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits)
         }
         HeapObj::Array(_) if matches!(arr_memo, 2 | 3 | 4 | 20 | 27) => {
             let Some(name) = arr_lane_name(arr_memo) else {
@@ -7779,8 +7881,8 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
                 return crate::codegen::SELF_CALL_DEOPT;
             }
             match arr_memo {
-                3 | 4 => vm
-                    .array_search_dense(idx, arr_memo == 4, &[arg0])
+                3 | 4 | 20 if argc == 1 => vm
+                    .array_search_dense(idx, name, &[arg0])
                     .map_or(crate::codegen::SELF_CALL_DEOPT, Value::bits),
                 27 if argc == 1 && arg0.is_int() => {
                     let HeapObj::Array(items) = vm.heap.get(idx) else {
@@ -7800,44 +7902,6 @@ pub(crate) extern "win64" fn jit_d3_str_arr_search(
                     } else {
                         elem.bits()
                     }
-                }
-                20 if argc == 1 => {
-                    let HeapObj::Array(items) = vm.heap.get(idx) else {
-                        return crate::codegen::SELF_CALL_DEOPT;
-                    };
-                    if items.iter().any(|v| v.is_hole()) {
-                        return crate::codegen::SELF_CALL_DEOPT;
-                    }
-                    let arg_str = arg0.is_heap().then(|| arg0.heap_index()).filter(|&si| {
-                        matches!(vm.heap.get(si), HeapObj::Str(_))
-                    });
-                    if arg0.is_number() && !arg0.is_int() {
-                        return crate::codegen::SELF_CALL_DEOPT;
-                    }
-                    for i in (0..items.len()).rev() {
-                        let elem = items[i];
-                        if elem.bits() == arg0.bits() {
-                            return Value::int(i as i32).bits();
-                        }
-                        if elem.is_number() && arg0.is_number() {
-                            let ef = if elem.is_int() { elem.as_int() as f64 } else { elem.as_f64() };
-                            let af = arg0.as_int() as f64;
-                            if ef == af {
-                                return Value::int(i as i32).bits();
-                            }
-                        } else if let Some(asi) = arg_str {
-                            if elem.is_heap() {
-                                if let (HeapObj::Str(a), HeapObj::Str(b)) =
-                                    (vm.heap.get(elem.heap_index()), vm.heap.get(asi))
-                                {
-                                    if a.as_bytes() == b.as_bytes() {
-                                        return Value::int(i as i32).bits();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Value::int(-1).bits()
                 }
                 2 => {
                     if vm.heap.gc_requested || vm.gc_stress {
@@ -8352,12 +8416,7 @@ fn exec_spans_non_ascii(
     }
     let unicode = (fbits & ITFB_UNICODE) != 0;
     let found = match vm.heap.get(re_idx) {
-        HeapObj::RegExp(re) => match (unicode, sticky) {
-            (true, true) => re.regex.match_at_utf16(&u16s, start),
-            (false, true) => re.regex.match_at_ucs2(&u16s, start),
-            (true, false) => re.regex.find_from_utf16(&u16s, start).next(),
-            (false, false) => re.regex.find_from_ucs2(&u16s, start).next(),
-        },
+        HeapObj::RegExp(re) => re.regex.find_first_units(&u16s, start, unicode, sticky),
         _ => None,
     };
     vm.regex_subject_units_put(input, u16s);
@@ -9712,7 +9771,7 @@ pub(crate) extern "win64" fn jit_str_matchall_count_reg(
 /// `re.lastIndex = 0` and updating legacy `RegExp` statics on match, or
 /// returns `SELF_CALL_DEOPT` with zero observable effects.
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_match_count_reg(
+pub(crate) extern "win64" fn jit_str_match_count_reg<const REQUIRE_MATCH: bool>(
     vm: *mut core::ffi::c_void,
     recv_bits: u64,
     re_bits: u64,
@@ -9736,7 +9795,7 @@ pub(crate) extern "win64" fn jit_str_match_count_reg(
     let Some(re) = vm.as_regexp(re_val) else {
         return SELF_CALL_DEOPT;
     };
-    if let Some(count) = vm.regexp_match_count_direct(re, recv) {
+    if let Some(count) = vm.regexp_match_count_direct(re, recv, REQUIRE_MATCH) {
         super::builtins::builtin_stats_count(vm, recv, "match");
         super::proxy_regexp::rxstats::count_string_call_direct_hit(false, true);
         return count as u32 as u64;
@@ -9956,7 +10015,6 @@ pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
     callee_bits: u64,
 ) -> u64 {
     use crate::codegen::SELF_CALL_DEOPT;
-    use super::proxy_regexp::{ITFB_GLOBAL, ITFB_STICKY};
     let vm = unsafe { &mut *(vm as *mut Vm) };
     if !crate::vm::opt_d3_regexp_replace_nomatch_enabled()
         || !string_regexp_call_direct_enabled()
@@ -9986,11 +10044,7 @@ pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
         crate::bytecode::RegExpMethod::Replace,
         Value::from_bits(callee_bits),
     ) || vm.regexp_has_own_props(re_idx)
-        || !if crate::vm::gc_trace_side_bloom_enabled() {
-            vm.regexp_replace_fast_ok_checked(re_idx, false)
-        } else {
-            vm.regexp_replace_fast_ok(re_idx)
-        }
+        || !vm.regexp_replace_fast_ok_checked(re_idx, false)
     {
         return SELF_CALL_DEOPT;
     }
@@ -9998,7 +10052,7 @@ pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
     let repl_pure = (repl.is_heap()
         && matches!(
             vm.heap.get(repl.heap_index()),
-            HeapObj::Str(_) | HeapObj::Cons { .. }
+            HeapObj::Str(_) | HeapObj::Cons { .. } | HeapObj::Func(_) | HeapObj::Closure { .. }
         ))
         || vm.is_callable(repl);
     if !repl_pure {
@@ -10006,13 +10060,7 @@ pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
     }
     let no_match = match (vm.heap.get(s_idx), vm.heap.get(re_idx)) {
         (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
-            let fb = r.core.flag_bits;
-            if (fb & ITFB_STICKY) != 0
-                || !r.last_index.is_int()
-                || ((fb & ITFB_GLOBAL) != 0 && r.last_index != Value::int(0))
-            {
-                return SELF_CALL_DEOPT;
-            }
+            // The replace guard has checked stickiness and lastIndex.
             let subj_b = sj.as_bytes();
             match r.core.ascii_dispatch_cached() {
                 crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
@@ -10186,7 +10234,7 @@ pub(crate) extern "win64" fn jit_str_match_bool_lit_reg(
 
 /// Zero-`NewRegExp` twin of [`jit_str_match_count_reg`] (`37A`).
 #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-pub(crate) extern "win64" fn jit_str_match_count_lit_reg(
+pub(crate) extern "win64" fn jit_str_match_count_lit_reg<const REQUIRE_MATCH: bool>(
     vm_ptr: *mut core::ffi::c_void,
     recv_bits: u64,
     lit_packed: u64,
@@ -10197,7 +10245,7 @@ pub(crate) extern "win64" fn jit_str_match_count_lit_reg(
     let Ok(Some(re)) = vm.regexp_lit_cached_vehicle(func_id, pat, flg) else {
         return crate::codegen::SELF_CALL_DEOPT;
     };
-    jit_str_match_count_reg(vm_ptr, recv_bits, Value::heap(re).bits(), callee_bits)
+    jit_str_match_count_reg::<REQUIRE_MATCH>(vm_ptr, recv_bits, Value::heap(re).bits(), callee_bits)
 }
 
 /// Zero-`NewRegExp` twin of [`jit_str_matchall_count_reg`] (`37A`).
@@ -10693,8 +10741,8 @@ pub(crate) extern "win64" fn jit_d3_captured_pure(
 
 /// Pure D3 helper for captured `String.prototype.slice` / `substring`
 /// (`GetProp` + `CallWithThis` with 1 or 2 args). Never runs GC or user JS;
-/// declines via `SELF_CALL_DEOPT` when GC is pending, receiver is non-ASCII,
-/// arguments are non-integral, or `callee_bits` is not the pristine intrinsic.
+/// declines via `SELF_CALL_DEOPT` when GC is pending, a partial slice needs
+/// UTF-16 indexing, arguments are non-integral, or the callee is overridden.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_d3_captured_str_slice(
     vm: *mut core::ffi::c_void,
@@ -10753,60 +10801,10 @@ fn d3_str_slice(
             return SELF_CALL_DEOPT;
         }
     }
-    let as_i64 = |v: Value| -> Option<i64> {
-        if v.is_int() {
-            Some(v.as_int() as i64)
-        } else if v.is_number() {
-            let d = v.as_f64();
-            (d.fract() == 0.0 && d.abs() < 9.007_199_254_740_992e15).then_some(d as i64)
-        } else {
-            None
-        }
-    };
-    let a = Value::from_bits(arg0_bits);
-    let Some(ax) = (if a == Value::UNDEFINED { Some(0) } else { as_i64(a) }) else {
+    let Some(bounds) = str_slice_indices(Value::from_bits(arg0_bits), Value::from_bits(arg1_bits)) else {
         return SELF_CALL_DEOPT;
     };
-    let b = Value::from_bits(arg1_bits);
-    let bx = if b == Value::UNDEFINED {
-        None
-    } else {
-        let Some(v) = as_i64(b) else {
-            return SELF_CALL_DEOPT;
-        };
-        Some(v)
-    };
-    if matches!(vm.heap.get(idx), HeapObj::Cons { .. }) {
-        vm.heap.flatten(idx);
-    }
-    let len = match vm.heap.get(idx) {
-        HeapObj::Str(js) if js.is_ascii() => js.units() as i64,
-        _ => return SELF_CALL_DEOPT,
-    };
-    let (mut x, mut y) = (ax, bx.unwrap_or(len));
-    if mode & 1 != 0 {
-        if x < 0 {
-            x += len;
-        }
-        if y < 0 {
-            y += len;
-        }
-        x = x.clamp(0, len);
-        y = y.clamp(0, len);
-        if x >= y {
-            return Value::heap(crate::heap::INTERN_EMPTY).bits();
-        }
-    } else {
-        x = x.clamp(0, len);
-        y = y.clamp(0, len);
-        if x > y {
-            core::mem::swap(&mut x, &mut y);
-        }
-    }
-    if x == 0 && y == len {
-        return recv_bits;
-    }
-    vm.ascii_slice_value(idx, x as usize..y as usize).bits()
+    str_slice_result(vm, idx, bounds, mode & 1 != 0, true)
 }
 
 /// [`jit_str_at`] for `charAt`.
@@ -12668,12 +12666,15 @@ pub(crate) fn dict_prop_memo_put(
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline(always)]
 fn shape_prop_memo_bucket(shape: u32, key_id: u32) -> usize {
-    let h = shape.wrapping_mul(0x9E37_79B1) ^ key_id.wrapping_mul(0xC2B2_AE35);
-    if crate::vm::mega_memo_compact_enabled() {
-        ((h >> 21) as usize & (crate::vm::SHAPE_PROP_MEMO_BUCKETS_COMPACT - 1)) * 2
+    // Match the native read and write probes. Mix the key while the
+    // receiver shape is loading, then use the low bits of sequential shapes.
+    let buckets = if crate::vm::mega_memo_compact_enabled() {
+        crate::vm::SHAPE_PROP_MEMO_BUCKETS_COMPACT
     } else {
-        ((h >> 19) as usize & (crate::vm::SHAPE_PROP_MEMO_BUCKETS - 1)) * 2
-    }
+        crate::vm::SHAPE_PROP_MEMO_BUCKETS
+    };
+    let key = key_id.wrapping_mul(0xC2B2_AE35) >> (32 - buckets.ilog2());
+    ((key ^ shape) as usize & (buckets - 1)) * 2
 }
 
 /// Record a canonical megamorphic `(shape, key_id) -> (slot, writable)` entry
@@ -12734,12 +12735,16 @@ pub(crate) fn shape_prop_memo_is_class_miss(vm: &Vm, shape: u32, key_id: u32) ->
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const CLASS_PROP_GETTER: u32 = 2;
 
-/// 2-way bucket base index into `Vm::class_prop_memo` (4096 buckets × 2 ways = 8192 slots).
+/// 2-way bucket base index into `Vm::class_prop_memo` (1024 compact / 4096 legacy buckets).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[inline(always)]
 fn class_prop_memo_bucket(class_id: u32, key_id: u32) -> usize {
     let h = class_id.wrapping_mul(0x9E37_79B1) ^ key_id.wrapping_mul(0xC2B2_AE35);
-    ((h >> 20) as usize & (crate::vm::CLASS_PROP_MEMO_BUCKETS - 1)) * 2
+    if crate::vm::class_memo_compact_enabled() {
+        ((h >> 22) as usize & (crate::vm::CLASS_PROP_MEMO_BUCKETS_COMPACT - 1)) * 2
+    } else {
+        ((h >> 20) as usize & (crate::vm::CLASS_PROP_MEMO_BUCKETS - 1)) * 2
+    }
 }
 
 /// Probe `Vm::class_prop_memo` (2-way) for a class method or proved-absent property
@@ -12795,7 +12800,12 @@ pub(crate) fn class_prop_memo_get_getter(vm: &Vm, class_id: u32, key_id: u32) ->
 #[inline(always)]
 fn class_prop_memo_insert(vm: &mut Vm, entry: crate::vm::ClassPropMemo) {
     if vm.class_prop_memo.is_empty() {
-        vm.class_prop_memo = vec![crate::vm::ClassPropMemo::EMPTY; crate::vm::CLASS_PROP_MEMO_SLOTS];
+        let slots = if crate::vm::class_memo_compact_enabled() {
+            crate::vm::CLASS_PROP_MEMO_SLOTS_COMPACT
+        } else {
+            crate::vm::CLASS_PROP_MEMO_SLOTS
+        };
+        vm.class_prop_memo = vec![crate::vm::ClassPropMemo::EMPTY; slots];
         vm.class_prop_memo_raw = vm.class_prop_memo.as_ptr() as u64;
     }
     let b = class_prop_memo_bucket(entry.class_id, entry.key_id);
@@ -20170,21 +20180,19 @@ impl Vm<'_> {
     #[inline(never)]
     fn adopt_lazy_handlers_slow(&mut self, frame: usize) {
         let base = self.frames[frame].base;
-        let mut mine: Vec<Handler> = Vec::new();
+        // Retain visits deferrals in push order. Transfer directly to the
+        // frame, borrowing a pooled buffer only on the first matching entry.
+        let hs = &mut self.frames[frame].handlers;
+        let pool = &mut self.handler_pool;
         self.lazy_handlers.retain(|&(b, h)| {
             if b == base {
-                mine.push(h);
+                if hs.capacity() == 0 {
+                    *hs = crate::vm::handler_pool::take(pool);
+                }
+                hs.push(h);
             }
             b < base
         });
-        if mine.is_empty() {
-            return;
-        }
-        let hs = &mut self.frames[frame].handlers;
-        if hs.capacity() == 0 {
-            *hs = crate::vm::handler_pool::take(&mut self.handler_pool);
-        }
-        hs.extend(mine);
     }
 
     /// A throw pending as the activation the transient frame `stop` finishes
@@ -20407,7 +20415,7 @@ impl<'p> Vm<'p> {
     /// The tail of [`Vm::static_builtin_is_intrinsic`] once the namespace's
     /// receiver slot is known (`u32::MAX` for an absent one).
     #[inline]
-    fn native_on_intrinsic_receiver(
+    pub(super) fn native_on_intrinsic_receiver(
         &self,
         intrinsic_receiver: u32,
         native_id: u16,

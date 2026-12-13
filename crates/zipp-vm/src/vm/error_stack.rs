@@ -18,7 +18,7 @@
 //! starts (`New`, `NewSpread`, `super(...)`, `DirectEval`; `sync_top_ip`),
 //! which keeps the dispatch loop's hot arms as they were. So the top frame of
 //! an error the engine raises itself (`null.x`) has no position
-//! (`forget_top_position`), and one a native creates when called without
+//! (`NO_POS`), and one a native creates when called without
 //! `new` reports that frame's last call. A compiled caller's `new` names its
 //! function even when it has no interpreter frame (`jit_new_site`); other
 //! frames the native tiers run without one do not appear, and a strict tail
@@ -39,7 +39,7 @@ const STACK_LIMIT: usize = 10;
 const CONSTRUCT: u64 = 1 << 31;
 
 /// A frame's flag that its instruction is not known: the top frame of an
-/// error the engine raised itself (`forget_top_position`).
+/// error the engine raised itself.
 const NO_POS: u64 = 1 << 30;
 
 /// `Vm::jit_new_site` while no compiled code is constructing.
@@ -78,16 +78,25 @@ impl Kept {
             self.len += 1;
         }
     }
+
+    fn stack(&self) -> ErrorStack {
+        if self.len <= SHORT {
+            // Unused entries are zero. Copy a fixed-width prefix straight
+            // into the inline stack instead of clearing and filling it again.
+            let frames = *self.frames.first_chunk::<SHORT>().unwrap();
+            ErrorStack::Short { len: self.len as u8, frames }
+        } else {
+            ErrorStack::Frames(self.frames[..self.len].into())
+        }
+    }
 }
 
 impl ErrorStack {
-    fn new(frames: &[u64]) -> ErrorStack {
-        if frames.len() <= SHORT {
-            let mut short = [0; SHORT];
-            short[..frames.len()].copy_from_slice(frames);
-            ErrorStack::Short { len: frames.len() as u8, frames: short }
-        } else {
-            ErrorStack::Frames(frames.into())
+    pub(super) fn payload_bytes(&self) -> usize {
+        match self {
+            ErrorStack::Short { .. } => 0,
+            ErrorStack::Frames(frames) => std::mem::size_of_val(&frames[..]),
+            ErrorStack::Text(text) => text.len(),
         }
     }
 
@@ -96,14 +105,6 @@ impl ErrorStack {
             ErrorStack::Frames(frames) => frames,
             ErrorStack::Short { len, frames } => &frames[..*len as usize],
             ErrorStack::Text(_) => &[],
-        }
-    }
-
-    fn frames_mut(&mut self) -> &mut [u64] {
-        match self {
-            ErrorStack::Frames(frames) => frames,
-            ErrorStack::Short { len, frames } => &mut frames[..*len as usize],
-            ErrorStack::Text(_) => &mut [],
         }
     }
 }
@@ -129,8 +130,17 @@ impl<'p> Vm<'p> {
     /// the frame that ran `new MyErr`, leaving out the constructors' own
     /// activations, as V8 leaves them out.
     pub(crate) fn mark_constructed_error_data(&mut self, idx: u32, new_target: Value) {
-        self.error_data.insert(idx);
+        self.capture_error_stack(idx, new_target, false);
+    }
+
+    pub(super) fn capture_error_stack(&mut self, idx: u32, new_target: Value, internal: bool) {
         if self.frames.is_empty() {
+            // A native can construct an error without a JS caller. Keep
+            // its brand even then, preserving any previously captured text.
+            self.error_stacks.entry(idx).or_insert_with(|| ErrorStack::Short {
+                len: 0,
+                frames: [0; SHORT],
+            });
             return;
         }
         let skip = if new_target == Value::UNDEFINED {
@@ -143,7 +153,8 @@ impl<'p> Vm<'p> {
         // either as the interpreter frame its region runs in, whose ip it
         // corrects, or as no frame at all.
         let (site, depth) = self.jit_new_site;
-        let site = (site != NO_JIT_SITE && depth <= self.frames.len()).then(|| {
+        let compiled = cfg!(all(feature = "jit", target_arch = "x86_64"));
+        let site = (compiled && site != NO_JIT_SITE && depth <= self.frames.len()).then(|| {
             let (func, ip) = ((site >> 32) as u32, site as u32 as u64);
             (depth, func, (func as u64) << 32 | ((ip + 1) & (NO_POS - 1)))
         });
@@ -168,21 +179,12 @@ impl<'p> Vm<'p> {
         if let Some((0, _, at)) = site {
             kept.push(at);
         }
-        self.error_stacks.insert(idx, ErrorStack::new(&kept.frames[..kept.len]));
-    }
-
-    /// Mark the innermost frame of error object `idx`'s stack as having no
-    /// known position: an error the engine raised from an instruction the
-    /// interpreter did not record (see the module docs). Better no line than
-    /// the line of that frame's last call.
-    pub(crate) fn forget_top_position(&mut self, idx: u32) {
-        if let Some(top) = self
-            .error_stacks
-            .get_mut(&idx)
-            .and_then(|stack| stack.frames_mut().first_mut())
-        {
-            *top |= NO_POS;
+        // The engine's own throws can occur at unrecorded instructions.
+        // Mark the innermost frame after accounting for any compiled caller.
+        if internal && kept.len != 0 {
+            kept.frames[0] |= NO_POS;
         }
+        self.error_stacks.insert(idx, kept.stack());
     }
 
     /// The `stack` of error object `idx`: its header and frames, formatted
@@ -260,6 +262,50 @@ impl<'p> Vm<'p> {
         match &self.script_name {
             Some(name) if self.is_main_func(func) => name.to_string(),
             _ => "<anonymous>".to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frameless_errors_keep_their_brand_header_and_shape_until_collection() {
+        let src = "Error; RangeError; AggregateError;";
+        let ast = crate::front::parse_script(src).expect("source parses");
+        let program = crate::compile::compile_program(&ast, src).expect("source compiles");
+        let mut vm = Vm::new(&program);
+        vm.run().expect("script runs");
+        assert!(vm.frames.is_empty());
+
+        for (raw, rejection, header) in [
+            ("RangeError: \u{03c0}: x", false, "RangeError: \u{03c0}: x"),
+            ("Other:kind: \u{03c0}", false, "Error: Other:kind: \u{03c0}"),
+            ("Other:kind: \u{03c0}", true, "Error: \u{03c0}"),
+            ("AggregateError: x", false, "AggregateError: x"),
+            ("AggregateError: x", true, "Error: x"),
+            ("RangeError: ", false, "RangeError"),
+            ("RangeError:x", false, "Error: RangeError:x"),
+        ] {
+            let err = if rejection {
+                vm.error_from_thrown(raw)
+            } else {
+                vm.alloc_error_from_message(raw)
+            };
+            vm.with_host_roots(&[err], |vm| {
+                vm.collect_major_now();
+                let branded = vm.call_native(native::ERROR_IS_ERROR, Value::UNDEFINED, &[err]).unwrap();
+                assert_eq!(branded, Value::bool(true));
+                let HeapObj::Object(map) = vm.heap.get(err.heap_index()) else {
+                    panic!("expected an error object");
+                };
+                map.verify_shape().expect("message descriptor agrees with its shape");
+                let text = vm.call_native(native::ERROR_STACK_GET, err, &[]).unwrap();
+                assert_eq!(vm.display(text), header);
+            });
+            vm.collect_major_now();
+            assert!(!vm.error_stacks.contains_key(&err.heap_index()));
         }
     }
 }

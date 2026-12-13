@@ -146,6 +146,7 @@ impl<'s> Parser<'s> {
         Ok(Program {
             goal,
             strict: self.ctx.strict,
+            dynamic_names: self.dynamic_names(),
             directives,
             body,
         })
@@ -938,16 +939,15 @@ impl<'s> Parser<'s> {
             _ => BindKind::Let,
         };
         let mut names = Vec::new();
-        collect_pattern_names(pat, &mut names);
-        for n in names {
+        for n in binding_names(pat, &mut names) {
             // `let let` is always an error, in either mode.
-            if bk.is_lexical_kind() && &*n == "let" {
+            if bk.is_lexical_kind() && n.as_ref() == "let" {
                 return Err(SyntaxError::new(
                     "SyntaxError: 'let' is not a valid name for a lexical declaration",
                     pos,
                 ));
             }
-            self.declare(&n, bk, pos)?;
+            self.declare(n, bk, pos)?;
         }
         Ok(())
     }
@@ -1630,9 +1630,8 @@ impl<'s> Parser<'s> {
                 // legal in sloppy code (strictness is enforced by the binding
                 // reader, which rejects `let` as a reserved word under strict).
                 let mut names = Vec::new();
-                collect_pattern_names(&p, &mut names);
-                for n in names {
-                    self.declare(&n, BindKind::Let, pos)?;
+                for n in binding_names(&p, &mut names) {
+                    self.declare(n, BindKind::Let, pos)?;
                 }
                 self.expect(Punct::RParen, true)?;
                 Some(p)
@@ -1712,6 +1711,20 @@ impl<'s> Parser<'s> {
 impl BindKind {
     pub(crate) fn is_lexical_kind(self) -> bool {
         matches!(self, BindKind::Let | BindKind::Const | BindKind::Class)
+    }
+}
+
+/// Borrow a plain binding directly. Only destructuring needs scratch space,
+/// which can be reused across a whole parameter list.
+pub(crate) fn binding_names<'a>(pat: &'a Pattern, scratch: &'a mut Vec<Name>) -> &'a [Name] {
+    match pat {
+        Pattern::Ident(n) => std::slice::from_ref(n),
+        Pattern::Assign { left, .. } | Pattern::Rest(left) => binding_names(left, scratch),
+        _ => {
+            scratch.clear();
+            collect_pattern_names(pat, scratch);
+            scratch
+        }
     }
 }
 

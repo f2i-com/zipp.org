@@ -229,7 +229,17 @@ impl Value {
                     return Value::int(i);
                 }
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            // Wasm's saturating cast cannot trap. An exact round trip rejects
+            // clamped values, fractions and NaNs. Comparing bits also keeps
+            // -0 separate from the +0 produced by converting integer zero.
+            #[cfg(target_arch = "wasm32")]
+            {
+                let i = n as i32;
+                if (i as f64).to_bits() == n.to_bits() {
+                    return Value::int(i);
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
             if n >= i32::MIN as f64 && n <= i32::MAX as f64 {
                 let i = n as i32;
                 if i as f64 == n && !(i == 0 && n.is_sign_negative()) {
@@ -489,6 +499,18 @@ mod tests {
     }
 
     #[test]
+    fn guarded_number_conversion_agrees_for_every_numeric_prefix() {
+        for hi in 0..=u16::MAX {
+            for payload in [0, 1, 1 << 47, PAYLOAD_MASK] {
+                let v = Value((u64::from(hi) << TAG_SHIFT) | payload);
+                if v.is_number() {
+                    assert_eq!(v.as_number_f64().to_bits(), v.as_f64().to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn num_narrows_integers_to_int() {
         let v = Value::num(42.0);
         assert!(v.is_int());
@@ -531,9 +553,13 @@ mod tests {
         let max = i32::MAX as f64;
         let cases = [
             0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1e-310, -1e-310, min, max, min - 1.0, max + 1.0,
-            min + 0.5, max - 0.5, 4294967296.0, 4294967297.0, -4294967296.0, 2147483648.0,
+            min + 0.5, max - 0.5, max + 0.5, 4294967296.0, 4294967297.0, -4294967296.0, 2147483648.0,
             9007199254740993.0, 1e300, -1e300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
             -f64::NAN, f64::MIN_POSITIVE, f64::MAX, f64::MIN,
+            f64::from_bits(min.to_bits() - 1), f64::from_bits(min.to_bits() + 1),
+            f64::from_bits(max.to_bits() - 1), f64::from_bits(max.to_bits() + 1),
+            f64::from_bits(1), f64::from_bits((1_u64 << 63) | 1),
+            f64::from_bits(TAG_INT | 1), f64::from_bits(TAG_HEAP | 1),
         ];
         for n in cases {
             let v = Value::num(n);

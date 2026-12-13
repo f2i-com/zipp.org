@@ -67,6 +67,63 @@ log("many", Object.keys(many).length, many.k39, show(many, "k20"));
 class C { constructor() { this.a = 1; } }
 var c = new C();
 log("class instance", Reflect.set(c, "b", 2), c.b, c instanceof C, JSON.stringify(Object.keys(c)));
+
+// A descriptor may produce a new value on every access. It must be read
+// exactly once, before resolving any defineProperty trap on the target.
+var events = [];
+var descriptor = {
+    get enumerable() { events.push("enumerable"); return true; },
+    get value() { events.push("value"); return { n: events.length }; }
+};
+var handler = {
+    get defineProperty() {
+        events.push("lookup");
+        return function (target, key, fields) {
+            events.push(Object.keys(fields).join("+") + "=" + fields.value.n);
+            return Reflect.defineProperty(target, key, fields);
+        };
+    }
+};
+var target = new Proxy({}, handler);
+log("reflect", Reflect.defineProperty(target, "r", descriptor), events.join("/"), target.r.n);
+events = [];
+Object.defineProperty(target, "o", descriptor);
+log("object", events.join("/"), target.o.n);
+var first = Object.create(null);
+first.value = 20;
+var bag = {
+    get first() {
+        Object.defineProperty(bag, "second", {enumerable: true});
+        return first;
+    }
+};
+Object.defineProperty(bag, "second", {
+    configurable: true,
+    get() {
+        Object.prototype.writable = true;
+        first.value = 41;
+        return { value: 22 };
+    }
+});
+var pair = {};
+try { Object.defineProperties(pair, bag); } finally { delete Object.prototype.writable; }
+log("snapshot", show(pair, "first"), show(pair, "second"));
+var writes = 0;
+var forbidden = new Proxy({}, { defineProperty() { writes++; return true; } });
+try {
+    Object.defineProperties(forbidden, new Proxy({ a: { value: 1 }, b: { get: 42 } }, {}));
+} catch (e) {
+    log("validation", e.name, writes);
+}
+var list = [{ value: 1 }, , { value: 3 }];
+Object.defineProperty(list, "1", { value: { value: 2 }, enumerable: false });
+var fromList = Object.defineProperties({}, list);
+log("array bag", Object.getOwnPropertyNames(fromList).join(), fromList[2]);
+var indices = [];
+for (var k of ["0", "01", "+1", "4294967295", "3"]) {
+    Object.defineProperty(indices, k, {value: k, enumerable: true});
+}
+log("indices", indices.length, Object.keys(indices).join());
 console.log(out.join("\n"));
 "##;
 
@@ -82,6 +139,17 @@ fn node_output(source: &str) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+#[test]
+fn wrapped_function_as_descriptor_bag() {
+    let out = zipp_vm::run(r#"
+        const bag = new ShadowRealm().evaluate("() => {}");
+        Object.defineProperty(bag, "x", {value: {value: 42}, enumerable: true});
+        console.log(Object.defineProperties({}, bag).x);
+    "#).expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(out.output, ["42"]);
 }
 
 #[test]

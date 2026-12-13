@@ -901,43 +901,74 @@ pub fn stmts_refs_each<const N: usize>(body: &[Stmt], names: [&str; N]) -> [bool
     names.map(|n| refs.contains(n))
 }
 
-/// Top-level lexical bindings of an arrow block (`lex`) together with those
-/// requiring early TDZ cells (`early_cell`): classes, non-simple-single
-/// `let`/`const` declarations, and simple-single declarations referenced by an
-/// earlier statement. Uses borrowed names and a lazy-skip filter so skipped
-/// nested functions are neither re-scanned unfiltered nor allocated per ref.
-pub fn arrow_entry_lexicals(stmts: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
-    let mut lex = HashSet::default();
+/// Direct lexical bindings in the deterministic order used to assign TDZ
+/// registers. Keep the const flag next to its borrowed name so destructuring
+/// only needs one walk and we need neither owned keys nor a second set.
+#[inline(never)]
+pub(crate) fn direct_lexicals(stmts: &[Stmt]) -> Vec<(&str, bool)> {
+    let mut lex = Vec::new();
+    let mut names = Vec::new();
+    for stmt in stmts {
+        match stmt {
+            Stmt::VarDecl(d) if d.kind.is_lexical() => {
+                let is_const = matches!(
+                    d.kind,
+                    VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+                );
+                for decl in &d.decls {
+                    if let Pattern::Ident(n) = &decl.id {
+                        lex.push((n.as_ref(), is_const));
+                    } else {
+                        pattern_ident_strs(&decl.id, &mut names);
+                        for n in names.drain(..) {
+                            lex.push((n, is_const));
+                        }
+                    }
+                }
+            }
+            Stmt::ClassDecl(c) => {
+                if let Some(id) = &c.name {
+                    lex.push((id.as_ref(), false));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Match set semantics even for repeated names: any const wins.
+    crate::cold_sort::sort_unstable_by(&mut lex, |a, b| {
+        a.0.cmp(b.0).then_with(|| b.1.cmp(&a.1))
+    });
+    lex.dedup_by_key(|item| item.0);
+    lex
+}
+
+/// Arrow block bindings together with those requiring early TDZ cells.
+/// The lazy-skip filter includes variable names but excludes classes.
+pub(crate) fn arrow_entry_lexicals(stmts: &[Stmt]) -> (Vec<(&str, bool)>, HashSet<String>) {
+    let lex = direct_lexicals(stmts);
     let mut early_cell = HashSet::default();
+    if lex.is_empty() {
+        return (lex, early_cell);
+    }
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     let mut lex_filter = Names::default();
     let mut last_lex: usize = 0;
     for (i, s) in stmts.iter().enumerate() {
         match s {
             Stmt::VarDecl(d) if d.kind.is_lexical() => {
+                #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
                 for decl in &d.decls {
-                    let mut names = Names::default();
-                    pattern_names(&decl.id, &mut names);
-                    for n in names {
-                        lex.insert(n.to_string());
-                        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
-                        lex_filter.insert(n);
-                    }
+                    pattern_names(&decl.id, &mut lex_filter);
                 }
                 last_lex = i;
             }
             Stmt::ClassDecl(c) => {
                 if let Some(id) = &c.name {
-                    let name = id.to_string();
-                    lex.insert(name.clone());
-                    early_cell.insert(name);
+                    early_cell.insert(id.to_string());
                 }
             }
             _ => {}
         }
-    }
-    if lex.is_empty() {
-        return (lex, early_cell);
     }
     let needs_walk = stmts.iter().enumerate().any(|(i, s)| match s {
         Stmt::VarDecl(d) if d.kind.is_lexical() => {
@@ -1202,6 +1233,19 @@ fn params_free<'a>(p: &'a Params, bound: &[&str], out: &mut Names<'a>) {
     }
 }
 
+/// Parameter patterns contain every binding, including defaults and rest.
+/// The compiler's temporary slots for destructuring are not identifiers.
+fn capture_parameters(params: Option<&Params>) -> Names<'_> {
+    let mut bound = Names::default();
+    if let Some(params) = params {
+        bound.reserve(params.items.len());
+        for item in &params.items {
+            pattern_names(item, &mut bound);
+        }
+    }
+    bound
+}
+
 /// The function's own bindings that some directly-nested function captures.
 ///
 /// `params_ast` is the function's parameter list: a closure written in a
@@ -1210,11 +1254,15 @@ fn params_free<'a>(p: &'a Params, bound: &[&str], out: &mut Names<'a>) {
 /// to be boxed before `bind_params` creates the closure. Scanning only the body
 /// left `x` a plain register, so the default's closure resolved it as a global.
 pub fn captured_locals(
-    params: &[String],
+    self_name: Option<&str>,
     params_ast: Option<&Params>,
     body: &[Stmt],
 ) -> HashSet<String> {
-    let mut bound: Names<'_> = params.iter().map(|s| mk_name(s.as_str())).collect();
+    let mut bound = capture_parameters(params_ast);
+    if let Some(name) = self_name {
+        bound.insert(mk_name(name));
+    }
+    // This walk includes function-scoped var declarations at any depth.
     collect_bound_in_body(body, &mut bound);
     if bound.is_empty() {
         return HashSet::default();
@@ -1240,15 +1288,14 @@ pub fn captured_locals(
 }
 
 /// The same, for an ARROW body — see [`free_vars_arrow`] for why this exists.
-pub fn captured_locals_arrow(
-    params: &[String],
-    params_ast: &Params,
-    body: &ArrowBody,
-) -> HashSet<String> {
+pub fn captured_locals_arrow(params_ast: &Params, body: &ArrowBody) -> HashSet<String> {
     match body {
-        ArrowBody::Block(b) => captured_locals(params, Some(params_ast), &b.stmts),
+        ArrowBody::Block(b) => captured_locals(None, Some(params_ast), &b.stmts),
         ArrowBody::Expr(e) => {
-            let bound: Names<'_> = params.iter().map(|s| mk_name(s.as_str())).collect();
+            let bound = capture_parameters(Some(params_ast));
+            if bound.is_empty() {
+                return HashSet::default();
+            }
             let mut nested_free = Names::default();
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             memo::with_lazy_filter(&bound, || {
@@ -3459,6 +3506,10 @@ fn collect_bound_stmt<'a>(s: &'a Stmt, out: &mut Names<'a>) {
 /// array destructuring, defaults (`= d`), and rest elements — so a destructured
 /// local captured by a nested closure is detected and boxed.
 pub(crate) fn collect_pattern_names(pat: &Pattern, out: &mut HashSet<String>) {
+    if let Pattern::Ident(name) = pat {
+        out.insert(name.to_string());
+        return;
+    }
     let mut names = Names::default();
     pattern_names(pat, &mut names);
     out.extend(names.into_iter().map(|n| n.to_string()));

@@ -91,5 +91,24 @@ for (let round = 0; round < 3; round++) {
   out.push(r.join(" "));
   out.push(viaInline(30000));
 }
+// Compare immediate and runtime divisors at signed and power-of-two boundaries.
+function checkRem(x, d, value) {
+  if (!Object.is(value, x % d)) throw new Error([x, d, value].join(","));
+}
+function checkLarge(x) {
+  checkRem(x, 65537, x % 65537);
+  checkRem(x, 1073741825, x % 1073741825);
+  checkRem(x, 2147483647, x % 2147483647);
+}
+const dividends = [0, 1, 2, 3, 7, 8, 9, 10, 65536, 65537, 1073741825,
+                   2147483646, 2147483647, -0, -12, -3, 1.5, 2 ** 35, NaN, Infinity];
+for (let k = 0; k < 2000; ++k) {
+  const x = dividends[k % dividends.length];
+  checkRem(x, 1, x % 1);
+  checkRem(x, 8, x % 8);
+  checkRem(x, 3, x % 3);
+  checkRem(x, 10, x % 10);
+  checkLarge(x);
+}
 console.log(out.join("\n"));
 "####;

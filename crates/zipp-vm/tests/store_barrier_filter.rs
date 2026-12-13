@@ -5,7 +5,8 @@
 //! primitives stored, with allocation churn between rounds so collections run;
 //! every value is checked. Run interpreted, at the default thresholds, with
 //! every function compiled at once, under GC stress, with the filter off and
-//! with the mirror store off; the expected line is Node 24's.
+//! with the mirror store off. Also force each remembered-set strategy.
+//! The expected line is Node 24's.
 
 const EXPECTED: &str = "10240,0";
 
@@ -33,12 +34,16 @@ fn compiled_stores_keep_young_values() {
         ("gc-stress", Some(("ZIPP_GC_STRESS", "1"))),
         ("filter-off", Some(("ZIPP_NO_BARRIER_FILTER", "1"))),
         ("mirror-store-off", Some(("ZIPP_NO_ARR_SET_MIRROR", "1"))),
+        ("holder-grain", Some(("ZIPP_NO_VALGRAIN_REMSET", "1"))),
+        ("value-grain", Some(("ZIPP_VALGRAIN_SMALL_MAX", "0"))),
     ] {
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(["--exact", "store_barrier_filter_child", "--nocapture"])
             .env("ZIPP_STORE_BARRIER_CHILD", "1")
             .env_remove("ZIPP_NOJIT")
             .env_remove("ZIPP_JIT_THRESHOLD")
+            .env_remove("ZIPP_NO_VALGRAIN_REMSET")
+            .env_remove("ZIPP_VALGRAIN_SMALL_MAX")
             .env_remove("ZIPP_GC_STRESS");
         if let Some((k, v)) = env {
             cmd.env(k, v);
@@ -62,6 +67,7 @@ const out = [];
 class Box { constructor(i) { this.i = i; this.v = null; this.w = 0; } }
 const boxes = []; for (let i = 0; i < 256; i++) boxes.push(new Box(i));
 const slots = new Array(256).fill(null);
+const scratch = new Array(256).fill(null);
 const olds = []; for (let i = 0; i < 256; i++) olds.push({ old: i });
 function churn(n) { let k = 0; for (let g = 0; g < n; g++) { const t = [g, { g }]; if (t[1].g === -1) k++; } return k; }
 churn(300000);
@@ -69,7 +75,11 @@ function fillYoung(round) {
   for (let i = 0; i < 256; i++) {
     const b = boxes[i];
     b.v = { round, i, s: "r" + round + "i" + i };
-    slots[i] = { round, i, tag: "s" + i };
+    // The first holder drops the new value. In value-grain mode its record
+    // must keep the value alive for the second holder across the minor GC.
+    scratch[i] = { round, i, tag: "s" + i };
+    slots[i] = scratch[i];
+    scratch[i] = null;
     b.w = i * round;
   }
 }

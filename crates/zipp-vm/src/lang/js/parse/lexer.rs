@@ -77,29 +77,22 @@ pub struct Lexer<'s> {
     intern_l1: Vec<Option<super::ast::Name>>,
 }
 
-/// ASCII lookup table: non-zero iff byte is valid `IdentifierStart` (`a-z`, `A-Z`, `_`, `$`).
-const ASCII_ID_START: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 128 {
-        let b = i as u8;
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
-            t[i] = 1;
-        }
-        i += 1;
-    }
-    t
-};
-
-/// ASCII lookup table: non-zero iff byte is valid `IdentifierPart` (`a-z`, `A-Z`, `0-9`, `_`, `$`).
-const ASCII_ID_CONT: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0usize;
-    while i < 128 {
-        let b = i as u8;
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-            t[i] = 1;
-        }
+// One byte classification serves both identifier scans and the common case
+// where the next token starts immediately. Leave all non-ASCII bytes, comment
+// prefixes (including Annex B), and whitespace to the full trivia scanner.
+const ID_START: u8 = 1;
+const ID_CONT: u8 = 2;
+const MAY_BE_TRIVIA: u8 = 4;
+const BYTE_CLASS: [u8; 256] = {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < t.len() {
+        t[i] = match i as u8 {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => ID_START | ID_CONT,
+            b'0'..=b'9' => ID_CONT,
+            b'\t'..=b'\r' | b' ' | b'/' | b'<' | b'-' | 0x80..=0xff => MAY_BE_TRIVIA,
+            _ => 0,
+        };
         i += 1;
     }
     t
@@ -587,7 +580,11 @@ impl<'s> Lexer<'s> {
     pub fn next_token(&mut self, regex_allowed: bool) -> LResult<Token> {
         self.saw_newline = false;
         self.legacy_escape = false;
-        self.skip_trivia()?;
+        let mut b = self.peek();
+        if BYTE_CLASS[b as usize] & MAY_BE_TRIVIA != 0 {
+            self.skip_trivia()?;
+            b = self.peek();
+        }
         let newline_before = self.saw_newline;
         let start = self.pos;
 
@@ -600,7 +597,6 @@ impl<'s> Lexer<'s> {
             });
         }
 
-        let b = self.peek();
         let kind = match b {
             b'0'..=b'9' => self.read_number()?,
             b'.' if self.peek_at(1).is_ascii_digit() => self.read_number()?,
@@ -621,7 +617,7 @@ impl<'s> Lexer<'s> {
                 }
             }
             _ => {
-                if ASCII_ID_START[b as usize] != 0 {
+                if BYTE_CLASS[b as usize] & ID_START != 0 {
                     let (name, kw, had_escape) = self.read_ident_and_kw()?;
                     TokenKind::Ident {
                         name,
@@ -664,7 +660,7 @@ impl<'s> Lexer<'s> {
     /// The escaped form is a different token for keyword purposes — `await`
     /// spells the identifier `await`, not the keyword — so the flag has to
     /// survive to the parser.
-    /// Fast path for ASCII-start identifiers: scans with `ASCII_ID_CONT`,
+    /// Fast path for ASCII-start identifiers: scans with `BYTE_CLASS`,
     /// classifies keywords before interning (serving all 57 JS keywords from
     /// the static table with zero hash probes), and falls back to
     /// `read_ident_name` only on escapes or non-ASCII continuation bytes.
@@ -674,7 +670,7 @@ impl<'s> Lexer<'s> {
         let bytes = self.src;
         let len = bytes.len();
         let mut end = start + 1;
-        while end < len && ASCII_ID_CONT[bytes[end] as usize] != 0 {
+        while end < len && BYTE_CLASS[bytes[end] as usize] & ID_CONT != 0 {
             end += 1;
         }
         if end == len || (bytes[end] < 0x80 && bytes[end] != b'\\') {
@@ -706,7 +702,7 @@ impl<'s> Lexer<'s> {
         let bytes = self.src;
         let len = bytes.len();
         let mut end = start;
-        while end < len && ASCII_ID_CONT[bytes[end] as usize] != 0 {
+        while end < len && BYTE_CLASS[bytes[end] as usize] & ID_CONT != 0 {
             end += 1;
         }
         let plain_end = end == len || (bytes[end] < 0x80 && bytes[end] != b'\\');
@@ -777,24 +773,7 @@ impl<'s> Lexer<'s> {
 
     /// This lexer's one allocation of the identifier `s`.
     pub(crate) fn intern(&mut self, s: &str) -> super::ast::Name {
-        if !self.intern_l1.is_empty() {
-            let slot = intern_l1_slot(s.as_bytes());
-            if let Some(n) = &self.intern_l1[slot] {
-                if &**n == s {
-                    return n.clone();
-                }
-            }
-            if let Some(n) = self.names.get(s) {
-                let n = n.clone();
-                self.intern_l1[slot] = Some(n.clone());
-                return n;
-            }
-            let n = super::ast::Name::from(s);
-            self.names.insert(n.clone());
-            self.intern_l1[slot] = Some(n.clone());
-            return n;
-        }
-        if self.names.is_empty() {
+        if self.intern_l1.is_empty() && self.names.is_empty() {
             if let Some(n) = self.few.iter().find(|n| &***n == s) {
                 return n.clone();
             }
@@ -807,12 +786,34 @@ impl<'s> Lexer<'s> {
             }
             return n;
         }
-        if let Some(n) = self.names.get(s) {
-            return n.clone();
+        let slot = if self.intern_l1.is_empty() {
+            None
+        } else {
+            let slot = &mut self.intern_l1[intern_l1_slot(s.as_bytes())];
+            if let Some(n) = slot.as_ref() {
+                if &**n == s {
+                    return n.clone();
+                }
+            }
+            Some(slot)
+        };
+        let n = if let Some(n) = self.names.get(s) {
+            n.clone()
+        } else {
+            let n = super::ast::Name::from(s);
+            self.names.insert(n.clone());
+            n
+        };
+        if let Some(slot) = slot {
+            *slot = Some(n.clone());
         }
-        let n = super::ast::Name::from(s);
-        self.names.insert(n.clone());
         n
+    }
+
+    /// Both identifier readers intern the decoded spelling of non-keywords.
+    /// Lookahead can add extra names but never removes a name.
+    pub(super) fn saw_identifier(&self, name: &str) -> bool {
+        self.names.contains(name) || self.few.iter().any(|n| &**n == name)
     }
 
     /// The value of a `uXXXX` or `u{...}` escape body (the `u` already consumed).
@@ -1382,15 +1383,12 @@ impl<'s> Lexer<'s> {
                 }));
             }
         }
-        let mut text = String::new();
-        self.read_digits_into(&mut text, 10)?;
+        self.scan_digits(10)?;
         if self.peek() == b'.' {
-            text.push('.');
             self.pos += 1;
-            self.read_digits_into(&mut text, 10)?;
-        }
-        // BigInt: only a plain integer may carry the `n` suffix.
-        if self.peek() == b'n' && !text.contains('.') && kind == NumKind::Decimal {
+            self.scan_digits(10)?;
+        } else if self.peek() == b'n' && kind == NumKind::Decimal {
+            let text = self.numeric_text(start).into_owned();
             self.pos += 1;
             self.reject_ident_after(start)?;
             return Ok(TokenKind::BigInt(text));
@@ -1398,9 +1396,7 @@ impl<'s> Lexer<'s> {
         if (self.peek() | 0x20) == b'e' {
             let save = self.pos;
             self.pos += 1;
-            let mut exp = String::new();
             if self.peek() == b'+' || self.peek() == b'-' {
-                exp.push(self.peek() as char);
                 self.pos += 1;
             }
             if !self.peek().is_ascii_digit() {
@@ -1409,21 +1405,27 @@ impl<'s> Lexer<'s> {
                 self.pos = save;
                 return Err(LexError::new("missing exponent digits", start));
             }
-            let mut digits = String::new();
-            self.read_digits_into(&mut digits, 10)?;
-            text.push('e');
-            text.push_str(&exp);
-            text.push_str(&digits);
+            self.scan_digits(10)?;
         }
         self.reject_ident_after(start)?;
-        let value = crate::num_parse::parse_f64(&text).unwrap_or(f64::NAN);
+        let value = crate::num_parse::parse_f64(&self.numeric_text(start)).unwrap_or(f64::NAN);
         Ok(TokenKind::Num(NumLit { value, kind }))
+    }
+
+    /// Borrow the scanned ASCII token unless separators need removing.
+    fn numeric_text(&self, start: usize) -> std::borrow::Cow<'s, str> {
+        let text = std::str::from_utf8(&self.src[start..self.pos]).expect("numeric token is ASCII");
+        if text.as_bytes().contains(&b'_') {
+            text.replace('_', "").into()
+        } else {
+            text.into()
+        }
     }
 
     fn read_radix(&mut self, radix: u32, start: usize) -> LResult<TokenKind> {
         self.pos += 2; // 0x / 0o / 0b
-        let mut text = String::new();
-        self.read_digits_into(&mut text, radix)?;
+        self.scan_digits(radix)?;
+        let text = self.numeric_text(start + 2);
         if text.is_empty() {
             return Err(LexError::new("missing digits after radix prefix", start));
         }
@@ -1444,7 +1446,7 @@ impl<'s> Lexer<'s> {
 
     /// Read digits of `radix`, honouring `_` separators. A separator may not
     /// lead, trail, or repeat.
-    fn read_digits_into(&mut self, out: &mut String, radix: u32) -> LResult<()> {
+    fn scan_digits(&mut self, radix: u32) -> LResult<()> {
         let mut last_was_sep = false;
         let mut any = false;
         loop {
@@ -1467,7 +1469,6 @@ impl<'s> Lexer<'s> {
             if !ok {
                 break;
             }
-            out.push(b as char);
             any = true;
             last_was_sep = false;
             self.pos += 1;

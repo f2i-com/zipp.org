@@ -762,7 +762,10 @@ var __zipp_py = (function () {
         // otherwise): the comparisons' shortcut for exact tuples and lists
         // (`R.richcmp`) stops assuming their dunders are the base ones.
         if (t.userClass !== true) rt.builtinsTouched = true;
-        if (name === "__getattribute__" && t !== TypeType && isSubclass(t, TypeType)) {
+        // Changing a descriptor's protocol can affect unrelated classes
+        // that store its instances as attributes, including dict shadowing.
+        if (name === "__get__" || name === "__set__" ||
+            (name === "__getattribute__" && t !== TypeType && isSubclass(t, TypeType))) {
             rt.bumpEpoch();
             return;
         }
@@ -982,10 +985,18 @@ var __zipp_py = (function () {
             }
         }
         if (name === "__class__") return t;
-        if (dict !== undefined && dict !== null && t.gx[name] === true) {
-            const v = dict.get(name);
-            if (v !== undefined) return v;
-            if (missing !== undefined) return missing;
+        if (dict !== undefined && dict !== null) {
+            // Standard-bytecode callers reach this helper on every read.
+            // Reuse the same class plans as PyGetAttr, invalidated by
+            // forgetName and clearFlags on descriptor or lookup changes.
+            if (t.ga[name] === true) {
+                const v = dict.get(name);
+                if (v !== undefined) return v;
+                if (missing !== undefined && t.gx[name] === true) return missing;
+            } else {
+                const getter = t.gp[name];
+                if (getter !== undefined && typeof getter.c1 === "function") return getter.c1(obj);
+            }
         }
         let attr = cachedType(t, name);
         if (attr === MISSING_ATTR) attr = lookupType(t, name);
@@ -1074,6 +1085,10 @@ var __zipp_py = (function () {
             if (dict !== undefined && dict !== null) {
                 const t = obj.cls || ObjectType;
                 if (t !== T.module) {
+                    if (t.sa[name] === true) {
+                        dict.set(name, value);
+                        return null;
+                    }
                     const attr = cachedType(t, name);
                     if ((attr === undefined || attr === null || typeof attr !== "object" || attr.cls === T.function) && setPlan(t)) {
                         if (t.userClass === true) { t.sa[name] = true; if (t.flagged !== true) noteFlagged(t); }
@@ -2053,23 +2068,20 @@ var __zipp_py = (function () {
         if (attr !== undefined && attr !== null && typeof attr === "object") {
             const ac = attr.cls;
             if (ac === T.function || ac === T.builtin_function_or_method) {
-                const inst = obj !== null && typeof obj === "object" && obj.dict !== undefined ? obj.dict.get(name) : undefined;
+                const inst = obj !== null && typeof obj === "object" && obj.dict != null ? obj.dict.get(name) : undefined;
                 if (inst === undefined) {
-                    if (ac === T.function) {
-                        // The receiver and up to three values straight into
-                        // the parameters when they are exactly the signature.
-                        if (kwargs === null && attr.simple === true && attr.positional === args.length + 1) {
-                            switch (args.length) {
-                                case 0: return attr.code(obj);
-                                case 1: return attr.code(obj, args[0]);
-                                case 2: return attr.code(obj, args[0], args[1]);
-                                case 3: return attr.code(obj, args[0], args[1], args[2]);
-                            }
+                    // Positional entries take the receiver directly. Avoid a
+                    // second argument array for common bound method calls.
+                    if (kwargs === null && attr.unboxSelf !== true) {
+                        switch (args.length) {
+                            case 0: if (typeof attr.c1 === "function") return attr.c1(obj); break;
+                            case 1: if (typeof attr.c2 === "function") return attr.c2(obj, args[0]); break;
+                            case 2: if (typeof attr.c3 === "function") return attr.c3(obj, args[0], args[1]); break;
+                            case 3: if (typeof attr.c4 === "function") return attr.c4(obj, args[0], args[1], args[2]); break;
                         }
-                        const withSelf = [obj]; for (let i = 0; i < args.length; i++) withSelf.push(args[i]);
-                        return invoke(attr, bindArgs(attr, withSelf, kwargs));
                     }
                     const withSelf = [obj]; for (let i = 0; i < args.length; i++) withSelf.push(args[i]);
+                    if (ac === T.function) return invoke(attr, bindArgs(attr, withSelf, kwargs));
                     if (attr.unboxSelf === true && typeof obj === "object") withSelf[0] = unbox(obj);
                     // `builtinArgs` with no keywords and a count the arity
                     // admits returns the array itself.

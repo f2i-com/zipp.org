@@ -710,7 +710,7 @@ impl<'p> Vm<'p> {
             }
             f(self, &buf[..n])
         } else {
-            let buf: Vec<Value> = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+            let buf = self.copy_args_vec(base, arg_base, argc);
             f(self, &buf)
         }
     }
@@ -2151,25 +2151,12 @@ impl<'p> Vm<'p> {
         } else if argc == 1 {
             let a0 = self.get(base, arg_base);
             if a0.is_number() {
-                let n = a0.as_f64();
-                if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-                    return Some(Err(Thrown::from_static(
-                        "RangeError: Invalid array length",
-                    )));
-                }
-                let len = n as usize;
-                if len == 0 {
-                    Vec::new()
-                } else if len > crate::vm::MAX_DENSE_ARRAY_LEN {
-                    virtual_len = Some(len as u32);
-                    Vec::new()
-                } else if len <= crate::heap::ARR_POOL_MAX_CAP {
-                    let mut v = self.heap.take_arr_buf(len);
-                    v.resize(len, Value::HOLE);
-                    v
-                } else {
-                    vec![Value::HOLE; len]
-                }
+                let (items, sparse) = match self.array_ctor_holes(a0.as_f64(), true) {
+                    Ok(parts) => parts,
+                    Err(err) => return Some(Err(err)),
+                };
+                virtual_len = sparse;
+                items
             } else {
                 let mut v = self.heap.take_arr_buf(1);
                 v.push(a0);
@@ -2556,6 +2543,22 @@ impl<'p> Vm<'p> {
         fid: u32,
         closure: u32,
     ) -> Option<Result<Value, Thrown>> {
+        self.call_windowed_with_handler(callee, this, args, fid, closure, None)
+    }
+
+    /// Only dispatch knows the unwind boundary. When its caller will catch
+    /// the pending value, no host-visible error string is needed.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn call_windowed_with_handler(
+        &mut self,
+        callee: Value,
+        this: Value,
+        args: WinArgs<'_>,
+        fid: u32,
+        closure: u32,
+        stop: Option<usize>,
+    ) -> Option<Result<Value, Thrown>> {
         // The run reports in two registers; only a throw or a resumed bail
         // builds a `Result` out of line. Returned as the 24-byte
         // `Option<Result>` it was, the result went through a stack slot that
@@ -2572,6 +2575,9 @@ impl<'p> Vm<'p> {
         match kind {
             WINDOWED_DONE => Some(Ok(Value::from_bits(bits))),
             WINDOWED_NOT_RUN => None,
+            WINDOWED_THREW if stop.is_some_and(|depth| self.handler_within(depth)) => {
+                Some(Err(Thrown(String::new())))
+            }
             _ => Some(self.finish_compiled_windowed(callee, fid, closure, kind, bits)),
         }
     }
@@ -3911,8 +3917,9 @@ impl<'p> Vm<'p> {
             Ok(p) => p,
             Err(e) => return Err(Thrown::from_compile_error(e)),
         };
+        drop(ast);
         if let Some(key) = fn_ctor_key {
-            let (_, base_func) = self.prepare_eval_program(
+            let (_, base_func, _) = self.prepare_eval_program(
                 eval_prog,
                 false,
                 None,

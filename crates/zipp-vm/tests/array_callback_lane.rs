@@ -285,7 +285,14 @@ log('numeric ' + last);
 // 11. calls inside calls, and results kept while many more are made
 function deep(n) { return n === 0 ? 0 : [n].map(function (x) { return deep(x - 1) + 1; })[0]; }
 function nest(a) { return a.some(function (x) { return a.every(function (y) { return a.filter(function (z) { return z <= y; }).length > 0 && x >= 0; }); }); }
-var d11 = 0; for (var i = 0; i < 40; i++) d11 += deep(60);
+var d11 = 0;
+try {
+    for (var i = 0; i < 40; i++) d11 += deep(60);
+} catch (e) {
+    // The sandbox bounds nested native callbacks. Check recovery too.
+    if (!(e instanceof RangeError)) throw e;
+    d11 = e.name + "/" + deep(10);
+}
 log('nested ' + d11 + ' ' + nest([1, 2, 3]) + ' ' + nest([]));
 var kept = [];
 for (var i = 0; i < 4000; i++) { var m11 = lists[i % 7].map(function (x) { return x + i; }); var f11 = toks[i % 4].filter(isTag); if (i % 500 === 0) kept.push(m11, f11.length, lists[i % 7].find(function (x) { return x.length > 2; })); }
@@ -330,7 +337,11 @@ fn array_callback_lane_answers_as_node() {
         r##"answers of each true,true,3,2,true,true,-1,,,true,false,false,true,0,2,[undefined,undefined,undefined],[[1],[2]]"##,
         r##"kinds [10,11,12] true false 2 [1,2] true false 1 1 ["0","1","2"] [true,true,true] [1,NaN,NaN] [0,3,6] throws TypeError true true [0,1,1.4142135623730951] [1,2] [1,2]"##,
         r##"numeric 1000,334,true,true,50,-1,41,42,[] | 64,21,false,false,50,-1,45,2.5,["string","object","object"]"##,
-        r##"nested 2400 true false"##,
+        if cfg!(feature = "safe-sandbox") {
+            "nested RangeError/10 true false"
+        } else {
+            "nested 2400 true false"
+        },
         r##"kept [[],1,undefined,["a500","hidden500","c500"],1,"hidden",["hidden1000"],1,"hidden",["note-link1500","wide1500"],1,"note-link",["hide-me2000"],1,"hide-me",["exp2500"],1,"exp",[],1,undefined,[],1,undefined]"##,
     ];
     let got = run_ok(PROGRAM);
@@ -338,6 +349,39 @@ fn array_callback_lane_answers_as_node() {
         assert_eq!(got.get(i).map(String::as_str), Some(*want), "line {i}");
     }
     assert_eq!(got.len(), expected.len());
+}
+
+#[test]
+fn array_callback_lane_answers_for_singleton_maps() {
+    let got = run_ok(
+        r#"
+        "use strict";
+        function map(a, cb, ctx) { return a.map(cb, ctx); }
+        function score(x, i, a) { return x.n + i + a.length + this.bias; }
+        const ctx = {bias: 3};
+        let result;
+        for (let i = 0; i < 800; i++) result = map([{n:i}], score, ctx);
+        console.log(result[0], 0 in map(new Array(1), score, ctx));
+        const a = [{n:1}];
+        let log = "";
+        Object.defineProperty(a, "constructor", {get() {
+            log += "ctor ";
+            return {get [Symbol.species]() {
+                log += "species ";
+                a[0] = {n:10};
+                return class Custom extends Array {};
+            }};
+        }});
+        try { map(a, 42, ctx); } catch (e) { console.log(e instanceof TypeError, log.length); }
+        const b = map(a, score, ctx);
+        console.log(log + b.constructor.name, b[0]);
+        let count = 0;
+        function visit(v) { ++count; if (v < 0) throw v; return v; }
+        for (let i = 0; i < 800; i++) map([i], visit);
+        try { map([-7], visit); } catch (e) { console.log(e, count); }
+        "#,
+    );
+    assert_eq!(got, ["803 false", "true 0", "ctor species Custom 14", "-7 801"]);
 }
 
 /// The same answers with the JIT compiling at once, with no native code, with
@@ -371,4 +415,48 @@ fn array_callback_lane_all_modes_answer_identically() {
             "the filter matched nothing in {name} mode"
         );
     }
+}
+
+#[test]
+fn late_shadowing_and_callback_throw_are_observed_once() {
+    let out = zipp_vm::run(
+        r#"
+"use strict";
+function callMap(a, cb, that) { return a.map(cb, that); }
+function callSome(a, cb) { return a.some(cb); }
+let visits = 0;
+function count(v) { visits++; return this.base + v; }
+const receiver = {base: 30};
+let last;
+for (let i = 0; i < 500; i++) {
+    last = callMap([1,2,3], count, receiver);
+    if (!callSome(last, x => x === 32)) throw "missing";
+}
+console.log(last.join(), visits);
+const a = [1,2,3];
+let gets = 0;
+Object.defineProperty(a, "map", {get() {
+    gets++;
+    return function(cb, that) { return cb.call(that, this[1] * 10); };
+}});
+console.log(callMap(a, count, receiver), gets, visits);
+const b = [3,4,5];
+Object.setPrototypeOf(b, {some() { return this[2] * 2; }});
+console.log(callSome(b, null));
+let caught = 0;
+try {
+    callMap([4,5,6], (v, i) => { caught++; if (i === 1) throw v; return v; }, null);
+} catch (e) { console.log(e, caught); }
+const old = Array.prototype.map;
+let shadow;
+try {
+    Array.prototype.map = function() { return this.length * 17; };
+    shadow = callMap([1,2], null, null);
+} finally { Array.prototype.map = old; }
+console.log(shadow, callMap([7], count, receiver).join(), visits);
+"#,
+    )
+    .unwrap();
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.output, ["31,32,33 1500", "50 1 1501", "10", "5 2", "34 37 1502"]);
 }

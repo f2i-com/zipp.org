@@ -7358,6 +7358,23 @@ impl<'p> Vm<'p> {
         self.ic_call_ways(func_id, ip, callee)
     }
 
+    /// Read-only monomorphic call probe for the Wasm integer prefix.
+    /// The matching bits prove the heap tag. A miss must leave cache
+    /// allocation and counters untouched for normal call dispatch.
+    #[cfg(all(target_arch = "wasm32", feature = "meter-only", feature = "safe-sandbox", not(any(feature = "jit", test))))]
+    #[inline(always)]
+    pub(super) fn ic_call_first(&self, func_id: u32, ip: usize, callee: Value) -> Option<CallIcHit> {
+        let site = self.ic_site(func_id, ip)?;
+        if site.n == 0 {
+            return None;
+        }
+        let IcEntry::Callee { bits, ver, fid, closure, desc, fib_global } = site.entries[0] else {
+            return None;
+        };
+        (callee.bits() == bits && self.heap.version_of(callee.heap_index()) == ver)
+            .then_some(CallIcHit { fid, closure, desc, fib_global })
+    }
+
     /// [`Self::ic_call`] past its first way: every way, then the fill.
     #[inline(never)]
     fn ic_call_ways(&mut self, func_id: u32, ip: usize, callee: Value) -> Option<CallIcHit> {

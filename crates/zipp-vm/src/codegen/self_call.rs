@@ -10,7 +10,9 @@ use super::*;
 /// the native code bails to the interpreter at this Call's ip so the call is
 /// retried through the normal interpreter path. Chosen as a quiet-NaN tag value
 /// no real `Value` produces (it is NOT a valid boxed Value).
-pub const SELF_CALL_DEOPT: u64 = 0x7FFE_DEAD_BEEF_0000;
+/// Use two sign-extended bytes (-6 and -5) for full-width x64 comparisons.
+/// -1 through -3 are reserved for finally routing, which can also deopt.
+pub const SELF_CALL_DEOPT: u64 = u64::MAX - 5;
 
 /// THREW sentinel the region call helpers (`jit_call_method_ic` / `jit_call_ic`)
 /// return when the frame-called function THREW: the call's side effects already
@@ -19,7 +21,13 @@ pub const SELF_CALL_DEOPT: u64 = 0x7FFE_DEAD_BEEF_0000;
 /// `SELF_CALL_DEOPT`, which means "nothing happened yet — redo in the
 /// interpreter". Like the deopt sentinel, a quiet-NaN pattern no boxed `Value`
 /// produces.
-pub const CALL_THREW: u64 = 0x7FFE_DEAD_BEEF_0001;
+pub const CALL_THREW: u64 = u64::MAX - 4;
+
+const _: () = {
+    assert!(SELF_CALL_DEOPT as i8 as u64 == SELF_CALL_DEOPT);
+    assert!(CALL_THREW as i8 as u64 == CALL_THREW);
+    assert!(CALL_THREW == SELF_CALL_DEOPT + 1);
+};
 
 /// Completed allocation-free `SetIndexConcat` write. Unlike zero (the generic
 /// helper-success result), this proves no VM heap allocation, GC safe point, or
@@ -145,8 +153,7 @@ pub(crate) fn emit_self_call(
         ; mov r9d, packed as i32             // func_id | argc<<24
         ; mov rax, QWORD helper as i64
         ; call rax
-        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_DEOPT
         ; je => bail                         // helper deopted → redo in interp
         ; => store
         ; mov [rbx + dreg(dst)], rax

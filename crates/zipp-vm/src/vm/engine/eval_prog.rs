@@ -96,9 +96,9 @@ impl<'p> Vm<'p> {
     /// the completion value.
     /// Phases 1-5: remap the program's global slots onto live slots (the `gmap`),
     /// install its functions + classes, and hoist vars/functions — WITHOUT running
-    /// the top-level body. Returns `(gmap, base_func)`; the caller runs the body via
-    /// `execute_eval_program` (split out so a module can register its namespace in the
-    /// loader cache between prepare and execute, for self/cyclic imports).
+    /// the top-level body. Returns the slot map, base function and candidate
+    /// immutable module declarations (compile slots). The loader must exclude
+    /// imports and wait for synchronous fulfillment before publishing constants.
     pub(crate) fn prepare_eval_program(
         &mut self,
         mut eval_prog: crate::bytecode::Program,
@@ -113,8 +113,8 @@ impl<'p> Vm<'p> {
         // (`admit_static_key_plans`): a module does at its compile, ahead of
         // the dependencies its imports install before it is prepared.
         plans_admitted: bool,
-    ) -> Result<(Vec<u32>, u32), Thrown> {
-        use crate::bytecode::{FuncProto, Instr};
+    ) -> Result<(Vec<u32>, u32, Vec<u32>), Thrown> {
+        use crate::bytecode::Instr;
         // Eval and confined modules share these stable-address tables. Bound
         // their concrete additions before global-map/GDI mutation and before
         // any FuncProto/ClassDef is leaked into the VM-lifetime tables.
@@ -133,11 +133,6 @@ impl<'p> Vm<'p> {
         // module that does keeps its scope by name, and an eval program that
         // does passes the scope it was given on to its functions.
         let link_scope = std::mem::take(&mut self.eval_link_scope).filter(|_| !module);
-        let holds_eval = (module || link_scope.is_some())
-            && eval_prog
-                .functions
-                .iter()
-                .any(|f| f.code.iter().any(|i| matches!(i, Instr::DirectEval { .. })));
         let func_count = eval_prog.functions.len() as u32;
         let cjs_module = std::mem::take(&mut self.eval_cjs_module);
         // Runtime base ids: eval functions and classes are appended past the
@@ -194,7 +189,7 @@ impl<'p> Vm<'p> {
                 gmap[import_local as usize] = live;
             }
         }
-        let new_scope = (module && holds_eval).then(|| {
+        let module_scope = || {
             let is_import = |i: u32| import_aliases.is_some_and(|m| m.contains_key(&i));
             let consts: rustc_hash::FxHashSet<u32> = eval_prog.const_globals.iter().copied().collect();
             let mut slots: rustc_hash::FxHashMap<Box<str>, u32> = Default::default();
@@ -215,7 +210,7 @@ impl<'p> Vm<'p> {
                 slots,
                 consts: std::sync::Arc::new(fixed),
             }
-        });
+        };
         // 4. Install eval classes: re-index their member func ids (which point into
         //    the eval functions installed below) by base_func, leak each ClassDef,
         //    and reserve a class_values slot per class (MakeClass writes it). A
@@ -286,8 +281,31 @@ impl<'p> Vm<'p> {
         }
         // 5. Re-index function-id, global-slot, and class-id operands, leak each
         //    FuncProto (stable address — raw pointers live into it), append.
-        let mut new_funcs: Vec<&'p FuncProto> = Vec::with_capacity(eval_prog.functions.len());
-        for mut f in eval_prog.functions {
+        // Gather the loader's store and eval facts while remapping. A direct
+        // eval can have no scope-map entry, so track the opcode separately.
+        let mut holds_eval = false;
+        let mut candidates = if module && !eval_prog.functions.is_empty() {
+            eval_prog.module_decl_globals
+        } else {
+            Vec::new()
+        };
+        let mut inner_stores = rustc_hash::FxHashSet::default();
+        for (fid, mut f) in eval_prog.functions.into_iter().enumerate() {
+            if !f.eval_sites.is_empty() {
+                candidates.clear();
+            }
+            let mut record_store = |local: u32, live: u32| {
+                // Top-level initialization is allowed. Nested stores disqualify
+                // their original declaration, before slot aliases are applied.
+                if fid != 0 && !candidates.is_empty() {
+                    inner_stores.insert(local);
+                }
+                // Invalidate existing compiled guards for every store, including
+                // repeated stores to the same live slot, in bytecode order.
+                self.bytecode_stored_slots.insert(live);
+                self.immutable_module_consts.remove(&live);
+                self.bump_global_gen(live);
+            };
             // A direct eval's home class is a class-id operand too, kept
             // beside the code (`FuncProto::eval_calls`).
             for call in f.eval_calls.iter_mut() {
@@ -313,16 +331,23 @@ impl<'p> Vm<'p> {
                     Instr::ClassAddMember { func, .. } => *func += base_func,
                     Instr::LoadGlobal { idx, .. }
                     | Instr::LoadGlobalOrUndefined { idx, .. }
-                    | Instr::StoreGlobal { idx, .. }
-                    | Instr::StoreGlobalStrict { idx, .. }
-                    | Instr::StoreGlobalResolved { idx, .. }
                     | Instr::LoadGlobalDyn { idx, .. }
                     | Instr::LoadGlobalOrUndefinedDyn { idx, .. }
-                    | Instr::StoreGlobalDyn { idx, .. }
-                    | Instr::EvalScopeHas { idx, .. }
-                    | Instr::EvalScopeSet { idx, .. } => {
+                    | Instr::EvalScopeHas { idx, .. } => {
                         *idx = gmap[*idx as usize];
                     }
+                    Instr::StoreGlobal { idx, .. }
+                    | Instr::StoreGlobalStrict { idx, .. }
+                    | Instr::StoreGlobalResolved { idx, .. }
+                    | Instr::StoreGlobalDyn { idx, .. }
+                    | Instr::EvalScopeSet { idx, .. } => {
+                        let local = *idx;
+                        *idx = gmap[local as usize];
+                        record_store(local, *idx);
+                    }
+                    // Interpreter fusion uses an already mapped slot.
+                    Instr::FuseIntBitwiseStoreGlobal { idx, .. } => record_store(*idx, *idx),
+                    Instr::DirectEval { .. } => holds_eval = true,
                     // `delete <global>`: the slot operand maps like every other
                     // global reference (the runtime checks the MAIN program's
                     // decl lists against the mapped slot).
@@ -409,29 +434,7 @@ impl<'p> Vm<'p> {
             }
             let node = self.eval_arena.funcs.push(self.eval_func_tail, f);
             self.eval_func_tail = Some(node);
-            new_funcs.push(&node.value);
-        }
-        for r in new_funcs {
-            // New code can bytecode-store slots the main-program scan proved
-            // store-free: permanently un-key each such slot (fail-closed) and
-            // bump its generation so any already-baked slot_guard misses to
-            // the per-call helper from now on. Ops are scanned AFTER the gmap
-            // remap above, so `idx` is the LIVE slot.
-            for ins in &r.code {
-                match *ins {
-                    Instr::StoreGlobal { idx, .. }
-                    | Instr::StoreGlobalStrict { idx, .. }
-                    | Instr::StoreGlobalResolved { idx, .. }
-                    | Instr::StoreGlobalDyn { idx, .. }
-                    | Instr::EvalScopeSet { idx, .. }
-                    | Instr::FuseIntBitwiseStoreGlobal { idx, .. } => {
-                        self.bytecode_stored_slots.insert(idx);
-                        self.immutable_module_consts.remove(&idx);
-                        self.bump_global_gen(idx);
-                    }
-                    _ => {}
-                }
-            }
+            let r = &node.value;
             // `eval` / `new Function` / CJS runtime code (not an ES module):
             // when it and its loops compile (`Jit::note_runtime_code`). Keeping
             // `RUNTIME_WAIT_IP` avoids eagerly compiling giant cold CJS bodies
@@ -442,6 +445,9 @@ impl<'p> Vm<'p> {
                 self.jit.note_runtime_code(self.funcs.len() as u32, &r.code);
             }
             self.install_func(r);
+        }
+        if !inner_stores.is_empty() {
+            candidates.retain(|slot| !inner_stores.contains(slot));
         }
         if cjs_module {
             let end = self.funcs.len() as u32;
@@ -814,14 +820,14 @@ impl<'p> Vm<'p> {
                 self.bump_global_gen(slot);
             }
         }
-        if let Some(scope) = new_scope {
+        if module && holds_eval {
             let id = self.module_scopes.len() as u32;
-            self.module_scopes.push(scope);
+            self.module_scopes.push(module_scope());
             self.module_scope_ranges.push((base_func, base_func + func_count, id));
         } else if let (Some(id), true) = (link_scope, holds_eval) {
             self.module_scope_ranges.push((base_func, base_func + func_count, id));
         }
-        Ok((gmap, base_func))
+        Ok((gmap, base_func, candidates))
     }
 
     /// Phase 6: run a prepared eval/module top-level function (`base_func`) to
@@ -929,6 +935,7 @@ impl<'p> Vm<'p> {
         // script's literals are made in one step (`PlanBudget`).
         let prog = crate::compile::compile_installed_script(&ast, code, completion, self.static_key_plan_budget())
             .map_err(Thrown::from_compile_error)?;
+        drop(ast);
         // Dev aid (same flag as the main-program dump in lib.rs).
         // Browser WASM has no process environment or stderr bytecode dump.
         // Asked once: this runs for every script an embedder or the Node
@@ -980,7 +987,7 @@ impl<'p> Vm<'p> {
         caller_cells: Option<Vec<Value>>,
         eval_scope_idx: Option<u32>,
     ) -> Result<(Value, Vec<u32>), Thrown> {
-        let (gmap, base_func) = self.prepare_eval_program(
+        let (gmap, base_func, _) = self.prepare_eval_program(
             eval_prog,
             module,
             caller_home,

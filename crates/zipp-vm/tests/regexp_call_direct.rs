@@ -63,6 +63,41 @@ fn pristine_exec_and_test_preserve_results_last_index_and_arguments() {
 }
 
 #[test]
+fn repeated_exec_misses_preserve_statics_and_strict_last_index_writes() {
+    let out = run_ok(
+        r#"
+        function scan(re, s) { return re.exec(s); }
+        const patterns = [/xyz/g, /[0-9]+/y, /([\r\n][\t ]*)#/g, /(?<a>x)z/dg];
+        const input = 'plain text';
+        /(last)/.exec('our last hit');
+        for (let i = 0; i < 3000; i++) {
+          if (scan(patterns[i & 3], input) !== null) throw 'unexpected hit';
+        }
+        let failures = 0;
+        for (const re of patterns) {
+          for (const start of [-1, -0, 3, 1000]) {
+            re.lastIndex = start;
+            if (scan(re, input) !== null || !Object.is(re.lastIndex, 0)) throw 'reset';
+          }
+          Object.defineProperty(re, 'lastIndex', {writable: false});
+          try { scan(re, input); } catch (e) { if (e instanceof TypeError) failures++; }
+        }
+        console.log([failures, RegExp.lastMatch, RegExp.$1,
+                     RegExp.leftContext, RegExp.rightContext].join('|'));
+        const lines = /([\r\n][\t ]*)#/g;
+        const hit = scan(lines, 'line\n  #title');
+        console.log([hit.index, hit[1].length, hit.input.length, lines.lastIndex,
+                     scan(lines, hit.input), lines.lastIndex].join('|'));
+        const literal = scan(/é😀/u, 'x😀é😀z');
+        console.log([literal[0], literal.index, RegExp.leftContext, RegExp.rightContext].join('|'));
+        "#,
+    );
+    assert_eq!(out[0], "4|last|last|our | hit");
+    assert_eq!(out[1], "4|3|13|8||0");
+    assert_eq!(out[2], "é😀|3|x😀|z");
+}
+
+#[test]
 fn captured_test_callee_survives_argument_mutation_and_keeps_all_effects() {
     let out = run_ok(
         r#"

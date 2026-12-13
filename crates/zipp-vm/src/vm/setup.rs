@@ -325,6 +325,12 @@ impl<'p> Vm<'p> {
     fn setup_define(&mut self, obj: u32, key: &str, value: Value, attr: PropAttr) {
         if let HeapObj::Object(m) = self.heap.get_mut(obj) {
             m.define(key, value, attr);
+            // An append can change both the shape and the values address.
+            // Pinned exotic objects must retain their cleared mirror.
+            #[cfg(feature = "jit")]
+            if !m.is_dict_pinned() {
+                self.heap.refresh_mirror(obj);
+            }
         }
     }
 
@@ -370,9 +376,9 @@ impl<'p> Vm<'p> {
 
     #[inline(never)]
     fn setup_build(&mut self, methods: &[(&str, u16)], protolink: Option<u32>) -> u32 {
-        let mut m = ObjMap::new();
+        let mut m = ObjMap::with_capacity(methods.len() + usize::from(protolink.is_some()));
         for &(name, id) in methods {
-            let nv = Value::heap(self.heap.alloc(HeapObj::Native(id)));
+            let nv = self.setup_native(id);
             m.define(name, nv, Self::SETUP_METHOD_ATTR);
         }
         if let Some(p) = protolink {
@@ -381,17 +387,55 @@ impl<'p> Vm<'p> {
             // a namespace (Reflect/Math/JSON, protolink None) is not.
             m.is_ctor = true;
         }
-        self.heap.alloc(HeapObj::Object(Box::new(m)))
+        self.setup_object(m)
     }
 
     #[inline(never)]
     fn setup_build_indexed(&mut self, names: &[&str], base_id: u16) -> u32 {
-        let mut m = ObjMap::new();
+        let mut m = ObjMap::with_capacity(names.len());
         for (i, &name) in names.iter().enumerate() {
-            let nv = Value::heap(self.heap.alloc(HeapObj::Native(base_id + i as u16)));
+            let nv = self.setup_native(base_id + i as u16);
             m.define(name, nv, Self::SETUP_METHOD_ATTR);
         }
-        self.heap.alloc(HeapObj::Object(Box::new(m)))
+        self.setup_object(m)
+    }
+
+    /// Fill one prototype in table order, without temporary method lists.
+    /// Native ids are positions in the complete table, including Lite omissions.
+    #[inline(never)]
+    fn setup_builtin_proto(&mut self, kind: u8) -> u32 {
+        use native::{ARR_JOIN, ARR_PUSH, PROTO_METHODS, PROTO_METHOD_BASE};
+        // Count by receiver at compile time. Appended entries can belong to
+        // any kind, and Lite leaves one spare slot in the Date list.
+        const ARRAY_PREFIX: &[(&str, u16)] = &[("join", ARR_JOIN), ("push", ARR_PUSH)];
+        const CAPACITIES: [usize; 8] = {
+            let mut counts = [0; 8];
+            counts[0] = ARRAY_PREFIX.len();
+            let mut i = 0;
+            while i < PROTO_METHODS.len() {
+                counts[PROTO_METHODS[i].1 as usize] += 1;
+                i += 1;
+            }
+            counts
+        };
+        let mut m = ObjMap::with_capacity(CAPACITIES[kind as usize]);
+        if kind == 0 {
+            for &(name, id) in ARRAY_PREFIX {
+                m.define(name, self.setup_native(id), Self::SETUP_METHOD_ATTR);
+            }
+        }
+        for (i, &(name, receiver, _)) in PROTO_METHODS.iter().enumerate() {
+            if receiver != kind {
+                continue;
+            }
+            #[cfg(feature = "wasm-lite")]
+            if name == "toTemporalInstant" {
+                continue;
+            }
+            let method = self.setup_native(PROTO_METHOD_BASE + i as u16);
+            m.define(name, method, Self::SETUP_METHOD_ATTR);
+        }
+        self.setup_object(m)
     }
 
     #[inline(never)]
@@ -581,36 +625,10 @@ impl<'p> Vm<'p> {
         // Build the Array.prototype / String.prototype method lists from the
         // PROTO_METHODS table (id = PROTO_METHOD_BASE + index), so methods are
         // first-class values (`Array.prototype.map.call(arr, fn)`).
-        let mut arr_methods: Vec<(&str, u16)> = vec![("join", ARR_JOIN), ("push", ARR_PUSH)];
-        let mut str_methods: Vec<(&str, u16)> = Vec::new();
-        let mut num_methods: Vec<(&str, u16)> = Vec::new();
-        let mut set_methods: Vec<(&str, u16)> = Vec::new();
-        let mut map_methods: Vec<(&str, u16)> = Vec::new();
-        let mut bool_methods: Vec<(&str, u16)> = Vec::new();
-        let mut date_methods: Vec<(&str, u16)> = Vec::new();
-        let mut promise_methods: Vec<(&str, u16)> = Vec::new();
-        for (i, &(name, kind, _len)) in native::PROTO_METHODS.iter().enumerate() {
-            // Preserve positional native IDs; omit only the Temporal extension.
-            #[cfg(feature = "wasm-lite")]
-            if name == "toTemporalInstant" {
-                continue;
-            }
-            let id = native::PROTO_METHOD_BASE + i as u16;
-            match kind {
-                0 => arr_methods.push((name, id)),
-                1 => str_methods.push((name, id)),
-                2 => num_methods.push((name, id)),
-                3 => set_methods.push((name, id)),
-                4 => map_methods.push((name, id)),
-                5 => bool_methods.push((name, id)),
-                6 => date_methods.push((name, id)),
-                _ => promise_methods.push((name, id)), // kind 7
-            }
-        }
-        self.arr_proto = self.setup_build(&arr_methods, None);
+        self.arr_proto = self.setup_builtin_proto(0);
         let arr_proto = self.arr_proto;
         self.heap.pin_mirror_dict(arr_proto);
-        self.str_proto = self.setup_build(&str_methods, None);
+        self.str_proto = self.setup_builtin_proto(1);
         let str_proto = self.str_proto;
         if let HeapObj::Object(p) = self.heap.get(str_proto) {
             for (name, op) in [
@@ -637,18 +655,18 @@ impl<'p> Vm<'p> {
         // is the empty String, so it owns `length: 0` (non-writable, non-enumerable,
         // non-configurable) — `typeof String.prototype.length === "number"`.
         self.setup_define(str_proto, "length", Value::int(0), proto_attr);
-        let num_proto = self.setup_build(&num_methods, None);
-        let set_proto = self.setup_build(&set_methods, None);
+        let num_proto = self.setup_builtin_proto(2);
+        let set_proto = self.setup_builtin_proto(3);
         // `Set.prototype.keys` IS `%Set.prototype.values%` — the SAME function object
         // (24.2.3.x), so `Set.prototype.keys === Set.prototype.values`.
         self.setup_alias_in_place(set_proto, "keys", "values");
-        let map_proto = self.setup_build(&map_methods, None);
-        let bool_proto = self.setup_build(&bool_methods, None);
-        let date_proto = self.setup_build(&date_methods, None);
+        let map_proto = self.setup_builtin_proto(4);
+        let bool_proto = self.setup_builtin_proto(5);
+        let date_proto = self.setup_builtin_proto(6);
         // `Date.prototype.toGMTString` IS `Date.prototype.toUTCString` — the SAME
         // function object (the Annex B legacy alias).
         self.setup_alias_in_place(date_proto, "toGMTString", "toUTCString");
-        let promise_proto = self.setup_build(&promise_methods, None);
+        let promise_proto = self.setup_builtin_proto(7);
         // Store the proto indices so Map/Set/Date/Promise instances can delegate
         // method-as-value access to them (get_prop), mirroring arr_proto/str_proto.
         self.set_proto = set_proto;
@@ -1734,34 +1752,14 @@ impl<'p> Vm<'p> {
             // shape equality later proves their keys and descriptors, while
             // exact Value bits prove the live callable identity.
             if let HeapObj::Object(m) = self.heap.get(dataview_proto) {
-                let shape = m.shape();
-                let mut bits = [Value::UNDEFINED.bits(); 8];
-                let mut valid = m.shape_guardable()
-                    && m.slot_len() >= bits.len()
+                // Validate getters, setters and BigInt methods together.
+                // The first ten slots are getters, then ten setters. Each
+                // group ends with its two BigInt variants.
+                let mut bits = [Value::UNDEFINED.bits(); 20];
+                let mut valid = m.slot_len() >= bits.len()
                     && native::DV_PROTO_METHODS.len() >= bits.len();
                 if valid {
-                    for method in 0..bits.len() {
-                        let value = m.val_at(method);
-                        let intrinsic = value.is_heap()
-                            && matches!(
-                                self.heap.get(value.heap_index()),
-                                HeapObj::Native(id)
-                                    if *id == native::DV_METHOD_BASE + method as u16
-                            );
-                        if !intrinsic
-                            || m.key_at(method) != native::DV_PROTO_METHODS[method]
-                            || m.attr_at(method).accessor
-                        {
-                            valid = false;
-                            break;
-                        }
-                        bits[method] = value.bits();
-                    }
-                }
-                // The numeric setters, entries 10..18, the same way.
-                let mut set_bits = [Value::UNDEFINED.bits(); 8];
-                if valid && m.slot_len() >= 18 && native::DV_PROTO_METHODS.len() >= 18 {
-                    for (j, slot) in (10..18).enumerate() {
+                    for (slot, slot_bits) in bits.iter_mut().enumerate() {
                         let value = m.val_at(slot);
                         let intrinsic = value.is_heap()
                             && matches!(
@@ -1776,40 +1774,17 @@ impl<'p> Vm<'p> {
                             valid = false;
                             break;
                         }
-                        set_bits[j] = value.bits();
+                        *slot_bits = value.bits();
                     }
-                } else {
-                    valid = false;
-                }
-                // The BigInt accessors, entries 8, 9, 18 and 19, the same way.
-                let mut big_bits = [Value::UNDEFINED.bits(); 4];
-                if valid && m.slot_len() >= 20 && native::DV_PROTO_METHODS.len() >= 20 {
-                    for (j, slot) in [8usize, 9, 18, 19].into_iter().enumerate() {
-                        let value = m.val_at(slot);
-                        let intrinsic = value.is_heap()
-                            && matches!(
-                                self.heap.get(value.heap_index()),
-                                HeapObj::Native(id)
-                                    if *id == native::DV_METHOD_BASE + slot as u16
-                            );
-                        if !intrinsic
-                            || m.key_at(slot) != native::DV_PROTO_METHODS[slot]
-                            || m.attr_at(slot).accessor
-                        {
-                            valid = false;
-                            break;
-                        }
-                        big_bits[j] = value.bits();
-                    }
-                } else {
-                    valid = false;
                 }
                 debug_assert!(valid, "DataView prototype boot layout drifted");
-                if valid {
-                    self.dataview_proto_shape = shape;
-                    self.dataview_numeric_getter_bits = bits;
-                    self.dataview_numeric_setter_bits = set_bits;
-                    self.dataview_bigint_bits = big_bits;
+                // The layout is invariant even with shapes disabled. Only
+                // publish the cache if shape equality can guard those slots.
+                if valid && m.shape_guardable() {
+                    self.dataview_proto_shape = m.shape();
+                    self.dataview_numeric_getter_bits.copy_from_slice(&bits[..8]);
+                    self.dataview_numeric_setter_bits.copy_from_slice(&bits[10..18]);
+                    self.dataview_bigint_bits = [bits[8], bits[9], bits[18], bits[19]];
                     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
                     {
                         self.dataview_proto_vals_ptr = m.vals_ptr_raw();
@@ -1819,14 +1794,9 @@ impl<'p> Vm<'p> {
                         // `heap.pin_floor()` for the lifetime of the VM, so contiguous
                         // boot native indices map permanently to their `DV_PROTO_METHODS` slot.
                         let contiguous = base > 0
-                            && (0..8).all(|k| Value::from_bits(bits[k]).heap_index() == base + k as u32)
-                            && (0..8).all(|k| {
-                                Value::from_bits(set_bits[k]).heap_index() == base + (10 + k) as u32
-                            })
-                            && Value::from_bits(big_bits[0]).heap_index() == base + 8
-                            && Value::from_bits(big_bits[1]).heap_index() == base + 9
-                            && Value::from_bits(big_bits[2]).heap_index() == base + 18
-                            && Value::from_bits(big_bits[3]).heap_index() == base + 19;
+                            && bits.iter().enumerate().all(|(slot, &v)| {
+                                Value::from_bits(v).heap_index() == base + slot as u32
+                            });
                         if contiguous {
                             self.dataview_native_base = base;
                         }
@@ -2490,6 +2460,21 @@ mod setup_version_tests {
         let mut vm = Vm::new(program);
         vm.run().expect("program runs");
         vm
+    }
+
+    #[test]
+    fn startup_mirrors_follow_prototype_definitions() {
+        let vm = vm("");
+        for idx in [vm.obj_proto, vm.fn_proto, vm.str_proto, vm.num_proto,
+                    vm.bool_proto, vm.regexp_proto, vm.date_proto, vm.map_proto] {
+            let crate::heap::HeapObj::Object(m) = vm.heap.get(idx) else { panic!("prototype {idx}") };
+            let mirror = vm.heap.hot_mirror_of(idx);
+            assert_eq!(mirror.shape, m.shape(), "prototype {idx}");
+            if mirror.shape != crate::shape::DICT {
+                assert_eq!(mirror.vals, m.vals_ptr_raw() as u64, "prototype {idx}");
+            }
+        }
+        assert_eq!(vm.heap.hot_mirror_of(vm.arr_proto).shape, crate::shape::DICT);
     }
 
     /// The versions recorded at setup still match after a program that

@@ -718,6 +718,7 @@ impl<'p> Vm<'p> {
                 HeapObj::Func(_)
                 | HeapObj::Closure { .. }
                 | HeapObj::Bound { .. }
+                | HeapObj::Wrapped { .. }
                 | HeapObj::BoundResolver { .. }
                 | HeapObj::CombinatorResolver { .. }
                 | HeapObj::Native(_)
@@ -1338,18 +1339,10 @@ impl<'p> Vm<'p> {
     /// it, so the answer is a plain bool and the caller raises the trap-specific
     /// TypeError. The ordinary define path validates inline against its own
     /// storage instead.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn is_compatible_property_descriptor(
         &mut self,
         extensible: bool,
-        desc: (
-            Option<Value>,
-            Option<Value>,
-            Option<Value>,
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ),
+        desc: PropertyDescriptor,
         current: Value,
     ) -> Result<bool, Thrown> {
         let (value, get, set, writable, enumerable, configurable) = desc;
@@ -1425,20 +1418,16 @@ impl<'p> Vm<'p> {
     /// `get` read early are Rust locals while the later fields' getters run,
     /// so all three stay on the host-root stack for the read. Callers that run
     /// further guest code while holding the returned Values root them again.
-    pub(crate) fn read_descriptor(
-        &mut self,
-        desc: Value,
-    ) -> Result<
-        (
-            Option<Value>,
-            Option<Value>,
-            Option<Value>,
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ),
-        Thrown,
-    > {
+    pub(crate) fn read_descriptor(&mut self, desc: Value) -> Result<PropertyDescriptor, Thrown> {
+        if !self.is_object_value(desc) {
+            return Err(Thrown::from_static(
+                "TypeError: Property description must be an object",
+            ));
+        }
+        // A proven data-only read cannot run guest code or collect.
+        if let Some(fields) = self.plain_descriptor_fields(desc) {
+            return fields;
+        }
         self.with_host_roots(&[desc], |vm| vm.read_descriptor_fields(desc))
     }
 
@@ -1480,23 +1469,10 @@ impl<'p> Vm<'p> {
         true
     }
 
-    #[allow(clippy::type_complexity)]
     pub(super) fn plain_descriptor_fields(
         &self,
         desc: Value,
-    ) -> Option<
-        Result<
-            (
-                Option<Value>,
-                Option<Value>,
-                Option<Value>,
-                Option<bool>,
-                Option<bool>,
-                Option<bool>,
-            ),
-            Thrown,
-        >,
-    > {
+    ) -> Option<Result<PropertyDescriptor, Thrown>> {
         let (enumerable, configurable, value, writable, get, set) = 'fields: {
             // Single-pass own-slot scan for fresh plain descriptor literals
             // (`{ value, writable, enumerable, configurable }`, `{ get, set }`,
@@ -1595,31 +1571,7 @@ impl<'p> Vm<'p> {
         Ok(self.read_desc_opt(desc, key)?.map(|v| self.truthy(v)))
     }
 
-    fn read_descriptor_fields(
-        &mut self,
-        desc: Value,
-    ) -> Result<
-        (
-            Option<Value>,
-            Option<Value>,
-            Option<Value>,
-            Option<bool>,
-            Option<bool>,
-            Option<bool>,
-        ),
-        Thrown,
-    > {
-        // ToPropertyDescriptor only requires Type(Obj) is Object — a Function (or
-        // any other object) carrying value/get/set/... own props is a valid
-        // descriptor, so accept any object, not just a plain HeapObj::Object.
-        if !self.is_object_value(desc) {
-            return Err(Thrown::from_static(
-                "TypeError: Property description must be an object",
-            ));
-        }
-        if let Some(fields) = self.plain_descriptor_fields(desc) {
-            return fields;
-        }
+    fn read_descriptor_fields(&mut self, desc: Value) -> Result<PropertyDescriptor, Thrown> {
         // Presence uses [[HasProperty]] (walks the prototype chain), so a
         // descriptor whose value/writable/enumerable/configurable/get/set is
         // INHERITED (or an accessor on the prototype) is recognized. Each field's
@@ -1699,13 +1651,8 @@ impl<'p> Vm<'p> {
                 }
                 let is_accessor =
                     self.has_own_property(desc, "get") || self.has_own_property(desc, "set");
-                let mut m = ObjMap::new();
-                m.set("configurable", Value::bool(false));
-                if freeze && !is_accessor {
-                    m.set("writable", Value::bool(false));
-                }
-                let idesc = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m))));
-                self.object_define_property(proxy, &key, idesc)?;
+                let wr = (freeze && !is_accessor).then_some(false);
+                self.define_property_record(proxy, &key, &(None, None, None, wr, None, Some(false)))?;
             }
         }
         Ok(())

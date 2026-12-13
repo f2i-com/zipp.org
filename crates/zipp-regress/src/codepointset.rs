@@ -88,8 +88,18 @@ impl Interval {
     }
 }
 
-pub(crate) fn interval_contains(interval: &[Interval], cp: u32) -> bool {
-    interval.binary_search_by(|iv| iv.compare(cp)).is_ok()
+pub(crate) fn interval_contains(mut intervals: &[Interval], cp: u32) -> bool {
+    // Ranges are disjoint. Finding any covering range finishes the search,
+    // without the additional probes needed for a stable insertion point.
+    while !intervals.is_empty() {
+        let mid = intervals.len() / 2;
+        match intervals[mid].compare(cp) {
+            Ordering::Less => intervals = &intervals[mid + 1..],
+            Ordering::Greater => intervals = &intervals[..mid],
+            Ordering::Equal => return true,
+        }
+    }
+    false
 }
 
 /// Merge two intervals, which must be overlapping or abutting.
@@ -137,8 +147,12 @@ impl CodePointSet {
         self.ivs.len() == 1 && self.ivs[0] == Interval::new(0, CODE_POINT_MAX)
     }
 
+    #[inline(always)]
     pub(crate) fn contains(&self, cp: u32) -> bool {
-        interval_contains(&self.ivs, cp)
+        match self.ivs.as_slice() {
+            [only] => only.contains(cp),
+            intervals => interval_contains(intervals, cp),
+        }
     }
 
     #[inline]
@@ -164,6 +178,20 @@ impl CodePointSet {
 
     /// Add an interval of code points to the set.
     pub fn add(&mut self, new_iv: Interval) {
+        // The parser and first-character filters often build sets in
+        // ascending order. An interval starting in or after the last one
+        // cannot affect any earlier range.
+        #[cfg(feature = "compact-utf16")]
+        if let Some(last) = self.ivs.last_mut()
+            && new_iv.first >= last.first
+        {
+            if last.is_strictly_before(new_iv) {
+                self.ivs.push(new_iv);
+            } else {
+                last.last = last.last.max(new_iv.last);
+            }
+            return;
+        }
         // Find the mergeable subarray, that is, the range of intervals that intersect
         // or abut new_iv.
         let mergeable = self.ivs.equal_range_by(|iv| iv.mergecmp(new_iv));
@@ -226,9 +254,32 @@ impl CodePointSet {
         if self.ivs.len() < rhs.ivs.len() {
             core::mem::swap(self, &mut rhs);
         }
-        for iv in rhs.intervals() {
-            self.add(*iv)
+        // Small classes and literal alternatives rarely need a new buffer.
+        if rhs.ivs.len() < 8 {
+            for iv in rhs.ivs {
+                self.add(iv);
+            }
+            return;
         }
+
+        // Unicode properties can interleave hundreds of ranges. Merge their
+        // sorted runs once instead of moving the tail on every insertion.
+        let mut left = self.intervals();
+        let mut right = rhs.intervals();
+        let mut merged: Vec<Interval> = Vec::with_capacity(left.len() + right.len());
+        while !left.is_empty() || !right.is_empty() {
+            if left.is_empty() || (!right.is_empty() && right[0].first < left[0].first) {
+                core::mem::swap(&mut left, &mut right);
+            }
+            let next = left[0];
+            left = &left[1..];
+            match merged.last_mut() {
+                Some(last) if !last.is_strictly_before(next) => last.last = last.last.max(next.last),
+                _ => merged.push(next),
+            }
+        }
+        self.ivs = merged;
+        self.assert_is_well_formed();
     }
 
     /// \return the intervals
@@ -238,18 +289,11 @@ impl CodePointSet {
 
     /// \return the number of intervals that would be produced by inverting.
     pub fn inverted_interval_count(&self) -> usize {
-        let mut result = 0;
-        let mut start: CodePoint = 0;
-        for iv in &self.ivs {
-            if start < iv.first {
-                result += 1;
-            }
-            start = iv.last + 1;
-        }
-        if start <= CODE_POINT_MAX {
-            result += 1;
-        }
-        result
+        // Non-abutting intervals leave exactly one gap between neighbours.
+        // Only the gaps at the two ends can be absent.
+        self.ivs.len() + 1
+            - usize::from(self.ivs.first().is_some_and(|iv| iv.first == 0))
+            - usize::from(self.ivs.last().is_some_and(|iv| iv.last == CODE_POINT_MAX))
     }
 
     /// \return an inverted set: a set containing every code point NOT in the
@@ -282,6 +326,9 @@ impl CodePointSet {
     ///
     /// Invariants: The intervals must be sorted and disjoint.
     pub(crate) fn remove(&mut self, intervals: &[Interval]) {
+        if intervals.is_empty() || self.ivs.is_empty() {
+            return;
+        }
         let mut result = Vec::new();
         let mut remove_iter = intervals.iter().peekable();
         let mut current_remove = remove_iter.next();
@@ -316,20 +363,24 @@ impl CodePointSet {
         self.ivs = result;
     }
 
-    /// Intersect the set with the given intervals.
-    pub(crate) fn intersect(&mut self, intervals: &[Interval]) {
+    /// Intersect two sets of sorted, disjoint intervals.
+    pub(crate) fn intersect(&mut self, mut intervals: &[Interval]) {
         let mut new_ivs = Vec::new();
-        for iv in intervals {
-            for self_iv in self.intervals() {
-                if iv.overlaps(*self_iv) {
-                    new_ivs.push(Interval {
-                        first: cmp::max(iv.first, self_iv.first),
-                        last: cmp::min(iv.last, self_iv.last),
-                    });
-                }
+        let mut left = self.intervals();
+        while let (Some(&a), Some(&b)) = (left.first(), intervals.first()) {
+            if a.overlaps(b) {
+                new_ivs.push(Interval::new(a.first.max(b.first), a.last.min(b.last)));
+            }
+            // Only the interval ending later can overlap another range.
+            if a.last <= b.last {
+                left = &left[1..];
+            }
+            if b.last <= a.last {
+                intervals = &intervals[1..];
             }
         }
         self.ivs = new_ivs;
+        self.assert_is_well_formed();
     }
 }
 
@@ -401,6 +452,24 @@ mod tests {
     }
 
     #[test]
+    fn interval_lookup_handles_gaps_and_inclusive_endpoints() {
+        let ranges = [
+            iv(0, 0), iv(2, 4), iv(10, 13), iv(0xd800, 0xdfff),
+            iv(0x1f600, 0x1f64f), iv(CODE_POINT_MAX, CODE_POINT_MAX),
+        ];
+        for len in 0..=ranges.len() {
+            let set = CodePointSet::from_sorted_disjoint_intervals(ranges[..len].to_vec());
+            for cp in ranges.iter().flat_map(|r| [
+                r.first.saturating_sub(1), r.first, r.last, r.last + 1,
+            ]) {
+                let expected = ranges[..len].iter().any(|iv| iv.contains(cp));
+                assert_eq!(set.contains(cp), expected, "{len} ranges at {cp:x}");
+                assert_eq!(interval_contains(set.intervals(), cp), expected);
+            }
+        }
+    }
+
+    #[test]
     fn test_overlaps() {
         let a = iv(0, 9);
         let b = iv(5, 14);
@@ -453,6 +522,55 @@ mod tests {
         set2.add(iv(35, 45));
         set1.add_set(set2);
         assert_eq!(set1.intervals(), &[iv(10, 25), iv(30, 45)]);
+    }
+
+    #[test]
+    fn bulk_set_operations_match_individual_membership() {
+        // Include runs with coincident endpoints, bridges across several
+        // gaps, isolated ranges, and both ends of the Unicode domain.
+        let a = CodePointSet::from_sorted_disjoint_intervals(vec![
+            iv(0, 1), iv(4, 6), iv(9, 11), iv(14, 19), iv(22, 23),
+            iv(30, 100), iv(102, 103), iv(106, 110), iv(121, 125),
+            iv(0xd800, 0xdfff), iv(CODE_POINT_MAX - 1, CODE_POINT_MAX),
+        ]);
+        let b = CodePointSet::from_sorted_disjoint_intervals(vec![
+            iv(0, 0), iv(2, 3), iv(6, 15), iv(19, 19), iv(31, 32),
+            iv(34, 37), iv(39, 40), iv(99, 103), iv(117, 119),
+            iv(0xe000, 0xe000), iv(CODE_POINT_MAX, CODE_POINT_MAX),
+        ]);
+        let empty = CodePointSet::new();
+        for (lhs, rhs) in [(&a, &b), (&b, &a), (&a, &a), (&a, &empty), (&empty, &a)] {
+            let mut union = lhs.clone();
+            let mut intersection = lhs.clone();
+            let mut difference = lhs.clone();
+            union.add_set(rhs.clone());
+            intersection.intersect(rhs.intervals());
+            difference.remove(rhs.intervals());
+            for cp in (0..=130).chain([0xd7ff, 0xd800, 0xdfff, 0xe000, 0xe001,
+                CODE_POINT_MAX - 2, CODE_POINT_MAX - 1, CODE_POINT_MAX])
+            {
+                let x = lhs.contains(cp);
+                let y = rhs.contains(cp);
+                assert_eq!(union.contains(cp), x || y, "union at {cp:x}");
+                assert_eq!(intersection.contains(cp), x && y, "intersection at {cp:x}");
+                assert_eq!(difference.contains(cp), x && !y, "difference at {cp:x}");
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_count_includes_only_open_ends() {
+        for intervals in [
+            vec![],
+            vec![iv(0, CODE_POINT_MAX)],
+            vec![iv(0, 12)],
+            vec![iv(12, CODE_POINT_MAX)],
+            vec![iv(0, 12), iv(14, CODE_POINT_MAX)],
+            vec![iv(1, 1), iv(20, 31), iv(130, 140)],
+        ] {
+            let set = CodePointSet::from_sorted_disjoint_intervals(intervals);
+            assert_eq!(set.inverted_interval_count(), set.inverted().intervals().len());
+        }
     }
 
     #[test]

@@ -2209,8 +2209,13 @@ impl super::Vm<'_> {
         // that crosses the limit. So the whole per-instruction cost is a
         // countdown and one compare against the next stop; everything else
         // is folded into where that stop sits and handled out of line.
-        rec.remaining = rec.remaining.wrapping_sub(1);
-        if rec.remaining <= rec.stop {
+        // Snapshot the stop before updating the boxed recorder. A read
+        // through the box after the store reloads both its pointer and the
+        // balance on wasm. Only the slow path needs to see the stored value.
+        let stop = rec.stop;
+        let remaining = rec.remaining.wrapping_sub(1);
+        rec.remaining = remaining;
+        if remaining <= stop {
             return self.instrument_step_stop();
         }
         Ok(())
@@ -3376,6 +3381,38 @@ mod tests {
             Some(ResourceExhaustion::Steps)
         );
         assert_eq!(short.instrument_resource_limit_error(), Some(BUDGET_MSG));
+    }
+
+    #[cfg(all(feature = "meter-only", not(feature = "jit")))]
+    #[test]
+    fn adjacent_update_and_jump_keep_both_steps() {
+        use crate::value::Value;
+        let program = program("function sum(n){let s=0;for(let i=0;i<n;i++)s+=i;return s}");
+        let f = program.functions.iter().find(|f| f.name == "sum").unwrap();
+        let slot = f.name_global.unwrap() as usize;
+        let (jump, header) = f.code.windows(2).enumerate().find_map(|(i, pair)| match pair {
+            [Instr::AddInt { .. }, Instr::Jump { target }] => Some((i + 1, *target as usize)),
+            _ => None,
+        }).expect("the counted loop has a local update and jump");
+        let run = |n, budget| {
+            let mut vm = crate::vm::Vm::new(program);
+            vm.run().unwrap();
+            let mut rec = Recorder::new();
+            rec.remaining = budget;
+            vm.set_instrumentation(rec);
+            let value = vm.call_value(vm.globals[slot], Value::UNDEFINED, &[Value::int(n)]);
+            (value, vm.instr_rec.as_ref().unwrap().steps_used(vm.meter_hot()))
+        };
+        let (empty, setup) = run(0, i64::MAX);
+        assert_eq!(empty.unwrap(), Value::int(0));
+        let total = (setup + 3 * (jump + 1 - header) as u64) as i64;
+        let (sum, used) = run(3, total);
+        assert_eq!(sum.unwrap(), Value::int(3));
+        assert_eq!(used, total as u64);
+        for steps in [jump as i64, jump as i64 + 1, total - 1] {
+            let error = run(3, steps).0.expect_err("budget is too short");
+            assert!(error.0.contains("instruction budget"));
+        }
     }
 
     /// The meter-only dispatch may forward a successful plain own-data store

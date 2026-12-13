@@ -1001,7 +1001,7 @@ impl<'a> FnCompiler<'a> {
             // captured boot intrinsic through the fused lowering's builtin
             // lanes (B289); a private or computed member has no such lane.
             let name = match &m.prop {
-                MemberProp::Ident(prop) => self.string_name_reused(prop),
+                MemberProp::Ident(prop) => self.string_name(prop),
                 _ => crate::bytecode::NO_NAME,
             };
             self.emit(Instr::CallWithThis {

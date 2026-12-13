@@ -879,6 +879,54 @@ pub(crate) fn opt_const_key_no_ta_enabled() -> bool {
     opt_const_key_no_ta_on()
 }
 
+env_off_switch! {
+    /// `ZIPP_NO_OPT_TAGGED_TO_I32_PRIM=1`: deopt `Op::TaggedToI32` on `bool`,
+    /// `null`, and `undefined` instead of folding them inline on the cold path
+    /// (same-binary A/B, Step 53B).
+    fn opt_tagged_to_i32_prim_on() = "ZIPP_NO_OPT_TAGGED_TO_I32_PRIM"
+}
+
+#[inline]
+pub(crate) fn opt_tagged_to_i32_prim_enabled() -> bool {
+    opt_tagged_to_i32_prim_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_PRIV_GVN=1`: disable dominance-based GVN and store-to-load
+    /// forwarding for `priv_lanes`-proved private data fields in `dom_gvn`
+    /// (same-binary A/B, Step 53C).
+    fn opt_priv_gvn_on() = "ZIPP_NO_OPT_PRIV_GVN"
+}
+
+#[inline]
+pub(crate) fn opt_priv_gvn_enabled() -> bool {
+    opt_priv_gvn_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_ITER_GENERIC=1`: keep emitting deopting `Op::IterPure` on
+    /// `f.generic(ip)` `GetIterator`/`IterPrime` sites instead of non-deopting
+    /// `CallOut` helpers (same-binary A/B, Step 53C).
+    fn opt_iter_generic_on() = "ZIPP_NO_OPT_ITER_GENERIC"
+}
+
+#[inline]
+pub(crate) fn opt_iter_generic_enabled() -> bool {
+    opt_iter_generic_on()
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_OPT_COUNTED_ADD_WRAP=1`: disable dominating `CmpI(Lt/Gt)`
+    /// overflow-freedom proofs that relax `Op::AddIK(iv, ±1, false)` to
+    /// `wrap = true` in counted loops (same-binary A/B, Step 53E).
+    fn opt_counted_add_wrap_on() = "ZIPP_NO_OPT_COUNTED_ADD_WRAP"
+}
+
+#[inline]
+pub(crate) fn opt_counted_add_wrap_enabled() -> bool {
+    opt_counted_add_wrap_on()
+}
+
 /// `tier_up_on`, for `Jit::compile`.
 pub(crate) fn tier_up_enabled() -> bool {
     tier_up_on()
@@ -905,22 +953,55 @@ fn tier_up_override() -> Option<u32> {
     })
 }
 
-/// Size-weighted Tier C -> Tier O entry threshold for a function of `code_len`
-/// bytecode ops (unless `ZIPP_OPT_TIER_UP` overrides it explicitly). Large
-/// functions (160–700 ops) spend milliseconds compiling in Tier O, so deferring
-/// them avoids cold/first-run compile stalls while hot loops inside them still
-/// tier up promptly via the back-edge countdown (`TIER_UP_SCALE = 64`).
-pub(crate) fn tier_up_entries_for(code_len: usize) -> u32 {
-    if let Some(n) = tier_up_override() {
-        return n;
-    }
-    if code_len <= 64 {
-        TIER_UP_ENTRIES
-    } else if code_len <= 160 {
+/// Count distinct Tier C bodies admitted for optimization. Parked counters
+/// persist, so the count can only increase during a JIT's lifetime.
+pub(super) const MANY_CANDIDATES: usize = 64;
+
+/// Wait longer before paying to optimize large bodies. Raise the floor in
+/// two stages as the set of compiled functions grows. Moving straight from
+/// 256 to 1024 entries delayed useful work well into the first few calls.
+pub(crate) fn tier_up_entries_for(code_len: usize, candidates: usize) -> u32 {
+    tier_up_override().unwrap_or_else(|| default_tier_up_entries(code_len, candidates))
+}
+
+fn default_tier_up_entries(code_len: usize, candidates: usize) -> u32 {
+    if code_len > 160 || candidates >= 3 * MANY_CANDIDATES {
+        TIER_UP_ENTRIES * 4
+    } else if code_len > 64 || candidates >= MANY_CANDIDATES {
         TIER_UP_ENTRIES * 2
     } else {
-        TIER_UP_ENTRIES * 4
+        TIER_UP_ENTRIES
     }
+}
+
+#[test]
+fn tier_up_cost_and_candidate_floors() {
+    for (count, expected) in [
+        (0, [1, 2, 2, 4]),
+        (MANY_CANDIDATES - 1, [1, 2, 2, 4]),
+        (MANY_CANDIDATES, [2, 2, 2, 4]),
+        (3 * MANY_CANDIDATES - 1, [2, 2, 2, 4]),
+        (3 * MANY_CANDIDATES, [4; 4]),
+    ] {
+        let actual = [64, 65, 160, 161].map(|n| default_tier_up_entries(n, count));
+        assert_eq!(actual, expected.map(|weight| weight * TIER_UP_ENTRIES));
+    }
+}
+
+/// A small inner loop can be hot before the enclosing function has run
+/// through its other branches. Compiling the whole body then speculates
+/// on cold sites and often pays for a second compilation on the first call.
+/// Leave the compiled loop installed and let ordinary entry counts decide.
+fn region_can_promote_body(code_len: usize, bounds: (u32, u32)) -> bool {
+    let width = (bounds.1 - bounds.0) as usize + 1;
+    code_len <= 512 || width * 16 >= code_len
+}
+
+#[test]
+fn early_promotion_requires_coverage_in_large_functions() {
+    assert!(region_can_promote_body(512, (3, 4)));
+    assert!(!region_can_promote_body(1024, (16, 78)));
+    assert!(region_can_promote_body(1024, (16, 79)));
 }
 
 /// Whether Tier O would admit `proto` (`build::admits`): only then does its
@@ -1395,7 +1476,7 @@ impl super::Jit {
         self.opt_may_compile(func_id) && (self.opt_ready.contains(&func_id) || !tier_up_enabled())
     }
 
-    /// `func_id`'s Tier C body counted `TIER_UP_ENTRIES` entries: it is parked
+    /// `func_id`'s Tier C countdown expired. Its body is parked
     /// (it may be the one running, which runs on) and the function's next
     /// entry compiles it again, for Tier O this time, from the caches and
     /// callee entries the Tier C body's runs filled.
@@ -1412,7 +1493,7 @@ impl super::Jit {
             return;
         };
         if crate::jitlog_enabled() {
-            eprintln!("[jit] Tier C fn{func_id} tiers up ({TIER_UP_ENTRIES} entries)");
+            eprintln!("[jit] Tier C fn{func_id} tiers up");
         }
         self.retired_fns.push(f);
         let rearm = self.fn_threshold().saturating_sub(1);
@@ -1474,7 +1555,15 @@ impl super::Jit {
     /// Returns `true` on the 2nd completion so the caller can promote a hot
     /// low-entry loop function (e.g. HTML tokenizer `parse()`) straight to
     /// Tier O without waiting for `large_fn_threshold` (256) function entries.
-    pub(crate) fn note_mem_region_exit_for_opt(&mut self, func_id: u32) -> bool {
+    pub(crate) fn note_mem_region_exit_for_opt(
+        &mut self,
+        func_id: u32,
+        bounds: (u32, u32),
+        code_len: usize,
+    ) -> bool {
+        if !region_can_promote_body(code_len, bounds) {
+            return false;
+        }
         let n = self.opt_osr_runs.entry(func_id).or_insert(0);
         if *n >= 2 {
             return false;

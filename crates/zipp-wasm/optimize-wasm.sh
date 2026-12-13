@@ -13,31 +13,40 @@ work="$(mktemp -d "${input}.opt.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 features=(--enable-bulk-memory --enable-multivalue --enable-mutable-globals
   --enable-nontrapping-float-to-int --enable-reference-types --enable-sign-ext)
-# `-O1` twice. A second run of the same pipeline finds what the first exposed
-# and is smaller on BOTH measures for every variant (JavaScript 5,225,008 /
-# 1,291,816 after one run, 5,221,923 / 1,289,944 after two; Lite 2,829,432 /
-# 753,410 against 2,824,616 / 751,787). A third run, `--converge`, and the
-# passes that only shrink the raw module (code folding, constant hoisting,
-# local CSE, -O2's inlining) each cost Brotli bytes and are not used.
-#
-# Before it, two passes that -O1 leaves out (-O2 and -O3 have them, with the
-# inlining that does not pay here) and that shrink both measures: constant
-# propagation through locals, and redundant-set elimination with a vacuum
-# after it. Then the functions are laid out by signature and body (see
-# order-functions.cjs), which only moves them. Measured 2026-10-14 against
-# -O1 -O1 alone, raw / Brotli: Lite -7,057 / -12,415 bytes, JavaScript
-# -21,873 / -15,022, Python -37,304 / -19,531, Python + Torch -39,351 /
-# -20,633; the layout is about 9 to 12 KB of each Brotli figure.
-#
-# Dead-argument elimination (-O2's `--dae-optimizing`) took 2.7 to 4.2 KB
-# more off each full module's Brotli, but the JavaScript module ran its
-# polymorphic property reads and array callbacks 2 to 4% slower with it,
-# and is not used.
-wasm-opt "$input" --precompute-propagate --rse --vacuum -O1 -O1 \
-  "${features[@]}" -o "$work/optimized.wasm"
+# Remove unused arguments before propagating constants. Each fold exposes
+# new local assignments and common tails for the following cleanup.
+cleanup=(--precompute-propagate --rse --vacuum)
+fold=("${cleanup[@]}" --code-folding -O1)
+# The full module benefits from sharing similar bodies. Re-run DAE and
+# fold after merging to clean up arguments introduced by the new wrappers.
+extra=(--merge-similar-functions --dae)
+refine=()
+single_caller=34
+levels=(--shrink-level=2 --optimize-level=2)
+branches=(--remove-unused-brs --merge-blocks --vacuum)
+locals=(--merge-locals --simplify-locals-nostructure --vacuum)
+finish=("${levels[@]}" --merge-blocks --simplify-locals-nostructure --rse --vacuum --code-folding)
+optimized="$work/optimized.wasm"
+if [[ ${2:-} == --prefer-raw-size ]]; then
+  # Lite's interpreter is faster without the extra calls from merging.
+  extra=(--gufa-optimizing)
+  refine=(--dae-optimizing --duplicate-function-elimination --vacuum)
+  single_caller=1
+  finish+=("${branches[@]}")
+fi
+finish+=("${locals[@]}" --reorder-locals --optimize-stack-ir)
+wasm-opt "$input" --dae "${cleanup[@]}" -O1 "${fold[@]}" "${fold[@]}" "${extra[@]}" "${fold[@]}" --reorder-functions \
+  "${features[@]}" -o "$optimized"
+# Limit duplication to tiny wrappers. Full builds can also inline larger
+# single-use helpers, which exposes additional folding opportunities.
+wasm-opt "$optimized" "${levels[@]}" "${refine[@]}" --inlining --always-inline-max-function-size=1 \
+  --one-caller-inline-max-function-size="$single_caller" "${fold[@]}" --reorder-functions \
+  "${features[@]}" -o "$work/refined.wasm"
 # The temporary names that carry the order are not kept.
-node "$root/tests/node/order-functions.cjs" "$work/optimized.wasm" "$work/keyed.wasm"
-wasm-opt "$work/keyed.wasm" --reorder-functions-by-name --strip-debug "${features[@]}" \
-  -o "$work/candidate.wasm"
+node "$root/tests/node/order-functions.cjs" "$work/refined.wasm" "$work/keyed.wasm" "${@:2}"
+wasm-opt "$work/keyed.wasm" --reorder-functions-by-name --strip-debug "${finish[@]}" "${features[@]}" \
+  -o "$work/ordered.wasm"
+# Shorten comparisons, numeric literals and repeated arguments to trap helpers.
+node "$root/tests/node/hoist-constants.cjs" "$work/ordered.wasm" "$work/candidate.wasm" "${@:2}"
 node "$root/tests/node/select-smaller-wasm.cjs" "$input" "$work/candidate.wasm" "${@:2}"
 node "$root/tests/node/check-wasm-memory.cjs" "$input"

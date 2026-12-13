@@ -799,45 +799,16 @@ impl<'p> Vm<'p> {
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::StringOps);
         self.heap.flatten(idx); // materialize a rope receiver before reading it
         let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
-        // Single-char index methods: read one char directly from the heap with NO
-        // full-string clone (the clone below is O(n), so these would be O(n²) in a
-        // per-char loop — `s.charCodeAt(i)` scanning is a very common idiom).
-        // ── no-clone search methods ──
-        // The generic path further down does `js.clone()` — a full copy of the
-        // RECEIVER — purely to release the `self.heap` borrow before it can
-        // allocate a result. These five allocate nothing (they return a number or
-        // a boolean), so they run under a plain immutable borrow of both
-        // operands. That clone was essentially the entire cost of a string method
-        // call: `s.indexOf(t)` on an 85-char subject measured ~90ns against
-        // node's ~3ns, while `charCodeAt`/`length` — which never reach here —
-        // were already at parity.
-        //
-        // Restricted to the shapes where byte offsets equal UTF-16 unit offsets
-        // and no coercion is observable: both operands already ASCII heap
-        // strings, and no second argument (`fromIndex`/`position` change the
-        // answer and go the general way). A RegExp argument can never match
-        // `HeapObj::Str`, so the `includes`/`startsWith`/`endsWith` TypeError
-        // still comes from the general path.
-        if args.len() <= 1
+        // Only flat strings can skip coercion and the RegExp check.
+        if args.len() == 1
             && arg0.is_heap()
-            && matches!(
-                name,
-                "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith"
-            )
+            && matches!(name, "indexOf" | "lastIndexOf" | "includes" | "startsWith" | "endsWith")
         {
-            if let (HeapObj::Str(hay), HeapObj::Str(ned)) =
+            if let (HeapObj::Str(hay), HeapObj::Str(needle)) =
                 (self.heap.get(idx), self.heap.get(arg0.heap_index()))
             {
-                if hay.is_ascii() && ned.is_ascii() {
-                    let (hc, nc) = (hay.as_str_lossy(), ned.as_str_lossy());
-                    let (h, n): (&str, &str) = (&hc, &nc);
-                    return Ok(Some(match name {
-                        "indexOf" => Value::int(h.find(n).map_or(-1, |b| b as i32)),
-                        "lastIndexOf" => Value::int(h.rfind(n).map_or(-1, |b| b as i32)),
-                        "includes" => Value::bool(h.contains(n)),
-                        "startsWith" => Value::bool(h.starts_with(n)),
-                        _ => Value::bool(h.ends_with(n)),
-                    }));
+                if let Some(result) = Self::flat_string_search(name, hay, needle) {
+                    return Ok(Some(result));
                 }
             }
         }
@@ -1941,6 +1912,12 @@ impl<'p> Vm<'p> {
         };
         if let Some((a, b)) = ascii_fast {
             let slen = b - a;
+            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            if inplace && slen > 8 && self.jit_enabled {
+                if let Some(id) = self.heap.memo_ascii_piece(idx, a..b) {
+                    return Some(Value::heap(id));
+                }
+            }
             if slen <= crate::heap::STR_INLINE_CAP {
                 #[cfg(all(not(feature = "safe-sandbox"), target_pointer_width = "64", target_endian = "little"))]
                 if inplace && !self.packed_slice_lane(slen) {
@@ -2159,58 +2136,72 @@ impl<'p> Vm<'p> {
         Ok(Some(arr))
     }
 
-    /// `indexOf` / `lastIndexOf` / `includes` / `startsWith` / `endsWith` over
-    /// the EXACT operands, borrowed in place.
-    ///
-    /// The needle is coerced to a string VALUE, never the lossy `String` of
-    /// `to_js_string`, whose U+FFFD made a lone-surrogate needle match a real
-    /// U+FFFD. Two strategies then cover every operand pair:
-    ///
-    /// * The `&str` search over the receiver's lossy view is exact whenever the
-    ///   needle is well-formed and either the receiver is too (the view then IS
-    ///   the content, borrowed) or the needle holds no U+FFFD (the only thing a
-    ///   substituted surrogate could falsely match). Positions go through the
-    ///   receiver's memoized unit/byte bounds, so a scanning loop like
-    ///   `while ((i = s.indexOf(",", i + 1)) !== -1)` is linear, not the
-    ///   quadratic receiver copy the generic path paid per call.
-    /// * Otherwise both sides are mapped to one `char` per UTF-16 code unit
-    ///   ([`unit_chars_into`]) and searched there, which is the spec's
-    ///   code-unit comparison: a lone-surrogate needle can match half of a pair.
-    /// `memchr::memmem::find` for `string_search`: memmem builds a searcher
+    /// One-argument searches over borrowed strings. A well-formed needle
+    /// cannot match inside a lone surrogate, even in a WTF-8 haystack.
+    /// Only an ASCII haystack gives byte offsets directly usable as JS indices.
+    #[inline]
+    pub(crate) fn flat_string_search(
+        name: &str,
+        hay: &crate::heap::JsStr,
+        needle: &crate::heap::JsStr,
+    ) -> Option<Value> {
+        if !needle.is_wellformed() {
+            return None;
+        }
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        Some(match name {
+            "includes" => Value::bool(Self::find_bytes(h, n).is_some()),
+            "startsWith" => Value::bool(h.starts_with(n)),
+            "endsWith" => Value::bool(h.ends_with(n)),
+            "indexOf" if hay.is_ascii() => Value::int(Self::find_bytes(h, n).map_or(-1, |b| b as i32)),
+            "lastIndexOf" if hay.is_ascii() => Value::int(Self::rfind_bytes(h, n).map_or(-1, |b| b as i32)),
+            _ => return None,
+        })
+    }
+
+    /// Byte search shared by `string_search` and the JIT. memmem builds a searcher
     /// (its SIMD prefilter) on every call, which costs more than the scan
     /// itself when the match is near, as in a find-the-next-delimiter loop.
-    /// A needle of up to [`SHORT_NEEDLE`] bytes is found by `memchr` on its
-    /// first byte and a compare (at most that many compares per byte); a
-    /// longer one keeps memmem's linear bound.
+    /// Try a few first-byte hits for short needles. Switch to memmem when
+    /// that byte is common, so repeated runs don't call memchr per byte.
     pub(crate) fn find_bytes(h: &[u8], n: &[u8]) -> Option<usize> {
+        if let [b] = n {
+            return memchr::memchr(*b, h);
+        }
         let Some((first, rest)) = n.split_first().filter(|_| n.len() <= SHORT_NEEDLE) else {
             return memchr::memmem::find(h, n);
         };
         let mut from = 0;
-        while let Some(off) = memchr::memchr(*first, &h[from..]) {
-            let at = from + off;
+        for _ in 0..SHORT_PROBES {
+            let at = from + memchr::memchr(*first, &h[from..])?;
             if h[at + 1..].starts_with(rest) {
                 return Some(at);
             }
             from = at + 1;
         }
-        None
+        memchr::memmem::find(&h[from..], n).map(|at| from + at)
     }
 
     /// [`Self::find_bytes`]'s `memmem::rfind` twin: the last start of `n` in
     /// `h` (the whole needle within `h`).
     fn rfind_bytes(h: &[u8], n: &[u8]) -> Option<usize> {
+        if let [b] = n {
+            return memchr::memrchr(*b, h);
+        }
         let Some((first, rest)) = n.split_first().filter(|_| n.len() <= SHORT_NEEDLE) else {
             return memchr::memmem::rfind(h, n);
         };
-        let mut end = h.len();
-        while let Some(at) = memchr::memrchr(*first, &h[..end]) {
+        // Only consider starts with room for the entire needle.
+        let mut end = h.len().checked_sub(rest.len())?;
+        for _ in 0..SHORT_PROBES {
+            let at = memchr::memrchr(*first, &h[..end])?;
             if h[at + 1..].starts_with(rest) {
                 return Some(at);
             }
             end = at;
         }
-        None
+        // A match starting just before end may overlap a rejected start.
+        memchr::memmem::rfind(&h[..end + rest.len()], n)
     }
 
     fn string_search(&mut self, idx: u32, name: &str, args: &[Value]) -> Result<Value, Thrown> {
@@ -2637,14 +2628,7 @@ impl<'p> Vm<'p> {
         if !search_v.is_heap() || !repl_v.is_heap() {
             return Ok(None);
         }
-        let plain = |h: &HeapObj| matches!(h, HeapObj::Str(js) if js.is_wellformed());
-        if !plain(self.heap.get(idx))
-            || !plain(self.heap.get(search_v.heap_index()))
-            || !plain(self.heap.get(repl_v.heap_index()))
-        {
-            return Ok(None);
-        }
-        let (positions, total) = {
+        let (first, count, total, ascii) = {
             let (HeapObj::Str(hay), HeapObj::Str(needle), HeapObj::Str(rep)) = (
                 self.heap.get(idx),
                 self.heap.get(search_v.heap_index()),
@@ -2652,28 +2636,30 @@ impl<'p> Vm<'p> {
             ) else {
                 return Ok(None);
             };
+            if !hay.is_wellformed() || !needle.is_wellformed() || !rep.is_wellformed() {
+                return Ok(None);
+            }
+            let ascii = hay.is_ascii() && rep.is_ascii();
             let (hay, needle, rep) = (hay.as_bytes(), needle.as_bytes(), rep.as_bytes());
             if needle.is_empty() || rep.contains(&b'$') {
                 return Ok(None);
             }
-            let mut positions: Vec<usize> = Vec::new();
-            let mut from = 0usize;
-            while let Some(off) = find_plain_bytes(&hay[from..], needle) {
-                positions.push(from + off);
-                from += off + needle.len();
-                if !all {
-                    break;
-                }
-            }
-            if positions.is_empty() {
+            let Some(first) = Self::find_bytes(hay, needle) else {
                 return Ok(Some(Value::heap(idx)));
-            }
+            };
+            // Keep only the first offset. Dense replaceAll inputs can have
+            // one match per byte, so count the rest without a positions Vec.
+            let count = if all {
+                1 + memchr::memmem::find_iter(&hay[first + needle.len()..], needle).count()
+            } else {
+                1
+            };
             // The result's exact length: each match trades the needle for the
             // replacement (well-formed UTF-8 pieces join without a seam).
-            let total = (hay.len() - positions.len() * needle.len())
-                .checked_add(positions.len().checked_mul(rep.len()).ok_or_else(invalid_string_length)?)
+            let total = (hay.len() - count * needle.len())
+                .checked_add(count.checked_mul(rep.len()).ok_or_else(invalid_string_length)?)
                 .ok_or_else(invalid_string_length)?;
-            (positions, total)
+            (first, count, total, ascii)
         };
         self.preflight_guest_string_size(total)?;
         let out = {
@@ -2684,20 +2670,29 @@ impl<'p> Vm<'p> {
             ) else {
                 return Ok(None);
             };
-            let (hay, n, rep) = (hay.as_bytes(), needle.as_bytes().len(), rep.as_bytes());
+            let (hay, needle, rep) = (hay.as_bytes(), needle.as_bytes(), rep.as_bytes());
             let mut out: Vec<u8> = Vec::new();
             out.try_reserve_exact(total)
                 .map_err(|_| Thrown::from_static("RangeError: string allocation failed"))?;
-            let mut last = 0usize;
-            for &pos in &positions {
-                out.extend_from_slice(&hay[last..pos]);
-                out.extend_from_slice(rep);
-                last = pos + n;
+            out.extend_from_slice(&hay[..first]);
+            out.extend_from_slice(rep);
+            let tail = &hay[first + needle.len()..];
+            let mut last = 0;
+            if count > 1 {
+                for pos in memchr::memmem::find_iter(tail, needle) {
+                    out.extend_from_slice(&tail[last..pos]);
+                    out.extend_from_slice(rep);
+                    last = pos + needle.len();
+                }
             }
-            out.extend_from_slice(&hay[last..]);
+            out.extend_from_slice(&tail[last..]);
             out
         };
-        let js = crate::heap::JsStr::from_wtf8(out);
+        let js = if ascii {
+            crate::heap::JsStr::from_ascii(out)
+        } else {
+            crate::heap::JsStr::from_wtf8(out)
+        };
         Ok(Some(Value::heap(self.heap.alloc_js(js))))
     }
 
@@ -3070,9 +3065,9 @@ pub(crate) fn fmt_i32_into(i: i32, buf: &mut [u8; 11]) -> usize {
 /// result is bounded by its length and admitted after the ranges are found.
 const SPLIT_ADMIT_BYTES: usize = 4096;
 
-/// The longest needle `find_bytes` / `rfind_bytes` search by first byte and
-/// compare rather than through `memmem`'s per-call searcher.
+/// Limit the size and number of comparisons before building a searcher.
 const SHORT_NEEDLE: usize = 8;
+const SHORT_PROBES: usize = 4;
 
 /// Whether WTF-8 `bytes` hold a U+FFFD. A needle without one can be searched
 /// for in a receiver's LOSSY view exactly: the view differs from the content
@@ -3411,26 +3406,4 @@ fn lite_collation_units(js: &crate::heap::JsStr) -> impl Iterator<Item = u32> + 
         }
     })
     .flat_map(|(text, surrogate)| crate::unorm::nfd(text).map(u32::from).chain(surrogate))
-}
-
-/// The first position of `needle` (not empty) in `hay`: a scan for its first
-/// byte, then a compare of the rest. Byte positions of a well-formed needle
-/// in a well-formed haystack always fall on character boundaries.
-fn find_plain_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    let n = needle.len();
-    if n == 0 || n > hay.len() {
-        return if n == 0 { Some(0) } else { None };
-    }
-    let first = needle[0];
-    let last_start = hay.len() - n;
-    let mut i = 0usize;
-    while i <= last_start {
-        let off = hay[i..=last_start].iter().position(|&b| b == first)?;
-        let p = i + off;
-        if &hay[p..p + n] == needle {
-            return Some(p);
-        }
-        i = p + 1;
-    }
-    None
 }

@@ -338,6 +338,9 @@ pub(crate) enum RegExpExecMode {
     /// `RegExpStringIterator`, result `Array`, match `Array`s, or captures,
     /// recording Annex-B statics once for the final match if `count > 0`.
     CountOnly,
+    /// Direct global `s.match(re).length`. A miss must replay the original
+    /// call so the property access on null throws at the correct bytecode.
+    CountNonEmpty,
 }
 
 /// A method a `CallMethod` makes through one of Tier C's dedicated pure
@@ -362,6 +365,8 @@ pub(crate) enum MethodIntr {
     StrArrBuiltin(u32),
     /// Dense Array mutator via `jit_array_mutate` (`shift`/`unshift`/`splice`/`reverse`/`fill`).
     ArrMutate(u8, u16),
+    /// Effectful callback driver, with the ordinary caller window flushed.
+    ArrCallback(u8, u16),
     /// `fn.call(thisArg, ...)` via `fn_call_dyn_stub` -> `cross3_dyn_stub`.
     FnCall(u16),
     /// `fn.apply(thisArg, argArray)` via `fn_apply_arr_stub`/`fn_apply_dyn_stub` -> `cross3_dyn_stub`.
@@ -438,6 +443,9 @@ fn method_intr(key: &str, argc: u16) -> Option<MethodIntr> {
     }
     if let Some(op) = crate::vm::arr_mutate_op(key, argc) {
         return Some(MethodIntr::ArrMutate(op, argc));
+    }
+    if let Some(memo) = crate::vm::arr_callback_memo(key, argc) {
+        return Some(MethodIntr::ArrCallback(memo, argc));
     }
     if (1..=3).contains(&argc)
         && super::super::proto_mem::tierc_dv_lane_enabled()
@@ -1969,34 +1977,54 @@ pub(crate) enum Term {
     Exit,
 }
 
+/// Most blocks have at most two successors. Keep those edges inline during
+/// liveness and reachability walks, including repeated fixed-point passes.
+pub(crate) enum Successors {
+    Inline(Option<B>, Option<B>),
+    Switch(std::vec::IntoIter<B>),
+}
+
+impl Iterator for Successors {
+    type Item = B;
+
+    #[inline]
+    fn next(&mut self) -> Option<B> {
+        match self {
+            Self::Inline(first, second) => first.take().or_else(|| second.take()),
+            Self::Switch(targets) => targets.next(),
+        }
+    }
+}
+
+impl Successors {
+    #[inline(never)]
+    fn switch(targets: &[Option<B>], default: B) -> Self {
+        let mut out = Vec::with_capacity(targets.len() + 1);
+        out.push(default);
+        for &target in targets.iter().flatten() {
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        Self::Switch(out.into_iter())
+    }
+
+    pub(crate) fn contains(&self, target: &B) -> bool {
+        match self {
+            Self::Inline(a, b) => *a == Some(*target) || *b == Some(*target),
+            Self::Switch(targets) => targets.as_slice().contains(target),
+        }
+    }
+}
+
 impl Term {
-    pub(crate) fn succs(&self) -> Vec<B> {
+    #[inline]
+    pub(crate) fn succs(&self) -> Successors {
         match *self {
-            Term::Jump(s) => vec![s],
-            Term::Branch { t, f, .. } => {
-                if t == f {
-                    vec![t]
-                } else {
-                    vec![t, f]
-                }
-            }
-            Term::Switch {
-                ref targets,
-                default,
-                ..
-            } => {
-                let mut out = Vec::with_capacity(targets.len() + 1);
-                out.push(default);
-                for &opt in targets {
-                    if let Some(tb) = opt {
-                        if !out.contains(&tb) {
-                            out.push(tb);
-                        }
-                    }
-                }
-                out
-            }
-            Term::Return(_) | Term::Exit => vec![],
+            Term::Jump(s) => Successors::Inline(Some(s), None),
+            Term::Branch { t, f, .. } => Successors::Inline(Some(t), (t != f).then_some(f)),
+            Term::Switch { ref targets, default, .. } => Successors::switch(targets, default),
+            Term::Return(_) | Term::Exit => Successors::Inline(None, None),
         }
     }
 }
@@ -3491,6 +3519,31 @@ fn callee_reads_this(callee: &super::OptCallee, math: Option<&MathIntrinsicGuard
         .any(|(ip, i)| uses_def(i, ip, &admit).is_some_and(|(u, _)| u.contains(&0)))
 }
 
+/// Keep both inline simulations in sync with translation. In particular,
+/// an Add lowered as string concatenation must stay tagged at a later join.
+fn inline_result_rep(
+    callee: &super::OptCallee,
+    ip: usize,
+    reps: &[Rep],
+    call: Rep,
+    const_globals: &FxHashMap<u32, u64>,
+) -> Option<Rep> {
+    let i = &callee.proto.code[ip];
+    let over = match *i {
+        Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } => {
+            const_globals.get(&idx).map(|&bits| const_prop_rep(bits))
+        }
+        Instr::GetProp { .. } => callee.const_props.get(&ip).map(|&(_, _, bits)| const_prop_rep(bits)),
+        #[cfg(not(feature = "safe-sandbox"))]
+        Instr::Add { .. } if callee.addt.contains(&ip) && crate::vm::opt_partial_inline_setprop_enabled() => {
+            Some(Rep::Tagged)
+        }
+        Instr::GlobalFn { op: crate::bytecode::GlobalFn::Boolean, argc, .. } if argc <= 1 => Some(Rep::Bool),
+        _ => None,
+    };
+    result_rep(i, reps, callee.proto, call, over)
+}
+
 /// Forward lattice pass over an `inlinable` forward-DAG callee to compute
 /// the joined return `Rep` across all reachable `Return` paths.
 fn inline_cfg_ret_rep(
@@ -3572,21 +3625,7 @@ fn inline_cfg_ret_rep(
                 } else {
                     Rep::Tagged
                 };
-                let over = match *i {
-                    Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } => {
-                        const_globals.get(&idx).map(|&bits| const_prop_rep(bits))
-                    }
-                    Instr::GetProp { .. } => callee.const_props.get(&ip).map(|&(_, _, bits)| const_prop_rep(bits)),
-                    #[cfg(not(feature = "safe-sandbox"))]
-                    Instr::Add { .. } if callee.addt.contains(&ip) => Some(Rep::Tagged),
-                    Instr::GlobalFn {
-                        op: crate::bytecode::GlobalFn::Boolean,
-                        argc,
-                        ..
-                    } if argc <= 1 => Some(Rep::Bool),
-                    _ => None,
-                };
-                if let (Some(r), Some(d)) = (result_rep(i, &reps, c, call, over), dst_of(i)) {
+                if let (Some(r), Some(d)) = (inline_result_rep(callee, ip, &reps, call, const_globals), dst_of(i)) {
                     reps[d as usize] = r;
                 }
                 if ip + 1 < n {
@@ -3669,19 +3708,7 @@ fn inline_sim(
             _ => {}
         }
         path.push(ip);
-        let over = match *i {
-            Instr::LoadGlobal { idx, .. } | Instr::LoadGlobalOrUndefined { idx, .. } => {
-                const_globals.get(&idx).map(|&bits| const_prop_rep(bits))
-            }
-            Instr::GetProp { .. } => callee.const_props.get(&ip).map(|&(_, _, bits)| const_prop_rep(bits)),
-            Instr::GlobalFn {
-                op: crate::bytecode::GlobalFn::Boolean,
-                argc,
-                ..
-            } if argc <= 1 => Some(Rep::Bool),
-            _ => None,
-        };
-        let r = result_rep(i, &reps, c, Rep::Tagged, over);
+        let r = inline_result_rep(callee, ip, &reps, Rep::Tagged, const_globals);
         let k = match *i {
             Instr::LoadUndefined { .. } => Known::Undef,
             Instr::LoadNull { .. } => Known::Null,
@@ -5499,7 +5526,9 @@ fn build_with(
                 let op = match (have, want) {
                     (Rep::I32, Rep::F64) => Op::I32ToF64(v),
                     (_, Rep::Tagged) => Op::Box(v),
-                    _ => unreachable!("a phi only widens: {have:?} to {want:?}"),
+                    // An inline specialization can produce a wider value
+                    // than predicted. Never narrow it on an unguarded edge.
+                    _ => return None,
                 };
                 let c = b.push(op, want, None);
                 b.insts[c as usize].block = pred as B;
@@ -6023,21 +6052,40 @@ fn translate(
             }
         }
         Instr::GetIterator { dst, src } | Instr::IterPrime { dst, iter: src } => {
-            let x = b.tagged(defs[src as usize]);
             let s = fs.id(b, defs);
-            let h = if matches!(*ins, Instr::GetIterator { .. }) {
-                crate::vm::jit_get_iterator as *const ()
+            if f.is_top && f.generic(ip) && super::opt_iter_generic_enabled() {
+                let h = if matches!(*ins, Instr::GetIterator { .. }) {
+                    crate::vm::jit_get_iterator_full as *const ()
+                } else {
+                    crate::vm::jit_iter_prime_full as *const ()
+                };
+                defs[dst as usize] = b.push_out(
+                    Op::CallOut {
+                        helper: helper(h),
+                        ip: ip as u32,
+                        packed: src as u64,
+                        argc: 0,
+                        lane: CallLane::None,
+                    },
+                    Rep::Tagged,
+                    Some(s),
+                );
             } else {
-                crate::vm::jit_iter_prime as *const ()
-            };
-            defs[dst as usize] = b.push_out(
-                Op::IterPure {
-                    helper: helper(h),
-                    src: x,
-                },
-                Rep::Tagged,
-                Some(s),
-            );
+                let x = b.tagged(defs[src as usize]);
+                let h = if matches!(*ins, Instr::GetIterator { .. }) {
+                    crate::vm::jit_get_iterator as *const ()
+                } else {
+                    crate::vm::jit_iter_prime as *const ()
+                };
+                defs[dst as usize] = b.push_out(
+                    Op::IterPure {
+                        helper: helper(h),
+                        src: x,
+                    },
+                    Rep::Tagged,
+                    Some(s),
+                );
+            }
         }
         Instr::IterNext {
             value_dst,

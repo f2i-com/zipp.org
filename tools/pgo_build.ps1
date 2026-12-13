@@ -106,6 +106,14 @@ if (-not $ReuseProfile -or -not (Test-Path $MergedProf)) {
 }
 
 Write-Output "=== Stage 4/4: Building PGO+PGSO optimized zipp.exe (Profile=$Profile, PgsoMode=$PgsoMode, Cutoff=$Cutoff, Inline=$InlineThreshold, Hot=$HotCallsiteThreshold) ==="
+# The CLI build script verifies the declared profile against the bytes
+# passed to rustc. Use the same absolute path for both consumers.
+$MergedProf = (Resolve-Path -LiteralPath $MergedProf).Path
+$ProfileHash = (Get-FileHash -LiteralPath $MergedProf -Algorithm SHA256).Hash.ToLowerInvariant()
+$PreviousHash = $env:ZIPP_PGO_PROFILE_SHA256
+if ($PreviousHash -and $PreviousHash -ne $ProfileHash) {
+    throw "ZIPP_PGO_PROFILE_SHA256 does not match $MergedProf"
+}
 $flags = @(
     "-Cprofile-use=$MergedProf",
     "-Ctarget-cpu=x86-64",
@@ -142,9 +150,11 @@ $env:CARGO_TARGET_DIR = $TargetDirUse
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
 Push-Location $RepoRoot
 try {
+    $env:ZIPP_PGO_PROFILE_SHA256 = $ProfileHash
     cargo build --profile $Profile -p zipp-cli --target $Triple
     if ($LASTEXITCODE -ne 0) { throw "Stage 4 PGO build failed" }
 } finally {
+    $env:ZIPP_PGO_PROFILE_SHA256 = $PreviousHash
     Pop-Location
     Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
 }

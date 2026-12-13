@@ -578,19 +578,19 @@ fn try_reduce_bracket(bc: &BracketContents) -> Option<Node> {
         return None;
     }
 
-    // Count the number of code points.
+    // Stop as soon as a small character set is ruled out. Unicode
+    // properties can have hundreds of ranges.
     let mut cps_count = 0;
     for iv in bc.cps.intervals() {
         cps_count += iv.count_codepoints();
-    }
-    if cps_count > MAX_CHAR_SET_LENGTH {
-        // Too many code points.
-        return None;
+        if cps_count > MAX_CHAR_SET_LENGTH {
+            return None;
+        }
     }
     // Ok, we want to make a char set.
     // Note we cannot make a char out of surrogates; should char conversion fail we
     // just give up.
-    let mut res = Vec::new();
+    let mut res = Vec::with_capacity(cps_count);
     for iv in bc.cps.intervals() {
         for cp in iv.codepoints() {
             res.push(cp);

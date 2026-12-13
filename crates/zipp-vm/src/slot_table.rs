@@ -51,10 +51,10 @@
 //! prune, which are order-free. Within one heap object the property order lives
 //! in that object's `ObjMap`, which is untouched.
 
-/// Slots per page. 1024 `u32`s is a 4 KiB page — one OS page of index for one
-/// aligned run of a thousand heap slots, which is how a burst of same-shaped
-/// allocations actually lands.
-const PAGE_BITS: u32 = 10;
+/// The default index page is 4 KiB. Sandbox VMs use 2 KiB pages so adding
+/// a sparse entry (including the first error during budget exhaustion)
+/// doesn't require a full 4 KiB page on top of its payload.
+const PAGE_BITS: u32 = if cfg!(feature = "safe-sandbox") { 9 } else { 10 };
 const PAGE_LEN: usize = 1 << PAGE_BITS;
 const PAGE_MASK: u32 = (PAGE_LEN as u32) - 1;
 
@@ -69,9 +69,9 @@ pub(crate) const EMPTY: u32 = u32::MAX;
 struct Page {
     pos: Box<[u32; PAGE_LEN]>,
     used: u32,
-    /// Coarse 1-bit-per-16-slot presence bitmap for this 1024-slot page
-    /// (bit `(k >> 4) & 63`). Rejects sparse negative probes without chasing
-    /// `pos` into a 4 KiB heap page; thin `Box<[u32; PAGE_LEN]>` keeps
+    /// Coarse 1-bit-per-16-slot presence bitmap (bit `(k >> 4) & 63`).
+    /// A half-size page uses the lower or upper 32 bits. Rejects sparse
+    /// negative probes without chasing `pos`; thin `Box<[u32; PAGE_LEN]>` keeps
     /// `size_of::<Option<Page>>()` at 24 bytes and removes runtime bounds checks.
     bloom: u64,
 }
@@ -637,7 +637,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     }
 
     /// Coarse 16-slot-bucket presence test for paged (`!FLAT`) tables without
-    /// touching the 4 KiB `page.pos` heap allocation.
+    /// touching the `page.pos` heap allocation.
     #[inline(always)]
     pub(crate) fn has_page_bloom(&self, k: u32) -> bool {
         if FLAT {
@@ -656,7 +656,7 @@ impl<V, const FLAT: bool> SlotTable<V, FLAT> {
     }
 
     /// Like [`Self::has`], but rejects sparse negative probes via the inline
-    /// 16-slot-bucket `Page::bloom` bitmap before touching the 4 KiB `page.pos`
+    /// 16-slot-bucket `Page::bloom` bitmap before touching the `page.pos`
     /// heap buffer. Kept separate from [`Self::has`] so call-site feature
     /// gating does not inline a switch check across hundreds of callers.
     #[inline(always)]
@@ -1772,6 +1772,26 @@ mod tests {
         assert_eq!(t.remove(&5), Some(51));
         assert_eq!(t.remove(&5), None);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn paged_bloom_survives_boundary_removal_and_reuse() {
+        let mut t: SlotTable<u32> = SlotTable::default();
+        let keys = [511, 512, 1023, 1024];
+        for k in keys {
+            t.insert(k, k);
+        }
+        t.retain(|&k, _| k != 512 && k != 1023);
+        for k in keys {
+            assert_eq!(t.has_bloom(k), k == 511 || k == 1024);
+        }
+        for k in [512, 1023] {
+            t.insert(k, k);
+        }
+        for k in keys {
+            assert!(t.has_page_bloom(k) && t.has_bloom(k));
+            assert_eq!(t.get(&k), Some(&k));
+        }
     }
 
     #[test]

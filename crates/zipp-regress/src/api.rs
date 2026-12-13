@@ -893,6 +893,28 @@ impl Regex {
         }
     }
 
+    /// Earliest start to pass to the bounded ASCII matcher. A rejection
+    /// costs zero matcher steps and no backtracking storage. Keep the
+    /// original offset for suffix searches and approximate multi-literal
+    /// candidates, whose exact attempts depend on the search window.
+    #[cfg(feature = "bounded-backtracking")]
+    pub fn ascii_attempt_start(&self, text: &[u8], start: usize, sticky: bool) -> Option<usize> {
+        use crate::bytesearch::ByteSearcher;
+        let tail = text.get(start..)?;
+        let pred = &self.cr.start_pred;
+        if sticky {
+            return pred.matches_at(text, start).then_some(start);
+        }
+        if self.cr.suffix_start.is_some() {
+            return Some(start);
+        }
+        #[cfg(not(feature = "compact-utf16"))]
+        if matches!(pred, crate::insn::StartPredicate::MultiLiteral(_)) {
+            return Some(start);
+        }
+        pred.find_in(tail).map(|offset| start + offset)
+    }
+
     /// ASCII-element variant of [`Self::find_from_with_limits`]. This always
     /// selects the complete classical executor, never the optional linear
     /// tier, so work accounting has one stable unit.
@@ -1613,14 +1635,26 @@ impl Regex {
         start: usize,
         limits: MatchLimits,
     ) -> (Option<Match>, MatchUsage) {
-        if !self.cr.start_pred.matches_at(text.as_bytes(), start) {
+        self.find_first_ascii_with_limits(text, start, true, limits)
+    }
+
+    /// A single bounded search over an ASCII subject. Sticky searches make
+    /// one attempt at the supplied position.
+    #[cfg(feature = "bounded-backtracking")]
+    pub fn find_first_ascii_with_limits(
+        &self,
+        text: &str,
+        start: usize,
+        sticky: bool,
+        limits: MatchLimits,
+    ) -> (Option<Match>, MatchUsage) {
+        if sticky && !self.cr.start_pred.matches_at(text.as_bytes(), start) {
             return (None, MatchUsage::UNMETERED);
         }
-        let mut ex = classicalbacktrack::BacktrackExecutor::<indexing::AsciiInput<'_>>::with_limits(
+        classicalbacktrack::BacktrackExecutor::<indexing::AsciiInput<'_>>::with_limits(
             &self.cr, text, limits,
-        );
-        let found = ex.match_at(start);
-        (found, exec::MatchProducer::match_usage(&ex))
+        )
+        .first_with_usage(start, sticky)
     }
 
     /// Search an ASCII-only subject with an explicit executor plan.
@@ -2075,13 +2109,62 @@ impl Regex {
         start: usize,
         limits: MatchLimits,
     ) -> (Option<Match>, MatchUsage) {
-        if !self.unit_may_start(text, start) {
+        self.find_first_units_with_limits(text, start, true, true, limits)
+    }
+
+    /// One UTF-16 search, reusing bounded scratch between calls on
+    /// this thread. Match offsets and the supplied start are code units.
+    #[cfg(all(feature = "utf16", feature = "rx-jit"))]
+    pub fn find_first_units(
+        &self,
+        text: &[u16],
+        start: usize,
+        unicode: bool,
+        sticky: bool,
+    ) -> Option<Match> {
+        #[cfg(feature = "bounded-backtracking")]
+        {
+            self.find_first_units_with_limits(text, start, unicode, sticky, MatchLimits::SANDBOX).0
+        }
+        #[cfg(not(feature = "bounded-backtracking"))]
+        {
+            if sticky && !self.unit_may_start(text, start) {
+                return None;
+            }
+            let mode = self.cr.flags.unicode_mode();
+            if unicode {
+                classicalbacktrack::first_units(Utf16Input::new(text, mode), &self.cr, start, sticky)
+            } else {
+                let input = Ucs2Input::from_code_units(text, mode);
+                classicalbacktrack::first_units(input, &self.cr, start, sticky)
+            }
+        }
+    }
+
+    /// A single bounded search over UTF-16, treating surrogate pairs as
+    /// one code point in Unicode mode and as separate units otherwise.
+    #[cfg(all(feature = "bounded-backtracking", feature = "utf16"))]
+    pub fn find_first_units_with_limits(
+        &self,
+        text: &[u16],
+        start: usize,
+        unicode: bool,
+        sticky: bool,
+        limits: MatchLimits,
+    ) -> (Option<Match>, MatchUsage) {
+        if sticky && !self.unit_may_start(text, start) {
             return (None, MatchUsage::UNMETERED);
         }
-        let input = Utf16Input::new(text, self.cr.flags.unicode_mode());
-        let mut ex = classicalbacktrack::BacktrackExecutor::new_with_limits(input, &self.cr, limits);
-        let found = ex.match_at(start);
-        (found, exec::MatchProducer::match_usage(&ex))
+        let mode = self.cr.flags.unicode_mode();
+        if unicode {
+            let input = Utf16Input::new(text, mode);
+            classicalbacktrack::BacktrackExecutor::new_with_limits(input, &self.cr, limits)
+                .first_with_usage(start, sticky)
+        } else {
+            let input = Ucs2Input::from_code_units(text, mode);
+            classicalbacktrack::BacktrackExecutor::new_with_limits(input, &self.cr, limits)
+                .first_with_usage(start, sticky)
+        }
     }
 
     /// PATCH (FORK.md B9): one match attempt anchored at code-unit index
@@ -2107,13 +2190,7 @@ impl Regex {
         start: usize,
         limits: MatchLimits,
     ) -> (Option<Match>, MatchUsage) {
-        if !self.unit_may_start(text, start) {
-            return (None, MatchUsage::UNMETERED);
-        }
-        let input = Ucs2Input::from_code_units(text, self.cr.flags.unicode_mode());
-        let mut ex = classicalbacktrack::BacktrackExecutor::new_with_limits(input, &self.cr, limits);
-        let found = ex.match_at(start);
-        (found, exec::MatchProducer::match_usage(&ex))
+        self.find_first_units_with_limits(text, start, false, true, limits)
     }
 
     /// Replaces the first match of the regex in `text` with the replacement string.

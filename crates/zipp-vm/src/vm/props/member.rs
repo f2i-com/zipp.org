@@ -2324,11 +2324,6 @@ impl<'p> Vm<'p> {
                     return Ok(Value::bool(re.flags.contains(c)));
                 }
             }
-            let eff = self
-                .proto_of
-                .get(&obj.heap_index())
-                .and_then(|p| p.is_heap().then(|| p.heap_index()))
-                .unwrap_or(self.regexp_proto);
             // `source` is the one intrinsic left that has to own its text.
             // (`flags` never reaches here -- the spec-mandated per-flag-getter
             // synthesis above always returns.)
@@ -2348,6 +2343,11 @@ impl<'p> Vm<'p> {
             // the RegExp as receiver — `proto_member` would hand back the raw
             // getter function, and a method call would then invoke the GETTER
             // with the call's arguments instead of its result.
+            let eff = match self.proto_of.get(&obj.heap_index()) {
+                None => self.regexp_proto,
+                Some(p) if p.is_heap() => p.heap_index(),
+                Some(_) => return Ok(Value::UNDEFINED), // explicit null prototype
+            };
             return self.proto_member_get(eff, key, receiver);
         }
         // An Array's named (non-index) own properties (arr.foo, and a match

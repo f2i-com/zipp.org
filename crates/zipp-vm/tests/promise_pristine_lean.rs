@@ -7,12 +7,9 @@
 //! because an in-place `vals[i] = v` bumps nothing — 7.5% of
 //! `async-promise-chain`'s samples, 13.5% of its await part.
 //!
-//! `promise_pristine_bit_identical` answers the warm case from bit compares
-//! alone: the two owner versions, the value BITS at the `then`/`constructor`/
-//! `@@species` slots against the bits the fill-time proof saw, the accessor
-//! bits, and the species getter's version. It only ever answers `true`; any
-//! mismatch runs the original re-check unchanged, so every `false` and every
-//! re-proof has exactly its old provenance.
+//! The warm check compares both owner versions, the bits and accessor
+//! flags of all three cached properties, and the species getter's version.
+//! The off switch checks names, attributes and heap identities directly.
 //!
 //! What must invalidate the cached `true`, and through which guard:
 //!
@@ -175,6 +172,45 @@ fn lean_parity_species_getter_redefined_runs_per_then() {
         "#,
     );
     assert_eq!(out[0], "1005/6");
+}
+
+#[test]
+fn lean_parity_deleted_species_exposes_a_throwing_inherited_getter() {
+    let out = run_ok(
+        r#"
+        var p = Promise.resolve(1);
+        for (var i = 0; i < 100; i++) p.then(x => x);
+        var proto = Object.getPrototypeOf(Promise);
+        var own = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+        var reads = 0;
+        delete Promise[Symbol.species];
+        Object.defineProperty(proto, Symbol.species, {
+            configurable: true,
+            get() { reads++; throw "inherited"; }
+        });
+        try { p.then(x => x); } catch (err) { console.log(err, reads); }
+        delete proto[Symbol.species];
+        Object.defineProperty(Promise, Symbol.species, own);
+        p.then(x => console.log("restored", x));
+        "#,
+    );
+    assert_eq!(out, ["inherited 1", "restored 1"]);
+}
+
+#[test]
+fn lean_parity_await_uses_intrinsic_when_species_deleted_and_global_replaced() {
+    let out = run_ok(
+        r#"
+        var p = Promise.resolve(1);
+        var P = Promise;
+        delete P[Symbol.species];
+        Promise = function Fake() {};
+        async function observe() { console.log("await", await p); }
+        observe();
+        P.resolve().then(() => console.log("tick"));
+        "#,
+    );
+    assert_eq!(out, ["await 1", "tick"]);
 }
 
 #[test]

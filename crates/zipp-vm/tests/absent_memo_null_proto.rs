@@ -109,6 +109,40 @@ console.log(o.foo + " " + (k in o) + " " + s);
 "#;
 
 #[test]
+fn absent_memo_keeps_explicit_prototypes_on_fresh_objects() {
+    let src = r#"
+const create = Object.create;
+const proto = { set x(v) { this.saved = v; }, get x() { return this.saved; } };
+function build(p, i) {
+    const o = i & 2 ? create(p) : Object.create(p);
+    if (Object.getPrototypeOf(o) !== p || Object.hasOwn(o, "x") || o.saved !== undefined) throw i;
+    o.x = i;
+    if (o.x !== i || Object.hasOwn(o, "x") !== (p === null)) throw i;
+    return o;
+}
+let first;
+for (let i = 0; i < 8192; ++i) {
+    const o = build(i & 1 ? proto : null, i);
+    if (i === 0) first = o;
+    else if (o === first) throw i;
+}
+console.log(first.x, first.toString, Object.keys(first).join(","));
+
+let reads = 0;
+const bag = { get id() {
+    ++reads;
+    return { get value() { ++reads; return 17; }, enumerable: true };
+} };
+const a = Object.create(proto, bag);
+const b = create(null, bag);
+try { Object.create(0, bag); } catch (e) { console.log(e instanceof TypeError); }
+try { create(undefined, bag); } catch (e) { console.log(e instanceof TypeError); }
+console.log(reads, a.id, b.id, Object.keys(a).join(","), Object.getPrototypeOf(b) === null);
+"#;
+    assert_eq!(run_ok(src), ["0 undefined x", "true", "true", "4 17 17 id true"]);
+}
+
+#[test]
 fn absent_memo_keeps_inherited_keys_of_ordinary_objects() {
     assert_eq!(
         run_ok(INHERITED_AFTER_NULL_PROTO),

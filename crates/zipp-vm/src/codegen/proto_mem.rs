@@ -3013,11 +3013,9 @@ fn emit_tierc_general_method(
             ; mov r9, QWORD packed_fip as i64
             ; mov rax, QWORD direct_helper as i64
             ; call rax
-            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_DEOPT
             ; je => direct_fallback               // pure decline -> existing path
-            ; mov r10, QWORD CALL_THREW as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_THREW
             ; je => bail                          // committed throw
             ; mov [rbx + dreg(dst)], rax
         );
@@ -3039,11 +3037,9 @@ fn emit_tierc_general_method(
             ; mov r9, QWORD packed_fip as i64
             ; mov rax, QWORD method_cross_helper as i64
             ; call rax
-            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_DEOPT
             ; je => method_fallback               // pure decline → generic helper
-            ; mov r10, QWORD CALL_THREW as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_THREW
             ; je => bail                          // committed throw
             ; mov [rbx + dreg(dst)], rax
         );
@@ -3199,7 +3195,8 @@ fn do_wide_mask_passes(
     // Attacker-provided source can maximize both dimensions independently.
     // Budget the worst case BEFORE any O(code_len * words) allocation, and
     // decline to the ordinary full-fill path on overflow or excess. Include
-    // the fixed Vec/use/def tables so a two-word function with enormous code
+    // the old per-row Vec allowance as a conservative ceiling for the
+    // reachability and use/def tables so a function with enormous code
     // cannot hide most of its allocation outside the state-byte limit.
     let state_words = n.checked_mul(words)?;
     let state_bytes = state_words.checked_mul(std::mem::size_of::<u64>())?;
@@ -3245,22 +3242,25 @@ fn do_wide_mask_passes(
         defs.push(d);
     }
 
-    // Pass 2: forward MUST-DEFINED fixpoint. `None` means unreachable; a
-    // reached successor receives a cloned state and subsequent predecessors
-    // meet into it with word-wise AND.
-    let mut entry = vec![0u64; words];
+    // Pass 2: meet incoming definitions with AND. Keep all rows in a
+    // single allocation. The scratch copy is independent of the target,
+    // including when a back edge goes to the instruction itself.
+    let mut in_state = vec![0u64; state_words];
+    let mut reached = vec![false; n];
+    reached[0] = true;
     for r in 0..=params {
-        entry[r / 64] |= 1u64 << (r % 64);
+        in_state[r / 64] |= 1u64 << (r % 64);
     }
-    let mut in_state: Vec<Option<Vec<u64>>> = vec![None; n];
-    in_state[0] = Some(entry);
+    let mut scratch = [0u64; WIDE_MASK_MAX_WORDS];
+    let out = &mut scratch[..words];
     let mut converged = false;
     for _ in 0..pass_limit {
         let mut changed = false;
         for ip in 0..n {
-            let Some(mut out) = in_state[ip].clone() else {
+            if !reached[ip] {
                 continue;
-            };
+            }
+            out.copy_from_slice(&in_state[ip * words..][..words]);
             if let Some(d) = defs[ip] {
                 let d = d as usize;
                 out[d / 64] |= 1u64 << (d % 64);
@@ -3281,19 +3281,16 @@ fn do_wide_mask_passes(
                 _ => (Some(ip + 1), None),
             };
             for target in [s1, s2].into_iter().flatten().filter(|t| *t < n) {
-                match &mut in_state[target] {
-                    None => {
-                        in_state[target] = Some(out.clone());
-                        changed = true;
-                    }
-                    Some(prior) => {
-                        for (slot, incoming) in prior.iter_mut().zip(&out) {
-                            let meet = *slot & *incoming;
-                            if meet != *slot {
-                                *slot = meet;
-                                changed = true;
-                            }
-                        }
+                let prior = &mut in_state[target * words..][..words];
+                if !reached[target] {
+                    prior.copy_from_slice(out);
+                    reached[target] = true;
+                    changed = true;
+                } else {
+                    for (slot, &incoming) in prior.iter_mut().zip(out.iter()) {
+                        let meet = *slot & incoming;
+                        changed |= meet != *slot;
+                        *slot = meet;
                     }
                 }
             }
@@ -3310,9 +3307,10 @@ fn do_wide_mask_passes(
     // Pass 3: mark each reachable read not definitely written on every path.
     let mut mask = vec![0u64; words];
     for ip in 0..n {
-        let Some(state) = &in_state[ip] else {
+        if !reached[ip] {
             continue;
-        };
+        }
+        let state = &in_state[ip * words..][..words];
         if !uses[ip].for_each(|r| {
             let r = r as usize;
             if state[r / 64] & (1u64 << (r % 64)) == 0 {
@@ -3546,9 +3544,9 @@ pub(crate) fn lazy_finally(lazy: &[LazyTry], ip: usize) -> Option<(u32, u16, u16
 /// body that finishes costs nothing.
 ///
 /// That takes a body with one way in and one way out: nothing outside jumps into
-/// it, every branch in it stays in it and runs forward (a loop head is an entry
-/// from the interpreter, which has pushed), and no `break` or `continue` that
-/// routes through it, which reads the frame's handlers.
+/// it, every branch in it stays in it and runs forward except for loops whose
+/// heads cannot enter from the interpreter (which has pushed), and no `break`
+/// or `continue` that routes through it, which reads the frame's handlers.
 ///
 /// A `finally` bracket (`try ... finally`, a for-of's body, which paid a push and
 /// a pop per iteration) is the same, and may also return: a return is a jump to
@@ -3562,7 +3560,26 @@ pub(crate) fn lazy_finally(lazy: &[LazyTry], ip: usize) -> Option<(u32, u16, u16
 /// goes on to the next lazy `finally` out (see `pushed`, which tells where no
 /// handler can be on the frame for such a static routing).
 fn lazy_tries(code: &[Instr]) -> LazyPlan {
-    lazy_tries_with(code, false)
+    lazy_tries_with(code, false, &[])
+}
+
+#[test]
+fn lazy_handler_requires_the_actual_loop_head_to_be_owned_by_a_region() {
+    let mut body = [
+        Instr::PushFinally { target: 5, kind_reg: 3, val_reg: 4 },
+        Instr::LoadInt { dst: 1, val: 0 },
+        Instr::JumpIfNotLt { a: 1, b: 2, target: 4 },
+        Instr::Jump { target: 2 },
+        Instr::PopFinally,
+        Instr::EndFinally { kind_reg: 3, val_reg: 4 },
+        Instr::ReturnUndefined,
+    ];
+    assert!(lazy_tries(&body).tries.is_empty());
+    assert!(lazy_tries_with(&body, false, &[1]).tries.is_empty());
+    assert_eq!(lazy_tries_with(&body, false, &[2]).tries.len(), 1);
+    // An extra entry from outside the protected body still disqualifies it.
+    body[6] = Instr::Jump { target: 1 };
+    assert!(lazy_tries_with(&body, false, &[2]).tries.is_empty());
 }
 
 /// Whole-function-entry `LazyPlan` for Tier O (no mid-function OSR entry, so
@@ -3572,10 +3589,10 @@ pub(crate) fn lazy_tries_opt(code: &[Instr]) -> LazyPlan {
     if !lazy_try_enabled() {
         return LazyPlan::none(code.len());
     }
-    lazy_tries_with(code, true)
+    lazy_tries_with(code, true, &[])
 }
 
-fn lazy_tries_with(code: &[Instr], allow_back_edges: bool) -> LazyPlan {
+fn lazy_tries_with(code: &[Instr], allow_back_edges: bool, yield_heads: &[u32]) -> LazyPlan {
     let n = code.len();
     let nest = lazy_nest_enabled();
     struct Bracket {
@@ -3716,7 +3733,14 @@ fn lazy_tries_with(code: &[Instr], allow_back_edges: bool) -> LazyPlan {
             if inside {
                 let leaves = jumps && kind == 1;
                 let own_exit = at > 0 && kind == 2 && pop_of[at - 1] == Some(b);
-                let back_ok = allow_back_edges && brs[b].pops.len() == 1;
+                // A nested loop at the end of a for-of body can leave its
+                // iterator-close handler lazy. Tier C excludes yield heads
+                // from osr_heads, so the interpreter cannot enter this body
+                // mid-loop with an already-pushed handler. A region bail
+                // goes through the enclosing lazy exit as usual.
+                let back_ok = brs[b].pops.len() == 1
+                    && (allow_back_edges
+                        || (kind == 2 && at + 1 == pop && yield_heads.contains(&(target as u32))));
                 (target > at && (target <= pop || leaves))
                     || (back_ok && (kind != 1 || leaves) && target > push && target <= pop)
                     || (leaves && target <= push)
@@ -3848,6 +3872,7 @@ pub(crate) fn compile_proto_mem(
     func_id: u32,
     globals_base_helper: usize,
     heap: HeapHelpers,
+    shared: &mut Option<SharedStubs>,
     const_strs: &FxHashMap<u32, u64>,
     leaf_plan: &FxHashMap<usize, LeafInlinePlan>,
     // Tier-C transactional own-method/global plans. Kept distinct from the
@@ -3950,8 +3975,8 @@ pub(crate) fn compile_proto_mem(
     {
         return None;
     }
-    let mut ops = crate::codegen::new_x64_asm();
     let n = proto.code.len();
+    let mut ops = crate::codegen::new_x64_body_asm(n);
     // A Python body (see `codegen::py`).
     let py = has_py_ops(&proto.code);
     let protected_returns = tierc_protected_return_map(&proto.code);
@@ -4702,7 +4727,7 @@ pub(crate) fn compile_proto_mem(
     let lazy_plan = if py || meter.is_some() || proto.is_generator || proto.is_async || !lazy_try_enabled() {
         LazyPlan::none(n)
     } else {
-        lazy_tries(&proto.code)
+        lazy_tries_with(&proto.code, false, yield_heads)
     };
     let lazy_try = &lazy_plan.tries;
     // The jump completions (target, floor) each lazy `finally`'s `EndFinally`
@@ -4746,7 +4771,10 @@ pub(crate) fn compile_proto_mem(
         vec![None; n]
     };
     for (t, &exit) in lazy_try.iter().zip(&lazy_exit) {
-        lazy_at[t.push + 1..t.pop].fill(Some(exit));
+        // A clean region exit can land on the matching pop. On entry to
+        // that instruction the handler is still in scope. The lazy pop
+        // itself emits no code.
+        lazy_at[t.push + 1..=t.pop].fill(Some(exit));
     }
     // B118 fused compare→branch (the region rule, Tier-C shape): `cmp {dst} ;
     // JumpIfTrue/False{cond: dst}` at the very next ip fuses (see
@@ -4794,28 +4822,9 @@ pub(crate) fn compile_proto_mem(
             _ => None,
         }
     };
-    // A fused compare whose other operand the previous instruction set to an
-    // Int constant, reached only from it: `(register, constant, comparison
-    // as register CMP constant)`, the constant compared as an immediate.
-    let cmp_const_operand = |ip: usize, a: u16, b: u16, cmp: Cmp| -> Option<(u16, i32, Cmp)> {
-        if ip == 0 || jump_target[ip] || a == b || !crate::codegen::emit_misc::const_cmp_enabled() {
-            return None;
-        }
-        let Instr::LoadInt { dst, val } = proto.code[ip - 1] else {
-            return None;
-        };
-        if dst == b {
-            Some((a, val, cmp))
-        } else if dst == a {
-            // `c CMP b` is `b CMP' c` with the operands swapped.
-            let flipped = match cmp {
-                Cmp::Lt => Cmp::Gt,
-                Cmp::Le => Cmp::Ge,
-                Cmp::Gt => Cmp::Lt,
-                Cmp::Ge => Cmp::Le,
-                other => other,
-            };
-            Some((b, val, flipped))
+    let cmp_const_operand = |ip: usize, a, b, cmp| {
+        if ip > 0 && !jump_target[ip] {
+            fused_cmp_imm(proto, ip, a, b, cmp)
         } else {
             None
         }
@@ -5576,8 +5585,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov rax, QWORD helper as i64
                         ; call rax
                         ; => join
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -5587,8 +5595,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov rdx, QWORD packed_fip as i64
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -5626,8 +5633,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r9, QWORD window as i64
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 if let Some((vb, icb)) = refetch {
@@ -5660,8 +5666,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r9, QWORD window as i64
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5681,8 +5686,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(cell)]
                     ; mov rax, QWORD heap.cell_get as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5709,8 +5713,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(src)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -5742,8 +5745,7 @@ pub(crate) fn compile_proto_mem(
                         ; => after_call
                         ; cmp rax, 1
                         ; je => set_done
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                     );
                 } else {
@@ -5755,8 +5757,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov rax, QWORD heap.set_index as i64
                         ; call rax
                         ; => after_call
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                     );
                 }
@@ -5823,8 +5824,7 @@ pub(crate) fn compile_proto_mem(
                 dynasm!(ops
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5842,8 +5842,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(src)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5857,8 +5856,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(iter)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -5891,11 +5889,9 @@ pub(crate) fn compile_proto_mem(
                     ; mov r9d, (idx as u32 | (proto.reg_count.max(1) as u32) << 16) as i32 // cursor reg | window size << 16
                     ; mov rax, QWORD heap.iter_next as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // non-intrinsic → redo in interp
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_THREW
                     ; je => bail                          // threw → unwind, NOT redo
                 );
                 if let Some((vb, icb)) = refetch {
@@ -6125,8 +6121,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(src)]
                     ; mov rax, QWORD crate::vm::jit_this_check_ic as *const () as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(src)], rax
                 );
@@ -6329,12 +6324,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov [rsp + 32], rax                // 5th arg: value bits
                     ; mov rax, QWORD heap.set_index_concat as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)
                 );
                 if let Some(target) = pure_done {
                     dynasm!(ops
@@ -6440,12 +6430,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(b)]
                     ; mov rax, QWORD heap.concat as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)
                     ; mov [rbx + dreg(dst)], rax
                 );
                 if let Some((vb, icb)) = refetch {
@@ -6551,8 +6536,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(val_reg)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; cmp rax, -1                         // END_FINALLY_NEXT
                     ; je => labels[ip + 1]
@@ -6619,8 +6603,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(iter)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -6641,8 +6624,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov rdx, [rbx + dreg(key)]         // key bits
                         ; mov r8, [rbx + dreg(obj)]          // obj bits
                         ; call => stub
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -6658,8 +6640,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r8, [rbx + dreg(obj)]          // obj bits
                         ; mov rax, QWORD heap.has_property as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -6706,12 +6687,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r9, [rbx + dreg(this_v)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)
                     ; mov [rbx + dreg(dst)], rax
                 );
                 if let Some((vb, icb)) = refetch {
@@ -6761,8 +6737,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov edx, hint as i32
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -6785,8 +6760,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, QWORD packed as i64
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -6813,8 +6787,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, QWORD packed as i64
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -6838,8 +6811,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r9, [rbx + dreg(val)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 if let Some((vb, icb)) = refetch {
@@ -6860,8 +6832,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r9, [rbx + dreg(val)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -6925,8 +6896,7 @@ pub(crate) fn compile_proto_mem(
                             ; mov r9, QWORD packed as i64
                             ; mov rax, QWORD helper as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => bail
                             ; mov [rbx + dreg(dst)], rax
                         );
@@ -6940,8 +6910,7 @@ pub(crate) fn compile_proto_mem(
                             ; mov DWORD [rsp + 32], proto.reg_count as i32
                             ; mov rax, QWORD helper as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => bail
                             ; mov [rbx + dreg(dst)], rax
                         );
@@ -6958,8 +6927,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r9, QWORD packed_window as i64
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -6984,8 +6952,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(home)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                 );
                 emit_region_bail(&mut ops, ip, bail, epilogue);
@@ -7000,8 +6967,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r8, [rbx + dreg(b)]
                         ; mov r9d, is_ne as i32
                         ; call => stub
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -7013,8 +6979,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r9d, is_ne as i32
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -7036,8 +7001,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov edx, idx as i32
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -7095,8 +7059,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov edx, idx as i32
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -7119,8 +7082,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rcx, rdi
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -7132,8 +7094,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rcx, rdi
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -7204,8 +7165,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov edx, plan.idx as i32
                         ; mov rax, QWORD heap.tierc_upval_inc_i32 as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; => inc_have_old
                         ; mov r11, rax
@@ -7244,8 +7204,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r8, QWORD plan.packed as i64
                         ; mov rax, QWORD crate::vm::jit_tierc_upval_xorshift_i32 as *const () as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                     );
                     emit_tierc_xorshift_registers(&mut ops, &plan.steps[..usize::from(plan.count)]);
@@ -7309,8 +7268,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov edx, idx as i32
                         ; mov rax, QWORD heap.tierc_upval_get as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -7364,8 +7322,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(src)]
                     ; mov rax, QWORD heap.tierc_upval_set as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; => us_done
                 );
@@ -7452,8 +7409,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(a)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                     ; => done
@@ -7481,8 +7437,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(a)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; => done
                     ; mov [rbx + dreg(dst)], rax
@@ -7583,8 +7538,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r9d, code
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -7695,7 +7649,11 @@ pub(crate) fn compile_proto_mem(
                 let rem_signed = ops.new_dynamic_label();
                 if crate::codegen::int_mod_enabled() {
                     let dbl_mod = ops.new_dynamic_label();
-                    emit_int_mod_fast(&mut ops, dst, a, b, dbl_mod, mod_done);
+                    if let Some(d) = prev_load_int(ip, b).filter(|&d| d > 0 && a != b) {
+                        emit_int_mod_imm(&mut ops, dst, a, d, dbl_mod, mod_done);
+                    } else {
+                        emit_int_mod_fast(&mut ops, dst, a, b, dbl_mod, mod_done);
+                    }
                     dynasm!(ops ; => dbl_mod);
                 }
                 load_num_xmm(&mut ops, a, 0, bail);
@@ -7802,8 +7760,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(callee)]
                     ; mov rax, QWORD helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -7905,12 +7862,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(b)]
                     ; mov rax, QWORD heap.concat as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)
                     ; mov [rbx + dreg(dst)], rax
                 );
                 if let Some((vb, icb)) = refetch {
@@ -8150,8 +8102,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov rdx, [rbx + dreg(obj)]          // array/object bits
                         ; mov r8, [rbx + dreg(key)]           // index/key bits
                         ; call => stub
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -8162,8 +8113,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r8, [rbx + dreg(key)]           // index bits
                         ; mov rax, QWORD heap.get_index as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -8213,8 +8163,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(callee)]        // captured callee bits
                     ; mov r9, [rbx + dreg(this_v)]        // captured receiver bits
                     ; call => stub
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -8241,12 +8190,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(obj)]          // obj bits
                     ; mov rax, QWORD heap.forin_keys as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)
                     ; mov [rbx + dreg(dst)], rax
                 );
                 if let Some((vb, icb)) = refetch {
@@ -8421,8 +8365,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r8, QWORD packed_fip as i64     // (func_id<<32)|ip
                         ; mov rax, QWORD crate::vm::jit_getter_callee as *const () as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => lookup_miss
                         ; mov [rsp + c3_off + 48], rax        // the arms' callee
                     );
@@ -8531,8 +8474,7 @@ pub(crate) fn compile_proto_mem(
                             dynasm!(ops
                                 ; mov rax, [rbx + dreg(obj)]
                                 ; call => stub
-                                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                                ; cmp rax, r10
+                                ; .bytes crate::codegen::CMP_DEOPT
                                 ; je > fn_call_get_miss
                                 ; mov [rbx + dreg(dst)], rax
                                 ; jmp => cont
@@ -8823,8 +8765,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov rdx, [rbx + dreg(obj)]          // primitive-string receiver bits
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general                          // live prototype/realm mismatch
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -8873,8 +8814,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov rdx, [rbx + dreg(obj)]          // collection receiver bits
                         ; mov rax, QWORD heap.coll_mutate as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; jne => mutate_done
                     );
                     if op == 3 {
@@ -8885,8 +8825,7 @@ pub(crate) fn compile_proto_mem(
                             ; mov rdx, [rbx + dreg(obj)]
                             ; mov rax, QWORD heap.coll_mutate as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => general                      // own/proto/realm override
                         );
                     } else {
@@ -8914,8 +8853,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r9d, mode
                         ; mov rax, QWORD heap.str_substring as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => decline
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -8930,8 +8868,7 @@ pub(crate) fn compile_proto_mem(
                             ; mov r9d, packed as i32
                             ; mov rax, QWORD crate::vm::jit_str_method as *const () as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => general
                             ; mov [rbx + dreg(dst)], rax
                             ; => stored
@@ -8955,8 +8892,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r9d, opsel
                         ; mov rax, QWORD heap.coll_lookup as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -8994,8 +8930,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r8, [rbx + dreg(arg_base)]      // arg0 bits
                         ; mov rax, QWORD helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => decline
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -9013,8 +8948,7 @@ pub(crate) fn compile_proto_mem(
                             ; mov r9d, packed as i32
                             ; mov rax, QWORD crate::vm::jit_str_method as *const () as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => general
                             ; mov [rbx + dreg(dst)], rax
                         );
@@ -9036,8 +8970,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r9d, packed as i32
                         ; mov rax, QWORD crate::vm::jit_str_method as *const () as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -9054,8 +8987,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r8, [rbx + dreg(arg_base)]
                         ; mov rax, QWORD crate::vm::jit_str_match_regex as *const () as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => general
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -9089,8 +9021,7 @@ pub(crate) fn compile_proto_mem(
                             ; mov rdx, [rbx + dreg(obj)]          // receiver bits
                             ; mov rax, QWORD crate::vm::jit_array_pop as *const () as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => general
                             ; mov [rbx + dreg(dst)], rax
                             ; jmp => done
@@ -9113,8 +9044,7 @@ pub(crate) fn compile_proto_mem(
                             ; mov r9d, (op as i32) | ((argc as i32) << 8)
                             ; mov rax, QWORD crate::vm::jit_array_mutate as *const () as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => general
                             ; mov [rbx + dreg(dst)], rax
                         );
@@ -9158,12 +9088,7 @@ pub(crate) fn compile_proto_mem(
                             );
                         }
                         dynasm!(ops
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
-                            ; je => general
-                            ; mov r10, QWORD CALL_THREW as i64
-                            ; cmp rax, r10
-                            ; je => bail
+                            ;; crate::codegen::emit_call_exits(&mut ops, general, bail)
                             ; mov [rbx + dreg(dst)], rax
                             ; jmp => done
                             ; => general
@@ -9224,8 +9149,7 @@ pub(crate) fn compile_proto_mem(
                                     ; mov rax, [rbx + dreg(obj)]
                                     ; mov rdx, [rbx + dreg(arg_base)]
                                     ; call => guard_stub
-                                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                                    ; cmp rax, r10
+                                    ; .bytes crate::codegen::CMP_DEOPT
                                     ; je => rest_mat
                                     ; jmp => check_res
                                     ; => rest_mat
@@ -9257,12 +9181,7 @@ pub(crate) fn compile_proto_mem(
                             }
                         }
                         dynasm!(ops
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
-                            ; je => general
-                            ; mov r10, QWORD CALL_THREW as i64
-                            ; cmp rax, r10
-                            ; je => bail
+                            ;; crate::codegen::emit_call_exits(&mut ops, general, bail)
                             ; mov [rbx + dreg(dst)], rax
                             ; jmp => done
                             ; => general
@@ -9281,8 +9200,7 @@ pub(crate) fn compile_proto_mem(
                             ; mov r9d, (slot as i32) | ((argc as i32) << 8)
                             ; mov rax, QWORD crate::vm::jit_dv_method_call as *const () as i64
                             ; call rax
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
+                            ; .bytes crate::codegen::CMP_DEOPT
                             ; je => general
                             ; mov [rbx + dreg(dst)], rax
                         );
@@ -9474,8 +9392,7 @@ pub(crate) fn compile_proto_mem(
                                 ; mov ecx, mega_method_key_id as i32
                                 ; mov r8d, -1
                                 ; call => full_lbl
-                                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                                ; cmp rax, r10
+                                ; .bytes crate::codegen::CMP_DEOPT
                             );
                             if dyn_only {
                                 dynasm!(ops ; je => lookup_miss);
@@ -9490,8 +9407,7 @@ pub(crate) fn compile_proto_mem(
                                 ; mov r8, QWORD packed_fip as i64     // (func_id<<32)|ip
                                 ; mov rax, QWORD crate::vm::jit_method_callee as *const () as i64
                                 ; call rax
-                                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                                ; cmp rax, r10
+                                ; .bytes crate::codegen::CMP_DEOPT
                                 ; je => lookup_miss
                                 ; => have_callee
                                 ; mov [rsp + c3_off + 48], rax        // the arms' callee
@@ -9532,12 +9448,7 @@ pub(crate) fn compile_proto_mem(
                                 ; lea r8, [rbx + dreg(arg_base)]
                                 ; mov ecx, (0x100 | argc as i32)
                                 ; call => dyn_lbl
-                                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                                ; cmp rax, r10
-                                ; je => dyn_fb
-                                ; mov r10, QWORD CALL_THREW as i64
-                                ; cmp rax, r10
-                                ; je => bail
+                                ;; crate::codegen::emit_call_exits(&mut ops, dyn_fb, bail)
                                 ; mov [rbx + dreg(dst)], rax
                                 ; jmp => class_done
                                 ; => dyn_fb
@@ -9753,12 +9664,7 @@ pub(crate) fn compile_proto_mem(
                             ; lea r8, [rbx + dreg(arg_base)]
                             ; mov ecx, (0x200 | argc as i32)
                             ; call => dyn_lbl
-                            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                            ; cmp rax, r10
-                            ; je => dyn_fb
-                            ; mov r10, QWORD CALL_THREW as i64
-                            ; cmp rax, r10
-                            ; je => bail
+                            ;; crate::codegen::emit_call_exits(&mut ops, dyn_fb, bail)
                             ; mov [rbx + dreg(dst)], rax
                             ; jmp => cross_done
                             ; => dyn_fb
@@ -9788,11 +9694,9 @@ pub(crate) fn compile_proto_mem(
                         ; mov [rsp + 32], rax                 // 5th arg: callee bits
                         ; mov rax, QWORD cross_helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => cross_fallback                // not eligible → call_ic
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_THREW
                         ; je => bail                          // threw → exit; unwind
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -9814,12 +9718,7 @@ pub(crate) fn compile_proto_mem(
                         ; lea r8, [rbx + dreg(arg_base)]
                         ; mov ecx, (0x200 | argc as i32)
                         ; call => dyn_lbl
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => dyn_fb
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => bail
+                        ;; crate::codegen::emit_call_exits(&mut ops, dyn_fb, bail)
                         ; mov [rbx + dreg(dst)], rax
                         ; jmp => cross_done
                         ; => dyn_fb
@@ -10063,8 +9962,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(src)]
                     ; mov rax, QWORD crate::vm::jit_iter_to_array_plain as *const () as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => general
                     ; mov [rbx + dreg(dst)], rax
                     ; jmp => plain_done
@@ -10127,100 +10025,12 @@ pub(crate) fn compile_proto_mem(
                     None,
                 );
             }
-            Instr::NewRegExp {
-                dst,
-                pattern,
-                flags,
-                is_construct,
-            } if !py => {
-                let packed_fip = ((func_id as u64) << 32) | ip as u64;
-                emit_region_call_ic(
-                    &mut ops,
-                    ip,
-                    bail,
-                    epilogue,
-                    crate::vm::jit_new_regexp_ic as *const () as usize,
-                    packed_fip,
-                    pattern as u64 | (flags as u64) << 16 | (is_construct as u64) << 32,
-                    0,
-                    dst,
-                    refetch,
-                    None,
+            Instr::NewRegExp { .. } | Instr::RegExpLitProbe { .. } | Instr::RegExpLitTest { .. }
+                if !py =>
+            {
+                emit_regexp_op(
+                    &mut ops, &proto.code[ip], func_id, ip, bail, epilogue, refetch, None,
                 );
-            }
-            Instr::RegExpLitProbe {
-                dst,
-                pattern,
-                flags,
-            } if !py => {
-                // `/re/.test(x)`'s probe: a pure read, no call protocol. A
-                // literal whose core is not built yet replays the probe in
-                // the interpreter, which builds it.
-                dynasm!(ops
-                    ; mov rcx, rdi
-                    ; mov edx, func_id as i32
-                    ; mov r8d, pattern as i32
-                    ; mov r9d, flags as i32
-                    ; mov rax, QWORD crate::vm::jit_regexp_lit_probe as *const () as i64
-                    ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov [rbx + dreg(dst)], rax
-                );
-                emit_region_bail(&mut ops, ip, bail, epilogue);
-            }
-            Instr::RegExpLitTest {
-                dst,
-                arg,
-                pattern,
-                flags,
-            } if !py => {
-                // The direct lane first, as `RegExpMethod`'s: a decline has
-                // done nothing and takes the interpreter's arm with the call
-                // protocol; a committed throw bails.
-                let slow = ops.new_dynamic_label();
-                let direct_bail = ops.new_dynamic_label();
-                let done = ops.new_dynamic_label();
-                let consts = pattern as u64 | (flags as u64) << 32;
-                dynasm!(ops
-                    ; mov rcx, rdi
-                    ; mov edx, func_id as i32
-                    ; mov r8, QWORD consts as i64
-                    ; mov r9, [rbx + dreg(arg)]
-                    ; mov rax, QWORD crate::vm::jit_regexp_lit_test as *const () as i64
-                    ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => slow
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => direct_bail
-                    ; mov [rbx + dreg(dst)], rax
-                );
-                if let Some((vb, icb)) = refetch {
-                    emit_refetch_pinned(&mut ops, vb, Some(icb));
-                }
-                emit_region_bail(&mut ops, ip, direct_bail, epilogue);
-                dynasm!(ops
-                    ; jmp => done
-                    ; => slow
-                );
-                let packed_fip = ((func_id as u64) << 32) | ip as u64;
-                emit_region_call_ic(
-                    &mut ops,
-                    ip,
-                    bail,
-                    epilogue,
-                    crate::vm::jit_regexp_lit_test_ic as *const () as usize,
-                    packed_fip,
-                    arg as u64 | (pattern as u64) << 16 | (flags as u64) << 40,
-                    0,
-                    dst,
-                    refetch,
-                    None,
-                );
-                dynasm!(ops ; => done);
             }
             Instr::ObjectSpread { target, src } => {
                 // `{ ...src }`: `jit_obj_init_ic` op 0, as the region arm.
@@ -10369,8 +10179,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov rdx, [rbx + dreg(val)]
                         ; mov r8, [rbx + dreg(ctor)]
                         ; call => stub
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je > io_miss
                         ; mov [rbx + dreg(dst)], rax
                         ; jmp => io_done
@@ -10452,8 +10261,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov [rsp + 32], rax
                         ; mov rax, QWORD heap.static_fn as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => sf_slow
                         ; mov [rbx + dreg(dst)], rax
                         ; jmp => done
@@ -10605,12 +10413,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r10, [rbx + dreg(callee)]
                         ; mov [rsp + 32], r10               // captured callee (5th arg)
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => slow
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => direct_bail
+                        ;; crate::codegen::emit_call_exits(&mut ops, slow, direct_bail)
                         ; mov [rbx + dreg(dst)], rax
                     );
                     if let Some((vb, icb)) = refetch {
@@ -10684,7 +10487,9 @@ pub(crate) fn compile_proto_mem(
                 // lane); every miss falls through to the paths below. Not
                 // ahead of a leaf inline, which is cheaper still, and whose
                 // fallback is not this op's helper block (the lanes' `bail`).
-                let cwt_cross = (do_cross3 && lane_done.is_none() && leaf_plan.get(&ip).is_none())
+                // A builtin name can also denote a user method. On an intrinsic miss,
+                // try the guarded plan with the original captured callee and receiver.
+                let cwt_cross = (do_cross3 && leaf_plan.get(&ip).is_none())
                     .then(|| cross_plan.get(&ip).copied())
                     .flatten()
                     .filter(|site| !site.cross3.is_empty());
@@ -10722,12 +10527,7 @@ pub(crate) fn compile_proto_mem(
                         ; lea r8, [rbx + dreg(arg_base)]
                         ; mov ecx, (0x300 | argc as i32)
                         ; call => dyn_lbl
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => dyn_fb
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => bail
+                        ;; crate::codegen::emit_call_exits(&mut ops, dyn_fb, bail)
                         ; mov [rbx + dreg(dst)], rax
                         ; jmp => cross_done
                         ; => dyn_fb
@@ -10809,8 +10609,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8, [rbx + dreg(b)]             // appended bits
                     ; mov rax, QWORD heap.str_append as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // needs ToPrimitive → interp
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -10884,8 +10683,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov [rsp + 32], r10
                         ; mov rax, QWORD crate::vm::jit_str_append_cursor_begin as *const () as usize as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -10914,8 +10712,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r9, [rbx + dreg(key)]
                         ; mov rax, QWORD heap.str_append_index as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -10951,11 +10748,9 @@ pub(crate) fn compile_proto_mem(
                     ; mov r9, [rbx + dreg(c)]             // inner right bits
                     ; mov rax, QWORD pair_helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // defensive; helper never redoes
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_THREW
                     ; je => bail                          // pending_throw set
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -11005,11 +10800,9 @@ pub(crate) fn compile_proto_mem(
                     ; mov r8d, zero as i32                // literal prefix selector
                     ; mov rax, QWORD crate::vm::jit_pad2_concat as *const () as usize as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail                          // defensive; helper never redoes
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_THREW
                     ; je => bail                          // pending_throw set
                     ; mov [rbx + dreg(dst)], rax
                 );
@@ -11048,12 +10841,7 @@ pub(crate) fn compile_proto_mem(
                     ; mov rdx, [rbx + dreg(src)]
                     ; mov rax, QWORD crate::vm::jit_pad2_conditional as *const () as usize as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)
                     ; mov [rbx + dreg(dst)], rax
                 );
                 if let Some((vb, icb)) = refetch {
@@ -11112,12 +10900,7 @@ pub(crate) fn compile_proto_mem(
                     }
                     dynasm!(ops
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => bail
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => bail                          // threw → unwind, NOT redo
+                        ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)                          // threw → unwind, NOT redo
                         ; mov r10, [rbx + dreg(a)]            // pre-call acc bits (dst not yet stored)
                         ; mov [rbx + dreg(dst)], rax
                     );
@@ -11151,12 +10934,7 @@ pub(crate) fn compile_proto_mem(
                         ; mov r8, [rbx + dreg(b)]             // leaf bits
                         ; mov rax, QWORD crate::vm::jit_concat_chain as *const () as usize as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
-                        ; je => bail
-                        ; mov r10, QWORD CALL_THREW as i64
-                        ; cmp rax, r10
-                        ; je => bail                          // threw → unwind, NOT redo
+                        ;; crate::codegen::emit_call_exits(&mut ops, bail, bail)                          // threw → unwind, NOT redo
                         ; mov [rbx + dreg(dst)], rax
                     );
                     if let Some((vb, icb)) = refetch {
@@ -11377,53 +11155,32 @@ pub(crate) fn compile_proto_mem(
         ; pop rbx
         ; ret
     );
+    // Tier C already calls local labels. Tail-jump from those labels to
+    // the same helpers as Tier O, leaving all registers and the original
+    // return address intact. Only allocate the shared code on first use.
+    let mut link = |label: Option<dynasmrt::DynamicLabel>, addr: fn(&SharedStubAddrs) -> usize| {
+        if let Some(label) = label {
+            let target = addr(&SharedStubs::ensure(shared, &heap)?);
+            dynasm!(ops ; =>label ; jmp QWORD [rip + 0] ; .u64 target as u64);
+        }
+        Some(())
+    };
     if !ta_regs.is_empty() {
-        emit_ta_read_stub(&mut ops, ta_read_stub);
-        emit_ta_write_stub(&mut ops, ta_write_stub);
+        link(Some(ta_read_stub), |s| s.ta_read)?;
+        link(Some(ta_write_stub), |s| s.ta_write)?;
     }
-    if let Some(lbl) = eq_stub {
-        emit_strict_eq_stub(&mut ops, lbl, heap.strict_eq);
-    }
-    if let Some(lbl) = truthy_stub {
-        emit_truthy_stub(&mut ops, lbl, heap.truthy);
-    }
-    if let Some(lbl) = loose_eq_stub {
-        emit_loose_eq_stub(&mut ops, lbl);
-    }
-    if let Some(lbl) = is_array_stub {
-        emit_is_array_stub(&mut ops, lbl, heap.is_array);
-    }
-    if let Some(lbl) = keyed_get_stub {
-        emit_keyed_memo_get_stub(&mut ops, lbl, heap.get_index, None);
-    }
-    if let Some(lbl) = keyed_set_stub {
-        emit_keyed_memo_set_stub(&mut ops, lbl, heap.inline_store_lane_ok, heap.set_index);
-    }
-    if let Some(lbl) = has_prop_stub {
-        emit_keyed_memo_has_stub(&mut ops, lbl, heap.has_property);
-    }
-    if let Some((full_lbl, dict_lbl)) = mega_prop_stubs {
-        emit_mega_get_prop_stub(&mut ops, full_lbl, dict_lbl, heap.get_prop_miss);
-    }
-    if let Some((full_lbl, dict_lbl)) = mega_set_stubs {
-        emit_mega_set_prop_stub(
-            &mut ops,
-            full_lbl,
-            dict_lbl,
-            heap.inline_store_lane_ok,
-            heap.set_prop_miss,
-        );
-    }
+    link(eq_stub, |s| s.strict_eq)?;
+    link(truthy_stub, |s| s.truthy)?;
+    link(loose_eq_stub, |s| s.loose_eq)?;
+    link(is_array_stub, |s| s.is_array)?;
+    link(has_prop_stub, |s| s.has_prop)?;
     #[cfg(not(feature = "safe-sandbox"))]
-    if let Some(lbl) = instanceof_pair_stub {
-        emit_instanceof_pair_stub(&mut ops, lbl);
-    }
-    if let Some(lbl) = fn_get_call_stub {
-        emit_fn_get_call_stub(&mut ops, lbl, false);
-    }
-    if let Some(lbl) = fn_get_apply_stub {
-        emit_fn_get_call_stub(&mut ops, lbl, true);
-    }
+    link(instanceof_pair_stub, |s| s.instanceof_pair)?;
+    link(fn_get_call_stub, |s| s.fn_get_call)?;
+    link(fn_get_apply_stub, |s| s.fn_get_apply)?;
+    emit_mem_property_stubs(
+        &mut ops, shared, &heap, keyed_get_stub, keyed_set_stub, mega_prop_stubs, mega_set_stubs, true,
+    )?;
     if let Some(lbl) = fn_call_dyn_stub {
         let dyn_target = cross3_dyn_stub.expect("fn_call_dyn_stub requires cross3_dyn_stub");
         emit_fn_call_dyn_stub(&mut ops, lbl, dyn_target, false);
@@ -11437,18 +11194,7 @@ pub(crate) fn compile_proto_mem(
         emit_fn_call_dyn_stub(&mut ops, lbl, dyn_target, true);
     }
     if let Some(lbl) = cross3_dyn_stub {
-        let allow_rest_slice = !(proto.arguments_reg.is_some()
-            && !proto.is_strict
-            && proto.simple_params
-            && !proto.args_count_only);
-        emit_cross3_dyn_stub(
-            &mut ops,
-            lbl,
-            proto.reg_count.max(1),
-            &heap,
-            refetch,
-            allow_rest_slice,
-        );
+        emit_mem_cross3_dyn(&mut ops, lbl, shared, &heap, proto, refetch)?;
     }
     for cold in deferred_prop_cold {
         emit_deferred_prop_cold(&mut ops, cold, &heap);
@@ -11714,8 +11460,7 @@ fn emit_ta_cache_get(
         ; lea r9, [rsp + slot]
         ; mov rax, QWORD helper
         ; call rax
-        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_DEOPT
         ; je => bail
         ; mov [rbx + dreg(dst)], rax
         ; jmp => done
@@ -12679,25 +12424,24 @@ pub(crate) fn emit_keyed_memo_get_stub(
         // bail-outs that would otherwise disable the stub across all ES modules.
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rax * 8]
-        ; lea r10, [r10 + rax * 8]
+        ; shl rax, 4
+        ; add r10, rax
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
         ; jz => slow
         ; mov eax, DWORD [r10]
         ; test eax, eax
         ; jz => dict_path
-        // Shaped plain/class object: hash (shape, kidx)
+        // Compare the adjacent (shape, kidx) fields in a single load.
+        ; imul r11d, r8d, 0x85EB_CA77u32 as i32
         ; mov ecx, r8d
+        ; shl rcx, 32
+        ; or rcx, rax
         ; imul eax, eax, 0x9E37_79B1u32 as i32
-        ; imul ecx, ecx, 0x85EB_CA77u32 as i32
-        ; xor eax, ecx
+        ; xor eax, r11d
         ; shr eax, 20
         ; shl rax, 5
         ; add r9, rax
-        ; mov eax, DWORD [r10]
-        ; cmp DWORD [r9], eax
-        ; jne => slow
-        ; cmp DWORD [r9 + 4], r8d
+        ; cmp QWORD [r9], rcx
         ; jne => slow
         ; cmp BYTE [r9 + 20], 0
         ; jne => slow
@@ -12963,25 +12707,24 @@ pub(crate) fn emit_keyed_memo_has_stub(
         ; je => slow
         ; mov eax, r8d
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rax * 8]
-        ; lea r10, [r10 + rax * 8]
+        ; shl rax, 4
+        ; add r10, rax
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
         ; jz => slow
         ; mov eax, DWORD [r10]
         ; test eax, eax
         ; jz => dict_path
-        // Shaped plain/class object: hash (shape, kidx)
+        // Compare the adjacent (shape, kidx) fields in a single load.
+        ; imul r11d, edx, 0x85EB_CA77u32 as i32
         ; mov ecx, edx
+        ; shl rcx, 32
+        ; or rcx, rax
         ; imul eax, eax, 0x9E37_79B1u32 as i32
-        ; imul ecx, ecx, 0x85EB_CA77u32 as i32
-        ; xor eax, ecx
+        ; xor eax, r11d
         ; shr eax, 20
         ; shl rax, 5
         ; add r9, rax
-        ; mov eax, DWORD [r10]
-        ; cmp DWORD [r9], eax
-        ; jne => slow
-        ; cmp DWORD [r9 + 4], edx
+        ; cmp QWORD [r9], rcx
         ; jne => slow
         ; cmp BYTE [r9 + 20], 0
         ; jne => slow
@@ -13193,7 +12936,7 @@ pub(crate) fn emit_keyed_memo_set_stub(
 ) {
     use crate::vm::host_api::{
         JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET, JIT_DEFERRED_NS_NONEMPTY_OFFSET,
-        JIT_GEN_RAW_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF,
+        JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF,
         JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_KEYED_MEMO_RAW_OFFSET,
         JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_PROTO_LEN_OFFSET,
         JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SYM_ADD_MEMO_RAW_OFFSET,
@@ -13227,8 +12970,8 @@ pub(crate) fn emit_keyed_memo_set_stub(
         ; je => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rax * 8]
-        ; lea r10, [r10 + rax * 8]
+        ; shl rax, 4
+        ; add r10, rax
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
         ; jz => slow
         ; mov eax, DWORD [r10]
@@ -13432,20 +13175,7 @@ pub(crate) fn emit_keyed_memo_set_stub(
         ; jne => ret_hit
         ; mov edx, edx
     );
-    if gen_lane {
-        dynasm!(ops
-            ; mov r11, [rdi + JIT_GEN_RAW_OFFSET as i32]
-            ; test BYTE [r11 + rdx], crate::heap::JIT_GEN_STATE_MASK as i8
-            ; jz => ret_hit
-        );
-        if crate::codegen::barrier_filter_enabled() {
-            dynasm!(ops
-                ; mov r10d, r9d
-                ; test BYTE [r11 + r10], crate::heap::JIT_GEN_STATE_MASK as i8
-                ; jnz => ret_hit
-            );
-        }
-    }
+    super::emit_misc::emit_store_barrier_filter(ops, gen_lane, 9, ret_hit);
     dynasm!(ops
         ; sub rsp, 40
         ; mov rcx, rdi
@@ -13480,13 +13210,86 @@ pub(crate) fn emit_mega_get_prop_stub(
     dict_lbl: dynasmrt::DynamicLabel,
     get_prop_miss_helper: usize,
 ) {
+    dynasm!(ops ; => full_lbl);
+    emit_mega_get_prop_body(ops, Some((dict_lbl, get_prop_miss_helper)));
+}
+
+/// Shared two-way (shape, key) lookup for megamorphic reads and writes.
+/// On a hit r10 points to the receiver mirror and [r11 + rax] to the
+/// selected way. The hit code must return or jump. The miss after packing
+/// has the key in the high half of rcx. All earlier exits retain ecx.
+fn emit_mega_shape_probe(
+    ops: &mut crate::codegen::X64Asm,
+    shape_shift: i8,
+    slow: dynasmrt::DynamicLabel,
+    check_fn_dict: dynasmrt::DynamicLabel,
+    dict_body: dynasmrt::DynamicLabel,
+    packed_miss: dynasmrt::DynamicLabel,
+    hit: impl FnOnce(&mut crate::codegen::X64Asm),
+) {
+    use crate::vm::host_api::{
+        JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_SHAPE_PROP_MEMO_RAW_OFFSET,
+        JIT_SLOW_FLAGS_OFFSET,
+    };
+    const _: () = assert!(JIT_HOT_VALS_OFF <= i8::MAX as usize);
+    let mask = (1i32 << (32 - shape_shift)) - 1;
+    let first_hit = ops.new_dynamic_label();
+    let second_way = ops.new_dynamic_label();
+    dynasm!(ops
+        ; mov rax, rdx
+        ; shr rax, 48
+        ; cmp eax, TAG_HEAP_HI as i32
+        ; jne => slow
+        ; test BYTE [rdi + JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
+        ; jnz => slow
+        // Start the independent key hash before loading the receiver.
+        ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
+        ; mov eax, edx
+        ; shl rax, 4
+        ; add r10, rax
+        // The mirror packs shape below fid.
+        ; mov rax, [r10]
+        ; shr r11d, shape_shift
+        ; test rax, rax
+        ; jns => check_fn_dict
+        ; and eax, eax
+        ; jz => dict_body
+        ; shl rcx, 32
+        ; or rcx, rax
+        ; xor eax, r11d
+        ; and eax, mask
+        ; shl eax, 5
+        ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
+        ; test r11, r11
+        ; jz => packed_miss
+        // Fold the bucket offset into the compare and slot loads. Keep the
+        // common first-way hit straight-line and share its checks with way 2.
+        ; cmp QWORD [r11 + rax], rcx
+        ; jne BYTE => second_way
+        ; => first_hit
+    );
+    hit(ops);
+    dynasm!(ops
+        ; => second_way
+        ; add eax, BYTE 16
+        ; cmp QWORD [r11 + rax], rcx
+        ; je BYTE => first_hit
+        ; jmp => packed_miss
+    );
+}
+
+fn emit_mega_get_prop_body(
+    ops: &mut crate::codegen::X64Asm,
+    fallback: Option<(dynasmrt::DynamicLabel, usize)>,
+) {
     use crate::vm::host_api::{
         JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROP_MEMO_RAW_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
         JIT_DEFERRED_NS_NONEMPTY_OFFSET, JIT_DICT_PROP_MEMO_RAW_OFFSET,
         JIT_ES5_PROTO_MEMO_RAW_OFFSET, JIT_FN_PROTO_IDX_OFFSET, JIT_GLOBAL_THIS_IDX_OFFSET,
         JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF, JIT_OBJ_PROTO_IDX_OFFSET,
         JIT_OBJ_PROTO_SETUP_VER_OFFSET, JIT_PROTO_BLOOM_RAW_OFFSET, JIT_PROTO_LEN_OFFSET,
-        JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_SHAPE_PROP_MEMO_RAW_OFFSET,
+        JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
         JIT_VERSIONS_RAW_OFFSET,
     };
     let check_fn_dict = ops.new_dynamic_label();
@@ -13494,8 +13297,7 @@ pub(crate) fn emit_mega_get_prop_stub(
     let fn_proto_ok = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
     let dict_special = ops.new_dynamic_label();
-    let shape_hit = ops.new_dynamic_label();
-    let dict_shape_hit = ops.new_dynamic_label();
+    let getter = ops.new_dynamic_label();
     let shape_special = ops.new_dynamic_label();
     let shape_special_raw = ops.new_dynamic_label();
     let class_prop = ops.new_dynamic_label();
@@ -13513,54 +13315,42 @@ pub(crate) fn emit_mega_get_prop_stub(
     let compact_memo = crate::vm::mega_memo_compact_enabled();
     let shape_shift: i8 = if compact_memo { 21 } else { 19 };
     let dict_shift: i8 = if compact_memo { 22 } else { 20 };
+    let class_shift: i8 = if crate::vm::class_memo_compact_enabled() { 22 } else { 20 };
+    // Tier O pure probes preserve r8/r9 and return status in SF/ZF.
+    // Legacy sites use sentinels and can tail-call the Rust miss helper.
+    let probe = fallback.is_none();
+    let data_hit = |ops: &mut crate::codegen::X64Asm| {
+        if probe {
+            dynasm!(ops ; xor ecx, ecx); // ZF=1, SF=0
+        }
+        dynasm!(ops ; ret);
+    };
+    let shaped = |ops: &mut crate::codegen::X64Asm, own: bool| {
+        emit_mega_shape_probe(ops, shape_shift, slow, check_fn_dict, dict_body, slow_hi, |ops| {
+            dynasm!(ops
+                ; mov eax, DWORD [BYTE r11 + rax + 8]
+                ; test eax, eax
+                ; js => shape_special
+            );
+            if own {
+                dynasm!(ops
+                    ; mov r11, [BYTE r10 + JIT_HOT_VALS_OFF as i8]
+                    ; mov rax, [r11 + rax * 8]
+                );
+                data_hit(ops);
+            } else {
+                // Identity sites must still warm their own-data ways on a miss.
+                dynasm!(ops ; jmp => slow_hi);
+            }
+        });
+    };
+    shaped(ops, true);
     dynasm!(ops
-        ; => full_lbl
-        ; mov rax, rdx
-        ; shr rax, 48
-        ; cmp eax, TAG_HEAP_HI as i32
-        ; jne => slow
-        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
-        ; jnz => slow
-        ; mov eax, edx
-        ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; shl rax, 4
-        ; add r10, rax
-        ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
-        ; jz => check_fn_dict
-        ; mov eax, DWORD [r10]
-        ; test eax, eax
-        ; jz => dict_body
-        // Megamorphic shaped read: probe 2-way `shape_prop_memo` (2048 compact / 8192 legacy × 32B) by `(shape, key_id)`.
-        // Pack `(key_id << 32) | shape` into `rcx` before the hash multiply to avoid reloading `shape`.
-        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
-        ; shl rcx, 32
-        ; or rcx, rax
-        ; imul eax, eax, 0x9E37_79B1u32 as i32
-        ; xor eax, r11d
-        ; shr eax, shape_shift
-        ; shl rax, 5
-        ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
-        ; test r11, r11
-        ; jz => slow_hi
-        ; add r11, rax
-        ; cmp QWORD [r11], rcx
-        ; je => shape_hit
-        ; add r11, 16
-        ; cmp QWORD [r11], rcx
-        ; jne => slow_hi
-        ; => shape_hit
-        ; mov eax, DWORD [r11 + 8]
-        ; test eax, eax
-        ; js => shape_special
-        ; mov r11, [r10 + JIT_HOT_VALS_OFF as i32]
-        ; mov rax, [r11 + rax * 8]
-        ; ret
-
         ; => shape_special
         ; shr rcx, 32
         ; => shape_special_raw
         ; mov r10d, DWORD [r10 + JIT_HOT_FID_OFF as i32]
-        ; cmp r10d, crate::heap::FID_MIRROR_NONE as i32
+        ; cmp r10d, BYTE -1
         ; jne => class_prop
         ; cmp eax, crate::vm::SHAPE_PROP_ES5_PROTO as i32
         ; je => es5_proto
@@ -13598,8 +13388,9 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; je => slow
         ; => ret_undef
         ; mov rax, QWORD Value::UNDEFINED.bits() as i64
-        ; ret
-
+    );
+    data_hit(ops);
+    dynasm!(ops
         // Class instance with proved-absent own key (`SHAPE_PROP_*` sentinel):
         // probe 2-way canonical `(class_id, key_id)` `class_prop_memo` (4096 × 64B = 1 cache line).
         ; => class_prop
@@ -13607,7 +13398,7 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; imul eax, r10d, 0x9E37_79B1u32 as i32
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
         ; xor eax, r11d
-        ; shr eax, 20
+        ; shr eax, class_shift
         ; shl rax, 6
         ; mov r11, [rdi + JIT_CLASS_PROP_MEMO_RAW_OFFSET as i32]
         ; test r11, r11
@@ -13639,11 +13430,10 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; jne => slow
         ; => class_hit
         ; mov rax, [r11 + 24]
-        ; ret
-
+    );
+    data_hit(ops);
+    dynasm!(ops
         ; class_getter:
-        ; cmp r8d, -1
-        ; je => ret_deopt
         ; mov eax, DWORD [r11 + 12]
         ; test eax, eax
         ; jz > class_getter_ok
@@ -13651,8 +13441,7 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; jne => slow
         ; class_getter_ok:
         ; mov r11, [r11 + 24]
-        ; mov rax, QWORD crate::codegen::PROP_CLASS_GETTER as i64
-        ; ret
+        ; jmp => getter
 
         ; => es5_proto
         ; cmp edx, DWORD [rdi + JIT_GLOBAL_THIS_IDX_OFFSET as i32]
@@ -13697,64 +13486,26 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; mov r11, QWORD Value::UNINITIALIZED.bits() as i64
         ; cmp rax, r11
         ; je => slow
-        ; ret
-
-        // An accessor's slot (`Es5ProtoMemo::getter`): its live getter, for
-        // the site to call with the receiver, as `class_getter` hands a
-        // class's. A reader with no site to call from (`r8d == -1`: a
-        // method lane, an inlined leaf) declines.
+    );
+    data_hit(ops);
+    dynasm!(ops
         ; es5_getter:
-        ; cmp r8d, -1
-        ; je => ret_deopt
         ; mov r11, rax
-        ; mov rax, QWORD crate::codegen::PROP_CLASS_GETTER as i64
-        ; ret
-
-        ; => dict_lbl
-        ; mov rax, rdx
-        ; shr rax, 48
-        ; cmp eax, TAG_HEAP_HI as i32
-        ; jne => slow
-        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
-        ; jnz => slow
-        ; mov eax, edx
-        ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; shl rax, 4
-        ; add r10, rax
-        ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
-        ; jz => check_fn_dict
-        ; mov eax, DWORD [r10]
-        ; test eax, eax
-        ; jz => dict_body
-        // Shaped object on a `direct == false` site: identity ways never cache
-        // class methods, class absent reads, or polymorphic absent/ES5-proto
-        // reads, so probe 2-way `shape_prop_memo` and serve any negative
-        // special sentinel (`SHAPE_PROP_ABSENT`, `SHAPE_PROP_ES5_PROTO`,
-        // `SHAPE_PROP_CLASS_MISS`) inline via `shape_special`. Own data props
-        // (`slot >= 0`) still fall to `=> slow` so identity ways and
-        // `direct_miss_gate` warm up.
-        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
-        ; shl rcx, 32
-        ; or rcx, rax
-        ; imul eax, eax, 0x9E37_79B1u32 as i32
-        ; xor eax, r11d
-        ; shr eax, shape_shift
-        ; shl rax, 5
-        ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
-        ; test r11, r11
-        ; jz => slow_hi
-        ; add r11, rax
-        ; cmp QWORD [r11], rcx
-        ; je => dict_shape_hit
-        ; add r11, 16
-        ; cmp QWORD [r11], rcx
-        ; jne => slow_hi
-        ; => dict_shape_hit
-        ; mov eax, DWORD [r11 + 8]
-        ; test eax, eax
-        ; js => shape_special
-        ; jmp => slow_hi
-
+        ; => getter
+    );
+    if let Some((dict_lbl, _)) = fallback {
+        dynasm!(ops
+            ; cmp r8d, -1
+            ; je => ret_deopt
+            ; mov rax, QWORD crate::codegen::PROP_CLASS_GETTER as i64
+            ; ret
+            ; => dict_lbl
+        );
+        shaped(ops, false);
+    } else {
+        dynasm!(ops ; xor ecx, ecx ; inc ecx ; ret); // ZF=0, SF=0, getter in r11
+    }
+    dynasm!(ops
         ; => check_fn_dict
         ; mov eax, DWORD [r10 + JIT_HOT_FID_OFF as i32]
         ; cmp eax, crate::heap::FID_MIRROR_FUNC_MAX as i32
@@ -13828,8 +13579,9 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; mov r11, QWORD Value::UNINITIALIZED.bits() as i64
         ; cmp rax, r11
         ; je => slow
-        ; ret
-
+    );
+    data_hit(ops);
+    dynasm!(ops
         ; => dict_special
         ; mov r11d, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
@@ -13838,6 +13590,12 @@ pub(crate) fn emit_mega_get_prop_stub(
         ; jmp => shape_special_raw
 
         ; => slow_hi
+    );
+    let Some((_, get_prop_miss_helper)) = fallback else {
+        dynasm!(ops ; => slow ; or ecx, -1 ; ret); // ZF=0, SF=1
+        return;
+    };
+    dynasm!(ops
         ; shr rcx, 32
         ; => slow
         ; test r8d, r8d
@@ -13880,16 +13638,16 @@ pub(crate) fn emit_mega_set_prop_stub(
 ) {
     use crate::vm::host_api::{
         JIT_ADD_MEMO_RAW_OFFSET, JIT_CHAIN_EPOCH_OFFSET, JIT_CLASS_PROTO_EPOCH_OFFSET,
-        JIT_DICT_PROP_MEMO_RAW_OFFSET, JIT_FN_PROPS_GEN_OFFSET, JIT_GEN_RAW_OFFSET,
+        JIT_DICT_PROP_MEMO_RAW_OFFSET, JIT_FN_PROPS_GEN_OFFSET,
         JIT_GLOBAL_THIS_IDX_OFFSET, JIT_HOT_FID_OFF, JIT_HOT_MIRROR_RAW_OFFSET, JIT_HOT_VALS_OFF,
         JIT_OBJ_PROTO_IDX_OFFSET, JIT_OBJS_RAW_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
-        JIT_SHAPE_PROP_MEMO_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
+        JIT_VERSIONS_RAW_OFFSET,
     };
     let rl = crate::heap::ready_layout();
     let check_fn_dict = ops.new_dynamic_label();
     let fn_dict_body = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
-    let set_shape_hit = ops.new_dynamic_label();
+    let add_way_packed = ops.new_dynamic_label();
     let add_way_try = ops.new_dynamic_label();
     let add_slow = ops.new_dynamic_label();
     let barrier = ops.new_dynamic_label();
@@ -13899,49 +13657,18 @@ pub(crate) fn emit_mega_set_prop_stub(
     let compact_memo = crate::vm::mega_memo_compact_enabled();
     let shape_shift: i8 = if compact_memo { 21 } else { 19 };
     let dict_shift: i8 = if compact_memo { 22 } else { 20 };
+    dynasm!(ops ; => full_lbl);
+    emit_mega_shape_probe(ops, shape_shift, slow, check_fn_dict, dict_body, add_way_packed, |ops| {
+        dynasm!(ops
+            ; cmp DWORD [BYTE r11 + rax + 12], 1
+            ; jne => add_way_packed
+            ; mov eax, DWORD [BYTE r11 + rax + 8]
+            ; mov r10, [BYTE r10 + JIT_HOT_VALS_OFF as i8]
+            ; mov [r10 + rax * 8], r8
+            ; jmp => barrier
+        );
+    });
     dynasm!(ops
-        ; => full_lbl
-        ; mov rax, rdx
-        ; shr rax, 48
-        ; cmp eax, TAG_HEAP_HI as i32
-        ; jne => slow
-        ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_DEFERRED_NS as i8
-        ; jnz => slow
-        ; mov eax, edx
-        ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; shl rax, 4
-        ; add r10, rax
-        ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
-        ; jz => check_fn_dict
-        ; mov eax, DWORD [r10]
-        ; test eax, eax
-        ; jz => dict_body
-        ; imul eax, eax, 0x9E37_79B1u32 as i32
-        ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
-        ; xor eax, r11d
-        ; shr eax, shape_shift
-        ; shl rax, 5
-        ; mov r11, [rdi + JIT_SHAPE_PROP_MEMO_RAW_OFFSET as i32]
-        ; test r11, r11
-        ; jz => add_way_try
-        ; add r11, rax
-        ; shl rcx, 32
-        ; mov eax, DWORD [r10]
-        ; or rax, rcx
-        ; shr rcx, 32
-        ; cmp QWORD [r11], rax
-        ; je => set_shape_hit
-        ; add r11, 16
-        ; cmp QWORD [r11], rax
-        ; jne => add_way_try
-        ; => set_shape_hit
-        ; cmp DWORD [r11 + 12], 1
-        ; jne => add_way_try
-        ; mov eax, DWORD [r11 + 8]
-        ; mov r10, [r10 + JIT_HOT_VALS_OFF as i32]
-        ; mov [r10 + rax * 8], r8
-        ; jmp => barrier
-
         ; => dict_lbl
         ; mov rax, rdx
         ; shr rax, 48
@@ -14035,6 +13762,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         // Reached from shaped misses on both `full_lbl` and `dict_lbl` (including
         // constructor `this.x = v` sites). Uses caller's Win64 shadow slots
         // `[rsp + 8]`/`[rsp + 16]` and preserves `rdi, rdx, r8, r9` on bail.
+        ; => add_way_packed
+        ; shr rcx, 32
         ; => add_way_try
         ; test BYTE [rdi + crate::vm::host_api::JIT_SLOW_FLAGS_OFFSET as i32], crate::heap::JIT_SLOW_REALM_GLOBALS as i8
         ; jnz => slow
@@ -14188,20 +13917,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; jne => ret_ok
         ; mov edx, edx
     );
-    if gen_lane {
-        dynasm!(ops
-            ; mov r11, [rdi + JIT_GEN_RAW_OFFSET as i32]
-            ; test BYTE [r11 + rdx], crate::heap::JIT_GEN_STATE_MASK as i8
-            ; jz => ret_ok
-        );
-        if crate::codegen::barrier_filter_enabled() {
-            dynasm!(ops
-                ; mov r10d, r8d
-                ; test BYTE [r11 + r10], crate::heap::JIT_GEN_STATE_MASK as i8
-                ; jnz => ret_ok
-            );
-        }
-    }
+    super::emit_misc::emit_store_barrier_filter(ops, gen_lane, 8, ret_ok);
     dynasm!(ops
         ; sub rsp, 40
         ; mov rcx, rdi
@@ -14458,32 +14174,124 @@ pub(crate) fn emit_fn_call_dyn_stub(
     );
 }
 
-/// Shared per-function dynamic native-to-native `CROSS3` trampoline for
-/// polymorphic `Call`, `CallWithThis`, and `CallMethod` sites.
-///
-/// Entry contract (`call => stub` from a 16-byte-aligned Tier-C body):
-/// - `rax` = callee Value bits
-/// - `rdx` = explicit `this` Value bits (only read when `ecx & 0x100 != 0`)
-/// - `r8`  = `&regs[arg_base]`
-/// - `ecx` = `(has_this << 8) | argc` (`argc <= 255`)
-/// - `rdi` = `vm: *mut Vm`, `rbx` = caller register window base
-///
-/// Returns in `rax`: return Value bits, `SELF_CALL_DEOPT` (pure-prefix
-/// decline, nothing mutated), or `CALL_THREW` (callee threw; caller bails).
-/// Shared `CROSS_DYN_WIDE_ZERO` register-window undefined-fill sequence for
-/// `<stub:cross3_dyn>`, `<stub:super_ctor>`, and `<stub:new_class>` (Step 41C).
-///
-/// Expects `r9 = callee window base` (preserved), `r11 = &CrossEntryRec`
-/// (preserved), `ecx = copy_n` (`0..=param_count <= 62`). Clobbers
-/// `rax, rcx, rdx, r8, r10, xmm0`. Emitted out-of-line at stub cold tails so
-/// the common narrow-callee path stays compact in L1i; always jumps to
-/// `zero_done`.
-fn emit_cross_dyn_wide_zero(
+struct CrossDynFill {
+    slow: dynasmrt::DynamicLabel,
+    done: dynasmrt::DynamicLabel,
+}
+
+/// Copy min(argc, param_count) arguments from r8 into the callee window
+/// at r9 after `this`. Preserve rax's fresh-window flag for the slow path.
+fn emit_cross_dyn_args(
     ops: &mut crate::codegen::X64Asm,
-    wide_zero: dynasmrt::DynamicLabel,
-    zero_done: dynasmrt::DynamicLabel,
+    fast_fill: bool,
+) -> CrossDynFill {
+    use crate::codegen::CROSS_DYN_EXTRA_INIT;
+    let copy_loop = ops.new_dynamic_label();
+    let copy_done = ops.new_dynamic_label();
+    let slow = ops.new_dynamic_label();
+    let done = ops.new_dynamic_label();
+    dynasm!(ops
+        ; movzx edx, WORD [BYTE r11 + 26]
+        ; cmp ecx, edx
+        ; cmova ecx, edx
+        // The first copy leaves flags intact for the one-argument exit.
+        ; cmp ecx, BYTE 1
+        ; jb BYTE => copy_done
+        // Preserve edx (parameter count) through the common 0..=3
+        // copies. Only the wide loop needs both scratch registers.
+        ; mov r10, [r8]
+        ; mov [r9 + 8], r10
+        ; je BYTE => copy_done
+        ; mov r10, [r8 + 8]
+        ; mov [r9 + 16], r10
+        ; cmp ecx, BYTE 2
+        ; je BYTE => copy_done
+        ; mov r10, [r8 + 16]
+        ; mov [r9 + 24], r10
+        ; cmp ecx, BYTE 3
+        ; je BYTE => copy_done
+        ; mov r10d, 3
+        ; => copy_loop
+        ; mov rdx, [r8 + r10 * 8]
+        ; mov [r9 + r10 * 8 + 8], rdx
+        ; inc r10d
+        ; cmp r10d, ecx
+        ; jb BYTE => copy_loop
+    );
+    if fast_fill {
+        dynasm!(ops ; movzx edx, WORD [BYTE r11 + 26]);
+    }
+    dynasm!(ops ; => copy_done);
+    if fast_fill {
+        // All arguments supplied, no live uninitialized locals and no rest
+        // parameter: both fresh and reused windows can go straight to the call.
+        dynasm!(ops
+            ; test BYTE [BYTE r11 + 12], CROSS_DYN_EXTRA_INIT as i8
+            ; jnz => slow
+            ; cmp ecx, edx
+            ; jne => slow
+        );
+    } else {
+        dynasm!(ops ; jmp => slow);
+    }
+    dynasm!(ops ; => done);
+    CrossDynFill { slow, done }
+}
+
+/// Out-of-line undefined fills for cross3_dyn, super_ctor and new_class.
+/// Preserves the window (r9) and CrossEntryRec (r11). On entry ecx holds
+/// the number of arguments copied, at most param_count and at most 62.
+fn emit_cross_dyn_fill(
+    ops: &mut crate::codegen::X64Asm,
+    fill: CrossDynFill,
     fast: bool,
+    rest_apply: Option<dynasmrt::DynamicLabel>,
 ) {
+    use crate::codegen::{CROSS_DYN_REST_APPLY, CROSS_DYN_WIDE_ZERO};
+    let CrossDynFill { slow, done } = fill;
+    let wide_zero = ops.new_dynamic_label();
+    let zero_loop = ops.new_dynamic_label();
+    // Only cross3_dyn supports rest and can grow a fresh, already initialized
+    // window. A fresh window skips undefined fills but still needs its rest.
+    let zero_done = if let Some(rest) = rest_apply {
+        let finish = ops.new_dynamic_label();
+        dynasm!(ops
+            ; => finish
+            ; test DWORD [BYTE r11 + 12], CROSS_DYN_REST_APPLY as i32
+            ; jnz => rest
+            ; jmp => done
+            ; => slow
+            ; test al, 1
+            ; jnz BYTE => finish
+        );
+        finish
+    } else {
+        dynasm!(ops ; => slow);
+        done
+    };
+    dynasm!(ops
+        // A wide entry may encode a full fill with a null mask pointer.
+        ; test BYTE [BYTE r11 + 12], CROSS_DYN_WIDE_ZERO as i8
+        ; jnz => wide_zero
+        // (uninit_mask | param_all_mask) & !written_mask
+        ; mov r8, -2
+        ; shl r8, cl
+        ; movzx ecx, WORD [r11 + 26]
+        ; mov r10, -2
+        ; shl r10, cl
+        ; not r10
+        ; or r10, [r11 + 16]
+        ; and r10, r8
+        ; jz => zero_done
+        ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
+        ; => zero_loop
+        ; bsf rcx, r10
+        ; mov [r9 + rcx * 8], rdx
+        ; lea r8, [r10 - 1]
+        ; and r10, r8
+        ; jnz => zero_loop
+        ; jmp => zero_done
+    );
     if !fast {
         let wide_zero_loop = ops.new_dynamic_label();
         dynasm!(ops
@@ -14588,6 +14396,18 @@ fn emit_cross_dyn_wide_zero(
     );
 }
 
+/// Shared per-function dynamic native-to-native `CROSS3` trampoline for
+/// polymorphic `Call`, `CallWithThis`, and `CallMethod` sites.
+///
+/// Entry contract (`call => stub` from a 16-byte-aligned Tier-C body):
+/// - `rax` = callee Value bits
+/// - `rdx` = explicit `this` Value bits (only read when `ecx & 0x100 != 0`)
+/// - `r8`  = `&regs[arg_base]`
+/// - `ecx` = `(has_this << 8) | argc` (`argc <= 255`)
+/// - `rdi` = `vm: *mut Vm`, `rbx` = caller register window base
+///
+/// Returns in `rax`: return Value bits, `SELF_CALL_DEOPT` (pure-prefix
+/// decline, nothing mutated), or `CALL_THREW` (callee threw; caller bails).
 /// Refetches `r13`/`r14` when `refetch.is_some()` on every non-decline return.
 pub(crate) fn emit_cross3_dyn_stub(
     ops: &mut crate::codegen::X64Asm,
@@ -14599,8 +14419,8 @@ pub(crate) fn emit_cross3_dyn_stub(
 ) {
     use crate::codegen::{
         CROSS_DYN_ACT_FREE, CROSS_DYN_ARROW, CROSS_DYN_D3_SWITCH, CROSS_DYN_EPOCH_OK,
-        CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_REST_APPLY, CROSS_DYN_ROUTE_SHIFT,
-        CROSS_DYN_STRICT, CROSS_DYN_WIDE_ZERO,
+        CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_ROUTE_SHIFT,
+        CROSS_DYN_STRICT,
     };
     use crate::vm::host_api::{
         JIT_ACTIVATION_OFFSET, JIT_BOOLEAN_CTOR_IDX_OFFSET, JIT_CALL_DEPTH_OFFSET,
@@ -14623,20 +14443,15 @@ pub(crate) fn emit_cross3_dyn_stub(
     let decline_pop = ops.new_dynamic_label();
     let this_arrow = ops.new_dynamic_label();
     let this_plain = ops.new_dynamic_label();
+    let this_sloppy_method = ops.new_dynamic_label();
     let this_sloppy_plain = ops.new_dynamic_label();
     let this_ready = ops.new_dynamic_label();
     let inline_noroot = ops.new_dynamic_label();
-    let inline_entered = ops.new_dynamic_label();
     let inline_act_free = ops.new_dynamic_label();
     let not_act_free = ops.new_dynamic_label();
     let inline_fill_done = ops.new_dynamic_label();
     let grow = ops.new_dynamic_label();
     let entered_fast = ops.new_dynamic_label();
-    let copy_loop = ops.new_dynamic_label();
-    let copy_done = ops.new_dynamic_label();
-    let wide_zero = ops.new_dynamic_label();
-    let zero_loop = ops.new_dynamic_label();
-    let zero_done = ops.new_dynamic_label();
     let fast_fill = crate::vm::cross3_dyn_fast_fill_enabled();
     let noroot = ops.new_dynamic_label();
     let slow_finish = ops.new_dynamic_label();
@@ -14649,24 +14464,20 @@ pub(crate) fn emit_cross3_dyn_stub(
 
     let act = JIT_ACTIVATION_OFFSET as i32;
     let depth = JIT_CALL_DEPTH_OFFSET as i32;
-    // Frame size 120 = 8 mod 16: with the 8B return address from `call => stub`,
-    // `rsp` is 16-byte aligned for all nested native/Win64 helper calls.
-    // Layout:
-    //   [rsp +   0..32]  Win64 shadow space
-    //   [rsp +  32]      5th arg slot (for jit_cross3_finish)
-    //   [rsp +  40..64]  saved prior activation (24B; only when !act_free or grow)
-    //   [rsp +  64]      window base | flags (bit0=fresh, bit1=rooted, bit2=act_free_skipped)
-    //   [rsp +  72]      callee_bits
-    //   [rsp +  80]      resolved this_bits
-    //   [rsp +  88]      arg_ptr
-    //   [rsp +  96]      &CrossEntryRec (valid only BEFORE callee call)
-    //   [rsp + 104]      bail_ip (u32)
-    //   [rsp + 108]      fid (u32)
-    //   [rsp + 112]      argc (u16, 0..=255)
-    //   [rsp + 114]      callee_regs (u16, for fast logical truncate on clean return)
-    //   [rsp + 116]      callee_idx (u32)
-    const STUB_FRAME: i32 = 120;
+    // With the return address, 104 bytes keeps the stack 16-byte aligned.
+    // [0..32] Win64 shadow space
+    // [32]    saved CrossEntryRec pointer only across the four-argument
+    //         enter / three-argument rest helpers, then finish's fifth arg
+    // [40..64] saved prior activation
+    // [64]    this during growth, then window | flags (fresh=1, rooted=2, act-free=4)
+    // [72]    callee bits
+    // [80]    argc for growth, rest and bail, [84] bail ip
+    // [88]    argument pointer
+    // [96]    CrossEntryRec's packed reg_count, param_count and fid
+    const STUB_FRAME: i32 = 104;
 
+    // The two dynamic entry points use a signed byte displacement.
+    const _: () = assert!(JIT_HOT_FID_OFF <= i8::MAX as usize);
     dynasm!(ops
         ; => stub
         // 1. Pre-frame fast guards (builtins/natives/uncompiled decline in ~8 ops).
@@ -14676,8 +14487,10 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; jne => fast_decline
         ; mov r10d, eax
         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r11, [r11 + r10 * 8]
-        ; mov r9d, DWORD [r11 + r10 * 8 + JIT_HOT_FID_OFF as i32]
+        // Form the 16-byte record index while the mirror base loads.
+        // r10 still holds the original index for activation setup.
+        ; lea r9, [r10 + r10]
+        ; mov r9d, DWORD [BYTE r11 + r9 * 8 + JIT_HOT_FID_OFF as i8]
         ; cmp r9d, DWORD [rdi + JIT_CROSS_TABLE_LEN_OFFSET as i32]
         ; jae => not_direct_fn
         ; => direct_fn_ok
@@ -14700,7 +14513,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         let d3_args_ready = ops.new_dynamic_label();
         let d3_missed = ops.new_dynamic_label();
         let d3_no_taint = ops.new_dynamic_label();
-        // Fast D3 probe BEFORE loading `cross_table[fid]` or allocating the 120B windowed frame.
+        // Fast D3 probe BEFORE loading `cross_table[fid]` or allocating the windowed frame.
         dynasm!(ops
             ; test ecx, 0x4FC
             ; jnz => d3_skip
@@ -14710,8 +14523,7 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; mov r11, [r11 + r9 * 8]
             ; test r11, r11
             ; jz => d3_skip
-            ; mov eax, r10d
-            ; and eax, 255
+            ; movzx eax, r10b
             ; cmp DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], r10d
             ; je => d3_restore_rax
             // 40B = 8 mod 16: with the 8B return address from `call => stub`,
@@ -14738,18 +14550,17 @@ pub(crate) fn emit_cross3_dyn_stub(
             dynasm!(ops ; mov r10, r9);
         }
         dynasm!(ops
-            ; test eax, eax
-            ; jz => d3_args_zero
-            ; cmp eax, 1
-            ; je => d3_args_one
-            ; cmp eax, 2
-            ; je => d3_args_two
+            ; cmp al, 1
+            ; jb BYTE => d3_args_zero
+            ; je BYTE => d3_args_one
+            ; cmp al, 2
+            ; je BYTE => d3_args_two
             ; mov r10, [r8 + 16]
             ; => d3_args_two
             ; mov r9, [r8 + 8]
             ; => d3_args_one
             ; mov r8, [r8]
-            ; jmp => d3_args_ready
+            ; jmp BYTE => d3_args_ready
             ; => d3_args_zero
             ; mov r8, r9
             ; => d3_args_ready
@@ -14760,9 +14571,8 @@ pub(crate) fn emit_cross3_dyn_stub(
         dynasm!(ops
             ; mov WORD [rdi + JIT_D3_TAIL_BUDGET_OFFSET as i32], 2048
             ; call r11
-            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-            ; cmp rax, r10
-            ; je => d3_missed
+            ; .bytes crate::codegen::CMP_DEOPT
+            ; je BYTE => d3_missed
             ; add rsp, 40
             ; ret
             ; => d3_missed
@@ -14773,14 +14583,13 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; mov r9d, DWORD [rsp + 28]
             ; add rsp, 40
             ; cmp BYTE [rdi + JIT_D3_LAST_DEOPT_TAINTED_OFFSET as i32], 0
-            ; je => d3_no_taint
+            ; je BYTE => d3_no_taint
             ; mov r11, [rdi + JIT_CROSS_TABLE_RAW_OFFSET as i32]
             ; mov eax, r9d
             ; shl rax, 5
             ; test DWORD [r11 + rax + 12], CROSS_DYN_D3_SWITCH as i32
-            ; jnz => d3_no_taint
-            ; mov eax, r10d
-            ; and eax, 255
+            ; jnz BYTE => d3_no_taint
+            ; movzx eax, r10b
             ; mov DWORD [rdi + JIT_D3_TAINTED_OFFSET as i32 + rax * 4], r10d
             ; => d3_no_taint
             ; => d3_restore_rax
@@ -14793,40 +14602,235 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov r11, [rdi + JIT_CROSS_TABLE_RAW_OFFSET as i32]
         ; shl r9, 5
         ; add r11, r9
-        ; mov r9, [r11]
-        ; test r9, r9
-        ; jz => fast_decline
         ; mov r9d, DWORD [r11 + 12]
-        ; test r9d, CROSS_DYN_OK as i32
+        ; test r9b, CROSS_DYN_OK as i8
         ; jz => fast_decline
 
         // 2. Allocate stub frame and resolve `this` before mutating VM state.
         ; sub rsp, STUB_FRAME
         ; mov [rsp + 72], rax
         ; mov [rsp + 88], r8
-        ; mov [rsp + 96], r11
-        ; mov DWORD [rsp + 116], r10d
-    );
-    dynasm!(ops
         // Route-epoch guard against `dyn_flags` (already in r9d; eax is free here).
-        ; test r9d, CROSS_DYN_NO_GLOBALS as i32
-        ; jnz => dyn_route_ok
-        ; test r9d, CROSS_DYN_EPOCH_OK as i32
+        ; test r9b, CROSS_DYN_NO_GLOBALS as i8
+        ; jnz BYTE => dyn_route_ok
+        ; test r9b, CROSS_DYN_EPOCH_OK as i8
         ; jz => decline_pop
         ; mov eax, r9d
         ; shr eax, CROSS_DYN_ROUTE_SHIFT as i8
         ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], eax
         ; jne => decline_pop
         ; => dyn_route_ok
-        ; mov eax, DWORD [r11 + 28]
-        ; mov DWORD [rsp + 108], eax
 
-        ; test r9d, CROSS_DYN_ARROW as i32
-        ; jnz => this_arrow
-        ; test ecx, 0x100
-        ; jz => this_plain
-        ; test r9d, CROSS_DYN_STRICT as i32
-        ; jnz => this_ready
+        ; test r9b, CROSS_DYN_ARROW as i8
+        ; jnz BYTE => this_arrow
+        ; test ch, 1
+        ; jz BYTE => this_plain
+        ; test r9b, CROSS_DYN_STRICT as i8
+        ; jz => this_sloppy_method
+        ; jmp BYTE => this_ready
+
+        ; => this_arrow
+        ; mov rdx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
+        ; mov rdx, [rdx + r10 * 8]
+        ; jmp BYTE => this_ready
+
+        ; => this_plain
+        ; test r9b, CROSS_DYN_STRICT as i8
+        ; jz BYTE => this_sloppy_plain
+        ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
+        ; jmp BYTE => this_ready
+
+        ; => this_sloppy_plain
+        ; mov rdx, [rdi + JIT_GLOBAL_THIS_BITS_OFFSET as i32]
+
+        ; => this_ready
+        // Keep this (rdx) and the callee index (r10d) live until all
+        // guards pass. Only a growing window needs a call before the fill.
+        ; mov BYTE [rsp + 80], cl
+        ; mov rax, [rdi + JIT_REGS_PTR_OFFSET as i32]
+        ; mov r8, [rdi + JIT_REGS_LEN_OFFSET as i32]
+        ; lea r9, [rax + r8 * 8]
+    );
+    // Leave argc and the caller's rooting permission live in ecx until
+    // argument copy. Only the cold growth helper needs to reload argc.
+    if caller_regs == 0 {
+        dynasm!(ops ; mov eax, ecx ; shr eax, 16 ; lea rax, [rbx + rax * 8]);
+    } else {
+        dynasm!(ops ; lea rax, [rbx + dreg(caller_regs)]);
+    }
+    dynasm!(ops
+        ; cmp r9, rax
+        ; jne => decline_pop
+        // Save both the register count and bail fid with one load/store.
+        ; mov rax, [r11 + 24]
+        ; mov [rsp + 96], rax
+        ; movzx eax, ax
+        ; add r8, rax
+        ; cmp r8, [rdi + JIT_REGS_HW_OFFSET as i32]
+        ; ja => grow
+        ; test ch, 2
+        ; jz BYTE => not_act_free
+        ; test BYTE [r11 + 12], CROSS_DYN_ACT_FREE as i8
+        ; jnz => inline_act_free
+        ; => not_act_free
+
+        ; mov rax, [rdi + act]
+        ; mov [rsp + 40], rax
+        // Match the two 8-byte stores that install an activation. A single
+        // 16-byte load can stall on a nested call until both stores retire.
+        // The low word pair still supplies the previous activation's GC root.
+        ; movq xmm0, [rdi + act + 8]
+        ; movhps xmm0, [rdi + act + 16]
+        ; movdqu [rsp + 48], xmm0
+        ; cmp ax, 0x0101
+        ; jne BYTE => inline_noroot
+        ; mov eax, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+        ; cmp eax, crate::vm::native_call_cap() as i32 - 2
+        ; jae => decline_pop
+        // Commit after the last guard.
+        ; or r9, 2
+        ; movq [rdi + rax * 8 + JIT_ROOT_SLOTS_OFFSET as i32], xmm0
+        ; inc eax
+        ; mov DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], eax
+    );
+    if let Some(addr) = root_counter {
+        dynasm!(ops
+            ; mov rax, QWORD addr as i64
+            ; lock inc QWORD [rax]
+        );
+    }
+    dynasm!(ops
+        ; => inline_noroot
+        ; mov [rsp + 64], r9
+        ; and r9, -8
+        ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
+        ; mov QWORD [rdi + act], 0x0101
+        ; mov rax, r10
+        ; shl rax, 32
+        ; or rax, r10
+        ; mov [rdi + act + 8], rax
+        ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
+        ; mov rax, [rax + r10 * 8]
+        ; mov [rdi + act + 16], rax
+        ; jmp BYTE => inline_fill_done
+
+        // Activation-free callee: caller's activation stays installed (bit 2
+        // marks skip so exit jumps straight to `noroot`).
+        ; => inline_act_free
+        ; lea rax, [r9 + 4]
+        ; mov [rsp + 64], rax
+        ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
+        ; => inline_fill_done
+    );
+    if let Some(addr) = fill_counter {
+        dynasm!(ops
+            ; mov rax, QWORD addr as i64
+            ; lock inc QWORD [rax]
+        );
+    }
+    dynasm!(ops
+        ; xor eax, eax
+        // 4. Populate callee registers: `this`, unrolled 0..=3 args (loop for 4+),
+        //    and `(uninit_mask | param_all_mask) & !written_mask` undefined fill.
+        ; => entered_fast
+        ; mov [r9], rdx
+        ; movzx ecx, cl
+        ; mov r8, [rsp + 88]
+    );
+    let fill = emit_cross_dyn_args(ops, fast_fill);
+    let rest_apply_cold = ops.new_dynamic_label();
+    let rest_empty = ops.new_dynamic_label();
+    let rest_alloc = ops.new_dynamic_label();
+    let rest_done = fill.done;
+    dynasm!(ops
+        // 5. Direct native call, activation restore, window close / mid-body finish.
+        ; inc DWORD [rdi + depth]
+        ; mov DWORD [rsp + 84], crate::codegen::NO_BAIL as i32
+        ; mov rax, [r11]
+        ; mov rcx, r9
+        ; lea rdx, [rsp + 84]
+        ; mov r8, rdi
+        ; call rax
+
+        ; mov rdx, [rsp + 64]
+        ; cmp DWORD [rsp + 84], crate::codegen::NO_BAIL as i32
+        ; jne BYTE => slow_finish
+        ; test dl, 4
+        ; jnz BYTE => noroot
+        ; mov r11, [rsp + 40]
+        ; mov [rdi + act], r11
+        ; movdqu xmm0, [rsp + 48]
+        ; movdqu [rdi + act + 8], xmm0
+        ; test dl, 2
+        ; jz BYTE => noroot
+        ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+        ; => noroot
+
+        // Clean native return: logical truncate without reloading `regs_ptr`.
+        ; dec DWORD [rdi + depth]
+        ; movzx r11d, WORD [rsp + 96]
+        ; sub QWORD [rdi + JIT_REGS_LEN_OFFSET as i32], r11
+    );
+    // The normal exit and a completed mid-body bail return a Value in rax.
+    // Only the compatibility path that calls helpers needs to spill it.
+    let return_value = ops.new_dynamic_label();
+    dynasm!(ops ; => return_value);
+    if let Some((vb, icb)) = refetch {
+        let spill = !direct_refetch_bases_enabled();
+        if spill {
+            dynasm!(ops ; mov [rsp + 64], rax);
+        }
+        emit_refetch_pinned(ops, vb, Some(icb));
+        if spill {
+            dynasm!(ops ; mov rax, [rsp + 64]);
+        }
+    }
+    let slow_act_done = ops.new_dynamic_label();
+    dynasm!(ops
+        ; add rsp, STUB_FRAME
+        ; ret
+
+        // Mid-body bail: capture live callee (may differ after a self-tail
+        // call), restore caller activation, then complete through `jit_cross3_finish`.
+        ; => slow_finish
+        ; mov r10d, DWORD [rsp + 84]
+        ; test dl, 4
+        ; jnz => slow_act_done
+        ; mov eax, DWORD [rdi + act + 12]
+        ; mov r11, QWORD (0x7FFDu64 << 48) as i64
+        ; or rax, r11
+        ; mov [rsp + 72], rax
+        ; mov r11, [rsp + 40]
+        ; mov [rdi + act], r11
+        ; movdqu xmm0, [rsp + 48]
+        ; movdqu [rdi + act + 8], xmm0
+        ; test dl, 2
+        ; jz => slow_act_done
+        ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
+        ; => slow_act_done
+        ; mov rcx, rdi
+        ; mov rdx, [rsp + 64]
+        ; and rdx, -8
+        ; mov r8, r10
+        ; shl r8, 32
+        ; movzx eax, BYTE [rsp + 80]
+        ; shl eax, 24
+        ; or eax, DWORD [rsp + 100]
+        ; or r8, rax
+        ; mov r9, [rsp + 72]
+        ; mov r11, [rsp + 88]
+        ; mov [rsp + 32], r11
+        ; mov rax, QWORD heap.cross3_finish as i64
+        ; call rax
+        ; jmp => return_value
+
+        ; => decline_pop
+        ; add rsp, STUB_FRAME
+        ; jmp => fast_decline
+
+        // Only sloppy methods need the full ToObject preflight. Keep it
+        // out of the instruction stream for strict, plain and arrow calls.
+        ; => this_sloppy_method
         // Sloppy method / `fn.call(thisArg, ...)`: substitute `globalThis` for
         // `null`/`undefined` (OrdinaryCallBindThis), and accept heap JS objects
         // (shaped Object, class instance, or dense Array) verbatim without
@@ -14860,326 +14864,6 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; cmp QWORD [r8 + rax], 0
         ; jne => this_ready
         ; jmp => decline_pop
-
-        ; => this_arrow
-        ; mov rdx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
-        ; mov rdx, [rdx + r10 * 8]
-        ; jmp => this_ready
-
-        ; => this_plain
-        ; test r9d, CROSS_DYN_STRICT as i32
-        ; jz => this_sloppy_plain
-        ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
-        ; jmp => this_ready
-
-        ; => this_sloppy_plain
-        ; mov rdx, [rdi + JIT_GLOBAL_THIS_BITS_OFFSET as i32]
-
-        ; => this_ready
-        ; mov [rsp + 80], rdx
-    );
-    if caller_regs == 0 {
-        dynasm!(ops
-            ; mov r10d, ecx
-            ; shr r10d, 16
-        );
-    }
-    dynasm!(ops
-        ; and ecx, 0x2FF
-        ; mov WORD [rsp + 112], cx
-
-        // 3. Open callee register window inline (skip activation save/install/root
-        //    entirely when callee is rooted in the caller's window AND `CROSS_DYN_ACT_FREE`).
-        ; mov rax, [rdi + JIT_REGS_PTR_OFFSET as i32]
-        ; mov r8, [rdi + JIT_REGS_LEN_OFFSET as i32]
-        ; lea rdx, [rax + r8 * 8]
-    );
-    if caller_regs == 0 {
-        dynasm!(ops ; lea rcx, [rbx + r10 * 8]);
-    } else {
-        dynasm!(ops ; lea rcx, [rbx + dreg(caller_regs)]);
-    }
-    dynasm!(ops
-        ; cmp rdx, rcx
-        ; jne => decline_pop
-        ; movzx eax, WORD [r11 + 24]
-        ; mov WORD [rsp + 114], ax
-        ; add r8, rax
-        ; cmp r8, [rdi + JIT_REGS_HW_OFFSET as i32]
-        ; ja => grow
-        ; mov r9, rdx
-        ; test BYTE [rsp + 113], 2
-        ; jz => not_act_free
-        ; test DWORD [r11 + 12], CROSS_DYN_ACT_FREE as i32
-        ; jnz => inline_act_free
-        ; => not_act_free
-
-        ; mov rax, [rdi + act]
-        ; mov [rsp + 40], rax
-        ; mov rax, [rdi + act + 8]
-        ; mov [rsp + 48], rax
-        ; mov rax, [rdi + act + 16]
-        ; mov [rsp + 56], rax
-        ; cmp WORD [rdi + act], 0x0101
-        ; jne => inline_noroot
-        ; cmp DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32],
-            crate::vm::native_call_cap() as i32 - 2
-        ; jae => decline_pop
-        ; or rdx, 2
-        ; => inline_noroot
-        ; mov [rsp + 64], rdx
-        ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
-        ; test dl, 2
-        ; jz => inline_entered
-        // slots[depth] = [closure, callee] (word 1 of prior, 8 bytes/slot).
-        ; mov eax, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
-        ; mov rcx, [rsp + 48]
-        ; mov [rdi + rax * 8 + JIT_ROOT_SLOTS_OFFSET as i32], rcx
-        ; inc DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
-    );
-    if let Some(addr) = root_counter {
-        dynasm!(ops
-            ; mov rax, QWORD addr as i64
-            ; lock inc QWORD [rax]
-        );
-    }
-    dynasm!(ops
-        ; => inline_entered
-        ; mov r10d, DWORD [rsp + 116]
-        ; mov QWORD [rdi + act], 0x0101
-        ; mov rax, r10
-        ; shl rax, 32
-        ; or rax, r10
-        ; mov [rdi + act + 8], rax
-        ; mov rax, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
-        ; mov rax, [rax + r10 * 8]
-        ; mov [rdi + act + 16], rax
-        ; jmp => inline_fill_done
-
-        // Activation-free callee: caller's activation stays installed (bit 2
-        // marks skip so exit jumps straight to `noroot`).
-        ; => inline_act_free
-        ; or rdx, 4
-        ; mov [rsp + 64], rdx
-        ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
-        ; => inline_fill_done
-    );
-    if let Some(addr) = fill_counter {
-        dynasm!(ops
-            ; mov rax, QWORD addr as i64
-            ; lock inc QWORD [rax]
-        );
-    }
-    dynasm!(ops
-        ; xor eax, eax
-        ; jmp => entered_fast
-
-        // High-water grow cold path through `jit_cross3_enter`.
-        ; => grow
-        ; mov rax, [rdi + act]
-        ; mov [rsp + 40], rax
-        ; mov rax, [rdi + act + 8]
-        ; mov [rsp + 48], rax
-        ; mov rax, [rdi + act + 16]
-        ; mov [rsp + 56], rax
-        ; mov rcx, rdi
-    );
-    // When `caller_regs == 0`, `rdx` was just verified equal to `rbx + caller_regs * 8`
-    // and is untouched before `ja => grow`.
-    if caller_regs != 0 {
-        dynasm!(ops ; lea rdx, [rbx + dreg(caller_regs)]);
-    }
-    dynasm!(ops
-        ; movzx r8d, WORD [r11 + 24]
-        ; mov r9d, DWORD [rsp + 116]
-        ; mov rax, QWORD heap.cross3_enter as i64
-        ; call rax
-        ; test rax, rax
-        ; jz => decline_pop
-        ; mov [rsp + 64], rax
-        ; mov r9, rax
-        ; and r9, -8
-        ; mov r11, [rsp + 96]
-
-        // 4. Populate callee registers: `this`, unrolled 0..=3 args (loop for 4+),
-        //    and `(uninit_mask | param_all_mask) & !written_mask` undefined fill.
-        ; => entered_fast
-        ; mov rdx, [rsp + 80]
-        ; mov [r9], rdx
-        ; movzx ecx, BYTE [rsp + 112]
-        ; movzx edx, WORD [r11 + 26]
-        ; cmp ecx, edx
-        ; cmova ecx, edx
-        ; mov r8, [rsp + 88]
-        ; test ecx, ecx
-        ; jz => copy_done
-        ; mov rdx, [r8]
-        ; mov [r9 + 8], rdx
-        ; cmp ecx, 1
-        ; je => copy_done
-        ; mov rdx, [r8 + 8]
-        ; mov [r9 + 16], rdx
-        ; cmp ecx, 2
-        ; je => copy_done
-        ; mov rdx, [r8 + 16]
-        ; mov [r9 + 24], rdx
-        ; cmp ecx, 3
-        ; je => copy_done
-        ; mov r10d, 3
-        ; => copy_loop
-        ; mov rdx, [r8 + r10 * 8]
-        ; mov [r9 + r10 * 8 + 8], rdx
-        ; inc r10d
-        ; cmp r10d, ecx
-        ; jb => copy_loop
-        ; => copy_done
-
-        ; test al, 1
-        ; jnz => zero_done
-        ; test DWORD [r11 + 12], CROSS_DYN_WIDE_ZERO as i32
-        ; jnz => wide_zero
-    );
-    if fast_fill {
-        dynasm!(ops
-            ; mov r10, [r11 + 16]
-            ; test r10, r10
-            ; jnz > has_uninit_mask
-            ; cmp cx, WORD [r11 + 26]
-            ; je => zero_done
-            ; has_uninit_mask:
-            ; mov r8, -2
-            ; shl r8, cl
-            ; movzx ecx, WORD [r11 + 26]
-            ; mov rax, -2
-            ; shl rax, cl
-            ; not rax
-            ; or r10, rax
-            ; and r10, r8
-            ; jz => zero_done
-        );
-    } else {
-        dynasm!(ops
-            // `ecx` = copy_n (<= param_count <= 62): `(-2i64) << copy_n` clears
-            // bits `0..=copy_n` (this + written args) and sets `(copy_n+1)..=63`.
-            ; mov r8, -2
-            ; shl r8, cl
-            ; movzx ecx, WORD [r11 + 26]
-            ; mov r10, -2
-            ; shl r10, cl
-            ; not r10
-            ; or r10, [r11 + 16]
-            ; and r10, r8
-            ; jz => zero_done
-        );
-    }
-    dynasm!(ops
-        ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
-        ; => zero_loop
-        ; bsf rcx, r10
-        ; mov [r9 + rcx * 8], rdx
-        ; lea r8, [r10 - 1]
-        ; and r10, r8
-        ; jnz => zero_loop
-        ; => zero_done
-    );
-    let rest_apply_cold = ops.new_dynamic_label();
-    let rest_empty = ops.new_dynamic_label();
-    let rest_alloc = ops.new_dynamic_label();
-    let rest_done = ops.new_dynamic_label();
-    dynasm!(ops
-        // 4b. Zero-alloc deferred rest-slice token for `CROSS_DYN_REST_APPLY` callees
-        // (out-of-line cold body at stub tail so non-rest calls stay dense in L1i).
-        ; test DWORD [r11 + 12], CROSS_DYN_REST_APPLY as i32
-        ; jnz => rest_apply_cold
-        ; => rest_done
-
-        // 5. Direct native call, activation restore, window close / mid-body finish.
-        ; inc DWORD [rdi + depth]
-        ; mov DWORD [rsp + 104], crate::codegen::NO_BAIL as i32
-        ; mov rax, [r11]
-        ; mov rcx, r9
-        ; lea rdx, [rsp + 104]
-        ; mov r8, rdi
-        ; call rax
-
-        ; mov rdx, [rsp + 64]
-        ; mov r10d, DWORD [rsp + 104]
-        ; cmp r10d, crate::codegen::NO_BAIL as i32
-        ; jne => slow_finish
-        ; test dl, 4
-        ; jnz => noroot
-        ; mov r11, [rsp + 40]
-        ; mov [rdi + act], r11
-        ; mov r11, [rsp + 48]
-        ; mov [rdi + act + 8], r11
-        ; mov r11, [rsp + 56]
-        ; mov [rdi + act + 16], r11
-        ; test dl, 2
-        ; jz => noroot
-        ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
-        ; => noroot
-
-        // Clean native return: logical truncate without reloading `regs_ptr`.
-        ; dec DWORD [rdi + depth]
-        ; movzx r11d, WORD [rsp + 114]
-        ; sub QWORD [rdi + JIT_REGS_LEN_OFFSET as i32], r11
-    );
-    if let Some((vb, icb)) = refetch {
-        dynasm!(ops ; mov [rsp + 64], rax);
-        emit_refetch_pinned(ops, vb, Some(icb));
-        dynasm!(ops ; mov rax, [rsp + 64]);
-    }
-    let slow_act_done = ops.new_dynamic_label();
-    dynasm!(ops
-        ; add rsp, STUB_FRAME
-        ; ret
-
-        // Mid-body bail: capture live callee (may differ after a self-tail
-        // call), restore caller activation, then complete through `jit_cross3_finish`.
-        ; => slow_finish
-        ; test dl, 4
-        ; jnz => slow_act_done
-        ; mov eax, DWORD [rdi + act + 12]
-        ; mov r11, QWORD (0x7FFDu64 << 48) as i64
-        ; or rax, r11
-        ; mov [rsp + 72], rax
-        ; mov r11, [rsp + 40]
-        ; mov [rdi + act], r11
-        ; mov r11, [rsp + 48]
-        ; mov [rdi + act + 8], r11
-        ; mov r11, [rsp + 56]
-        ; mov [rdi + act + 16], r11
-        ; test dl, 2
-        ; jz => slow_act_done
-        ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
-        ; => slow_act_done
-        ; mov rcx, rdi
-        ; mov rdx, [rsp + 64]
-        ; and rdx, -8
-        ; mov r8, r10
-        ; shl r8, 32
-        ; movzx eax, BYTE [rsp + 112]
-        ; shl eax, 24
-        ; or eax, DWORD [rsp + 108]
-        ; or r8, rax
-        ; mov r9, [rsp + 72]
-        ; mov r11, [rsp + 88]
-        ; mov [rsp + 32], r11
-        ; mov rax, QWORD heap.cross3_finish as i64
-        ; call rax
-    );
-    if let Some((vb, icb)) = refetch {
-        dynasm!(ops ; mov [rsp + 64], rax);
-        emit_refetch_pinned(ops, vb, Some(icb));
-        dynasm!(ops ; mov rax, [rsp + 64]);
-    }
-    dynasm!(ops
-        ; add rsp, STUB_FRAME
-        ; ret
-
-        ; => decline_pop
-        ; add rsp, STUB_FRAME
-        ; jmp => fast_decline
 
         ; => not_direct_fn
         // Split `fn.call(thisArg, ...args)` and `fn.apply(thisArg, argArray)`
@@ -15242,8 +14926,8 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; jne => fast_decline
         ; mov r10d, eax
         ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r11, [r11 + r10 * 8]
-        ; mov r9d, DWORD [r11 + r10 * 8 + JIT_HOT_FID_OFF as i32]
+        ; lea r9, [r10 + r10]
+        ; mov r9d, DWORD [BYTE r11 + r9 * 8 + JIT_HOT_FID_OFF as i8]
         ; cmp r9d, DWORD [rdi + JIT_CROSS_TABLE_LEN_OFFSET as i32]
         ; jae => fast_decline
         ; jmp => direct_fn_ok
@@ -15337,8 +15021,34 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
         ; ret
 
+        // High-water grow cold path through `jit_cross3_enter`.
+        ; => grow
+        ; mov rax, [rdi + act]
+        ; mov [rsp + 40], rax
+        ; mov rax, [rdi + act + 8]
+        ; mov [rsp + 48], rax
+        ; mov rax, [rdi + act + 16]
+        ; mov [rsp + 56], rax
+        ; mov [rsp + 32], r11
+        ; mov [rsp + 64], rdx
+        ; mov rcx, rdi
+        ; mov rdx, r9
+        ; movzx r8d, WORD [r11 + 24]
+        ; mov r9d, r10d
+        ; mov rax, QWORD heap.cross3_enter as i64
+        ; call rax
+        ; test rax, rax
+        ; jz => decline_pop
+        ; mov rdx, [rsp + 64]
+        ; mov [rsp + 64], rax
+        ; mov r9, rax
+        ; and r9, -8
+        ; mov r11, [rsp + 32]
+        ; movzx ecx, BYTE [rsp + 80]
+        ; jmp => entered_fast
+
         ; => rest_apply_cold
-        ; movzx eax, BYTE [rsp + 112]
+        ; movzx eax, BYTE [rsp + 80]
         ; movzx ecx, WORD [r11 + 26]
         ; sub eax, ecx
         ; jbe => rest_empty
@@ -15377,6 +15087,7 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov [r9 + rcx * 8 + 8], rax
         ; jmp => rest_done
         ; => rest_alloc
+        ; mov [rsp + 32], r11
         ; mov rcx, rdi
         ; mov rdx, r8
         ; mov r8d, eax
@@ -15384,12 +15095,12 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; call rax
         ; mov r9, [rsp + 64]
         ; and r9, -8
-        ; mov r11, [rsp + 96]
+        ; mov r11, [rsp + 32]
         ; movzx ecx, WORD [r11 + 26]
         ; mov [r9 + rcx * 8 + 8], rax
         ; jmp => rest_done
     );
-    emit_cross_dyn_wide_zero(ops, wide_zero, zero_done, fast_fill && caller_regs == 0);
+    emit_cross_dyn_fill(ops, fill, fast_fill && caller_regs == 0, Some(rest_apply_cold));
 }
 
 /// Flush one deferred `GetProp` / `SetProp` cold miss + slow + accessor + refetch
@@ -15454,8 +15165,7 @@ fn emit_deferred_prop_cold(
                     ; mov rdx, rax
                     ; mov rax, QWORD heap.quick_len as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => ql_miss
                     ; mov [rbx + dreg(dst)], rax
                     ; jmp => cont
@@ -15491,12 +15201,7 @@ fn emit_deferred_prop_cold(
                     ; lea r8, [rbx + dreg(obj)]
                     ; mov ecx, 0x100
                     ; call => dyn_lbl
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => via_ic
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(ops, via_ic, bail)
                     ; mov [rbx + dreg(dst)], rax
                     ; jmp => cont
                     ; not_class_getter:
@@ -15509,8 +15214,7 @@ fn emit_deferred_prop_cold(
                 );
             }
             dynasm!(ops
-                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                ; cmp rax, r10
+                ; .bytes crate::codegen::CMP_DEOPT
                 ; je => bail
                 ; mov r10, QWORD PROP_VIA_IC as i64
                 ; cmp rax, r10
@@ -15524,12 +15228,7 @@ fn emit_deferred_prop_cold(
                 ; mov r9, QWORD (((name as u64) << 32) | obj as u64) as i64
                 ; mov rax, QWORD heap.get_prop_slow as i64
                 ; call rax
-                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                ; cmp rax, r10
-                ; je => bail
-                ; mov r10, QWORD CALL_THREW as i64
-                ; cmp rax, r10
-                ; je => bail
+                ;; crate::codegen::emit_call_exits(ops, bail, bail)
                 ; mov [rbx + dreg(dst)], rax
             );
             if let Some(acc) = acc {
@@ -15544,12 +15243,7 @@ fn emit_deferred_prop_cold(
                     ; mov r9, QWORD (((name as u64) << 32) | obj as u64) as i64
                     ; mov rax, QWORD heap.get_prop_acc as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(ops, bail, bail)
                     ; mov [rbx + dreg(dst)], rax
                     ; => join
                 );
@@ -15597,8 +15291,7 @@ fn emit_deferred_prop_cold(
                 );
             }
             dynasm!(ops
-                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                ; cmp rax, r10
+                ; .bytes crate::codegen::CMP_DEOPT
                 ; je => bail
                 ; mov r10, QWORD PROP_VIA_IC as i64
                 ; cmp rax, r10
@@ -15609,12 +15302,7 @@ fn emit_deferred_prop_cold(
                 ; mov r9, QWORD (((name as u64) << 32) | ((obj as u64) << 16) | val as u64) as i64
                 ; mov rax, QWORD heap.set_prop_slow as i64
                 ; call rax
-                ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                ; cmp rax, r10
-                ; je => bail
-                ; mov r10, QWORD CALL_THREW as i64
-                ; cmp rax, r10
-                ; je => bail
+                ;; crate::codegen::emit_call_exits(ops, bail, bail)
             );
             if let Some(acc) = acc {
                 let join = ops.new_dynamic_label();
@@ -15628,12 +15316,7 @@ fn emit_deferred_prop_cold(
                     ; mov r9, QWORD (((name as u64) << 32) | ((obj as u64) << 16) | val as u64) as i64
                     ; mov rax, QWORD heap.set_prop_acc as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
-                    ; je => bail
-                    ; mov r10, QWORD CALL_THREW as i64
-                    ; cmp rax, r10
-                    ; je => bail
+                    ;; crate::codegen::emit_call_exits(ops, bail, bail)
                     ; => join
                 );
             }
@@ -15646,8 +15329,102 @@ fn emit_deferred_prop_cold(
     }
 }
 
+env_off_switch! {
+    /// Compare body-local dynamic calls and region property probes against
+    /// shared trampolines without adding a switch to emitted code.
+    fn shared_mem_stubs_enabled() = "ZIPP_NO_SHARED_MEM_STUBS"
+}
+
+/// Both whole functions and OSR regions use the same register ABI. A local
+/// tail jump preserves the return address and the caller's Win64 shadow slots.
+pub(crate) fn emit_mem_property_stubs(
+    ops: &mut X64Asm,
+    shared: &mut Option<SharedStubs>,
+    heap: &HeapHelpers,
+    get: Option<dynasmrt::DynamicLabel>,
+    set: Option<dynasmrt::DynamicLabel>,
+    read: Option<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel)>,
+    write: Option<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel)>,
+    share: bool,
+) -> Option<()> {
+    if get.is_none() && set.is_none() && read.is_none() && write.is_none() {
+        return Some(());
+    }
+    if share {
+        let a = SharedStubs::ensure(shared, heap)?;
+        let mut link = |label, target: usize| {
+            dynasm!(ops ; =>label ; jmp QWORD [rip + 0] ; .u64 target as u64);
+        };
+        if let Some(l) = get {
+            link(l, a.keyed_get);
+        }
+        if let Some(l) = set {
+            link(l, a.keyed_set);
+        }
+        if let Some((full, dict)) = read {
+            link(full, a.mega_prop_full);
+            link(dict, a.mega_prop_dict);
+        }
+        if let Some((full, dict)) = write {
+            link(full, a.mega_set_full);
+            link(dict, a.mega_set_dict);
+        }
+    } else {
+        if let Some(l) = get {
+            emit_keyed_memo_get_stub(ops, l, heap.get_index, None);
+        }
+        if let Some(l) = set {
+            emit_keyed_memo_set_stub(ops, l, heap.inline_store_lane_ok, heap.set_index);
+        }
+        if let Some((full, dict)) = read {
+            emit_mega_get_prop_stub(ops, full, dict, heap.get_prop_miss);
+        }
+        if let Some((full, dict)) = write {
+            emit_mega_set_prop_stub(ops, full, dict, heap.inline_store_lane_ok, heap.set_prop_miss);
+        }
+    }
+    Some(())
+}
+
+pub(crate) fn emit_mem_cross3_dyn(
+    ops: &mut X64Asm,
+    label: dynasmrt::DynamicLabel,
+    shared: &mut Option<SharedStubs>,
+    heap: &HeapHelpers,
+    proto: &FuncProto,
+    refetch: Option<(usize, usize)>,
+) -> Option<()> {
+    let regs = proto.reg_count.max(1);
+    // A mapped arguments object can alias the argument window. Its private
+    // trampoline must still materialize rest arguments before a nested call.
+    let rest_slice = !(proto.arguments_reg.is_some()
+        && !proto.is_strict
+        && proto.simple_params
+        && !proto.args_count_only);
+    if !rest_slice || !shared_mem_stubs_enabled() {
+        emit_cross3_dyn_stub(ops, label, regs, heap, refetch, rest_slice);
+        return Some(());
+    }
+    let addrs = SharedStubs::ensure(shared, heap)?;
+    let target = if refetch.is_some() {
+        addrs.cross3_pinned?
+    } else {
+        addrs.cross3_dyn
+    };
+    // The shared ABI takes the caller window size in the upper half of ecx,
+    // leaving argc, explicit-this and activation flags in the low half.
+    dynasm!(ops
+        ; => label
+        ; movzx ecx, cx
+        ; or ecx, ((regs as u32) << 16) as i32
+        ; jmp QWORD [rip + 0]
+        ; .u64 target as u64
+    );
+    Some(())
+}
+
 /// VM-wide shared native helper stubs compiled once per `Jit` instance so
-/// every Tier O body calls the exact same hot L1i stub pages instead of
+/// Tier C and Tier O bodies call the exact same hot L1i stub pages instead of
 /// duplicating ~4–6 KB of identical stub code per function.
 #[derive(Clone, Copy)]
 pub(crate) struct SharedStubAddrs {
@@ -15659,9 +15436,11 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) truthy: usize,
     pub(crate) loose_eq: usize,
     pub(crate) is_array: usize,
+    keyed_get: usize,
     pub(crate) keyed_get_pure: usize,
     pub(crate) keyed_set: usize,
     pub(crate) has_prop: usize,
+    pub(crate) mega_prop_probe: usize,
     pub(crate) mega_prop_full: usize,
     pub(crate) mega_prop_dict: usize,
     pub(crate) mega_set_full: usize,
@@ -15671,6 +15450,7 @@ pub(crate) struct SharedStubAddrs {
     pub(crate) fn_get_call: usize,
     pub(crate) fn_get_apply: usize,
     pub(crate) cross3_dyn: usize,
+    cross3_pinned: Option<usize>,
     pub(crate) fn_call_dyn: usize,
     pub(crate) fn_apply_dyn: usize,
     pub(crate) fn_apply_arr: usize,
@@ -15690,7 +15470,15 @@ pub(crate) struct SharedStubs {
 }
 
 impl SharedStubs {
-    pub(crate) fn compile(heap: &HeapHelpers, gen_lane: bool) -> Option<Self> {
+    /// Keep each barrier mode alive for as long as any compiled caller.
+    pub(crate) fn ensure(slot: &mut Option<Self>, heap: &HeapHelpers) -> Option<SharedStubAddrs> {
+        if slot.is_none() {
+            *slot = Self::compile(heap, heap.inline_store_lane_ok);
+        }
+        slot.as_ref().map(|s| s.addrs)
+    }
+
+    fn compile(heap: &HeapHelpers, gen_lane: bool) -> Option<Self> {
         let mut ops = crate::codegen::new_x64_asm();
         let l_ta_read = ops.new_dynamic_label();
         #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
@@ -15700,6 +15488,7 @@ impl SharedStubs {
         let l_truthy = ops.new_dynamic_label();
         let l_loose_eq = ops.new_dynamic_label();
         let l_is_array = ops.new_dynamic_label();
+        let l_keyed_get = ops.new_dynamic_label();
         let l_keyed_get_pure = ops.new_dynamic_label();
         let l_keyed_set = ops.new_dynamic_label();
         let l_has_prop = ops.new_dynamic_label();
@@ -15742,6 +15531,8 @@ impl SharedStubs {
         emit_loose_eq_stub(&mut ops, l_loose_eq);
         let o_is_array = ops.offset();
         emit_is_array_stub(&mut ops, l_is_array, heap.is_array);
+        let o_keyed_get = ops.offset();
+        emit_keyed_memo_get_stub(&mut ops, l_keyed_get, heap.get_index, None);
         let o_keyed_get_pure = ops.offset();
         emit_keyed_memo_get_stub(&mut ops, l_keyed_get_pure, 0, Some(l_ta_read));
         let o_keyed_set = ops.offset();
@@ -15752,6 +15543,8 @@ impl SharedStubs {
         dynasm!(ops ; jmp => l_mega_prop_dict);
         let o_mega_prop_full = ops.offset();
         emit_mega_get_prop_stub(&mut ops, l_mega_prop_full, l_mega_prop_dict, heap.get_prop_miss);
+        let o_mega_prop_probe = ops.offset();
+        emit_mega_get_prop_body(&mut ops, None);
         let o_mega_set_dict = ops.offset();
         dynasm!(ops ; jmp => l_mega_set_dict);
         let o_mega_set_full = ops.offset();
@@ -15774,6 +15567,12 @@ impl SharedStubs {
         emit_fn_call_dyn_stub(&mut ops, l_fn_apply_dyn, l_cross3_dyn, true);
         let o_cross3_dyn = ops.offset();
         emit_cross3_dyn_stub(&mut ops, l_cross3_dyn, 0, heap, None, true);
+        let o_cross3_pinned = ops.offset();
+        if shared_mem_stubs_enabled() {
+            let pinned = ops.new_dynamic_label();
+            let refetch = Some((heap.versions_base, heap.ic_base));
+            emit_cross3_dyn_stub(&mut ops, pinned, 0, heap, refetch, true);
+        }
         let o_super_ctor = ops.offset();
         emit_super_ctor_stub(&mut ops, l_super_ctor);
         let o_new_class = ops.offset();
@@ -15822,10 +15621,11 @@ impl SharedStubs {
             ("<stub:truthy>", o_truthy.0),
             ("<stub:loose_eq>", o_loose_eq.0),
             ("<stub:is_array>", o_is_array.0),
-            ("<stub:keyed_get>", o_keyed_get_pure.0),
+            ("<stub:keyed_get>", o_keyed_get.0),
             ("<stub:keyed_set>", o_keyed_set.0),
             ("<stub:has_prop>", o_has_prop.0),
             ("<stub:mega_prop>", o_mega_prop_dict.0),
+            ("<stub:mega_prop_probe>", o_mega_prop_probe.0),
             ("<stub:mega_set>", o_mega_set_dict.0),
         ]);
         #[cfg(not(feature = "safe-sandbox"))]
@@ -15837,6 +15637,7 @@ impl SharedStubs {
             ("<stub:fn_apply_arr>", o_fn_apply_arr.0),
             ("<stub:fn_apply_dyn>", o_fn_apply_dyn.0),
             ("<stub:cross3_dyn>", o_cross3_dyn.0),
+            ("<stub:cross3_pinned>", o_cross3_pinned.0),
             ("<stub:super_ctor>", o_super_ctor.0),
             ("<stub:new_class>", o_new_class.0),
             ("<stub:d3_call_bridge>", o_d3_call_bridge.0),
@@ -15866,9 +15667,11 @@ impl SharedStubs {
             truthy: buf.ptr(o_truthy) as usize,
             loose_eq: buf.ptr(o_loose_eq) as usize,
             is_array: buf.ptr(o_is_array) as usize,
+            keyed_get: buf.ptr(o_keyed_get) as usize,
             keyed_get_pure: buf.ptr(o_keyed_get_pure) as usize,
             keyed_set: buf.ptr(o_keyed_set) as usize,
             has_prop: buf.ptr(o_has_prop) as usize,
+            mega_prop_probe: buf.ptr(o_mega_prop_probe) as usize,
             mega_prop_full: buf.ptr(o_mega_prop_full) as usize,
             mega_prop_dict: buf.ptr(o_mega_prop_dict) as usize,
             mega_set_full: buf.ptr(o_mega_set_full) as usize,
@@ -15878,6 +15681,8 @@ impl SharedStubs {
             fn_get_call: buf.ptr(o_fn_get_call) as usize,
             fn_get_apply: buf.ptr(o_fn_get_apply) as usize,
             cross3_dyn: buf.ptr(o_cross3_dyn) as usize,
+            cross3_pinned: (o_cross3_pinned.0 != o_super_ctor.0)
+                .then(|| buf.ptr(o_cross3_pinned) as usize),
             fn_call_dyn: buf.ptr(o_fn_call_dyn) as usize,
             fn_apply_dyn: buf.ptr(o_fn_apply_dyn) as usize,
             fn_apply_arr: buf.ptr(o_fn_apply_arr) as usize,
@@ -16243,6 +16048,11 @@ pub(crate) fn emit_arr_search_stub(
         ; je => str_decline
         ; jmp => packed_next
         ; => packed_chk_len
+        // A closure can have the same packed word as a short string.
+        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r11, [r11 + rax * 8]
+        ; cmp DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
+        ; jne => packed_next
     );
     if micro_trim {
         dynasm!(ops
@@ -16287,14 +16097,18 @@ pub(crate) fn emit_arr_search_stub(
         );
     } else {
         dynasm!(ops
-            ; push r11
             ; mov r11, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
             ; cmp [r11 + rax * 8], rsi
-            ; pop r11
             ; jne => heap_str_next
         );
     }
     dynasm!(ops
+        // Equal lengths alone do not make a closure's upvalues string bytes.
+        ; mov r11, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
+        ; lea r11, [r11 + rax * 8]
+        ; cmp DWORD [r11 + rax * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
+        ; jne => heap_str_next
+        ; mov r11, [rbp + rax * 8]
         // Same byte length `rsi`: compare `[rbx]` vs `[r11]` in 8B + 1B chunks.
         ; push rdx
         ; xor edx, edx
@@ -16427,6 +16241,7 @@ pub(crate) fn emit_arr_push_stub(
         return;
     };
     let proto_ok = ops.new_dynamic_label();
+    let check_subclass = ops.new_dynamic_label();
     let decline = ops.new_dynamic_label();
     dynasm!(ops
         ; => stub
@@ -16441,56 +16256,46 @@ pub(crate) fn emit_arr_push_stub(
         ; mov eax, edx
         ; cmp eax, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
         ; jae => decline
-        ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        // Keep the mirror entry in r11 and the array header in r10 through
+        // commit. No calls can move either one during this stub.
         ; mov r11, rax
         ; shl r11, 4
-        ; mov r9, [r10 + r11]
+        ; add r11, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
+        ; mov r9, [r11]
         ; test r9, r9
         ; jz => decline
-        ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
-        ; jae => proto_ok
-        ; mov rcx, [rdi + JIT_PROTO_RAW_OFFSET as i32]
-        ; mov rcx, [rcx + rax * 8]
-        ; test rcx, rcx
-        ; jz => proto_ok
-        ; cmp rcx, [rdi + JIT_ARR_SUB_PROTO_BITS_OFFSET as i32]
-        ; jne => decline
-        ; mov edx, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
-        ; cmp edx, DWORD [rdi + JIT_ARR_SUB_PROTO_EPOCH_OFFSET as i32]
-        ; jne => decline
-        ; mov ecx, ecx
-        ; mov rdx, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-        ; mov edx, DWORD [rdx + rcx * 4]
-        ; cmp edx, DWORD [rdi + JIT_ARR_SUB_PROTO_VER_OFFSET as i32]
-        ; jne => decline
-        ; => proto_ok
-        ; mov rcx, [r10 + r11 + 8]
-        ; mov rdx, rax
-        ; shl rdx, 6
-        ; add rdx, [rdi + JIT_OBJS_RAW_OFFSET as i32]
-        ; cmp rcx, [rdx + al.cap_off]
+        ; mov r10, rax
+        ; shl r10, 6
+        ; add r10, [rdi + JIT_OBJS_RAW_OFFSET as i32]
+        ; mov rcx, [r11 + 8]
+        ; cmp rcx, [r10 + al.cap_off]
         ; jae => decline
         ; cmp rcx, i32::MAX
         ; jae => decline
+        ; cmp rax, [rdi + JIT_PROTO_LEN_OFFSET as i32]
+        ; jae BYTE => proto_ok
+        ; mov rdx, [rdi + JIT_PROTO_RAW_OFFSET as i32]
+        ; mov rdx, [rdx + rax * 8]
+        ; test rdx, rdx
+        ; jnz => check_subclass
+        ; => proto_ok
     );
     if gen_lane {
         let wb_ok = ops.new_dynamic_label();
         dynasm!(ops
-            // Nursery write barrier: only `GEN_OLD` (not `GEN_YOUNG` or already
-            // `GEN_DIRTY`) holding an unlogged `GEN_YOUNG` heap value declines.
-            ; mov r10, r8
-            ; shr r10, 48
-            ; cmp r10d, TAG_HEAP_HI as i32
-            ; jne => wb_ok
-            ; mov r10, [rdi + JIT_GEN_RAW_OFFSET as i32]
-            ; test r10, r10
-            ; jz => wb_ok
-            ; movzx eax, BYTE [r10 + rax]
-            ; and eax, GEN_STATE as i32
-            ; cmp eax, GEN_OLD as i32
-            ; jne => wb_ok
+            // Only GEN_OLD has bit 0 set. Young and dirty holders can skip
+            // the value check entirely.
+            ; mov rdx, [rdi + JIT_GEN_RAW_OFFSET as i32]
+            ; test rdx, rdx
+            ; jz BYTE => wb_ok
+            ; test BYTE [rdx + rax], GEN_OLD as i8
+            ; jz BYTE => wb_ok
+            ; mov rax, r8
+            ; shr rax, 48
+            ; cmp eax, TAG_HEAP_HI as i32
+            ; jne BYTE => wb_ok
             ; mov eax, r8d
-            ; test BYTE [r10 + rax], (GEN_STATE | GEN_VLOG) as i8
+            ; test BYTE [rdx + rax], (GEN_STATE | GEN_VLOG) as i8
             ; jz => decline
             ; => wb_ok
         );
@@ -16501,10 +16306,10 @@ pub(crate) fn emit_arr_push_stub(
             // barrier needed) or the GC oracle (`ZIPP_GCSTATS=1`) is on
             // (`gen_raw != 0`: must decline heap stores to Rust so both the
             // write barrier and the B6 oracle observe the store).
-            ; mov r10, r8
-            ; shr r10, 48
-            ; cmp r10d, TAG_HEAP_HI as i32
-            ; jne => wb_ok
+            ; mov rax, r8
+            ; shr rax, 48
+            ; cmp eax, TAG_HEAP_HI as i32
+            ; jne BYTE => wb_ok
             ; cmp QWORD [rdi + JIT_GEN_RAW_OFFSET as i32], 0
             ; jne => decline
             ; => wb_ok
@@ -16513,13 +16318,27 @@ pub(crate) fn emit_arr_push_stub(
     dynasm!(ops
         ; mov [r9 + rcx * 8], r8
         ; inc rcx
-        ; mov [rdx + al.len_off], rcx
-        ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
-        ; mov [r10 + r11 + 8], rcx
+        ; mov [r10 + al.len_off], rcx
+        ; mov [r11 + 8], rcx
         ; inc QWORD [rdi + JIT_ARRAY_SNAPSHOT_EPOCH_OFFSET as i32]
         ; mov rax, QWORD INT_TAG as i64
         ; or rax, rcx
         ; ret
+        // Ordinary dense arrays fall straight through to the barrier.
+        // Subclasses must validate both the prototype and its version.
+        ; => check_subclass
+        ; cmp rdx, [rdi + JIT_ARR_SUB_PROTO_BITS_OFFSET as i32]
+        ; jne BYTE => decline
+        ; mov ecx, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
+        ; cmp ecx, DWORD [rdi + JIT_ARR_SUB_PROTO_EPOCH_OFFSET as i32]
+        ; jne BYTE => decline
+        ; mov edx, edx
+        ; mov rcx, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+        ; mov ecx, DWORD [rcx + rdx * 4]
+        ; cmp ecx, DWORD [rdi + JIT_ARR_SUB_PROTO_VER_OFFSET as i32]
+        ; jne BYTE => decline
+        ; mov rcx, [r11 + 8]
+        ; jmp => proto_ok
         ; => decline
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
         ; ret
@@ -16735,7 +16554,6 @@ pub(crate) fn emit_arr_at_stub(
 fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::DynamicLabel) {
     use crate::codegen::{
         CROSS_DYN_EPOCH_OK, CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_ROUTE_SHIFT,
-        CROSS_DYN_WIDE_ZERO,
     };
     use crate::vm::host_api::{
         JIT_ACTIVATION_OFFSET, JIT_CALL_DEPTH_OFFSET, JIT_CHAIN_EPOCH_OFFSET,
@@ -16758,11 +16576,7 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
     let no_upvals = ops.new_dynamic_label();
     let set_upvals = ops.new_dynamic_label();
     let skip_derived_push = ops.new_dynamic_label();
-    let copy_loop = ops.new_dynamic_label();
-    let copy_done = ops.new_dynamic_label();
-    let wide_zero = ops.new_dynamic_label();
-    let zero_loop = ops.new_dynamic_label();
-    let zero_done = ops.new_dynamic_label();
+    let fast_fill = crate::vm::cross3_dyn_fast_fill_enabled();
     let check_ret_undef = ops.new_dynamic_label();
     let slow_ret = ops.new_dynamic_label();
     let slow_bail = ops.new_dynamic_label();
@@ -16830,14 +16644,12 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov r11, [rdi + JIT_CROSS_TABLE_RAW_OFFSET as i32]
         ; shl r9, 5
         ; add r11, r9
-        ; cmp QWORD [r11], 0
-        ; je => fast_decline
         ; mov r9d, DWORD [r11 + 12]
-        ; test r9d, CROSS_DYN_OK as i32
+        ; test r9b, CROSS_DYN_OK as i8
         ; jz => fast_decline
-        ; test r9d, CROSS_DYN_NO_GLOBALS as i32
-        ; jnz => route_ok
-        ; test r9d, CROSS_DYN_EPOCH_OK as i32
+        ; test r9b, CROSS_DYN_NO_GLOBALS as i8
+        ; jnz BYTE => route_ok
+        ; test r9b, CROSS_DYN_EPOCH_OK as i8
         ; jz => fast_decline
         ; mov eax, r9d
         ; shr eax, CROSS_DYN_ROUTE_SHIFT as i8
@@ -16873,7 +16685,6 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; sub rsp, STUB_FRAME
         ; mov [rsp + 72], rdx
         ; mov [rsp + 80], r8
-        ; mov [rsp + 88], r11
         ; mov [rsp + 96], r10
         ; mov BYTE [rsp + 110], cl
         ; movzx eax, BYTE [rdx + 48]
@@ -16908,10 +16719,9 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], ecx
 
         ; mov QWORD [rdi + act], 0x0101
-        ; mov eax, DWORD [rdx + 40]
-        ; mov r8d, DWORD [rdx + 44]
-        ; shl r8, 32
-        ; or r8, rax
+        // The adjacent closure and callee words already match the activation.
+        ; mov r8, [rdx + 40]
+        ; mov eax, r8d
         ; mov [rdi + act + 8], r8
         ; cmp eax, -1
         ; je => no_upvals
@@ -16948,53 +16758,10 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov rax, [rbx]
         ; mov [r9], rax
         ; movzx ecx, BYTE [rsp + 110]
-        ; movzx edx, WORD [r11 + 26]
-        ; cmp ecx, edx
-        ; cmova ecx, edx
         ; mov r8, [rsp + 80]
-        ; test ecx, ecx
-        ; jz => copy_done
-        ; mov rax, [r8]
-        ; mov [r9 + 8], rax
-        ; cmp ecx, 1
-        ; je => copy_done
-        ; mov rax, [r8 + 8]
-        ; mov [r9 + 16], rax
-        ; cmp ecx, 2
-        ; je => copy_done
-        ; mov rax, [r8 + 16]
-        ; mov [r9 + 24], rax
-        ; cmp ecx, 3
-        ; je => copy_done
-        ; mov r10d, 3
-        ; => copy_loop
-        ; mov rax, [r8 + r10 * 8]
-        ; mov [r9 + r10 * 8 + 8], rax
-        ; inc r10d
-        ; cmp r10d, ecx
-        ; jb => copy_loop
-        ; => copy_done
-
-        ; test DWORD [r11 + 12], CROSS_DYN_WIDE_ZERO as i32
-        ; jnz => wide_zero
-        ; mov r8, -2
-        ; shl r8, cl
-        ; movzx ecx, WORD [r11 + 26]
-        ; mov r10, -2
-        ; shl r10, cl
-        ; not r10
-        ; or r10, [r11 + 16]
-        ; and r10, r8
-        ; jz => zero_done
-        ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
-        ; => zero_loop
-        ; bsf rcx, r10
-        ; mov [r9 + rcx * 8], rdx
-        ; lea r8, [r10 - 1]
-        ; and r10, r8
-        ; jnz => zero_loop
-        ; => zero_done
-
+    );
+    let fill = emit_cross_dyn_args(ops, fast_fill);
+    dynasm!(ops
         // 6. Direct native call to parent constructor, then restore caller activation.
         ; inc DWORD [rdi + depth]
         ; mov DWORD [rsp + 104], crate::codegen::NO_BAIL as i32
@@ -17094,12 +16861,7 @@ fn emit_super_ctor_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynami
         ; mov rax, QWORD SELF_CALL_DEOPT as i64
         ; ret
     );
-    emit_cross_dyn_wide_zero(
-        ops,
-        wide_zero,
-        zero_done,
-        crate::vm::cross3_dyn_fast_fill_enabled(),
-    );
+    emit_cross_dyn_fill(ops, fill, fast_fill, None);
 }
 
 /// Shared zero-FFI `new Class(...)` stub (`<stub:new_class>`) for Tier O
@@ -17134,7 +16896,6 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
     {
         use crate::codegen::{
             CROSS_DYN_EPOCH_OK, CROSS_DYN_NO_GLOBALS, CROSS_DYN_OK, CROSS_DYN_ROUTE_SHIFT,
-            CROSS_DYN_WIDE_ZERO,
         };
         use crate::heap::{ReadyClass, ReadyObj, FID_MIRROR_CLASS};
         use crate::vm::CTOR_CHAIN_NEW_CLASS_OK;
@@ -17150,7 +16911,7 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             JIT_REGS_PTR_OFFSET, JIT_ROOT_DEPTH_OFFSET, JIT_ROOT_SLOTS_OFFSET,
             JIT_THIS_TDZ_LEN_OFFSET, JIT_UPVALS_MIRROR_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET,
         };
-        const STUB_FRAME: i32 = 152;
+        const STUB_FRAME: i32 = 136;
         let act = JIT_ACTIVATION_OFFSET as i32;
         let depth = JIT_CALL_DEPTH_OFFSET as i32;
         let rl = crate::heap::ready_layout();
@@ -17164,11 +16925,7 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
         let no_upvals = ops.new_dynamic_label();
         let set_upvals = ops.new_dynamic_label();
         let skip_derived_push = ops.new_dynamic_label();
-        let copy_loop = ops.new_dynamic_label();
-        let copy_done = ops.new_dynamic_label();
-        let wide_zero = ops.new_dynamic_label();
-        let zero_loop = ops.new_dynamic_label();
-        let zero_done = ops.new_dynamic_label();
+        let fast_fill = crate::vm::cross3_dyn_fast_fill_enabled();
         let restore_noroot = ops.new_dynamic_label();
         let check_ret_undef = ops.new_dynamic_label();
         let slow_ret = ops.new_dynamic_label();
@@ -17234,14 +16991,12 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; jae => fast_decline
             ; shl r11, 5
             ; add r11, [rdi + JIT_CROSS_TABLE_RAW_OFFSET as i32]
-            ; cmp QWORD [r11], 0
-            ; je => fast_decline
             ; mov r9d, DWORD [r11 + 12]
-            ; test r9d, CROSS_DYN_OK as i32
+            ; test r9b, CROSS_DYN_OK as i8
             ; jz => fast_decline
-            ; test r9d, CROSS_DYN_NO_GLOBALS as i32
-            ; jnz => route_ok
-            ; test r9d, CROSS_DYN_EPOCH_OK as i32
+            ; test r9b, CROSS_DYN_NO_GLOBALS as i8
+            ; jnz BYTE => route_ok
+            ; test r9b, CROSS_DYN_EPOCH_OK as i8
             ; jz => fast_decline
             ; shr r9d, CROSS_DYN_ROUTE_SHIFT as i8
             ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], r9d
@@ -17258,7 +17013,6 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; sub rsp, STUB_FRAME
             ; mov [rsp + 80], rax
             ; mov [rsp + 120], r8
-            ; mov [rsp + 144], r10
             ; mov BYTE [rsp + 110], cl
             ; movzx eax, BYTE [rdx + 28]
             ; mov BYTE [rsp + 111], al
@@ -17280,7 +17034,6 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             // 3. Commit window, pop ReadyObj, stamp `m.class` + `hot_mirror[idx].fid`, root `obj`.
             ; mov [rsp + 72], r9
             ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
-            ; mov r10, [rsp + 144]
             ; mov rax, [r10]
             ; lea rcx, [rax + std::mem::size_of::<ReadyObj>() as i32]
             ; mov [r10], rcx
@@ -17306,23 +17059,19 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; mov [rsp + 56], rax
             ; mov rcx, [rdi + act + 16]
             ; mov [rsp + 64], rcx
-            ; mov BYTE [rsp + 136], 0
             ; cmp WORD [rdi + act], 0x0101
             ; jne => caller_noroot
             ; mov ecx, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
             ; mov [rdi + rcx * 8 + JIT_ROOT_SLOTS_OFFSET as i32], rax
             ; inc ecx
             ; mov DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], ecx
-            ; mov BYTE [rsp + 136], 1
             ; => caller_noroot
 
             ; mov rax, [rdx + 40]
             ; mov [rsp + 88], rax
-            ; mov ecx, DWORD [rdx + 12]
+            // The adjacent fid and closure fields are the packed bail argument.
+            ; mov r8, [rdx + 12]
             ; mov eax, DWORD [rdx + 16]
-            ; mov r8, rax
-            ; shl r8, 32
-            ; or r8, rcx
             ; mov [rsp + 96], r8
 
             ; mov QWORD [rdi + act], 0x0101
@@ -17368,53 +17117,10 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
 
             // 6. Populate callee args at `[r9 + 8..]` and undef-fill remaining uninit slots.
             ; movzx ecx, BYTE [rsp + 110]
-            ; movzx edx, WORD [r11 + 26]
-            ; cmp ecx, edx
-            ; cmova ecx, edx
             ; mov r8, [rsp + 120]
-            ; test ecx, ecx
-            ; jz => copy_done
-            ; mov rax, [r8]
-            ; mov [r9 + 8], rax
-            ; cmp ecx, 1
-            ; je => copy_done
-            ; mov rax, [r8 + 8]
-            ; mov [r9 + 16], rax
-            ; cmp ecx, 2
-            ; je => copy_done
-            ; mov rax, [r8 + 16]
-            ; mov [r9 + 24], rax
-            ; cmp ecx, 3
-            ; je => copy_done
-            ; mov r10d, 3
-            ; => copy_loop
-            ; mov rax, [r8 + r10 * 8]
-            ; mov [r9 + r10 * 8 + 8], rax
-            ; inc r10d
-            ; cmp r10d, ecx
-            ; jb => copy_loop
-            ; => copy_done
-
-            ; test DWORD [r11 + 12], CROSS_DYN_WIDE_ZERO as i32
-            ; jnz => wide_zero
-            ; mov r8, -2
-            ; shl r8, cl
-            ; movzx ecx, WORD [r11 + 26]
-            ; mov r10, -2
-            ; shl r10, cl
-            ; not r10
-            ; or r10, [r11 + 16]
-            ; and r10, r8
-            ; jz => zero_done
-            ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
-            ; => zero_loop
-            ; bsf rcx, r10
-            ; mov [r9 + rcx * 8], rdx
-            ; lea r8, [r10 - 1]
-            ; and r10, r8
-            ; jnz => zero_loop
-            ; => zero_done
-
+        );
+        let fill = emit_cross_dyn_args(ops, fast_fill);
+        dynasm!(ops
             // 7. Direct native call to constructor, then restore caller activation.
             ; inc DWORD [rdi + depth]
             ; mov DWORD [rsp + 104], crate::codegen::NO_BAIL as i32
@@ -17430,8 +17136,9 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; mov [rdi + act + 8], r11
             ; mov r11, [rsp + 64]
             ; mov [rdi + act + 16], r11
-            ; cmp BYTE [rsp + 136], 0
-            ; je => restore_noroot
+            // The saved caller's frame-free flag is exactly the push predicate.
+            ; cmp WORD [rsp + 48], 0x0101
+            ; jne => restore_noroot
             ; dec DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
             ; => restore_noroot
             ; dec DWORD [rdi + depth]
@@ -17516,12 +17223,7 @@ fn emit_new_class_stub(ops: &mut crate::codegen::X64Asm, stub: dynasmrt::Dynamic
             ; mov rax, QWORD SELF_CALL_DEOPT as i64
             ; ret
         );
-        emit_cross_dyn_wide_zero(
-            ops,
-            wide_zero,
-            zero_done,
-            crate::vm::cross3_dyn_fast_fill_enabled(),
-        );
+        emit_cross_dyn_fill(ops, fill, fast_fill, None);
     }
 }
 
@@ -18602,36 +18304,55 @@ pub(crate) fn emit_class_read_get(
 /// The guards of the class-method lane (`emit_class_read_get`) for the
 /// receiver in `obj`: anything but a receiver of the lane's shape and class,
 /// with the class at the lane's version and epoch, jumps to `miss` with the
-/// receiver's bits in rax. Clobbers rcx, r9, r10 and r11.
+/// receiver's bits in rax. Clobbers rcx, r10 and r11.
 pub(crate) fn emit_class_read_guard(
     ops: &mut crate::codegen::X64Asm,
     obj: u16,
     lane: &crate::codegen::ClassReadLane,
     miss: dynasmrt::DynamicLabel,
 ) {
+    dynasm!(ops ; mov rax, [rbx + dreg(obj)]);
+    emit_class_guard(ops, 0, lane.recv_shape, lane.class, lane.ver, lane.epoch, miss);
+}
+
+/// Shared class-method proof for windowed and register-resident receivers.
+/// HotMirror starts with adjacent shape and fid words (layout checked in
+/// host_api), so one x86-64 comparison proves both the absence of an own
+/// shadow and the receiver's class. On success [r11 + rcx*8] still names
+/// the mirror for a following slot load. Only rcx, r10 and r11 are scratch.
+pub(crate) fn emit_class_guard(
+    ops: &mut crate::codegen::X64Asm,
+    ro: u8,
+    shape: u32,
+    class: u32,
+    ver: u32,
+    epoch: u32,
+    miss: dynasmrt::DynamicLabel,
+) {
+    debug_assert!(!matches!(ro, 1 | 10 | 11));
     let hot_off = crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32;
-    let fid_off = crate::vm::host_api::JIT_HOT_FID_OFF as i32;
     let versions_raw = crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32;
     let epoch_off = crate::vm::host_api::JIT_CLASS_PROTO_EPOCH_OFFSET as i32;
-    let class_fid = crate::heap::class_mirror_fid(lane.class);
+    let packed = u64::from(shape) | (u64::from(crate::heap::class_mirror_fid(class)) << 32);
+    let Ok(class_off) = i32::try_from(u64::from(class) * 4) else {
+        dynasm!(ops ; jmp => miss);
+        return;
+    };
     dynasm!(ops
-        ; mov rax, [rbx + dreg(obj)]
-        ; mov r10, rax
+        ; mov r10, Rq(ro)
         ; shr r10, 48
-        ; cmp r10d, 0x7FFD                    // a heap value
+        ; cmp r10d, TAG_HEAP_HI as i32
         ; jne => miss
-        ; mov ecx, eax
-        ; mov r9, [rdi + hot_off]
-        ; lea r9, [r9 + rcx*8]
-        ; cmp DWORD [r9 + rcx*8], lane.recv_shape as i32
+        ; mov ecx, Rd(ro)
+        ; mov r11, [rdi + hot_off]
+        ; lea r11, [r11 + rcx*8]
+        ; mov r10, QWORD packed as i64
+        ; cmp [r11 + rcx*8], r10
         ; jne => miss
-        ; cmp DWORD [r9 + rcx*8 + fid_off], class_fid as i32
+        ; mov r10, [rdi + versions_raw]
+        ; cmp DWORD [r10 + class_off], ver as i32
         ; jne => miss
-        ; mov r11, [rdi + versions_raw]
-        ; mov ecx, lane.class as i32
-        ; cmp DWORD [r11 + rcx*4], lane.ver as i32
-        ; jne => miss
-        ; cmp DWORD [rdi + epoch_off], lane.epoch as i32
+        ; cmp DWORD [rdi + epoch_off], epoch as i32
         ; jne => miss
     );
 }
@@ -18814,8 +18535,9 @@ fn emit_coll_lookup_stub(
         ; cmp ecx, DWORD [rdi + JIT_HOT_MIRROR_LEN_OFFSET as i32]
         ; jae => slow
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rcx * 8]
-        ; cmp DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32], crate::heap::FID_MIRROR_STR as i32
+        // The doubled index is independent of the 16-byte mirror base load.
+        ; lea r11, [rcx + rcx]
+        ; cmp DWORD [BYTE r10 + r11 * 8 + JIT_HOT_FID_OFF as i8], crate::heap::FID_MIRROR_STR as i32
         ; jne > try_obj_key
         ; mov r10, [rdi + JIT_UPVALS_MIRROR_RAW_OFFSET as i32]
         ; mov r11, [r10 + rcx * 8]
@@ -18841,15 +18563,14 @@ fn emit_coll_lookup_stub(
         dynasm!(ops ; jmp => slow);
     }
     dynasm!(ops
-        ; try_obj_key:
-        ; cmp QWORD [r10 + rcx * 8 + JIT_HOT_VALS_OFF as i32], 0
-        ; je => slow
-        ; mov r11, r8
-        ; xor ecx, ecx
-        ; jmp > have_key
         ; not_heap:
         ; cmp eax, INT_TAG_HI as i32
         ; jne => slow
+        ; jmp BYTE > raw_key
+        ; try_obj_key:
+        ; cmp QWORD [BYTE r10 + r11 * 8 + JIT_HOT_VALS_OFF as i8], 0
+        ; je => slow
+        ; raw_key:
         ; mov r11, r8
         ; xor ecx, ecx
         ; have_key:
@@ -18860,42 +18581,43 @@ fn emit_coll_lookup_stub(
     if crate::codegen::opt::stub_micro_trim_enabled() {
         dynasm!(ops
             ; lea r9d, [r9 + rax * 4]
+            // Load the collection version alongside the key hash. The first
+            // two u32s of either way are (coll_op, coll_ver), little-endian.
+            ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
+            ; mov r10d, DWORD [r10 + rax * 4]
             ; imul eax, r9d, 0x9E37_79B1u32 as i32
+            ; shl r10, 32
+            ; or r9, r10
             ; mov r10, r11
             ; shr r10, 32
             ; xor r10d, r11d
             ; imul r10d, r10d, 0xC2B2_AE35u32 as i32
             ; xor eax, r10d
             ; shr eax, 21
-            ; shl rax, 6
+            ; shl eax, 6
             ; mov r10, [rdi + JIT_COLL_LOOKUP_MEMO_RAW_OFFSET as i32]
             ; test r10, r10
-            ; jz => slow
+            ; jz BYTE => slow
             ; add r10, rax
-            ; cmp DWORD [r10], r9d
-            ; jne > try_way1
+            ; cmp QWORD [r10], r9
+            ; jne BYTE > try_way1
             ; cmp QWORD [r10 + 8], r11
-            ; jne > try_way1
+            ; jne BYTE > try_way1
             ; cmp QWORD [r10 + 16], rcx
-            ; je > way_hit
-            ; try_way1:
-            ; add r10, 32
-            ; cmp DWORD [r10], r9d
-            ; jne => slow
-            ; cmp QWORD [r10 + 8], r11
-            ; jne => slow
-            ; cmp QWORD [r10 + 16], rcx
-            ; jne => slow
+            ; jne BYTE > try_way1
             ; way_hit:
-            ; mov ecx, edx
-            ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-            ; mov eax, DWORD [r11 + rcx * 4]
-            ; cmp DWORD [r10 + 4], eax
-            ; jne => slow
             ; mov rax, [r10 + 24]
             ; ret
+            ; try_way1:
+            ; add r10, BYTE 32
+            ; cmp QWORD [r10], r9
+            ; jne BYTE => slow
+            ; cmp QWORD [r10 + 8], r11
+            ; jne BYTE => slow
+            ; cmp QWORD [r10 + 16], rcx
+            ; je BYTE < way_hit
             ; => slow
-            ; and r9d, 3
+            ; and r9d, BYTE 3
             ; mov rcx, rdi
             ; mov rax, QWORD coll_lookup_direct as i64
             ; jmp rax

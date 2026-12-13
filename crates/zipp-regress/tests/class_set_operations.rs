@@ -23,6 +23,24 @@ fn whole(pattern: &str, flags: &str, subject: &str) -> bool {
     re(&format!("^(?:{pattern})$"), flags).find(subject).is_some()
 }
 
+#[test]
+fn unicode_property_sets_match_their_constituents() {
+    let letter = re(r"^\p{Letter}$", "u");
+    let number = re(r"^\p{Number}$", "u");
+    let upper = re(r"^\p{Uppercase}$", "u");
+    let combined = re(r"^[\p{Letter}\p{Number}]$", "u");
+    let intersection = re(r"^[\p{Letter}&&\p{Uppercase}]$", "v");
+    let difference = re(r"^[\p{Letter}--\p{Uppercase}]$", "v");
+    for s in ["A", "b", "3", "Δ", "Ѿ", "中", "Ⅷ", "𝟛", "𐐀", "𐐨", "🦀", "\u{10ffff}"] {
+        let l = letter.find(s).is_some();
+        let n = number.find(s).is_some();
+        let u = upper.find(s).is_some();
+        assert_eq!(combined.find(s).is_some(), l || n, "union for {s}");
+        assert_eq!(intersection.find(s).is_some(), l && u, "intersection for {s}");
+        assert_eq!(difference.find(s).is_some(), l && !u, "difference for {s}");
+    }
+}
+
 fn ranges(pattern: &str, flags: &str, subject: &str) -> Vec<core::ops::Range<usize>> {
     re(pattern, flags).find_iter(subject).map(|m| m.range()).collect()
 }

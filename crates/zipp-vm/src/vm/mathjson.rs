@@ -266,6 +266,9 @@ pub(crate) struct JsonShapes {
 /// Shapes [`JsonShapes`] keeps before it starts over.
 const JSON_SHAPES_MAX: usize = 4096;
 
+/// One ancestor slot per open container in the side-effect-free stringify walk.
+const JSON_PLAIN_DEPTH: usize = 256;
+
 /// `JSON.parse`'s objects, built as object literals are: an array of records
 /// repeats a handful of member-name sequences, and each sequence's objects
 /// share one key plan and one shape (`Heap::alloc_finalized`), where each
@@ -286,6 +289,9 @@ const JSON_SHAPES_MAX: usize = 4096;
 #[derive(Default)]
 pub(crate) struct JsonKeyPlans {
     by_names: rustc_hash::FxHashMap<Box<[u8]>, Option<(crate::bytecode::StaticKeyPlan, u32)>>,
+    /// Borrow the last record's ordered names from its immutable key plan.
+    #[cfg(any(target_arch = "wasm32", test))]
+    recent: Option<(crate::bytecode::StaticKeyPlan, u32)>,
     /// The key being looked up, reused.
     scratch: Vec<u8>,
     /// This parse's lookups that found a sequence, and that did not.
@@ -321,6 +327,24 @@ impl JsonKeyPlans {
 
     /// The plan and shape for objects whose member names are `names`.
     fn plan(&mut self, names: &[&str]) -> Option<(crate::bytecode::StaticKeyPlan, u32)> {
+        // Adjacent records and successive messages commonly share a layout.
+        // Check every name in order before skipping the scratch copy and hash.
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some((plan, shape)) = &self.recent {
+            if plan.keys() == names {
+                self.hits = self.hits.saturating_add(1);
+                return Some((plan.clone(), *shape));
+            }
+        }
+        let entry = self.lookup(names);
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.recent = entry.clone();
+        }
+        entry
+    }
+
+    fn lookup(&mut self, names: &[&str]) -> Option<(crate::bytecode::StaticKeyPlan, u32)> {
         self.scratch.clear();
         for n in names {
             self.scratch.extend_from_slice(n.as_bytes());
@@ -807,9 +831,12 @@ impl<'p> Vm<'p> {
         }
 
         let mut out = String::new();
-        out.try_reserve_exact(1024.min(MAX_STRING_BYTES)).ok()?;
-        let mut active = Vec::new();
-        active.try_reserve_exact(16).ok()?;
+        // Small messages keep this buffer as their result. Start modestly
+        // and let json_reserve_bounded grow larger documents geometrically.
+        out.try_reserve_exact(128.min(MAX_STRING_BYTES)).ok()?;
+        // Only the prefix before the current depth is live. A sibling
+        // overwrites its predecessor, including when both refer to one object.
+        let mut active = [0u32; JSON_PLAIN_DEPTH];
         let mut shapes = std::mem::take(&mut self.json_shapes);
         if shapes.by_shape.len() > JSON_SHAPES_MAX {
             shapes.by_shape.clear();
@@ -847,7 +874,7 @@ impl<'p> Vm<'p> {
         &self,
         value: Value,
         depth: usize,
-        active: &mut Vec<u32>,
+        active: &mut [u32; JSON_PLAIN_DEPTH],
         shapes: &mut JsonShapes,
         out: &mut String,
         gap: &str,
@@ -855,9 +882,9 @@ impl<'p> Vm<'p> {
     ) -> bool {
         // Past it the generic serializer takes over (and enforces the cap).
         #[cfg(feature = "safe-sandbox")]
-        let max_depth = self.json_nesting_cap().min(256);
+        let max_depth = self.json_nesting_cap().min(JSON_PLAIN_DEPTH);
         #[cfg(not(feature = "safe-sandbox"))]
-        let max_depth = 256;
+        let max_depth = JSON_PLAIN_DEPTH;
         if value.is_null() {
             return json_push_str_bounded(out, "null").is_ok();
         }
@@ -873,6 +900,8 @@ impl<'p> Vm<'p> {
                 return json_push_str_bounded(out, "null").is_ok();
             }
         }
+        // This also declines holes as the array walk encounters them.
+        // Only the generic path resolves inherited indexed properties.
         if !value.is_heap() {
             return false;
         }
@@ -887,18 +916,16 @@ impl<'p> Vm<'p> {
             }
             HeapObj::Array(items) => {
                 if depth >= max_depth
-                    || active.contains(&idx)
+                    || active[..depth].contains(&idx)
                     || self.proto_of.contains_key(&idx)
                     || self.arguments_objs.contains_key(&idx)
                     || self.arr_props.contains_key(&idx)
                     || self.array_js_len.contains_key(&idx)
-                    || items.iter().any(|item| item.is_hole())
                 {
                     return false;
                 }
-                active.push(idx);
+                active[depth] = idx;
                 if json_push_char_bounded(out, '[').is_err() {
-                    active.pop();
                     return false;
                 }
                 // (A decline returns false all the way up and the caller drops
@@ -914,31 +941,23 @@ impl<'p> Vm<'p> {
                             && (json_push_char_bounded(out, '\n').is_err()
                                 || json_push_str_bounded(out, pad).is_err()))
                     {
-                        active.pop();
                         return false;
                     }
                     if !self.json_plain_value_into(item, depth + 1, active, shapes, out, gap, pad) {
-                        active.pop();
                         return false;
                     }
                 }
                 if pretty {
                     pad.truncate(outer);
                     if json_push_char_bounded(out, '\n').is_err() || json_push_str_bounded(out, pad).is_err() {
-                        active.pop();
                         return false;
                     }
                 }
-                if json_push_char_bounded(out, ']').is_err() {
-                    active.pop();
-                    return false;
-                }
-                active.pop();
-                true
+                json_push_char_bounded(out, ']').is_ok()
             }
             HeapObj::Object(map) => {
                 if depth >= max_depth
-                    || active.contains(&idx)
+                    || active[..depth].contains(&idx)
                     || idx == self.global_this
                     // `%Array.prototype%` is internally an Object map, but
                     // IsArray is true and the ordinary serializer emits it as
@@ -953,17 +972,16 @@ impl<'p> Vm<'p> {
                 {
                     return false;
                 }
+                active[depth] = idx;
+                if json_push_char_bounded(out, '{').is_err() {
+                    return false;
+                }
                 // A settled shape fixes the keys, their order and attributes:
                 // what the walk below decides per key, decided once per shape.
                 if map.shape_guardable() {
                     let Some(members) = shapes.members(map) else {
                         return false;
                     };
-                    active.push(idx);
-                    if json_push_char_bounded(out, '{').is_err() {
-                        active.pop();
-                        return false;
-                    }
                     let pretty = !gap.is_empty() && !members.is_empty();
                     let outer = pad.len();
                     if pretty {
@@ -978,30 +996,18 @@ impl<'p> Vm<'p> {
                             || (pretty && json_push_char_bounded(out, ' ').is_err())
                             || !self.json_plain_value_into(map.val_at(*slot), depth + 1, active, shapes, out, gap, pad)
                         {
-                            active.pop();
                             return false;
                         }
                     }
                     if pretty {
                         pad.truncate(outer);
                         if json_push_char_bounded(out, '\n').is_err() || json_push_str_bounded(out, pad).is_err() {
-                            active.pop();
                             return false;
                         }
                     }
-                    if json_push_char_bounded(out, '}').is_err() {
-                        active.pop();
-                        return false;
-                    }
-                    active.pop();
-                    return true;
+                    return json_push_char_bounded(out, '}').is_ok();
                 }
                 if map.pos("toJSON").is_some() {
-                    return false;
-                }
-                active.push(idx);
-                if json_push_char_bounded(out, '{').is_err() {
-                    active.pop();
                     return false;
                 }
                 let mut any = false;
@@ -1017,7 +1023,6 @@ impl<'p> Vm<'p> {
                     // Integer keys need spec reordering; accessors can run user
                     // code. Both are clean declines before any visible result.
                     if map.attr_at(i).accessor || canonical_index_str(key).is_some() {
-                        active.pop();
                         return false;
                     }
                     let prefixed = if gap.is_empty() {
@@ -1030,11 +1035,9 @@ impl<'p> Vm<'p> {
                             && json_push_char_bounded(out, ' ').is_ok()
                     };
                     if !prefixed {
-                        active.pop();
                         return false;
                     }
                     if !self.json_plain_value_into(map.val_at(i), depth + 1, active, shapes, out, gap, pad) {
-                        active.pop();
                         return false;
                     }
                     any = true;
@@ -1044,15 +1047,9 @@ impl<'p> Vm<'p> {
                     && !gap.is_empty()
                     && (json_push_char_bounded(out, '\n').is_err() || json_push_str_bounded(out, pad).is_err())
                 {
-                    active.pop();
                     return false;
                 }
-                if json_push_char_bounded(out, '}').is_err() {
-                    active.pop();
-                    return false;
-                }
-                active.pop();
-                true
+                json_push_char_bounded(out, '}').is_ok()
             }
             _ => false,
         }
@@ -1287,8 +1284,9 @@ impl<'p> Vm<'p> {
     /// `Value::num` then narrows back; anything else is `eval_math`'s number.
     /// Out of line, for the lite loop's `MathOp` arm, which stores it as it is
     /// (the narrowing inline there was a sixth of a `Math.imul`-heavy loop).
-    #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
-    #[inline(never)]
+    #[cfg(any(feature = "meter-only", not(feature = "safe-sandbox")))]
+    #[cfg_attr(feature = "meter-only", inline(always))]
+    #[cfg_attr(not(feature = "meter-only"), inline(never))]
     pub(crate) fn eval_math_value(
         &mut self,
         op: crate::bytecode::MathFn,
@@ -2499,6 +2497,15 @@ impl<'p> Vm<'p> {
                 json_expect(b, i, "null")?;
                 Ok(Value::NULL)
             }
+            // A delimiter proves the entire unsigned digit token. Fractions,
+            // exponents, negative zero and leading zeroes keep the full parser.
+            #[cfg(any(target_arch = "wasm32", test))]
+            Some(c @ b'0'..=b'9') if matches!(b.get(*i + 1), Some(b',' | b']' | b'}'))
+                && crate::vm::helpers_json::json_int_fast_enabled() =>
+            {
+                *i += 1;
+                Ok(Value::int(i32::from(c - b'0')))
+            }
             Some(c) if c == b'-' || c.is_ascii_digit() => json_parse_number(b, i),
             _ => Err(Thrown::from_static("SyntaxError: Unexpected token in JSON")),
         }
@@ -2520,12 +2527,14 @@ impl<'p> Vm<'p> {
             return Ok(self.alloc_array_current_realm(items));
         }
         loop {
-            json_skip_ws(b, i);
             let v = self.json_parse_value(src, i, depth + 1)?;
             items.push(v);
             json_skip_ws(b, i);
             match b.get(*i) {
-                Some(b',') => *i += 1,
+                Some(b',') => {
+                    *i += 1;
+                    json_skip_ws(b, i);
+                }
                 Some(b']') => {
                     *i += 1;
                     break;
@@ -2567,7 +2576,6 @@ impl<'p> Vm<'p> {
         json_skip_ws(b, i);
         if b.get(*i) != Some(&b'}') {
             loop {
-                json_skip_ws(b, i);
                 if b.get(*i) != Some(&b'"') {
                     return Err(Thrown::from_static(
                         "SyntaxError: Expected property name string in JSON",
@@ -2626,7 +2634,10 @@ impl<'p> Vm<'p> {
                 }
                 json_skip_ws(b, i);
                 match b.get(*i) {
-                    Some(b',') => *i += 1,
+                    Some(b',') => {
+                        *i += 1;
+                        json_skip_ws(b, i);
+                    }
                     Some(b'}') => break,
                     _ => {
                         return Err(Thrown::from_static(
@@ -3151,6 +3162,61 @@ impl JsonSrc {
             JsonSrc::Prim(_, v) | JsonSrc::Arr(_, v) | JsonSrc::Obj(_, v) => *v,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn json_plain_walk_distinguishes_ancestors_from_shared_children() {
+    let outcome = crate::run(
+        r#"
+        const leaf = {a: [1, 2]};
+        const pair = [leaf, {other: leaf}];
+        console.log(JSON.stringify(pair));
+        leaf.a.push(pair);
+        try { JSON.stringify(pair); } catch (e) { console.log(e.name); }
+        leaf.a.pop();
+        console.log(JSON.stringify(pair));
+
+        const sparse = [9,,7];
+        console.log(JSON.stringify(sparse));
+        Array.prototype[1] = 41;
+        try { console.log(JSON.stringify(sparse)); } finally { delete Array.prototype[1]; }
+
+        const rows = JSON.parse(' [ { "x" : 1, \n "y": [] },\t { } ] ');
+        console.log(JSON.stringify(rows));
+        const wide = {body: "abcdef".repeat(500)};
+        console.log(JSON.parse(JSON.stringify(wide)).body === wide.body);
+        "#,
+    ).expect("script compiles");
+    assert_eq!(outcome.error, None);
+    let pair = r#"[{"a":[1,2]},{"other":{"a":[1,2]}}]"#;
+    assert_eq!(outcome.output, vec![
+        pair, "TypeError", pair, "[9,null,7]", "[9,41,7]", r#"[{"x":1,"y":[]},{}]"#, "true",
+    ]);
+}
+
+#[cfg(test)]
+#[test]
+fn json_repeated_records_preserve_keys_and_number_grammar() {
+    let outcome = crate::run(
+        r#"
+        const rows = JSON.parse('[{"x":1,"y":2},{"x":3,"y":4},{"y":5,"x":6},{"x":7,"x":8}]');
+        console.log(JSON.stringify(rows));
+        const nums = JSON.parse('[0,9,10,2.5,3e2,-0]');
+        console.log(JSON.stringify(nums), Object.is(nums[5], -0));
+        let invalid = 0;
+        for (const text of ['[01]', '[1.]', '[2e]', '[1,]', '{"x":0]']) {
+            try { JSON.parse(text); } catch (e) { if (e.name === "SyntaxError") invalid++; }
+        }
+        console.log(invalid);
+        "#,
+    ).expect("script compiles");
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.output, vec![
+        r#"[{"x":1,"y":2},{"x":3,"y":4},{"y":5,"x":6},{"x":8}]"#,
+        "[0,9,10,2.5,300,0] true",
+        "5",
+    ]);
 }
 
 #[cfg(all(test, feature = "safe-sandbox"))]

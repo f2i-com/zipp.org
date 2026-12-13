@@ -103,11 +103,9 @@ pub(crate) fn emit_region_call_ic(
         ; mov DWORD [rsp + 32], argc as i32     // 5th arg: argc
         ; mov rax, QWORD helper as i64
         ; call rax
-        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_DEOPT
         ; je => bail                            // IC miss/depth → redo in interp
-        ; mov r10, QWORD CALL_THREW as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_THREW
         ; je => bail                            // threw → exit; caller unwinds
         ; mov [rbx + dreg(dst)], rax
     );
@@ -219,8 +217,8 @@ pub(crate) fn emit_coll_lookup_proved(
         ; jne => general
         ; mov ecx, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rcx * 8]
-        ; mov eax, DWORD [r10 + rcx * 8 + JIT_HOT_FID_OFF as i32]
+        ; lea rax, [rcx + rcx]
+        ; mov eax, DWORD [BYTE r10 + rax * 8 + JIT_HOT_FID_OFF as i8]
         ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
         ; jae => proto_ok
         ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
@@ -228,8 +226,12 @@ pub(crate) fn emit_coll_lookup_proved(
         ; jne => general
         ; => proto_ok
     );
-    for &(fid, proto_off, kind, name, bits, direct_op) in arms.iter().filter(|a| live(a)) {
-        let next = ops.new_dynamic_label();
+    // The last live kind branches to the general lookup on a mismatch
+    // and falls directly into the call on success.
+    let mut kinds = arms.iter().filter(|a| live(a)).peekable();
+    while let Some(&(fid, proto_off, kind, name, bits, direct_op)) = kinds.next() {
+        let last = kinds.peek().is_none();
+        let next = if last { general } else { ops.new_dynamic_label() };
         dynasm!(ops
             ; cmp eax, fid as i32
             ; jne => next
@@ -242,21 +244,19 @@ pub(crate) fn emit_coll_lookup_proved(
             ; cmp [r10], r11
             ; jne => general
             ; mov r9d, direct_op
-            ; jmp => call
-            ; => next
         );
+        if !last {
+            dynasm!(ops ; jmp BYTE => call ; => next);
+        }
     }
+    dynasm!(ops ; => call);
     if let Some(stub) = coll_lookup_stub.filter(|&s| s != 0 && crate::vm::coll_lookup_memo_enabled()) {
         dynasm!(ops
-            ; jmp => general
-            ; => call
             ; mov rax, QWORD stub as i64
             ; call rax
         );
     } else {
         dynasm!(ops
-            ; jmp => general
-            ; => call
             ; mov rcx, rdi
             ; mov rax, QWORD heap.coll_lookup_direct as i64
             ; call rax
@@ -456,8 +456,7 @@ pub(crate) fn emit_captured_method_lane(
         dynasm!(ops
             ; mov rax, QWORD helper as i64
             ; call rax
-            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_DEOPT
             ; je => proved                          // another brand -> proved call
             ; mov [rbx + dreg(dst)], rax
         );
@@ -496,8 +495,7 @@ pub(crate) fn emit_captured_method_lane(
             ; mov r9d, mode
             ; mov rax, QWORD heap.str_substring_direct as i64
             ; call rax
-            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_DEOPT
             ; je => general                         // declined -> the proved call
             ; mov [rbx + dreg(dst)], rax
         );
@@ -517,8 +515,7 @@ pub(crate) fn emit_captured_method_lane(
         ; mov DWORD [rsp + 32], packed as i32   // 5th arg: (argc << 8) | selector
         ; mov rax, QWORD crate::vm::jit_captured_method as *const () as usize as i64
         ; call rax
-        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_DEOPT
         ; je => miss                            // declined -> generic call
         ; mov [rbx + dreg(dst)], rax
     );
@@ -578,8 +575,7 @@ pub(crate) fn emit_captured_builtin_lane(
         ; mov r8, [rbx + dreg(arg_base)]        // arg0 bits
         ; mov rax, QWORD helper as i64
         ; call rax
-        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_DEOPT
         ; je => miss                            // helper declined -> generic call
         ; mov [rbx + dreg(dst)], rax
     );
@@ -629,11 +625,9 @@ fn emit_leaf_fallback_native(
         ; lea r8, [rbx + dreg(arg_base)]
         ; mov ecx, (0x200 | argc as i32)
         ; call => stub
-        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_DEOPT
         ; je => declined
-        ; mov r10, QWORD CALL_THREW as i64
-        ; cmp rax, r10
+        ; .bytes crate::codegen::CMP_THREW
         ; je => bail
         ; mov [rbx + dreg(dst)], rax
         ; jmp => done
@@ -915,7 +909,7 @@ pub(crate) fn emit_inline_leaf_call(
         );
     }
     if let Some(lane) = plan.new_lane {
-        emit_new_guards(ops, lane, fallback);
+        emit_new_guards(ops, lane, false, fallback);
     }
     let body_has_direct_global = plan.body.iter().any(|ins| {
         matches!(
@@ -988,8 +982,7 @@ pub(crate) fn emit_inline_leaf_call(
         dynasm!(ops
             ; mov rax, QWORD span_helper as i64
             ; call rax
-            ; mov r10, QWORD SELF_CALL_DEOPT as i64
-            ; cmp rax, r10
+            ; .bytes crate::codegen::CMP_DEOPT
             ; je => fallback
             ; mov [rbx + dreg(dst)], rax
         );
@@ -1596,8 +1589,7 @@ pub(crate) fn emit_inline_leaf_call(
                         ; mov rdx, [rbx + dreg(rg(obj))]
                         ; mov r8, [rbx + dreg(rg(key))]
                         ; call => kstub
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(rg(d))], rax
                         ; => done
@@ -1609,8 +1601,7 @@ pub(crate) fn emit_inline_leaf_call(
                         ; mov r8, [rbx + dreg(rg(key))]
                         ; mov rax, QWORD gidx_helper as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(rg(d))], rax
                         ; => done
@@ -1649,8 +1640,7 @@ pub(crate) fn emit_inline_leaf_call(
                         ; mov ecx, kid as i32
                         ; mov r8d, -1
                         ; call => full_lbl
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => mega_miss
                         ; mov [rbx + dreg(rg(d))], rax
                         ; jmp => read
@@ -1664,8 +1654,7 @@ pub(crate) fn emit_inline_leaf_call(
                     ; mov r8, QWORD packed as i64               // (callee_fid<<32)|name
                     ; mov rax, QWORD plan.prop_get as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     // Nothing in the leaf body has committed yet (all writes live
                     // in the scratch window and upval/global stores commit after
                     // the body): fall back to the real call helper and stay in
@@ -1692,8 +1681,7 @@ pub(crate) fn emit_inline_leaf_call(
                     ; mov r8, [rbx + dreg(rg(ab))]
                     ; mov rax, QWORD cc_helper as i64
                     ; call rax
-                    ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                    ; cmp rax, r10
+                    ; .bytes crate::codegen::CMP_DEOPT
                     ; je => bail
                     ; mov [rbx + dreg(rg(d))], rax
                 );
@@ -1727,8 +1715,7 @@ pub(crate) fn emit_inline_leaf_call(
                         ; mov rdx, QWORD cell_bits as i64       // baked cell Value
                         ; mov rax, QWORD plan.cell_get as i64
                         ; call rax
-                        ; mov r10, QWORD SELF_CALL_DEOPT as i64
-                        ; cmp rax, r10
+                        ; .bytes crate::codegen::CMP_DEOPT
                         ; je => bail
                         ; mov [rbx + dreg(rg(d))], rax
                     );

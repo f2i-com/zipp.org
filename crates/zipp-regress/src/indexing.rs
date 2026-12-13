@@ -1,5 +1,5 @@
 use crate::bytesearch;
-#[cfg(feature = "utf16")]
+#[cfg(all(feature = "utf16", not(feature = "compact-utf16")))]
 use crate::cursor;
 use crate::cursor::Direction;
 use crate::matchers::{self, CharProperties};
@@ -74,6 +74,13 @@ where
     /// element semantics); `None` for all other inputs.
     #[inline(always)]
     fn ascii_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Raw units and whether to combine surrogate pairs during a scan.
+    #[cfg(feature = "compact-utf16")]
+    #[inline(always)]
+    fn utf16_units(&self) -> Option<(&[u16], bool)> {
         None
     }
 
@@ -1020,6 +1027,12 @@ impl<'a> InputIndexer for Utf16Input<'a> {
     type CharProps = matchers::Utf16CharProperties;
     const CODE_UNITS_ARE_BYTES: bool = false;
 
+    #[cfg(feature = "compact-utf16")]
+    #[inline(always)]
+    fn utf16_units(&self) -> Option<(&[u16], bool)> {
+        Some((self.input, self.combines_surrogates()))
+    }
+
     #[inline(always)]
     fn unicode(&self) -> bool {
         self.unicode
@@ -1244,6 +1257,7 @@ impl<'a> InputIndexer for Utf16Input<'a> {
         // (ES 22.2.2.9 reads characters; staging/sm/RegExp/
         // unicode-back-reference.js). Unit-wise comparison would call the
         // shared first unit equal.
+        #[cfg(not(feature = "compact-utf16"))]
         if self.unicode && self.combines_surrogates() {
             let ref_input = self.subinput(range);
             let mut ref_pos = if Dir::FORWARD {
@@ -1279,6 +1293,21 @@ impl<'a> InputIndexer for Utf16Input<'a> {
         let new_range = &self.input[self.pos_to_offset(start)..self.pos_to_offset(end)];
         let old_range = &self.input[self.pos_to_offset(range.start)..self.pos_to_offset(range.end)];
 
+        // Equal units decode identically within the two spans. Only the
+        // subject cursor can read past the far edge to complete a pair.
+        // A capture ending in a lone lead (or starting with a lone trail
+        // for reverse traversal) cannot consume half of that pair.
+        #[cfg(feature = "compact-utf16")]
+        if self.unicode && self.combines_surrogates() && len != 0 {
+            let edge = if Dir::FORWARD { end } else { start };
+            let i = self.pos_to_offset(edge);
+            if i != 0 && i < self.input.len()
+                && Self::is_high_surrogate(self.input[i - 1])
+                && Self::is_low_surrogate(self.input[i])
+            {
+                return false;
+            }
+        }
         new_range == old_range
     }
 
@@ -1487,7 +1516,7 @@ mod compact_utf16_tests {
     #[cfg(not(feature = "std"))]
     use alloc::vec::Vec;
     use super::{InputIndexer, Utf16Input};
-    use crate::cursor::Forward;
+    use crate::cursor::{self, Backward, Direction, Forward};
 
     fn check_steps(input: Utf16Input<'_>, expected: &[u32]) {
         let mut pos = input.left_end();
@@ -1563,6 +1592,46 @@ mod compact_utf16_tests {
                 input.subrange_eq(Forward, &mut pos, start..start + 1),
                 !fold_unicode
             );
+        }
+    }
+
+    #[test]
+    fn backreferences_match_decoded_spans_in_both_directions() {
+        fn compare<D: Direction>(input: Utf16Input<'_>, dir: D) {
+            let origin = input.left_end();
+            for lo in 0..=4 {
+                for hi in lo..=4 {
+                    let capture = origin + lo..origin + hi;
+                    let part = input.subinput(capture.clone());
+                    for offset in 0..=4 {
+                        let mut expected = origin + offset;
+                        let mut actual = expected;
+                        let mut source = if D::FORWARD { part.left_end() } else { part.right_end() };
+                        let mut matched = true;
+                        while let Some(cp) = cursor::next(&part, dir, &mut source) {
+                            if cursor::next(&input, dir, &mut expected) != Some(cp) {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        assert_eq!(input.subrange_eq(dir, &mut actual, capture.clone()), matched);
+                        if matched {
+                            assert_eq!(actual, expected);
+                        }
+                    }
+                }
+            }
+        }
+        for mut code in 0..256 {
+            let text: [u16; 4] = core::array::from_fn(|_| {
+                let unit = [0x61, 0xd800, 0xdc00, 0xdbff][code % 4];
+                code /= 4;
+                unit
+            });
+            for input in [Utf16Input::new(&text, true), Utf16Input::from_code_units(&text, true)] {
+                compare(input, Forward);
+                compare(input, Backward);
+            }
         }
     }
 }

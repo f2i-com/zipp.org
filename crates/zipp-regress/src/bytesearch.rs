@@ -2,6 +2,36 @@ use crate::insn::MAX_CHAR_SET_LENGTH;
 use core::fmt;
 extern crate memchr;
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "simd128"))))]
+pub(crate) use memchr::memchr3 as find_three;
+#[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+pub(crate) use find_three_word as find_three;
+
+// The portable memchr3 works in pointer-sized words. Scalar wasm32 has
+// native unaligned i64 loads and can check eight lanes in one word.
+#[cfg(any(test, all(target_arch = "wasm32", not(target_feature = "simd128"))))]
+#[inline(never)]
+pub(crate) fn find_three_word(a: u8, b: u8, c: u8, bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let repeat = |v: u8| u64::from(v) * ONES;
+    let (x, y, z) = (repeat(a), repeat(b), repeat(c));
+    let zero = |v: u64| v.wrapping_sub(ONES) & !v;
+    let mut tail = bytes;
+    while let Some((word, rest)) = tail.split_first_chunk::<8>() {
+        let w = u64::from_le_bytes(*word);
+        let hits = (zero(w ^ x) | zero(w ^ y) | zero(w ^ z)) & 0x8080_8080_8080_8080;
+        if hits != 0 {
+            // Borrow may also flag a later byte. With little-endian words
+            // the first high bit always belongs to a genuine match.
+            return Some(bytes.len() - tail.len() + (hits.trailing_zeros() / 8) as usize);
+        }
+        tail = rest;
+    }
+    tail.iter()
+        .position(|&v| v == a || v == b || v == c)
+        .map(|i| bytes.len() - tail.len() + i)
+}
+
 /// Facilities for searching bytes.
 pub trait ByteSearcher {
     /// Search for ourselves in a slice of bytes.
@@ -27,7 +57,7 @@ impl ByteSearcher for [u8; 2] {
 impl ByteSearcher for [u8; 3] {
     #[inline(always)]
     fn find_in(&self, rhs: &[u8]) -> Option<usize> {
-        memchr::memchr3(self[0], self[1], self[2], rhs)
+        find_three(self[0], self[1], self[2], rhs)
     }
 }
 
@@ -91,7 +121,7 @@ impl SmallArraySet for [u8; 3] {
 
     #[inline(always)]
     fn find_in(self, rhs: &[u8]) -> Option<usize> {
-        memchr::memchr3(self[0], self[1], self[2], rhs)
+        find_three(self[0], self[1], self[2], rhs)
     }
 }
 impl SmallArraySet for [u8; 4] {
@@ -196,12 +226,70 @@ where
 pub struct AsciiBitmap(pub [u8; 16]);
 
 impl AsciiBitmap {
+    /// Length of the matching prefix, bounded by the caller's step budget.
+    /// A contiguous class can test eight ASCII bytes per scalar i64 load.
+    #[cfg(feature = "compact-utf16")]
+    #[inline(always)]
+    pub(crate) fn prefix_len(&self, bytes: &[u8]) -> usize {
+        let mut rest = bytes;
+        // The available input may be long even when this run is just
+        // a few bytes. Only decode the bitmap as a range for a run that
+        // could cover at least one complete word.
+        if bytes.len() >= 16 && self.contains(bytes[7]) {
+            let bits = u128::from_le_bytes(self.0);
+            let low = bits.trailing_zeros();
+            let high = 128 - bits.leading_zeros();
+            if low + bits.count_ones() == high {
+                const LANES: u64 = 0x0101_0101_0101_0101;
+                const SIGN: u64 = LANES * 128;
+                let lo = LANES * u64::from(low);
+                let hi = LANES * u64::from(high);
+                while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
+                    let word = u64::from_le_bytes(*chunk);
+                    // The high bits prevent borrowing between lanes. A lane
+                    // retains its high bit exactly when the byte is >= bound.
+                    let marked = word | SIGN;
+                    let misses = (word | !(marked - lo) | (marked - hi)) & SIGN;
+                    if misses != 0 {
+                        return bytes.len() - rest.len() + misses.trailing_zeros() as usize / 8;
+                    }
+                    rest = tail;
+                }
+            }
+        }
+        bytes.len() - rest.len() + rest.iter().position(|&b| !self.contains(b)).unwrap_or(rest.len())
+    }
+
     /// Set a byte val in this bitmap.
     #[inline(always)]
     pub fn set(&mut self, val: u8) {
         debug_assert!(val <= 127, "Value should be ASCII");
         self.0[(val >> 3) as usize] |= 1 << (val & 0x7);
     }
+}
+
+#[cfg(all(test, feature = "compact-utf16"))]
+#[test]
+fn ascii_prefix_matches_the_scalar_bitmap() {
+    for (low, high) in [(0, 0), (0, 127), (1, 126), (7, 8), (59, 67), (97, 122), (127, 127)] {
+        let mut set = AsciiBitmap([0; 16]);
+        for c in low..=high {
+            set.set(c);
+        }
+        for index in 0..35 {
+            for byte in 0..=255 {
+                let mut bytes = [low; 35];
+                bytes[index] = byte;
+                let expected = if set.contains(byte) { bytes.len() } else { index };
+                assert_eq!(set.prefix_len(&bytes), expected);
+            }
+        }
+    }
+    let mut disjoint = AsciiBitmap([0; 16]);
+    disjoint.set(b'a');
+    disjoint.set(b'c');
+    assert_eq!(disjoint.prefix_len(b"acacacacacacacacb"), 16);
+    assert_eq!(AsciiBitmap([0; 16]).prefix_len(&[1; 32]), 0);
 }
 
 impl fmt::Debug for AsciiBitmap {
@@ -518,6 +606,25 @@ impl fmt::Debug for ByteBitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_search_three_matches_first_byte() {
+        for [a, b, c] in [[0, 128, 255], [11, 11, 11], [1, 2, 3], [254, 2, 27]] {
+            let mut buf = [42; 96];
+            for offset in 0..8 {
+                for len in 0..=80 {
+                    let bytes = &mut buf[offset..offset + len];
+                    assert_eq!(find_three_word(a, b, c, bytes), None);
+                    for pos in (0..len).rev() {
+                        bytes[pos] = [a, b, c][pos % 3];
+                        assert_eq!(find_three_word(a, b, c, bytes), Some(pos));
+                        bytes[pos] ^= 1; // Propagate borrows into later lanes.
+                    }
+                    bytes.fill(42);
+                }
+            }
+        }
+    }
 
     fn make_bitmap(bytes: &[u8]) -> ByteBitmap {
         let mut bm = ByteBitmap::default();

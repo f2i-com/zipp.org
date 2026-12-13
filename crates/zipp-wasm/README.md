@@ -52,9 +52,11 @@ cd crates/zipp-wasm
 ./build-variants.sh lite              # separate ZIPP Lite package in dist/lite/
 ```
 
-The script applies exactly the post-processing above (section strip,
-`target_features` strip, memory/import check, Brotli) to each engine build, in
-its own target directory, and prints a raw / Brotli-11 size table. A host can
+The script builds each engine in its own target directory, applies the
+section stripping and memory/import checks above, and prints a raw / Brotli-11
+size table. For each engine it compares the default Brotli output from the
+size check with a second encoding using 128 KiB blocks. It verifies the smaller
+download against the selected Wasm bytes before writing `.wasm.br`. A host can
 tell the variants apart at runtime: `zippProfile().languages` is
 `["javascript"]`, `["javascript","typescript"]` or `["javascript","python"]`,
 `pythonPackages().torchBuiltIn` says whether torch is built in, and
@@ -287,14 +289,67 @@ diagnostic for a browser's GPU support.
 `build-variants.sh` and release packaging use `optimize-wasm.sh`, with
 [Binaryen 125](https://github.com/WebAssembly/binaryen/releases/tag/version_125)
 (`npm install --global binaryen@125.0.0`). After stripping metadata the
-script runs constant propagation and redundant-set elimination, then
-`wasm-opt -O1 -O1`: a second run of the same
-pipeline is smaller on both measures for every variant, while a third,
-`--converge`, and the passes that only shrink the raw module each cost Brotli
-bytes. It then lays the functions out by signature and body
-(`tests/node/order-functions.cjs`), which moves code without changing it and
-leaves each module 9 to 12 KB smaller after Brotli. Full builds keep the
-candidate only when it is
+script removes unused arguments with `--dae`, then runs three rounds of
+constant propagation, redundant-set elimination, cleanup and `-O1`.
+Both variants fold common code before the second and third `-O1` passes.
+Full builds use `--merge-similar-functions` and remove unused arguments
+again. Lite runs `--gufa-optimizing`. Both then run a fourth folding round.
+Lite then removes dead arguments and duplicate functions. Both inline tiny
+functions at Binaryen size 1. For functions with a single caller, full builds
+raise the limit to 34. Both run a fifth folding round and recompute the function
+order before assigning indices by content. The full build uses `opt-level = "s"` for
+the embedding layer and retains the throughput settings for the VM and
+regex library.
+
+Binaryen's `--reorder-functions` gives frequently referenced functions
+short indices to shrink calls. Within each encoded index width,
+`tests/node/order-functions.cjs` groups similar bodies to improve Brotli
+compression. Full builds sort wider indices by signature, then place functions
+with shared, uncommon byte sequences together to improve gzip compression.
+Full builds group bodies of at least 12 bytes and ignore sequences shared
+by more than 24 functions. Lite uses a limit of 32 functions.
+Lite places bodies smaller than 1 KiB first within each index width.
+Within each size class it sorts by signature and then by size in 4 KiB
+increments. It groups shared sequences only among the larger bodies and
+removes redundant branches after the final fold. Both variants finish at
+shrink level 2 and optimization level 2 with block merging, local cleanup,
+dead code removal, code folding, local merging and reordering, and stack
+IR optimization. After Binaryen finishes, the packager shortens comparisons
+of masked 64-bit values. When a mask clears only the low bits and the
+comparison target has zeros in those positions, an unsigned right shift
+can discard the same bits on both sides of an equality or inequality test.
+Lite applies this rewrite to function bodies of at least 128 bytes.
+It also shortens comparisons with the minimum signed 32-bit integer.
+That value alone has exactly 31 trailing zero bits, so comparing
+`i32.ctz` with 31 preserves equality and inequality even for zero.
+Both builds can shorten unsigned 32-bit and 64-bit comparisons against
+powers of two. For a 32-bit value, for example, `x < 2^24` is equivalent
+to `(x >>> 24) == 0`, including when `x` is zero. The rewrite applies
+only when the new sequence is shorter.
+The packager then replaces repeated numeric literals with reads of private
+immutable globals. It ranks literals by the number of bytes saved. When
+one-byte indices fill up, Full can add up to 640 more globals and Lite up
+to 192 more `i32` globals. Each must save space after accounting for the
+definition and the wider index. For an unpooled 10-byte `i64` immediate, rotating its
+bits left by 16 can produce a signed integer that fits in three bytes or
+fewer. In that case the packager emits the shorter constant followed by
+`i64.const 16` and `i64.rotr` to restore all 64 bits. A shorter immediate
+with enough trailing zeros can use a one-byte signed multiplier and a
+left shift. A mask of consecutive low bits can use an unsigned right shift
+of `-1`. Both shift sequences take five bytes. These integer literal
+rewrites apply in both builds regardless of function size.
+
+The packager also looks for private helpers whose callers almost always
+end in `unreachable`. If the last argument is an `i32`, callers can pass
+a short offset from a common value. The helper restores the original
+argument before its first instruction. Both builds encode constant arguments
+at packaging time and count the cost of encoding computed arguments at
+runtime. A reversible rotation preserves every bit of unaligned values
+when the constants share trailing zeros. Exported functions and
+functions reachable through tables or references keep their original
+calling convention.
+
+Full builds keep the candidate only when it is
 smaller raw and no larger after Brotli quality 11. Lite passes
 `--prefer-raw-size`: a saving of at least 64 KiB raw may increase Brotli size
 by at most 0.1%, capped at 1 KiB. Both input and output must validate and

@@ -13,7 +13,9 @@ pub(crate) fn can_kernel_body(proto: &FuncProto) -> bool {
     // An async or generator callback returns a Promise / generator object, never
     // its body's value: `filter(async x => x < 2)` keeps every element. The op
     // whitelist below cannot see that — `async x => x + 1` is two admitted ops.
-    if proto.is_async || proto.is_generator {
+    // Fused loops fill ordinary parameters only. Rest needs a new array
+    // for every invocation, even when the body just returns that register.
+    if proto.is_async || proto.is_generator || proto.rest_reg.is_some() {
         return false;
     }
     // The kernel writes `this = undefined` into window[0] once. That is the

@@ -6,6 +6,12 @@
 use super::*;
 
 env_off_switch! {
+    /// Disable the dense Array.prototype.push spread shortcut.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn push_spread_enabled() = "ZIPP_NO_PUSH_SPREAD"
+}
+
+env_off_switch! {
     /// `ZIPP_NO_JIT_CTOR_CALL=1`: a compiled call of a built-in constructor
     /// as a function deopts, as before `jit_native_like_callee`.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -2112,27 +2118,11 @@ impl<'p> Vm<'p> {
                     };
                 }
             }
-            let mut virtual_len: Option<u32> = None;
-            let arr = if argc == 1 && self.get(base, arg_base).is_number() {
-                // `Array(n)` → n HOLES (absent elements), not n undefineds.
-                let n = self.get(base, arg_base).as_f64();
-                if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-                    return Err(Thrown::from_static("RangeError: Invalid array length"));
-                }
-                if n as usize > crate::vm::MAX_DENSE_ARRAY_LEN {
-                    virtual_len = Some(n as u32);
-                    Vec::new()
-                } else {
-                    vec![Value::HOLE; n as usize]
-                }
-            } else {
-                (0..argc).map(|i| self.get(base, arg_base + i)).collect()
-            };
-            let v = Value::heap(self.heap.alloc(HeapObj::Array(arr)));
-            if let Some(n) = virtual_len {
-                self.array_js_len.insert(v.heap_index(), n);
+            if argc == 1 && self.get(base, arg_base).is_number() {
+                return self.alloc_array_by_length(self.get(base, arg_base).as_f64());
             }
-            Ok(v)
+            let items = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+            Ok(Value::heap(self.heap.alloc(HeapObj::Array(items))))
         })();
         self.jit.hot.call_depth -= 1;
         match r {
@@ -2635,6 +2625,45 @@ impl<'p> Vm<'p> {
         }
     }
 
+    /// The argument list has already been evaluated and iterated. Use the
+    /// actual captured native, never a second lookup of the "push" property.
+    /// No user code can run between checking the arrays and extending dst.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn jit_push_spread(&mut self, callee: Value, recv: Value, args: u32) -> Option<Value> {
+        if !callee.is_heap()
+            || !recv.is_heap()
+            || !matches!(self.heap.get(callee.heap_index()), HeapObj::Native(crate::vm::native::ARR_PUSH))
+            || !self.realm_global_objs.is_empty()
+            || !self.realm_fns.is_empty()
+            || self.array_proto_has_index
+        {
+            return None;
+        }
+        let dst = recv.heap_index();
+        // Only a dense, extensible destination with the standard prototype.
+        // This excludes indexed setters, descriptors, mapped arguments,
+        // non-writable length, virtual length, and constrained arrays.
+        if self.proto_of.has(dst)
+            || self.arr_props.contains_key(&dst)
+            || self.array_js_len.has(dst)
+            || self.array_length_nonwritable.contains(&dst)
+            || self.arguments_objs.contains_key(&dst)
+        {
+            return None;
+        }
+        let len = match (self.heap.get(dst), self.heap.get(args)) {
+            (HeapObj::Array(d), HeapObj::Array(s)) => i32::try_from(d.len() + s.len()).ok()?,
+            _ => return None,
+        };
+        // The helper declines aliases and holes before any mutation, applies
+        // the nursery barrier and invalidates raw array snapshots on growth.
+        if !self.heap.array_extend_from_array(dst, args) {
+            return None;
+        }
+        self.heap.repair_arr_mirror(dst);
+        Some(Value::int(len))
+    }
+
     /// The implementation behind [`jit_cold_op_ic`]:
     /// - `op = 0`: `ObjectRest`
     /// - `op = 1`: `MathSpread`
@@ -2803,6 +2832,13 @@ impl<'p> Vm<'p> {
                     {
                         self.jit.hot.call_depth -= 1;
                         return SELF_CALL_DEOPT;
+                    }
+                    #[cfg(not(feature = "safe-sandbox"))]
+                    if push_spread_enabled() {
+                        if let Some(len) = self.jit_push_spread(callee_v, this_v, args_v.heap_index()) {
+                            self.jit.hot.call_depth -= 1;
+                            return len.bits();
+                        }
                     }
                     let mut buf = [Value::UNDEFINED; 8];
                     let small = match self.heap.get(args_v.heap_index()) {
@@ -2990,11 +3026,7 @@ impl<'p> Vm<'p> {
             16 => match self.func(func_id as usize).code.get(ip).copied() {
                 Some(Instr::ArrayRest { src, start, .. }) => {
                     let sv = self.get(base, src);
-                    self.destructure_rest(sv).map(|mut elems| {
-                        let start = (start as usize).min(elems.len());
-                        let rest = elems.split_off(start);
-                        Value::heap(self.heap.alloc(HeapObj::Array(rest)))
-                    })
+                    self.destructure_rest(sv, start as usize)
                 }
                 _ => {
                     self.jit.hot.call_depth -= 1;
@@ -3106,9 +3138,8 @@ impl<'p> Vm<'p> {
     /// [`jit_array_append_ic`] (1) and [`jit_call_spread_ic`] (2). Every
     /// decline precedes the first effect.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    pub(crate) fn jit_region_spread_op_impl(
+    pub(crate) fn jit_region_spread_op_impl<const OP: u8>(
         &mut self,
-        op: u8,
         caller_base_ptr: *const u64,
         packed_args: u64,
     ) -> u64 {
@@ -3125,7 +3156,7 @@ impl<'p> Vm<'p> {
         // The array under construction (`ArrayAppend`) and the spread
         // arguments (`CallSpread`) are compiler-made Arrays; anything else is
         // malformed bytecode, which declines.
-        let array_reg = match op {
+        let array_reg = match OP {
             1 => Some(a),
             2 => Some(b),
             _ => None,
@@ -3141,7 +3172,7 @@ impl<'p> Vm<'p> {
         // then cannot starve the collector.
         self.maybe_gc();
         self.jit.hot.call_depth += 1;
-        let r = match op {
+        let r = match OP {
             0 => {
                 let s = self.get(base, a);
                 // A LIVE-mapped arguments source: refresh its dense slots
@@ -3481,20 +3512,18 @@ impl<'p> Vm<'p> {
             } else if argc == 1 {
                 let a0 = self.get(base, arg_base);
                 if a0.is_number() {
-                    let n = a0.as_f64();
-                    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-                        self.osr_deopt_exempt = true;
-                        return Some(self.jit_thrown_to_sentinel(Thrown::from_static(
-                            "RangeError: Invalid array length",
-                        )));
+                    let (items, sparse) = match self.array_ctor_holes(a0.as_f64(), false) {
+                        Ok(parts) => parts,
+                        Err(err) => {
+                            self.osr_deopt_exempt = true;
+                            return Some(self.jit_thrown_to_sentinel(err));
+                        }
+                    };
+                    let idx = self.heap.alloc_array_settled(items);
+                    if let Some(len) = sparse {
+                        self.array_js_len.insert(idx, len);
                     }
-                    if n as usize > crate::vm::MAX_DENSE_ARRAY_LEN {
-                        let idx = self.heap.alloc_array_settled(Vec::new());
-                        self.array_js_len.insert(idx, n as u32);
-                        idx
-                    } else {
-                        self.heap.alloc_array_settled(vec![Value::HOLE; n as usize])
-                    }
+                    idx
                 } else {
                     #[cfg(not(feature = "safe-sandbox"))]
                     {
@@ -3921,23 +3950,36 @@ impl<'p> Vm<'p> {
                                 Err(t) => return self.jit_thrown_to_sentinel(t),
                             }
                         }
-                        HeapObj::Func(_)
+                        target @ (HeapObj::Func(_)
                         | HeapObj::Closure { .. }
                         | HeapObj::Native(_)
-                        | HeapObj::Bound { .. } => {
-                            if key == "call" {
+                        | HeapObj::Bound { .. }) => {
+                            // The JS inliner accepts only Func/Closure and the
+                            // native lanes only Native. Avoid probing both or
+                            // refreshing Function.prototype twice on a miss.
+                            let native = matches!(target, HeapObj::Native(_));
+                            let plain = matches!(target, HeapObj::Func(_) | HeapObj::Closure { .. });
+                            if key == "bind" {
+                                // The bind helper refreshes its own witness.
+                                if let Some(b) =
+                                    self.interp_fn_bind_fast(recv, base, arg_base, argc)
+                                {
+                                    return b.bits();
+                                }
+                            } else if plain && matches!(key, "call" | "apply") {
                                 if let Some(bits) = self.try_fn_call_apply_inline(
                                     caller_base_ptr,
                                     func_id,
                                     ip,
                                     recv,
-                                    false,
+                                    key == "apply",
                                     base,
                                     arg_base,
                                     argc,
                                 ) {
                                     return bits;
                                 }
+                            } else if native && key == "call" {
                                 self.refresh_ci_pristine();
                                 if let Some(id) = self.fn_call_native_target(recv) {
                                     let (this_v, args_at, n) = if argc == 0 {
@@ -3956,26 +3998,7 @@ impl<'p> Vm<'p> {
                                         Err(t) => self.jit_thrown_to_sentinel(t),
                                     };
                                 }
-                            } else if key == "bind" {
-                                self.refresh_ci_pristine();
-                                if let Some(b) =
-                                    self.interp_fn_bind_fast(recv, base, arg_base, argc)
-                                {
-                                    return b.bits();
-                                }
-                            } else if key == "apply" {
-                                if let Some(bits) = self.try_fn_call_apply_inline(
-                                    caller_base_ptr,
-                                    func_id,
-                                    ip,
-                                    recv,
-                                    true,
-                                    base,
-                                    arg_base,
-                                    argc,
-                                ) {
-                                    return bits;
-                                }
+                            } else if native && key == "apply" {
                                 self.refresh_ci_pristine();
                                 if let Some(id) = self.fn_apply_native_target(recv) {
                                     let this_v = if argc == 0 {
@@ -4153,199 +4176,150 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            // CallWithThis already carries the exact callable Value. It does
-            // not need (and the interpreter path does not populate) a separate
-            // per-site Call IC: validate the live Func/Closure discriminant
-            // directly on every execution. Plain Call retains its existing IC.
-            let resolved = if has_explicit_this {
-                self.ic_plain_fn(cv)
+            // CallWithThis carries the exact callable. Only a plain Call
+            // consults the per-site cache. Resolve the live discriminant
+            // once for an explicit receiver or a polymorphic cache miss.
+            let mut resolved = if has_explicit_this {
+                None
             } else {
                 self.ic_call(func_id, ip, cv)
                     .map(|call| (call.fid, call.closure))
             };
+            let direct = resolved.is_none()
+                && (has_explicit_this || jit_poly_call_fallback_enabled());
+            if direct {
+                resolved = self.ic_plain_fn(cv);
+            }
             match resolved {
                 Some((fid, closure)) => (fid, closure, explicit_this, cv),
                 None => {
-                    // A site rotating through more than IC_WAYS plain
-                    // functions eventually disables its tiny identity cache.
-                    // Deopting the enclosing loop at that point made the same
-                    // call miss repeat until the whole region was evicted. A
-                    // direct discriminant read is the interpreter's ordinary
-                    // post-IC resolution for a live Func/Closure and is fully
-                    // dynamic: swapping in a native/proxy/bound/non-callable
-                    // value still takes the unchanged fallback below.
-                    if has_explicit_this || jit_poly_call_fallback_enabled() {
-                        if let Some((fid, closure)) = self.ic_plain_fn(cv) {
-                            (fid, closure, explicit_this, cv)
-                        } else {
-                            if jit_call_log() {
-                                eprintln!("[call] CALL MISS fn{func_id}@{ip}");
-                            }
-                            // A plain NATIVE callee (parseInt, …): invoke via
-                            // call_value with this=undefined, exactly like the
-                            // interpreter's Call op. Everything else deopts.
-                            if self.jit_native_like_callee(cv) {
-                                if let Some(bits) =
-                                    self.jit_builtin_ctor_call(cv, base, arg_base, argc)
-                                {
-                                    return bits;
+                    if jit_call_log() {
+                        eprintln!("[call] CALL MISS fn{func_id}@{ip}");
+                    }
+                    if !self.jit_native_like_callee(cv) {
+                        return SELF_CALL_DEOPT;
+                    }
+                    // Bound iterator steps were already tried before the IC.
+                    if direct {
+                        if let Some(bits) =
+                            self.jit_builtin_ctor_call(cv, base, arg_base, argc)
+                        {
+                            return bits;
+                        }
+                        // A captured boot intrinsic takes the fused
+                        // `CallMethod` builtin lanes, as it does in the
+                        // interpreter's `CallWithThis` arm (B289): the
+                        // lane proves the captured Value identical to
+                        // the live prototype intrinsic and otherwise
+                        // declines before any effect.
+                        if has_explicit_this {
+                            if let Instr::CallWithThis { name, .. } =
+                                self.func(func_id as usize).code[ip]
+                            {
+                                if name != crate::bytecode::NO_NAME {
+                                    match self.captured_intrinsic_lane(
+                                        func_id,
+                                        base,
+                                        explicit_this,
+                                        cv,
+                                        name,
+                                        arg_base,
+                                        argc,
+                                    ) {
+                                        Ok(Some(v)) => return v.bits(),
+                                        Ok(None) => {}
+                                        Err(t) => return self.jit_thrown_to_sentinel(t),
+                                    }
                                 }
-                                // Loose for-of `_step = _iterator()` on a bound
-                                // array-iterator `next`: reuse the step register's
-                                // `{ value, done }` object in place just like the
-                                // interpreter (`Vm::bound_step_call`) instead of
-                                // allocating millions of short-lived result objects.
-                                if !has_explicit_this && argc == 0 {
-                                    if let Instr::Call { dst, .. } =
-                                        self.func(func_id as usize).code[ip]
-                                    {
-                                        if let Some(res) =
-                                            self.bound_step_call(func_id, ip, base, dst, cv)
+                            }
+                        }
+                        // Fast direct dispatch for main-realm `HeapObj::Native(id)`:
+                        // skips `call_value` -> `#[cold] call_value_exotic`. Also
+                        // collapses captured `Function.prototype.call` (`own.call(o, k)`
+                        // in `mdast-util-to-markdown`, `slice.call(...)`, etc.) straight
+                        // into its target native/function without a double `call_native`
+                        // + `with_native_recursion_guard` round-trip.
+                        if cv.is_heap()
+                            && self.realm_global_objs.nonempty_raw == 0
+                            && self.realm_fns.is_empty()
+                        {
+                            if let HeapObj::Native(id) = *self.heap.get(cv.heap_index()) {
+                                if id == crate::vm::native::FN_CALL
+                                    && has_explicit_this
+                                    && explicit_this.is_heap()
+                                {
+                                    let (this_v, args_at, n) = if argc == 0 {
+                                        (Value::UNDEFINED, arg_base, 0)
+                                    } else {
+                                        (self.get(base, arg_base), arg_base + 1, argc - 1)
+                                    };
+                                    match *self.heap.get(explicit_this.heap_index()) {
+                                        HeapObj::Native(target_id)
+                                            if target_id != crate::vm::native::FN_CALL
+                                                && target_id != crate::vm::native::FN_APPLY =>
                                         {
-                                            return match res {
+                                            let called =
+                                                self.with_argv(base, args_at, n, |vm, argv| {
+                                                    vm.call_native(target_id, this_v, argv)
+                                                });
+                                            return match called {
                                                 Ok(v) => v.bits(),
                                                 Err(t) => self.jit_thrown_to_sentinel(t),
                                             };
                                         }
-                                    }
-                                }
-                                // A captured boot intrinsic takes the fused
-                                // `CallMethod` builtin lanes, as it does in the
-                                // interpreter's `CallWithThis` arm (B289): the
-                                // lane proves the captured Value identical to
-                                // the live prototype intrinsic and otherwise
-                                // declines before any effect.
-                                if has_explicit_this {
-                                    if let Instr::CallWithThis { name, .. } =
-                                        self.func(func_id as usize).code[ip]
-                                    {
-                                        if name != crate::bytecode::NO_NAME {
-                                            match self.captured_intrinsic_lane(
-                                                func_id,
-                                                base,
-                                                explicit_this,
-                                                cv,
-                                                name,
-                                                arg_base,
-                                                argc,
-                                            ) {
-                                                Ok(Some(v)) => return v.bits(),
-                                                Ok(None) => {}
-                                                Err(t) => return self.jit_thrown_to_sentinel(t),
-                                            }
-                                        }
-                                    }
-                                }
-                                // Fast direct dispatch for main-realm `HeapObj::Native(id)`:
-                                // skips `call_value` -> `#[cold] call_value_exotic`. Also
-                                // collapses captured `Function.prototype.call` (`own.call(o, k)`
-                                // in `mdast-util-to-markdown`, `slice.call(...)`, etc.) straight
-                                // into its target native/function without a double `call_native`
-                                // + `with_native_recursion_guard` round-trip.
-                                if cv.is_heap()
-                                    && self.realm_global_objs.nonempty_raw == 0
-                                    && self.realm_fns.is_empty()
-                                {
-                                    if let HeapObj::Native(id) = *self.heap.get(cv.heap_index()) {
-                                        if id == crate::vm::native::FN_CALL
-                                            && has_explicit_this
-                                            && explicit_this.is_heap()
-                                        {
-                                            let (this_v, args_at, n) = if argc == 0 {
-                                                (Value::UNDEFINED, arg_base, 0)
-                                            } else {
-                                                (self.get(base, arg_base), arg_base + 1, argc - 1)
+                                        HeapObj::Func(target_fid) => {
+                                            let called =
+                                                self.with_argv(base, args_at, n, |vm, argv| {
+                                                    vm.call_value_plain(
+                                                        explicit_this,
+                                                        this_v,
+                                                        argv,
+                                                        target_fid,
+                                                        NO_CLOSURE,
+                                                    )
+                                                });
+                                            return match called {
+                                                Ok(v) => v.bits(),
+                                                Err(t) => self.jit_thrown_to_sentinel(t),
                                             };
-                                            match *self.heap.get(explicit_this.heap_index()) {
-                                                HeapObj::Native(target_id)
-                                                    if target_id != crate::vm::native::FN_CALL
-                                                        && target_id != crate::vm::native::FN_APPLY =>
-                                                {
-                                                    let called =
-                                                        self.with_argv(base, args_at, n, |vm, argv| {
-                                                            vm.call_native(target_id, this_v, argv)
-                                                        });
-                                                    return match called {
-                                                        Ok(v) => v.bits(),
-                                                        Err(t) => self.jit_thrown_to_sentinel(t),
-                                                    };
-                                                }
-                                                HeapObj::Func(target_fid) => {
-                                                    let called =
-                                                        self.with_argv(base, args_at, n, |vm, argv| {
-                                                            vm.call_value_plain(
-                                                                explicit_this,
-                                                                this_v,
-                                                                argv,
-                                                                target_fid,
-                                                                NO_CLOSURE,
-                                                            )
-                                                        });
-                                                    return match called {
-                                                        Ok(v) => v.bits(),
-                                                        Err(t) => self.jit_thrown_to_sentinel(t),
-                                                    };
-                                                }
-                                                HeapObj::Closure { func: target_fid, .. } => {
-                                                    let clo = explicit_this.heap_index();
-                                                    let called =
-                                                        self.with_argv(base, args_at, n, |vm, argv| {
-                                                            vm.call_value_plain(
-                                                                explicit_this,
-                                                                this_v,
-                                                                argv,
-                                                                target_fid,
-                                                                clo,
-                                                            )
-                                                        });
-                                                    return match called {
-                                                        Ok(v) => v.bits(),
-                                                        Err(t) => self.jit_thrown_to_sentinel(t),
-                                                    };
-                                                }
-                                                _ => {}
-                                            }
                                         }
-                                        let called = self.with_argv(base, arg_base, argc, |vm, argv| {
-                                            vm.call_native(id, explicit_this, argv)
-                                        });
-                                        return match called {
-                                            Ok(v) => v.bits(),
-                                            Err(t) => self.jit_thrown_to_sentinel(t),
-                                        };
+                                        HeapObj::Closure { func: target_fid, .. } => {
+                                            let clo = explicit_this.heap_index();
+                                            let called =
+                                                self.with_argv(base, args_at, n, |vm, argv| {
+                                                    vm.call_value_plain(
+                                                        explicit_this,
+                                                        this_v,
+                                                        argv,
+                                                        target_fid,
+                                                        clo,
+                                                    )
+                                                });
+                                            return match called {
+                                                Ok(v) => v.bits(),
+                                                Err(t) => self.jit_thrown_to_sentinel(t),
+                                            };
+                                        }
+                                        _ => {}
                                     }
                                 }
-                                // `with_argv`: a stack buffer for the common arity (a split
-                                // `arr.push(x)` / `s.charCodeAt(i)` lands here once per call
-                                // — a heap Vec per call was the interpreter-parity tax).
                                 let called = self.with_argv(base, arg_base, argc, |vm, argv| {
-                                    vm.call_value(cv, explicit_this, argv)
+                                    vm.call_native(id, explicit_this, argv)
                                 });
                                 return match called {
                                     Ok(v) => v.bits(),
                                     Err(t) => self.jit_thrown_to_sentinel(t),
                                 };
                             }
-                            return SELF_CALL_DEOPT;
                         }
-                    } else {
-                        if jit_call_log() {
-                            eprintln!("[call] CALL MISS fn{func_id}@{ip}");
-                        }
-                        // A plain NATIVE callee (parseInt, …): invoke via
-                        // call_value with this=undefined, exactly like the
-                        // interpreter's Call op. Everything else deopts.
-                        if self.jit_native_like_callee(cv) {
-                            let called = self.with_argv(base, arg_base, argc, |vm, argv| {
-                                vm.call_value(cv, explicit_this, argv)
-                            });
-                            return match called {
-                                Ok(v) => v.bits(),
-                                Err(t) => self.jit_thrown_to_sentinel(t),
-                            };
-                        }
-                        return SELF_CALL_DEOPT;
                     }
+                    let called = self.with_argv(base, arg_base, argc, |vm, argv| {
+                        vm.call_value(cv, explicit_this, argv)
+                    });
+                    return match called {
+                        Ok(v) => v.bits(),
+                        Err(t) => self.jit_thrown_to_sentinel(t),
+                    };
                 }
             }
         };

@@ -10,12 +10,11 @@ time of day, because a zone's changes fall on a few times of day (02:00 local,
   day (floor(t / 86400)) and an index into TRANS_TOD. They are also what a
   search bisects before it reads one block.
 - TRANS_TOD: every distinct UTC time of day (seconds), most frequent first.
-- TRANS_BYTES: each later transition of a block, in order, as the days since
-  the transition before it (one byte below 255; 255 and then a zigzag varint
-  for the rest, which includes the step back where a block crosses from one
-  zone into the next) and then its time of day: 0 when it is the time of the
-  transition two before it in the same block (summer and winter alternate),
-  else 1 + its TRANS_TOD index as a varint.
+- TRANS_BYTES: when summer and winter alternate, the time of day is the
+  same as two transitions back. Store just the day step (0..254) then.
+  Otherwise 255 introduces a signed zigzag varint day step and an unsigned
+  varint TRANS_TOD index. This covers longer gaps and steps back across
+  zone boundaries. Each block starts with both times set to the first.
 - TRANS_BLOCK_LEN: the bytes of each block's later transitions in TRANS_BYTES,
   whose running sums (tzdb.rs takes them once) are where each block starts.
 - TRANS_OFFSET: one byte per transition, its offset's index in TRANS_PALETTE
@@ -51,16 +50,13 @@ def encode_transitions(times, offsets):
             block_pos.append(len(data))
             continue
         days = time // DAY - times[i - 1] // DAY
-        if 0 <= days < 255:
+        tod = time % DAY
+        if 0 <= days < 255 and tod == times[i - min(k, 2)] % DAY:
             data.append(days)
         else:
             data.append(255)
             _varint(data, days * 2 if days >= 0 else -days * 2 - 1)
-        tod = time % DAY
-        if k >= 2 and tod == times[i - 2] % DAY:
-            data.append(0)
-        else:
-            _varint(data, tindex[tod] + 1)
+            _varint(data, tindex[tod])
     assert len(data) <= 65535, "widen the block positions in tzdb.rs before updating tzdb"
     block_len = [end - start for start, end in zip(block_pos, block_pos[1:] + [len(data)])]
     assert all(n < 256 for n in block_len), "widen TRANS_BLOCK_LEN before updating tzdb"
@@ -68,6 +64,17 @@ def encode_transitions(times, offsets):
     offset_index = [pindex[o] for o in offsets]
     assert decode_transitions(block_day, block_tod, block_len, tods, data, len(times)) == list(times)
     return block_day, block_tod, block_len, tods, palette, offset_index, data
+
+
+def _read_varint(data, pos):
+    n, shift = 0, 0
+    while True:
+        c = data[pos]
+        pos += 1
+        n |= (c & 127) << shift
+        if c < 128:
+            return n, pos
+        shift += 7
 
 
 def decode_transitions(block_day, block_tod, block_len, tods, data, count):
@@ -81,26 +88,14 @@ def decode_transitions(block_day, block_tod, block_len, tods, data, count):
         for _ in range(1, min(BLOCK, count - block * BLOCK)):
             b = data[pos]
             pos += 1
-            if b == 255:
-                n, shift = 0, 0
-                while True:
-                    c = data[pos]
-                    pos += 1
-                    n |= (c & 127) << shift
-                    shift += 7
-                    if c < 128:
-                        break
-                b = (n >> 1) ^ -(n & 1)
-            day += b
-            n, shift = 0, 0
-            while True:
-                c = data[pos]
-                pos += 1
-                n |= (c & 127) << shift
-                shift += 7
-                if c < 128:
-                    break
-            two_back, tod = tod, (two_back if n == 0 else tods[n - 1])
+            if b < 255:
+                day += b
+                tod, two_back = two_back, tod
+            else:
+                n, pos = _read_varint(data, pos)
+                day += (n >> 1) ^ -(n & 1)
+                index, pos = _read_varint(data, pos)
+                tod, two_back = tods[index], tod
             out.append(day * DAY + tod)
     return out
 

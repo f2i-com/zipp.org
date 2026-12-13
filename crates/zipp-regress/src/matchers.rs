@@ -58,6 +58,25 @@ pub struct ASCIICharProperties {}
 impl CharProperties for ASCIICharProperties {
     type Element = u8;
 
+    #[cfg(feature = "compact-utf16")]
+    #[inline(always)]
+    fn is_word_char(c: u8) -> bool {
+        ((c | 32).wrapping_sub(b'a') < 26) | c.is_ascii_digit() | (c == b'_')
+    }
+
+    #[cfg(feature = "compact-utf16")]
+    #[inline(always)]
+    fn bracket(bc: &BracketContents, c: u8) -> bool {
+        // A class can have many Unicode ranges but only one or two near
+        // ASCII. No later range can cover a byte below the third minimum.
+        let cp = u32::from(c);
+        let found = match bc.cps.intervals() {
+            [a, b, next, ..] if cp < next.first => a.contains(cp) | b.contains(cp),
+            _ => bc.cps.contains(cp),
+        };
+        found != bc.invert
+    }
+
     fn fold(c: Self::Element, unicode: bool) -> Self::Element {
         if unicode {
             c.to_ascii_lowercase()
@@ -111,4 +130,29 @@ pub fn backref_icase<Input: InputIndexer, Dir: Direction>(
         }
     }
     true
+}
+
+#[cfg(all(test, feature = "compact-utf16"))]
+#[test]
+fn ascii_properties_match_scalar_at_every_byte() {
+    use crate::codepointset::Interval;
+
+    let mut class = BracketContents::default();
+    for (lo, hi) in [(9, 13), (32, 32), (97, 122), (160, 160), (8192, 8202)] {
+        class.cps.add(Interval::new(lo, hi));
+    }
+    for c in 0..=u8::MAX {
+        let cp = u32::from(c);
+        assert_eq!(
+            ASCIICharProperties::is_word_char(c),
+            Utf16CharProperties::is_word_char(cp)
+        );
+        for invert in [false, true] {
+            class.invert = invert;
+            assert_eq!(
+                ASCIICharProperties::bracket(&class, c),
+                Utf16CharProperties::bracket(&class, cp)
+            );
+        }
+    }
 }

@@ -1304,6 +1304,21 @@ impl PlanHandle {
         self.tagged.as_ptr().addr() & Self::BORROWED != 0
     }
 
+    /// Copy the handle between two objects within one heap. Owned plans
+    /// retain a strong count. Borrowed plans retain the heap's lifetime.
+    ///
+    /// # Safety
+    /// A borrowed plan must outlive the copy as it does the original.
+    /// Use Clone when a map can leave its heap.
+    #[inline]
+    pub(crate) unsafe fn copy_in_heap(&self) -> Self {
+        if self.is_borrowed() {
+            Self { tagged: self.tagged }
+        } else {
+            self.clone()
+        }
+    }
+
     #[inline]
     fn data(&self) -> &StaticKeyPlanData {
         // SAFETY: an owned handle holds a strong count; a borrowed one is
@@ -1411,8 +1426,18 @@ mod plan_handle_tests {
         assert_eq!(borrowed.keys(), ["a", "b"]);
         assert!(borrowed.runtime_valid() && !borrowed.has_element_key());
 
+        // SAFETY: all handles stay within the lifetime of the local plan.
+        let local = unsafe { borrowed.copy_in_heap() };
+        assert!(local.is_borrowed() && local.is(&plan));
+        assert_eq!(count(&plan), base);
         let cloned = borrowed.clone();
         assert!(!cloned.is_borrowed() && cloned.is(&plan));
+        // SAFETY: as above. An owned handle must keep its own strong count.
+        let local_owned = unsafe { cloned.copy_in_heap() };
+        assert!(!local_owned.is_borrowed() && local_owned.is(&plan));
+        assert_eq!(count(&plan), base + 2);
+        drop(local_owned);
+        drop(local);
         assert_eq!(count(&plan), base + 1);
         drop(borrowed);
         assert_eq!(count(&plan), base + 1);

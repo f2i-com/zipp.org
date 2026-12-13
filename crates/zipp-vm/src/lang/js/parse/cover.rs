@@ -245,13 +245,7 @@ impl<'s> Parser<'s> {
             // TypeScript reads which names a reference reaches (import
             // elision), so the parameters are in scope here as in a block body.
             self.scopes.push(super::parser::ScopeKind::Function);
-            let mut names = Vec::new();
-            for item in &params.items {
-                super::stmt::collect_pattern_names(item, &mut names);
-            }
-            for n in names {
-                self.scopes.declare_param(&n);
-            }
+            self.declare_params(&params);
             let body = self.parse_assign_full();
             self.scopes.pop()?;
             ArrowBody::Expr(Box::new(body?))

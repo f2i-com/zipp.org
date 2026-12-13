@@ -67,9 +67,31 @@ console.log(out.join("\n"));
 
 #[test]
 fn matches_node() {
-    // Read once per process, before the first VM: this file's only test.
-
     let out = zipp_vm::run(PROGRAM).expect("compiles");
     assert_eq!(out.error, None, "{:?}", out.errput);
     assert_eq!(out.output.join("\n"), EXPECTED);
+}
+
+#[test]
+fn array_rest_keeps_an_independent_snapshot() {
+    let out = zipp_vm::run(r#"
+        function tail(xs) {
+            const [a, b, ...rest] = xs;
+            return rest;
+        }
+        const xs = [0, 1, 2, 3];
+        for (let i = 0; i < 8192; i++) {
+            const r = tail(xs);
+            if (r.length !== 2 || r[0] !== 2) throw i;
+            r[0] = i;
+        }
+        console.log(xs[2], tail([]).length, tail([0]).length, tail([0, 1]).length);
+        const ys = Array.from({length: 64}, (_, i) => i);
+        console.log(tail(ys).length, tail(new Uint8Array(xs)).join(), tail("abcd").join());
+        let reads = 0;
+        Object.defineProperty(xs, 2, { get() { reads++; return 8; } });
+        console.log(tail(xs).join(), reads);
+    "#).expect("compiles");
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, ["2 0 0 0", "62 2,3 c,d", "8,3 1"]);
 }

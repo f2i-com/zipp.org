@@ -453,3 +453,24 @@ fn all_modes_answer_identically() {
         );
     }
 }
+
+#[test]
+fn gprhome_parity_checked_sums_and_widening() {
+    assert_matches_node(
+        r#"
+        "use strict";
+        let sum = 2147470010, diff = -10, i = 0;
+        while (i < 100000) { sum = sum + i; diff = diff - i; i = i + 1; }
+        console.log(sum, diff, i);
+        let wide = 9007199254609921, step = 0;
+        while (step < 32000) { wide = wide + step; step = step + 1; }
+        console.log(wide, step);
+        function accumulate(n, sum) {
+            for (let j = 0; j < n; ++j) sum += j;
+            return sum;
+        }
+        for (const start of [0, 0.5, -2147483649, 9007199254740990])
+            console.log(accumulate(12000, start));
+        "#,
+    );
+}

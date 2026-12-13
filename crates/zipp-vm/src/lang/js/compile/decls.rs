@@ -1650,7 +1650,7 @@ impl<'a> FnCompiler<'a> {
                             "object-rest with a computed sibling key is not in the subset"
                         })?;
                         // Compared against the source's internal keys.
-                        self.string_name(&crate::vm::helpers_numeric::escape_guest_key(key));
+                        self.string_constants.push(crate::vm::helpers_numeric::escape_guest_key(key));
                     }
                     let save = self.next_reg;
                     let val = self.alloc_reg();

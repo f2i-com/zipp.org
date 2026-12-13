@@ -13,6 +13,38 @@ pub trait SingleCharMatcher<Input: InputIndexer, Dir: Direction> {
     /// \return whether we match the character at the given position, advancing
     /// the position if so. On a false return, the position is unspecified.
     fn matches(&self, input: &Input, dir: Dir, pos: &mut Input::Position) -> bool;
+
+    /// Stop before a mismatch, including a failed read at end of input.
+    /// The caller caps the run by its allowance and charges any final miss.
+    #[cfg(feature = "compact-utf16")]
+    #[inline(always)]
+    fn scan(
+        &self,
+        input: &Input,
+        dir: Dir,
+        pos: Input::Position,
+        limit: usize,
+    ) -> (Input::Position, usize) {
+        scan_matches(self, input, dir, pos, limit)
+    }
+}
+
+#[cfg(feature = "compact-utf16")]
+#[inline(always)]
+fn scan_matches<Input: InputIndexer, Dir: Direction>(
+    matcher: &(impl SingleCharMatcher<Input, Dir> + ?Sized),
+    input: &Input,
+    dir: Dir,
+    mut pos: Input::Position,
+    limit: usize,
+) -> (Input::Position, usize) {
+    for matched in 0..limit {
+        let saved = pos;
+        if !matcher.matches(input, dir, &mut pos) {
+            return (saved, matched);
+        }
+    }
+    (pos, limit)
 }
 
 /// Insn::Char
@@ -55,6 +87,31 @@ impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Char
             Some(c) => charset_contains(self.chars, c.as_u32()),
             None => false,
         }
+    }
+}
+
+// Folding a short class can leave more singletons than fit in a
+// CharSet instruction. Flatten them once for a run without increasing
+// the size of every Insn. Duplicate padding does not change membership.
+#[cfg(feature = "compact-utf16")]
+struct SmallSet([[u32; MAX_CHAR_SET_LENGTH]; 2]);
+
+#[cfg(feature = "compact-utf16")]
+impl SmallSet {
+    #[inline(always)]
+    fn contains(&self, cp: u32) -> bool {
+        // Values are sorted and padded with the last member. Only one
+        // half can contain the queried value.
+        let second = cp > self.0[0][MAX_CHAR_SET_LENGTH - 1];
+        charset_contains(&self.0[usize::from(second)], cp)
+    }
+}
+
+#[cfg(feature = "compact-utf16")]
+impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for SmallSet {
+    #[inline(always)]
+    fn matches(&self, input: &Input, dir: Dir, pos: &mut Input::Position) -> bool {
+        cursor::next(input, dir, pos).is_some_and(|c| self.contains(c.as_u32()))
     }
 }
 
@@ -174,7 +231,6 @@ pub struct Dyn<'a> {
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn dyn_matches_cp(re: &CompiledRegex, insn: &Insn, c: u32) -> bool {
     match insn {
-        &Insn::Char(target) => c == target,
         &Insn::Bracket(idx) => {
             let bc = &re.brackets[idx];
             if bc.cps.contains(c) {
@@ -191,11 +247,136 @@ fn dyn_matches_cp(re: &CompiledRegex, insn: &Insn, c: u32) -> bool {
     }
 }
 
+/// Return the units and iterations consumed by a forward dot repeat.
+/// In code-unit mode every match is one unit, even for a surrogate pair.
+#[cfg(feature = "compact-utf16")]
+fn dot_run(text: &[u16], combine: bool, all: bool, limit: usize) -> (usize, usize) {
+    let line = |c| matches!(c, 10 | 13 | 0x2028 | 0x2029);
+    if !combine {
+        let text = &text[..text.len().min(limit)];
+        let n = if all {
+            text.len()
+        } else {
+            text.iter().position(|&c| line(c)).unwrap_or(text.len())
+        };
+        return (n, n);
+    }
+    let (mut units, mut count) = (0, 0);
+    while count < limit && let Some(&c) = text.get(units) {
+        if c & 0xfc00 == 0xd800 && text.get(units + 1).is_some_and(|v| v & 0xfc00 == 0xdc00) {
+            // Both units form a single non-line-terminator.
+            units += 2;
+        } else {
+            if !all && line(c) {
+                break;
+            }
+            units += 1;
+        }
+        count += 1;
+    }
+    (units, count)
+}
+
 impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Dyn<'_> {
+    // Decode the common forward repeat bodies once per run. Keep the budget
+    // and backtracking machinery shared, as well as all reverse scans.
+    #[cfg(feature = "compact-utf16")]
+    #[inline(always)]
+    fn scan(
+        &self,
+        input: &Input,
+        dir: Dir,
+        pos: Input::Position,
+        limit: usize,
+    ) -> (Input::Position, usize) {
+        if Dir::FORWARD {
+            match self.insn {
+                &Insn::Char(cp) => {
+                    if let Some(c) = <Input::Element as ElementType>::try_from(cp) {
+                        return Char { c }.scan(input, dir, pos, limit);
+                    }
+                    return (pos, 0);
+                }
+                Insn::ByteSeq(seq) if seq.bytes().len() == 1 && Input::ASCII_ELEMENTS => {
+                    if let Some(subject) = input.ascii_bytes() {
+                        let rest = &subject[input.pos_to_offset(pos)..];
+                        let bytes = &rest[..limit.min(rest.len())];
+                        let n = bytes.iter().position(|&b| b != seq.bytes()[0]).unwrap_or(bytes.len());
+                        return (pos + n, n);
+                    }
+                }
+                Insn::AsciiBracket(bytes) => {
+                    if let Some(subject) = input.ascii_bytes() {
+                        let rest = &subject[input.pos_to_offset(pos)..];
+                        let matched = bytes.prefix_len(&rest[..limit.min(rest.len())]);
+                        return (pos + matched, matched);
+                    }
+                    return MatchByteSet { bytes }.scan(input, dir, pos, limit);
+                }
+                &Insn::Bracket(idx) => {
+                    let bc = &self.re.brackets[idx];
+                    let ranges = bc.cps.intervals();
+                    // A positive BMP class disjoint from the surrogates can
+                    // only consume one unit per hit in either iteration mode.
+                    // The first surrogate is necessarily a miss.
+                    let units = || input.utf16_units().map(|(text, _)| {
+                        let rest = &text[input.pos_to_offset(pos)..];
+                        &rest[..rest.len().min(limit)]
+                    });
+                    if !bc.invert
+                        && let [range] = ranges
+                        && (range.last < 0xd800 || (range.first > 0xdfff && range.last <= 0xffff))
+                        && let Some(text) = units()
+                    {
+                        let width = range.last - range.first;
+                        let n = text.iter()
+                            .position(|&u| u32::from(u).wrapping_sub(range.first) > width)
+                            .unwrap_or(text.len());
+                        return (pos + n, n);
+                    }
+                    if !bc.invert && limit >= 8 && (2..=2 * MAX_CHAR_SET_LENGTH).contains(&ranges.len()) {
+                        let last = ranges[ranges.len() - 1].first;
+                        let mut set = SmallSet([[last; MAX_CHAR_SET_LENGTH]; 2]);
+                        if ranges.iter().zip(set.0.iter_mut().flatten()).all(|(r, out)| {
+                            *out = r.first;
+                            r.first == r.last
+                        }) {
+                            if let Some(text) = units()
+                                && ranges.iter().all(|r| r.first < 0xd800 || (0xe000..=0xffff).contains(&r.first))
+                            {
+                                let n = text.iter()
+                                    .position(|&u| !set.contains(u32::from(u)))
+                                    .unwrap_or(text.len());
+                                return (pos + n, n);
+                            }
+                            return set.scan(input, dir, pos, limit);
+                        }
+                    }
+                    return Bracket { bc }.scan(input, dir, pos, limit);
+                }
+                Insn::MatchAny | Insn::MatchAnyExceptLineTerminator => {
+                    let all = matches!(self.insn, Insn::MatchAny);
+                    if let Some((text, combine)) = input.utf16_units() {
+                        let rest = &text[input.pos_to_offset(pos)..];
+                        let (units, n) = dot_run(rest, combine, all, limit);
+                        return (pos + units, n);
+                    }
+                    if all {
+                        return MatchAny::new().scan(input, dir, pos, limit);
+                    }
+                    return MatchAnyExceptLineTerminator::new().scan(input, dir, pos, limit);
+                }
+                Insn::CharSet(chars) => return CharSet { chars }.scan(input, dir, pos, limit),
+                _ => {}
+            }
+        }
+        scan_matches(self, input, dir, pos, limit)
+    }
+
     fn matches(&self, input: &Input, dir: Dir, pos: &mut Input::Position) -> bool {
         match self.insn {
-            // `Dyn` also serves multi-byte `Insn::ByteSeq` literals from
-            // `try_at_pos` and `back_step` under `compact-utf16`.
+            &Insn::Char(target) => cursor::next(input, dir, pos).is_some_and(|c| c.as_u32() == target),
+            // `back_step` can also supply multi-byte literals.
             Insn::ByteSeq(seq) => input.match_bytes(dir, pos, seq.bytes()),
             Insn::ByteSet2(_) | Insn::ByteSet3(_) | Insn::ByteSet4(_) => {
                 cursor::next_byte(input, dir, pos).is_some_and(|b| match self.insn {

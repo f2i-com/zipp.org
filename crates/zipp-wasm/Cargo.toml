@@ -60,10 +60,17 @@ opt-level = "z"
 [profile.release.package.js-sys]
 opt-level = "z"
 
+# Keep the embedding layer small while the VM and regex compiler use -O3.
+[profile.release.package.zipp-wasm]
+opt-level = "s"
+
 # Lite explicitly prioritizes download size. Full variants retain the measured
 # throughput-oriented release profile; the feature flag alone does not change it.
 [profile.lite]
 inherits = "release"
+opt-level = "z"
+
+[profile.lite.package.zipp-wasm]
 opt-level = "z"
 
 [lib]

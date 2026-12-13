@@ -767,14 +767,8 @@ impl Compiler {
             LazyKind::FuncExpr { name, self_name } => {
                 let params = param_slot_names(&sk.params)?;
                 let rest = rest_name(&sk.params)?;
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&sk.params));
-                if let Some(sn) = &self_name {
-                    names.push(sn.clone());
-                }
-                names.extend(hoisted_var_names(&parsed_body.stmts));
                 let captured =
-                    capture::captured_locals(&names, Some(&sk.params), &parsed_body.stmts);
+                    capture::captured_locals(self_name.as_deref(), Some(&sk.params), &parsed_body.stmts);
                 let p = self.compile_function_body(
                     name.as_deref(),
                     self_name.as_deref(),
@@ -794,11 +788,7 @@ impl Compiler {
             LazyKind::FuncDecl { name } => {
                 let params = param_slot_names(&sk.params)?;
                 let rest = rest_name(&sk.params)?;
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&sk.params));
-                names.extend(hoisted_var_names(&parsed_body.stmts));
-                let captured =
-                    capture::captured_locals(&names, Some(&sk.params), &parsed_body.stmts);
+                let captured = capture::captured_locals(None, Some(&sk.params), &parsed_body.stmts);
                 let p = self.compile_function_body(
                     name.as_deref(),
                     None,
@@ -818,17 +808,13 @@ impl Compiler {
             LazyKind::Arrow => {
                 let params = param_slot_names(&sk.params)?;
                 let rest = rest_name(&sk.params)?;
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&sk.params));
-                names.extend(hoisted_var_names(&parsed_body.stmts));
                 let temp_arrow = ast::Arrow {
                     params: sk.params,
                     body: ast::ArrowBody::Block(parsed_body),
                     is_async: false,
                     span: crate::parse::token::Span::new(job.span.0, job.span.1),
                 };
-                let captured =
-                    capture::captured_locals_arrow(&names, &temp_arrow.params, &temp_arrow.body);
+                let captured = capture::captured_locals_arrow(&temp_arrow.params, &temp_arrow.body);
                 let p = self.compile_arrow_body(
                     &params,
                     rest.as_deref(),
@@ -860,13 +846,7 @@ impl Compiler {
         Ok(match (kind, node) {
             (LazyKind::FuncExpr { name, self_name }, FnNode::Function(f)) => {
                 let (params, rest, body) = function_parts(f)?;
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&f.params));
-                if let Some(sn) = &self_name {
-                    names.push(sn.clone());
-                }
-                names.extend(hoisted_var_names(body));
-                let captured = capture::captured_locals(&names, Some(&f.params), body);
+                let captured = capture::captured_locals(self_name.as_deref(), Some(&f.params), body);
                 let p = self.compile_function_body(
                     name.as_deref(),
                     self_name.as_deref(),
@@ -885,10 +865,7 @@ impl Compiler {
             }
             (LazyKind::FuncDecl { name }, FnNode::Function(f)) => {
                 let (params, rest, body) = function_parts(f)?;
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&f.params));
-                names.extend(hoisted_var_names(body));
-                let captured = capture::captured_locals(&names, Some(&f.params), body);
+                let captured = capture::captured_locals(None, Some(&f.params), body);
                 let p = self.compile_function_body(
                     name.as_deref(),
                     None,
@@ -908,12 +885,7 @@ impl Compiler {
             (LazyKind::Arrow, FnNode::Arrow(a)) => {
                 let params = param_slot_names(&a.params)?;
                 let rest = rest_name(&a.params)?;
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&a.params));
-                if let ast::ArrowBody::Block(b) = &a.body {
-                    names.extend(hoisted_var_names(&b.stmts));
-                }
-                let captured = capture::captured_locals_arrow(&names, &a.params, &a.body);
+                let captured = capture::captured_locals_arrow(&a.params, &a.body);
                 let p = self.compile_arrow_body(
                     &params,
                     rest.as_deref(),
@@ -1075,14 +1047,10 @@ impl<'a> LazySession<'a> {
         let base = if added <= reserved { fid - reserved } else { next_free };
         for f in nested.iter_mut() {
             rebase_func_ids(&mut f.code, base);
-            rewrite_string_accumulators(f, false);
-            rewrite_local_accumulators(f);
-            rewrite_append_indexes(f);
+            rewrite_accumulators(f, false);
         }
         rebase_func_ids(&mut root.code, base);
-        rewrite_string_accumulators(&mut root, false);
-        rewrite_local_accumulators(&mut root);
-        rewrite_append_indexes(&mut root);
+        rewrite_accumulators(&mut root, false);
         self.cx.mark_preamble_fn(&mut root, start);
         for mut j in self.cx.lazy_jobs.drain(..) {
             j.func_id += base;

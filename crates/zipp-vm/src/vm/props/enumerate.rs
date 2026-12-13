@@ -7,31 +7,17 @@ use super::*;
 
 env_off_switch! {
     /// `ZIPP_NO_ENUM_KEYS_POOL=1`: skip the empty-shape shortcut and pooled
-    /// `Heap::take_arr_from_slice` backing buffer in `object_enum_own`
-    /// (same-binary A/B).
+    /// snapshot buffer for `Object.keys` and `for-in`.
     fn enum_keys_pool_enabled() = "ZIPP_NO_ENUM_KEYS_POOL"
 }
 
-/// `ZIPP_NO_ENUM_HOIST=1` restores the per-dense-slot `array_index_override`
-/// probe that `object_enum_own` used to pay. See the comment at its call site
-/// for why hoisting it is sound; this exists purely so the change is A/B-able
-/// and bisectable on one binary.
-#[inline]
-fn enum_hoist_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_ENUM_HOIST").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
+env_off_switch! {
+    /// `ZIPP_NO_ENUM_HOIST=1` restores the per-dense-slot `array_index_override`
+    /// probe that `object_enum_own` used to pay. See the comment at its call site
+    /// for why hoisting it is sound; this exists purely so the change is A/B-able
+    /// and bisectable on one binary.
+    #[inline]
+    fn enum_hoist_enabled() = "ZIPP_NO_ENUM_HOIST"
 }
 
 /// `Vm::key_str_cache`'s bounds: keys longer than this are not kept (a
@@ -85,33 +71,18 @@ impl<'p> Vm<'p> {
     /// parked on the host-root stack for the whole walk; `obj` itself may be a
     /// fresh ToObject wrapper.
     pub(crate) fn object_enum_own(&mut self, obj: Value, what: EnumWhat) -> Result<Value, Thrown> {
-        // `Object.keys` of a shaped plain object: its shape's cached list.
-        // (No getter, trap or namespace check can apply to such an object.)
-        if matches!(what, EnumWhat::Keys) && obj.is_heap() && self.shaped_plain_object(obj.heap_index()) {
-            let oidx = obj.heap_index();
-            if enum_keys_pool_enabled() {
-                if let HeapObj::Object(m) = self.heap.get(oidx) {
-                    let shape = m.shape();
-                    if shape == crate::shape::EMPTY {
-                        return Ok(self.alloc_array_current_realm(Vec::new()));
-                    }
-                    if let Some(Some(keys)) = self.enum_key_cache.get(shape as usize) {
-                        let out = self.heap.take_arr_from_slice(keys);
+        if obj.is_heap() {
+            let idx = obj.heap_index();
+            if let Some(m) = self.plain_enum_map(idx) {
+                if matches!(what, EnumWhat::Keys) && m.shape_guardable() {
+                    if let Some(out) = self.shaped_own_enum_keys(idx, m.shape(), 0) {
                         return Ok(self.alloc_array_current_realm(out));
                     }
                 }
+                if let Some(v) = self.plain_data_enum(idx, what) {
+                    return Ok(v);
+                }
             }
-            let mut out = Vec::new();
-            if self.shaped_own_enum_keys(oidx, &mut out) {
-                return Ok(self.alloc_array_current_realm(out));
-            }
-        }
-        if obj.is_heap() && self.plain_enum_object(obj.heap_index()) {
-            if let Some(v) = self.plain_data_enum(obj.heap_index(), what) {
-                return Ok(v);
-            }
-        }
-        if obj.is_heap() {
             if let Some(v) = self.dense_array_enum(obj.heap_index(), what) {
                 return Ok(v);
             }
@@ -233,23 +204,20 @@ impl<'p> Vm<'p> {
         Some(self.alloc_array_current_realm(out))
     }
 
-    /// Whether `idx` is an ordinary object whose keys live in its `ObjMap`
-    /// alone and whose shape names them: not the slot-backed global, not a
-    /// module namespace, not a constructor's map, and not in dictionary mode.
+    /// Ordinary objects whose keys live entirely in their map. Constructors,
+    /// slot-backed globals and module namespaces use the general enumeration.
     #[inline]
-    fn shaped_plain_object(&self, idx: u32) -> bool {
-        matches!(self.heap.get(idx), HeapObj::Object(m) if m.shape_guardable())
-            && self.plain_enum_object(idx)
-    }
-
-    /// [`Vm::shaped_plain_object`] without the shape: an ordinary object whose
-    /// keys live in its `ObjMap` alone, in dictionary mode or not.
-    #[inline]
-    fn plain_enum_object(&self, idx: u32) -> bool {
-        matches!(self.heap.get(idx), HeapObj::Object(m) if !m.is_ctor)
-            && !(idx == self.global_this && self.global_this != 0)
-            && (self.module_namespaces.is_empty() || !self.module_namespaces.contains_key(&idx))
-            && (self.deferred_ns_state.is_empty() || !self.deferred_ns_state.contains_key(&idx))
+    fn plain_enum_map(&self, idx: u32) -> Option<&ObjMap> {
+        match self.heap.get(idx) {
+            HeapObj::Object(m) if !m.is_ctor
+                && !(idx == self.global_this && self.global_this != 0)
+                && (self.module_namespaces.is_empty() || !self.module_namespaces.contains_key(&idx))
+                && (self.deferred_ns_state.is_empty() || !self.deferred_ns_state.contains_key(&idx)) =>
+            {
+                Some(m)
+            }
+            _ => None,
+        }
     }
 
     /// Append to `out` the own enumerable string keys of the plain object
@@ -286,53 +254,57 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// Append to `out` the own enumerable string keys of the shaped plain
-    /// object `idx` (see `shaped_plain_object`), in spec order, as the shared
-    /// key strings, from `Vm::enum_key_cache`; build the shape's entry the
-    /// first time. `false`, with `out` as it was, when the list cannot be
-    /// cached (a key too long for `key_str_cache`, or either cache full).
-    ///
-    /// A for-in snapshot or an `Object.keys` of such an object sorted its key
-    /// indices, filtered hidden and non-enumerable keys and looked each key's
-    /// string up by its text, every time: 130 to 150 ns an object of three
-    /// keys, where V8's enum cache answers in five.
-    pub(crate) fn shaped_own_enum_keys(&mut self, idx: u32, out: &mut Vec<Value>) -> bool {
-        let shape = match self.heap.get(idx) {
-            HeapObj::Object(m) => m.shape(),
-            _ => return false,
-        };
+    /// Snapshot a plain object's enumerable own keys in spec order. Both
+    /// Object.keys and for-in copy the same immutable list. Allocate the
+    /// private for-in prefix and its keys together, even on a cache hit.
+    fn shaped_own_enum_keys(&mut self, idx: u32, shape: u32, prefix: usize) -> Option<Vec<Value>> {
         let slot = shape as usize;
-        if let Some(Some(keys)) = self.enum_key_cache.get(slot) {
-            out.extend_from_slice(keys);
-            return true;
+        if shape == crate::shape::EMPTY && enum_keys_pool_enabled() {
+            return Some(vec![Value::UNDEFINED; prefix]);
         }
-        if slot >= ENUM_KEY_CACHE_MAX_SHAPES {
-            return false;
-        }
-        let texts: Vec<String> = match self.heap.get(idx) {
-            HeapObj::Object(m) => spec_key_order_map(&m)
-                .into_iter()
-                .filter(|&i| !is_hidden_key(m.key_at(i)) && m.attr_at(i).enumerable)
-                .map(|i| m.key_at(i).to_owned())
-                .collect(),
-            _ => return false,
+        let keys = if let Some(Some(keys)) = self.enum_key_cache.get(slot) {
+            keys
+        } else {
+            self.cache_enum_keys(idx, slot)?;
+            self.enum_key_cache[slot].as_ref()?
         };
+        let len = prefix + keys.len();
+        let mut out = if enum_keys_pool_enabled() {
+            self.heap.take_arr_buf(len)
+        } else {
+            Vec::with_capacity(len)
+        };
+        out.resize(prefix, Value::UNDEFINED);
+        out.extend_from_slice(keys);
+        Some(out)
+    }
+
+    fn cache_enum_keys(&mut self, idx: u32, slot: usize) -> Option<()> {
+        if slot >= ENUM_KEY_CACHE_MAX_SHAPES {
+            return None;
+        }
+        let HeapObj::Object(m) = self.heap.get(idx) else {
+            return None;
+        };
+        let texts = Self::enumerable_names(m);
         let mut keys = Vec::with_capacity(texts.len());
         for k in texts {
-            let v = self.alloc_key_str(k.clone());
-            // Only strings `key_str_cache` holds may be cached here: it is
-            // what keeps them alive.
-            if self.cached_key_str(&k) != Some(v) {
-                return false;
+            // Only strings held alive by key_str_cache may be published.
+            // At capacity we can still reuse keys already in the table.
+            if k.len() > KEY_STR_CACHE_MAX_BYTES {
+                return None;
             }
-            keys.push(v);
+            keys.push(if self.key_str_cache.len() < KEY_STR_CACHE_MAX_ENTRIES {
+                self.alloc_key_str(k)
+            } else {
+                self.cached_key_str(&k)?
+            });
         }
-        out.extend_from_slice(&keys);
         if self.enum_key_cache.len() <= slot {
             self.enum_key_cache.resize_with(slot + 1, || None);
         }
         self.enum_key_cache[slot] = Some(keys.into_boxed_slice());
-        true
+        Some(())
     }
 
     /// Is `k` (the canonical index `n`, when it is one below 2^32-1) still an
@@ -341,7 +313,7 @@ impl<'p> Vm<'p> {
     /// each value read, as EnumerableOwnProperties does — but only when the
     /// array HAS a side table, because without one no Get in that loop can run
     /// guest code (see the `recheck` hoist at its call site).
-    fn array_key_still_enumerable(&self, idx: u32, n: Option<usize>, k: &str) -> bool {
+    pub(super) fn array_key_still_enumerable(&self, idx: u32, n: Option<usize>, k: &str) -> bool {
         if let Some(n) = n.filter(|n| *n < 4_294_967_295) {
             if let Some((attr, _)) = self.array_index_override(idx, n) {
                 return attr.enumerable;
@@ -353,6 +325,63 @@ impl<'p> Vm<'p> {
             .get(&idx)
             .and_then(|m| m.pos(k).map(|i| m.attr_at(i).enumerable))
             .unwrap_or_else(|| self.regexp_result_prop(idx, k).is_some())
+    }
+
+    /// Snapshot visible enumerable string keys from a shape or property
+    /// side table. Plain objects with getters need the live checks below.
+    #[inline(never)]
+    fn enumerable_names(map: &ObjMap) -> Vec<String> {
+        let mut names = Vec::new();
+        for i in spec_key_order_map(map) {
+            let key = map.key_at(i);
+            if map.attr_at(i).enumerable && !is_hidden_key(key) {
+                names.push(key.to_owned());
+            }
+        }
+        names
+    }
+
+    /// Emit one property after its descriptor check. Only values and entries
+    /// can run a getter, so root their results before the next read.
+    #[inline(never)]
+    fn append_enum_member(
+        &mut self,
+        out: &mut Vec<Value>,
+        obj: Value,
+        key: String,
+        what: EnumWhat,
+    ) -> Result<(), Thrown> {
+        if matches!(what, EnumWhat::Keys) {
+            out.push(self.alloc_key_str(key));
+            return Ok(());
+        }
+        let value = self.get_member(obj, &key, obj)?;
+        let item = if matches!(what, EnumWhat::Entries) {
+            let k = self.alloc_key_str(key);
+            self.alloc_array_current_realm(vec![k, value])
+        } else {
+            value
+        };
+        self.push_host_root(item);
+        out.push(item);
+        Ok(())
+    }
+
+    /// Typed arrays and classes have already snapshotted both keys and values.
+    #[inline(never)]
+    fn enum_data_pairs(&mut self, pairs: Vec<(String, Value)>, what: EnumWhat) -> Value {
+        let out: Vec<Value> = pairs
+            .into_iter()
+            .map(|(k, v)| match what {
+                EnumWhat::Keys => self.alloc_key_str(k),
+                EnumWhat::Values => v,
+                EnumWhat::Entries => {
+                    let ks = self.alloc_key_str(k);
+                    self.alloc_array_current_realm(vec![ks, v])
+                }
+            })
+            .collect();
+        self.alloc_array_current_realm(out)
     }
 
     fn object_enum_own_inner(&mut self, obj: Value, what: EnumWhat) -> Result<Value, Thrown> {
@@ -430,18 +459,7 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            let out: Vec<Value> = pairs
-                .into_iter()
-                .map(|(k, v)| match what {
-                    EnumWhat::Keys => self.alloc_key_str(k),
-                    EnumWhat::Values => v,
-                    EnumWhat::Entries => {
-                        let ks = self.alloc_key_str(k);
-                        self.alloc_array_current_realm(vec![ks, v])
-                    }
-                })
-                .collect();
-            return Ok(self.alloc_array_current_realm(out));
+            return Ok(self.enum_data_pairs(pairs, what));
         }
         // An Array enumerates its dense indices `0..length` (skipping any special
         // index defineProperty made non-enumerable), then its enumerable named own
@@ -603,11 +621,7 @@ impl<'p> Vm<'p> {
             // index past the string's length still sorts ahead of the named
             // keys, ascending (OrdinaryOwnPropertyKeys).
             let extra: Vec<String> = match self.arr_props.get(&obj.heap_index()) {
-                Some(m) => spec_key_order_map(&m)
-                    .into_iter()
-                    .filter(|&i| m.attr_at(i).enumerable && !is_hidden_key(m.key_at(i)))
-                    .map(|i| m.key_at(i).to_owned())
-                    .collect(),
+                Some(m) => Self::enumerable_names(m),
                 None => Vec::new(),
             };
             if !extra.is_empty() {
@@ -689,24 +703,7 @@ impl<'p> Vm<'p> {
                     if !enumerable {
                         continue;
                     }
-                    match what {
-                        EnumWhat::Keys => {
-                            let kv = self.alloc_key_str(k);
-                            out.push(kv);
-                        }
-                        EnumWhat::Values => {
-                            let v = self.get_member(obj, &k, obj)?;
-                            self.push_host_root(v);
-                            out.push(v);
-                        }
-                        EnumWhat::Entries => {
-                            let v = self.get_member(obj, &k, obj)?;
-                            let kv = self.alloc_key_str(k);
-                            let pair = self.alloc_array_current_realm(vec![kv, v]);
-                            self.push_host_root(pair);
-                            out.push(pair);
-                        }
-                    }
+                    self.append_enum_member(&mut out, obj, k, what)?;
                 }
                 return Ok(self.alloc_array_current_realm(out));
             }
@@ -751,24 +748,7 @@ impl<'p> Vm<'p> {
                 if !enumerable {
                     continue;
                 }
-                match what {
-                    EnumWhat::Keys => {
-                        let kv = self.alloc_key_str(k);
-                        out.push(kv);
-                    }
-                    EnumWhat::Values => {
-                        let v = self.get_member(obj, &k, obj)?;
-                        self.push_host_root(v);
-                        out.push(v);
-                    }
-                    EnumWhat::Entries => {
-                        let v = self.get_member(obj, &k, obj)?;
-                        let kv = self.alloc_key_str(k);
-                        let pair = self.alloc_array_current_realm(vec![kv, v]);
-                        self.push_host_root(pair);
-                        out.push(pair);
-                    }
-                }
+                self.append_enum_member(&mut out, obj, k, what)?;
             }
             return Ok(self.alloc_array_current_realm(out));
         }
@@ -784,101 +764,29 @@ impl<'p> Vm<'p> {
         // (A Class keeps its statics in ClassData, so it stays on the tail path.)
         if obj.is_heap() && !matches!(self.heap.get(obj.heap_index()), HeapObj::Class(_)) {
             let names: Vec<String> = match self.arr_props.get(&obj.heap_index()) {
-                Some(m) => spec_key_order_map(&m)
-                    .into_iter()
-                    .filter(|&i| m.attr_at(i).enumerable && !is_hidden_key(m.key_at(i)))
-                    .map(|i| m.key_at(i).to_owned())
-                    .collect(),
+                Some(m) => Self::enumerable_names(m),
                 None => Vec::new(),
             };
             let mut out: Vec<Value> = Vec::with_capacity(names.len());
             for k in names {
-                match what {
-                    EnumWhat::Keys => {
-                        let kv = self.alloc_key_str(k);
-                        out.push(kv);
-                    }
-                    EnumWhat::Values => {
-                        let v = self.get_member(obj, &k, obj)?;
-                        self.push_host_root(v);
-                        out.push(v);
-                    }
-                    EnumWhat::Entries => {
-                        let v = self.get_member(obj, &k, obj)?;
-                        let kv = self.alloc_key_str(k);
-                        let pair = self.alloc_array_current_realm(vec![kv, v]);
-                        self.push_host_root(pair);
-                        out.push(pair);
-                    }
-                }
+                self.append_enum_member(&mut out, obj, k, what)?;
             }
             return Ok(self.alloc_array_current_realm(out));
         }
-        let pairs: Vec<(String, Value)> = if obj.is_heap() {
-            match self.heap.get(obj.heap_index()) {
-                HeapObj::Array(items) => {
-                    let mut v: Vec<(String, Value)> = items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, x)| (i.to_string(), *x))
-                        .collect();
-                    // Enumerable named own properties (arr.foo / match-result fields).
-                    if let Some(m) = self.arr_props.get(&obj.heap_index()) {
-                        for (i, k) in m.slot_keys() {
-                            if m.attr_at(i).enumerable && !is_hidden_key(k) {
-                                v.push((k.clone(), m.val_at(i)));
-                            }
-                        }
+        // Every other heap receiver returned above. A class enumerates its
+        // own public static fields, while a primitive here has no own keys.
+        let mut pairs = Vec::new();
+        if obj.is_heap() {
+            if let HeapObj::Class(c) = self.heap.get(obj.heap_index()) {
+                for i in spec_key_order_map(&c.statics) {
+                    let k = c.statics.key_at(i);
+                    if c.statics.attr_at(i).enumerable && !is_hidden_key(k) && !k.starts_with('#') {
+                        pairs.push((k.to_owned(), c.statics.val_at(i)));
                     }
-                    v
                 }
-                // A function's assigned own properties live in the `fn_props` side
-                // table (e.g. `fn.x = 1`); enumerate the enumerable ones (for
-                // Object.keys/values/entries + for-in), like the getOwnPropertyNames
-                // path already reads them.
-                HeapObj::Func(_)
-                | HeapObj::Closure { .. }
-                | HeapObj::Bound { .. }
-                | HeapObj::Native(_)
-                | HeapObj::NativeClosure { .. }
-                | HeapObj::BoundResolver { .. }
-                | HeapObj::CombinatorResolver { .. } => match self.fn_props.get(&obj.heap_index()) {
-                    Some(m) => spec_key_order_map(&m)
-                        .into_iter()
-                        .filter(|&i| m.attr_at(i).enumerable && !is_hidden_key(m.key_at(i)))
-                        .map(|i| (m.key_at(i).to_owned(), m.val_at(i)))
-                        .collect(),
-                    None => Vec::new(),
-                },
-                // A class's own (static) properties live in `ClassData.statics`
-                // (static methods are non-enumerable; static fields / `Cls.s = …`
-                // assignments are enumerable).
-                HeapObj::Class(c) => spec_key_order_map(&c.statics)
-                    .into_iter()
-                    .filter(|&i| {
-                        c.statics.attr_at(i).enumerable
-                            && !is_hidden_key(c.statics.key_at(i))
-                            && !c.statics.key_at(i).starts_with('#')
-                    })
-                    .map(|i| (c.statics.key_at(i).to_owned(), c.statics.val_at(i)))
-                    .collect(),
-                _ => Vec::new(),
             }
-        } else {
-            Vec::new()
-        };
-        let out: Vec<Value> = pairs
-            .into_iter()
-            .map(|(k, v)| match what {
-                EnumWhat::Keys => self.alloc_key_str(k),
-                EnumWhat::Values => v,
-                EnumWhat::Entries => {
-                    let ks = self.alloc_key_str(k);
-                    self.alloc_array_current_realm(vec![ks, v])
-                }
-            })
-            .collect();
-        Ok(self.alloc_array_current_realm(out))
+        }
+        Ok(self.enum_data_pairs(pairs, what))
     }
 
     /// EnumerateObjectProperties (for-in): the own + INHERITED enumerable string
@@ -929,56 +837,100 @@ impl<'p> Vm<'p> {
         barren
     }
 
+    /// On the default chain a barren Object.prototype leaves only own keys.
+    /// No getter, trap or other guest code can run while building this list.
+    fn plain_for_in_snapshot(&mut self, obj: Value) -> Option<Value> {
+        use crate::bytecode::FORIN_SNAPSHOT_PREFIX;
+        let idx = obj.heap_index();
+        if self.obj_proto == 0 || idx == self.obj_proto || self.proto_of.contains_key(&idx) {
+            return None;
+        }
+        let m = self.plain_enum_map(idx)?;
+        if m.class.is_some() {
+            return None;
+        }
+        let shape = m.shape_guardable().then(|| m.shape());
+        if !self.for_in_level_barren(self.obj_proto) {
+            return None;
+        }
+        let mut out = if let Some(shape) = shape {
+            self.shaped_own_enum_keys(idx, shape, FORIN_SNAPSHOT_PREFIX)?
+        } else {
+            // A dictionary has no cacheable shape but can still take the
+            // version licence below.
+            let mut out = vec![Value::UNDEFINED; FORIN_SNAPSHOT_PREFIX];
+            self.own_enum_keys_uncached(idx, &mut out);
+            out
+        };
+        out[0] = obj;
+        if crate::codegen::forin_version_fast_enabled() {
+            // A delete or redefinition revokes the licence. Both anchor
+            // pairs describe the only prototype in this chain.
+            let anchor = Value::heap(self.obj_proto);
+            let version = Value::int(self.heap.version_of(self.obj_proto) as i32);
+            out[1] = Value::int(self.heap.version_of(idx) as i32);
+            out[2] = anchor;
+            out[3] = version;
+            out[4] = anchor;
+            out[5] = version;
+        }
+        Some(Value::heap(self.heap.alloc(HeapObj::Array(out))))
+    }
+
+    /// A present own data slot proves both that the key is still live and
+    /// what an immediate computed read returns. Enumeration order is only a
+    /// slot prediction. Verify the key against the current map on every trip.
+    #[cfg(all(target_arch = "wasm32", feature = "safe-sandbox", feature = "meter-only", not(any(feature = "jit", test))))]
+    pub(crate) fn for_in_data_read(&mut self, base: usize, code: &[Instr], index: usize) -> Option<()> {
+        let [Instr::ForInLive { dst: live, obj: snapshot, key },
+             Instr::JumpIfFalse { cond, .. },
+             Instr::GetIndex { dst, obj, key: read }, ..] = code else { return None };
+        if live != cond || read != key || live == obj || live == key {
+            return None;
+        }
+        let slot = index.checked_sub(crate::bytecode::FORIN_SNAPSHOT_PREFIX)?;
+        let snapshot = self.get(base, *snapshot);
+        let key = self.get(base, *key);
+        let receiver = self.get(base, *obj);
+        if !snapshot.is_heap() || !key.is_heap() {
+            return None;
+        }
+        let HeapObj::Array(keys) = self.heap.get(snapshot.heap_index()) else { return None };
+        if keys.first() != Some(&receiver) || keys.get(index) != Some(&key) {
+            return None;
+        }
+        let HeapObj::Str(text) = self.heap.get(key.heap_index()) else { return None };
+        let (_, map) = self.ic_recv_map(receiver)?;
+        if !text.is_wellformed() || text.as_bytes().starts_with(b"@@")
+            || map.key_get(slot)? != text.as_str_wf() || map.is_accessor_at(slot)
+        {
+            return None;
+        }
+        let value = map.val_at(slot);
+        if value.is_uninitialized() {
+            return None;
+        }
+        // Leave every meter stop, including heap polls, to ordinary dispatch.
+        if let Some(rec) = self.instr_rec.as_mut() {
+            if rec.remaining.saturating_sub(rec.stop) <= 3 {
+                return None;
+            }
+            rec.remaining -= 3;
+        }
+        self.set(base, *live, Value::bool(true));
+        self.set(base, *dst, value);
+        Some(())
+    }
+
     pub(crate) fn for_in_keys(&mut self, obj: Value) -> Result<Value, Thrown> {
-        // `out` holds heap key strings while object_enum_own / object_own_property_names
-        // re-enter and allocate — suspend GC for the scope.
-        let _gc = self.gc_lock_guard();
-        // A shaped plain object on the default chain, whose only farther
-        // level is a barren %Object.prototype%: its own keys are the whole
-        // list, and its shape's cached list is them. The version licence the
-        // Array arm below takes is taken here too (receiver and
-        // %Object.prototype%, the latter in both anchor pairs): a key can
-        // leave this receiver only by a delete or a redefinition, both of
-        // which bump its version, so `ForInLive` answers from the versions
-        // instead of probing the key again on every visit.
         if obj.is_heap() {
-            let idx = obj.heap_index();
-            let default_chain = self.obj_proto != 0
-                && idx != self.obj_proto
-                && !self.proto_of.contains_key(&idx)
-                && matches!(self.heap.get(idx), HeapObj::Object(m) if m.class.is_none());
-            if default_chain
-                && self.plain_enum_object(idx)
-                && self.for_in_level_barren(self.obj_proto)
-            {
-                let mut out: Vec<Value> =
-                    vec![Value::UNDEFINED; crate::bytecode::FORIN_SNAPSHOT_PREFIX];
-                out[0] = obj;
-                // A dictionary-mode object (one that had a key deleted) has
-                // no shape to cache its list under: it is built here, and the
-                // snapshot still takes the version licence. A for-in over a
-                // sixty-key dictionary probed every key again on every visit.
-                let shaped = matches!(self.heap.get(idx), HeapObj::Object(m) if m.shape_guardable());
-                let listed = if shaped {
-                    self.shaped_own_enum_keys(idx, &mut out)
-                } else {
-                    self.own_enum_keys_uncached(idx, &mut out);
-                    true
-                };
-                if listed {
-                    if crate::codegen::forin_version_fast_enabled() {
-                        let anchor = Value::heap(self.obj_proto);
-                        let anchor_version = Value::int(self.heap.version_of(self.obj_proto) as i32);
-                        out[1] = Value::int(self.heap.version_of(idx) as i32);
-                        out[2] = anchor;
-                        out[3] = anchor_version;
-                        out[4] = anchor;
-                        out[5] = anchor_version;
-                    }
-                    return Ok(Value::heap(self.heap.alloc(HeapObj::Array(out))));
-                }
+            if let Some(snapshot) = self.plain_for_in_snapshot(obj) {
+                return Ok(snapshot);
             }
         }
+        // Generic enumeration may re-enter guest code with keys held in
+        // local vectors. Suspend GC across those calls.
+        let _gc = self.gc_lock_guard();
         // An Array whose prototypes yield no key: its own enumerable keys are
         // the whole list and none can shadow another, so no shadow set. The
         // walk below built one from every key, listed twice, and from the
@@ -1266,9 +1218,9 @@ impl<'p> Vm<'p> {
         let cacheable = k.len() <= KEY_STR_CACHE_MAX_BYTES
             && self.key_str_cache.len() < KEY_STR_CACHE_MAX_ENTRIES;
         let value = if k.as_bytes().starts_with(b"@@@") {
-            self.alloc_str(k[1..].to_string())
+            Value::heap(self.heap.alloc_str_copy(&k[1..]))
         } else if cacheable {
-            self.alloc_str(k.clone())
+            Value::heap(self.heap.alloc_str_copy(&k))
         } else {
             return self.alloc_str(k);
         };

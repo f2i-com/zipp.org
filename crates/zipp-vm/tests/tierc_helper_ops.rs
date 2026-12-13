@@ -457,3 +457,42 @@ fn element_reads_on_hot_paths_match_node() {
         ]
     );
 }
+
+#[test]
+fn keyed_helpers_preserve_proxy_order_and_exceptions_across_tiers() {
+    // Exercise multiple callers before and after tier-up. The Tier C
+    // keyed read runs the full fallback on a miss. The Tier O probe
+    // leaves that work to its caller.
+    let src = r#"
+"use strict";
+function put(dst, key, value) {
+    dst[key] = value;
+    return key in dst && dst[key] === value;
+}
+function read(src, key) { return src[key]; }
+const a = { value: 0 }, b = new Uint16Array(2);
+let ok = 0;
+function step(i) {
+    if (put(a, "value", i) && put(b, 1, i) && read(a, "value") === read(b, 1)) ok++;
+}
+for (let i = 0; i < 120; ++i) step(i);
+let trace = "";
+const p = new Proxy(a, {
+    set(t, k, v) { trace += "s"; t[k] = v; return true; },
+    has(t, k) { trace += "h"; return k in t; },
+    get(t, k) { trace += "g"; if (k === "bad") throw Error("miss"); return t[k]; }
+});
+function verify() {
+    trace = "";
+    console.log(ok, put(p, "value", 42), read(p, "value"), trace);
+    try { read(p, "bad"); } catch (e) { console.log(e.message, trace); }
+}
+verify();
+for (let i = 0; i < 2500; ++i) step(i);
+verify();
+"#;
+    assert_eq!(
+        run(src),
+        ["120 true 42 shgg", "miss shggg", "2620 true 42 shgg", "miss shggg"]
+    );
+}

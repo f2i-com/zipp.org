@@ -125,6 +125,82 @@ pub(crate) extern "win64" fn jit_iter_prime(vm: *mut core::ffi::c_void, it_bits:
     })
 }
 
+/// Non-deopting Tier-O `GetIterator` fallback (`f.generic(ip)` after an
+/// `IterPure` deopt on a custom `[Symbol.iterator]` iterable, Step 53C).
+/// Matches the interpreter's `Instr::GetIterator` arm verbatim, routing any
+/// JS exception through `jit_thrown_to_sentinel`.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_get_iterator_full(
+    vm: *mut core::ffi::c_void,
+    caller_base_ptr: *const u64,
+    _packed_fip: u64,
+    packed_args: u64,
+    _argc: u32,
+) -> u64 {
+    if vm.is_null() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    crate::vm::helpers_misc::catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm as *mut Vm);
+        if vm.at_call_cap() {
+            vm.osr_deopt_exempt = true;
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+        let src = Value::from_bits(*caller_base_ptr.add(packed_args as usize));
+        vm.jit.hot.call_depth += 1;
+        let res = vm.get_iterator(src);
+        vm.jit.hot.call_depth -= 1;
+        match res {
+            Ok(v) => v.bits(),
+            Err(t) => vm.jit_thrown_to_sentinel(t),
+        }
+    })
+}
+
+/// Non-deopting Tier-O `IterPrime` fallback (`f.generic(ip)` after an
+/// `IterPure` deopt on a custom iterator object, Step 53C).
+/// Matches the interpreter's `Instr::IterPrime` arm verbatim.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) extern "win64" fn jit_iter_prime_full(
+    vm: *mut core::ffi::c_void,
+    caller_base_ptr: *const u64,
+    _packed_fip: u64,
+    packed_args: u64,
+    _argc: u32,
+) -> u64 {
+    if vm.is_null() {
+        return crate::codegen::SELF_CALL_DEOPT;
+    }
+    crate::vm::helpers_misc::catch_effectful_jit_u64(|| unsafe {
+        let vm = &mut *(vm as *mut Vm);
+        let it = Value::from_bits(*caller_base_ptr.add(packed_args as usize));
+        let needs_get = it.is_heap()
+            && (matches!(
+                vm.heap.get(it.heap_index()),
+                HeapObj::Object(_)
+                    | HeapObj::Proxy { .. }
+                    | HeapObj::Iterator { .. }
+                    | HeapObj::IterHelper(_)
+                    | HeapObj::Intl { .. }
+            ) || (matches!(vm.heap.get(it.heap_index()), HeapObj::Generator(_))
+                && !vm.gen_method_pristine(it.heap_index(), "next")));
+        if !needs_get {
+            return Value::UNDEFINED.bits();
+        }
+        if vm.at_call_cap() {
+            vm.osr_deopt_exempt = true;
+            return crate::codegen::SELF_CALL_DEOPT;
+        }
+        vm.jit.hot.call_depth += 1;
+        let res = vm.get_prop(it, "next");
+        vm.jit.hot.call_depth -= 1;
+        match res {
+            Ok(v) => v.bits(),
+            Err(t) => vm.jit_thrown_to_sentinel(t),
+        }
+    })
+}
+
 /// `EndFinally { kind_reg, val_reg }` — only the NORMAL completion resumes
 /// inline (a no-op fall-through); return/throw/jump completions decline so the
 /// interpreter routes them through its full finally/unwind machinery.

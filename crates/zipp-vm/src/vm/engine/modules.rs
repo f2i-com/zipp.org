@@ -8,6 +8,8 @@ use std::io::Read as _;
 
 const MODULE_NOT_FOUND: &str = "TypeError: module not found";
 
+type ResolvedImports<'a> = rustc_hash::FxHashMap<&'a str, std::path::PathBuf>;
+
 // Confined loaders are used for hostile input. Keep the graph independently
 // bounded even when every individual source is below `module_max_bytes`.
 // These limits deliberately do not affect the unrestricted compatibility
@@ -281,6 +283,19 @@ impl<'p> Vm<'p> {
         dir: Option<&std::path::Path>,
         spec: &str,
     ) -> std::path::PathBuf {
+        // Relative specifiers need only a join. Caching that would allocate
+        // an owned directory and specifier even on hits. The result still
+        // goes through resolve_module_path for confinement and TS fallback.
+        if spec.starts_with("./")
+            || spec.starts_with("../")
+            || spec.starts_with(".\\")
+            || spec.starts_with("..\\")
+        {
+            return match dir {
+                Some(dir) => dir.join(spec),
+                None => spec.into(),
+            };
+        }
         let key = (dir.map(std::path::Path::to_path_buf), spec.to_string());
         if let Some(hit) = self.module_spec_memo.get(&key) {
             return hit.clone();
@@ -362,6 +377,77 @@ impl<'p> Vm<'p> {
         }
         self.module_canon_memo.insert(canon.clone(), canon.clone());
         canon
+    }
+
+    /// On Windows, canonicalizing each sibling opens each file once before
+    /// we open it again to read it. A directory listing already contains
+    /// the exact long names and attributes of regular files. Only seed the
+    /// existing memo for those requests, during this module's resolution.
+    #[cfg(all(windows, not(feature = "safe-sandbox")))]
+    fn resolve_siblings(&mut self, dir: &std::path::Path, imports: &[crate::bytecode::ImportEntry]) {
+        use std::os::windows::fs::MetadataExt;
+        use std::path::{Component, Prefix};
+
+        const MIN_FILES: usize = 6;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if imports.len() < MIN_FILES || self.module_root.is_some() || self.module_max_bytes.is_some()
+        {
+            return;
+        }
+        // Only ordinary relative paths from a canonical drive path. A named
+        // stream, device, URL or wildcard must never become a directory query.
+        if !matches!(dir.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+        {
+            return;
+        }
+        let mut groups = rustc_hash::FxHashMap::default();
+        for e in imports {
+            let spec = e.specifier.as_str();
+            if !(spec.starts_with("./") || spec.starts_with("../"))
+                || !spec.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+                || spec.ends_with('/')
+                || spec.ends_with('.')
+            {
+                continue;
+            }
+            let raw = dir.join(spec);
+            if self.module_canon_memo.contains_key(&raw) {
+                continue;
+            }
+            if let (Some(parent), Some(name)) = (raw.parent(), raw.file_name()) {
+                groups.entry(parent.to_path_buf())
+                    .or_insert_with(rustc_hash::FxHashSet::default)
+                    .insert(name.to_os_string());
+            }
+        }
+        for (parent, mut names) in groups {
+            if names.len() < MIN_FILES {
+                continue;
+            }
+            // An aliased parent, an absent name, a different case/8.3
+            // spelling or a reparse point takes the normal per-file path.
+            #[cfg(test)]
+            CANONICALIZE_CALLS.with(|c| c.set(c.get() + 1));
+            if !std::fs::canonicalize(&parent).is_ok_and(|p| p == parent) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&parent) else {
+                continue;
+            };
+            for entry in entries.take(names.len().saturating_mul(8).min(512)).flatten() {
+                let name = entry.file_name();
+                if names.remove(&name) && entry.metadata().is_ok_and(|m| {
+                    m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                }) {
+                    let path = parent.join(name);
+                    self.module_canon_memo.entry(path.clone()).or_insert(path);
+                }
+                if names.is_empty() {
+                    break;
+                }
+            }
+        }
     }
 
     pub(crate) fn resolve_module_path(
@@ -520,16 +606,16 @@ impl<'p> Vm<'p> {
         &mut self,
         ns_idx: u32,
         path: &std::path::Path,
-        exports: &[(String, String)],
-        names: &[String],
+        exports: &[(String, Option<u32>)],
         gmap: &[u32],
     ) -> Vec<(String, u32)> {
         let mut full: Vec<(String, u32)> = Vec::with_capacity(exports.len());
         let mut own_map = super::super::ExportSlots::default();
-        for (exported, local) in exports {
-            if let Some(i) = names.iter().position(|n| n == local) {
-                full.push((exported.clone(), gmap[i]));
-                own_map.insert(exported.clone(), gmap[i]);
+        for (exported, slot) in exports {
+            if let Some(i) = *slot {
+                let live = gmap[i as usize];
+                full.push((exported.clone(), live));
+                own_map.insert(exported.clone(), live);
             }
         }
         self.register_module_namespace(ns_idx, own_map.clone());
@@ -942,53 +1028,30 @@ impl<'p> Vm<'p> {
             }
             Err(e) => return Err(Thrown::from_compile_error(e)),
         };
+        drop(code);
         // Charged now rather than when the module is prepared: its imports
         // install their own programs before that, and the budget this one
         // was compiled within is the one it has to be charged against.
         self.admit_static_key_plans(&mut prog);
-        let exports = prog.module_exports.clone();
-        let names = prog.global_names.clone();
-        let reexports = prog.module_reexports.clone();
-        let star_reexports = prog.module_star_reexports.clone();
-        let ns_reexports = prog.module_ns_reexports.clone();
-        let imports = prog.module_imports.clone();
-        // Own declared top-level bindings (`const`/`let`/`var`/`function`/`class`)
-        // in an eval-free ES module whose slots are never targeted by any inner
-        // function's global store become permanently immutable once the module
-        // body fulfills synchronously (every ES module compiles `functions[0]` as
-        // async for top-level await support, so fulfillment is checked after exec).
-        let owned_const_cslots: Vec<u32> = if !prog.module_decl_globals.is_empty()
-            && !prog.functions.is_empty()
-            && !prog.functions.iter().any(|f| !f.eval_sites.is_empty())
-        {
-            let mut excluded: rustc_hash::FxHashSet<u32> = imports
-                .iter()
-                .map(|e| e.local_slot)
-                .collect();
-            for f in prog.functions.iter().skip(1) {
-                for ins in &f.code {
-                    match *ins {
-                        crate::bytecode::Instr::StoreGlobal { idx, .. }
-                        | crate::bytecode::Instr::StoreGlobalStrict { idx, .. }
-                        | crate::bytecode::Instr::StoreGlobalResolved { idx, .. }
-                        | crate::bytecode::Instr::StoreGlobalDyn { idx, .. }
-                        | crate::bytecode::Instr::EvalScopeSet { idx, .. }
-                        | crate::bytecode::Instr::FuseIntBitwiseStoreGlobal { idx, .. } => {
-                            excluded.insert(idx);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            prog.module_decl_globals
-                .iter()
-                .copied()
-                .filter(|c| !excluded.contains(c))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let dir = path.parent().map(|p| p.to_path_buf());
+        // Linking owns this metadata. prepare_eval_program only needs the
+        // globals and declarations, including when it runs before imports.
+        // Resolve each name once while the program still owns the global
+        // names. A missing binding must stay unresolved through cycle linking.
+        let exports: Vec<_> = std::mem::take(&mut prog.module_exports)
+            .into_iter()
+            .map(|(exported, local)| {
+                let slot = prog.global_names.iter().position(|n| n == &local);
+                (exported, slot.map(|i| i as u32))
+            })
+            .collect();
+        let imports = std::mem::take(&mut prog.module_imports);
+        let pending = std::sync::Arc::new((
+            std::mem::take(&mut prog.module_reexports),
+            std::mem::take(&mut prog.module_star_reexports),
+            std::mem::take(&mut prog.module_ns_reexports),
+            path.parent().map(std::path::Path::to_path_buf),
+        ));
+        let (reexports, star_reexports, ns_reexports, dir) = &*pending;
         // STATIC imports resolve BEFORE this module's body prepares/runs
         // (dependencies instantiate + evaluate first, per the link order):
         // Named/Default locals alias the dependency's live export slot;
@@ -1006,31 +1069,31 @@ impl<'p> Vm<'p> {
             exports
                 .iter()
                 .find(|(e, _)| e == name)
-                .and_then(|(_, local)| names.iter().position(|n| n == local).map(|i| i as u32))
+                .and_then(|(_, slot)| *slot)
         };
-        // Pre-resolved canonical target of an import specifier. The
-        // self/in-flight classification below is STABLE for the whole
-        // dependency loop: `module_loading` holds exactly the in-flight
-        // ancestors throughout it.
-        // Deduplicate unique specifiers across all 4 import passes below so
-        // `import { a, b, ..., j } from 'pkg'` resolves and canonicalizes
-        // `'pkg'` once instead of 4× per named binding.
-        let mut canon_cache: rustc_hash::FxHashMap<&str, std::path::PathBuf> = Default::default();
+        // Share one path per specifier across aliasing, linking and re-exports.
+        // A failed lookup still uses the raw path for the alias pre-pass.
+        // Retry those failures in source order in the loading phase below.
+        use crate::bytecode::ImportName as IN;
+        let mut resolved = ResolvedImports::default();
+        let mut unresolved = Vec::new();
+        #[cfg(all(windows, not(feature = "safe-sandbox")))]
+        if let Some(dir) = dir.as_deref() {
+            self.resolve_siblings(dir, &imports);
+        }
         for e in &imports {
-            if e.specifier == "<module source>" || canon_cache.contains_key(e.specifier.as_str()) {
+            let spec = e.specifier.as_str();
+            if matches!(e.import, IN::Source) && spec == "<module source>" {
                 continue;
             }
-            let raw = self.specifier_path_cached(dir.as_deref(), &e.specifier);
-            let resolved = self.resolve_module_path(&raw).unwrap_or(raw);
-            canon_cache.insert(e.specifier.as_str(), resolved);
+            resolved.entry(spec).or_insert_with(|| {
+                let raw = self.specifier_path_cached(dir.as_deref(), spec);
+                self.resolve_module_path(&raw).unwrap_or_else(|_| {
+                    unresolved.push(spec);
+                    raw
+                })
+            });
         }
-        let canon_of_cached = |spec: &str| -> &std::path::Path {
-            canon_cache
-                .get(spec)
-                .map(std::path::PathBuf::as_path)
-                .unwrap_or_else(|| std::path::Path::new(""))
-        };
-        use crate::bytecode::ImportName as IN;
         // EARLY-PREPARE eligibility: every Named/Default import resolves
         // WITHOUT loading a dependency (i.e. is a self-import of an own
         // export). Such a module's environment instantiates BEFORE its
@@ -1044,12 +1107,12 @@ impl<'p> Vm<'p> {
         let early_prepare = imports.iter().all(|e| match &e.import {
             IN::Named(n) => {
                 e.mtype.is_none()
-                    && canon_of_cached(&e.specifier) == path.as_path()
+                    && resolved[e.specifier.as_str()] == path
                     && own_cslot(n).is_some()
             }
             IN::Default => {
                 e.mtype.is_none()
-                    && canon_of_cached(&e.specifier) == path.as_path()
+                    && resolved[e.specifier.as_str()] == path
                     && own_cslot("default").is_some()
             }
             _ => true,
@@ -1062,31 +1125,30 @@ impl<'p> Vm<'p> {
         for e in &imports {
             match &e.import {
                 IN::Named(n)
-                    if e.mtype.is_none() && canon_of_cached(&e.specifier) == path.as_path() =>
+                    if e.mtype.is_none() && resolved[e.specifier.as_str()] == path =>
                 {
                     if let Some(c) = own_cslot(n) {
                         self_aliases.insert(e.local_slot, c);
                     }
                 }
                 IN::Default
-                    if e.mtype.is_none() && canon_of_cached(&e.specifier) == path.as_path() =>
+                    if e.mtype.is_none() && resolved[e.specifier.as_str()] == path =>
                 {
                     if let Some(c) = own_cslot("default") {
                         self_aliases.insert(e.local_slot, c);
                     }
                 }
                 IN::Namespace if e.mtype.is_none() => {
-                    let canon = canon_of_cached(&e.specifier).to_path_buf();
-                    let slot = self.module_ns_slot(&canon)?;
+                    let slot = self.module_ns_slot(&resolved[e.specifier.as_str()])?;
                     import_aliases.insert(e.local_slot, slot);
                 }
                 IN::Source => {
                     let key = if e.specifier == "<module source>" {
-                        std::path::PathBuf::from("<module source>")
+                        std::path::Path::new("<module source>")
                     } else {
-                        canon_of_cached(&e.specifier).to_path_buf()
+                        resolved[e.specifier.as_str()].as_path()
                     };
-                    let slot = self.module_source_slot(&key)?;
+                    let slot = self.module_source_slot(key)?;
                     import_aliases.insert(e.local_slot, slot);
                 }
                 _ => {}
@@ -1105,23 +1167,20 @@ impl<'p> Vm<'p> {
             .filter(|e| e.local_slot != u32::MAX)
             .map(|e| e.local_slot)
             .collect();
-        let decl_set: rustc_hash::FxHashSet<u32> =
-            prog.module_decl_globals.iter().copied().collect();
         let mut prealloc: rustc_hash::FxHashMap<u32, u32> = Default::default();
         let mut own_pre = super::super::ExportSlots::default();
         // A `var` export is `undefined` from instantiation on (InitializeEnvironment
         // step 21), not in a TDZ: a cycle member that reads it before this
         // module's body runs sees `undefined`, as `let`/`const`/`class` would
         // throw. (A TypeScript `namespace` or `enum` is such a `var`.)
-        let var_names: std::collections::HashSet<String> = if early_prepare {
-            Default::default()
-        } else {
-            crate::compile::hoisted_var_names(&ast.body).into_iter().collect()
-        };
-        if !early_prepare {
-            for (exported, local) in &exports {
-                if let Some(i) = names.iter().position(|n| n == local) {
-                    let c = i as u32;
+        if !early_prepare && !exports.is_empty() {
+            let decl_set: rustc_hash::FxHashSet<u32> =
+                prog.module_decl_globals.iter().copied().collect();
+            let var_names: std::collections::HashSet<String> =
+                crate::compile::hoisted_var_names(&ast.body).into_iter().collect();
+            for (exported, slot) in &exports {
+                if let Some(c) = *slot {
+                    let local = &prog.global_names[c as usize];
                     if import_locals.contains(&c) || !decl_set.contains(&c) {
                         continue;
                     }
@@ -1145,32 +1204,26 @@ impl<'p> Vm<'p> {
                 }
             }
         }
+        // No parent syntax tree needs to stay live across recursive imports.
+        drop(ast);
         let mut prog_opt = Some(prog);
         let ns_idx = self.alloc_empty_namespace();
         self.module_cache.insert(path.clone(), Value::heap(ns_idx));
-        self.module_pending_reexports.insert(
-            path.clone(),
-            std::sync::Arc::new((
-                reexports.clone(),
-                star_reexports.clone(),
-                ns_reexports.clone(),
-                dir.clone(),
-            )),
-        );
+        self.module_pending_reexports.insert(path.clone(), pending.clone());
         // EARLY mode: instantiate the environment (per-module slots, function/
         // class install, hoisting) NOW — cycle dependencies see the real
         // bindings; LATE mode registers the pre-allocated own-export slots.
-        let mut gmap_base: Option<(Vec<u32>, u32)> = None;
+        let mut gmap_base = None;
         let mut full: Vec<(String, u32)> = Vec::new();
         if early_prepare {
             // Exports a cycle member already bound (`module_forward`) keep
             // those slots.
             let mut forward: rustc_hash::FxHashMap<u32, u32> = Default::default();
             if !self.module_forward.is_empty() {
-                for (exported, local) in &exports {
+                for (exported, cslot) in &exports {
                     if let Some(slot) = self.module_forward.remove(&(path.clone(), exported.clone())) {
-                        if let Some(i) = names.iter().position(|n| n == local) {
-                            forward.insert(i as u32, slot);
+                        if let Some(i) = *cslot {
+                            forward.insert(i, slot);
                         }
                     }
                 }
@@ -1196,11 +1249,11 @@ impl<'p> Vm<'p> {
                 true,
             );
             match prepared {
-                Ok((gmap, base_func)) => {
+                Ok((gmap, base_func, candidates)) => {
                     let end = (self.main_func_count + self.eval_funcs.len()) as u32;
                     self.push_module_func_range(base_func, end, ns_idx);
-                    full = self.register_module_own(ns_idx, &path, &exports, &names, &gmap);
-                    gmap_base = Some((gmap, base_func));
+                    full = self.register_module_own(ns_idx, &path, &exports, &gmap);
+                    gmap_base = Some((gmap, base_func, candidates));
                 }
                 Err(e) => {
                     self.module_cache.remove(&path);
@@ -1222,30 +1275,16 @@ impl<'p> Vm<'p> {
         let import_res = (|| -> Result<(), Thrown> {
             // LOADING phase: every requested module (including phase-import
             // requests) must resolve to a readable file BEFORE linking starts.
-            // Deduplicate unique specifiers in declaration order so repeated
-            // named bindings from the same specifier resolve once.
-            let mut resolved_specs: rustc_hash::FxHashMap<
-                &str,
-                (std::path::PathBuf, std::path::PathBuf),
-            > = Default::default();
-            for e in &imports {
-                // The synthetic `<module source>` host module has no file.
-                if matches!(e.import, IN::Source) && e.specifier == "<module source>" {
-                    continue;
-                }
-                if resolved_specs.contains_key(e.specifier.as_str()) {
-                    continue;
-                }
-                let dep_raw = self.specifier_path_cached(dir.as_deref(), &e.specifier);
+            for spec in unresolved {
+                let target = resolved.get_mut(spec).expect("pre-resolved import");
                 let confined = self.module_root.is_some();
-                let dep_canon = self.resolve_module_path(&dep_raw).map_err(|err| {
+                *target = self.resolve_module_path(target).map_err(|err| {
                     if confined {
                         err
                     } else {
-                        err_resolve_spec(&e.specifier)
+                        err_resolve_spec(spec)
                     }
                 })?;
-                resolved_specs.insert(e.specifier.as_str(), (dep_raw, dep_canon));
             }
             for e in &imports {
                 // The synthetic `<module source>` host module has no file to
@@ -1258,20 +1297,12 @@ impl<'p> Vm<'p> {
                 if matches!(e.import, IN::Source) && e.specifier == "<module source>" {
                     continue;
                 }
-                let (dep_raw, dep_canon) = match resolved_specs.get(e.specifier.as_str()) {
-                    Some((r, c)) => (r.clone(), c.clone()),
-                    None => {
-                        let dep_raw =
-                            self.specifier_path_cached(dir.as_deref(), &e.specifier);
-                        let dep_canon = self.resolve_module_path(&dep_raw)?;
-                        (dep_raw, dep_canon)
-                    }
-                };
+                let dep = &resolved[e.specifier.as_str()];
                 // A TYPED import (json/text) is a DISTINCT module record even
                 // for the importing file itself — never self/in-flight.
-                let is_self = dep_canon == path && e.mtype.is_none();
+                let is_self = e.mtype.is_none() && dep == &path;
                 let in_flight =
-                    !is_self && e.mtype.is_none() && self.module_loading.contains(&dep_canon);
+                    !is_self && e.mtype.is_none() && self.module_loading.contains(dep);
                 match &e.import {
                     IN::LoadOnly => {
                         // A phase import's dep is LOADED (recursively — its own
@@ -1279,7 +1310,7 @@ impl<'p> Vm<'p> {
                         // but never linked or evaluated.
                         if !is_self && !in_flight {
                             let mut seen = std::collections::HashSet::new();
-                            self.prescan_module_requests(&dep_canon, &mut seen)?;
+                            self.prescan_module_requests(dep, &mut seen)?;
                         }
                     }
                     IN::Source => {
@@ -1292,7 +1323,7 @@ impl<'p> Vm<'p> {
                         // resolves FIRST: loading errors precede link errors.
                         if !is_self && !in_flight {
                             let mut seen = std::collections::HashSet::new();
-                            self.prescan_module_requests(&dep_canon, &mut seen)?;
+                            self.prescan_module_requests(dep, &mut seen)?;
                         }
                         return Err(Thrown::join(&[
                             "SyntaxError: The requested module '",
@@ -1301,95 +1332,30 @@ impl<'p> Vm<'p> {
                         ]));
                     }
                     IN::DeferNamespace => {
-                        let ns = self.deferred_namespace_for(&dep_raw, e.mtype.as_deref())?;
+                        let ns = self.deferred_namespace_for(dep, e.mtype.as_deref())?;
                         ns_writes.push((e.local_slot, ns));
                     }
                     IN::SideEffect => {
                         if !is_self && !in_flight {
-                            self.import_module_sync(&dep_raw, e.mtype.as_deref())?;
+                            self.import_module_sync(dep, e.mtype.as_deref())?;
                         }
                     }
-                    IN::Named(n) => {
-                        if is_self {
-                            match own_cslot(n) {
-                                // An own-export self-import was aliased in
-                                // the pre-pass.
-                                Some(_) => {}
-                                None => {
-                                    // Not an own local: an INDIRECT export of
-                                    // ourselves (`export {x as n} from dep`) —
-                                    // walk the pending re-export chain.
-                                    let mut seen = std::collections::HashSet::new();
-                                    match self.resolve_pending_export(&path, n, &mut seen)? {
-                                        Some(slot) => {
-                                            import_aliases.insert(e.local_slot, slot);
-                                        }
-                                        None => {
-                                            return Err(err_no_export(&e.specifier, n))
-                                        }
-                                    }
-                                }
-                            }
-                        } else if in_flight {
-                            // The dependency is mid-load (a cycle): resolve
-                            // through its registered bindings + pending
-                            // re-exports instead of evaluating it again.
-                            let mut seen = std::collections::HashSet::new();
-                            match self.resolve_pending_export(&dep_canon, n, &mut seen)? {
-                                Some(slot) => {
-                                    import_aliases.insert(e.local_slot, slot);
-                                }
-                                None => {
-                                    return Err(err_no_export(&e.specifier, n))
-                                }
-                            }
-                        } else {
-                            match self.resolve_export(&dep_raw, n, e.mtype.as_deref())? {
-                                Some(slot) => {
-                                    import_aliases.insert(e.local_slot, slot);
-                                }
-                                None => {
-                                    return Err(err_no_export(&e.specifier, n))
-                                }
-                            }
-                        }
-                    }
-                    IN::Default => {
-                        if is_self {
-                            match own_cslot("default") {
-                                // Aliased in the pre-pass.
-                                Some(_) => {}
-                                None => {
-                                    let mut seen = std::collections::HashSet::new();
-                                    match self.resolve_pending_export(&path, "default", &mut seen)? {
-                                        Some(slot) => {
-                                            import_aliases.insert(e.local_slot, slot);
-                                        }
-                                        None => {
-                                            return Err(err_no_export(&e.specifier, "default"))
-                                        }
-                                    }
-                                }
-                            }
-                        } else if in_flight {
-                            let mut seen = std::collections::HashSet::new();
-                            match self.resolve_pending_export(&dep_canon, "default", &mut seen)? {
-                                Some(slot) => {
-                                    import_aliases.insert(e.local_slot, slot);
-                                }
-                                None => {
-                                    return Err(err_no_export(&e.specifier, "default"))
-                                }
-                            }
-                        } else {
-                            match self.resolve_export(&dep_raw, "default", e.mtype.as_deref())? {
-                                Some(slot) => {
-                                    import_aliases.insert(e.local_slot, slot);
-                                }
-                                None => {
-                                    return Err(err_no_export(&e.specifier, "default"))
-                                }
-                            }
+                    IN::Named(_) | IN::Default => {
+                        let name = match &e.import {
+                            IN::Named(n) => n.as_str(),
+                            _ => "default",
+                        };
+                        // The pre-pass already aliased own-export self-imports.
+                        // For indirect self-exports and cycles, walk the pending
+                        // re-exports without evaluating the dependency again.
+                        if !is_self || own_cslot(name).is_none() {
+                            let slot = if is_self || in_flight {
+                                self.resolve_pending_export(dep, name, &mut Default::default())?
+                            } else {
+                                self.resolve_export(dep, name, e.mtype.as_deref())?
+                            };
+                            let slot = slot.ok_or_else(|| err_no_export(&e.specifier, name))?;
+                            import_aliases.insert(e.local_slot, slot);
                         }
                     }
                     IN::Namespace => {
@@ -1397,7 +1363,7 @@ impl<'p> Vm<'p> {
                             // A TYPED namespace import is a DISTINCT module
                             // record (even of the importing file itself):
                             // per-local value write after prepare.
-                            let ns = self.import_module_sync(&dep_raw, Some(t))?;
+                            let ns = self.import_module_sync(dep, Some(t))?;
                             ns_writes.push((e.local_slot, ns));
                         } else {
                             // The local aliases the dependency's CANONICAL
@@ -1405,11 +1371,11 @@ impl<'p> Vm<'p> {
                             // slot's VALUE: a self/in-flight target's
                             // namespace is already pre-registered in the
                             // cache, anything else imports (evaluates) now.
-                            let slot = self.module_ns_slot(&dep_canon)?;
+                            let slot = self.module_ns_slot(dep)?;
                             let nsv = if is_self || in_flight {
-                                self.module_cache.get(&dep_canon).copied()
+                                self.module_cache.get(dep).copied()
                             } else {
-                                Some(self.import_module_sync(&dep_raw, None)?)
+                                Some(self.import_module_sync(dep, None)?)
                             };
                             if let Some(v) = nsv {
                                 self.globals[slot as usize] = v;
@@ -1429,7 +1395,7 @@ impl<'p> Vm<'p> {
                         IN::SideEffect | IN::Named(_) | IN::Default | IN::Namespace
                     )
                 {
-                    self.module_dfs_edge(&dep_canon)?;
+                    self.module_dfs_edge(dep)?;
                 }
             }
             Ok(())
@@ -1456,7 +1422,7 @@ impl<'p> Vm<'p> {
         // aliased slot; the namespace itself was registered before the
         // dependency loop, so cyclic re-exports already resolved against the
         // pre-allocated slots).
-        let (gmap, base_func) = match gmap_base {
+        let (gmap, base_func, candidates) = match gmap_base {
             Some(p) => p,
             None => {
                 let prog = prog_opt.take().expect("module program");
@@ -1484,11 +1450,11 @@ impl<'p> Vm<'p> {
                     true,
                 );
                 match prepared {
-                    Ok((gmap, base_func)) => {
+                    Ok((gmap, base_func, candidates)) => {
                         let end = (self.main_func_count + self.eval_funcs.len()) as u32;
                         self.push_module_func_range(base_func, end, ns_idx);
-                        full = self.register_module_own(ns_idx, &path, &exports, &names, &gmap);
-                        (gmap, base_func)
+                        full = self.register_module_own(ns_idx, &path, &exports, &gmap);
+                        (gmap, base_func, candidates)
                     }
                     Err(e) => {
                         cleanup_on_err(self);
@@ -1510,10 +1476,11 @@ impl<'p> Vm<'p> {
         // read of an indirect export during the body must find its binding).
         let linked = self.link_module_reexports(
             full,
-            &reexports,
-            &star_reexports,
-            &ns_reexports,
+            reexports,
+            star_reexports,
+            ns_reexports,
             dir.as_deref(),
+            &resolved,
             crate::lang::ts::is_ts_path(&path),
         );
         // The link is over: no further static edge originates here.
@@ -1633,8 +1600,13 @@ impl<'p> Vm<'p> {
                                 Ok((full2, ambiguous))
                             }
                             Some((crate::heap::PromiseState::Fulfilled, _)) | None => {
-                                for cslot in &owned_const_cslots {
-                                    if let Some(&rs) = gmap.get(*cslot as usize) {
+                                // Remapping excluded inner stores and eval sites.
+                                // Only own declarations can become immutable here.
+                                for cslot in candidates {
+                                    if import_locals.contains(&cslot) {
+                                        continue;
+                                    }
+                                    if let Some(&rs) = gmap.get(cslot as usize) {
                                         if self
                                             .globals
                                             .get(rs as usize)
@@ -1688,15 +1660,22 @@ impl<'p> Vm<'p> {
     /// from "./types"` may name a type, which exists only at compile time: a
     /// name the dependency does not export is left out rather than an error
     /// (in checked TypeScript it can only be a type).
-    pub(crate) fn link_module_reexports(
+    fn link_module_reexports(
         &mut self,
         mut full: Vec<(String, u32)>,
         reexports: &[(String, String, String)],
         star_reexports: &[String],
         ns_reexports: &[(String, String)],
         dir: Option<&std::path::Path>,
+        resolved: &ResolvedImports<'_>,
         typescript: bool,
     ) -> Result<(Vec<(String, u32)>, rustc_hash::FxHashSet<String>), Thrown> {
+        // The compiler also emits a side-effect import for each re-export.
+        // Keep the normal resolver as a fallback for unmatched specifiers.
+        let target = |vm: &mut Self, spec: &str| match resolved.get(spec) {
+            Some(path) => Ok(std::borrow::Cow::Borrowed(path)),
+            None => vm.canon_join(dir, spec).map(std::borrow::Cow::Owned),
+        };
         // `export * as name from`: import the dependency and export its
         // NAMESPACE object under `name` through the dependency's CANONICAL
         // namespace slot (`self.globals` is a GC root) — the same slot every
@@ -1704,17 +1683,16 @@ impl<'p> Vm<'p> {
         // matches the spec's (module, ~namespace~) ResolvedBinding. Cycles
         // resolve through the loader's pre-registered cache entry.
         for (exported, spec) in ns_reexports {
-            let dep = self.specifier_path_cached(dir, spec);
-            let canon = self.resolve_module_path(&dep)?;
-            let slot = self.module_ns_slot(&canon)?;
+            let dep = target(self, spec)?;
+            let slot = self.module_ns_slot(&dep)?;
             let ns = self.import_module_sync(&dep, None)?;
-            self.module_dfs_edge(&canon)?;
+            self.module_dfs_edge(&dep)?;
             self.globals[slot as usize] = ns;
             self.bump_global_gen(slot);
             full.push((exported.clone(), slot));
         }
         for (exported, imported, spec) in reexports {
-            let dep = self.specifier_path_cached(dir, spec);
+            let dep = target(self, spec)?;
             if let Some(slot) = self.resolve_export(&dep, imported, None)? {
                 full.push((exported.clone(), slot));
             } else if !typescript {
@@ -1722,14 +1700,16 @@ impl<'p> Vm<'p> {
             }
             // `resolve_export` answers from the namespace maps without
             // re-entering the loader: the evaluation edge is taken here.
-            let canon = self.resolve_module_path(&dep)?;
-            self.module_dfs_edge(&canon)?;
+            self.module_dfs_edge(&dep)?;
+        }
+        if star_reexports.is_empty() {
+            return Ok((full, Default::default()));
         }
         let own: rustc_hash::FxHashSet<String> = full.iter().map(|(n, _)| n.clone()).collect();
         let mut star_seen: rustc_hash::FxHashMap<String, u32> = Default::default();
         let mut ambiguous: rustc_hash::FxHashSet<String> = Default::default();
         for spec in star_reexports {
-            let dep = self.specifier_path_cached(dir, spec);
+            let dep = target(self, spec)?;
             for (name, slot) in self.all_exports(&dep)? {
                 if own.contains(&name) {
                     continue; // a local/indirect export shadows star names
@@ -1745,8 +1725,7 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            let canon = self.resolve_module_path(&dep)?;
-            self.module_dfs_edge(&canon)?;
+            self.module_dfs_edge(&dep)?;
         }
         if !ambiguous.is_empty() {
             full.retain(|(n, _)| !ambiguous.contains(n));
@@ -1754,22 +1733,21 @@ impl<'p> Vm<'p> {
         Ok((full, ambiguous))
     }
 
-    /// Resolve a single exported `name` from the module at `raw_path` to its live
+    /// Resolve a single exported `name` from canonical module `dep` to its live
     /// global slot (for `export … from` linking). Consults the namespace cache, then
     /// the in-progress own-exports map (cycle break), else recursively loads it.
     /// `Ok(None)` if the module doesn't export `name`.
-    pub(crate) fn resolve_export(
+    fn resolve_export(
         &mut self,
-        raw_path: &std::path::Path,
+        dep: &std::path::PathBuf,
         name: &str,
         mtype: Option<&str>,
     ) -> Result<Option<u32>, Thrown> {
-        let dep = self.resolve_module_path(raw_path)?;
         // A TYPED request (json/text) is its own module record: resolve via
         // the typed loader, never the (possibly in-flight) JS module's
         // registries — a file may import ITSELF as text.
         if mtype.is_some() {
-            let ns = self.import_module_sync(&dep, mtype)?;
+            let ns = self.import_module_sync(dep, mtype)?;
             return Ok(self
                 .module_namespaces
                 .get(&ns.heap_index())
@@ -1789,7 +1767,7 @@ impl<'p> Vm<'p> {
             }
             Ok(())
         };
-        if let Some(&ns) = self.module_cache.get(&dep) {
+        if let Some(&ns) = self.module_cache.get(dep) {
             ambiguous_check(self, ns.heap_index())?;
             if let Some(slot) = self
                 .module_namespaces
@@ -1803,16 +1781,16 @@ impl<'p> Vm<'p> {
             // walk them statically (spec ResolveExport through a cycle; a
             // chain that never grounds yields None → the requester's
             // SyntaxError).
-            if self.module_pending_reexports.contains_key(&dep) {
+            if self.module_pending_reexports.contains_key(dep) {
                 let mut seen = std::collections::HashSet::new();
-                return self.resolve_pending_export(&dep, name, &mut seen);
+                return self.resolve_pending_export(dep, name, &mut seen);
             }
             return Ok(None);
         }
-        if let Some(m) = self.module_own.get(&dep) {
+        if let Some(m) = self.module_own.get(dep) {
             return Ok(m.get(name).copied());
         }
-        let ns = self.import_module_sync(&dep, mtype)?;
+        let ns = self.import_module_sync(dep, mtype)?;
         ambiguous_check(self, ns.heap_index())?;
         Ok(self
             .module_namespaces
@@ -2316,14 +2294,14 @@ impl<'p> Vm<'p> {
     /// place those edges get their evaluation-time bookkeeping. A no-op
     /// outside a link and for a self-request.
     pub(crate) fn module_dfs_edge(&mut self, dep: &std::path::PathBuf) -> Result<(), Thrown> {
-        let Some((parent, _)) = self.module_link_stack.last().cloned() else {
+        let Some((parent, _)) = self.module_link_stack.last() else {
             return Ok(());
         };
-        if parent == *dep {
+        if parent == dep {
             return Ok(());
         }
         if let Some((_, dep_anc)) = self.module_on_dfs_stack(dep) {
-            if let Some(p) = self.module_dfs.get_mut(&parent) {
+            if let Some(p) = self.module_dfs.get_mut(parent) {
                 p.1 = p.1.min(dep_anc);
             }
         } else if let Some(e) = self.module_cycle_error(dep) {
@@ -2607,12 +2585,7 @@ impl<'p> Vm<'p> {
         spec: &str,
     ) -> Result<std::path::PathBuf, Thrown> {
         let raw = self.specifier_path_cached(pdir, spec);
-        if let Some(c) = self.module_canon_memo.get(&raw) {
-            return Ok(c.clone());
-        }
-        let c = canonical_module_path(self.module_root.as_deref(), &raw)?;
-        self.module_canon_memo.insert(raw, c.clone());
-        Ok(c)
+        self.resolve_module_path(&raw)
     }
 
     /// The forward slot for export `name` of the not-yet-loaded module `dep`
@@ -2788,31 +2761,30 @@ impl<'p> Vm<'p> {
         t
     }
 
-    /// Enumerate all exports of the module at `raw_path` (excluding `default`) as
+    /// Enumerate all exports of canonical module `dep` (excluding `default`) as
     /// (name, live slot), for `export * from`. Uses the cache / in-progress map, else
     /// recursively loads it.
-    pub(crate) fn all_exports(
+    fn all_exports(
         &mut self,
-        raw_path: &std::path::Path,
+        dep: &std::path::Path,
     ) -> Result<Vec<(String, u32)>, Thrown> {
-        let dep = self.resolve_module_path(raw_path)?;
         let collect = |m: &super::super::ExportSlots| -> Vec<(String, u32)> {
             m.iter()
                 .filter(|(n, _)| n.as_str() != "default")
                 .map(|(n, s)| (n.clone(), *s))
                 .collect()
         };
-        if let Some(&ns) = self.module_cache.get(&dep) {
+        if let Some(&ns) = self.module_cache.get(dep) {
             return Ok(self
                 .module_namespaces
                 .get(&ns.heap_index())
                 .map(collect)
                 .unwrap_or_default());
         }
-        if let Some(m) = self.module_own.get(&dep) {
+        if let Some(m) = self.module_own.get(dep) {
             return Ok(collect(m));
         }
-        let ns = self.import_module_sync(&dep, None)?;
+        let ns = self.import_module_sync(dep, None)?;
         Ok(self
             .module_namespaces
             .get(&ns.heap_index())
@@ -2858,6 +2830,29 @@ mod confined_budget_tests {
         vm.set_module_root(dir.path().to_path_buf(), 1024 * 1024)
             .expect("confine loader");
         test(&mut vm, dir.path());
+    }
+
+    #[test]
+    fn namespace_sorts_keys_and_keeps_the_first_binding() {
+        with_confined_vm(|vm, _| {
+            vm.run().expect("initialize host realm");
+            let first = vm.alloc_module_shared_slot().unwrap();
+            let second = vm.alloc_module_shared_slot().unwrap();
+            vm.globals[first as usize] = Value::int(1);
+            vm.globals[second as usize] = Value::int(2);
+            let idx = vm.alloc_empty_namespace();
+            let exports = [("z".into(), first), ("a".into(), second), ("z".into(), second)];
+            vm.populate_module_namespace(idx, &exports);
+            let slots = vm.module_namespaces.get(&idx).unwrap();
+            assert_eq!(slots.len(), 2);
+            assert_eq!(slots.get("z"), Some(&first));
+            let HeapObj::Object(map) = vm.heap.get(idx) else {
+                panic!("missing namespace object");
+            };
+            assert_eq!(map.key_at(0), "a");
+            assert_eq!(map.key_at(1), "z");
+            assert_eq!(map.val_at(1), Value::int(1));
+        });
     }
 
     #[test]
@@ -3019,6 +3014,159 @@ mod confined_budget_tests {
                 calls > 0 && calls < 8 * (K + G),
                 "{calls} canonicalize calls for {K} deferred imports over a {G}-module graph"
             );
+        });
+    }
+
+    #[cfg(all(windows, not(feature = "safe-sandbox")))]
+    #[test]
+    fn windows_sibling_resolution_keeps_fallbacks_and_module_order() {
+        let root = TestDir::new();
+        let dir = root.path().join("children");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(root.path().join("entry")).unwrap();
+        let mut source = String::new();
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("m{i}.mjs")), format!("console.log({i});")).unwrap();
+            source.push_str(&format!("import '../children/m{i}.mjs';\n"));
+        }
+        std::fs::write(dir.join("other.mjs"), "console.log('unexpected');").unwrap();
+        source.push_str("import '../children/m3';\n");
+        source.push_str("import text from '../children/m0.mjs' with { type: 'text' }; console.log(text);");
+        let main = root.path().join("entry/main.mjs");
+        std::fs::write(&main, source).unwrap();
+        let ast = crate::front::parse_script("").unwrap();
+        let program = crate::compile::compile_program(&ast, "").unwrap();
+        let mut vm = Vm::new(&program);
+        vm.run().expect("initialize host realm");
+        let before = CANONICALIZE_CALLS.with(|c| c.get());
+        vm.import_module(&main, None).expect("load sibling imports");
+        // The entry, one parent check and the extensionless fallback.
+        assert_eq!(CANONICALIZE_CALLS.with(|c| c.get()) - before, 3);
+        assert_eq!(vm.output, ["0", "1", "2", "3", "4", "5", "6", "7", "console.log(0);"]);
+        let other = std::fs::canonicalize(dir.join("other.mjs")).unwrap();
+        assert!(!vm.module_canon_memo.contains_key(&other));
+    }
+
+    #[cfg(all(windows, not(feature = "safe-sandbox")))]
+    #[test]
+    fn windows_sibling_resolution_accepts_only_exact_regular_files_outside_confinement() {
+        let fixture = TestDir::new();
+        let root = fixture.path();
+        let dir = std::fs::canonicalize(root).unwrap();
+        for name in ["a", "b", "c", "d", "e", "f", "Mixed"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        // Creating file symlinks may require Developer Mode.
+        let _ = std::os::windows::fs::symlink_file(dir.join("a"), dir.join("alias"));
+        let imports = ["a", "b", "c", "d", "e", "f", "mixed", "alias", "folder", "missing"]
+            .map(|name| crate::bytecode::ImportEntry {
+                local_slot: u32::MAX,
+                import: crate::bytecode::ImportName::SideEffect,
+                specifier: format!("./{name}"),
+                mtype: None,
+            });
+        let ast = crate::front::parse_script("").unwrap();
+        let program = crate::compile::compile_program(&ast, "").unwrap();
+        let mut vm = Vm::new(&program);
+        vm.resolve_siblings(&dir, &imports);
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let path = dir.join(name);
+            assert_eq!(vm.module_canon_memo.get(&path), Some(&path));
+        }
+        for name in ["mixed", "alias", "folder", "missing"] {
+            let path = dir.join(name);
+            assert!(!vm.module_canon_memo.contains_key(&path));
+            assert_eq!(vm.resolve_module_path(&path).ok(), std::fs::canonicalize(path).ok());
+        }
+        vm.module_canon_memo.clear();
+        vm.set_module_root(dir.clone(), 1024 * 1024).unwrap();
+        vm.resolve_siblings(&dir, &imports);
+        assert!(vm.module_canon_memo.is_empty());
+    }
+
+    #[test]
+    fn repeated_bindings_share_a_resolved_path_but_keep_typed_records_distinct() {
+        with_confined_vm(|vm, root| {
+            vm.run().expect("initialize host realm");
+            let source = "export const a = 1; export default 2;";
+            std::fs::write(root.join("dep.mjs"), source).expect("write dependency");
+            std::fs::write(
+                root.join("entry.mjs"),
+                "import b, { a } from './dep';
+                 import * as ns from './dep';
+                 import text from './dep' with { type: 'text' };
+                 console.log(String(a + b + ns.a));
+                 console.log(text);",
+            )
+            .expect("write entry");
+            let entry = std::fs::canonicalize(root.join("entry.mjs")).expect("canonical entry");
+            let before = CANONICALIZE_CALLS.with(|c| c.get());
+            vm.import_module(&entry, None).expect("load extensionless imports");
+            assert_eq!(vm.output, ["4", source]);
+            assert_eq!(vm.module_read_bytes.len(), 2);
+            assert_eq!(CANONICALIZE_CALLS.with(|c| c.get()) - before, 2);
+        });
+    }
+
+    #[test]
+    fn remapping_preserves_live_imports_and_direct_eval_scope() {
+        with_confined_vm(|vm, root| {
+            vm.run().expect("initialize host realm");
+            let root = std::fs::canonicalize(root).expect("canonical module root");
+            std::fs::write(
+                root.join("dep.mjs"),
+                "export let changing = 1;
+                 export function write() { changing = 2; }
+                 export const fixed = 3;",
+            )
+            .expect("write dependency");
+            std::fs::write(
+                root.join("entry.mjs"),
+                "import { changing as alias, write, fixed } from './dep.mjs';
+                 export { alias };
+                 export const local = fixed;
+                 write();
+                 console.log(String(alias));",
+            )
+            .expect("write entry");
+            let ns = vm.import_module(&root.join("entry.mjs"), None).expect("load entry");
+            let exports = &vm.module_namespaces[&ns.heap_index()];
+            let alias = exports["alias"];
+            assert_eq!(vm.output, ["2"]);
+            assert!(vm.bytecode_stored_slots.contains(&alias));
+            assert!(!vm.immutable_module_consts.contains(&alias));
+            assert!(vm.immutable_module_consts.contains(&exports["local"]));
+
+            std::fs::write(
+                root.join("scope.mjs"),
+                "import { alias as ref } from './entry.mjs';
+                 export function read() { return eval('ref'); }",
+            )
+            .expect("write scope");
+            vm.import_module(&root.join("scope.mjs"), None).expect("load scope");
+            let scope = vm.module_scopes.last().expect("direct eval needs a module scope");
+            assert_eq!(scope.slots.get("ref"), Some(&alias));
+        });
+    }
+
+    #[test]
+    fn missing_dependency_precedes_link_errors_and_prevents_evaluation() {
+        with_confined_vm(|vm, root| {
+            vm.run().expect("initialize host realm");
+            std::fs::write(root.join("dep.mjs"), "console.log('unexpected');")
+                .expect("write dependency");
+            std::fs::write(
+                root.join("entry.mjs"),
+                "import { missing } from './dep.mjs'; import './absent.mjs';",
+            )
+            .expect("write entry");
+            let entry = std::fs::canonicalize(root.join("entry.mjs")).expect("canonical entry");
+            let err = vm.import_module(&entry, None).expect_err("missing file");
+            assert_eq!(err.0, MODULE_NOT_FOUND);
+            assert!(vm.output.is_empty());
+            assert!(!vm.module_cache.contains_key(&entry));
+            assert!(vm.module_loading.is_empty());
         });
     }
 

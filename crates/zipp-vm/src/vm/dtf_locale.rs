@@ -208,17 +208,15 @@ impl DateTimeLocale {
 }
 
 // ── Compile-time packing. Every function below runs in const evaluation only.
-// A table's lists are numbered; a list equal to an earlier one of its table
-// is not written again but shares that one's bytes (the linker did the same
-// for equal slices: most calendars' skeleton lists are the same as another
-// calendar's). Each table is measured, written into a byte array of that
-// size, and cut into `Strs` at the ranges the measuring recorded.
+// Equal calendar names share their bytes across locales. Skeletons and
+// interval patterns share within one locale. Each table is measured,
+// written into an array of that size and cut into `Strs` at those ranges.
 
 type Names = &'static [(&'static str, &'static [&'static str], &'static [&'static str], &'static [&'static str])];
 type Pairs = &'static [(&'static str, &'static str)];
 type Triples = &'static [(&'static str, &'static str, &'static str)];
 
-/// The most lists one table may have (fifteen calendars, three lists each).
+/// The most skeleton and interval lists one locale may have.
 const MAX_LISTS: usize = 64;
 
 /// Where each list of a table lies in its packed bytes, and their total.
@@ -383,65 +381,75 @@ const fn cut(buf: &'static [u8], range: (usize, usize)) -> Strs {
     }
 }
 
-// Calendar names (`CAL_MONTHS`, `CAL_ERAS`): list `k` is field `k % 3` (wide,
-// abbreviated, narrow) of row `k / 3`. Japanese has its 237 eras twice over,
-// wide and abbreviated being the same.
+// CLDR shares entire lists across locales, including the 237 Japanese
+// eras in German and English. Cyclic year names also recur across calendars.
+// Intern each distinct list once. Only the packed text and the usual row
+// slices survive compilation.
+type NameList = &'static [&'static str];
 
-const fn names_list(t: Names, k: usize) -> &'static [&'static str] {
-    match k % 3 {
-        0 => t[k / 3].1,
-        1 => t[k / 3].2,
-        _ => t[k / 3].3,
-    }
+struct NamePool {
+    entries: [(NameList, (usize, usize)); NAME_LISTS],
+    len: usize,
+    bytes: usize,
 }
 
-const fn names_first(t: Names, k: usize) -> usize {
-    let mut j = 0;
-    while j < k {
-        if list_eq(names_list(t, j), names_list(t, k)) {
-            return j;
+impl NamePool {
+    const fn find(&self, list: NameList) -> Option<(usize, usize)> {
+        let mut i = 0;
+        while i < self.len {
+            if list_eq(self.entries[i].0, list) {
+                return Some(self.entries[i].1);
+            }
+            i += 1;
         }
-        j += 1;
+        None
     }
-    k
-}
 
-const fn names_ranges(t: Names) -> Ranges {
-    assert!(t.len() * 3 <= MAX_LISTS);
-    let mut r = [(0, 0); MAX_LISTS];
-    let (mut at, mut k) = (0, 0);
-    while k < t.len() * 3 {
-        let first = names_first(t, k);
-        if first == k {
-            r[k] = (at, at + list_size(names_list(t, k)));
-            at = r[k].1;
-        } else {
-            r[k] = r[first];
+    const fn insert(&mut self, list: NameList) {
+        if self.find(list).is_none() {
+            let end = self.bytes + list_size(list);
+            self.entries[self.len] = (list, (self.bytes, end));
+            self.len += 1;
+            self.bytes = end;
         }
-        k += 1;
     }
-    (r, at)
-}
 
-const fn names_bytes<const N: usize>(t: Names) -> [u8; N] {
-    let mut p = Packer::<N>::new();
-    let mut k = 0;
-    while k < t.len() * 3 {
-        if names_first(t, k) == k {
-            p = p.list(names_list(t, k));
+    const fn add_names(&mut self, table: Names) {
+        let mut i = 0;
+        while i < table.len() {
+            let (_, wide, abbr, narrow) = table[i];
+            self.insert(wide);
+            self.insert(abbr);
+            self.insert(narrow);
+            i += 1;
         }
-        k += 1;
     }
-    p.done()
+
+    const fn pack<const N: usize>(&self) -> [u8; N] {
+        let mut p = Packer::<N>::new();
+        let mut i = 0;
+        while i < self.len {
+            p = p.list(self.entries[i].0);
+            i += 1;
+        }
+        p.done()
+    }
 }
 
-const fn names_rows<const R: usize>(t: Names, buf: &'static [u8]) -> [CalNames; R] {
-    let (r, _) = names_ranges(t);
+const fn packed_names(list: NameList) -> Strs {
+    match NAMES.find(list) {
+        Some(range) => cut(&NAME_BYTES, range),
+        None => panic!("CLDR names missing from pool"),
+    }
+}
+
+const fn names_rows<const R: usize>(t: Names) -> [CalNames; R] {
     let empty = Strs { text: "", len: 0 };
     let mut out = [("", empty, empty, empty); R];
     let mut i = 0;
     while i < R {
-        out[i] = (t[i].0, cut(buf, r[3 * i]), cut(buf, r[3 * i + 1]), cut(buf, r[3 * i + 2]));
+        let (id, wide, abbr, narrow) = t[i];
+        out[i] = (id, packed_names(wide), packed_names(abbr), packed_names(narrow));
         i += 1;
     }
     out
@@ -547,37 +555,11 @@ const fn pattern_list(ga: Pairs, gi: Triples, cp: &[CalendarPatterns], buf: &'st
     cut(buf, pattern_ranges(ga, gi, cp).0[k])
 }
 
-// Cyclic year names, one list per row.
-
-const fn cyclic_size(t: &[(&str, &[&str])]) -> usize {
-    let (mut n, mut i) = (0, 0);
-    while i < t.len() {
-        n += list_size(t[i].1);
-        i += 1;
-    }
-    n
-}
-
-const fn cyclic_bytes<const N: usize>(t: &[(&str, &[&str])]) -> [u8; N] {
-    let mut p = Packer::<N>::new();
-    let mut i = 0;
-    while i < t.len() {
-        p = p.list(t[i].1);
-        i += 1;
-    }
-    p.done()
-}
-
-const fn cyclic_rows<const R: usize>(
-    t: &[(&'static str, &[&str])],
-    buf: &'static [u8],
-) -> [(&'static str, Strs); R] {
+const fn cyclic_rows<const R: usize>(t: &[(&'static str, NameList)]) -> [(&'static str, Strs); R] {
     let mut out = [("", Strs { text: "", len: 0 }); R];
-    let (mut at, mut i) = (0, 0);
+    let mut i = 0;
     while i < R {
-        let end = at + list_size(t[i].1);
-        out[i] = (t[i].0, cut(buf, (at, end)));
-        at = end;
+        out[i] = (t[i].0, packed_names(t[i].1));
         i += 1;
     }
     out
@@ -595,17 +577,11 @@ macro_rules! packed {
         cut(&BUF, (0, N))
     }};
     (names $src:expr) => {{
-        const SRC: Names = $src;
-        const N: usize = names_ranges(SRC).1;
-        static BUF: [u8; N] = names_bytes::<N>(SRC);
-        static ROWS: [CalNames; SRC.len()] = names_rows::<{ SRC.len() }>(SRC, &BUF);
+        static ROWS: [CalNames; $src.len()] = names_rows($src);
         &ROWS
     }};
     (cyclic $src:expr) => {{
-        const SRC: &[(&str, &[&str])] = $src;
-        const N: usize = cyclic_size(SRC);
-        static BUF: [u8; N] = cyclic_bytes::<N>(SRC);
-        static ROWS: [(&str, Strs); SRC.len()] = cyclic_rows::<{ SRC.len() }>(SRC, &BUF);
+        static ROWS: [(&str, Strs); $src.len()] = cyclic_rows($src);
         &ROWS
     }};
 }
@@ -664,11 +640,42 @@ macro_rules! locale {
     }};
 }
 
-pub(crate) static EN: DateTimeLocale = locale!(cldr_dtf_en);
-pub(crate) static DE: DateTimeLocale = locale!(cldr_de);
-pub(crate) static JA: DateTimeLocale = locale!(cldr_ja);
-pub(crate) static ZH: DateTimeLocale = locale!(cldr_zh);
-pub(crate) static AR_EG: DateTimeLocale = locale!(cldr_ar_eg);
+// Derive the pool's bound and the published tables from the same locales.
+macro_rules! locales {
+    ($($name:ident => $module:ident),+ $(,)?) => {
+        const NAME_LISTS: usize = 0 $(+
+            3 * ($module::CAL_MONTHS.len() + $module::CAL_ERAS.len())
+            + $module::CYCLIC_YEARS.len()
+        )+;
+        const NAMES: &NamePool = &{
+            let mut pool = NamePool {
+                entries: [(&[], (0, 0)); NAME_LISTS],
+                len: 0,
+                bytes: 0,
+            };
+            $(
+                pool.add_names($module::CAL_MONTHS);
+                pool.add_names($module::CAL_ERAS);
+                let mut i = 0;
+                while i < $module::CYCLIC_YEARS.len() {
+                    pool.insert($module::CYCLIC_YEARS[i].1);
+                    i += 1;
+                }
+            )+
+            pool
+        };
+        static NAME_BYTES: [u8; NAMES.bytes] = NAMES.pack();
+        $(pub(crate) static $name: DateTimeLocale = locale!($module);)+
+    };
+}
+
+locales! {
+    EN => cldr_dtf_en,
+    DE => cldr_de,
+    JA => cldr_ja,
+    ZH => cldr_zh,
+    AR_EG => cldr_ar_eg,
+}
 
 pub(crate) fn for_locale(locale: &str) -> &'static DateTimeLocale {
     match locale.split('-').next() {

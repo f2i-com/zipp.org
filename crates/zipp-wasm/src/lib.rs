@@ -163,7 +163,7 @@ mod growth {
 use zipp_vm::embed::{
     compile_script_with_preamble_and_origin, parse_f64, CompileOptions, ConsoleStream,
     FingerprintBudget, HostCallError, HostCtx, HostValue, HostValueBudget, ScriptGoal,
-    ScriptOrigin, ScriptState, SymbolScope,
+    ScriptOrigin, ScriptState, Symbol, SymbolScope,
     DEFAULT_HOST_VALUE_MAX_NODES, DEFAULT_HOST_VALUE_MAX_STRING_BYTES,
     DEFAULT_HOST_VALUE_WORK_PER_NODE,
 };
@@ -656,7 +656,7 @@ fn parse_vfs_files_map(
 ) -> Result<(), String> {
     let mut budget = HostValueBudget::new(262_144, MAX_PROJECT_VFS_BYTES.saturating_mul(2));
     let mut seen = None;
-    let entries = match from_js_bounded(files, 0, &mut seen, &mut budget)? {
+    let entries = match from_js_bounded(files, &mut seen, &mut budget)? {
         HostValue::Object(entries) => entries,
         _ => return Err("TypeError: files must be a plain object mapping paths to string or {base64}".into()),
     };
@@ -900,9 +900,7 @@ impl Engine {
     /// does not grant any operation; call `setSyncHostCapabilities` separately.
     #[wasm_bindgen(js_name = setDbBridge)]
     pub fn set_db_bridge(&mut self, bridge: JsValue) -> Result<(), JsValue> {
-        self.ensure_host_configuration_open()?;
-        self.bridges.borrow_mut().db = Some(require_bridge(bridge, "db")?);
-        Ok(())
+        self.install_bridge(bridge, "db", |b| &mut b.db)
     }
 
     /// Install the object backing `localStorage.*`. This never provides the
@@ -910,18 +908,14 @@ impl Engine {
     /// methods.
     #[wasm_bindgen(js_name = setLocalStorageBridge)]
     pub fn set_local_storage_bridge(&mut self, bridge: JsValue) -> Result<(), JsValue> {
-        self.ensure_host_configuration_open()?;
-        self.bridges.borrow_mut().local_storage = Some(require_bridge(bridge, "localStorage")?);
-        Ok(())
+        self.install_bridge(bridge, "localStorage", |b| &mut b.local_storage)
     }
 
     /// Install the object backing `navigator.clipboard.*`. Clipboard authority
     /// is intentionally separate from local storage authority.
     #[wasm_bindgen(js_name = setClipboardBridge)]
     pub fn set_clipboard_bridge(&mut self, bridge: JsValue) -> Result<(), JsValue> {
-        self.ensure_host_configuration_open()?;
-        self.bridges.borrow_mut().clipboard = Some(require_bridge(bridge, "clipboard")?);
-        Ok(())
+        self.install_bridge(bridge, "clipboard", |b| &mut b.clipboard)
     }
 
     /// Install the object backing `host.callSync(kind, ...args)`: operations
@@ -940,9 +934,7 @@ impl Engine {
     /// turn a kind into a property name, a URL or a command.
     #[wasm_bindgen(js_name = setAppBridge)]
     pub fn set_app_bridge(&mut self, bridge: JsValue) -> Result<(), JsValue> {
-        self.ensure_host_configuration_open()?;
-        self.bridges.borrow_mut().app = Some(require_bridge(bridge, "app")?);
-        Ok(())
+        self.install_bridge(bridge, "app", |b| &mut b.app)
     }
 
     /// Register a namespaced application bridge for `app.<namespace>.*` calls
@@ -985,9 +977,7 @@ impl Engine {
     /// run a guest function by name with numbers.
     #[wasm_bindgen(js_name = setAccelBridge)]
     pub fn set_accel_bridge(&mut self, bridge: JsValue) -> Result<(), JsValue> {
-        self.ensure_host_configuration_open()?;
-        self.bridges.borrow_mut().accel = Some(require_bridge(bridge, "accel")?);
-        Ok(())
+        self.install_bridge(bridge, "accel", |b| &mut b.accel)
     }
 
     /// Replace the exact allowlist for synchronous guest-to-host operations.
@@ -1650,40 +1640,7 @@ impl Engine {
                 return Err(JsValue::from_str(&e));
             }
 
-            let syms = st.symbols();
-            let mut slots = HashMap::new();
-            let mut exposed = Vec::new();
-            if !matches!(
-                language,
-                zipp_vm::frontend::LanguageId::Python
-                    | zipp_vm::frontend::LanguageId::Php
-                    | zipp_vm::frontend::LanguageId::Rust
-            ) {
-                for s in &syms {
-                    // Preamble names are engine plumbing, with one exception: the host
-                    // needs a slot for the bridge objects it also writes to (it syncs
-                    // `window.__foo` keys both ways), so those stay visible. Hosts are
-                    // expected to exclude them from what they treat as script state.
-                    if PREAMBLE_BINDINGS.contains(&s.name.as_str())
-                        && !EXPOSED_PREAMBLE.contains(&s.name.as_str())
-                    {
-                        continue;
-                    }
-                    let scope = match s.scope {
-                        SymbolScope::Function => "function",
-                        SymbolScope::Variable => "variable",
-                    };
-                    exposed.push((
-                        s.name.clone(),
-                        HostValue::Object(vec![
-                            ("index".into(), HostValue::Number(s.index as f64)),
-                            ("scope".into(), HostValue::String(scope.into())),
-                        ]),
-                    ));
-                    slots.insert(s.name.clone(), s.index);
-                }
-            }
-
+            let mut syms = st.symbols();
             let find = |n: &str| {
                 syms.iter()
                     .find(|s| s.name == n)
@@ -1733,14 +1690,32 @@ impl Engine {
                     None
                 };
             }
-            let out = match to_js(&HostValue::Object(exposed)) {
+            // Resolve internal helpers before filtering the names returned
+            // to the host. Only bridge objects need a public preamble slot.
+            if matches!(
+                language,
+                zipp_vm::frontend::LanguageId::Python
+                    | zipp_vm::frontend::LanguageId::Php
+                    | zipp_vm::frontend::LanguageId::Rust
+            ) {
+                syms.clear();
+            } else {
+                syms.retain(|s| {
+                    !PREAMBLE_BINDINGS.contains(&s.name.as_str())
+                        || EXPOSED_PREAMBLE.contains(&s.name.as_str())
+                });
+            }
+            let out = match symbol_slots_to_js(&syms) {
                 Ok(out) => out,
                 Err(error) => {
                     account_disposed(&st);
                     return Err(self.to_js_error(error));
                 }
             };
-            self.slots = slots;
+            self.slots.reserve(syms.len());
+            for s in syms {
+                self.slots.insert(s.name, s.index);
+            }
             self.helpers = helpers;
             self.state = Some(st);
             Ok(out)
@@ -2038,7 +2013,7 @@ impl Engine {
         let mut converted = Vec::with_capacity(idx.len());
         for (n, i) in idx.into_iter().enumerate() {
             let raw = checked_array_get(&values, n as u32, "values").map_err(|error| self.to_js_error(error))?;
-            let value = from_js_bounded(&raw, 0, &mut seen, &mut budget).map_err(|error| self.to_js_error(error))?;
+            let value = from_js_bounded(&raw, &mut seen, &mut budget).map_err(|error| self.to_js_error(error))?;
             converted.push((i, value));
         }
         if let Some(st) = self.state.as_mut() {
@@ -2423,7 +2398,7 @@ impl Engine {
         budget.charge_node().map_err(|error| self.to_js_error(error))?;
         budget.charge_string(event_type).map_err(|error| self.to_js_error(error))?;
         let mut seen: Option<js_sys::WeakSet<js_sys::Object>> = None;
-        let event = from_js_bounded(&event, 0, &mut seen, &mut budget).map_err(|error| self.to_js_error(error))?;
+        let event = from_js_bounded(&event, &mut seen, &mut budget).map_err(|error| self.to_js_error(error))?;
         let args = [HostValue::String(event_type.to_string()), event];
         let (Some(slot), Some(st)) = (self.helpers.dispatch_event, self.state.as_mut()) else {
             return Ok(0);
@@ -2565,7 +2540,7 @@ impl Engine {
         let mut budget = HostValueBudget::default();
         budget.charge_node().map_err(|error| self.to_js_error(error))?;
         let mut seen: Option<js_sys::WeakSet<js_sys::Object>> = None;
-        let result = from_js_bounded(&result, 0, &mut seen, &mut budget).map_err(|error| self.to_js_error(error))?;
+        let result = from_js_bounded(&result, &mut seen, &mut budget).map_err(|error| self.to_js_error(error))?;
         let args = [HostValue::Number(call_id), result];
         let (Some(slot), Some(st)) = (self.helpers.resolve_host_call, self.state.as_mut()) else {
             return Ok(false);
@@ -2616,19 +2591,7 @@ impl Engine {
     /// `takeConsole` returns the same lines tagged with their stream.
     #[wasm_bindgen(js_name = takeOutput)]
     pub fn take_output(&mut self) -> Result<JsValue, JsValue> {
-        self.ensure_live()?;
-        let snapshot = self
-            .state
-            .as_ref()
-            .map(ScriptState::console_snapshot)
-            .unwrap_or_default();
-        let (value, count) = console_output_prefix(&snapshot, false)
-            .map_err(|error| self.to_js_error(error))?;
-        let result = to_js(&value).map_err(|error| self.to_js_error(error))?;
-        if let Some(st) = self.state.as_mut() {
-            st.discard_console_prefix(count);
-        }
-        Ok(result)
+        self.take_console_prefix(false)
     }
 
     /// Drain a bounded prefix of the console lines produced so far, in order, as
@@ -2636,19 +2599,7 @@ impl Engine {
     /// same buffers `takeOutput` drains.
     #[wasm_bindgen(js_name = takeConsole)]
     pub fn take_console(&mut self) -> Result<JsValue, JsValue> {
-        self.ensure_live()?;
-        let snapshot = self
-            .state
-            .as_ref()
-            .map(ScriptState::console_snapshot)
-            .unwrap_or_default();
-        let (value, count) = console_output_prefix(&snapshot, true)
-            .map_err(|error| self.to_js_error(error))?;
-        let result = to_js(&value).map_err(|error| self.to_js_error(error))?;
-        if let Some(st) = self.state.as_mut() {
-            st.discard_console_prefix(count);
-        }
-        Ok(result)
+        self.take_console_prefix(true)
     }
 
     /// The console entries a failed initialization produced before its
@@ -2712,6 +2663,24 @@ impl Default for Engine {
 }
 
 impl Engine {
+    // Only discard records after the page has crossed the host boundary.
+    #[inline(never)]
+    fn take_console_prefix(&mut self, tagged: bool) -> Result<JsValue, JsValue> {
+        self.ensure_live()?;
+        let snapshot = self
+            .state
+            .as_ref()
+            .map(ScriptState::console_snapshot)
+            .unwrap_or_default();
+        let (value, count) = console_output_prefix(&snapshot, tagged)
+            .map_err(|error| self.to_js_error(error))?;
+        let result = to_js(&value).map_err(|error| self.to_js_error(error))?;
+        if let Some(st) = self.state.as_mut() {
+            st.discard_console_prefix(count);
+        }
+        Ok(result)
+    }
+
     fn ensure_live(&self) -> Result<(), JsValue> {
         if self.disposed {
             self.note_error_kind("usage");
@@ -2734,6 +2703,21 @@ impl Engine {
 
     fn to_js_error(&self, error: String) -> JsValue {
         engine_js_error(&self.last_error_kind, error)
+    }
+
+    // Keep validation outside the RefCell borrow. Only installation is
+    // shared here, each bridge retains its own slot and capabilities.
+    #[inline(never)]
+    fn install_bridge(
+        &self,
+        bridge: JsValue,
+        label: &str,
+        slot: fn(&mut Bridges) -> &mut Option<js_sys::Object>,
+    ) -> Result<(), JsValue> {
+        self.ensure_host_configuration_open()?;
+        let object = require_bridge(bridge, label)?;
+        *slot(&mut self.bridges.borrow_mut()) = Some(object);
+        Ok(())
     }
 
     fn ensure_host_configuration_open(&self) -> Result<(), JsValue> {
@@ -3405,7 +3389,7 @@ impl PhpApp {
             .map_err(|_| JsValue::from_str("SyntaxError: invalid overlay JSON"))?;
         let mut budget = HostValueBudget::new(262_144, MAX_PROJECT_VFS_BYTES.saturating_mul(2));
         let mut seen = None;
-        let val = from_js_bounded(&parsed, 0, &mut seen, &mut budget).map_err(to_js_error)?;
+        let val = from_js_bounded(&parsed, &mut seen, &mut budget).map_err(to_js_error)?;
         let HostValue::Object(entries) = val else {
             return Err(JsValue::from_str("TypeError: overlay JSON must be an object"));
         };
@@ -4534,6 +4518,90 @@ fn to_js(v: &HostValue) -> Result<JsValue, String> {
     to_js_bounded(v, &mut budget)
 }
 
+fn scope_name(scope: SymbolScope) -> &'static str {
+    match scope {
+        SymbolScope::Function => "function",
+        SymbolScope::Variable => "variable",
+    }
+}
+
+/// Slot metadata has a fixed shape. Encode it from borrowed symbols,
+/// charging the same nodes and strings as the general host-value walk.
+fn symbol_slots_json(syms: &[Symbol], budget: &mut HostValueBudget) -> Result<String, String> {
+    use std::fmt::Write;
+    budget.charge_node()?;
+    budget.ensure_nodes(syms.len())?;
+    let mut out = String::with_capacity(2 + 40 * syms.len());
+    out.push('{');
+    for (i, s) in syms.iter().enumerate() {
+        let scope = scope_name(s.scope);
+        budget.charge_string(&s.name)?;
+        budget.charge_node()?;
+        budget.ensure_nodes(2)?;
+        budget.charge_string("index")?;
+        budget.charge_node()?;
+        budget.charge_string("scope")?;
+        budget.charge_node()?;
+        budget.charge_string(scope)?;
+        if i != 0 {
+            out.push(',');
+        }
+        write_json_string(&s.name, &mut out);
+        let _ = write!(out, ":{{\"index\":{},\"scope\":\"{}\"}}", s.index, scope);
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn symbol_slots_to_js(syms: &[Symbol]) -> Result<JsValue, String> {
+    let text = symbol_slots_json(syms, &mut HostValueBudget::default())?;
+    if syms.len() >= 2 {
+        if let Ok(value) = js_sys::JSON::parse(&text) {
+            return Ok(value);
+        }
+    }
+    // Match to_js_inner's small-object and failed-parse fallback. The
+    // complete conversion has already passed the shared budget above.
+    let out = js_sys::Object::new();
+    for s in syms {
+        let value = to_js(&HostValue::Object(vec![
+            ("index".into(), HostValue::Number(s.index as f64)),
+            ("scope".into(), HostValue::String(scope_name(s.scope).into())),
+        ]))?;
+        define_own(&out, &s.name, &value)?;
+    }
+    if !syms.is_empty() {
+        release_data_descriptor();
+    }
+    Ok(out.into())
+}
+
+#[cfg(test)]
+#[test]
+fn slot_metadata_matches_host_value_encoding_and_limits() {
+    let syms = [
+        Symbol { name: "__proto__".into(), index: 0, scope: SymbolScope::Function },
+        Symbol { name: "x\"\\\nλ".into(), index: u32::MAX, scope: SymbolScope::Variable },
+    ];
+    let expected = HostValue::Object(syms.iter().map(|s| {
+        (s.name.clone(), HostValue::Object(vec![
+            ("index".into(), HostValue::Number(s.index as f64)),
+            ("scope".into(), HostValue::String(scope_name(s.scope).into())),
+        ]))
+    }).collect());
+    let mut text = String::new();
+    let mut budget = HostValueBudget::default();
+    assert!(write_json(&expected, &mut text, &mut budget));
+    let nodes = budget.nodes_used();
+    let bytes = budget.string_bytes_used();
+    let mut exact = HostValueBudget::new(nodes, bytes);
+    assert_eq!(symbol_slots_json(&syms, &mut exact).unwrap(), text);
+    assert_eq!(exact.nodes_used(), nodes);
+    assert_eq!(exact.string_bytes_used(), bytes);
+    assert!(symbol_slots_json(&syms, &mut HostValueBudget::new(nodes - 1, bytes)).is_err());
+    assert!(symbol_slots_json(&syms, &mut HostValueBudget::new(nodes, bytes - 1)).is_err());
+}
+
 /// Append `v` to `out` as JSON, charging `budget` exactly as
 /// [`to_js_bounded`] would, node for node and byte for byte. `false` -- with
 /// `out` and `budget` then part-written -- for a value JSON cannot carry
@@ -4926,10 +4994,22 @@ fn release_data_descriptor() {
 fn from_js(v: &JsValue) -> Result<HostValue, String> {
     let mut budget = HostValueBudget::default();
     let mut seen: Option<js_sys::WeakSet<js_sys::Object>> = None;
-    from_js_bounded(v, 0, &mut seen, &mut budget)
+    from_js_bounded(v, &mut seen, &mut budget)
 }
 
+// The root is already borrowed for the traversal. Remember it directly
+// and allocate a WeakSet only on entry to a nested container. Primitive
+// argument lists therefore need no host-side cycle tracker.
 fn from_js_bounded(
+    v: &JsValue,
+    seen: &mut Option<js_sys::WeakSet<js_sys::Object>>,
+    budget: &mut HostValueBudget,
+) -> Result<HostValue, String> {
+    from_js_inner(v, v, 0, seen, budget)
+}
+
+fn from_js_inner(
+    root: &JsValue,
     v: &JsValue,
     depth: usize,
     seen: &mut Option<js_sys::WeakSet<js_sys::Object>>,
@@ -4987,39 +5067,37 @@ fn from_js_bounded(
         }
         return Ok(HostValue::Float32Array(copy.to_vec()));
     }
-    if checked_is_array(v, "host value")? {
-        let object: js_sys::Object = v.clone().unchecked_into();
-        if seen.as_ref().is_some_and(|s| s.has(&object)) {
+    let array = checked_is_array(v, "host value")?;
+    if !array && (v.is_function() || !v.is_object()) {
+        return Ok(HostValue::Opaque);
+    }
+    let object = v.unchecked_ref::<js_sys::Object>();
+    if depth == 0 {
+        if let Some(set) = seen.as_ref() {
+            set.add(object);
+        }
+    } else {
+        let set = seen.get_or_insert_with(|| {
+            let stack = js_sys::WeakSet::<js_sys::Object>::new_typed();
+            stack.add(root.unchecked_ref());
+            stack
+        });
+        if set.has(object) {
             return Ok(HostValue::Null);
         }
-        seen.get_or_insert_with(js_sys::WeakSet::<js_sys::Object>::new_typed)
-            .add(&object);
-        let result = (|| {
+        set.add(object);
+    }
+    let result = (|| {
+        if array {
             let len = checked_array_length(v, "host array")?;
             budget.ensure_nodes(len as usize)?;
             let mut items = Vec::with_capacity(len as usize);
             for i in 0..len {
                 let value = checked_array_get(v, i, "host array")?;
-                items.push(from_js_bounded(&value, depth + 1, seen, budget)?);
+                items.push(from_js_inner(root, &value, depth + 1, seen, budget)?);
             }
             Ok(HostValue::Array(items))
-        })();
-        if let Some(s) = seen.as_ref() {
-            s.delete(&object);
-        }
-        return result;
-    }
-    if v.is_function() {
-        return Ok(HostValue::Opaque);
-    }
-    if v.is_object() {
-        let object: js_sys::Object = v.clone().unchecked_into();
-        if seen.as_ref().is_some_and(|s| s.has(&object)) {
-            return Ok(HostValue::Null);
-        }
-        seen.get_or_insert_with(js_sys::WeakSet::<js_sys::Object>::new_typed)
-            .add(&object);
-        let result = (|| {
+        } else {
             let keys: JsValue = try_object_keys(v)
                 .map_err(|_| inspection_error("host object"))?
                 .into();
@@ -5053,16 +5131,15 @@ fn from_js_bounded(
                 if val.is_function() {
                     continue;
                 }
-                pairs.push((name, from_js_bounded(&val, depth + 1, seen, budget)?));
+                pairs.push((name, from_js_inner(root, &val, depth + 1, seen, budget)?));
             }
             Ok(HostValue::Object(pairs))
-        })();
-        if let Some(s) = seen.as_ref() {
-            s.delete(&object);
         }
-        return result;
+    })();
+    if let Some(set) = seen.as_ref() {
+        set.delete(object);
     }
-    Ok(HostValue::Opaque)
+    result
 }
 
 #[cfg(test)]

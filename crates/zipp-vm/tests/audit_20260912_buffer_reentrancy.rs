@@ -12,6 +12,112 @@ fn run_lines(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn transfers_copy_the_live_prefix_and_detach_only_after_success() {
+    let out = run_lines(
+        r#"
+        for (const method of ["transfer", "transferToFixedLength", "transferToImmutable"]) {
+            const b = new ArrayBuffer(5, { maxByteLength: 8 });
+            const view = new Uint8Array(b);
+            view.set([1, 2, 3, 4, 5]);
+            const moved = b[method]({ valueOf() {
+                b.resize(2);
+                new Uint8Array(b)[1] = 7;
+                return 4;
+            } });
+            console.log(b.detached, view.length, moved.resizable, moved.maxByteLength,
+                        moved.immutable, new Uint8Array(moved).join(","));
+            const small = new Uint8Array([8, 9, 10]).buffer[method](1);
+            console.log(small.byteLength, new Uint8Array(small)[0], new ArrayBuffer(1)[method](0).byteLength);
+            const src = new Uint8Array([12]).buffer;
+            try { src[method](-1); } catch (e) { console.log(e.name, src.detached); }
+            try { src[method]({ valueOf() { src.transfer(); return 2; } }); }
+            catch (e) { console.log(e.name, src.detached); }
+            // ToIndex still runs on the detached source.
+            try { src[method](-1); } catch (e) { console.log(e.name); }
+        }
+        "#,
+    );
+    let mut expected = Vec::new();
+    for flags in [
+        "true 0 true 8 false 1,7,0,0",
+        "true 0 false 4 false 1,7,0,0",
+        "true 0 false 4 true 1,7,0,0",
+    ] {
+        expected.extend([flags, "1 8 0", "RangeError false", "TypeError true", "RangeError"]);
+    }
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn transfer_preserves_a_resizable_maximum_without_widening_it() {
+    assert_eq!(
+        run_lines(
+            r#"
+            const b = new ArrayBuffer(2, { maxByteLength: 3 });
+            const v = new Uint8Array(b);
+            v[0] = 41;
+            try { b.transfer({ valueOf() { v[1] = 42; return 4; } }); }
+            catch (e) { console.log(e.name, b.detached, b.byteLength, b.maxByteLength, v.join(",")); }
+            const moved = b.transfer(3);
+            console.log(b.detached, moved.resizable, moved.maxByteLength, new Uint8Array(moved).join(","));
+            const fixed = moved.transferToFixedLength(4);
+            console.log(moved.detached, fixed.resizable, fixed.byteLength, fixed.transfer(5).byteLength);
+            const src = new ArrayBuffer(1, { maxByteLength: 1 });
+            console.log(src.transferToImmutable(2).byteLength, src.detached);
+            "#,
+        ),
+        [
+            "RangeError false 2 3 41,42",
+            "true true 3 41,42,0",
+            "true false 4 5",
+            "2 true",
+        ]
+    );
+}
+
+#[test]
+fn immutable_slice_copies_a_range_and_rechecks_coercion() {
+    assert_eq!(
+        run_lines(
+            r#"
+            const b = new ArrayBuffer(4, { maxByteLength: 8 });
+            new Uint8Array(b).set([1, 2, 3, 4]);
+            const copy = b.sliceToImmutable(1, -1);
+            new Uint8Array(b)[1] = 9;
+            console.log(copy.immutable, new Uint8Array(copy).join(","), b.sliceToImmutable(4, 1).byteLength);
+            try { b.sliceToImmutable(1, { valueOf() { b.resize(2); return 3; } }); }
+            catch (e) { console.log(e.name); }
+            try { b.sliceToImmutable({ valueOf() { b.transfer(); return 1; } }); }
+            catch (e) { console.log(e.name); }
+            "#,
+        ),
+        ["true 2,3 0", "RangeError", "TypeError"]
+    );
+}
+
+#[cfg(feature = "instrument")]
+#[test]
+fn refused_transfer_leaves_the_original_buffer_readable() {
+    use zipp_vm::embed::{compile_script, JsValue};
+
+    let mut state = compile_script(
+        "var source = new Uint8Array([41]).buffer;
+         function moveIt() { source.transferToImmutable(16 * 1024 * 1024); }
+         function read() { return new Uint8Array(source)[0]; }",
+    )
+    .expect("compiles");
+    state.set_limits(u64::MAX, None);
+    state.run_init().expect("runs");
+    let ceiling = state.heap_bytes() + (1 << 20);
+    state.set_heap_limit(ceiling);
+    let result = state.call_global("moveIt", &[]);
+    assert!(result.is_err_and(|e| e.contains("memory budget")));
+    state.set_limits(u64::MAX, None);
+    state.set_heap_limit(ceiling);
+    assert_eq!(state.call_global("read", &[]), Ok(JsValue::Number(41.0)));
+}
+
+#[test]
 fn buffer_slice_keeps_requested_length_when_argument_coercion_shrinks_source() {
     assert_eq!(
         run_lines(

@@ -1421,16 +1421,17 @@ impl<'p> Vm<'p> {
 
     /// Ultra-lean inline fast path for `CallWithThisDv` hitting `dv_cache`
     /// (zero `HeapObj::DataView` / `HeapObj::ArrayBuffer` lookups). Returns
-    /// `DV_SITE_DECLINE` on any cache miss, OOB, or edge case.
+    /// `DV_SITE_DECLINE` on any cache miss, OOB, or edge case. The loop
+    /// runner can predict a numeric getter by name. `usize::MAX` resolves
+    /// the actual accessor dynamically, including setters and aliases.
     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
     #[inline(always)]
-    pub(crate) fn dataview_site_captured_cached(
+    pub(crate) fn dataview_site_captured_cached<const GETTER: usize>(
         &self,
         recv: Value,
         callee: Value,
-        base: usize,
-        arg_base: u16,
         argc: u16,
+        arg: impl Fn(usize) -> Value,
     ) -> u64 {
         if !recv.is_heap() || !callee.is_heap() || !self.realm_global_objs.is_empty() {
             return DV_SITE_DECLINE;
@@ -1444,7 +1445,14 @@ impl<'p> Vm<'p> {
         {
             return DV_SITE_DECLINE;
         }
-        let slot = if self.dataview_native_base != 0 {
+        let slot = if GETTER < 8 {
+            // Match the function captured before evaluating the arguments,
+            // not the current property. Boot natives are pinned for VM life.
+            if callee.bits() != self.dataview_numeric_getter_bits[GETTER] {
+                return DV_SITE_DECLINE;
+            }
+            GETTER
+        } else if self.dataview_native_base != 0 {
             let s = callee.heap_index().wrapping_sub(self.dataview_native_base) as usize;
             if s < 20 {
                 s
@@ -1460,15 +1468,14 @@ impl<'p> Vm<'p> {
             };
             id.wrapping_sub(native::DV_METHOD_BASE) as usize
         };
-        let at = base + arg_base as usize;
         let argc = argc as usize;
-        let position = if argc > 0 { self.regs[at] } else { Value::UNDEFINED };
+        let position = if argc > 0 { arg(0) } else { Value::UNDEFINED };
         if !position.is_int() || position.as_int() < 0 {
             return DV_SITE_DECLINE;
         }
         let pos = position.as_int() as usize;
         if slot < 8 {
-            let flag = if argc > 1 { self.regs[at + 1] } else { Value::UNDEFINED };
+            let flag = if GETTER > 1 && argc > 1 { arg(1) } else { Value::UNDEFINED };
             let Some(little) = flag.truthy_primitive() else {
                 return DV_SITE_DECLINE;
             };
@@ -1478,8 +1485,8 @@ impl<'p> Vm<'p> {
                 None => DV_SITE_DECLINE,
             }
         } else if (10..=17).contains(&slot) {
-            let value = if argc > 1 { self.regs[at + 1] } else { Value::UNDEFINED };
-            let flag = if argc > 2 { self.regs[at + 2] } else { Value::UNDEFINED };
+            let value = if argc > 1 { arg(1) } else { Value::UNDEFINED };
+            let flag = if argc > 2 { arg(2) } else { Value::UNDEFINED };
             let Some(little) = flag.truthy_primitive() else {
                 return DV_SITE_DECLINE;
             };
@@ -1513,7 +1520,8 @@ impl<'p> Vm<'p> {
     ) -> u64 {
         #[cfg(not(feature = "safe-sandbox"))]
         {
-            let fast = self.dataview_site_captured_cached(recv, callee, base, arg_base, argc);
+            let at = base + arg_base as usize;
+            let fast = self.dataview_site_captured_cached::<{ usize::MAX }>(recv, callee, argc, |i| self.regs[at + i]);
             if fast != DV_SITE_DECLINE {
                 return fast;
             }
@@ -1906,7 +1914,9 @@ impl<'p> Vm<'p> {
             Some(length)
         }
     }
-    pub(crate) fn alloc_array_buffer(&mut self, byte_len: usize) -> Result<u32, Thrown> {
+
+    /// Check and reserve the complete destination before copying any bytes.
+    fn reserve_array_buffer(&mut self, byte_len: usize) -> Result<Vec<u8>, Thrown> {
         #[cfg(feature = "instrument")]
         self.instrument_preflight_heap_growth(byte_len)
             .map_err(|message| Thrown(message.into()))?;
@@ -1914,7 +1924,35 @@ impl<'p> Vm<'p> {
         bytes
             .try_reserve_exact(byte_len)
             .map_err(|_| Thrown::from_static("RangeError: ArrayBuffer allocation failed"))?;
-        bytes.resize(byte_len, 0u8);
+        Ok(bytes)
+    }
+
+    pub(crate) fn alloc_array_buffer(&mut self, byte_len: usize) -> Result<u32, Thrown> {
+        let mut bytes = self.reserve_array_buffer(byte_len)?;
+        bytes.resize(byte_len, 0);
+        Ok(self.publish_array_buffer(bytes))
+    }
+
+    /// Copy a validated local buffer range into a fresh ArrayBuffer.
+    /// Transfers may request a longer destination, in which case only
+    /// the newly exposed tail needs to be zeroed.
+    pub(crate) fn copy_local_array_buffer(
+        &mut self,
+        src: u32,
+        start: usize,
+        len: usize,
+    ) -> Result<u32, Thrown> {
+        let mut bytes = self.reserve_array_buffer(len)?;
+        if let HeapObj::ArrayBuffer { data, .. } = self.heap.get(src) {
+            let tail = &data[start..];
+            bytes.extend_from_slice(&tail[..len.min(tail.len())]);
+        }
+        bytes.resize(len, 0);
+        Ok(self.publish_array_buffer(bytes))
+    }
+
+    /// Install bytes initialized in a buffer from reserve_array_buffer.
+    fn publish_array_buffer(&mut self, bytes: Vec<u8>) -> u32 {
         let idx = self.heap.alloc(HeapObj::ArrayBuffer {
             data: bytes.into(),
             detached: false,
@@ -1935,8 +1973,9 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        Ok(idx)
+        idx
     }
+
     /// Allocate a SharedArrayBuffer: TRULY-SHARED bytes (`AbData::Shared`, so a
     /// worker agent handed this buffer aliases the same memory), marked in
     /// `shared_buffers` and linked to %SharedArrayBuffer.prototype%. A growable
@@ -2004,6 +2043,15 @@ impl<'p> Vm<'p> {
         Value::heap(idx)
     }
 
+    /// Publish an exactly sized, budget-checked ArrayBuffer. The temporary
+    /// decode or UTF-8 buffer may have spare capacity that must not be retained.
+    pub(crate) fn alloc_u8_array_copy(&mut self, bytes: &[u8]) -> Result<Value, Thrown> {
+        let mut data = self.reserve_array_buffer(bytes.len())?;
+        data.extend_from_slice(bytes);
+        let buf = self.publish_array_buffer(data);
+        Ok(self.alloc_typed_array(buf, 1, 0, bytes.len()))
+    }
+
     /// True if `v` is a (primitive) String value.
     pub(crate) fn is_string_value(&self, v: Value) -> bool {
         v.is_heap()
@@ -2013,34 +2061,44 @@ impl<'p> Vm<'p> {
             )
     }
 
-    /// Read the base64-DECODE options object (fromBase64/setFromBase64): returns
-    /// (base64url?, lastChunkHandling) where lch is 0=loose, 1=strict,
-    /// 2=stop-before-partial. `alphabet` is Get first, then `lastChunkHandling`
-    /// (the observable order); each must be undefined or an exact allowed string
-    /// (no ToString coercion), else TypeError.
+    /// Read the alphabet before either lastChunkHandling or omitPadding.
+    /// Callers handle omitted options. An explicit value must be an object.
+    pub(crate) fn read_b64_alphabet(&mut self, opts: Value, encode: bool) -> Result<bool, Thrown> {
+        if !self.is_object_value(opts) {
+            return Err(Thrown::from_static(if encode {
+                "TypeError: toBase64 options must be an object"
+            } else {
+                "TypeError: base64 options must be an object"
+            }));
+        }
+        let a = self.get_prop(opts, "alphabet")?;
+        if a == Value::UNDEFINED {
+            return Ok(false);
+        }
+        if !self.is_string_value(a) {
+            return Err(Thrown::from_static(if encode {
+                "TypeError: toBase64 alphabet must be a string"
+            } else {
+                "TypeError: base64 alphabet must be a string"
+            }));
+        }
+        match self.to_js_string(a)?.as_str() {
+            "base64" => Ok(false),
+            "base64url" => Ok(true),
+            _ => Err(Thrown::from_static(if encode {
+                "TypeError: toBase64 alphabet must be \"base64\" or \"base64url\""
+            } else {
+                "TypeError: base64 alphabet must be \"base64\" or \"base64url\""
+            })),
+        }
+    }
+
+    /// Last chunk mode is 0 for loose, 1 for strict and 2 for stop-before-partial.
     pub(crate) fn read_b64_decode_opts(&mut self, opts: Value) -> Result<(bool, u8), Thrown> {
         if opts == Value::UNDEFINED {
             return Ok((false, 0));
         }
-        if !self.is_object_value(opts) {
-            return Err(Thrown::from_static("TypeError: base64 options must be an object"));
-        }
-        let a = self.get_prop(opts, "alphabet")?;
-        let url = if a == Value::UNDEFINED {
-            false
-        } else if self.is_string_value(a) {
-            match self.to_js_string(a)?.as_str() {
-                "base64" => false,
-                "base64url" => true,
-                _ => {
-                    return Err(Thrown::from_static(
-                        "TypeError: base64 alphabet must be \"base64\" or \"base64url\"",
-                    ))
-                }
-            }
-        } else {
-            return Err(Thrown::from_static("TypeError: base64 alphabet must be a string"));
-        };
+        let url = self.read_b64_alphabet(opts, false)?;
         let l = self.get_prop(opts, "lastChunkHandling")?;
         let lch = if l == Value::UNDEFINED {
             0u8
@@ -2076,44 +2134,29 @@ impl<'p> Vm<'p> {
         ))
     }
 
-    /// The live bytes of a Uint8Array view (`None` if its buffer is detached or
-    /// out of bounds).
-    pub(crate) fn u8_bytes(&self, idx: u32) -> Option<Vec<u8>> {
-        let len = self.ta_effective_len(idx)?;
-        let (buffer, off) = match self.heap.get(idx) {
-            HeapObj::TypedArray {
-                buffer,
-                byte_offset,
-                ..
-            } => (*buffer, *byte_offset),
-            _ => return None,
+    /// Borrow the validated length after option getters and output preflight.
+    /// A shared buffer may grow concurrently, so retain the original length.
+    pub(crate) fn u8_bytes(&self, idx: u32, len: usize) -> Option<&[u8]> {
+        let HeapObj::TypedArray { buffer, byte_offset, .. } = self.heap.get(idx) else {
+            return None;
         };
-        match self.heap.get(buffer) {
-            HeapObj::ArrayBuffer { data, detached } if !*detached => {
-                Some(data[off..off + len].to_vec())
-            }
+        match self.heap.get(*buffer) {
+            HeapObj::ArrayBuffer { data, detached: false } => data.get(*byte_offset..)?.get(..len),
             _ => None,
         }
     }
 
-    /// Write `bytes` into a Uint8Array view starting at element 0 (bytes beyond the
-    /// view are ignored; the caller bounds the slice to the view length).
+    /// Callers cap writes at the view's live length. Keep a final check on
+    /// the backing store for a detached or out-of-bounds destination.
     pub(crate) fn u8_write(&mut self, idx: u32, bytes: &[u8]) {
         let (buffer, off) = match self.heap.get(idx) {
-            HeapObj::TypedArray {
-                buffer,
-                byte_offset,
-                ..
-            } => (*buffer, *byte_offset),
+            HeapObj::TypedArray { buffer, byte_offset, .. } => (*buffer, *byte_offset),
             _ => return,
         };
-        if let HeapObj::ArrayBuffer { data, detached } = self.heap.get_mut(buffer) {
-            if !*detached {
-                for (i, &b) in bytes.iter().enumerate() {
-                    if off + i < data.len() {
-                        data[off + i] = b;
-                    }
-                }
+        if let HeapObj::ArrayBuffer { data, detached: false } = self.heap.get_mut(buffer) {
+            if let Some(dst) = data.get_mut(off..) {
+                let n = dst.len().min(bytes.len());
+                dst[..n].copy_from_slice(&bytes[..n]);
             }
         }
     }
@@ -3690,32 +3733,21 @@ impl<'p> Vm<'p> {
             }
             return Ok(ta);
         }
-        // new TA(length): ToIndex (undefined/NaN -> 0, fractional truncates,
-        // negative/too-large -> RangeError, Symbol/BigInt -> TypeError).
-        let length = if a0 == Value::UNDEFINED {
-            0
-        } else {
-            self.to_index(a0)?
-        };
-        if length > (MAX_ARRAY_BUFFER_LEN / size as i64) as usize {
+        self.typed_array_with_length(kind, a0)
+    }
+
+    /// Primitive length form: validate the element count before multiplication
+    /// and use the same budgeted allocation for direct and derived constructors.
+    pub(crate) fn typed_array_with_length(&mut self, kind: u8, arg: Value) -> Result<Value, Thrown> {
+        let length = self.to_index(arg)?;
+        let size = native::TA_KINDS[kind as usize].1;
+        if length > MAX_ARRAY_BUFFER_LEN as usize / size {
             return Err(Thrown::from_static(
                 "RangeError: typed array length exceeds the maximum",
             ));
         }
         let buf = self.alloc_array_buffer(length * size)?;
         Ok(self.alloc_typed_array(buf, kind, 0, length))
-    }
-
-    /// Strict ToIndex (the immutable-ArrayBuffer methods): ToNumber rejects
-    /// BigInt/Symbol with TypeError (the lenient to_number converts BigInt);
-    /// NaN -> 0; truncates; negative or beyond 2^53-1 -> RangeError.
-    pub(crate) fn to_index_strict(&mut self, v: Value) -> Result<usize, Thrown> {
-        let n = self.to_number_strict(v)?;
-        let n = if n.is_nan() { 0.0 } else { n.trunc() };
-        if n < 0.0 || n > 9007199254740991.0 {
-            return Err(Thrown::from_static("RangeError: index out of range"));
-        }
-        Ok(n as usize)
     }
 
     /// ta_rel_index with strict ToNumber (BigInt/Symbol -> TypeError): resolve a

@@ -176,16 +176,12 @@ pub fn compile_source(source: &str, frontend: Frontend) -> Result<CompiledSource
     let language = frontend.language();
     let state = match frontend {
         Frontend::JavaScript { goal } => js::compile(source, goal)?,
-        Frontend::Python {
-            mode: PythonMode::Module,
-        }
-        | Frontend::TypeScript
-        | Frontend::Php {
-            mode: PhpMode::Script,
-        }
-        | Frontend::Rust {
-            mode: RustMode::Script,
-        } => self::language(language).compile(source)?,
+        // Static calls keep the language registry and developer-only methods
+        // out of hosts that only need compilation, including the Wasm engine.
+        Frontend::Python { mode: PythonMode::Module } => python::Python.compile(source)?,
+        Frontend::TypeScript => ts::TypeScript.compile(source)?,
+        Frontend::Php { mode: PhpMode::Script } => php::Php.compile(source)?,
+        Frontend::Rust { mode: RustMode::Script } => rust::Rust.compile(source)?,
     };
     Ok(CompiledSource { language, state })
 }

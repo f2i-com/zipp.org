@@ -312,6 +312,28 @@ const PER = 15000;
   say('a write, then another branch', sum, count, other.v);
 }
 
+// A class check proves method identity only until a possible mutation.
+{
+  class Reader {
+    get active() { return this.i >= 0; }
+    value(n) { if (n < 0) throw n; return n + this.i; }
+    read(change) {
+      if (!this.active) return -1;
+      if (change) change(this);
+      return this.value(10);
+    }
+  }
+  const reader = new Reader();
+  reader.i = 1;
+  function noop() {}
+  for (let i = 0; i < 1500; i++) {
+    if (reader.read(i & 1 ? noop : null) !== 11) throw Error("warm read");
+  }
+  const own = reader.read(o => { o.value = () => 21; });
+  delete reader.value;
+  const proto = reader.read(() => { Reader.prototype.value = () => 31; });
+  say('class dispatch', own, proto, reader.read(null));
+}
 console.log(lines.join('\n'));
 "##;
 
@@ -345,12 +367,37 @@ fn partial_inline_answers() {
         r##"a captured variable: -10229238 | 216 | 27"##,
         r##"a sloppy this: 1806870 | 15000"##,
         r##"a write, then another branch: 746250 | 41250 | 11250"##,
+        r##"class dispatch: 21 | 31 | 31"##,
     ];
     let got = run_lines();
     for (i, want) in expected.iter().enumerate() {
         assert_eq!(got.get(i).map(String::as_str), Some(*want), "line {i}");
     }
     assert_eq!(got.len(), expected.len());
+}
+
+// The inlined addition returns a tagged string. Its value is still live
+// after the branch, where both predecessors must feed a tagged phi.
+#[test]
+fn inline_string_result_survives_a_branch() {
+    let out = zipp_vm::run(
+        r#"
+        "use strict";
+        function append(a, b) { return a + b; }
+        function check(i) {
+            const value = append("a", "z");
+            if ((i & 1) === 0) i++;
+            if (value !== "az") throw Error(i);
+            return i;
+        }
+        let n = 0;
+        for (let i = 0; i < 10000; ++i) n += check(i);
+        console.log(n);
+        "#,
+    )
+    .unwrap();
+    assert!(out.error.is_none(), "{:?}", out.errput);
+    assert_eq!(out.output.join("\n").trim(), "50000000");
 }
 
 #[test]

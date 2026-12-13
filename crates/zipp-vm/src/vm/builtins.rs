@@ -88,6 +88,7 @@ env_off_switch! {
 pub(super) const STR_MEMO_CHAR_CODE_AT: usize = 0;
 const STR_MEMO_CHAR_AT: usize = 1;
 const STR_MEMO_INDEX_OF: usize = 2;
+pub(super) const STR_MEMO_INCLUDES: usize = 8;
 const STR_MEMO_AT: usize = 18;
 pub(super) const STR_MEMO_TO_UPPER: usize = 19;
 pub(super) const STR_MEMO_TO_LOWER: usize = 20;
@@ -103,7 +104,7 @@ pub(crate) fn str_memo_id(name: &str) -> Option<usize> {
         "split" => 5,
         "trim" => 6,
         "replace" => 7,
-        "includes" => 8,
+        "includes" => STR_MEMO_INCLUDES,
         "startsWith" => 9,
         "endsWith" => 10,
         "padStart" => 11,
@@ -1253,6 +1254,16 @@ impl<'p> Vm<'p> {
                 true
             }
             HeapObj::Str(_) | HeapObj::Cons { .. } => false,
+            // Capture before evaluating the arguments, as an ordinary Get
+            // would. The call checks the captured function independently.
+            HeapObj::RegExp(_)
+                if self.regexp_proto != 0
+                    && self.realm_global_objs.is_empty()
+                    && self.active_realm.is_none()
+                    && self.deferred_ns_state.is_empty() =>
+            {
+                return self.regexp_builtin_method(idx, name).map(|(_, f)| f.bits());
+            }
             HeapObj::Map { .. } | HeapObj::Set(_) => {
                 let kind = if matches!(self.heap.get(idx), HeapObj::Map { .. }) {
                     4
@@ -3164,12 +3175,7 @@ impl<'p> Vm<'p> {
         // needs `exec` to be intrinsic (RegExpExec reads it), and the natives already
         // check that and fall back correctly, so only the entry point is guarded here.
         if matches!(name, "test" | "exec") && matches!(self.heap.get(idx), HeapObj::RegExp(_)) {
-            let want = if name == "test" {
-                native::REGEXP_TEST
-            } else {
-                native::REGEXP_EXEC
-            };
-            if self.regexp_method_is_intrinsic(idx, name, want) {
+            if let Some((want, _)) = self.regexp_builtin_method(idx, name) {
                 let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
                 return self.call_native(want, recv, &[a0]).map(Some);
             }
@@ -3778,7 +3784,7 @@ impl<'p> Vm<'p> {
                 // constructors (and `super()` from a subclass) set, the same one
                 // `Error.isError` reads. Not the `name` string — a renamed error
                 // is still an Error, and `{name: "TypeError"}` is not one.
-                _ if self.error_data.contains(&this.heap_index()) => "Error",
+                _ if self.error_stacks.contains_key(&this.heap_index()) => "Error",
                 _ => "Object",
             }
         } else if this.is_number() {
@@ -5229,58 +5235,6 @@ impl<'p> Vm<'p> {
                 }
                 Ok(Some(Value::heap(new_idx)))
             }
-            // ES2026: copy the buffer's bytes into a new IMMUTABLE ArrayBuffer and
-            // detach the original (transfer semantics).
-            "transferToImmutable" => {
-                self.require_buffer_unpinned(idx, "transfer")?;
-                // ArrayBufferCopyAndDetach order: the newLength ToIndex coercion
-                // (observable; may itself detach) runs BEFORE the detached and
-                // immutable receiver checks.
-                let new_len = match args.first() {
-                    Some(&v) if v != Value::UNDEFINED => {
-                        let n = self.to_index_strict(v)?;
-                        if n > super::typedarray::MAX_ARRAY_BUFFER_LEN as usize {
-                            return Err(Thrown::from_static("RangeError: invalid ArrayBuffer length"));
-                        }
-                        n
-                    }
-                    _ => len,
-                };
-                if matches!(
-                    self.heap.get(idx),
-                    HeapObj::ArrayBuffer { detached: true, .. }
-                ) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Cannot transfer a detached ArrayBuffer",
-                    ));
-                }
-                if self.immutable_buffers.contains(&idx) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Cannot transfer an immutable ArrayBuffer",
-                    ));
-                }
-                // The newLength coercion above may have pinned it.
-                self.require_buffer_unpinned(idx, "transfer")?;
-                let bytes: Vec<u8> = match self.heap.get(idx) {
-                    HeapObj::ArrayBuffer { data, .. } => data.to_vec(),
-                    _ => Vec::new(),
-                };
-                let new_idx = self.alloc_array_buffer(new_len)?;
-                let n = bytes.len().min(new_len);
-                if let HeapObj::ArrayBuffer { data, .. } = self.heap.get_mut(new_idx) {
-                    data[..n].copy_from_slice(&bytes[..n]);
-                }
-                self.immutable_buffers.insert(new_idx);
-                // Detach the source. (A SAB never reaches transfer — the native
-                // brand check rejects shared receivers — so `data` is Local; the
-                // resize_bytes(0) clear keeps the quirk fast path total anyway.)
-                if let HeapObj::ArrayBuffer { data, detached } = self.heap.get_mut(idx) {
-                    data.resize_bytes(0);
-                    *detached = true;
-                }
-                self.bump_ab_detach_epoch();
-                Ok(Some(Value::heap(new_idx)))
-            }
             // ES2026: like slice but the result is an immutable ArrayBuffer.
             "sliceToImmutable" => {
                 // Spec order: a detached receiver throws BEFORE the start/end
@@ -5314,28 +5268,18 @@ impl<'p> Vm<'p> {
                         "TypeError: Cannot sliceToImmutable a detached ArrayBuffer",
                     ));
                 }
-                let slice: Vec<u8> = match self.heap.get(idx) {
-                    HeapObj::ArrayBuffer { data, .. } => {
-                        if data.len() < fin {
-                            return Err(Thrown::from_static(
-                                "RangeError: ArrayBuffer was resized below the resolved slice end",
-                            ));
-                        }
-                        data[start..fin].to_vec()
-                    }
-                    _ => Vec::new(),
-                };
-                let new_idx = self.alloc_array_buffer(slice.len())?;
-                if let HeapObj::ArrayBuffer { data, .. } = self.heap.get_mut(new_idx) {
-                    data.copy_from_slice(&slice);
+                if self.array_buffer_len(idx) < fin {
+                    return Err(Thrown::from_static(
+                        "RangeError: ArrayBuffer was resized below the resolved slice end",
+                    ));
                 }
+                let new_idx = self.copy_local_array_buffer(idx, start, fin - start)?;
                 self.immutable_buffers.insert(new_idx);
                 Ok(Some(Value::heap(new_idx)))
             }
-            // ES2024: copy the bytes into a NEW (mutable) ArrayBuffer of `newLength`
-            // bytes and detach the source. `transfer` preserves resizability (keeps
-            // maxByteLength); `transferToFixedLength` produces a fixed buffer.
-            "transfer" | "transferToFixedLength" => {
+            // ArrayBufferCopyAndDetach: all three methods copy the live
+            // prefix into a new local buffer. Only transfer keeps resizability.
+            "transfer" | "transferToFixedLength" | "transferToImmutable" => {
                 self.require_buffer_unpinned(idx, "transfer")?;
                 // ArrayBufferCopyAndDetach order: coerce newLength (observable)
                 // BEFORE the detached and immutable receiver checks.
@@ -5364,20 +5308,21 @@ impl<'p> Vm<'p> {
                 }
                 // The newLength coercion above may have pinned it.
                 self.require_buffer_unpinned(idx, "transfer")?;
-                let bytes: Vec<u8> = match self.heap.get(idx) {
-                    HeapObj::ArrayBuffer { data, .. } => data.to_vec(),
-                    _ => Vec::new(),
+                // Only transfer() preserves resizability. Reject an impossible
+                // destination before allocating or detaching the source.
+                let max = if name == "transfer" {
+                    self.ab_max.get(&idx).copied()
+                } else {
+                    None
                 };
-                let new_idx = self.alloc_array_buffer(new_len)?;
-                let n = bytes.len().min(new_len);
-                if let HeapObj::ArrayBuffer { data, .. } = self.heap.get_mut(new_idx) {
-                    data[..n].copy_from_slice(&bytes[..n]);
+                if max.is_some_and(|m| new_len > m as usize) {
+                    return Err(Thrown::from_static("RangeError: invalid ArrayBuffer length"));
                 }
-                // `transfer` keeps the source's resizability (maxByteLength).
-                if name == "transfer" {
-                    if let Some(&m) = self.ab_max.get(&idx) {
-                        self.ab_max.insert(new_idx, m.max(new_len as u32));
-                    }
+                let new_idx = self.copy_local_array_buffer(idx, 0, new_len)?;
+                if let Some(m) = max {
+                    self.ab_max.insert(new_idx, m);
+                } else if name == "transferToImmutable" {
+                    self.immutable_buffers.insert(new_idx);
                 }
                 if let HeapObj::ArrayBuffer { data, detached } = self.heap.get_mut(idx) {
                     data.resize_bytes(0);

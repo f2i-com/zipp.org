@@ -1492,7 +1492,7 @@ impl<'p> Vm<'p> {
     /// JS `SameValue` (Object.is): like SameValueZero but +0 and -0 are distinct.
     pub(crate) fn same_value(&self, a: Value, b: Value) -> bool {
         if a.is_number() && b.is_number() {
-            let (x, y) = (a.as_f64(), b.as_f64());
+            let (x, y) = (a.as_number_f64(), b.as_number_f64());
             if x == 0.0 && y == 0.0 {
                 return x.is_sign_negative() == y.is_sign_negative();
             }
@@ -1638,7 +1638,7 @@ impl<'p> Vm<'p> {
         if other.is_number() {
             // EXACT mathematical comparison — `x as f64` would round a large
             // i128/Big and wrongly equal a nearby Number.
-            return x.cmp_f64(other.as_f64()) == Some(std::cmp::Ordering::Equal);
+            return x.cmp_f64(other.as_number_f64()) == Some(std::cmp::Ordering::Equal);
         }
         if other.is_heap() && self.heap.is_str_like(other.heap_index()) {
             if let Some(s) = self.heap.str_cow(other.heap_index()) {
@@ -1726,7 +1726,7 @@ impl<'p> Vm<'p> {
         // signed zero. Keep this after int+int so small exact sums retain the
         // compact Int tag and its checked-overflow widening behaviour.
         if va.is_number() && vb.is_number() {
-            return Ok(Value::num(va.as_f64() + vb.as_f64()));
+            return Ok(Value::num(va.as_number_f64() + vb.as_number_f64()));
         }
         // Fast path: two fast-tier BigInts. Primitives pass ToPrimitive
         // unchanged, so this is unobservable; overflow takes the full path.
@@ -2011,52 +2011,50 @@ impl<'p> Vm<'p> {
             && b.heap_index() != a.heap_index()
             && (!c.is_heap() || c.heap_index() != a.heap_index());
         if mutable && distinct {
-            let b_ok = matches!(self.heap.get(b.heap_index()), HeapObj::Str(s) if s.is_ascii());
-            let c_ok = c.is_int()
-                || (c.is_heap()
-                    && matches!(self.heap.get(c.heap_index()), HeapObj::Str(s) if s.is_ascii()));
-            if b_ok && c_ok {
-                let b_len = match self.heap.get(b.heap_index()) {
-                    HeapObj::Str(string) => string.as_bytes().len(),
-                    _ => 0,
-                };
-                let c_len = if c.is_int() {
-                    let (digits, start) = fmt_i32_buf(c.as_int());
-                    digits.len() - start
-                } else {
-                    match self.heap.get(c.heap_index()) {
-                        HeapObj::Str(string) => string.as_bytes().len(),
-                        _ => 0,
-                    }
-                };
-                let Some(add_len) = b_len.checked_add(c_len) else {
-                    return self.add_values_right_pair(a, b, c);
-                };
-                if !self.inplace_string_growth_fits(a.heap_index(), add_len, add_len) {
-                    return self.add_values_right_pair(a, b, c);
-                }
-                let ai = a.heap_index();
-                // Both pieces were found flat and ASCII above, at slots other
-                // than the accumulator's (`distinct`), so each append below
-                // borrows two slots at once (`Heap::append_str_slot`) instead
-                // of moving the accumulator out of its slot and back.
-                if let HeapObj::Str(out) = self.heap.get_mut(ai) {
-                    out.reserve_bytes(add_len);
-                }
-                let appended_b = self.heap.append_str_slot(ai, b.heap_index());
-                debug_assert!(appended_b, "b was checked to be a flat string");
-                if c.is_int() {
-                    let (digits, start) = fmt_i32_buf(c.as_int());
-                    if let HeapObj::Str(out) = self.heap.get_mut(ai) {
-                        out.push_wtf8(&digits[start..]);
-                    }
-                } else {
-                    let appended_c = self.heap.append_str_slot(ai, c.heap_index());
-                    debug_assert!(appended_c, "c was checked to be a flat string");
-                }
-                pairstats::in_place();
-                return Ok(a);
+            let b_len = match self.heap.get(b.heap_index()) {
+                HeapObj::Str(s) if s.is_ascii() => s.units(),
+                _ => return self.add_values_right_pair(a, b, c),
+            };
+            // Keep the formatted decimal digits through the size check.
+            // All operands are validated before reserving or changing a slot.
+            let digits;
+            let decimal = if c.is_int() {
+                let start;
+                (digits, start) = fmt_i32_buf(c.as_int());
+                Some(&digits[start..])
+            } else {
+                None
+            };
+            let c_len = match decimal {
+                Some(bytes) => bytes.len(),
+                None if c.is_heap() => match self.heap.get(c.heap_index()) {
+                    HeapObj::Str(s) if s.is_ascii() => s.units(),
+                    _ => return self.add_values_right_pair(a, b, c),
+                },
+                None => return self.add_values_right_pair(a, b, c),
+            };
+            let Some(add_len) = b_len.checked_add(c_len) else {
+                return self.add_values_right_pair(a, b, c);
+            };
+            let ai = a.heap_index();
+            if !self.inplace_string_growth_fits(ai, add_len, add_len) {
+                return self.add_values_right_pair(a, b, c);
             }
+            if let HeapObj::Str(out) = self.heap.get_mut(ai) {
+                out.reserve_bytes(add_len);
+            }
+            let appended = self.heap.append_str_slot(ai, b.heap_index());
+            debug_assert!(appended);
+            if let Some(bytes) = decimal {
+                if let HeapObj::Str(out) = self.heap.get_mut(ai) {
+                    out.push_wtf8(bytes);
+                }
+            } else {
+                let appended = self.heap.append_str_slot(ai, c.heap_index());
+                debug_assert!(appended);
+            }
+            pairstats::in_place();
+            return Ok(a);
         }
         self.add_values_right_pair(a, b, c)
     }
@@ -2122,43 +2120,33 @@ impl<'p> Vm<'p> {
         let mutable = acc.is_heap()
             && acc.heap_index() > crate::heap::INTERN_PINNED_END
             && matches!(self.heap.get(acc.heap_index()), HeapObj::Str(s) if !s.frozen());
-        // `Heap::new` permanently pins the single-ASCII-character strings at
-        // slots 0..127, with slot == byte. String indexing returns those exact
-        // handles, so the ordinary `out += s[i]` loop can append the byte
-        // without taking the accumulator out of the heap, borrowing/copying
-        // the RHS `JsStr`, or running the general WTF-8 seam machinery.
-        //
-        // A mutable accumulator is necessarily above INTERN_PINNED_END, hence
-        // distinct from the RHS slot. Appending ASCII cannot create or repair a
-        // surrogate seam, and `push_ascii` updates the cached UTF-16 length.
-        if mutable && val.is_heap() {
-            let vi = val.heap_index();
-            if vi < crate::heap::INTERN_EMPTY && ascii_char_append_enabled() {
-                debug_assert!(
-                    matches!(self.heap.get(vi), HeapObj::Str(s) if s.as_bytes() == [vi as u8])
-                );
-                if !self.inplace_string_growth_fits(acc.heap_index(), 1, 1) {
-                    return None;
-                }
+        // A pinned ASCII character has the same index as its byte.
+        // Appending either an ASCII singleton or a single decimal digit
+        // cannot create or repair a surrogate seam. Both add one byte and
+        // one UTF-16 unit, so strict bounds avoid two checked additions.
+        if mutable {
+            let byte = if val.is_int() && (val.as_int() as u32) < 10 {
+                Some(b'0' + val.as_int() as u8)
+            } else if val.is_heap()
+                && val.heap_index() < crate::heap::INTERN_EMPTY
+                && ascii_char_append_enabled()
+            {
+                Some(val.heap_index() as u8)
+            } else {
+                None
+            };
+            if let Some(ch) = byte {
                 if let HeapObj::Str(js) = self.heap.get_mut(acc.heap_index()) {
-                    js.push_ascii(vi as u8);
+                    if js.units() >= MAX_STRING_UNITS || js.as_bytes().len() >= MAX_STRING_BYTES {
+                        return None;
+                    }
+                    js.push_ascii(ch);
                     return Some(acc);
                 }
             }
         }
-        // Fast path: appending a single decimal digit (the `s += i%10` shape) —
-        // no temporary allocation for the value's string form.
         if mutable && val.is_int() {
             let n = val.as_int();
-            if (0..=9).contains(&n) {
-                if !self.inplace_string_growth_fits(acc.heap_index(), 1, 1) {
-                    return None;
-                }
-                if let HeapObj::Str(js) = self.heap.get_mut(acc.heap_index()) {
-                    js.push_ascii(b'0' + n as u8);
-                    return Some(acc);
-                }
-            }
             // W11 (B124): any other int — write its exact decimal form (the
             // same `fmt_i32_buf` digits the `add_values` string+int fast path
             // produces) straight into the buffer. Int leaves dominate the
@@ -2312,11 +2300,8 @@ impl<'p> Vm<'p> {
         // NanoID's 4.3M-call preflight byte-for-byte equivalent to B252; the
         // `push_ascii` debug assertion pins the compiler premise in debug
         // builds instead of adding a release load/branch to an impossible case.
-        if !self.inplace_string_growth_fits(acc.heap_index(), 1, 1) {
-            return None;
-        }
         match self.heap.get_mut(acc.heap_index()) {
-            HeapObj::Str(out) => {
+            HeapObj::Str(out) if out.units() < MAX_STRING_UNITS && out.as_bytes().len() < MAX_STRING_BYTES => {
                 out.push_ascii(byte);
                 Some(acc)
             }
@@ -2508,7 +2493,7 @@ impl<'p> Vm<'p> {
             return Ok(va.as_int() < vb.as_int());
         }
         if va.is_number() && vb.is_number() {
-            return Ok(va.as_f64() < vb.as_f64());
+            return Ok(va.as_number_f64() < vb.as_number_f64());
         }
         self.cmp_lt_values(va, vb, left_first)
     }
@@ -2567,7 +2552,7 @@ impl<'p> Vm<'p> {
             return Ok(va.as_int() <= vb.as_int());
         }
         if va.is_number() && vb.is_number() {
-            return Ok(va.as_f64() <= vb.as_f64());
+            return Ok(va.as_number_f64() <= vb.as_number_f64());
         }
         self.cmp_le_values(va, vb, left_first)
     }
@@ -2744,7 +2729,7 @@ impl<'p> Vm<'p> {
         }
         // Numeric cross-representation (int vs double) compares by value.
         if va.is_number() && vb.is_number() {
-            return va.as_f64() == vb.as_f64();
+            return va.as_number_f64() == vb.as_number_f64();
         }
         // Distinct heap strings with equal contents are `===` equal.
         if va.is_heap() && vb.is_heap() {
@@ -2756,16 +2741,18 @@ impl<'p> Vm<'p> {
             if ai < crate::heap::INTERN_EMPTY && bi < crate::heap::INTERN_EMPTY {
                 return false;
             }
-            // Fast path for two pinned 1..=8B packed ASCII strings: bit 63 set in
-            // `upvals_mirror` uniquely identifies a packed short ASCII `HeapObj::Str`,
-            // and `this_mirror` carries its exact length. Only probed when JIT is
-            // enabled (only JIT paths pin strings into `upvals_mirror`).
+            // Packed ASCII and closures share the high bit. Distinct closures
+            // can capture the same cells and receiver, so only two strings
+            // may compare equal by their packed bytes and length.
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             if self.jit_enabled {
                 let ua = self.heap.upvals_mirror_of(ai);
                 let ub = self.heap.upvals_mirror_of(bi);
                 if (ua & ub) & (1u64 << 63) != 0 {
-                    return ua == ub && self.heap.this_mirror_of(ai) == self.heap.this_mirror_of(bi);
+                    return ua == ub
+                        && self.heap.this_mirror_of(ai) == self.heap.this_mirror_of(bi)
+                        && self.heap.hot_mirror_of(ai).fid == crate::heap::FID_MIRROR_STR
+                        && self.heap.hot_mirror_of(bi).fid == crate::heap::FID_MIRROR_STR;
                 }
             }
             // Single Heap::objs lookup per operand (avoids 2x is_str_like + 2x str_eq
@@ -2866,7 +2853,7 @@ impl<'p> Vm<'p> {
 
     pub(crate) fn to_number(&self, v: Value) -> Result<f64, Thrown> {
         if v.is_number() {
-            return Ok(v.as_f64());
+            return Ok(v.as_number_f64());
         }
         if v.is_bool() {
             return Ok(if v.as_bool() { 1.0 } else { 0.0 });
@@ -2978,16 +2965,24 @@ impl<'p> Vm<'p> {
 
     /// ToIndex(v) as its exact value, up to 2^53-1 (see [`Self::to_index`]).
     pub(crate) fn to_index_u64(&mut self, v: Value) -> Result<u64, Thrown> {
-        // ToIndex = ToIntegerOrInfinity(value) clamped to 0..=2^53-1. The integer
-        // conversion goes through ToNumber, so a BigInt or Symbol is a TypeError
-        // (not silently coerced); `undefined` is 0 and NaN truncates to 0.
+        self.checked_index_u64(v, "RangeError: index is out of range")
+    }
+
+    /// ArrayBuffer transfers use the same ToIndex with a distinct diagnostic.
+    pub(crate) fn to_index_strict(&mut self, v: Value) -> Result<usize, Thrown> {
+        let n = self.checked_index_u64(v, "RangeError: index out of range")?;
+        Ok(usize::try_from(n).unwrap_or(usize::MAX))
+    }
+
+    fn checked_index_u64(&mut self, v: Value, range_error: &'static str) -> Result<u64, Thrown> {
         if v == Value::UNDEFINED {
             return Ok(0);
         }
-        let num = self.to_number_strict(v)?;
-        let n = if num.is_nan() { 0.0 } else { num.trunc() };
-        if n < 0.0 || n > ((1i128 << 53) - 1) as f64 {
-            return Err(Thrown::from_static("RangeError: index is out of range"));
+        // Tagged integers skip ToNumber and truncation. Saturation of large
+        // doubles to either i64 limit is safe: both limits fail this test.
+        let n = self.to_integer_strict(v)?;
+        if !(0..(1i64 << 53)).contains(&n) {
+            return Err(Thrown::from_static(range_error));
         }
         Ok(n as u64)
     }

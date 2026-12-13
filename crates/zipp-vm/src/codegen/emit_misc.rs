@@ -119,13 +119,16 @@ fn emit_ready_fill(
     dst: u16,
 ) {
     let l = crate::heap::ready_layout();
+    let owner_disp = crate::heap::ready_owner_disp(n as usize);
     dynasm!(ops
         ; mov DWORD [rdx + l.shape], shape as i32
         ; mov r8, QWORD handle as i64
         ; mov [rdx + l.keys_all], r8
         ; mov QWORD [rdx + l.keys_len], n
         ; mov DWORD [rdx + l.attrs_len], n
-        ; add QWORD [rdx + l.vals_owner_len], n
+        ; mov r8, [rdi + crate::vm::host_api::JIT_VAL_SLAB_OFFSET as i32]
+        ; lea r8, [r8 + owner_disp]
+        ; mov [rdx + l.vals_owner_len], r8
         ; mov r8, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
         ; mov rcx, rax
         ; shl rcx, 4
@@ -645,7 +648,7 @@ pub(crate) fn emit_new_lane(
     done
 }
 
-/// `lane`'s instance in `dst`, falling through, or a jump to `miss` with
+/// `lane`'s instance in `dst` and rax, falling through, or a jump to `miss` with
 /// nothing observable done: the live callee in `callee` must be the lane's
 /// (bits and slot version), its proof must hold, and a ready object must be
 /// there. `callee`, `arg_base` (the arguments, consecutive) and `dst` are
@@ -658,18 +661,12 @@ pub(crate) fn emit_new_lane_into(
     dst: u16,
     miss: dynasmrt::DynamicLabel,
 ) {
-    use crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET;
     dynasm!(ops
-        ; mov rax, [rbx + dreg(callee)]
         ; mov r10, QWORD lane.callee_bits as i64
-        ; cmp rax, r10
-        ; jne =>miss
-        ; mov ecx, eax
-        ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-        ; cmp DWORD [r11 + rcx * 4], lane.callee_ver as i32
+        ; cmp [rbx + dreg(callee)], r10
         ; jne =>miss
     );
-    emit_new_guards(ops, lane, miss);
+    emit_new_guards(ops, lane, true, miss);
     emit_new_instance(ops, lane, arg_base, |r| r, dst, miss);
 }
 
@@ -678,11 +675,28 @@ pub(crate) fn emit_new_lane_into(
 pub(crate) fn emit_new_guards(
     ops: &mut crate::codegen::X64Asm,
     lane: &NewLanePlan,
+    check_callee: bool,
     miss: dynasmrt::DynamicLabel,
 ) {
     use crate::vm::host_api::{JIT_CLASS_PROTO_EPOCH_OFFSET, JIT_GEN_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET};
+    // Inlined bodies already checked the live callee version. Direct lanes
+    // share one versions base for the exact callee slot and all proof hops.
+    if check_callee || !lane.hops.is_empty() {
+        dynasm!(ops ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]);
+    }
+    if check_callee {
+        let slot = lane.callee_bits as u32;
+        if let Ok(off) = i32::try_from(slot as u64 * 4) {
+            dynasm!(ops ; cmp DWORD [r11 + off], lane.callee_ver as i32);
+        } else {
+            dynasm!(ops
+                ; mov ecx, slot as i32
+                ; cmp DWORD [r11 + rcx * 4], lane.callee_ver as i32
+            );
+        }
+        dynasm!(ops ; jne =>miss);
+    }
     dynasm!(ops
-        ; mov r11, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; cmp DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32], lane.epoch as i32
         ; jne =>miss
     );
@@ -756,7 +770,12 @@ pub(crate) fn emit_new_instance(
             NewLaneVal::Bits(b) => dynasm!(ops ; mov r8, QWORD b as i64),
             NewLaneVal::Reg(r) => dynasm!(ops ; mov r8, [rbx + dreg(rg(r))]),
         }
-        dynasm!(ops ; mov [rcx + i as i32 * 8], r8);
+        let off = i as i32 * 8;
+        if let Ok(disp) = i8::try_from(off) {
+            dynasm!(ops ; mov [BYTE rcx + disp], r8);
+        } else {
+            dynasm!(ops ; mov [rcx + off], r8);
+        }
     }
     emit_ready_fill(ops, lane.keys, lane.shape, n as i32, lane.class, dst);
 }
@@ -1193,6 +1212,93 @@ pub(crate) fn emit_fused_cmp_branch_head(
     );
     // setcc preserves flags; the branch below re-tests dl (the `or` boxing the
     // Bool clobbers flags in between).
+    emit_fused_cmp_tail(ops, dst, cmp, if_false, target, fallthrough, generic);
+}
+
+/// A register/constant comparison reached only through the preceding load.
+/// Swapping a left-hand literal reverses the ordered comparisons.
+pub(crate) fn fused_cmp_imm(
+    proto: &FuncProto,
+    ip: usize,
+    a: u16,
+    b: u16,
+    cmp: Cmp,
+) -> Option<(u16, Value, Cmp)> {
+    if a == b || !const_cmp_enabled() {
+        return None;
+    }
+    let (dst, imm) = match proto.code[ip - 1] {
+        Instr::LoadInt { dst, val } => (dst, Value::int(val)),
+        Instr::LoadConst { dst, idx } if matches!(cmp, Cmp::Eq | Cmp::Ne) => {
+            let bits = single_char_const_bits(proto, proto.constants[idx as usize])?;
+            (dst, Value::from_bits(bits))
+        }
+        _ => return None,
+    };
+    if dst == b {
+        Some((a, imm, cmp))
+    } else if dst == a {
+        let flipped = match cmp {
+            Cmp::Lt => Cmp::Gt,
+            Cmp::Le => Cmp::Ge,
+            Cmp::Gt => Cmp::Lt,
+            Cmp::Ge => Cmp::Le,
+            other => other,
+        };
+        Some((b, imm, flipped))
+    } else {
+        None
+    }
+}
+
+/// As [`emit_fused_cmp_branch_head`], with an immediate from [`fused_cmp_imm`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_fused_cmp_imm_branch_head(
+    ops: &mut crate::codegen::X64Asm,
+    dst: u16,
+    a: u16,
+    imm: Value,
+    cmp: Cmp,
+    if_false: bool,
+    target: dynasmrt::DynamicLabel,
+    fallthrough: dynasmrt::DynamicLabel,
+) {
+    let generic = ops.new_dynamic_label();
+    dynasm!(ops ; mov rax, [rbx + dreg(a)]);
+    if imm.is_int() {
+        dynasm!(ops
+            ; mov r10, rax
+            ; shr r10, 48
+            ; cmp r10d, INT_TAG_HI as i32
+            ; jne => generic
+            ; cmp eax, imm.as_int()
+        );
+    } else {
+        // Only slots 0..127 are pinned single ASCII characters. Subtracting
+        // the full tag checks both tag and index in one unsigned range test.
+        // Even an equal one-byte string in another slot must take generic ===.
+        debug_assert!(imm.is_heap() && imm.heap_index() < crate::heap::INTERN_EMPTY);
+        debug_assert!(matches!(cmp, Cmp::Eq | Cmp::Ne));
+        dynasm!(ops
+            ; mov r10, QWORD HEAP_TAG as i64
+            ; sub rax, r10
+            ; cmp rax, (crate::heap::INTERN_EMPTY - 1) as i32
+            ; ja => generic
+            ; cmp eax, imm.heap_index() as i32
+        );
+    }
+    emit_fused_cmp_tail(ops, dst, cmp, if_false, target, fallthrough, generic);
+}
+
+fn emit_fused_cmp_tail(
+    ops: &mut crate::codegen::X64Asm,
+    dst: u16,
+    cmp: Cmp,
+    if_false: bool,
+    target: dynasmrt::DynamicLabel,
+    fallthrough: dynasmrt::DynamicLabel,
+    generic: dynasmrt::DynamicLabel,
+) {
     match cmp {
         Cmp::Eq => dynasm!(ops ; sete dl),
         Cmp::Ne => dynasm!(ops ; setne dl),
@@ -1219,59 +1325,9 @@ pub(crate) fn emit_fused_cmp_branch_head(
     );
 }
 
-/// [`emit_fused_cmp_branch_head`] for `a CMP imm`, where the other operand
-/// is a register the instruction just before set to the Int `imm`
-/// (`LoadInt`) and no jump lands between the two: the register is not read
-/// or tag-tested. A non-Int `a` falls to the same generic sequence.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_fused_cmp_imm_branch_head(
-    ops: &mut crate::codegen::X64Asm,
-    dst: u16,
-    a: u16,
-    imm: i32,
-    cmp: Cmp,
-    if_false: bool,
-    target: dynasmrt::DynamicLabel,
-    fallthrough: dynasmrt::DynamicLabel,
-) {
-    let generic = ops.new_dynamic_label();
-    dynasm!(ops
-        ; mov rax, [rbx + dreg(a)]
-        ; mov r10, rax
-        ; shr r10, 48
-        ; cmp r10d, INT_TAG_HI as i32
-        ; jne => generic                      // a not Int → generic pair
-        ; cmp eax, imm                        // signed i32 payload compare
-    );
-    match cmp {
-        Cmp::Eq => dynasm!(ops ; sete dl),
-        Cmp::Ne => dynasm!(ops ; setne dl),
-        Cmp::Lt => dynasm!(ops ; setl dl),
-        Cmp::Le => dynasm!(ops ; setle dl),
-        Cmp::Gt => dynasm!(ops ; setg dl),
-        Cmp::Ge => dynasm!(ops ; setge dl),
-    }
-    dynasm!(ops
-        ; movzx edx, dl
-        ; mov r10, QWORD BOOL_TAG as i64
-        ; or r10, rdx
-        ; mov [rbx + dreg(dst)], r10          // dst gets the Bool Value regardless
-        ; test dl, dl
-    );
-    if if_false {
-        dynasm!(ops ; jz => target);
-    } else {
-        dynasm!(ops ; jnz => target);
-    }
-    dynasm!(ops
-        ; jmp => fallthrough
-        ; => generic
-    );
-}
-
 env_off_switch! {
-    /// `ZIPP_NO_CONST_CMP=1`: a fused compare against a register the
-    /// previous `LoadInt` set reads and tag-tests that register again.
+    /// `ZIPP_NO_CONST_CMP=1`: fused comparisons read both registers even
+    /// after a literal integer or single ASCII character load.
     #[inline]
     fn const_cmp_enabled() = "ZIPP_NO_CONST_CMP"
 }
@@ -1452,6 +1508,48 @@ pub(crate) fn load_num_xmm(
         ; xorps Rx(which), Rx(which)             // break cvtsi2sd's false dep
         ; cvtsi2sd Rx(which), eax                 // int: low-32 i32 payload
         ; => done
+    );
+}
+
+/// A positive literal divisor, with the same nonnegative-Int domain as
+/// `emit_int_mod_fast`. Subtracting the tag excludes negative payloads and
+/// every non-Int in a single unsigned range check.
+pub(crate) fn emit_int_mod_imm(
+    ops: &mut crate::codegen::X64Asm,
+    dst: u16,
+    a: u16,
+    divisor: i32,
+    slow: dynasmrt::DynamicLabel,
+    done: dynasmrt::DynamicLabel,
+) {
+    debug_assert!(divisor > 0);
+    dynasm!(ops
+        ; mov rax, [rbx + dreg(a)]
+        ; mov r8, QWORD INT_TAG as i64
+        ; sub rax, r8
+        ; cmp rax, i32::MAX
+        ; ja => slow
+    );
+    if (divisor as u32).is_power_of_two() {
+        dynasm!(ops ; and eax, divisor - 1);
+    } else {
+        // n < 2^31. Rounding 2^shift / d up adds < 1/d to n/d,
+        // so truncating still gives floor(n/d). The multiplier fits
+        // u32 and the full product fits i64.
+        let shift = 31 + (divisor as u32).next_power_of_two().trailing_zeros();
+        let multiplier = (1_u64 << shift).div_ceil(divisor as u64);
+        dynasm!(ops
+            ; mov ecx, multiplier as i32
+            ; imul rcx, rax
+            ; shr rcx, shift as i8
+            ; imul ecx, ecx, divisor
+            ; sub eax, ecx
+        );
+    }
+    dynasm!(ops
+        ; or rax, r8
+        ; mov [rbx + dreg(dst)], rax
+        ; jmp => done
     );
 }
 
@@ -3493,10 +3591,38 @@ pub(crate) fn emit_arr_mirror_len(
     );
 }
 
+/// Common filter for Heap::write_barrier_val. The holder index is in rdx,
+/// the tagged heap value in value_reg. Only clean old holders (bit 0 set)
+/// need recording. Dirty holders already get a full trace. GEN_VLOG marks
+/// a young value already queued for tracing, regardless of the holder.
+/// The GC oracle and nursery-disabled paths retain their helper calls.
+pub(crate) fn emit_store_barrier_filter(
+    ops: &mut crate::codegen::X64Asm,
+    gen_lane: bool,
+    value_reg: u8,
+    done: dynasmrt::DynamicLabel,
+) {
+    use crate::heap::{GEN_OLD, GEN_STATE, GEN_VLOG};
+    if gen_lane {
+        dynasm!(ops
+            ; mov r11, [rdi + crate::vm::host_api::JIT_GEN_RAW_OFFSET as i32]
+            ; test BYTE [r11 + rdx], GEN_OLD as i8
+            ; jz => done
+        );
+        if crate::codegen::barrier_filter_enabled() {
+            dynasm!(ops
+                ; mov r10d, Rd(value_reg)
+                ; test BYTE [r11 + r10], (GEN_STATE | GEN_VLOG) as i8
+                ; jnz => done
+            );
+        }
+    }
+}
+
 /// The nursery value barrier after a committed store of a heap value into an
 /// object, as `jit_shape_set_barrier` runs it, called only when it can record
 /// an edge. With the generation bytes kept (`gen_lane`: the nursery is on and
-/// the GC oracle off), a young holder, or a value that is not young, needs
+/// the GC oracle off), a young or dirty holder, or an old value, needs
 /// none in either barrier mode (`Heap::write_barrier_val`): only a young value
 /// stored into an older holder calls. A long-lived array or object taking
 /// long-lived values (a priority queue's swaps) called on every store.
@@ -3509,20 +3635,7 @@ pub(crate) fn emit_heap_store_barrier(
     gen_lane: bool,
     done: dynasmrt::DynamicLabel,
 ) {
-    if gen_lane {
-        dynasm!(ops
-            ; mov r11, [rdi + crate::vm::host_api::JIT_GEN_RAW_OFFSET as i32]
-            ; test BYTE [r11 + rdx], crate::heap::JIT_GEN_STATE_MASK as i8
-            ; jz => done                          // a young holder
-        );
-        if crate::codegen::barrier_filter_enabled() {
-            dynasm!(ops
-                ; mov r10d, r8d                   // the value's heap index
-                ; test BYTE [r11 + r10], crate::heap::JIT_GEN_STATE_MASK as i8
-                ; jnz => done                     // a value that is not young
-            );
-        }
-    }
+    emit_store_barrier_filter(ops, gen_lane, 8, done);
     dynasm!(ops
         ; mov rcx, rdi                            // vm
         ; mov rax, QWORD crate::vm::jit_shape_set_barrier as *const () as i64

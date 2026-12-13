@@ -7,6 +7,29 @@
 
 #![cfg(all(feature = "jit", target_arch = "x86_64"))]
 
+#[test]
+fn push_rechecks_the_subclass_prototype_after_warmup() {
+    assert_matches_node(
+        r#"
+        "use strict";
+        class Items extends Array {}
+        const plain = [], items = new Items();
+        function append(xs, x) { return xs.push(x); }
+        let hits = 0, sum = 0;
+        for (let i = 0; i < 14000; i++) {
+            if (i === 7000) {
+                Object.defineProperty(Items.prototype, "7000", {
+                    configurable: true, set(x) { hits += x; }
+                });
+            }
+            sum += append(plain, i) + append(items, i + 1);
+            if (i === 7001) delete Items.prototype[7000];
+        }
+        console.log(sum, hits, plain[7000], items[7000], items[7001], items.length);
+        "#,
+    );
+}
+
 fn assert_matches_node(src: &str) {
     let zipp = zipp_vm::run(src).expect("source compiles in Zipp");
     assert!(zipp.error.is_none(), "Zipp runtime error: {:?}", zipp.error);

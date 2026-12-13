@@ -445,6 +445,390 @@ impl<'p> Vm<'p> {
         None
     }
 
+    #[cfg(feature = "meter-only")]
+    #[inline(always)]
+    fn charge_instruction(&mut self, base: usize, ip: usize, instr: &Instr) -> Result<(), Thrown> {
+        if let Err(msg) = self.instrument_step(base, ip, instr) {
+            let top = self.frames.len() - 1;
+            self.frames[top].ip = ip;
+            return Err(Thrown(msg.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Run a straight-line numeric reduction up to (but never through) the
+    /// next meter stop. The header has executed. A complete iteration pays
+    /// for the body, update, back edge and the next comparison. No allocation,
+    /// coercion, or callback can request a collection inside this block.
+    #[cfg(all(feature = "meter-only", feature = "safe-sandbox", not(feature = "jit"), not(test)))]
+    fn metered_reduction(
+        &mut self, base: usize, fid: u32, head: usize, exit: usize, index: u16, limit: u16,
+    ) -> Option<usize> {
+        let proto = self.func(fid as usize);
+        let body = proto.code.get(head + 1..exit)?;
+        let [ops @ .., Instr::Add { dst: acc, a, b }, Instr::AddInt { dst, a: src, imm: 1, .. },
+             Instr::Jump { target }] = body else { return None };
+        let back = *target as usize;
+        let reload = back != head;
+        if (reload && (head.checked_sub(1) != Some(back) || !matches!(ops, [Instr::GetIndex { .. }, ..])))
+            || *acc != *a || *dst != index || *src != index
+            || *acc == index || *acc == limit || index == limit
+        {
+            return None;
+        }
+        let (i, bound, sum) = (self.get(base, index), self.get(base, limit), self.get(base, *acc));
+        if !i.is_int() || !bound.is_int() || !sum.is_number() || i.as_int() < 0
+            || self.gc_stress || self.heap.gc_requested() || crate::heap::footprint_tripped()
+        {
+            return None;
+        }
+        let rec = self.instr_rec.as_ref()?;
+        let steps = (exit - back) as i64;
+        let room = rec.remaining.saturating_sub(rec.stop).saturating_sub(1) / steps;
+        let start = i.as_int();
+        let count = room.min(i64::from(bound.as_int()) - i64::from(start));
+        if count < 4 {
+            return None;
+        }
+        let mut end = start + count as i32;
+        let mut total = sum.as_number_f64();
+        // A temporary must not alias any live loop input or the accumulator.
+        let temp = |r| r != index && r != limit && r != *acc;
+        match ops {
+            [] if *b == index => {
+                for n in start..end {
+                    total += n as f64;
+                }
+            }
+            [Instr::GetProp { obj, dst, name }] if dst == b && obj != dst && temp(*obj) && temp(*dst) => {
+                // A plain own field cannot change during a callback-free
+                // numeric reduction. Resolve it once, retaining the original
+                // order of additions and the last value of the temporary.
+                let key = proto.string_constants.get(*name as usize)?.as_str();
+                if is_private_key(key) {
+                    return None;
+                }
+                let (_, map) = self.ic_recv_map(self.get(base, *obj))?;
+                let slot = self.own_pos(map, key)?;
+                if map.is_accessor_at(slot) {
+                    return None;
+                }
+                let value = map.val_at(slot);
+                if !value.is_number() || value.is_hole() {
+                    return None;
+                }
+                let term = value.as_number_f64();
+                for _ in start..end {
+                    total += term;
+                }
+                self.set(base, *dst, value);
+            }
+            [Instr::GetIndex { .. }, ..]
+            | [_, Instr::Mod { .. }, Instr::GetIndex { .. }, ..] => {
+                // Accept dense reads with an optional cyclic index and an
+                // optional own field. A missing field, a hole or a value
+                // requiring conversion ends the prefix before that iteration.
+                let (read, cycle) = match ops {
+                    [Instr::LoadInt { dst: div, val }, Instr::Mod { dst, a, b }, tail @ ..]
+                        if *a == index && div == b && *val > 0 && temp(*div) && temp(*dst)
+                            && div != dst => (tail, Some((*div, *dst, *val))),
+                    _ => (ops, None),
+                };
+                let [Instr::GetIndex { dst, obj, key }, rest @ ..] = read else { return None };
+                let field = match rest {
+                    [] if dst == b => None,
+                    [Instr::GetProp { obj: src, dst: out, name }] if src == dst && out == b => {
+                        let key = proto.string_constants.get(*name as usize)?.as_str();
+                        if is_private_key(key) {
+                            return None;
+                        }
+                        Some(key)
+                    }
+                    _ => return None,
+                };
+                if !temp(*dst) || !temp(*b) || !temp(*obj) || obj == dst || obj == b {
+                    return None;
+                }
+                if let Some((div, rem, _)) = cycle {
+                    if *key != rem || [*obj, *dst, *b].iter().any(|&r| r == div || r == rem) {
+                        return None;
+                    }
+                } else if *key != index {
+                    return None;
+                }
+                let array = self.get(base, *obj);
+                if !array.is_heap() {
+                    return None;
+                }
+                let id = array.heap_index();
+                let HeapObj::Array(items) = self.heap.get(id) else { return None };
+                if self.arr_props.contains_key(&id) || self.arguments_objs.contains_key(&id)
+                    || self.array_js_len.has(id)
+                {
+                    return None;
+                }
+                if reload {
+                    let Instr::GetProp { dst, obj: src, name } = proto.code[back] else { return None };
+                    if dst != limit || src != *obj || items.len() != bound.as_int() as usize
+                        || proto.string_constants[name as usize] != "length"
+                    {
+                        return None;
+                    }
+                }
+                let lengths = field == Some("length");
+                let mut last = None;
+                for n in start..end {
+                    let k = cycle.map_or(n, |(_, _, d)| n % d);
+                    let Some(&elem) = items.get(k as usize) else { break };
+                    if elem.is_hole() {
+                        break;
+                    }
+                    let value = if lengths && elem.is_heap() {
+                        // Strings and ropes store their UTF-16 length. Other
+                        // receivers can override length, so resume dispatch.
+                        let Some(units) = self.heap.str_units(elem.heap_index()) else { break };
+                        super::helpers_numeric::len_value(units)
+                    } else if let Some(key) = field {
+                        // Interpreter sites can answer directly from the live
+                        // map without installing another shape in the IC.
+                        let Some((_, map)) = self.ic_recv_map(elem) else { break };
+                        let Some(slot) = self.own_pos(map, key) else { break };
+                        if map.is_accessor_at(slot) {
+                            break;
+                        }
+                        map.val_at(slot)
+                    } else {
+                        elem
+                    };
+                    if !value.is_number() || value.is_hole() {
+                        break;
+                    }
+                    total += value.as_number_f64();
+                    last = Some((n, k, elem, value));
+                }
+                let (n, k, elem, value) = last?;
+                end = n + 1;
+                if let Some((div, rem, d)) = cycle {
+                    self.set(base, div, Value::int(d));
+                    self.set(base, rem, Value::int(k));
+                }
+                self.set(base, *dst, elem);
+                if field.is_some() {
+                    self.set(base, *b, value);
+                }
+            }
+            [load, op] if temp(*b) => {
+                let (reg, factor) = match *load {
+                    Instr::LoadInt { dst, val } => (dst, Value::int(val)),
+                    Instr::LoadConst { dst, idx } => (dst, *proto.constants.get(idx as usize)?),
+                    _ => return None,
+                };
+                if !temp(reg) || reg == *b || !factor.is_number() {
+                    return None;
+                }
+                // Keep the exact JS operation order, including rounding of
+                // each product before addition. Publish the final temporaries
+                // as well as the loop-carried values for subsequent bytecode.
+                let last = match *op {
+                    Instr::Mul { dst, a, b: rhs } if dst == *b && a == index && rhs == reg => {
+                        let scale = factor.as_number_f64();
+                        for n in start..end {
+                            total += n as f64 * scale;
+                        }
+                        Value::num((end - 1) as f64 * scale)
+                    }
+                    Instr::Mod { dst, a, b: rhs } if dst == *b && a == index && rhs == reg
+                        && factor.is_int() && factor.as_int() > 0 => {
+                        let divisor = factor.as_int();
+                        for n in start..end {
+                            total += (n % divisor) as f64;
+                        }
+                        Value::int((end - 1) % divisor)
+                    }
+                    _ => return None,
+                };
+                self.set(base, reg, factor);
+                self.set(base, *b, last);
+            }
+            _ => return None,
+        }
+        self.set(base, *acc, Value::num(total));
+        self.set(base, index, Value::int(end));
+        self.charge_steps(i64::from(end - start) * steps);
+        Some(if end == bound.as_int() { exit } else { head + 1 })
+    }
+
+    /// Stay in the compact interpreter across eligible frame transitions.
+    /// A new or resumed frame gets the same GC safe point as ordinary
+    /// dispatch. On a partial prefix only the local IP advances.
+    #[cfg(all(target_arch = "wasm32", feature = "meter-only", feature = "safe-sandbox", not(any(feature = "jit", test))))]
+    #[inline(never)]
+    fn integer_frames(&mut self, stop_depth: usize) -> Result<usize, Thrown> {
+        loop {
+            let f = self.frames.last().unwrap();
+            let code = self.func(f.func as usize).code.as_slice();
+            if code.len() > 64 {
+                return Ok(f.ip);
+            }
+            if let Some(ip) = self.integer_prefix(f.func, f.base, code, f.ip, stop_depth)? {
+                return Ok(ip);
+            }
+            self.maybe_gc();
+        }
+    }
+
+    /// Evaluate a straight-line integer prefix at a frame transition in a
+    /// small dispatch loop. Only forward branches are accepted, so the
+    /// remaining code length bounds the whole prefix, including meter cost.
+    /// Leave unresolved calls, handlers, overflow and coercions to dispatch.
+    #[cfg(all(target_arch = "wasm32", feature = "meter-only", feature = "safe-sandbox", not(any(feature = "jit", test))))]
+    #[inline(always)]
+    fn integer_prefix(
+        &mut self,
+        fid: u32,
+        base: usize,
+        code: &[Instr],
+        start: usize,
+        stop_depth: usize,
+    ) -> Result<Option<usize>, Thrown> {
+        if let Some(rec) = self.instr_rec.as_ref() {
+            if rec.remaining.saturating_sub(rec.stop) <= code.len() as i64 {
+                return Ok(Some(start));
+            }
+        }
+        let mut ip = start;
+        let mut ticks = 0;
+        while let Some(instr) = code.get(ip) {
+            match *instr {
+                Instr::LoadGlobal { dst, idx } if self.global_route_epoch == 0 => {
+                    let value = self.globals[idx as usize];
+                    if value.is_uninitialized() {
+                        break;
+                    }
+                    self.set(base, dst, value);
+                }
+                Instr::StoreGlobal { idx, src } | Instr::StoreGlobalStrict { idx, src }
+                    if self.global_route_epoch == 0 && self.eval_const_globals.is_empty()
+                        && !self.globals[idx as usize].is_uninitialized() =>
+                {
+                    self.globals[idx as usize] = self.get(base, src);
+                }
+                Instr::LoadInt { dst, val } => self.set(base, dst, Value::int(val)),
+                Instr::Move { dst, src } => self.set(base, dst, self.get(base, src)),
+                Instr::AddInt { dst, a, imm, .. } => {
+                    let v = self.get(base, a);
+                    if !v.is_int() { break; }
+                    let Some(sum) = v.as_int().checked_add(imm) else { break };
+                    self.set(base, dst, Value::int(sum));
+                }
+                Instr::Add { dst, a, b } => {
+                    let (x, y) = (self.get(base, a), self.get(base, b));
+                    if !x.is_int() || !y.is_int() { break; }
+                    let Some(sum) = x.as_int().checked_add(y.as_int()) else { break };
+                    self.set(base, dst, Value::int(sum));
+                }
+                Instr::JumpIfNotLt { a, b, target } if target as usize > ip => {
+                    let (x, y) = (self.get(base, a), self.get(base, b));
+                    if !x.is_int() || !y.is_int() { break; }
+                    if x.as_int() >= y.as_int() {
+                        ip = target as usize - 1;
+                    }
+                }
+                // Only use an already-resolved ordinary callee. Cold sites,
+                // overloads and metered kernels still reach full dispatch.
+                Instr::Call { dst, callee, arg_base, argc } => {
+                    let value = self.get(base, callee);
+                    let Some(hit) = self.ic_call_first(fid, ip, value) else { break };
+                    if hit.desc & LEAN_DESC_OK == 0 || hit.fib_global != super::ic::IC_NO_FIB_GLOBAL {
+                        break;
+                    }
+                    if let Some(rec) = self.instr_rec.as_mut() {
+                        rec.remaining -= ticks + 1;
+                    }
+                    self.setup_call_lean_desc(
+                        hit.fid, hit.closure, hit.desc, base, arg_base, argc, dst, ip + 1, value,
+                    )?;
+                    return Ok(None);
+                }
+                // An ordinary nested return has no handler to unwind.
+                // Debit its tick before letting the usual pop restore the caller.
+                Instr::Return { src } if self.frames.len() > stop_depth + 1
+                    && self.frames.last().unwrap().handlers.is_empty() =>
+                {
+                    if let Some(rec) = self.instr_rec.as_mut() {
+                        rec.remaining -= ticks + 1;
+                    }
+                    self.pop_frame_fast(self.get(base, src), stop_depth);
+                    return Ok(None);
+                }
+                _ => break,
+            }
+            ticks += 1;
+            ip += 1;
+        }
+        if let Some(rec) = self.instr_rec.as_mut() {
+            rec.remaining -= ticks;
+        }
+        Ok(Some(ip))
+    }
+
+    /// Shared by ordinary dispatch and the metered loop back edge. The
+    /// caller has already charged the comparison at its actual bytecode pc.
+    #[inline(always)]
+    fn next_lt_ip<const BACK_EDGE: bool>(
+        &mut self,
+        base: usize,
+        _func_id: u32,
+        ip: usize,
+        a: u16,
+        b: u16,
+        target: u32,
+    ) -> Result<usize, Thrown> {
+        #[cfg(feature = "python")]
+        {
+            let (va, vb) = (self.get(base, a), self.get(base, b));
+            if va.is_small_bigint() && vb.is_small_bigint() {
+                return Ok(if va.as_small_bigint() < vb.as_small_bigint() {
+                    ip + 1
+                } else {
+                    target as usize
+                });
+            }
+        }
+        if !self.cmp_lt(base, a, b, true)? {
+            return Ok(target as usize);
+        }
+        // The metered Wasm interpreter sees ordinary counted loops again
+        // on the AddInt + Jump back edge. Only an array-length reload
+        // jumps to GetProp instead of the test. That reduction
+        // must still be considered here, after the actual length read.
+        #[cfg(all(feature = "meter-only", feature = "safe-sandbox", not(feature = "jit"), not(test)))]
+        let probe = if cfg!(target_arch = "wasm32") && !BACK_EDGE {
+            matches!((target as usize).wrapping_sub(ip), 5 | 6)
+        } else {
+            matches!((target as usize).checked_sub(ip), Some(4..=8))
+        };
+        #[cfg(all(feature = "meter-only", feature = "safe-sandbox", not(feature = "jit"), not(test)))]
+        if probe {
+            if let Some(next) = self.metered_reduction(base, _func_id, ip, target as usize, a, b) {
+                return Ok(next);
+            }
+        }
+        #[cfg(all(feature = "meter-only", not(feature = "jit")))]
+        // The object-property cycle uses 14 instructions, 15 when a
+        // SetProp stores a copy. Its first iteration must populate the ICs.
+        if (BACK_EDGE || !cfg!(all(feature = "safe-sandbox", target_arch = "wasm32")))
+            && ip >= 6
+            && matches!((target as usize).checked_sub(ip), Some(14 | 15))
+            && self.get(base, a) == Value::int(1)
+        {
+            if let Some(exit) = self.try_metered_object_property_loop(_func_id, base, ip) {
+                return Ok(exit);
+            }
+        }
+        Ok(ip + 1)
+    }
+
     /// The inner execution loop: runs ops in the current frame until a frame
     /// transition (a call pushes / a return pops) or a throw. Returns the value
     /// when the `stop_depth` frame returns, or `Err` to begin unwinding.
@@ -461,11 +845,15 @@ impl<'p> Vm<'p> {
         // loop then runs it to its next frame transition.
         #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
         let mut lite_skip = false;
+        let gen_disp_fast = super::async_runtime::gen_dispatch_inline_enabled();
+        let fuse_ok_hoisted = self.interp_fuse_ok();
         loop {
             // GC safe point on every frame transition (call/return): no native
             // built-in is mid-flight holding an un-rooted Vec here, and all live
             // Values are in regs/frames/globals/side-tables (the GC root set).
             self.maybe_gc();
+            #[cfg(all(target_arch = "wasm32", feature = "meter-only", feature = "safe-sandbox", not(any(feature = "jit", test))))]
+            let mut ip = self.integer_frames(stop_depth)?;
             // Snapshot the current frame's coordinates. `ip` is advanced as a
             // local and written back only on frame transitions / loops. (They
             // stay immutable here: switching frames inside the inner loop by
@@ -474,6 +862,7 @@ impl<'p> Vm<'p> {
             let frame_idx = self.frames.len() - 1;
             let func_id = self.frames[frame_idx].func;
             let base = self.frames[frame_idx].base;
+            #[cfg(not(all(target_arch = "wasm32", feature = "meter-only", feature = "safe-sandbox", not(any(feature = "jit", test)))))]
             let mut ip = self.frames[frame_idx].ip;
             let cur_closure = self.frames[frame_idx].closure;
             // Relocation-safe per-frame upvalue cache (`closure_upvalue_cached`).
@@ -612,7 +1001,7 @@ impl<'p> Vm<'p> {
             // which it equals position for position. Chosen past the native
             // tiers: a frame they run whole needs none, and code placed
             // before their entry slowed a JIT row by 7% (warm-router).
-            let icode: &'p [Instr] = if self.interp_fuse_ok() {
+            let icode: &'p [Instr] = if if gen_disp_fast { fuse_ok_hoisted } else { self.interp_fuse_ok() } {
                 self.entered_code(func_id, running)
             } else {
                 running.code.as_slice()
@@ -685,13 +1074,7 @@ impl<'p> Vm<'p> {
                     }
                 }
                 #[cfg(feature = "meter-only")]
-                if self.instr_rec.is_some() {
-                    if let Err(msg) = self.instrument_step(base, ip, instr) {
-                        let top = self.frames.len() - 1;
-                        self.frames[top].ip = ip;
-                        return Err(Thrown(msg.to_string()));
-                    }
-                }
+                self.charge_instruction(base, ip, instr)?;
                 match *instr {
                     Instr::LoadConst { dst, idx } => {
                         // String constants are sentinels. Short, immutable-safe
@@ -1382,6 +1765,34 @@ impl<'p> Vm<'p> {
                         };
                         self.set(base, dst, r);
                         ip += 1;
+                        // A loop update often precedes a Jump. Dispatch it
+                        // here, after committing the update, with its own
+                        // meter step, fault location and back-edge GC poll.
+                        #[cfg(all(feature = "meter-only", not(feature = "jit")))]
+                        if let Some(next @ Instr::Jump { target }) = icode.get(ip) {
+                            self.charge_instruction(base, ip, next)?;
+                            let target = *target as usize;
+                            if target < ip {
+                                self.maybe_gc();
+                                // Read the condition after the ordinary back-edge poll.
+                                // Keep its own step and any coercions in source order.
+                                if let Some(test @ Instr::JumpIfNotLt { a, b, target: exit }) = icode.get(target) {
+                                    self.charge_instruction(base, target, test)?;
+                                    // The first trip lets the object loop inspect
+                                    // its caches. Periodically retry reductions
+                                    // interrupted by a meter poll.
+                                    let bound = self.get(base, *b);
+                                    let mask = if cfg!(all(feature = "safe-sandbox", not(test))) { 127 } else { -1 };
+                                    ip = if *a == dst && r.is_int() && (r.as_int() & mask) != 1 && bound.is_int() {
+                                        if r.as_int() < bound.as_int() { target + 1 } else { *exit as usize }
+                                    } else {
+                                        self.next_lt_ip::<true>(base, func_id, target, *a, *b, *exit)?
+                                    };
+                                    continue;
+                                }
+                            }
+                            ip = target;
+                        }
                     }
 
                     // ── superinstructions (`FusedCode`) ── each is its two
@@ -1915,15 +2326,23 @@ impl<'p> Vm<'p> {
                         } else {
                             let cv = self.get(base, callee);
                             let tv = self.get(base, this_v);
-                            self.static_builtin_is_intrinsic(
-                                "Math",
-                                native::MATH_METHOD_BASE + op as u16,
-                                cv,
-                                tv,
-                            )
+                            let id = native::MATH_METHOD_BASE + op as u16;
+                            // Share the lite interpreter's receiver and
+                            // captured function identity guard on native builds.
+                            #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
+                            let ok = self.native_on_intrinsic_receiver(self.builtin_ns_slots[0], id, cv, tv);
+                            #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+                            let ok = self.math_method_is_intrinsic(id, cv, tv);
+                            ok
                         };
                         let r = if is_intr {
-                            Value::num(self.eval_math(op, base, arg_base, argc)?)
+                            // Keep integer imul results tagged across async
+                            // resumes and other calls outside the loop tier.
+                            #[cfg(any(feature = "meter-only", not(feature = "safe-sandbox")))]
+                            let value = self.eval_math_value(op, base, arg_base, argc)?;
+                            #[cfg(all(not(feature = "meter-only"), feature = "safe-sandbox"))]
+                            let value = Value::num(self.eval_math(op, base, arg_base, argc)?);
+                            value
                         } else {
                             self.interp_math_op_slow(func_id, base, op, callee, this_v, arg_base, argc)?
                         };
@@ -2140,46 +2559,7 @@ impl<'p> Vm<'p> {
                         }
                     }
                     Instr::JumpIfNotLt { a, b, target } => {
-                        // Two small (immediate) BigInts: the bound test of a
-                        // Python `for` over a range, every iteration. What
-                        // `cmp_lt` answers for them, without the call.
-                        #[cfg(feature = "python")]
-                        {
-                            let (va, vb) = (self.get(base, a), self.get(base, b));
-                            if va.is_small_bigint() && vb.is_small_bigint() {
-                                if va.as_small_bigint() < vb.as_small_bigint() {
-                                    ip += 1;
-                                } else {
-                                    ip = target as usize;
-                                }
-                                continue;
-                            }
-                        }
-                        let r = self.cmp_lt(base, a, b, true)?;
-                        if !r {
-                            ip = target as usize;
-                        } else {
-                            #[cfg(all(feature = "meter-only", not(feature = "jit")))]
-                            // The cycle is 14 instructions, 15 when `o.a = i;`
-                            // stores from a copy of `i` (`object_loop`).
-                            if ip >= 6
-                                && matches!((target as usize).checked_sub(ip), Some(14 | 15))
-                                && self.get(base, a) == Value::int(1)
-                            {
-                                // Run the first iteration normally so its
-                                // SetProp sites allocate/fill the same retained
-                                // IC storage as the ordinary interpreter.  The
-                                // exact projection accepts the second header
-                                // and fast-forwards the remaining pure cycle.
-                                if let Some(exit) =
-                                    self.try_metered_object_property_loop(func_id, base, ip)
-                                {
-                                    ip = exit;
-                                    continue;
-                                }
-                            }
-                            ip += 1;
-                        }
+                        ip = self.next_lt_ip::<false>(base, func_id, ip, a, b, target)?;
                     }
                     Instr::JumpIfNotLe { a, b, target } => {
                         #[cfg(all(feature = "meter-only", not(feature = "jit")))]
@@ -2465,18 +2845,26 @@ impl<'p> Vm<'p> {
                             return Err(Thrown::from_static("InternalError: invalid static key plan"));
                         }
                         let shape = self.finalize_shape(func_id, plan_idx, plan);
-                        // B187: values staged in a stack buffer (count <= 16 by
-                        // the compile gate AND the check above), the map's storage
-                        // comes from the literal slab — no per-object Vec round-trip.
-                        let mut buf = [Value::UNDEFINED; crate::bytecode::FINALIZE_STAGE_SLOTS];
-                        for i in 0..count {
-                            buf[i as usize] = self.get(base, val_base + i);
-                        }
-                        let v = Value::heap(self.alloc_finalized_site(
-                            plan,
-                            &buf[..count as usize],
-                            shape,
-                        ));
+                        // A safe heap owns all values it installs and borrows
+                        // no other VM state here. Read the already contiguous
+                        // staging window directly, before writing dst.
+                        #[cfg(all(feature = "safe-sandbox", target_arch = "wasm32"))]
+                        let v = {
+                            let start = base + val_base as usize;
+                            let vals = &self.regs[start..start + count as usize];
+                            Value::heap(self.heap.alloc_finalized(plan, vals, shape))
+                        };
+                        #[cfg(not(all(feature = "safe-sandbox", target_arch = "wasm32")))]
+                        let v = {
+                            // B187: values staged in a stack buffer (count <= 16 by
+                            // the compile gate AND the check above), the map's storage
+                            // comes from the literal slab — no per-object Vec round-trip.
+                            let mut buf = [Value::UNDEFINED; crate::bytecode::FINALIZE_STAGE_SLOTS];
+                            for i in 0..count {
+                                buf[i as usize] = self.get(base, val_base + i);
+                            }
+                            Value::heap(self.alloc_finalized_site(plan, &buf[..count as usize], shape))
+                        };
                         self.realm_born(v.heap_index(), self.obj_proto);
                         self.set(base, dst, v);
                         // Historical metering cost: the legacy sequence charged
@@ -2489,6 +2877,24 @@ impl<'p> Vm<'p> {
                             self.charge_steps(count as i64);
                         }
                         ip += 1;
+                        // The literal's keys are unique and its values
+                        // still occupy the staging registers. Forward reads
+                        // in declaration order until a register is overwritten.
+                        #[cfg(all(feature = "safe-sandbox", target_arch = "wasm32", feature = "meter-only", not(feature = "jit")))]
+                        if !(val_base..val_base + count).contains(&dst) {
+                            for (stage, key) in (val_base..val_base + count).zip(plan.keys()) {
+                                let Some(read @ Instr::GetProp { obj, name, dst: out }) = icode.get(ip) else { break };
+                                if *obj != dst || key != &running.string_constants[*name as usize] || is_private_key(key) {
+                                    break;
+                                }
+                                self.charge_instruction(base, ip, read)?;
+                                self.set(base, *out, self.get(base, stage));
+                                ip += 1;
+                                if *out == dst || (stage + 1..val_base + count).contains(out) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     Instr::ToObject { dst, src } => {
                         let v = self.get(base, src);
@@ -2543,6 +2949,12 @@ impl<'p> Vm<'p> {
                         if let Some(r) = self.interp_dense_int_get(o, k) {
                             self.set(base, dst, r);
                             ip += 1;
+                            #[cfg(all(target_arch = "wasm32", feature = "safe-sandbox", feature = "meter-only", not(any(feature = "jit", test))))]
+                            if r.is_heap() && matches!(icode.get(ip), Some(Instr::ForInLive { .. }))
+                                && self.for_in_data_read(base, &icode[ip..], k.as_int() as usize).is_some()
+                            {
+                                ip += 3;
+                            }
                             continue;
                         }
                         let r = self.get_index(o, k)?;
@@ -3109,6 +3521,42 @@ impl<'p> Vm<'p> {
                                     continue;
                                 }
                             }
+                            // A strict ordinary function already has the right
+                            // receiver for a plain call. Keep the interpreted
+                            // caller live while its compiled callee runs over
+                            // a rooted register window, as JIT calls do.
+                            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+                            if !LITE
+                                && !STEP_HOOK
+                                && call.desc & (LEAN_DESC_OK | LEAN_DESC_SLOPPY) == LEAN_DESC_OK
+                                && self.jit.fn_state(call.fid) == crate::codegen::FN_COMPILED
+                                && self.frames.len() < MAX_FRAMES
+                                && !self.at_call_cap()
+                                && self.jit_func_eligible(call.fid)
+                            {
+                                self.frames[frame_idx].ip = ip + 1;
+                                self.jit.hot.call_depth += 1;
+                                let result = self.call_windowed_with_handler(
+                                    callee_v,
+                                    Value::UNDEFINED,
+                                    super::engine::WinArgs::Regs { at: base + arg_base as usize, argc },
+                                    call.fid,
+                                    call.closure,
+                                    Some(stop_depth),
+                                );
+                                self.jit.hot.call_depth -= 1;
+                                // Only None declined before any effects. A
+                                // mid-body bail has already resumed in place.
+                                if let Some(result) = result {
+                                    self.frames[frame_idx].ip = ip + 1;
+                                    self.set(base, dst, result?);
+                                    self.maybe_gc();
+                                    upv = UpvalCache::EMPTY;
+                                    ic_cells = self.ic_func_cells_raw(func_id, icode.len());
+                                    ip += 1;
+                                    continue;
+                                }
+                            }
                             self.setup_call_lean_desc(
                                 call.fid,
                                 call.closure,
@@ -3383,23 +3831,17 @@ impl<'p> Vm<'p> {
                     }
                     Instr::Await { dst, val } => {
                         let v = self.get(base, val);
+                        // The plain-promise guard already verifies the heap
+                        // kind. Only the slow path needs to distinguish other
+                        // objects from promises with observable constructors.
                         let v = if v.is_heap()
+                            && !self.promise_plain_unobservable(v.heap_index())
                             && matches!(self.heap.get(v.heap_index()), HeapObj::Promise { .. })
                         {
-                            if self.promise_plain_unobservable(v.heap_index()) {
-                                v
-                            } else {
-                                let c = self.get_prop(v, "constructor")?;
-                                let intrinsic =
-                                    self.global_by_name("Promise").unwrap_or(Value::UNDEFINED);
-                                if c == intrinsic {
-                                    v
-                                } else {
-                                    let p = self.alloc_promise();
-                                    self.resolve_fresh_promise(p, v);
-                                    Value::heap(p)
-                                }
-                            }
+                            // Await uses the recorded %Promise%, even if
+                            // user code replaced the global binding.
+                            let intrinsic = self.promise_ctor_value();
+                            self.promise_resolve_with(intrinsic, v)?
                         } else {
                             v
                         };
@@ -3412,6 +3854,19 @@ impl<'p> Vm<'p> {
                         self.pending_await = Some((v, ip, f.handlers));
                         return Ok(v);
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Instr::Yield { val, .. } if gen_disp_fast => {
+                        let v = self.get(base, val);
+                        if self.frames[frame_idx].gen != u32::MAX {
+                            self.gen_yield_inline_fast(v, ip);
+                            break;
+                        }
+                        let f = self.frames.pop().unwrap();
+                        self.pending_yield_eval_scope = f.eval_scope;
+                        self.pending_yield_handlers = f.handlers;
+                        self.pending_yield = Some((v, ip));
+                        return Ok(v);
+                    }
                     Instr::IterNext {
                         value_dst,
                         done_dst,
@@ -3422,6 +3877,58 @@ impl<'p> Vm<'p> {
                         let it = self.get(base, iter);
                         if !it.is_heap() {
                             return Err(Thrown::join3("TypeError: ", &self.display(it), " is not iterable"));
+                        }
+                        if gen_disp_fast {
+                            let it_idx = it.heap_index();
+                            match self.heap.get(it_idx) {
+                                HeapObj::Array(items) => {
+                                    if (self.array_js_len.is_empty()
+                                        || !self.array_js_len.contains_key(&it_idx))
+                                        && !self.array_elements_overlaid(it_idx)
+                                    {
+                                        let cur = array_index(self.get(base, idx)).unwrap_or(0);
+                                        match items.get(cur) {
+                                            Some(v) if !v.is_hole() => {
+                                                let v = *v;
+                                                self.set(base, value_dst, v);
+                                                self.set(base, done_dst, Value::bool(false));
+                                                self.set(base, idx, Value::int((cur + 1) as i32));
+                                                ip += 1;
+                                                continue;
+                                            }
+                                            Some(_) => {} // hole -> generic path
+                                            None => {
+                                                self.set(base, done_dst, Value::bool(true));
+                                                ip += 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                HeapObj::Generator(_) => {
+                                    let direct = if next != u16::MAX {
+                                        self.get(base, next).is_undefined()
+                                    } else {
+                                        self.gen_method_pristine(it_idx, "next")
+                                    };
+                                    if direct
+                                        && self.gen_enter_inline(
+                                            it_idx,
+                                            ip,
+                                            value_dst,
+                                            done_dst,
+                                            Value::UNDEFINED,
+                                            false,
+                                        )
+                                    {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            self.iter_next_step(base, it, value_dst, done_dst, idx, next)?;
+                            ip += 1;
+                            continue;
                         }
                         // ── fast path: a plain dense Array ──
                         // By far the most common `for-of` subject, and the generic
@@ -4505,34 +5012,28 @@ impl<'p> Vm<'p> {
     /// Pre-intern `func_id`'s multi-char string constants (for Tier C's whole-
     /// function mem path to embed their bits as immediates), returning a
     /// `const-index → interned bits` map. Each interned Value is rooted for the
-    /// VM's life in `jit_const_strings` (compiled code isn't GC-traced). Mirrors
-    /// the OSR region's const_strs build (over the whole function body here).
+    /// VM's life in `jit_const_strings` (compiled code isn't GC-traced).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     pub(crate) fn jit_build_const_strs(&mut self, func_id: u32) -> rustc_hash::FxHashMap<u32, u64> {
-        let pending: Vec<u32> = {
-            let proto = self.func(func_id as usize);
-            proto
-                .code
-                .iter()
-                .filter_map(|ins| match *ins {
-                    Instr::LoadConst { idx, .. } => {
-                        let c = proto.constants[idx as usize];
-                        if c.is_heap() && (c.heap_index() & STRING_CONST_BIT) != 0 {
-                            Some(idx)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let mut const_strs: rustc_hash::FxHashMap<u32, u64> = rustc_hash::FxHashMap::default();
-        for idx in pending {
-            if const_strs.contains_key(&idx) {
+        self.jit_const_strs_in(func_id, &self.func(func_id as usize).code)
+    }
+
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn jit_const_strs_in(
+        &mut self,
+        func_id: u32,
+        code: &[Instr],
+    ) -> rustc_hash::FxHashMap<u32, u64> {
+        let constants = &self.func(func_id as usize).constants;
+        let mut const_strs = rustc_hash::FxHashMap::default();
+        for instr in code {
+            let Instr::LoadConst { idx, .. } = *instr else {
                 continue;
+            };
+            let c = constants[idx as usize];
+            if c.is_heap() && (c.heap_index() & STRING_CONST_BIT) != 0 {
+                const_strs.entry(idx).or_insert_with(|| self.jit_const_str_bits(func_id, idx));
             }
-            const_strs.insert(idx, self.jit_const_str_bits(func_id, idx));
         }
         const_strs
     }
@@ -4879,10 +5380,8 @@ impl<'p> Vm<'p> {
         let exempt = std::mem::take(&mut self.osr_deopt_exempt) || meter_exit;
         if !exempt {
             self.jit.note_region_resume(func_id, entry_ip, resume);
-            // A hot low-entry loop function (e.g. HTML tokenizer `parse()`)
-            // running in a `MEM` OSR region may never hit `large_fn_threshold`
-            // (256 entries); once its region finishes cleanly twice with warm
-            // ICs, promote the function directly to Tier O on its next call.
+            // Two clean exits from substantial MEM regions can promote a
+            // low-entry function directly to Tier O on its next call.
             if is_mem
                 && !(resume >= bounds.0 && resume <= bounds.1)
                 && self.pending_throw.is_none()
@@ -4891,7 +5390,9 @@ impl<'p> Vm<'p> {
                 && self.jit.fn_state(func_id) == crate::codegen::FN_COLD
                 && self.jit.opt_may_compile(func_id)
                 && !self.jit.opt_compiles_now(func_id)
-                && self.jit.note_mem_region_exit_for_opt(func_id)
+                && self.jit.note_mem_region_exit_for_opt(
+                    func_id, bounds, self.func(func_id as usize).code.len(),
+                )
             {
                 let const_strs = self.jit_build_const_strs(func_id);
                 if crate::codegen::opt_admits(self.func(func_id as usize), &const_strs, None) {
@@ -5026,31 +5527,11 @@ impl<'p> Vm<'p> {
             S::ObjectAssign => self.object_assign(args)?,
             S::ObjectFromEntries => self.object_from_entries(a0)?,
             S::PromiseResolve => {
-                // Promise.resolve(p) of an existing Promise is identity
-                // ONLY when Get(p, "constructor") is still %Promise%
-                // (PromiseResolve step 2) — a changed constructor gets
-                // a fresh adopting promise.
-                if a0.is_heap()
-                    && matches!(
-                        self.heap.get(a0.heap_index()),
-                        HeapObj::Promise { .. }
-                    )
-                    && self.get_prop(a0, "constructor")?
-                        == self.promise_ctor_value()
-                {
-                    a0
-                } else if let Some(p) =
-                    self.try_alloc_fulfilled_primitive_promise(a0)
-                {
+                if let Some(p) = self.try_alloc_fulfilled_primitive_promise(a0) {
                     Value::heap(p)
                 } else {
-                    let p = self.alloc_promise();
-                    if a0.is_heap() {
-                        self.resolve_fresh_promise(p, a0);
-                    } else {
-                        self.resolve(p, a0);
-                    }
-                    Value::heap(p)
+                    let c = self.promise_ctor_value();
+                    self.promise_resolve_with(c, a0)?
                 }
             }
             S::PromiseReject => {
@@ -5142,27 +5623,7 @@ impl<'p> Vm<'p> {
                 let o = self.to_object(a0)?;
                 self.get_prototype_of_checked(o)?
             }
-            S::ObjectCreate => {
-                if a0 != Value::NULL && !self.is_object_value(a0) {
-                    return Err(Thrown::from_static("TypeError: Object prototype may only be an Object or null"));
-                }
-                let o = Value::heap(
-                    self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new()))),
-                );
-                if a0 != Value::UNDEFINED {
-                    self.proto_of.insert(o.heap_index(), a0);
-                }
-                if let Some(props) = args.get(1).copied() {
-                    if props != Value::UNDEFINED {
-                        // `o` is a Rust local across the descriptor
-                        // getters (as in the OBJ_CREATE native).
-                        self.with_host_roots(&[o], |vm| {
-                            vm.object_define_properties(o, props)
-                        })?;
-                    }
-                }
-                o
-            }
+            S::ObjectCreate => self.object_create(a0, args.get(1).copied().unwrap_or(Value::UNDEFINED))?,
         })
     }
 
@@ -6330,7 +6791,7 @@ impl<'p> Vm<'p> {
             }
             &small[..n]
         } else {
-            *big = (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+            *big = self.copy_args_vec(base, arg_base, argc);
             big
         }
     }
@@ -7164,25 +7625,26 @@ impl<'p> Vm<'p> {
             return None;
         }
 
-        let mut a = 0u64;
-        let mut b = 1u64;
+        let mut a = 0u32;
+        let mut b = 1u32;
         for _ in 0..n {
-            let next = a.checked_add(b)?;
+            // n <= 46 also bounds the successor by F(47), which
+            // fits in u32. No intermediate in this loop can overflow.
+            let next = a + b;
             a = b;
             b = next;
         }
         // Closed form of S(0)=S(1)=3; S(n)=10+S(n-1)+S(n-2).
-        let steps = 13u64.checked_mul(b)?.checked_sub(10)?;
+        let steps = 13 * i64::from(b) - 10;
         if let Some(rec) = self.instr_rec.as_ref() {
-            let steps_i64 = i64::try_from(steps).ok()?;
-            if rec.exhaustion.is_some() || rec.remaining_now(self.meter_hot()) < steps_i64 {
+            if rec.exhaustion.is_some() || rec.remaining_now(self.meter_hot()) < steps {
                 // The finite error path must still stop at its historical child
                 // opcode (and retain every scheduled resource audit), so only a
                 // completely payable pure activation is collapsed.
                 return None;
             }
         }
-        self.charge_steps(i64::try_from(steps).ok()?);
+        self.charge_steps(steps);
         // The ordinary recursive activation would eventually return through
         // `pop_frame_with`, which terminates any preceding proper-tail-call
         // reuse streak.  Eliding that frame must preserve the same safety

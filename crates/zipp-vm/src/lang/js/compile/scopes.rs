@@ -1152,11 +1152,10 @@ impl<'a> FnCompiler<'a> {
     /// Intern a string LITERAL and return its CONSTANT-POOL index (for
     /// `LoadConst`). The VM interns the pending-string Value on first load.
     pub(crate) fn add_string_const(&mut self, s: &str) -> u32 {
-        let si = self.string_constants.len() as u32;
-        self.string_constants.push(s.to_string());
-        // Encode as a "pending string" heap Value the VM interns on first load.
-        let v = Value::heap(STRING_CONST_BIT | si);
-        self.add_const(v)
+        // Share the text with recent names and literals, but keep a distinct
+        // constant-pool entry (including adjacent regex pattern/flag pairs).
+        let si = self.string_name(s);
+        self.add_const(Value::heap(STRING_CONST_BIT | si))
     }
 
     /// `add_string_const` for a literal that holds a LONE SURROGATE (its
@@ -1181,19 +1180,19 @@ impl<'a> FnCompiler<'a> {
     /// soon as any non-string constant is added (e.g. a numeric literal), making
     /// `string_constants[name]` go out of bounds (e.g. `(3.5).toFixed(2)`).
     pub(crate) fn string_name(&mut self, s: &str) -> u32 {
-        let si = self.string_constants.len() as u32;
-        self.string_constants.push(s.to_string());
-        si
-    }
-
-    /// `string_name` for a name that was almost certainly interned moments
-    /// ago (the captured call's member, whose `GetProp` just added it):
-    /// found from the end, else added.
-    pub(crate) fn string_name_reused(&mut self, s: &str) -> u32 {
-        match self.string_constants.iter().rposition(|c| c == s) {
-            Some(i) => i as u32,
-            None => self.string_name(s),
+        // Look only at nearby names. This covers repeated reads and the
+        // captured-call pair without quadratic scans of large literals.
+        // A WTF-8 marker can have the same text as an ordinary key.
+        let end = self.string_constants.len();
+        let start = end.saturating_sub(12);
+        if let Some(i) = self.string_constants[start..].iter().rposition(|v| v == s) {
+            let index = (start + i) as u32;
+            if self.wtf8_consts.binary_search(&index).is_err() {
+                return index;
+            }
         }
+        self.string_constants.push(s.to_owned());
+        end as u32
     }
 }
 

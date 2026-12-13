@@ -281,7 +281,7 @@ impl Plan {
                     let rel = match *set_len {
                         1 => memchr::memchr(set[0], tail),
                         2 => memchr::memchr2(set[0], set[1], tail),
-                        3 => memchr::memchr3(set[0], set[1], set[2], tail),
+                        3 => crate::bytesearch::find_three(set[0], set[1], set[2], tail),
                         _ => None,
                     };
                     let Some(rel) = rel else {

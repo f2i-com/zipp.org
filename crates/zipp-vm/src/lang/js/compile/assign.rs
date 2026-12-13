@@ -14,7 +14,7 @@ use crate::parse::ast::{
 /// switch is compiler-side because the fused instruction is a lowering, not a
 /// speculative runtime shortcut.
 #[inline]
-fn concat_pair_fuse_enabled() -> bool {
+pub(super) fn concat_pair_fuse_enabled() -> bool {
     if crate::WASM_STATIC_SWITCHES {
         return true;
     }
@@ -1048,7 +1048,7 @@ impl<'a> FnCompiler<'a> {
                     })?,
                 };
                 // Compared against the source's internal keys.
-                self.string_name(&crate::vm::helpers_numeric::escape_guest_key(key));
+                self.string_constants.push(crate::vm::helpers_numeric::escape_guest_key(key));
             }
             let save = self.next_reg;
             let val = self.alloc_reg();
@@ -1674,9 +1674,8 @@ impl<'a> FnCompiler<'a> {
                         // Do not plant AddRightPair here. A plain local may be a
                         // proven-linear loop accumulator; the post-pass then
                         // upgrades its outer Add to StrAppendInPlace. Replacing
-                        // that Add here would silently discard the stronger
-                        // no-result-allocation licence. The motivating top-level
-                        // `var path` is a Global and takes the branch below.
+                        // that Add here would hide the self-append from the
+                        // ownership proof. Fuse eligible pairs after it succeeds.
                         // Plain mutable local: compute in place. GetValue of
                         // the target precedes the RHS, so an RHS that assigns
                         // it (`x += (x = 10, 5)`, `x += x++`) combines the value

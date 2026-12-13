@@ -24,10 +24,10 @@ impl Fixture {
     fn run(&self, env: &[(&str, &str)]) -> (bool, String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zipp"));
         cmd.current_dir(&self.0).args(["py", "main.py"]);
+        cmd.env_remove("ZIPP_NOJIT");
         for (k, v) in env {
             cmd.env(k, v);
         }
-        cmd.env_remove("ZIPP_NOJIT");
         let out = cmd.output().unwrap();
         (
             out.status.success(),
@@ -57,6 +57,89 @@ fn same_everywhere(source: &str, expected: &str) {
     ] {
         let jit = f.run(env);
         assert_eq!(jit, interp, "JIT run under {env:?} differs from the interpreter");
+    }
+}
+
+#[test]
+fn positional_entries_and_cached_descriptors_follow_mutations() {
+    let fixture = Fixture::new(r#"
+def add(x, y=3):
+    return x + y
+
+def apply(f, x):
+    return f(x)
+
+class Box:
+    def __init__(self, x):
+        self.x = x
+    def __call__(self, y):
+        return self.x + y
+    @property
+    def value(self):
+        return self.x
+    def inc(self, d=1):
+        self.x += d
+        return self.x
+
+b = Box(4)
+print(apply(add, 1), apply(b, 1), b.inc(), b.inc(2), b.value, b.value)
+add.__defaults__ = ()
+for f in (add, None, False, 12):
+    try:
+        apply(f, 2)
+    except TypeError:
+        print("type")
+Box.value = property(lambda self: self.x * 3)
+b.inc = lambda d: d - 1
+print(b.value, b.inc(5), hasattr(b, "other"))
+b.other = 9
+print(hasattr(b, "other"), b.other)
+class Descriptor:
+    def __get__(self, obj, owner):
+        return 22
+Box.field = Descriptor()
+b.field = 99
+print(b.field)
+Descriptor.__set__ = lambda self, obj, value: None
+print(b.field)
+items = []
+print(items.append(1), list.append(items, 2), items)
+try:
+    list.append(1, 3)
+except TypeError:
+    print("receiver")
+"#);
+    for env in [&[("ZIPP_NOJIT", "1")][..], &[("ZIPP_JIT_THRESHOLD", "1")]] {
+        let (ok, stdout, stderr) = fixture.run(env);
+        assert!(ok, "{env:?}: {stderr}");
+        assert_eq!(stdout.replace('\r', ""), "4 5 5 7 7 7\ntype\ntype\ntype\ntype\n21 4 False\nTrue 9\n99\n22\nNone None [1, 2]\nreceiver\n");
+    }
+}
+
+#[test]
+fn positional_range_preserves_index_order_and_exception_priority() {
+    let fixture = Fixture::new(r#"
+class Index:
+    def __init__(self, n):
+        self.n = n
+    def __index__(self):
+        print(self.n)
+        return self.n
+
+print(list(range(Index(1), Index(4), Index(2))))
+try:
+    range("x", 3, 0)
+except TypeError:
+    print("bad start")
+try:
+    range(Index(5), Index(8), 0)
+except ValueError:
+    print("zero step")
+"#);
+    for env in [&[("ZIPP_NOJIT", "1")][..], &[("ZIPP_JIT_THRESHOLD", "1")]] {
+        let (ok, stdout, stderr) = fixture.run(env);
+        assert!(ok, "{env:?}: {stderr}");
+        assert_eq!(stdout.replace('\r', ""), "1\n4\n2\n[1, 3]\nbad start\n5\n8\nzero step\n");
     }
 }
 

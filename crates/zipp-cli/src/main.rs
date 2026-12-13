@@ -214,6 +214,13 @@ fn main() -> ExitCode {
             };
             eprintln!("[interp] {e:>10} entries {r:>10} resumes  fn{id} {shown}");
         }
+        for (id, start, resume, runs) in zipp_vm::interp_region_stats().into_iter().take(25) {
+            if start == u32::MAX {
+                eprintln!("[interp-exit] {runs:>10} whole function exits  fn{id} @ {resume}");
+            } else {
+                eprintln!("[interp-exit] {runs:>10} region exits  fn{id} @ {start} -> {resume}");
+            }
+        }
     }
 
     match r {
@@ -396,10 +403,10 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let path = rest.first().ok_or("usage: zipp mjs <file.mjs> [harness.js]")?;
             let harness = rest.get(1).map(String::as_str);
-            if harness.is_none() {
-                enable_node_runtime(path, &[]);
+            if harness.is_some() {
+                return emit(zipp_vm::run_module_file(Path::new(path), harness)?);
             }
-            emit(zipp_vm::run_module_file(Path::new(path), harness)?)
+            run_module(path, &[])
         }
         "bc" => {
             let mut path = None;
@@ -477,6 +484,11 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn run_module(file: &str, extra: &[String]) -> Result<(), String> {
+    enable_node_runtime(file, extra);
+    emit(zipp_vm::run_module_file_then_exit(Path::new(file))?)
+}
+
 fn dispatch_file(
     explicit_lang: Option<&str>,
     file: &str,
@@ -489,10 +501,7 @@ fn dispatch_file(
                 enable_node_runtime(file, extra);
                 return run_js_file(file, None, false);
             }
-            "mjs" | "esm" => {
-                enable_node_runtime(file, extra);
-                return emit(zipp_vm::run_module_file(Path::new(file), None)?);
-            }
+            "mjs" | "esm" => return run_module(file, extra),
             _ => return plugins::run_file_with_plugin(Some(lang), Path::new(file), extra, policy),
         }
     }
@@ -507,10 +516,7 @@ fn dispatch_file(
             enable_node_runtime(file, extra);
             run_js_file(file, None, false)
         }
-        Some("mjs") => {
-            enable_node_runtime(file, extra);
-            emit(zipp_vm::run_module_file(p, None)?)
-        }
+        Some("mjs") => run_module(file, extra),
         _ => plugins::run_file_with_plugin(None, p, extra, policy),
     }
 }

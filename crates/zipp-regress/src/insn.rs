@@ -271,7 +271,7 @@ pub enum StartPredicate {
 impl StartPredicate {
     /// Fast necessary condition for whether a match can start at byte offset `start`
     /// of a byte-addressed (`AsciiInput` / `Utf8Input`) subject.
-    #[inline(always)]
+    #[cfg_attr(not(feature = "bounded-backtracking"), inline(always))]
     pub(crate) fn matches_at(&self, bytes: &[u8], start: usize) -> bool {
         match self {
             StartPredicate::Arbitrary => true,
@@ -301,7 +301,7 @@ impl StartPredicate {
 /// asks once per attempt, so deciding the form there costs next to nothing,
 /// and the search loop exists once per input type instead of once per form.
 impl ByteSearcher for StartPredicate {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "bounded-backtracking"), inline(always))]
     fn find_in(&self, bytes: &[u8]) -> Option<usize> {
         match self {
             StartPredicate::Arbitrary => Some(0),

@@ -29,6 +29,24 @@ function strs(v) {
     default: return "other";
   }
 }
+// A dense, entirely positive range can check the tag and the bounds at
+// once. Keep a hole in the middle and pass lookalikes after warmup.
+function positive(v) {
+  switch (v) {
+    case 1: return 10;
+    case 2: return 20;
+    case 3: return 30;
+    case 4: return 40;
+    case 6: return 60;
+    case 7: return 70;
+    case 8: return 80;
+    case 9: return 90;
+    default: return -1;
+  }
+}
+var inputs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], total = 0;
+for (var j = 0; j < 20000; ++j) total += positive(inputs[j % 10]);
+out.push(total);
 var big = 2147483647;
 var values = [0, -0, 1, 1.0, 0.5 * 2, -1, 7, 7.5, NaN, Infinity, big, big + 1, -big - 1,
   "0", "1", "a", "", "let", "le" + "t", true, false, null, undefined, [1], {}, 1n, 7n,
@@ -37,6 +55,7 @@ for (var i = 0; i < values.length; i++) {
   var v = values[i];
   var name = typeof v === "symbol" ? "sym" : typeof v === "bigint" ? v + "n" : (Object.is(v, -0) ? "-0" : String(v));
   out.push(name + ":" + ints(v) + "/" + strs(v));
+  out.push(positive(v));
 }
 // The same comparison outside a switch: `||` keeps the boolean.
 function orq(x) { return x === 3 || x === "s"; }

@@ -35,14 +35,11 @@ fn make_anchor(anchor_type: ir::AnchorType, multiline: bool) -> Insn {
 fn bracket_as_ascii(bc: &BracketContents) -> Option<AsciiBitmap> {
     let mut result = AsciiBitmap::default();
     // We just assume that inverted brackets contain non-ASCII characters.
-    if bc.invert {
+    if bc.invert || bc.cps.intervals().last().is_some_and(|r| r.last >= 128) {
         return None;
     }
     for r in bc.cps.intervals() {
-        debug_assert!(r.first <= r.last);
-        if r.last >= 128 {
-            return None;
-        }
+        debug_assert!(r.first <= r.last && r.last < 128);
         for bit in r.first..=r.last {
             result.set(bit as u8)
         }

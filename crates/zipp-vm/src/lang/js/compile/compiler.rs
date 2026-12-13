@@ -151,6 +151,7 @@ impl Compiler {
         let source: std::sync::Arc<str> = std::sync::Arc::from(source);
         Compiler {
             capture_memo: crate::capture::Session::new_with_source(source.clone()),
+            dynamic_names: ast::DynamicNames::UNKNOWN,
             functions: Vec::new(),
             static_key_plan_sites: 0,
             static_key_plan_retained_bytes: 0,
@@ -356,7 +357,33 @@ impl Compiler {
         }
     }
 
+    /// A program with neither identifier needs no per-function walk for
+    /// these two questions. Closure capture itself is still analyzed.
+    fn eval_and_arguments(&self, body: &[ast::Stmt], params: Option<&ast::Params>) -> (bool, bool) {
+        let names = self.dynamic_names;
+        if !names.eval && !names.arguments {
+            return (false, false);
+        }
+        let [calls_eval, uses_arguments] =
+            capture::stmts_refs_each(body, [capture::DIRECT_EVAL_CALL, "arguments"]);
+        let eval = calls_eval
+            || (names.eval
+                && params.is_some_and(|p| capture::params_reference(capture::DIRECT_EVAL_CALL, p)));
+        let arguments = uses_arguments
+            || (names.arguments && params.is_some_and(|p| capture::params_reference("arguments", p)));
+        (eval, arguments)
+    }
+
+    fn needs_arguments_cell(&self, body: &[ast::Stmt], params: Option<&ast::Params>, eval: bool) -> bool {
+        // The string passed to eval can read arguments without an identifier
+        // in this program's token stream.
+        eval || (self.dynamic_names.arguments
+            && (capture::nested_uses_arguments(body)
+                || params.is_some_and(capture::params_nested_use_arguments)))
+    }
+
     pub(crate) fn compile(&mut self, prog: &ast::Program) -> R<()> {
+        self.dynamic_names = prog.dynamic_names;
         // Module code is always strict; a script is sloppy unless its directive
         // prologue says `"use strict"` (folded in by `compile_function_body`). A
         // direct eval from strict code forces strict for the whole eval program.
@@ -415,7 +442,7 @@ impl Compiler {
         // `let`/`var`/function declarations to GLOBALS, but for-of/for-in loop
         // variables and catch params are true locals — so it still needs a
         // captured set, or a closure over such a local can't box it.
-        let captured = capture::captured_locals(&[], None, &prog.body);
+        let captured = capture::captured_locals(None, None, &prog.body);
         // A MODULE entry's top level is an async context (top-level `await`).
         let top_async = self.module_mode;
         let top = self.compile_function_body(
@@ -540,15 +567,11 @@ impl Compiler {
         // DIRECT_EVAL_CALL`).
         let mut captured = captured;
         // What a function's body references, asked once (a script's is not).
-        let [body_calls_eval, body_refs_arguments] = if is_script {
-            [false, false]
+        let (body_refs_eval, body_refs_arguments) = if is_script {
+            (false, false)
         } else {
-            capture::stmts_refs_each(body, [capture::DIRECT_EVAL_CALL, "arguments"])
+            self.eval_and_arguments(body, params_ast)
         };
-        let body_refs_eval = !is_script
-            && (body_calls_eval
-                || params_ast
-                    .is_some_and(|pa| capture::params_reference(capture::DIRECT_EVAL_CALL, pa)));
         let saved_dyn_zone = self.dyn_global_zone;
         if body_refs_eval {
             self.dyn_global_zone = true;
@@ -581,12 +604,7 @@ impl Compiler {
         }
         // Bindings only directly returned closures capture stay plain until
         // the `return` that makes one (`capture::late_box_names`).
-        let box_later = !(is_script
-            || is_generator
-            || is_async
-            || body_refs_eval
-            || body_refs_arguments
-            || params_ast.is_some_and(|pa| capture::params_reference("arguments", pa)));
+        let box_later = !(is_script || is_generator || is_async || body_refs_eval || body_refs_arguments);
         let has_top_using = FnCompiler::block_has_using(body);
         let deferred_fns = if box_later && copy_box_enabled() && !has_top_using {
             capture::deferred_fn_decls(params_ast, self_name, body, &captured)
@@ -615,7 +633,9 @@ impl Compiler {
         // A SCRIPT whose program calls `eval`: box block-level lexicals
         // and record eval-site maps so a direct eval sees them (the script's
         // globals keep their fast paths — only true block locals are boxed).
-        if is_script && capture::free_vars(&[], body).contains(capture::DIRECT_EVAL_CALL) {
+        if is_script && fc.cx.dynamic_names.eval
+            && capture::free_vars(&[], body).contains(capture::DIRECT_EVAL_CALL)
+        {
             fc.script_eval_lexicals = true;
         }
         // A FUNCTION-context eval root compiles its global accesses through
@@ -705,10 +725,7 @@ impl Compiler {
                                     // threw ReferenceError. A closure in a PARAMETER default is created
                                     // before the body runs and captures the same object, which the
                                     // body-only scan never sees.
-            if capture::nested_uses_arguments(body)
-                || body_refs_eval
-                || params_ast.is_some_and(capture::params_nested_use_arguments)
-            {
+            if fc.cx.needs_arguments_cell(body, params_ast, body_refs_eval) {
                 if let Some(r) = fc.arguments_reg {
                     fc.uses_arguments = true;
                     fc.emit(Instr::MakeCell { reg: r });
@@ -1071,10 +1088,8 @@ impl Compiler {
         // `typeof x; let x;` throws ReferenceError. The textual declaration
         // reuses the cell (entry_lexicals), ending the TDZ.
         if is_script && fc.cx.eval_locals {
-            let (lex, const_lex) = collect_direct_lexicals(body, true);
-            // Sorted: alloc_reg() below, so raw HashSet order would permute cell registers.
-            for name in &crate::compile::helpers::sorted_name_vec(&lex) {
-                fc.emit_entry_tdz_cell(name, const_lex.contains(name));
+            for (name, is_const) in capture::direct_lexicals(body) {
+                fc.emit_entry_tdz_cell(name, is_const);
             }
         }
 
@@ -1255,34 +1270,27 @@ impl Compiler {
         // A nested closure in the method body may capture the method's own
         // params/locals — they must be boxed. (Class methods don't close over an
         // enclosing function in this subset, so the enclosing chain stays empty.)
-        let mut names: Vec<String> = params.to_vec();
-        if let Some(r) = rest {
-            names.push(r.to_string());
-        }
-        if let Some(pa) = params_ast {
-            names.extend(param_pattern_leaves(pa));
-        }
-        names.extend(hoisted_var_names(body)); // function-scoped `var`s (capture)
-        let mut captured = capture::captured_locals(&names, params_ast, body);
-        let [cls_body_calls_eval, cls_body_refs_arguments] =
-            capture::stmts_refs_each(body, [capture::DIRECT_EVAL_CALL, "arguments"]);
-        let cls_body_refs_eval = cls_body_calls_eval
-            || params_ast
-                .is_some_and(|pa| capture::params_reference(capture::DIRECT_EVAL_CALL, pa));
+        debug_assert!(params_ast.is_some() || (params.is_empty() && rest.is_none()));
+        let mut captured = capture::captured_locals(None, params_ast, body);
+        let (cls_body_refs_eval, cls_body_refs_arguments) = self.eval_and_arguments(body, params_ast);
         let saved_dyn_zone_cls = self.dyn_global_zone;
         if cls_body_refs_eval {
             self.dyn_global_zone = true;
-        }
-        if cls_body_refs_eval {
-            captured.extend(names.iter().cloned());
+            captured.extend(params.iter().cloned());
+            if let Some(r) = rest {
+                captured.insert(r.to_string());
+            }
+            if let Some(pa) = params_ast {
+                captured.extend(param_pattern_leaves(pa));
+            }
+            captured.extend(hoisted_var_names(body));
         }
         let cls_box_later = !(is_generator
             || is_async
             || cls_body_refs_eval
             || cls_body_refs_arguments
             || !fields.is_empty()
-            || !computed_inits.is_empty()
-            || params_ast.is_some_and(|pa| capture::params_reference("arguments", pa)));
+            || !computed_inits.is_empty());
         let (cls_late_boxed, cls_copy_boxed) = split_deferred_captures(
             params,
             params_ast,
@@ -1333,10 +1341,7 @@ impl Compiler {
                                 // A nested arrow reading `arguments` captures this method's arguments
                                 // object lexically — materialize + box it (see compile_function_body,
                                 // whose direct-eval / parameter-default cases apply here identically).
-        if capture::nested_uses_arguments(body)
-            || cls_body_refs_eval
-            || params_ast.is_some_and(capture::params_nested_use_arguments)
-        {
+        if fc.cx.needs_arguments_cell(body, params_ast, cls_body_refs_eval) {
             if let Some(r) = fc.arguments_reg {
                 fc.uses_arguments = true;
                 fc.emit(Instr::MakeCell { reg: r });
@@ -1634,8 +1639,9 @@ impl Compiler {
         // An arrow that calls `eval` (incl. in its parameter defaults)
         // boxes its locals and records DirectEval sites like a function.
         let mut captured = captured;
-        let arrow_refs_eval = capture::free_vars_arrow(&[], &a.body).contains(capture::DIRECT_EVAL_CALL)
-            || capture::params_reference(capture::DIRECT_EVAL_CALL, &a.params);
+        let arrow_refs_eval = self.dynamic_names.eval
+            && (capture::free_vars_arrow(&[], &a.body).contains(capture::DIRECT_EVAL_CALL)
+                || capture::params_reference(capture::DIRECT_EVAL_CALL, &a.params));
         if arrow_refs_eval {
             let mut all: Vec<String> = params.to_vec();
             if let Some(r) = rest {
@@ -1775,9 +1781,7 @@ impl Compiler {
                 // this — it is why react-router could not resolve its own helpers.
                 {
                     let (lex, early_cell) = capture::arrow_entry_lexicals(&b.stmts);
-                    let (_, const_lex) = collect_direct_lexicals(&b.stmts, false);
-                    // Sorted: alloc_reg() below, so raw HashSet order would permute cell registers.
-                    for name in &crate::compile::helpers::sorted_name_vec(&lex) {
+                    for (name, is_const) in lex {
                         // Captures/direct eval need address-stable storage;
                         // forward references need the early TDZ binding. A
                         // simple declaration reached before any reference can
@@ -1788,7 +1792,7 @@ impl Compiler {
                             || fc.box_all_locals
                             || early_cell.contains(name);
                         if needs_cell {
-                            fc.emit_entry_tdz_cell(name, const_lex.contains(name));
+                            fc.emit_entry_tdz_cell(name, is_const);
                         }
                     }
                 }
@@ -1892,6 +1896,71 @@ mod m1_tests {
     use std::time::Instant;
 
     #[test]
+    fn dynamic_names_track_cooked_identifiers_in_both_lexer_tables() {
+        use crate::front::parse_module;
+        let plain = parse_module("export const f = x => x + 'eval arguments';").unwrap();
+        assert!(!plain.dynamic_names.eval && !plain.dynamic_names.arguments);
+        assert!(!format!("{plain:?}").contains("dynamic_names"));
+        let src = r#"function f() { return \u0065val("arguments[0]"); }"#;
+        let names = parse_module(src).unwrap().dynamic_names;
+        assert!(names.eval && !names.arguments);
+        let mut many = src.to_string();
+        for n in 0..32 {
+            write!(many, "let x{n};").unwrap();
+        }
+        many.push_str(r"function g() { return () => arg\u{75}ments[0]; }");
+        let names = parse_module(&many).unwrap().dynamic_names;
+        assert!(names.eval && names.arguments);
+        // Large sources also use the lexer's direct-mapped identifier cache.
+        many.insert_str(0, &format!("/*{}*/", "x".repeat(16_384)));
+        let names = parse_module(&many).unwrap().dynamic_names;
+        assert!(names.eval && names.arguments);
+    }
+
+    #[test]
+    fn dynamic_names_keep_unknown_and_skipped_bodies_conservative() {
+        let names = Compiler::new("").dynamic_names;
+        assert!(names.eval && names.arguments);
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        {
+            let mut opts = crate::parse::parser::ParseOptions::script();
+            opts.skip_fn_bodies = true;
+            let ast = crate::parse::stmt::parse("function f(){ return 1; }", opts).unwrap();
+            assert!(ast.dynamic_names.eval && ast.dynamic_names.arguments);
+        }
+    }
+
+    #[cfg(feature = "typescript")]
+    #[test]
+    fn dynamic_names_keep_typescript_and_jsx_lowering_conservative() {
+        use crate::parse::{parser::ParseOptions, stmt::parse};
+        let mut ts = ParseOptions::module();
+        ts.typescript = true;
+        let mut jsx = ParseOptions::module();
+        jsx.jsx = Some(Default::default());
+        for (src, opts) in [("let x: number = 1;", ts), ("const x = <span/>;", jsx)] {
+            let ast = parse(src, opts).unwrap();
+            assert!(ast.dynamic_names.eval && ast.dynamic_names.arguments);
+        }
+    }
+
+    #[test]
+    fn dynamic_names_preserve_direct_eval_and_lexical_arguments() {
+        for (src, expected) in [
+            (r#"function f(a) { return \u0065val("arguments[0]"); } console.log(f(7));"#, "7"),
+            (r#"function f(a, b = \u0065val("arguments[0]")) { return b; } console.log(f(12));"#, "12"),
+            (r#"class A { f(a) { return eval("arguments[0]"); } } console.log(new A().f(8));"#, "8"),
+            (r"function f(a, read = () => arg\u0075ments[0]) { return read(); } console.log(f(9));", "9"),
+            (r#"const f = x => eval("x"); console.log(f(10));"#, "10"),
+            (r#"{ let x = 11; console.log(eval("x")); }"#, "11"),
+        ] {
+            let outcome = crate::run(src).unwrap();
+            assert_eq!(outcome.error, None, "{src}");
+            assert_eq!(outcome.output, [expected], "{src}");
+        }
+    }
+
+    #[test]
     fn global_index_does_not_wrap_at_the_u16_boundary() {
         let mut compiler = Compiler::new("");
         for slot in 0..=(u16::MAX as u32 + 1) {
@@ -1970,40 +2039,6 @@ fn collect_b33_body_blockers(
             }
         }
     }
-}
-
-#[inline(never)]
-fn collect_direct_lexicals(
-    body: &[ast::Stmt],
-    collect_all: bool,
-) -> (HashSet<String>, HashSet<String>) {
-    let mut lex = HashSet::default();
-    let mut const_lex = HashSet::default();
-    for s in body {
-        match s {
-            ast::Stmt::VarDecl(d) if d.kind.is_lexical() => {
-                let is_const = matches!(
-                    d.kind,
-                    ast::VarKind::Const | ast::VarKind::Using | ast::VarKind::AwaitUsing
-                );
-                for decl in &d.decls {
-                    if collect_all {
-                        capture::collect_pattern_names(&decl.id, &mut lex);
-                    }
-                    if is_const {
-                        capture::collect_pattern_names(&decl.id, &mut const_lex);
-                    }
-                }
-            }
-            ast::Stmt::ClassDecl(c) if collect_all => {
-                if let Some(id) = &c.name {
-                    lex.insert(id.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    (lex, const_lex)
 }
 
 impl<'a> FnCompiler<'a> {
@@ -2120,22 +2155,19 @@ impl<'a> FnCompiler<'a> {
     /// Allocate function-body lexical cells before hoisted closures capture them.
     #[inline(never)]
     fn predeclare_body_lexicals(&mut self, body: &[ast::Stmt]) {
-        let (lex, const_lex) = collect_direct_lexicals(body, true);
         // A lexical that earlier code of the body references can be reached in
         // its TDZ. Without a binding from entry, that reference resolved past it
         // (`q = 1; let q;` wrote, and `typeof c; let c;` read, an outer or
         // global binding instead of throwing), so it takes the same TDZ cell a
         // captured lexical does. Code without such a reference is unaffected.
         let forward = capture::lexical_forward_refs(body);
-        // Sorted: this loop calls alloc_reg(), so raw HashSet order would
-        // hand out CELL REGISTERS in a different order per compile.
-        for name in &crate::compile::helpers::sorted_name_vec(&lex) {
+        for (name, is_const) in capture::direct_lexicals(body) {
             if self.captured.contains(name)
                 || self.box_all_locals
                 || forward.contains(name)
-                || matches!(name.as_str(), "undefined" | "NaN" | "Infinity")
+                || matches!(name, "undefined" | "NaN" | "Infinity")
             {
-                self.emit_entry_tdz_cell(name, const_lex.contains(name));
+                self.emit_entry_tdz_cell(name, is_const);
             }
         }
     }

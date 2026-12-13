@@ -818,24 +818,13 @@ impl<'p> Vm<'p> {
     #[cfg(not(feature = "wasm-no-fs-loader"))]
     pub(crate) fn populate_module_namespace(&mut self, idx: u32, exports: &[(String, u32)]) {
         let _gc = self.gc_lock_guard();
-        // Resolve each export's value (first export of a name wins), then sort the
-        // names (the spec orders namespace keys via Array.prototype.sort default).
-        let mut pairs: Vec<(String, Value, u32)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for (exported, slot) in exports {
-            if !seen.insert(exported.clone()) {
-                continue;
-            }
-            let val = self
-                .globals
-                .get(*slot as usize)
-                .copied()
-                .unwrap_or(Value::UNDEFINED);
-            pairs.push((exported.clone(), val, *slot));
-        }
-        crate::cold_sort::sort_by(&mut pairs, |a, b| a.0.cmp(&b.0));
+        // A stable sort keeps the first export of each name. Borrow names
+        // until the object and its live binding table take ownership.
+        let mut pairs: Vec<_> = exports.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        crate::cold_sort::sort_by(&mut pairs, |a, b| a.0.cmp(b.0));
+        pairs.dedup_by(|a, b| a.0 == b.0);
         let tag = self.alloc_str("Module".to_string());
-        let mut m = ObjMap::new();
+        let mut m = ObjMap::with_capacity(pairs.len() + 1);
         let data_attr = PropAttr {
             writable: true,
             enumerable: true,
@@ -844,9 +833,11 @@ impl<'p> Vm<'p> {
             setter: Value::UNDEFINED,
         };
         let mut slot_map = super::super::ExportSlots::default();
-        for (name, val, slot) in pairs {
-            m.define(&name, val, data_attr);
-            slot_map.insert(name, slot);
+        slot_map.reserve(pairs.len());
+        for (name, slot) in pairs {
+            let val = self.globals.get(slot as usize).copied().unwrap_or(Value::UNDEFINED);
+            m.define(name, val, data_attr);
+            slot_map.insert(name.to_owned(), slot);
         }
         m.define(
             "@@toStringTag",

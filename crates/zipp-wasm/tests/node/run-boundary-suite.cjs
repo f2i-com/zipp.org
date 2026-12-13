@@ -54,6 +54,7 @@ const CHECKS = [
   // The density harness's aggregation against exact pooled references
   // (ZA-11); no engine involved, so it is cheap enough for the gate.
   ["density-stats.cjs"],
+  ["hoist-constants.test.cjs"],
   ["resource-usage.cjs"],
   ["profile-matches-readme.cjs"],
   ["lite.cjs"],

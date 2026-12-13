@@ -53,47 +53,38 @@ impl<'p> Vm<'p> {
         let s = self.get(base, src);
         let consts = &self.func(func_id as usize).string_constants;
         let excluded = &consts[exclude_start as usize..exclude_start as usize + exclude_count as usize];
-        // Only an ORDINARY object (or a string, handled below) can be walked
-        // straight off its ObjMap. Every other source — a Proxy's traps, but
-        // equally an Array's or a TypedArray's own INDEX properties, which live
-        // outside any ObjMap — needs the general CopyDataProperties (ownKeys →
-        // gopd → get per key, excluded keys never probed). `let {...r} =
-        // ['x','y']` produced `{}`.
-        if s.is_heap()
-            && !matches!(
-                self.heap.get(s.heap_index()),
-                HeapObj::Object(_) | HeapObj::Str(_) | HeapObj::Cons { .. }
-            )
-        {
-            let m = self.copy_data_properties_rest(s, excluded)?;
-            return Ok(Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m)))));
-        }
-        // Copy src's own enumerable keys except the destructured siblings —
-        // Getting each (CopyDataProperties), so a getter's VALUE is copied (not
-        // the accessor) and a throw propagates.
-        let keys: Vec<String> = if s.is_heap() {
-            match self.heap.get(s.heap_index()) {
-                HeapObj::Object(map) => spec_key_order_map(&map)
-                    .into_iter()
-                    .filter(|&i| map.attr_at(i).enumerable)
-                    .map(|i| map.key_at(i).to_owned())
-                    .filter(|k| !excluded.iter().any(|e| e == k))
-                    .collect(),
-                // A STRING source: its UNITS are own enumerable index
-                // properties (CopyDataProperties copies them).
-                HeapObj::Str(st) => (0..st.units())
-                    .map(|i| i.to_string())
-                    .filter(|k| !excluded.iter().any(|e| e == k))
-                    .collect(),
-                HeapObj::Cons { len, .. } => (0..*len)
-                    .map(|i| i.to_string())
-                    .filter(|k| !excluded.iter().any(|e| e == k))
-                    .collect(),
-                _ => Vec::new(),
+        self.object_rest_excluding(s, excluded)
+    }
+
+    /// Static and computed object rest differ only in how the excluded keys
+    /// are resolved. Snapshot the remaining keys before invoking any getters.
+    #[inline(never)]
+    fn object_rest_excluding(&mut self, s: Value, excluded: &[String]) -> Result<Value, Thrown> {
+        let mut keys = Vec::new();
+        if s.is_heap() {
+            let idx = s.heap_index();
+            if let HeapObj::Object(map) = self.heap.get(idx) {
+                for i in spec_key_order_map(map) {
+                    let key = map.key_at(i);
+                    if map.attr_at(i).enumerable && !excluded.iter().any(|e| e == key) {
+                        keys.push(key.to_owned());
+                    }
+                }
+            } else if let Some(len) = self.heap.str_units(idx) {
+                // String indices enumerate UTF-16 units for both flat strings and ropes.
+                for i in 0..len {
+                    let key = i.to_string();
+                    if !excluded.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            } else {
+                // Proxies need ownKeys and descriptor traps. Array and typed
+                // array indices also live outside an ordinary object's map.
+                let m = self.copy_data_properties_rest(s, excluded)?;
+                return Ok(Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m)))));
             }
-        } else {
-            Vec::new()
-        };
+        }
         let m = self.object_rest_plain(s, keys)?;
         Ok(Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m)))))
     }
@@ -701,43 +692,7 @@ impl<'p> Vm<'p> {
                     let kv = self.get(base, keys_base + i);
                     excluded.push(self.to_property_key(kv)?);
                 }
-                // See `ObjectRest`: anything but an ordinary object or a
-                // string goes through the general CopyDataProperties.
-                if s.is_heap()
-                    && !matches!(
-                        self.heap.get(s.heap_index()),
-                        HeapObj::Object(_) | HeapObj::Str(_) | HeapObj::Cons { .. }
-                    )
-                {
-                    let m = self.copy_data_properties_rest(s, &excluded)?;
-                    let v = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m))));
-                    self.set(base, dst, v);
-                    ip += 1;
-                    return Ok(ColdFlow::Next(ip));
-                }
-                let keys: Vec<String> = if s.is_heap() {
-                    match self.heap.get(s.heap_index()) {
-                        HeapObj::Object(map) => spec_key_order_map(&map)
-                            .into_iter()
-                            .filter(|&i| map.attr_at(i).enumerable)
-                            .map(|i| map.key_at(i).to_owned())
-                            .filter(|k| !excluded.iter().any(|e| e == k))
-                            .collect(),
-                        HeapObj::Str(st) => (0..st.units())
-                            .map(|i| i.to_string())
-                            .filter(|k| !excluded.iter().any(|e| e == k))
-                            .collect(),
-                        HeapObj::Cons { len, .. } => (0..*len)
-                            .map(|i| i.to_string())
-                            .filter(|k| !excluded.iter().any(|e| e == k))
-                            .collect(),
-                        _ => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                };
-                let m = self.object_rest_plain(s, keys)?;
-                let v = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m))));
+                let v = self.object_rest_excluding(s, &excluded)?;
                 self.set(base, dst, v);
                 ip += 1;
             }
@@ -1414,11 +1369,7 @@ impl<'p> Vm<'p> {
                 if !self.is_callable(m) {
                     return Err(Thrown::join3("TypeError: super.", &*key, " is not a function"));
                 }
-                let mut args: Vec<Value> = Vec::with_capacity(argc as usize);
-                for i in 0..argc {
-                    args.push(self.get(base, arg_base + i));
-                }
-                let r = self.call_value(m, this, &args)?;
+                let r = self.call_value_regs(m, this, base, arg_base, argc)?;
                 self.set(base, dst, r);
                 ip += 1;
             }
@@ -1438,11 +1389,7 @@ impl<'p> Vm<'p> {
                 if !self.is_callable(m) {
                     return Err(Thrown::join3("TypeError: super[", &*ks, "] is not a function"));
                 }
-                let mut args: Vec<Value> = Vec::with_capacity(argc as usize);
-                for i in 0..argc {
-                    args.push(self.get(base, arg_base + i));
-                }
-                let r = self.call_value(m, this, &args)?;
+                let r = self.call_value_regs(m, this, base, arg_base, argc)?;
                 self.set(base, dst, r);
                 ip += 1;
             }
@@ -2085,7 +2032,7 @@ impl<'p> Vm<'p> {
                         }
                         self.array_snapshot(args_v.heap_index())
                     } else {
-                        (0..argc).map(|i| self.get(base, arg_base + i)).collect()
+                        self.copy_args_vec(base, arg_base, argc)
                     };
                     if tail && self.try_tail_reuse(base, live, call_this, &argv)? {
                         return Ok(ColdFlow::Frame); // re-snapshot the frame coordinates
@@ -2560,8 +2507,7 @@ impl<'p> Vm<'p> {
                 arg_base,
                 argc,
             } => {
-                let args: Vec<Value> =
-                    (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+                let args = self.copy_args_vec(base, arg_base, argc);
                 let ms = self.date_new_ms(&args)?;
                 let v = Value::heap(self.heap.alloc(HeapObj::Date(ms)));
                 self.set(base, dst, v);
@@ -2572,8 +2518,7 @@ impl<'p> Vm<'p> {
                 arg_base,
                 argc,
             } => {
-                let args: Vec<Value> =
-                    (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+                let args = self.copy_args_vec(base, arg_base, argc);
                 let ms = self.date_utc_ms(&args)?;
                 self.set(base, dst, Value::num(ms));
                 ip += 1;
@@ -3046,10 +2991,7 @@ impl<'p> Vm<'p> {
                 // `src` is IterToArray's normalized value (the only
                 // producer of this op's operand), whose GetIterator
                 // already ran: walk it without a second one.
-                let mut elems = self.destructure_rest(sv)?;
-                let start = (start as usize).min(elems.len());
-                let rest = elems.split_off(start);
-                let arr = Value::heap(self.heap.alloc(HeapObj::Array(rest)));
+                let arr = self.destructure_rest(sv, start as usize)?;
                 self.set(base, dst, arr);
                 ip += 1;
             }
@@ -3193,11 +3135,7 @@ impl<'p> Vm<'p> {
                 if !self.is_callable(m) {
                     return Err(Thrown::join3("TypeError: super.", &*key, " is not a function"));
                 }
-                let mut args: Vec<Value> = Vec::with_capacity(argc as usize);
-                for i in 0..argc {
-                    args.push(self.get(base, arg_base + i));
-                }
-                let r = self.call_value(m, this, &args)?;
+                let r = self.call_value_regs(m, this, base, arg_base, argc)?;
                 self.set(base, dst, r);
                 ip += 1;
             }
@@ -3300,11 +3238,7 @@ impl<'p> Vm<'p> {
                 self.require_object_coercible(proto)?;
                 let this = self.get(base, 0);
                 let m = self.get_member(proto, &ks, this)?;
-                let mut args: Vec<Value> = Vec::with_capacity(argc as usize);
-                for i in 0..argc {
-                    args.push(self.get(base, arg_base + i));
-                }
-                let r = self.call_value(m, this, &args)?;
+                let r = self.call_value_regs(m, this, base, arg_base, argc)?;
                 self.set(base, dst, r);
                 ip += 1;
             }
@@ -3983,8 +3917,7 @@ impl<'p> Vm<'p> {
                     let live = self.get(base, callee_reg);
                     if !self.bare_builtin_is_intrinsic(self.array_ctor, live) {
                         if is_construct {
-                            let argv: Vec<Value> =
-                                (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+                            let argv = self.copy_args_vec(base, arg_base, argc);
                             let out = self.construct(live, &argv)?;
                             self.set(base, dst, out);
                             ip += 1;
@@ -4012,36 +3945,18 @@ impl<'p> Vm<'p> {
                                 return Ok(ColdFlow::Frame);
                             }
                         }
-                        let argv: Vec<Value> =
-                            (0..argc).map(|i| self.get(base, arg_base + i)).collect();
-                        let out = self.call_value(live, Value::UNDEFINED, &argv)?;
+                        let out = self.call_value_regs(live, Value::UNDEFINED, base, arg_base, argc)?;
                         self.set(base, dst, out);
                         ip += 1;
                         return Ok(ColdFlow::Next(ip));
                     }
                 }
-                let mut virtual_len: Option<u32> = None;
-                let arr = if argc == 1 && self.get(base, arg_base).is_number() {
-                    // `Array(n)` â†’ n HOLES (absent elements), not n undefineds.
-                    let n = self.get(base, arg_base).as_f64();
-                    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-                        return Err(Thrown::from_static("RangeError: Invalid array length"));
-                    }
-                    if n as usize > super::MAX_DENSE_ARRAY_LEN {
-                        // Past the eager-materialization cap: a SPARSE
-                        // array — no elements, just a virtual length.
-                        virtual_len = Some(n as u32);
-                        Vec::new()
-                    } else {
-                        vec![Value::HOLE; n as usize]
-                    }
+                let v = if argc == 1 && self.get(base, arg_base).is_number() {
+                    self.alloc_array_by_length(self.get(base, arg_base).as_f64())?
                 } else {
-                    (0..argc).map(|i| self.get(base, arg_base + i)).collect()
+                    let items = self.copy_args_vec(base, arg_base, argc);
+                    Value::heap(self.heap.alloc(HeapObj::Array(items)))
                 };
-                let v = Value::heap(self.heap.alloc(HeapObj::Array(arr)));
-                if let Some(n) = virtual_len {
-                    self.array_js_len.insert(v.heap_index(), n);
-                }
                 self.set(base, dst, v);
                 ip += 1;
             }
@@ -4208,9 +4123,7 @@ impl<'p> Vm<'p> {
                         return Ok(ColdFlow::Frame);
                     }
                 }
-                let argv: Vec<Value> =
-                    (0..argc).map(|i| self.get(base, arg_base + i)).collect();
-                let r = self.call_value(callee_v, this_val, &argv)?;
+                let r = self.call_value_regs(callee_v, this_val, base, arg_base, argc)?;
                 self.set(base, dst, r);
                 ip += 1;
             }
@@ -4295,8 +4208,7 @@ impl<'p> Vm<'p> {
                 };
                 if self.func(fid as usize).is_generator && self.func(fid as usize).is_async
                 {
-                    let argv: Vec<Value> =
-                        (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+                    let argv = self.copy_args_vec(base, arg_base, argc);
                     self.pending_gen_callee = method;
                     let ag = self.alloc_async_generator(fid, closure, recv, &argv)?;
                     self.set(base, dst, ag);
@@ -4304,8 +4216,7 @@ impl<'p> Vm<'p> {
                     return Ok(ColdFlow::Next(ip));
                 }
                 if self.func(fid as usize).is_generator {
-                    let argv: Vec<Value> =
-                        (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+                    let argv = self.copy_args_vec(base, arg_base, argc);
                     self.pending_gen_callee = method;
                     let g = self.alloc_generator(fid, closure, recv, &argv)?;
                     self.set(base, dst, g);
@@ -4313,8 +4224,7 @@ impl<'p> Vm<'p> {
                     return Ok(ColdFlow::Next(ip));
                 }
                 if self.func(fid as usize).is_async {
-                    let argv: Vec<Value> =
-                        (0..argc).map(|i| self.get(base, arg_base + i)).collect();
+                    let argv = self.copy_args_vec(base, arg_base, argc);
                     self.pending_gen_callee = method;
                     let p = self.alloc_async(fid, closure, recv, &argv);
                     self.set(base, dst, p);
@@ -4933,30 +4843,8 @@ impl<'p> Vm<'p> {
             self.jit.blacklist_region(func_id, t as u32);
             return None;
         }
-        let pending: Vec<u32> = {
-            let proto = self.func(func_id as usize);
-            proto.code[t..=region_end]
-                .iter()
-                .filter_map(|ins| match *ins {
-                    Instr::LoadConst { idx, .. } => {
-                        let c = proto.constants[idx as usize];
-                        if c.is_heap() && (c.heap_index() & STRING_CONST_BIT) != 0 {
-                            Some(idx)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let mut const_strs: rustc_hash::FxHashMap<u32, u64> = rustc_hash::FxHashMap::default();
-        for idx in pending {
-            if const_strs.contains_key(&idx) {
-                continue;
-            }
-            const_strs.insert(idx, self.jit_const_str_bits(func_id, idx));
-        }
+        let code = &self.func(func_id as usize).code;
+        let const_strs = self.jit_const_strs_in(func_id, &code[t..=region_end]);
         let (mut cross_plan, cross_pending, cross_baked) =
             self.build_cross_call_plan(func_id, Some(base), false);
         if !cross_pending.is_empty() && self.jit.cross_defer_allowed(func_id, t as u32) {
@@ -5180,11 +5068,12 @@ impl<'p> Vm<'p> {
 
     #[inline(never)]
     pub(crate) fn copy_args_vec(&self, base: usize, arg_base: u16, argc: u16) -> Vec<Value> {
-        let mut out = Vec::with_capacity(argc as usize);
-        for i in 0..argc {
-            out.push(self.get(base, arg_base + i));
+        // An empty argument list need not point to a live register.
+        if argc == 0 {
+            return Vec::new();
         }
-        out
+        let start = base + arg_base as usize;
+        self.regs[start..start + argc as usize].to_vec()
     }
 
     #[inline(never)]
@@ -6670,7 +6559,10 @@ impl<'p> Vm<'p> {
                 }
             }
             opt_callees.class_epoch = self.mi_class_epoch;
-            let mut queue: Vec<(u32, u8)> = crate::codegen::opt_plan_callee_ids(
+            // A body is planned once, and deeper calls admit fewer nested
+            // sites. Visit the shallowest occurrence first, even when the
+            // same function is also called through a wrapper.
+            let mut queue: std::collections::VecDeque<(u32, u8)> = crate::codegen::opt_plan_callee_ids(
                 self.func(func_id as usize),
                 func_id,
                 cross_plan,
@@ -6694,13 +6586,13 @@ impl<'p> Vm<'p> {
                         if let Some(fid) = fid.filter(|&id| id < crate::heap::FID_MIRROR_FUNC_MAX) {
                             opt_callees.const_global_fids.insert(bits, fid);
                             if fid != func_id {
-                                queue.push((fid, 0u8));
+                                queue.push_back((fid, 0u8));
                             }
                         }
                     }
                 }
             }
-            while let Some((fid, depth)) = queue.pop() {
+            while let Some((fid, depth)) = queue.pop_front() {
                 if opt_callees.bodies.contains_key(&fid) {
                     continue;
                 }
@@ -6842,7 +6734,7 @@ impl<'p> Vm<'p> {
                         );
                         for sub_fid in sub_fids {
                             if !opt_callees.bodies.contains_key(&sub_fid) {
-                                queue.push((sub_fid, depth + 1));
+                                queue.push_back((sub_fid, depth + 1));
                             }
                         }
                         sites

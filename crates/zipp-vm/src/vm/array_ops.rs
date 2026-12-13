@@ -2,7 +2,7 @@
 use super::*;
 use crate::bytecode::{Instr, Program, UpvalSource};
 use crate::heap::{
-    AsyncGenState, AsyncStateData, ClassData, GenState, Handler, Heap, HeapObj, ObjMap,
+    AsyncGenState, AsyncStateData, ClassData, GenState, Handler, Heap, HeapObj,
     PromiseState, PropAttr, ReactionPair, Reactions,
 };
 use crate::value::Value;
@@ -37,6 +37,12 @@ env_off_switch! {
     fn arr_mutate_direct_enabled() = "ZIPP_NO_ARR_MUTATE_DIRECT"
 }
 
+env_off_switch! {
+    /// Compare against the ordinary stable merge on native builds.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn int_sub_sort_enabled() = "ZIPP_NO_INT_SUB_SORT"
+}
+
 /// A callback method `Vm::array_cb_lane` sends straight to its driver.
 #[derive(Clone, Copy)]
 pub(crate) enum CbLane {
@@ -44,6 +50,8 @@ pub(crate) enum CbLane {
     Scan(ScanKind),
     /// `map` / `filter` / `forEach`: `Vm::array_each`.
     Each(EachMode),
+    /// `reduce` takes an optional initial value in place of a receiver.
+    Reduce,
 }
 
 /// Which predicate search `Vm::array_scan` runs.
@@ -133,44 +141,45 @@ fn wtf8_code_unit_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     crate::heap::wtf8_units_iter(&a[j..]).cmp(crate::heap::wtf8_units_iter(&b[j..]))
 }
 
-/// The three capture-free numeric arrow bodies used by the cross-engine WASM
-/// workload.  This deliberately is not a general bytecode mini-interpreter:
+/// Pure numeric callbacks with a single arithmetic operation. Shape
 /// recognition below admits only the exact compiler output, and every operand
 /// miss falls back to the ordinary callback frame before doing any work.
 #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-#[derive(Clone, Copy)]
-enum ArrayNumericCallback {
-    MapDouble,
-    FilterMod3,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NumericCallback {
+    MapAdd(i32),
+    MapAddInt(i32),
+    MapMul(i32),
+    FilterRemainder(i32, i32),
     ReduceAdd,
 }
 
 #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-impl ArrayNumericCallback {
+impl NumericCallback {
     #[cfg(feature = "instrument")]
     #[inline(always)]
     const fn steps(self) -> i64 {
         match self {
-            Self::MapDouble => 3,
-            Self::FilterMod3 => 5,
-            Self::ReduceAdd => 2,
+            Self::MapAdd(_) | Self::MapMul(_) => 3,
+            Self::FilterRemainder(..) => 5,
+            Self::MapAddInt(_) | Self::ReduceAdd => 2,
         }
     }
 
     #[inline(always)]
     const fn registers(self) -> usize {
         match self {
-            Self::MapDouble => 4,
-            Self::FilterMod3 | Self::ReduceAdd => 5,
+            Self::MapAdd(_) | Self::MapAddInt(_) | Self::MapMul(_) => 4,
+            Self::FilterRemainder(..) | Self::ReduceAdd => 5,
         }
     }
 }
 
 #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-fn exact_array_numeric_callback_proto(
+fn exact_numeric_callback_proto(
     proto: &crate::bytecode::FuncProto,
-    expected: ArrayNumericCallback,
-) -> bool {
+) -> Option<NumericCallback> {
+    use NumericCallback::*;
     if !proto.upvalues.is_empty()
         || proto.rest_reg.is_some()
         || proto.arguments_reg.is_some()
@@ -179,52 +188,32 @@ fn exact_array_numeric_callback_proto(
         || !proto.non_constructable
         || !proto.lexical_this
         || !proto.simple_params
-        // The direct evaluator's capacity proof uses the canonical callback
-        // window size.  A hoisted-but-runtime-empty local can leave the same
-        // opcode body with a larger `reg_count`; reject it rather than skipping
-        // that retained register allocation.
-        || proto.reg_count as usize != expected.registers()
     {
-        return false;
+        return None;
     }
-
-    matches!(
-        (
-            expected,
-            proto.param_count,
-            proto.length,
-            proto.code.as_slice(),
-        ),
-        (
-            ArrayNumericCallback::MapDouble,
-            1,
-            1,
-            [
-                Instr::LoadInt { dst: 3, val: 2 },
-                Instr::Mul { dst: 2, a: 1, b: 3 },
-                Instr::Return { src: 2 },
-            ],
-        ) | (
-            ArrayNumericCallback::FilterMod3,
-            1,
-            1,
-            // B263 register classes: the boolean-valued compare is allocated
-            // from its own class and renumbered after the numeric temporaries,
-            // so the result lands in the last register of the five.
-            [
-                Instr::LoadInt { dst: 3, val: 3 },
-                Instr::Mod { dst: 2, a: 1, b: 3 },
-                Instr::LoadInt { dst: 3, val: 0 },
-                Instr::Eq { dst: 4, a: 2, b: 3 },
-                Instr::Return { src: 4 },
-            ],
-        ) | (
-            ArrayNumericCallback::ReduceAdd,
-            2,
-            2,
-            [Instr::Add { dst: 3, a: 1, b: 2 }, Instr::Return { src: 3 },],
-        )
-    )
+    // Reject extra locals even when the emitted instructions match. The frame
+    // and meter checks below assume exactly the canonical register window.
+    let plan = match (proto.param_count, proto.length, proto.code.as_slice()) {
+        // The compiler folds subtraction of an integer into AddInt.
+        (1, 1, [Instr::AddInt { dst: 2, a: 1, imm, upd: false }, Instr::Return { src: 2 }]) => {
+            MapAddInt(*imm)
+        }
+        (1, 1, [Instr::LoadInt { dst: 3, val }, op, Instr::Return { src: 2 }]) => match op {
+            Instr::Add { dst: 2, a: 1, b: 3 } => MapAdd(*val),
+            Instr::Mul { dst: 2, a: 1, b: 3 } => MapMul(*val),
+            _ => return None,
+        },
+        (1, 1, [
+            Instr::LoadInt { dst: 3, val: divisor },
+            Instr::Mod { dst: 2, a: 1, b: 3 },
+            Instr::LoadInt { dst: 3, val: remainder },
+            Instr::Eq { dst: 4, a: 2, b: 3 },
+            Instr::Return { src: 4 },
+        ]) if *divisor > 0 => FilterRemainder(*divisor, *remainder),
+        (2, 2, [Instr::Add { dst: 3, a: 1, b: 2 }, Instr::Return { src: 3 }]) => ReduceAdd,
+        _ => return None,
+    };
+    (proto.reg_count as usize == plan.registers()).then_some(plan)
 }
 
 #[cfg(all(test, not(all(feature = "jit", target_arch = "x86_64"))))]
@@ -245,73 +234,44 @@ mod array_numeric_callback_shape_tests {
     #[test]
     fn exact_numeric_callback_classifier_is_fail_closed() {
         for (source, plan) in [
+            ("let callback = x => x + 17;", NumericCallback::MapAdd(17)),
+            ("let callback = x => x - 4;", NumericCallback::MapAddInt(-4)),
+            ("let callback = x => x % 7 === 4;", NumericCallback::FilterRemainder(7, 4)),
             (
                 "let callback = x => x * 2;",
-                ArrayNumericCallback::MapDouble,
+                NumericCallback::MapMul(2),
             ),
             (
                 "let callback = x => x % 3 === 0;",
-                ArrayNumericCallback::FilterMod3,
+                NumericCallback::FilterRemainder(3, 0),
             ),
             (
                 "let callback = (p, c) => p + c;",
-                ArrayNumericCallback::ReduceAdd,
+                NumericCallback::ReduceAdd,
             ),
         ] {
-            assert!(
-                exact_array_numeric_callback_proto(&callback_proto(source), plan),
+            assert_eq!(
+                exact_numeric_callback_proto(&callback_proto(source)), Some(plan),
                 "should admit {source}"
             );
         }
 
-        for (source, plan) in [
-            (
-                "let callback = x => 2 * x;",
-                ArrayNumericCallback::MapDouble,
-            ),
-            (
-                "let callback = x => { var unused; return x * 2; };",
-                ArrayNumericCallback::MapDouble,
-            ),
-            (
-                "let callback = (x, unused) => x * 2;",
-                ArrayNumericCallback::MapDouble,
-            ),
-            (
-                "let callback = function (x) { return x * 2; };",
-                ArrayNumericCallback::MapDouble,
-            ),
-            (
-                "let callback = (x = 1) => x * 2;",
-                ArrayNumericCallback::MapDouble,
-            ),
-            (
-                "let factor = 2; let callback = x => x * factor;",
-                ArrayNumericCallback::MapDouble,
-            ),
-            (
-                "let callback = async x => x * 2;",
-                ArrayNumericCallback::MapDouble,
-            ),
-            (
-                "let callback = x => 0 === x % 3;",
-                ArrayNumericCallback::FilterMod3,
-            ),
-            (
-                "let callback = x => x % 3 == 0;",
-                ArrayNumericCallback::FilterMod3,
-            ),
-            (
-                "let callback = (p, c) => c + p;",
-                ArrayNumericCallback::ReduceAdd,
-            ),
-            (
-                "let callback = (p, c, index) => p + c;",
-                ArrayNumericCallback::ReduceAdd,
-            ),
+        for source in [
+            "let callback = x => 2 * x;",
+            "let callback = x => { var unused; return x * 2; };",
+            "let callback = (x, unused) => x * 2;",
+            "let callback = function (x) { return x * 2; };",
+            "let callback = (x = 1) => x * 2;",
+            "let factor = 2; let callback = x => x * factor;",
+            "let callback = async x => x * 2;",
+            "let callback = x => 0 === x % 3;",
+            "let callback = x => x % 3 == 0;",
+            "let callback = (p, c) => c + p;",
+            "let callback = (p, c, index) => p + c;",
+            "let callback = x => x % 0 === 0;",
         ] {
             assert!(
-                !exact_array_numeric_callback_proto(&callback_proto(source), plan),
+                exact_numeric_callback_proto(&callback_proto(source)).is_none(),
                 "should reject {source}"
             );
         }
@@ -333,20 +293,38 @@ mod array_numeric_callback_shape_tests {
         vm.regs.truncate(0);
         for (plan, a, b, expected) in [
             (
-                ArrayNumericCallback::MapDouble,
+                NumericCallback::MapAdd(1),
+                Value::int(i32::MAX),
+                Value::UNDEFINED,
+                Value::num(2147483648.0),
+            ),
+            (
+                NumericCallback::MapAddInt(-1),
+                Value::num(0.5),
+                Value::UNDEFINED,
+                Value::num(-0.5),
+            ),
+            (
+                NumericCallback::ReduceAdd,
+                Value::num(-0.0),
+                Value::num(-0.0),
+                Value::num(-0.0),
+            ),
+            (
+                NumericCallback::MapMul(2),
                 Value::int(7),
                 Value::UNDEFINED,
                 Value::int(14),
             ),
             (
-                ArrayNumericCallback::ReduceAdd,
+                NumericCallback::ReduceAdd,
                 Value::int(5),
                 Value::int(7),
                 Value::int(12),
             ),
         ] {
             vm.tail_reuse_streak = MAX_TAIL_REUSE_STREAK;
-            assert_eq!(vm.try_array_numeric_callback(plan, a, b), Some(expected));
+            assert_eq!(vm.try_numeric_callback(plan, a, b), Some(expected));
             assert_eq!(
                 vm.tail_reuse_streak, 0,
                 "an elided callback return must act like pop_frame_with"
@@ -363,6 +341,19 @@ enum ScanRun {
     Answer(Value),
     /// The per-element loop goes on from this index (0: no kernel ran).
     From(usize),
+}
+
+/// Half-open bounds shared by dense, sparse and generic array searches.
+/// Only an omitted fromIndex defaults to the last element on a reverse scan.
+/// Keep the bounds in i64 until a dense store or a u32 array length is known.
+fn search_range(len: i64, from: Option<i64>, reverse: bool) -> std::ops::Range<i64> {
+    let Some(n) = from else { return 0..len };
+    let at = if n < 0 { len + n } else { n.min(len) };
+    if reverse {
+        0..(at + 1).clamp(0, len)
+    } else {
+        at.max(0)..len
+    }
 }
 
 impl<'p> Vm<'p> {
@@ -494,11 +485,7 @@ impl<'p> Vm<'p> {
     /// keeps this fail-closed for defaults/rest/arguments/eval, generators,
     /// async functions, ordinary functions, and capturing closures.
     #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-    fn array_numeric_callback_plan(
-        &self,
-        cb: Value,
-        expected: ArrayNumericCallback,
-    ) -> Option<ArrayNumericCallback> {
+    fn numeric_callback_fid(&self, cb: Value) -> Option<u32> {
         if !cb.is_heap() {
             return None;
         }
@@ -506,7 +493,43 @@ impl<'p> Vm<'p> {
         if live_upvalues.is_some_and(|u| !u.is_empty()) {
             return None;
         }
-        exact_array_numeric_callback_proto(self.func(fid as usize), expected).then_some(expected)
+        Some(fid)
+    }
+
+    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    fn numeric_callback_plan(&self, cb: Value) -> Option<NumericCallback> {
+        exact_numeric_callback_proto(self.func(self.numeric_callback_fid(cb)? as usize))
+    }
+
+    /// A Promise reaction has just one argument. The same pure arrow bodies
+    /// as array callbacks need no frame here either. Missing operands (e.g.
+    /// the second parameter of an addition) decline before charging any work.
+    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+    pub(super) fn try_unary_numeric_callback(
+        &mut self,
+        cb: Value,
+        arg: Value,
+        previous: &mut Option<(u32, NumericCallback)>,
+    ) -> Option<Value> {
+        if !arg.is_number()
+            || self.pending_eval_frame
+            || !self.pending_new_target.is_undefined()
+            || !self.realm_global_objs.is_empty()
+        {
+            return None;
+        }
+        // Only the immutable bytecode check is shared. Each live callback
+        // must still be callable with no captures and pay its own meter cost.
+        let fid = self.numeric_callback_fid(cb)?;
+        let plan = match *previous {
+            Some((id, plan)) if id == fid => plan,
+            _ => {
+                let plan = exact_numeric_callback_proto(self.func(fid as usize))?;
+                *previous = Some((fid, plan));
+                plan
+            }
+        };
+        self.try_numeric_callback(plan, arg, Value::UNDEFINED)
     }
 
     /// Evaluate an admitted callback for already-numeric operands.  A finite
@@ -516,9 +539,9 @@ impl<'p> Vm<'p> {
     /// uses the real frame so it retains one trace row and abort poll per op.
     #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
     #[inline(always)]
-    fn try_array_numeric_callback(
+    fn try_numeric_callback(
         &mut self,
-        plan: ArrayNumericCallback,
+        plan: NumericCallback,
         a: Value,
         b: Value,
     ) -> Option<Value> {
@@ -539,16 +562,8 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
-        match plan {
-            ArrayNumericCallback::MapDouble | ArrayNumericCallback::FilterMod3
-                if !a.is_number() =>
-            {
-                return None;
-            }
-            ArrayNumericCallback::ReduceAdd if !a.is_number() || !b.is_number() => {
-                return None;
-            }
-            _ => {}
+        if !a.is_number() || (plan == NumericCallback::ReduceAdd && !b.is_number()) {
+            return None;
         }
 
         #[cfg(all(feature = "instrument", not(feature = "meter-only")))]
@@ -563,34 +578,26 @@ impl<'p> Vm<'p> {
             }
         }
 
+        // Both operands are proven Numbers. Keep exact integer additions
+        // tagged, and widen on overflow or for a floating-point operand.
+        let add = |rhs: Value| {
+            if a.is_int() && rhs.is_int() {
+                if let Some(sum) = a.as_int().checked_add(rhs.as_int()) {
+                    return Value::int(sum);
+                }
+            }
+            Value::num(a.as_number_f64() + rhs.as_number_f64())
+        };
         let result = match plan {
-            ArrayNumericCallback::MapDouble => {
-                if a.is_int() {
-                    match a.as_int().checked_mul(2) {
-                        Some(n) => Value::int(n),
-                        None => Value::num(a.as_int() as f64 * 2.0),
-                    }
+            NumericCallback::MapAdd(n) | NumericCallback::MapAddInt(n) => add(Value::int(n)),
+            NumericCallback::ReduceAdd => add(b),
+            NumericCallback::MapMul(n) => Value::num(a.as_number_f64() * n as f64),
+            NumericCallback::FilterRemainder(divisor, remainder) => {
+                Value::bool(if a.is_int() {
+                    a.as_int() % divisor == remainder
                 } else {
-                    Value::num(a.as_f64() * 2.0)
-                }
-            }
-            ArrayNumericCallback::FilterMod3 => {
-                let keep = if a.is_int() {
-                    a.as_int() % 3 == 0
-                } else {
-                    a.as_f64() % 3.0 == 0.0
-                };
-                Value::bool(keep)
-            }
-            ArrayNumericCallback::ReduceAdd => {
-                if a.is_int() && b.is_int() {
-                    match a.as_int().checked_add(b.as_int()) {
-                        Some(n) => Value::int(n),
-                        None => Value::num(a.as_int() as f64 + b.as_int() as f64),
-                    }
-                } else {
-                    Value::num(a.as_f64() + b.as_f64())
-                }
+                    a.as_number_f64() % divisor as f64 == remainder as f64
+                })
             }
         };
         #[cfg(feature = "instrument")]
@@ -778,7 +785,12 @@ impl<'p> Vm<'p> {
         }
         let numeric = |v: &Value| v.is_number() || *v == Value::UNDEFINED;
         let ok = match name {
-            "indexOf" | "includes" | "lastIndexOf" => args.iter().skip(1).all(numeric),
+            "indexOf" | "includes" | "lastIndexOf" => {
+                if self.array_is_virtual(idx) {
+                    return None;
+                }
+                return self.array_search_dense(idx, name, args);
+            }
             "at" => args.iter().all(numeric),
             "slice" => args.iter().all(numeric) && self.array_species_is_default(recv),
             // A separator ToString'd without code, and elements whose
@@ -804,10 +816,6 @@ impl<'p> Vm<'p> {
         }
         if name == "slice" {
             if let Some(v) = self.array_slice_dense(idx, args) {
-                return Some(v);
-            }
-        } else if (name == "includes" || name == "indexOf") && !self.array_is_virtual(idx) {
-            if let Some(v) = self.array_search_dense(idx, name == "includes", args) {
                 return Some(v);
             }
         }
@@ -1194,52 +1202,49 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// Fast dense `includes(search, fromIndex)` and `indexOf(search, fromIndex)`
-    /// for plain non-virtual arrays whose `fromIndex` has already been proved
-    /// Number or `undefined` by [`Self::array_read_fast`]. Bypasses the 30-arm
-    /// `array_method` dispatcher and uses `svz_position` / `strict_eq_position`
-    /// directly over the live slice.
-    #[cfg(not(feature = "meter-only"))]
+    /// Search a plain dense store without running user code. The caller has
+    /// excluded indexed overlays and inherited elements. Decline before any
+    /// potentially observable fromIndex coercion.
+    #[cfg(any(not(feature = "meter-only"), all(feature = "jit", target_arch = "x86_64")))]
     #[inline]
-    pub(crate) fn array_search_dense(&self, idx: u32, is_includes: bool, args: &[Value]) -> Option<Value> {
+    pub(crate) fn array_search_dense(&self, idx: u32, name: &str, args: &[Value]) -> Option<Value> {
         let HeapObj::Array(items) = self.heap.get(idx) else {
             return None;
         };
-        let len = items.len();
-        if len == 0 {
-            return Some(if is_includes { Value::bool(false) } else { Value::int(-1) });
-        }
-        let from = match args.get(1) {
-            None => 0usize,
-            Some(&v) if v == Value::UNDEFINED => 0usize,
-            Some(&v) => {
-                let f = v.as_f64();
-                let t = if f.is_nan() { 0.0 } else { f.trunc() };
-                if t < 0.0 {
-                    (len as f64 + t).max(0.0) as usize
-                } else {
-                    t.min(len as f64) as usize
-                }
+        let from = match args.get(1).copied() {
+            None => None,
+            Some(v) if v.is_undefined() => Some(0),
+            Some(v) if v.is_int() => Some(i64::from(v.as_int())),
+            // Rust's saturating cast truncates, sends NaN to zero and clamps
+            // either infinity beyond the largest array length.
+            Some(v) if v.is_double() => Some(v.as_f64() as i64),
+            Some(v) if v.is_null() || v.is_bool()
+                || (v.is_heap() && self.heap.is_str_like(v.heap_index())) =>
+            {
+                Some(self.to_number(v).ok()? as i64)
             }
+            _ => return None,
         };
-        if from >= len {
-            return Some(if is_includes { Value::bool(false) } else { Value::int(-1) });
-        }
+        let bounds = search_range(items.len() as i64, from, name == "lastIndexOf");
+        let start = bounds.start as usize;
+        let slice = &items[start..bounds.end as usize];
         let target = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let slice = &items[from..];
-        if is_includes {
-            let found = if target == Value::UNDEFINED {
-                slice.iter().any(|&v| v == Value::UNDEFINED || v.is_hole())
+        Some(self.search_slice(slice, start, name, target))
+    }
+
+    /// The caller has proved that each hole in this range is absent.
+    fn search_slice(&self, slice: &[Value], start: usize, name: &str, target: Value) -> Value {
+        if name == "includes" {
+            // A hole reads as undefined. Other keys use SameValueZero,
+            // including NaN. For membership the position is immaterial.
+            return Value::bool(if target.is_undefined() {
+                slice.iter().any(|v| v.is_undefined() || v.is_hole())
             } else {
                 super::collections::svz_position(&self.heap, slice, target).is_some()
-            };
-            Some(Value::bool(found))
-        } else {
-            let pos = super::collections::strict_eq_position(&self.heap, slice, target, false)
-                .map(|p| (p + from) as i32)
-                .unwrap_or(-1);
-            Some(Value::int(pos))
+            });
         }
+        let pos = super::collections::strict_eq_position(&self.heap, slice, target, name == "lastIndexOf");
+        pos.map_or(Value::int(-1), |p| len_value(p + start))
     }
 
     /// `slice(start, end)` of the plain dense array `idx`, its positions
@@ -1368,7 +1373,7 @@ impl<'p> Vm<'p> {
         mode: EachMode,
         this_arg: Value,
     ) -> Result<Option<Value>, Thrown> {
-        self.array_each_inner(idx, cb, mode, this_arg, false)
+        self.array_each_inner(idx, cb, mode, this_arg, false, false)
     }
 
     pub(crate) fn array_each_plain(
@@ -1378,7 +1383,55 @@ impl<'p> Vm<'p> {
         mode: EachMode,
         this_arg: Value,
     ) -> Result<Option<Value>, Thrown> {
-        self.array_each_inner(idx, cb, mode, this_arg, crate::vm::array_cb_fast_path_enabled())
+        let plain = crate::vm::array_cb_fast_path_enabled();
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        if plain
+            && matches!(mode, EachMode::Map)
+            && self.heap.arr_mirror_len_fast(idx) == Some(1)
+            && self.array_species_proto_is_default()
+        {
+            // This proof performs no observable constructor or species Get.
+            // A compiled D3 entry also proves the callback is callable.
+            let _gc = self.gc_lock_guard();
+            let mut deopted = false;
+            if let Some(mapped) = self.map_one_d3(idx, cb, this_arg, &mut deopted) {
+                return Ok(Some(mapped));
+            }
+            drop(_gc);
+            return self.array_each_inner(idx, cb, mode, this_arg, true, deopted);
+        }
+        self.array_each_inner(idx, cb, mode, this_arg, plain, false)
+    }
+
+    /// Caller holds the GC lock and proved a one-element default-species map.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline(always)]
+    fn map_one_d3(
+        &mut self,
+        idx: u32,
+        cb: Value,
+        this_arg: Value,
+        deopted: &mut bool,
+    ) -> Option<Value> {
+        if self.native_callee_realm.is_some() || !crate::vm::array_arm_plain_fast_enabled() {
+            return None;
+        }
+        let (bridge, entry, cb_idx) = self.d3_cb_target(cb)?;
+        let elem = self.array_live_element(idx, 0)?;
+        let bits = bridge(
+            entry,
+            self as *mut Vm as *mut core::ffi::c_void,
+            this_arg.bits(),
+            cb_idx,
+            elem.bits(),
+            Value::int(0).bits(),
+            Value::heap(idx).bits(),
+        );
+        if bits == crate::codegen::SELF_CALL_DEOPT {
+            *deopted = true;
+            return None;
+        }
+        Some(Value::heap(self.heap.alloc_array_single_thin(Value::from_bits(bits))))
     }
 
     fn array_each_inner(
@@ -1388,6 +1441,7 @@ impl<'p> Vm<'p> {
         mode: EachMode,
         this_arg: Value,
         plain_proto: bool,
+        _map_one_deopted: bool,
     ) -> Result<Option<Value>, Thrown> {
         // IsCallable(callback) precedes iteration: map/filter/forEach on an EMPTY
         // array with a non-callable callback must still throw TypeError.
@@ -1409,13 +1463,26 @@ impl<'p> Vm<'p> {
         // fused kernels below borrow the dense `HeapObj::Array` slice directly
         // under `_gc`. Only the initial length is captured here (no throwaway
         // `array_snapshot` clone). The callback-family routing gate admits only a
-        // real, hole-free, non-overlaid, non-virtual dense Array here.
+        // real, non-overlaid, non-virtual Array. Holes are handled live.
         let snapshot_len = match self.heap.get(idx) {
             HeapObj::Array(items) => items.len(),
             _ => 0,
         };
         // The receiver passed to the callback as its 3rd argument.
         let receiver = Value::heap(idx);
+        // Preserve the generic path's map result bound and incremental
+        // filter allocation for exceptionally large sparse inputs.
+        if (usize::BITS > 32 && snapshot_len > i32::MAX as usize)
+            || (snapshot_len > MAX_EAGER_ITER_RESULT && self.array_has_holes(idx))
+        {
+            let name = match mode {
+                EachMode::Map => "map",
+                EachMode::Filter => "filter",
+                EachMode::ForEach => "forEach",
+            };
+            drop(_gc);
+            return self.array_like_iterate(receiver, name, &[cb, this_arg]);
+        }
         // map/filter step 5: ArraySpeciesCreate(O, len | 0) runs BEFORE the first
         // callback, so the `constructor`/@@species Gets and the species
         // constructor observe the array as it was; each result element is then
@@ -1451,20 +1518,23 @@ impl<'p> Vm<'p> {
                 }
             }
         };
+        // ArrayCreate uses the builtin's realm, except for a clean subclass
+        // whose result inherits from the subclass prototype.
+        let finish = |vm: &mut Vm, out| {
+            if matches!(mode, EachMode::ForEach) {
+                return Value::UNDEFINED;
+            }
+            if let Some(target) = species_target {
+                return target;
+            }
+            let arr = vm.alloc_array_current_realm(out);
+            if let Some(sp) = species_sub_proto {
+                vm.proto_of.insert(arr.heap_index(), sp);
+            }
+            arr
+        };
         if snapshot_len == 0 {
-            return Ok(Some(match mode {
-                EachMode::ForEach => Value::UNDEFINED,
-                EachMode::Map | EachMode::Filter => match species_target {
-                    Some(target) => target,
-                    None => {
-                        let arr = self.alloc_array_current_realm(Vec::new());
-                        if let Some(sp) = species_sub_proto {
-                            self.proto_of.insert(arr.heap_index(), sp);
-                        }
-                        arr
-                    }
-                },
-            }));
+            return Ok(Some(finish(self, Vec::new())));
         }
         // Fast pure-Rust lanes for common builtin identity/predicate callbacks
         // (`arr.filter(Boolean)` and all-string `arr.map(String)`): zero JS
@@ -1472,6 +1542,9 @@ impl<'p> Vm<'p> {
         if species_target.is_none()
             && matches!(mode, EachMode::Filter)
             && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
+            && !self.array_elements_overlaid(idx)
+            && !self.array_proto_has_index
+            && !self.proto_of.contains_key(&idx)
         {
             let mut filtered = self.heap.take_arr_buf(snapshot_len);
             if let HeapObj::Array(items) = self.heap.get(idx) {
@@ -1482,15 +1555,12 @@ impl<'p> Vm<'p> {
                     }
                 }
             }
-            let arr = self.alloc_array_current_realm(filtered);
-            if let Some(sp) = species_sub_proto {
-                self.proto_of.insert(arr.heap_index(), sp);
-            }
-            return Ok(Some(arr));
+            return Ok(Some(finish(self, filtered)));
         }
         if species_target.is_none()
             && matches!(mode, EachMode::Map)
             && self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::String, cb)
+            && !self.array_elements_overlaid(idx)
         {
             let all_strs = match self.heap.get(idx) {
                 HeapObj::Array(items) if items.len() >= snapshot_len => items[..snapshot_len]
@@ -1503,49 +1573,22 @@ impl<'p> Vm<'p> {
                 if let HeapObj::Array(items) = self.heap.get(idx) {
                     mapped.extend_from_slice(&items[..snapshot_len]);
                 }
-                let arr = self.alloc_array_current_realm(mapped);
-                if let Some(sp) = species_sub_proto {
-                    self.proto_of.insert(arr.heap_index(), sp);
-                }
-                return Ok(Some(arr));
+                return Ok(Some(finish(self, mapped)));
             }
         }
-        // Single-element D3 fast lane for `Array.prototype.map` (e.g. `css-select`
-        // `sortRules` mapping 1-token subselectors): runs the sole callback before
-        // pulling an `arr_pool` buffer and stores straight into `ready_arrays`.
+        // Non-plain receivers can first prove default species in the general
+        // driver. Never retry a failed direct callback in the dense loop below.
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        let mut single_d3_deopted = false;
+        let mut single_d3_deopted = _map_one_deopted;
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        if snapshot_len == 1
+        if !single_d3_deopted
+            && snapshot_len == 1
             && matches!(mode, EachMode::Map)
             && species_target.is_none()
             && species_sub_proto.is_none()
-            && self.native_callee_realm.is_none()
-            && !self.heap.gc_requested
-            && crate::vm::array_arm_plain_fast_enabled()
         {
-            if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
-                let first_elem = match self.heap.get(idx) {
-                    HeapObj::Array(items) => items.first().copied().filter(|e| !e.is_hole()),
-                    _ => None,
-                };
-                if let Some(elem) = first_elem {
-                    let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
-                    let r_bits = bridge(
-                        d3_entry,
-                        vm_ptr,
-                        this_arg.bits(),
-                        cb_idx,
-                        elem.bits(),
-                        Value::int(0).bits(),
-                        receiver.bits(),
-                    );
-                    if r_bits != crate::codegen::SELF_CALL_DEOPT {
-                        let arr = self.heap.alloc_array_single_thin(Value::from_bits(r_bits));
-                        return Ok(Some(Value::heap(arr)));
-                    }
-                    single_d3_deopted = true;
-                }
+            if let Some(mapped) = self.map_one_d3(idx, cb, this_arg, &mut single_d3_deopted) {
+                return Ok(Some(mapped));
             }
         }
         // The fused kernels inline the callback over (element, index) only and run
@@ -1557,50 +1600,47 @@ impl<'p> Vm<'p> {
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         let kernel_ok = this_arg.is_undefined() && species_target.is_none();
         let collect = matches!(mode, EachMode::Map | EachMode::Filter);
-        let mut out: Vec<Value> = if collect && snapshot_len > 0 {
+        let mut out: Vec<Value> = if collect && species_target.is_none() {
             self.heap.take_arr_buf(snapshot_len)
         } else {
             Vec::new()
         };
         #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
         let numeric_callback = if species_target.is_none() {
-            match mode {
-                EachMode::Map => {
-                    self.array_numeric_callback_plan(cb, ArrayNumericCallback::MapDouble)
-                }
-                EachMode::Filter => {
-                    self.array_numeric_callback_plan(cb, ArrayNumericCallback::FilterMod3)
-                }
-                EachMode::ForEach => None,
-            }
+            use NumericCallback::*;
+            self.numeric_callback_plan(cb).filter(|plan| matches!(
+                (mode, plan),
+                (EachMode::Map, MapAdd(_) | MapAddInt(_) | MapMul(_))
+                    | (EachMode::Filter, FilterRemainder(..))
+            ))
         } else {
-            // A custom species target can allocate a property descriptor for
-            // every result element between callback invocations.  Real callback
-            // dispatch supplies the periodic heap-audit ticks that bound that
-            // growth; an off-loop direct callback would not.
+            // Keep callback accounting around observable species writes.
             None
         };
 
         // Fused native map kernel: inline the callback into a native loop over
-        // the snapshot for the leading run of integer elements — eliminating the
+        // the snapshot for numeric elements — eliminating the
         // per-element call boundary (the gap to V8, which inlines callbacks). Map
         // only (dense, ordered store). On a type-guard bail the kernel returns
         // the index it reached, having written results `[0, start)`; the
         // per-element loop below finishes `[start, len)` correctly (handling
-        // doubles/strings/etc.), so a mixed array can never give a wrong answer.
+        // coercions and other non-numeric inputs), so a mixed array can never give a wrong answer.
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         let mut start = 0usize;
         #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
         let start = 0usize;
-        // Fused `map_kernel` and `filter_kernel` only process leading `is_int()`
-        // runs: skip kernel probing immediately on object/string/DOM arrays.
+        // A species getter can install indexed descriptors. The kernels
+        // borrow raw elements, so check overlays after that getter. Both
+        // kernels guard number operands individually and accept doubles,
+        // including the results of an earlier map.
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        let first_is_int = kernel_ok
+        let first_is_number = kernel_ok
             && snapshot_len >= 2
-            && matches!(self.heap.get(idx), HeapObj::Array(items) if items.first().is_some_and(|v| v.is_int()));
+            && matches!(self.heap.get(idx), HeapObj::Array(items) if items.first().is_some_and(|v| v.is_number()))
+            && !self.array_elements_overlaid(idx);
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if matches!(mode, EachMode::Map)
-            && first_is_int
+            && first_is_number
             && self.jit_fused_ok()
             && self.jit_recurse_depth == 0
             && cb.is_heap()
@@ -1633,7 +1673,8 @@ impl<'p> Vm<'p> {
                             }
                             let len = snapshot_len;
                             let snap_ptr = match self.heap.get(idx) {
-                                HeapObj::Array(items) if items.len() >= len => {
+                                HeapObj::Array(items) if items.len() >= len
+                                    && !Value::any_hole(&items[..len]) => {
                                     Some(items.as_ptr() as *const u64)
                                 }
                                 _ => None,
@@ -1670,7 +1711,7 @@ impl<'p> Vm<'p> {
         // that element to the per-element tail (which evaluates JS truthiness).
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if matches!(mode, EachMode::Filter)
-            && first_is_int
+            && first_is_number
             && self.jit_fused_ok()
             && self.jit_recurse_depth == 0
             && cb.is_heap()
@@ -1701,7 +1742,8 @@ impl<'p> Vm<'p> {
                             }
                             let len = snapshot_len;
                             let snap_ptr = match self.heap.get(idx) {
-                                HeapObj::Array(items) if items.len() >= len => {
+                                HeapObj::Array(items) if items.len() >= len
+                                    && !Value::any_hole(&items[..len]) => {
                                     Some(items.as_ptr() as *const u64)
                                 }
                                 _ => None,
@@ -1759,12 +1801,8 @@ impl<'p> Vm<'p> {
                     if self.heap.gc_requested {
                         break;
                     }
-                    let v = match self.heap.get(idx) {
-                        HeapObj::Array(items) => match items.get(i) {
-                            Some(&elem) if !elem.is_hole() => elem,
-                            _ => break,
-                        },
-                        _ => break,
+                    let Some(v) = self.array_live_element(idx, i) else {
+                        break;
                     };
                     let r_bits = bridge(
                         d3_entry,
@@ -1790,39 +1828,16 @@ impl<'p> Vm<'p> {
                     }
                     i += 1;
                 }
-                if crate::vm::array_cb_fast_path_enabled() && i == snapshot_len {
-                    return Ok(Some(match mode {
-                        EachMode::ForEach => Value::UNDEFINED,
-                        EachMode::Map | EachMode::Filter => {
-                            let arr = self.alloc_array_current_realm(out);
-                            if let Some(sp) = species_sub_proto {
-                                self.proto_of.insert(arr.heap_index(), sp);
-                            }
-                            arr
-                        }
-                    }));
-                }
                 start = i;
             }
         }
 
         // Per-element path for `[start, len)` — the whole array when no kernel
         // ran, or just the tail after a kernel bail (or nothing if it completed).
-        let run_tail = start < snapshot_len;
-        let mut native = if run_tail {
-            self.native_cb_entry(cb, this_arg)
-        } else {
-            None
-        };
-        let win = self.regs.len();
-        if let Some(super::misc_methods::NativeCb { callee_regs, .. }) = native {
-            if self.regs_would_overflow(win + callee_regs) {
-                native = None; // can't fit a window → interpreter path
-            } else {
-                self.regs.resize(win + callee_regs, Value::UNDEFINED);
-            }
+        if start >= snapshot_len {
+            return Ok(Some(finish(self, out)));
         }
-
+        let (native, win) = self.open_cb_window(cb, this_arg);
         let mut err = None;
         // The next index to write on the result: `out.len()` when buffering, and
         // the same count when a kernel already filled the head of `out`.
@@ -1832,22 +1847,20 @@ impl<'p> Vm<'p> {
         // a species target, and what a kernel already wrote to `out`. A value
         // kept later is rooted as it is kept (`out` is a Rust Vec).
         let callback_roots = self.host_result_roots.len();
-        if run_tail {
-            if let Err(e) = self.reserve_host_roots(5 + out.len()) {
-                err = Some(e);
-            } else {
-                for held in [
-                    cb,
-                    this_arg,
-                    receiver,
-                    species_target.unwrap_or(Value::UNDEFINED),
-                    species_sub_proto.unwrap_or(Value::UNDEFINED),
-                ] {
-                    self.push_host_root(held);
-                }
-                self.host_result_roots
-                    .extend(out.iter().copied().filter(|v| v.is_heap()));
+        if let Err(e) = self.reserve_host_roots(5 + out.len()) {
+            err = Some(e);
+        } else {
+            for held in [
+                cb,
+                this_arg,
+                receiver,
+                species_target.unwrap_or(Value::UNDEFINED),
+                species_sub_proto.unwrap_or(Value::UNDEFINED),
+            ] {
+                self.push_host_root(held);
             }
+            self.host_result_roots
+                .extend(out.iter().copied().filter(|v| v.is_heap()));
         }
         for i in start..snapshot_len {
             if err.is_some() {
@@ -1857,7 +1870,7 @@ impl<'p> Vm<'p> {
             // array): a present index uses its current value; an index now past the
             // live length is absent — `map` skips it but still advances the result
             // index (the gap stays a hole), `filter`/`forEach` skip it entirely.
-            let v = match self.array_dense_or_proto_get(idx, i) {
+            let v = match self.array_iter_get(receiver, i) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
                     if matches!(mode, EachMode::Map) {
@@ -1880,25 +1893,26 @@ impl<'p> Vm<'p> {
                 err = Some(e);
                 break;
             }
+            // An admitted numeric map/filter has no species target and both
+            // its argument and result are immediate values. Keep the root
+            // reservation above to preserve the normal memory preflight.
+            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            if let Some(result) = numeric_callback
+                .and_then(|plan| self.try_numeric_callback(plan, v, Value::UNDEFINED))
+            {
+                if matches!(mode, EachMode::Map) {
+                    out.push(result);
+                } else if result == Value::TRUE {
+                    out.push(v);
+                }
+                // Only a custom species observes the destination index.
+                continue;
+            }
             self.push_host_root(v);
-            let direct = {
-                #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-                {
-                    numeric_callback
-                        .and_then(|plan| self.try_array_numeric_callback(plan, v, Value::UNDEFINED))
-                }
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                {
-                    None
-                }
-            };
-            let callback_result = match direct {
-                Some(value) => Ok(value),
-                None => {
-                    let args = [v, Value::int(i as i32), receiver];
-                    let _open = self.gc_unlock(1);
-                    self.run_cb_elem(&native, win, cb, &args, this_arg)
-                }
+            let callback_result = {
+                let args = [v, Value::int(i as i32), receiver];
+                let _open = self.gc_unlock(1);
+                self.run_cb_elem(&native, win, cb, &args, this_arg)
             };
             match callback_result {
                 Ok(r) => {
@@ -1945,23 +1959,7 @@ impl<'p> Vm<'p> {
         if let Some(e) = err {
             return Err(e);
         }
-        match mode {
-            EachMode::ForEach => Ok(Some(Value::UNDEFINED)),
-            _ => Ok(Some(match species_target {
-                Some(a) => a,
-                // ArraySpeciesCreate's ArrayCreate fallback allocates in the
-                // CURRENT realm — for a built-in that is the built-in's OWN
-                // realm, so `otherRealm.a.map(f)` returns an array whose
-                // prototype is the other realm's (sm/Array/species.js line 156).
-                None => {
-                    let arr = self.alloc_array_current_realm(out);
-                    if let Some(sp) = species_sub_proto {
-                        self.proto_of.insert(arr.heap_index(), sp);
-                    }
-                    arr
-                }
-            })),
-        }
+        Ok(Some(finish(self, out)))
     }
 
     /// Allocate a built-in iterator over a snapshot of `items` with prototype `proto`.
@@ -2351,14 +2349,10 @@ impl<'p> Vm<'p> {
         index: u64,
         value: Value,
     ) -> Result<(), Thrown> {
-        let mut m = ObjMap::new();
-        m.set("value", value);
-        m.set("writable", Value::TRUE);
-        m.set("enumerable", Value::TRUE);
-        m.set("configurable", Value::TRUE);
-        let desc = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m))));
-        let key = index.to_string();
-        self.object_define_property(target, &key, desc)
+        // CreateDataProperty starts with a descriptor record. A temporary
+        // JS object would also read inherited "get" and "set" properties.
+        let fields = (Some(value), None, None, Some(true), Some(true), Some(true));
+        self.define_property_record(target, &index.to_string(), &fields)
     }
 
     /// Finish a species-aware `Array.prototype` method: build the result array from
@@ -2605,6 +2599,7 @@ impl<'p> Vm<'p> {
     /// has_property dispatch), keeping the iterator methods at dense-snapshot speed;
     /// an array-like object, or an array with accessor/override indices, falls back
     /// to the general HasProperty + Get protocol (invoking inherited/accessor getters).
+    #[inline]
     pub(crate) fn array_iter_get(
         &mut self,
         this: Value,
@@ -2614,15 +2609,17 @@ impl<'p> Vm<'p> {
         // with no side table. A hole or out-of-range index is NOT resolved here — it
         // falls through to the general HasProperty+Get protocol below, which walks the
         // prototype chain (a prototype-inherited index at a hole must still be visited).
-        if this.is_heap() && !self.arr_props.contains_key(&this.heap_index()) {
-            if let HeapObj::Array(items) = self.heap.get(this.heap_index()) {
-                if let Some(v) = items.get(k) {
-                    if !v.is_hole() {
-                        return Ok(Some(*v));
-                    }
-                }
+        if this.is_heap() {
+            if let Some(v) = self.array_live_element(this.heap_index(), k) {
+                return Ok(Some(v));
             }
         }
+        self.array_iter_get_slow(this, k)
+    }
+
+    // Keep prototype and accessor handling out of the dense callback loop.
+    #[inline(never)]
+    fn array_iter_get_slow(&mut self, this: Value, k: usize) -> Result<Option<Value>, Thrown> {
         // W19 (M1): ABSENT-INDEX FAST ANSWER — the other half of the fast path
         // above. A hole (or an index past the dense end) is PROVABLY absent when
         // nothing in the receiver's chain can supply an integer index, and then
@@ -2720,33 +2717,10 @@ impl<'p> Vm<'p> {
         Ok(out)
     }
 
-    /// Live per-index read for the DENSE callback arms (a real array known to have no
-    /// side table at dispatch): a present (non-hole, in-range) element is returned
-    /// directly — no per-element side-table lookup, so the hot path stays at snapshot
-    /// speed — while a hole or out-of-range index defers to the proto-aware
-    /// `array_iter_get` (which visits a prototype-inherited index). Re-reads the heap
-    /// each call, so a callback's mid-iteration mutation (delete / length change) is
-    /// observed.
-    pub(crate) fn array_dense_or_proto_get(
-        &mut self,
-        idx: u32,
-        i: usize,
-    ) -> Result<Option<Value>, Thrown> {
-        if let HeapObj::Array(items) = self.heap.get(idx) {
-            if let Some(v) = items.get(i) {
-                if !v.is_hole() {
-                    return Ok(Some(*v));
-                }
-            }
-        }
-        self.array_iter_get(Value::heap(idx), i)
-    }
-
     /// The hole-skipping iteration methods (forEach/map/filter/some/every/reduce/
     /// reduceRight) run against an array-like *object* OR a real array by visiting
     /// only indices where HasProperty is true (via `array_iter_get`) — unlike the
-    /// dense-snapshot path, this honours absent indices (own or inherited holes) and
-    /// observes mid-iteration mutation, per the spec.
+    /// raw Vec reads, this honours inherited properties and indexed overrides.
     pub(crate) fn array_like_iterate(
         &mut self,
         this: Value,
@@ -3014,115 +2988,77 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// `indexOf` / `lastIndexOf` / `includes` over the generic [[Get]]/[[HasProperty]]
-    /// protocol (ES 23.1.3.x), used whenever the receiver is an array-like object OR
-    /// a real array carrying an `arr_props` side table (a defineProperty'd index
-    /// accessor, or a prototype-inherited index). Unlike the dense snapshot fast path
-    /// this: invokes accessor getters, walks the prototype chain, never materialises
-    /// an absent index (HasProperty is consulted for indexOf/lastIndexOf), reads
-    /// `length` live and coerces `fromIndex` AFTER it, and propagates a throwing index
-    /// getter. `includes` reads EVERY index via Get (no HasProperty — a hole counts as
-    /// undefined) and compares with SameValueZero; indexOf/lastIndexOf use HasProperty
-    /// and strict equality.
-    pub(crate) fn array_like_search(
+    /// Capture length once and coerce fromIndex once. Only then choose between
+    /// the current dense store, a sparse scan and the observable index protocol.
+    fn array_search(
         &mut self,
-        this: Value,
+        idx: u32,
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, Thrown> {
-        let _gc = self.gc_lock_guard();
+        let this = Value::heap(idx);
         let search = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let lv = self.get_prop(this, "length")?;
-        let lenf = self.to_number_strict(lv)?;
-        // ToLength: clamp to 2^53-1 (NOT the dense-array ceiling) — search is per-index
-        // via Get/HasProperty, so a fromIndex near a huge `length` reads only the few
-        // indices in range (indexOf/lastIndexOf/includes on `{length: 2**53, ...}`).
-        let len: i64 = if lenf > 0.0 {
-            lenf.min(9_007_199_254_740_991.0) as i64
+        let includes = name == "includes";
+        let miss = if includes { Value::bool(false) } else { Value::int(-1) };
+        let array = matches!(self.heap.get(idx), HeapObj::Array(_)) && !self.arguments_objs.contains_key(&idx);
+        let len = if array {
+            self.js_array_len(idx) as i64
         } else {
-            0
+            let lv = self.get_prop(this, "length")?;
+            // ToLength on an array-like receiver can reach 2^53-1.
+            self.to_number_strict(lv)?.clamp(0.0, 9_007_199_254_740_991.0) as i64
         };
-        let idxv = |k: i64| Value::num(k as f64);
         if len == 0 {
-            return Ok(Some(if name == "includes" {
-                Value::bool(false)
-            } else {
-                Value::int(-1)
-            }));
+            return Ok(Some(miss));
         }
-        // fromIndex (ToIntegerOrInfinity), coerced AFTER reading length so its
-        // valueOf side effects observe the current length.
-        let has_from = args.len() >= 2;
-        let from_raw = if has_from {
-            self.to_integer_or_zero(args[1])?
-        } else {
-            0
-        };
-        if let Some(r) = self.virtual_array_search(this, name, search, len, has_from, from_raw)? {
-            return Ok(Some(r));
+        let from = args.get(1).map(|&v| self.to_integer_or_zero(v)).transpose()?;
+        let reverse = name == "lastIndexOf";
+        let mut range = search_range(len, from, reverse);
+        if range.is_empty() {
+            return Ok(Some(miss));
         }
-        match name {
-            "lastIndexOf" => {
-                // Default search start is len-1; n>=0 → min(n, len-1); n<0 → len+n.
-                let mut k = if has_from {
-                    if from_raw >= 0 {
-                        from_raw.min(len - 1)
-                    } else {
-                        len + from_raw
-                    }
-                } else {
-                    len - 1
-                };
-                self.preflight_native_iteration_work(if k >= 0 {
-                    (k as u64).saturating_add(1)
-                } else {
-                    0
-                })?;
-                while k >= 0 {
-                    // Proxy-aware HasProperty: a `has` trap must dispatch, and its
-                    // abrupt completion propagate (the &self form swallows both).
-                    if self.has_property_dyn(this, idxv(k))? {
-                        let v = self.get_index(this, idxv(k))?;
-                        if self.values_strict_eq(v, search) {
-                            return Ok(Some(Value::num(k as f64))); // index may exceed i32 (length up to 2^53-1)
-                        }
-                    }
-                    k -= 1;
+        if array {
+            if self.array_is_virtual(idx) {
+                if let Some(r) = self.virtual_array_search(idx, name, search, range.clone())? {
+                    return Ok(Some(r));
                 }
-                Ok(Some(Value::int(-1)))
-            }
-            // indexOf / includes share the forward start: n>=0 → n; n<0 → len+n (≥0).
-            _ => {
-                let mut k = if from_raw >= 0 {
-                    from_raw
-                } else {
-                    (len + from_raw).max(0)
-                };
-                self.preflight_native_iteration_work(len.saturating_sub(k).max(0) as u64)?;
-                let is_includes = name == "includes";
-                while k < len {
-                    // includes visits every index (a hole reads as undefined);
-                    // indexOf skips holes via HasProperty.
-                    if is_includes {
-                        let v = self.get_index(this, idxv(k))?;
-                        if self.same_value_zero(v, search) {
+            } else if !self.array_elements_overlaid(idx) && !self.proto_of.contains_key(&idx) {
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                self.settle_arr_stub_mirrors(idx);
+                if let HeapObj::Array(items) = self.heap.get(idx) {
+                    // Coercion may have shortened the array. Missing trailing
+                    // indices act like holes, even when the entire range vanished.
+                    let end = range.end as usize;
+                    let start = (range.start as usize).min(items.len());
+                    let slice = &items[start..end.min(items.len())];
+                    let tail = end > items.len();
+                    if !self.array_proto_has_index || (!tail && !Value::any_hole(slice)) {
+                        if tail && includes && search.is_undefined() {
                             return Ok(Some(Value::bool(true)));
                         }
-                    } else if self.has_property_dyn(this, idxv(k))? {
-                        let v = self.get_index(this, idxv(k))?;
-                        if self.values_strict_eq(v, search) {
-                            return Ok(Some(Value::num(k as f64))); // index may exceed i32 (length up to 2^53-1)
-                        }
+                        return Ok(Some(self.search_slice(slice, start, name, search)));
                     }
-                    k += 1;
                 }
-                Ok(Some(if is_includes {
-                    Value::bool(false)
-                } else {
-                    Value::int(-1)
-                }))
             }
         }
+        self.preflight_native_iteration_work((range.end - range.start) as u64)?;
+        let idxv = |k: i64| Value::num(k as f64);
+        while let Some(k) = if reverse { range.next_back() } else { range.next() } {
+            // Only includes reads holes. HasProperty and Get may invoke
+            // distinct Proxy traps, so keep them in this order.
+            if !includes && !self.has_property_dyn(this, idxv(k))? {
+                continue;
+            }
+            let v = self.get_index(this, idxv(k))?;
+            if includes {
+                if self.same_value_zero(v, search) {
+                    return Ok(Some(Value::bool(true)));
+                }
+            } else if self.values_strict_eq(v, search) {
+                return Ok(Some(idxv(k)));
+            }
+        }
+        Ok(Some(miss))
     }
 
     /// The indices in `[lo, hi)` a VIRTUAL array holds, ascending: its dense
@@ -3177,44 +3113,13 @@ impl<'p> Vm<'p> {
     /// `None` hands the call to the per-index protocol.
     fn virtual_array_search(
         &mut self,
-        this: Value,
+        idx: u32,
         name: &str,
         search: Value,
-        len: i64,
-        has_from: bool,
-        from_raw: i64,
+        range: std::ops::Range<i64>,
     ) -> Result<Option<Value>, Thrown> {
-        if !this.is_heap() || !self.array_is_virtual(this.heap_index()) {
-            return Ok(None);
-        }
-        let idx = this.heap_index();
-        let (lo, hi) = if name == "lastIndexOf" {
-            let k = if has_from {
-                if from_raw >= 0 {
-                    from_raw.min(len - 1)
-                } else {
-                    len + from_raw
-                }
-            } else {
-                len - 1
-            };
-            (0i64, k + 1)
-        } else {
-            let k = if from_raw >= 0 {
-                from_raw
-            } else {
-                (len + from_raw).max(0)
-            };
-            (k, len)
-        };
-        if lo >= hi {
-            return Ok(Some(if name == "includes" {
-                Value::bool(false)
-            } else {
-                Value::int(-1)
-            }));
-        }
-        let (lo, hi) = (lo as usize, hi as usize);
+        let this = Value::heap(idx);
+        let (lo, hi) = (range.start as usize, range.end as usize);
         let Some(mut present) = self.virtual_array_present(idx, lo, hi) else {
             return Ok(None);
         };
@@ -3766,15 +3671,21 @@ impl<'p> Vm<'p> {
             HeapObj::Array(items) => items.len(),
             _ => 0,
         };
+        if len == 0 {
+            return Ok(Some(kind.rest()));
+        }
+        // The dense kernels and callback windows pass signed i32 indices.
+        // Only a 64-bit host can materialize this many Value slots.
+        if usize::BITS > 32 && len > i32::MAX as usize {
+            drop(_gc);
+            return self.array_like_iterate(receiver, kind.name(), args);
+        }
         // Pure-Rust fast lane for intrinsic `Boolean` predicates
         // (e.g. `arr.find(Boolean)`, `arr.some(Boolean)`): `Boolean`
         // ignores `thisArg`, never allocates, and cannot mutate `arr`.
         if self.global_fn_is_intrinsic(crate::bytecode::GlobalFn::Boolean, cb)
-            && (matches!(kind, ScanKind::Any | ScanKind::All)
-                || (!self.arr_props.contains_key(&idx)
-                    && !self.array_js_len.contains_key(&idx)
-                    && !self.proto_of.contains_key(&idx)
-                    && !(self.array_proto_has_index && self.array_has_holes(idx))))
+            && !self.array_proto_has_index
+            && !self.proto_of.contains_key(&idx)
         {
             let mut hit: Option<Value> = None;
             if let HeapObj::Array(items) = self.heap.get(idx) {
@@ -3812,12 +3723,8 @@ impl<'p> Vm<'p> {
                     if self.heap.gc_requested {
                         break;
                     }
-                    let v = match self.heap.get(idx) {
-                        HeapObj::Array(items) => match items.get(i) {
-                            Some(&elem) if !elem.is_hole() => elem,
-                            _ => break,
-                        },
-                        _ => break,
+                    let Some(v) = self.array_live_element(idx, i) else {
+                        break;
                     };
                     let r_bits = bridge(
                         d3_entry,
@@ -3849,8 +3756,7 @@ impl<'p> Vm<'p> {
         };
         #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
         let start = 0usize;
-        // Nothing is left to ask the predicate about (an empty array,
-        // or the kernel ran to the end): no window is opened for it.
+        // A completed native scan needs no callback window.
         if start >= len {
             return Ok(Some(kind.rest()));
         }
@@ -3875,7 +3781,7 @@ impl<'p> Vm<'p> {
             if found.is_err() {
                 break;
             }
-            let v = match self.array_dense_or_proto_get(idx, i) {
+            let v = match self.array_iter_get(receiver, i) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
                     if matches!(kind, ScanKind::Any | ScanKind::All) {
@@ -3914,11 +3820,245 @@ impl<'p> Vm<'p> {
         Ok(Some(found?.unwrap_or_else(|| kind.rest())))
     }
 
+    /// Forward reduction on a real array without overlaid or virtual elements.
+    /// Keep the original argument count so an explicit undefined seeds the fold.
+    fn array_reduce(&mut self, idx: u32, args: &[Value]) -> Result<Option<Value>, Thrown> {
+        let gc = self.gc_lock_guard();
+        let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+        if !self.is_callable(cb) {
+            return Err(Thrown::from_static(
+                "TypeError: Reduce callback is not a function",
+            ));
+        }
+        let has_init = args.len() >= 2;
+        // A hole at index zero with no seed needs the full
+        // HasProperty search for the first present element.
+        let (snapshot_len, first) = match self.heap.get(idx) {
+            HeapObj::Array(items) => (items.len(), items.first().copied()),
+            _ => (0, None),
+        };
+        if usize::BITS > 32 && snapshot_len > i32::MAX as usize {
+            drop(gc);
+            return self.array_like_iterate(Value::heap(idx), "reduce", args);
+        }
+        // Seed + first index to process: with an initial value, start at
+        // element 0; otherwise the first element seeds and we start at 1.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        let mut start = if has_init { 0 } else { 1 };
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        let start = if has_init { 0 } else { 1 };
+        let mut acc = if has_init {
+            args[1]
+        } else if let Some(first) = first {
+            if first.is_hole() {
+                drop(gc);
+                return self.array_like_iterate(Value::heap(idx), "reduce", args);
+            }
+            first
+        } else {
+            return Err(Thrown::from_static(
+                "TypeError: Reduce of empty array with no initial value",
+            ));
+        };
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        let numeric_callback = self
+            .numeric_callback_plan(cb)
+            .filter(|p| *p == NumericCallback::ReduceAdd);
+
+        // Fused native reduce kernel: inline the `(acc, element)`
+        // callback into a native loop over the leading numeric run — no
+        // per-element call. On a guard bail it returns the index reached
+        // and the accumulated value (via the in/out acc pointer); the
+        // per-element tail below finishes `[start, len)` correctly.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if self.jit_fused_ok()
+            && self.jit_recurse_depth == 0
+            && cb.is_heap()
+            && start < snapshot_len
+            && acc.is_number()
+            && matches!(
+                self.heap.get(idx),
+                HeapObj::Array(items) if items.get(start).is_some_and(|v| v.is_number())
+            )
+        {
+            if let Some((fid, ups)) = self.heap.as_callable(cb.heap_index()) {
+                if let Some((upv, n_up)) = self.kernel_upvals(ups) {
+                    let proto: *const crate::bytecode::FuncProto = self.func(fid as usize);
+                    // SAFETY: immutable program functions; raw ptr dodges
+                    // the jit-vs-program borrow conflict (as elsewhere).
+                    let proto_ref = unsafe { &*proto };
+                    // The callback's registers, then its captured values.
+                    let upv_base = crate::codegen::kernel_upv_base(proto_ref);
+                    let reg_count = upv_base + n_up;
+                    // The reduce kernel passes only (acc, element); a
+                    // callback that declares the 3rd (index) / 4th (array)
+                    // param or uses `arguments` must take the per-element
+                    // path so those args are supplied.
+                    let kernel_entry = if proto_ref.param_count >= 3
+                        || proto_ref.arguments_reg.is_some()
+                    {
+                        None
+                    } else {
+                        self.jit.reduce_kernel(fid, proto_ref)
+                    };
+                    if let Some(entry) = kernel_entry {
+                        let win = self.regs.len();
+                        if !self.regs_would_overflow(win + reg_count) {
+                            self.regs.resize(win + reg_count, Value::UNDEFINED);
+                            for (k, &v) in upv[..n_up].iter().enumerate() {
+                                self.regs[win + upv_base + k] = v;
+                            }
+                            let count = snapshot_len - start;
+                            let window_ptr =
+                                unsafe { self.regs.as_mut_ptr().add(win) } as *mut u64;
+                            let snap_ptr = match self.heap.get(idx) {
+                                HeapObj::Array(items) if items.len() >= snapshot_len
+                                    && !Value::any_hole(&items[start..snapshot_len]) => {
+                                    Some(unsafe { items.as_ptr().add(start) } as *const u64)
+                                }
+                                _ => None,
+                            };
+                            if let Some(snap_ptr) = snap_ptr {
+                                let mut acc_bits = acc.bits();
+                                // SAFETY: valid win64 reduce kernel; window has
+                                // reg_count slots; acc_bits is a live u64;
+                                // call-free ⇒ none of these pointers move.
+                                let kernel: extern "win64" fn(
+                                    *mut u64,
+                                    *const u64,
+                                    usize,
+                                    *mut u64,
+                                )
+                                    -> usize = unsafe { core::mem::transmute(entry) };
+                                let processed = kernel(
+                                    window_ptr,
+                                    snap_ptr,
+                                    count,
+                                    &mut acc_bits as *mut u64,
+                                );
+                                acc = Value::from_bits(acc_bits);
+                                start += processed;
+                            }
+                            self.regs.truncate(win);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Zero-window D3 direct reducer loop (`d3_proto_ok` already requires
+        // `param_count <= 3`, `rest_reg.is_none()`, and `arguments_reg.is_none()`,
+        // so a D3 reducer can never observe the 4th `array` argument).
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        if start < snapshot_len && snapshot_len <= i32::MAX as usize {
+            if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
+                let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
+                let undef_bits = Value::UNDEFINED.bits();
+                let mut i = start;
+                while i < snapshot_len {
+                    if self.heap.gc_requested {
+                        break;
+                    }
+                    let Some(v) = self.array_live_element(idx, i) else {
+                        break;
+                    };
+                    let r_bits = bridge(
+                        d3_entry,
+                        vm_ptr,
+                        undef_bits,
+                        cb_idx,
+                        acc.bits(),
+                        v.bits(),
+                        Value::int(i as i32).bits(),
+                    );
+                    if r_bits == crate::codegen::SELF_CALL_DEOPT {
+                        break;
+                    }
+                    acc = Value::from_bits(r_bits);
+                    i += 1;
+                }
+                start = i;
+            }
+        }
+
+        // Per-element tail: the whole array if no kernel ran, or just the
+        // remainder after a kernel bail (nothing if it completed).
+        if start >= snapshot_len {
+            return Ok(Some(acc));
+        }
+        let (native, win) = self.open_cb_window(cb, Value::UNDEFINED);
+        let mut err = None;
+        let receiver = Value::heap(idx);
+        // Each reducer call runs with this method's lock released
+        // (`Vm::gc_unlock`): the reducer, the receiver and the
+        // accumulator are rooted across it. (A reducer that takes
+        // no parameter leaves the accumulator in no register.)
+        let callback_roots = self.host_result_roots.len();
+        if let Err(e) = self.reserve_host_roots(3) {
+            err = Some(e);
+        } else {
+            self.push_host_root(cb);
+            self.push_host_root(receiver);
+        }
+        let acc_root = self.host_result_roots.len();
+        for i in start..snapshot_len {
+            if err.is_some() {
+                break;
+            }
+            // Live read; skip an index now past the live length (the callback
+            // shortened the array) — reduce HasProperty-skips absent indices.
+            let v = match self.array_iter_get(receiver, i) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            };
+            let direct = {
+                #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+                {
+                    numeric_callback
+                        .and_then(|plan| self.try_numeric_callback(plan, acc, v))
+                }
+                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                {
+                    None
+                }
+            };
+            let callback_result = match direct {
+                Some(value) => Ok(value),
+                None => {
+                    let cbargs = [acc, v, Value::int(i as i32), receiver];
+                    self.host_result_roots.truncate(acc_root);
+                    self.push_host_root(acc);
+                    let _open = self.gc_unlock(1);
+                    self.run_cb_elem(&native, win, cb, &cbargs, Value::UNDEFINED)
+                }
+            };
+            match callback_result {
+                Ok(r) => acc = r,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        if native.is_some() {
+            self.regs.truncate(win);
+        }
+        self.host_result_roots.truncate(callback_roots);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(Some(acc))
+    }
+
     /// The driver of a callback method of a plain Array, for a caller that
     /// goes straight to it (`array_cb_run`). `name` is the intrinsic of that
     /// name (the caller's proof), and the receiver is one `array_method`
     /// would send to that driver after all its routing: an Array with no side
-    /// table, no virtual length and no hole. `None`: not one of those, and
+    /// table or virtual length. `None`: not one of those, and
     /// `array_method` answers.
     ///
     /// `array_method` asks a dozen routing questions of the name before its
@@ -3933,27 +4073,21 @@ impl<'p> Vm<'p> {
             "map" => CbLane::Each(EachMode::Map),
             "filter" => CbLane::Each(EachMode::Filter),
             "forEach" => CbLane::Each(EachMode::ForEach),
+            "reduce" => CbLane::Reduce,
             _ => CbLane::Scan(ScanKind::of(name)?),
         };
-        if !array_cb_lane_enabled() {
+        if !array_cb_lane_enabled()
+            || (!self.arr_props.is_empty() && self.arr_props.has_bloom(idx))
+            || self.array_is_virtual(idx)
+            || (cfg!(feature = "safe-sandbox") && self.array_has_holes(idx))
+        {
             return None;
         }
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         if crate::vm::array_arm_plain_fast_enabled() && self.heap.arr_mirror_live(idx) {
-            if (!self.arr_props.is_empty()
-                && self.arr_props.has_bloom(idx)
-                && self.arr_props.contains_key(&idx))
-                || self.array_has_holes(idx)
-            {
-                return None;
-            }
             return Some(lane);
         }
-        if !matches!(self.heap.get(idx), HeapObj::Array(_))
-            || self.arr_props.contains_key(&idx)
-            || self.array_is_virtual(idx)
-            || self.array_has_holes(idx)
-        {
+        if !matches!(self.heap.get(idx), HeapObj::Array(_)) {
             return None;
         }
         Some(lane)
@@ -3964,6 +4098,7 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn array_cb_run_plain(&mut self, idx: u32, lane: CbLane, args: &[Value]) -> Result<Option<Value>, Thrown> {
         match lane {
+            CbLane::Reduce => self.array_reduce(idx, args),
             CbLane::Scan(kind) => self.array_scan(idx, kind, args),
             CbLane::Each(mode) => self.array_each_plain(
                 idx,
@@ -3977,6 +4112,7 @@ impl<'p> Vm<'p> {
     #[inline(always)]
     pub(crate) fn array_cb_run(&mut self, idx: u32, lane: CbLane, args: &[Value]) -> Result<Option<Value>, Thrown> {
         match lane {
+            CbLane::Reduce => self.array_reduce(idx, args),
             CbLane::Scan(kind) => self.array_scan(idx, kind, args),
             CbLane::Each(mode) => self.array_each(
                 idx,
@@ -4001,6 +4137,9 @@ impl<'p> Vm<'p> {
         // root that working set instead.
         let gc = self.gc_lock_guard();
         let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+        if matches!(name, "indexOf" | "lastIndexOf" | "includes") {
+            return self.array_search(idx, name, args);
+        }
         // `new Array(n).fill(x)` past the dense cap: the one idiom that turns a
         // VIRTUAL array (see MAX_DENSE_ARRAY_LEN) into a fully populated one.
         // Writing it through the generic Set protocol would put every element
@@ -4064,12 +4203,6 @@ impl<'p> Vm<'p> {
                 "pop" | "push" | "shift" | "unshift" | "reverse" | "splice"
             ) {
                 return self.array_like_mutate(Value::heap(idx), name, args);
-            }
-            // indexOf/lastIndexOf/includes via the generic HasProperty/Get protocol —
-            // invokes inherited/accessor getters, never materialises an absent index,
-            // and propagates a throwing getter (a dense snapshot would do none of these).
-            if matches!(name, "indexOf" | "lastIndexOf" | "includes") {
-                return self.array_like_search(Value::heap(idx), name, args);
             }
             // The find family iterates via the generic Get protocol (every index visited,
             // accessor getters invoked, a throwing getter propagated) rather than
@@ -4414,22 +4547,11 @@ impl<'p> Vm<'p> {
                 return self.array_method(tmp, name, args);
             }
         }
-        // A REAL array that carries an arr_props side table may hold a
-        // defineProperty'd index ACCESSOR — its getter lives in arr_props while the
-        // dense slot is only an undefined placeholder. The dense fast paths below
-        // read that placeholder and never invoke the getter, so route the callback
-        // methods through the generic HasProperty/Get protocol (which calls
-        // get_index → array_index_override → the getter). Arrays without a side
-        // table keep the fast snapshot path (zero perf impact on the common case).
-        // A side table (defineProperty'd index accessor) OR a HOLE makes the dense
-        // placeholder unreliable: route the callback methods to the live HasProperty+
-        // Get protocol (skips absent indices, invokes accessor getters). A hole-free,
-        // side-table-free array keeps the fast dense path below — whose general
-        // (non-native) JS-callback branch reads each element live, so a callback's
-        // mid-iteration mutation is still observed; only the non-mutating native
-        // numeric kernel snapshots.
-        // (The cheap NAME match runs first: `array_has_holes` is an O(len) scan,
-        // which must not be paid by every other method call on a big clean array.)
+        // Forward callbacks already resolve holes live. Pre-scanning the
+        // whole array made even a first-element some/every hit linear.
+        // Only the raw map/filter/reduce kernels (which can ignore their
+        // input entirely) need a hole check, just before borrowing the
+        // slice. Keep the original sandbox work and allocation guards.
         //
         // This gate and the `shift|reverse|pop|unshift|splice` one below keep the
         // COARSE `contains_key` where the others narrowed to
@@ -4446,8 +4568,9 @@ impl<'p> Vm<'p> {
             name,
             "map" | "filter" | "forEach" | "every" | "some" | "reduce" | "reduceRight"
         ) && (self.arr_props.contains_key(&idx)
-            || self.array_js_len.contains_key(&idx)
-            || self.array_has_holes(idx))
+            || self.array_is_virtual(idx)
+            || ((name == "reduceRight" || cfg!(feature = "safe-sandbox"))
+                && self.array_has_holes(idx)))
         {
             return self.array_like_iterate(Value::heap(idx), name, args);
         }
@@ -4463,26 +4586,6 @@ impl<'p> Vm<'p> {
             && self.array_elements_overlaid(idx)
         {
             return self.array_like_iterate(Value::heap(idx), name, args);
-        }
-        // Likewise route the SEARCH methods off the dense fast path when the array
-        // carries a side table (a defineProperty'd index accessor must have its getter
-        // invoked) or a virtual (sparse) length. A REPLACED prototype also routes
-        // unconditionally: its HasProperty/Get are observable (a Proxy `has` trap) for
-        // every index the array does not own — including the indices a throwing or
-        // mutating `fromIndex` coercion has just removed, which the dense scan can
-        // never probe because it walks the LIVE Vec rather than the length captured
-        // before the coercion. On the plain Array.prototype chain only a HOLE exposes
-        // the prototype, so that case stays gated behind the cheap proto-index flag —
-        // the dense scans below handle holes in place (skip for indexOf/lastIndexOf,
-        // read-as-undefined for includes) instead of paying a full-array hole
-        // pre-scan on EVERY call.
-        if matches!(name, "indexOf" | "lastIndexOf" | "includes")
-            && (self.array_elements_overlaid(idx)
-                || self.array_js_len.contains_key(&idx)
-                || self.proto_of.contains_key(&idx)
-                || (self.array_proto_has_index && self.array_has_holes(idx)))
-        {
-            return self.array_like_search(Value::heap(idx), name, args);
         }
         // push/pop/shift/unshift/splice end with Set(O,"length",…,true); on a FROZEN
         // array `length` is non-writable, so they throw a TypeError — even when no
@@ -4513,6 +4616,14 @@ impl<'p> Vm<'p> {
                 self.array_like_copy_within(this, args)
             };
         }
+        // A new index can hit an inherited setter or Proxy, including on an
+        // array with a custom prototype. This Set precedes the final length
+        // write, so even a read-only length cannot rule out observable work.
+        if matches!(name, "push" | "unshift" | "splice")
+            && (self.array_proto_has_index || self.proto_of.has(idx))
+        {
+            return self.array_like_mutate(Value::heap(idx), name, args);
+        }
         // The explicit `frozen` flag, not `is_frozen()`: that one is vacuously true
         // for a merely non-extensible array (its side table holds no attributes),
         // so `Object.preventExtensions(a); a.pop()` threw where node returns the
@@ -4538,11 +4649,6 @@ impl<'p> Vm<'p> {
             if constrained || length_fixed {
                 return self.array_like_mutate(Value::heap(idx), name, args);
             }
-        }
-        // A push onto a sealed or non-extensible array Sets a NEW index, which
-        // must be rejected: the generic protocol performs (and fails) that Set.
-        if name == "push" && self.arr_props.get(&idx).is_some_and(|m| !m.extensible) {
-            return self.array_like_mutate(Value::heap(idx), name, args);
         }
         // pop/shift read an element via the spec Get. When that element is a HOLE in
         // the array's own storage, Get defers to the prototype chain — a prototype
@@ -4576,14 +4682,6 @@ impl<'p> Vm<'p> {
                 || ((self.array_proto_has_index || self.proto_of.contains_key(&idx))
                     && self.array_has_holes(idx)))
         {
-            return self.array_like_mutate(Value::heap(idx), name, args);
-        }
-        // push/unshift/splice Set a NEW index; when a prototype carries integer
-        // indices, that Set may hit a prototype setter (OrdinarySet, handled by
-        // set_index via the abstract al_set path). The fast Vec paths below bypass
-        // set_index, so route to the abstract path then. Gated on the flag, so the
-        // common fast path stands.
-        if matches!(name, "push" | "unshift" | "splice") && self.array_proto_has_index {
             return self.array_like_mutate(Value::heap(idx), name, args);
         }
         // A VIRTUAL-length (sparse) array's mutators must read and write `length`
@@ -4878,11 +4976,7 @@ impl<'p> Vm<'p> {
                     // WTF-8, so surrogate halves in separate elements pair up.
                     let mut out: Vec<u8> = Vec::new();
                     for k in 0..len {
-                        let v = if side_table {
-                            vm.array_iter_get(Value::heap(idx), k)?
-                        } else {
-                            vm.array_dense_or_proto_get(idx, k)?
-                        };
+                        let v = vm.array_iter_get(Value::heap(idx), k)?;
                         let v = v.unwrap_or(Value::UNDEFINED);
                         if k != 0 {
                             vm.append_guest_wtf8(&mut out, sep)?;
@@ -4912,160 +5006,12 @@ impl<'p> Vm<'p> {
                     // (`Array.prototype[k]`), as a plain `a[k]` does, and an
                     // index accessor in the side table runs its getter.
                     let k = abs as usize;
-                    let got = if self.arr_props.contains_key(&idx) {
-                        self.array_iter_get(Value::heap(idx), k)?
-                    } else {
-                        self.array_dense_or_proto_get(idx, k)?
-                    };
+                    let got = self.array_iter_get(Value::heap(idx), k)?;
                     got.unwrap_or(Value::UNDEFINED)
                 } else {
                     Value::UNDEFINED
                 };
                 Ok(Some(v))
-            }
-            "indexOf" => {
-                // In-place scan over the live Vec — array_snapshot would COPY the
-                // whole array per call (an O(len) memcpy that dominates repeated
-                // searches on big arrays). Safe here: this dense path is hole-free
-                // (holey/side-table arrays were routed to array_like_search above)
-                // and `===` runs no user code, so the Vec cannot change mid-scan.
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                self.settle_arr_stub_mirrors(idx);
-                let len = match self.heap.get(idx) {
-                    HeapObj::Array(items) => items.len() as i64,
-                    _ => 0,
-                };
-                // len === 0 short-circuits to -1 BEFORE ToIntegerOrInfinity(fromIndex),
-                // so a throwing fromIndex.valueOf must not run (spec step 2).
-                if len == 0 {
-                    return Ok(Some(Value::int(-1)));
-                }
-                // Optional fromIndex (ToInteger; negative counts from the end).
-                let from = if args.len() >= 2 {
-                    let f = self.to_integer_or_zero(args[1])?;
-                    if f < 0 {
-                        (len + f).max(0)
-                    } else {
-                        f.min(len)
-                    }
-                } else {
-                    0
-                } as usize;
-                // A hole fails HasProperty (no proto index can cover it on
-                // this gated plain-chain path) — spec skips it, and it matches
-                // nothing in the scan.
-                let pos = match self.heap.get(idx) {
-                    HeapObj::Array(items) if from < items.len() => {
-                        super::collections::strict_eq_position(&self.heap, &items[from..], arg0, false)
-                            .map(|p| p + from)
-                    }
-                    _ => None,
-                };
-                Ok(Some(Value::int(pos.map(|p| p as i32).unwrap_or(-1))))
-            }
-            "includes" => {
-                // In-place scan (no snapshot copy) — see "indexOf" for why this
-                // is safe on the hole-free dense path.
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                self.settle_arr_stub_mirrors(idx);
-                let len = match self.heap.get(idx) {
-                    HeapObj::Array(items) => items.len() as i64,
-                    _ => 0,
-                };
-                // len === 0 short-circuits to false BEFORE ToIntegerOrInfinity(fromIndex),
-                // so a throwing fromIndex.valueOf must not run (spec step 2).
-                if len == 0 {
-                    return Ok(Some(Value::bool(false)));
-                }
-                // fromIndex (ToIntegerOrInfinity): negative counts from the end
-                // (clamped to 0); +Infinity → past the end (never found); -Infinity → 0.
-                let from = if args.len() >= 2 {
-                    let n = self.to_integer_or_zero(args[1])?;
-                    if n >= 0 {
-                        n
-                    } else {
-                        len.saturating_add(n).max(0)
-                    }
-                } else {
-                    0
-                };
-                // SameValueZero (NaN matches NaN; +0/-0 equal) — not strict `===`.
-                let (found, live_len) = match self.heap.get(idx) {
-                    HeapObj::Array(items) => {
-                        let hi = items.len().min(len as usize);
-                        // Clamped in i64: `as usize` first wraps 2^32 to 0 on
-                        // a 32-bit host.
-                        let from = from.clamp(0, hi as i64) as usize;
-                        let found = items[from..hi].iter().any(|&v| {
-                            // includes Gets each index: a hole reads as undefined
-                            // (so `[,].includes(undefined)` is true).
-                            let v = if v.is_hole() { Value::UNDEFINED } else { v };
-                            self.same_value_zero(v, arg0)
-                        });
-                        (found, items.len())
-                    }
-                    _ => (false, 0),
-                };
-                if found {
-                    return Ok(Some(Value::bool(true)));
-                }
-                // The scan is bounded by the length read at entry, not the live
-                // Vec: a fromIndex valueOf that shortened the array leaves
-                // indices it no longer holds, and includes still Gets each one
-                // (`undefined`, or an inherited element).
-                let mut k = from.max(live_len as i64);
-                while k < len {
-                    let v = self.get_index(Value::heap(idx), Value::num(k as f64))?;
-                    if self.same_value_zero(v, arg0) {
-                        return Ok(Some(Value::bool(true)));
-                    }
-                    k += 1;
-                }
-                Ok(Some(Value::bool(false)))
-            }
-            "lastIndexOf" => {
-                // In-place scan (no snapshot copy) — see "indexOf" for why this
-                // is safe on the hole-free dense path.
-                let len = match self.heap.get(idx) {
-                    HeapObj::Array(items) => items.len() as i64,
-                    _ => 0,
-                };
-                // len === 0 short-circuits to -1 BEFORE ToIntegerOrInfinity(fromIndex),
-                // so a throwing fromIndex.valueOf must not run (spec step 2).
-                if len == 0 {
-                    return Ok(Some(Value::int(-1)));
-                }
-                // fromIndex defaults to len-1 (search from the end); negative
-                // counts from the end. ToInteger.
-                let from = if args.len() >= 2 {
-                    let f = self.to_integer_or_zero(args[1])?;
-                    if f < 0 {
-                        len + f
-                    } else {
-                        f.min(len - 1)
-                    }
-                } else {
-                    len - 1
-                };
-                let mut result = -1i32;
-                if from >= 0 {
-                    if let HeapObj::Array(items) = self.heap.get(idx) {
-                        if !items.is_empty() {
-                            let hi = (from as usize).min(items.len() - 1);
-                            // A hole fails HasProperty on this plain-chain
-                            // path — spec skips it (see "indexOf").
-                            if let Some(p) = super::collections::strict_eq_position(
-                                &self.heap,
-                                &items[..=hi],
-                                arg0,
-                                true,
-                            ) {
-                                result = p as i32;
-                            }
-                        }
-                    }
-                }
-                Ok(Some(Value::int(result)))
             }
             "reverse" => {
                 if let HeapObj::Array(items) = self.heap.get_mut(idx) {
@@ -5350,245 +5296,8 @@ impl<'p> Vm<'p> {
                 self.array_scan(idx, kind, args)
             }
             "reduce" => {
-                let cb = arg0;
-                if !self.is_callable(cb) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Reduce callback is not a function",
-                    ));
-                }
-                let has_init = args.len() >= 2;
-                // Capture only the initial length and no-initial-value seed instead of
-                // cloning the complete dense store. Arrays with holes, overlays,
-                // or a virtual length were routed to array_like_iterate above; the
-                // call-free fused reduce kernel borrows `HeapObj::Array` directly.
-                let (snapshot_len, first) = match self.heap.get(idx) {
-                    HeapObj::Array(items) => (items.len(), items.first().copied()),
-                    _ => (0, None),
-                };
-                // Seed + first index to process: with an initial value, start at
-                // element 0; otherwise the first element seeds and we start at 1.
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                let mut start = if has_init { 0 } else { 1 };
-                #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-                let start = if has_init { 0 } else { 1 };
-                let mut acc = if has_init {
-                    args[1]
-                } else if let Some(first) = first {
-                    first
-                } else {
-                    return Err(Thrown::from_static(
-                        "TypeError: Reduce of empty array with no initial value",
-                    ));
-                };
-                #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-                let numeric_callback =
-                    self.array_numeric_callback_plan(cb, ArrayNumericCallback::ReduceAdd);
-
-                // Fused native reduce kernel: inline the `(acc, element)`
-                // callback into a native loop over the leading numeric run — no
-                // per-element call. On a guard bail it returns the index reached
-                // and the accumulated value (via the in/out acc pointer); the
-                // per-element tail below finishes `[start, len)` correctly.
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                if self.jit_fused_ok()
-                    && self.jit_recurse_depth == 0
-                    && cb.is_heap()
-                    && start < snapshot_len
-                    && acc.is_number()
-                    && matches!(
-                        self.heap.get(idx),
-                        HeapObj::Array(items) if items.get(start).is_some_and(|v| v.is_number())
-                    )
-                {
-                    if let Some((fid, ups)) = self.heap.as_callable(cb.heap_index()) {
-                        if let Some((upv, n_up)) = self.kernel_upvals(ups) {
-                            let proto: *const crate::bytecode::FuncProto = self.func(fid as usize);
-                            // SAFETY: immutable program functions; raw ptr dodges
-                            // the jit-vs-program borrow conflict (as elsewhere).
-                            let proto_ref = unsafe { &*proto };
-                            // The callback's registers, then its captured values.
-                            let upv_base = crate::codegen::kernel_upv_base(proto_ref);
-                            let reg_count = upv_base + n_up;
-                            // The reduce kernel passes only (acc, element); a
-                            // callback that declares the 3rd (index) / 4th (array)
-                            // param or uses `arguments` must take the per-element
-                            // path so those args are supplied.
-                            let kernel_entry = if proto_ref.param_count >= 3
-                                || proto_ref.arguments_reg.is_some()
-                            {
-                                None
-                            } else {
-                                self.jit.reduce_kernel(fid, proto_ref)
-                            };
-                            if let Some(entry) = kernel_entry {
-                                let win = self.regs.len();
-                                if !self.regs_would_overflow(win + reg_count) {
-                                    self.regs.resize(win + reg_count, Value::UNDEFINED);
-                                    for (k, &v) in upv[..n_up].iter().enumerate() {
-                                        self.regs[win + upv_base + k] = v;
-                                    }
-                                    let count = snapshot_len - start;
-                                    let window_ptr =
-                                        unsafe { self.regs.as_mut_ptr().add(win) } as *mut u64;
-                                    let snap_ptr = match self.heap.get(idx) {
-                                        HeapObj::Array(items) if items.len() >= snapshot_len => {
-                                            Some(unsafe { items.as_ptr().add(start) } as *const u64)
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(snap_ptr) = snap_ptr {
-                                        let mut acc_bits = acc.bits();
-                                        // SAFETY: valid win64 reduce kernel; window has
-                                        // reg_count slots; acc_bits is a live u64;
-                                        // call-free ⇒ none of these pointers move.
-                                        let kernel: extern "win64" fn(
-                                            *mut u64,
-                                            *const u64,
-                                            usize,
-                                            *mut u64,
-                                        )
-                                            -> usize = unsafe { core::mem::transmute(entry) };
-                                        let processed = kernel(
-                                            window_ptr,
-                                            snap_ptr,
-                                            count,
-                                            &mut acc_bits as *mut u64,
-                                        );
-                                        acc = Value::from_bits(acc_bits);
-                                        start += processed;
-                                    }
-                                    self.regs.truncate(win);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Zero-window D3 direct reducer loop (`d3_proto_ok` already requires
-                // `param_count <= 3`, `rest_reg.is_none()`, and `arguments_reg.is_none()`,
-                // so a D3 reducer can never observe the 4th `array` argument).
-                #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                if start < snapshot_len && snapshot_len <= i32::MAX as usize {
-                    if let Some((bridge, d3_entry, cb_idx)) = self.d3_cb_target(cb) {
-                        let vm_ptr = self as *mut Vm as *mut core::ffi::c_void;
-                        let undef_bits = Value::UNDEFINED.bits();
-                        let mut i = start;
-                        while i < snapshot_len {
-                            if self.heap.gc_requested {
-                                break;
-                            }
-                            let v = match self.heap.get(idx) {
-                                HeapObj::Array(items) => match items.get(i) {
-                                    Some(&elem) if !elem.is_hole() => elem,
-                                    _ => break,
-                                },
-                                _ => break,
-                            };
-                            let r_bits = bridge(
-                                d3_entry,
-                                vm_ptr,
-                                undef_bits,
-                                cb_idx,
-                                acc.bits(),
-                                v.bits(),
-                                Value::int(i as i32).bits(),
-                            );
-                            if r_bits == crate::codegen::SELF_CALL_DEOPT {
-                                break;
-                            }
-                            acc = Value::from_bits(r_bits);
-                            i += 1;
-                        }
-                        if crate::vm::array_cb_fast_path_enabled() && i == snapshot_len {
-                            return Ok(Some(acc));
-                        }
-                        start = i;
-                    }
-                }
-
-                // Per-element tail: the whole array if no kernel ran, or just the
-                // remainder after a kernel bail (nothing if it completed).
-                let run_tail = start < snapshot_len;
-                let mut native = if run_tail {
-                    self.native_cb_entry(cb, Value::UNDEFINED)
-                } else {
-                    None
-                };
-                let win = self.regs.len();
-                if let Some(super::misc_methods::NativeCb { callee_regs, .. }) = native {
-                    if self.regs_would_overflow(win + callee_regs) {
-                        native = None;
-                    } else {
-                        self.regs.resize(win + callee_regs, Value::UNDEFINED);
-                    }
-                }
-                let mut err = None;
-                let receiver = Value::heap(idx);
-                // Each reducer call runs with this method's lock released
-                // (`Vm::gc_unlock`): the reducer, the receiver and the
-                // accumulator are rooted across it. (A reducer that takes
-                // no parameter leaves the accumulator in no register.)
-                let callback_roots = self.host_result_roots.len();
-                if run_tail {
-                    if let Err(e) = self.reserve_host_roots(3) {
-                        err = Some(e);
-                    } else {
-                        self.push_host_root(cb);
-                        self.push_host_root(receiver);
-                    }
-                }
-                let acc_root = self.host_result_roots.len();
-                for i in start..snapshot_len {
-                    if err.is_some() {
-                        break;
-                    }
-                    // Live read; skip an index now past the live length (the callback
-                    // shortened the array) — reduce HasProperty-skips absent indices.
-                    let v = match self.array_dense_or_proto_get(idx, i) {
-                        Ok(Some(v)) => v,
-                        Ok(None) => continue,
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    };
-                    let direct = {
-                        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-                        {
-                            numeric_callback
-                                .and_then(|plan| self.try_array_numeric_callback(plan, acc, v))
-                        }
-                        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-                        {
-                            None
-                        }
-                    };
-                    let callback_result = match direct {
-                        Some(value) => Ok(value),
-                        None => {
-                            let cbargs = [acc, v, Value::int(i as i32), receiver];
-                            self.host_result_roots.truncate(acc_root);
-                            self.push_host_root(acc);
-                            let _open = self.gc_unlock(1);
-                            self.run_cb_elem(&native, win, cb, &cbargs, Value::UNDEFINED)
-                        }
-                    };
-                    match callback_result {
-                        Ok(r) => acc = r,
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if native.is_some() {
-                    self.regs.truncate(win);
-                }
-                self.host_result_roots.truncate(callback_roots);
-                if let Some(e) = err {
-                    return Err(e);
-                }
-                Ok(Some(acc))
+                drop(gc);
+                self.array_reduce(idx, args)
             }
             "sort" => {
                 let cmp = arg0;
@@ -5727,7 +5436,7 @@ impl<'p> Vm<'p> {
                     i -= 1;
                     // Live read; skip an index now past the live length (a callback
                     // shortened the array) — reduceRight HasProperty-skips absent ones.
-                    let v = match self.array_dense_or_proto_get(idx, i) {
+                    let v = match self.array_iter_get(Value::heap(idx), i) {
                         Ok(Some(v)) => v,
                         Ok(None) => continue,
                         Err(e) => {
@@ -5793,7 +5502,7 @@ impl<'p> Vm<'p> {
                 let (native, win) = self.open_cb_window(cb, this_arg);
                 let mut found: Result<Option<Value>, Thrown> = Ok(None);
                 for i in (0..len).rev() {
-                    let v = match self.array_dense_or_proto_get(idx, i) {
+                    let v = match self.array_iter_get(Value::heap(idx), i) {
                         Ok(opt) => opt.unwrap_or(Value::UNDEFINED),
                         Err(e) => {
                             found = Err(e);
@@ -6294,6 +6003,15 @@ impl<'p> Vm<'p> {
         // exact call/meter contract cannot be reproduced, the complete sort
         // stays on the established callback implementation.
         let numeric_sub_code = self.exact_numeric_sub_sort_cmp(cmp, items);
+        // The preflight proved a pure subtraction with no per-call recorder.
+        // Integer ties are identical JS values. Keep doubles (including -0
+        // and NaN) on the stable merge, with its original comparison order.
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        if numeric_sub_code.is_some() && int_sub_sort_enabled() && items.iter().all(|v| v.is_int()) {
+            items.sort_unstable_by_key(|v| v.as_int());
+            self.tail_reuse_streak = 0;
+            return Ok(());
+        }
         // Zero-window D3 direct comparator fast path: skips `native_cb_entry`,
         // register-window resize/clear, and activation push/pop unless `d3_cmp`
         // is absent or returns `SELF_CALL_DEOPT`.
@@ -6602,7 +6320,7 @@ mod array_copy_elision_tests {
         let make_cmp = |vm: &mut super::Vm<'_>| {
             crate::value::Value::heap(vm.heap.alloc(crate::heap::HeapObj::Closure {
                 func: fid,
-                upvalues: Vec::new(),
+                upvalues: crate::heap::Upvals::EMPTY,
                 this_val: crate::value::Value::UNDEFINED,
             }))
         };

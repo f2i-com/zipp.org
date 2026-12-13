@@ -263,7 +263,9 @@ impl<'s> Parser<'s> {
         unique: bool,
         pos: u32,
     ) -> PResult<()> {
-        if !(unique || !params.simple || self.ctx.strict) {
+        if !(unique || !params.simple || self.ctx.strict)
+            || matches!(params.items.as_slice(), [Pattern::Ident(_)])
+        {
             return Ok(());
         }
         let mut names = Vec::new();
@@ -282,6 +284,15 @@ impl<'s> Parser<'s> {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn declare_params(&mut self, params: &Params) {
+        let mut scratch = Vec::new();
+        for item in &params.items {
+            for n in super::stmt::binding_names(item, &mut scratch) {
+                self.scopes.declare_param(n);
+            }
+        }
     }
 
     pub(crate) fn parse_params(&mut self) -> PResult<Params> {
@@ -377,13 +388,7 @@ impl<'s> Parser<'s> {
             }
             self.scopes.push(ScopeKind::Function);
             if let Some(p) = params {
-                let mut names = Vec::new();
-                for item in &p.items {
-                    super::stmt::collect_pattern_names(item, &mut names);
-                }
-                for n in names {
-                    self.scopes.declare_param(&n);
-                }
+                self.declare_params(p);
             }
             let stmts = self.parse_stmt_items(|p| !p.at(Punct::RBrace) && !p.at_eof())?;
             self.scopes.pop()?;

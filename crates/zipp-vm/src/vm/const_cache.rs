@@ -193,8 +193,14 @@ impl<'p> Vm<'p> {
         }
 
         let string_idx = (raw.heap_index() & !crate::vm::helpers_misc::STRING_CONST_BIT) as usize;
-        let source_bytes = self.func(func_id as usize).string_constants[string_idx].len();
-        if source_bytes > CONST_STRING_CACHE_MAX_BYTES {
+        let proto = self.func(func_id as usize);
+        let text: &'p str = &proto.string_constants[string_idx];
+        let source_bytes = text.len();
+        // A lone surrogate's encoded marker can also be an ordinary literal.
+        // Only the latter can be interned by its source text.
+        if source_bytes > CONST_STRING_CACHE_MAX_BYTES
+            || proto.wtf8_consts.binary_search(&(string_idx as u32)).is_ok()
+        {
             return self.resolve_const(func_id, raw);
         }
 
@@ -215,7 +221,6 @@ impl<'p> Vm<'p> {
         // `node.type === "Identifier"` then compares two equal handles, as
         // QuickJS's atoms do, where it read both strings. Every value in the
         // text map is also in the slot map, which roots it.
-        let text: &'p str = self.func(func_id as usize).string_constants[string_idx].as_str();
         let resolved = match self.const_string_texts.get(text) {
             Some(&shared) => shared,
             None => {

@@ -438,6 +438,7 @@ const limitSyms = limits.initScript(`
   let dag = 0;
   for (let i = 0; i < 32; i++) dag = [dag, dag];
   let incoming = null;
+  function pair(a,b) { return [a,b]; }
 `);
 let dagErr = "";
 try { limits.getGlobalByIndex(limitSyms.dag.index); } catch (err) { dagErr = String(err); }
@@ -448,6 +449,15 @@ cyclic.self = cyclic;
 cyclic.again = cyclic;
 limits.setGlobalByIndex(limitSyms.incoming.index, cyclic);
 eq("inbound cycles retain the null back-edge behavior", limits.evalInContext("incoming.self === null && incoming.again === null"), true);
+const recursiveArgs = [];
+recursiveArgs.push(recursiveArgs, { back: recursiveArgs });
+eq("arguments can point back to the root array",
+   limits.callFunction("pair", recursiveArgs), [null, { back: null }]);
+const sharedChild = { n: 23 };
+sharedChild.inner = [sharedChild];
+eq("sibling references are independent and only active cycles become null",
+   limits.callFunction("pair", [sharedChild, sharedChild]),
+   [{ n: 23, inner: [null] }, { n: 23, inner: [null] }]);
 
 let nodeLimitErr = "";
 try { limits.setGlobalByIndex(limitSyms.incoming.index, new Array(2000000).fill(0)); }

@@ -17,14 +17,6 @@ env_off_switch! {
     fn jit_in_plain_enabled() = "ZIPP_NO_JIT_IN_PLAIN"
 }
 
-const ERROR_MESSAGE_ATTR: PropAttr = PropAttr {
-    writable: true,
-    enumerable: false,
-    configurable: true,
-    accessor: false,
-    setter: Value::UNDEFINED,
-};
-
 /// What `Vm::plain_chain_get` found for a key on a chain of ordinary objects.
 pub(crate) enum PlainGet {
     /// A data property's value.
@@ -2753,70 +2745,34 @@ impl<'p> Vm<'p> {
         Some(self.has_property(obj, key))
     }
 
-    /// Build an Error object from an internal throw message. A message like
-    /// `"TypeError: cannot read …"` splits into `name="TypeError"` and
-    /// `message="cannot read …"`; anything else becomes a generic `Error` whose
-    /// message is the whole text. Mirrors the `{name, message}` shape the
-    /// compiler emits for `new TypeError(…)`, so both catch paths are uniform.
+    /// Internal throws preserve the entire text of an unrecognised error.
     pub(crate) fn alloc_error_from_message(&mut self, raw: &str) -> Value {
-        // Internal errors are formatted "Name: message"; recover the kind so the
-        // synthesised object links to the right prototype (and `e instanceof X`,
-        // `e.constructor` work). Anything unrecognised is a base `Error`.
-        let (kind, message) = match raw.split_once(": ") {
-            Some((pre, rest)) => match native::ERROR_NAMES.iter().position(|&n| n == pre) {
-                Some(i) => (i as u8, rest.to_string()),
-                None => (0, raw.to_string()),
-            },
-            None => (0, raw.to_string()),
-        };
-        self.make_internal_error(kind, message)
+        self.alloc_internal_error(raw, false)
     }
 
-    /// Allocate a proto-linked error instance of the given kind (0=Error … 7=
-    /// AggregateError). `name` is set own for Error.prototype.toString;
-    /// `message` is set own only when supplied and not
-    /// `undefined` (else inherited as "" from the prototype). The prototype link
-    /// gives `.constructor`, `.toString`, and value-`instanceof` resolution.
-    /// Map a Thrown message ("SyntaxError: …") to a REAL error object of the
-    /// matching constructor, preserving the message text (used where a Thrown
-    /// must surface as a rejection value, e.g. import()).
+    /// A rejection (e.g. import()) strips even an unrecognised prefix and
+    /// maps it, and AggregateError, to a base Error.
     pub(crate) fn error_from_thrown(&mut self, msg: &str) -> Value {
-        let (kind, text) = match msg.split_once(": ") {
-            Some((n, rest)) => {
-                let k: u8 = match n {
-                    "TypeError" => 1,
-                    "RangeError" => 2,
-                    "SyntaxError" => 3,
-                    "ReferenceError" => 4,
-                    "EvalError" => 5,
-                    "URIError" => 6,
-                    _ => 0,
-                };
-                (k, rest.to_string())
-            }
-            None => (0u8, msg.to_string()),
-        };
-        self.make_internal_error(kind, text)
+        self.alloc_internal_error(msg, true)
     }
 
-    /// Internal throws already own their message text. Lite reserves its single
-    /// property exactly and avoids coercing the freshly allocated string again.
-    #[cfg_attr(not(feature = "wasm-lite"), inline(always))]
-    fn make_internal_error(&mut self, kind: u8, message: String) -> Value {
-        let message = self.alloc_str(message);
-        // The exact-capacity path benefits Lite. Full profiles retain their
-        // previous allocation path after repeated error-throughput regressions.
-        #[cfg(not(feature = "wasm-lite"))]
-        let e = self.make_error(kind, Some(message));
-        #[cfg(feature = "wasm-lite")]
-        let e = {
-            let mut map = ObjMap::with_capacity(1);
-            map.define("message", message, ERROR_MESSAGE_ATTR);
-            self.alloc_error_map(kind, map)
+    fn alloc_internal_error(&mut self, raw: &str, rejection: bool) -> Value {
+        // The separator is two ASCII bytes, hence both slice boundaries
+        // are UTF-8 boundaries even in a host-supplied message.
+        let bytes = raw.as_bytes();
+        let (kind, message) = match bytes.windows(2).position(|pair| pair == b": ") {
+            Some(i) => {
+                let rest = &raw[i + 2..];
+                match native::ERROR_NAMES.iter().position(|n| n.as_bytes() == &bytes[..i]) {
+                    Some(k) if !rejection || k < 7 => (k as u8, rest),
+                    _ if rejection => (0, rest),
+                    _ => (0, raw),
+                }
+            }
+            None => (0, raw),
         };
-        // The engine's own throw: the running frame's instruction is unknown.
-        self.forget_top_position(e.heap_index());
-        e
+        let mi = self.heap.alloc_str_copy(message);
+        self.alloc_error(kind, Some(mi), true)
     }
 
     pub(crate) fn make_error(&mut self, kind: u8, msg: Option<Value>) -> Value {
@@ -2824,34 +2780,26 @@ impl<'p> Vm<'p> {
             Some(m) if m != Value::UNDEFINED => Some(self.to_str_idx(m)),
             _ => None,
         };
-        // `message` is a non-enumerable own data property (ES: CreateNonEnumerable-
-        // DataPropertyOrThrow). `name` is NOT own: it is inherited from the
-        // prototype, so `Error.prototype.name = …` and a newTarget prototype's
-        // `name` are what `e.name` / `String(e)` see. The kind lives in the
-        // prototype link and [[ErrorData]] (`error_data`).
-        let mut map = ObjMap::new();
-        if let Some(mi) = msg_idx {
-            map.define("message", Value::heap(mi), ERROR_MESSAGE_ATTR);
-        }
-        self.alloc_error_map(kind, map)
+        self.alloc_error(kind, msg_idx, false)
     }
 
-    #[inline(always)]
-    fn alloc_error_map(&mut self, kind: u8, map: ObjMap) -> Value {
+    fn alloc_error(&mut self, kind: u8, msg_idx: Option<u32>, internal: bool) -> Value {
+        // Only the non-enumerable own message has a shared key. The name is
+        // inherited, and subsequent additions (cause, errors) extend this map.
+        let map = match msg_idx {
+            Some(mi) => self.heap.alloc_error_message_map(Value::heap(mi)),
+            None => ObjMap::new(),
+        };
         let k = (kind as usize).min(7);
         let obj = self.heap.alloc(HeapObj::Object(Box::new(map)));
         let p = self.error_protos[k];
         if p != 0 {
             self.proto_of.insert(obj, Value::heap(p));
         }
-        self.mark_error_data(obj); // [[ErrorData]] internal slot
+        self.capture_error_stack(obj, Value::UNDEFINED, internal);
         Value::heap(obj)
     }
 
-    /// AggregateError(errors, …): install the `errors` data property — a
-    /// non-enumerable, writable, configurable own array built from
-    /// IterableToList(errorsArg) (spec 20.5.7.1 steps 4-5). `iterate_to_vec` runs the
-    /// argument's iterator (user code) under a GC lock, so `err` stays live across it.
     /// InstallErrorCause (ES2022): an `options` object with a `cause` (HasProperty:
     /// proto chain + a Proxy `has` trap, observable) gives the error a
     /// non-enumerable own `cause` data property.
@@ -2869,23 +2817,17 @@ impl<'p> Vm<'p> {
                 // The trap/getter reached safe points: `err` may be old now.
                 vm.heap.write_barrier_val(err.heap_index(), cause);
                 if let HeapObj::Object(m) = vm.heap.get_mut(err.heap_index()) {
-                    m.define(
-                        "cause",
-                        cause,
-                        PropAttr {
-                            writable: true,
-                            enumerable: false,
-                            configurable: true,
-                            accessor: false,
-                            setter: Value::UNDEFINED,
-                        },
-                    );
+                    m.define("cause", cause, PropAttr::ERROR_DATA);
                 }
             }
             Ok(())
         })
     }
 
+    /// AggregateError(errors, …): install the `errors` data property — a
+    /// non-enumerable, writable, configurable own array built from
+    /// IterableToList(errorsArg) (spec 20.5.7.1 steps 4-5). `iterate_to_vec` runs the
+    /// argument's iterator (user code) under a GC lock, so `err` stays live across it.
     pub(crate) fn install_agg_errors(
         &mut self,
         err: Value,
@@ -2899,17 +2841,7 @@ impl<'p> Vm<'p> {
         let arr = self.alloc_array_current_realm(list);
         self.heap.write_barrier_val(err.heap_index(), arr);
         if let HeapObj::Object(m) = self.heap.get_mut(err.heap_index()) {
-            m.define(
-                "errors",
-                arr,
-                PropAttr {
-                    writable: true,
-                    enumerable: false,
-                    configurable: true,
-                    accessor: false,
-                    setter: Value::UNDEFINED,
-                },
-            );
+            m.define("errors", arr, PropAttr::ERROR_DATA);
         }
         // A `cause` getter that ran before this may have let a minor promote
         // the error; the fresh array is then an old->young store.

@@ -122,6 +122,34 @@ console.log(out.join("\n"));
 "####;
 
 #[test]
+fn inherited_undefined_is_present_after_a_cached_miss() {
+    let out = run(r#"
+        function check(o, key, present, value) {
+            // A read and an 'in' test consult the same memo.
+            if (o[key] !== value || (key in o) !== present || o[key] !== value)
+                throw Error("stale property prediction");
+        }
+        const a = {}, b = Object.create(null);
+        for (const k of ["unknown", "café", Symbol("missing")]) {
+            for (let i = 0; i < 500; i++) check(a, k, false);
+            Object.defineProperty(Object.prototype, k, {
+                writable: true, configurable: true, value: undefined
+            });
+            for (let i = 0; i < 500; i++) {
+                check(a, k, true);
+                check(b, k, false);
+            }
+            Object.prototype[k] = 17;
+            check(a, k, true, 17);
+            delete Object.prototype[k];
+            check(a, k, false);
+        }
+        console.log("ok");
+    "#);
+    assert_eq!(out.join("").trim(), "ok");
+}
+
+#[test]
 fn keyed_access_with_stale_predictions_matches_node() {
     let expected: &[&str] = &[
         r####"same-shape: 461646"####,

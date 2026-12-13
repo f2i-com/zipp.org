@@ -22,6 +22,35 @@ fn exact_numeric_pipeline_matches_javascript_results() {
 }
 
 #[test]
+fn numeric_constants_keep_js_arithmetic_and_observe_coercion() {
+    let output = run_ok(
+        r#"
+        let a = [1, 2, 3, 4, {valueOf() {
+            Object.defineProperty(a, 5, { get() { return 9; } });
+            return 5;
+        }}, 6, "7"];
+        console.log(a.map(x => x + 17).join(","));
+        console.log([0, 1, -2147483648, 0.25].map(x => x - 4).join(","));
+        console.log([1, 2, 3, 2147483647].map(x => x * 7).join(","));
+        console.log(String(Object.is([1, 2, 3, -1].map(x => x * 0)[3], -0)));
+        console.log([-3, -0, 2.5, 4, 11, 18, Infinity].filter(x => x % 7 === 4).join(","));
+        console.log(String([1, 2, 3, 4].filter(x => x % 0 === 0).length));
+        "#,
+    );
+    assert_eq!(
+        output,
+        [
+            "18,19,20,21,22,26,717",
+            "-4,-3,-2147483652,-3.75",
+            "7,14,21,15032385529",
+            "true",
+            "4,11,18",
+            "0"
+        ]
+    );
+}
+
+#[test]
 fn non_numbers_fall_back_and_preserve_live_array_semantics() {
     let output = run_ok(
         r#"
@@ -81,6 +110,24 @@ mod metering {
         let used = state.steps_used();
         let remaining = state.steps_remaining();
         (result, output, used, remaining)
+    }
+
+    #[test]
+    fn literal_operands_cost_the_same_as_full_callback_frames() {
+        let fast = FAST
+            .replace("x * 2", "x + 17")
+            .replace("x % 3 === 0", "x % 7 === 4");
+        let control = FRAME_CONTROL
+            .replace("2 * x", "17 + x")
+            .replace("0 === x % 3", "4 === x % 7");
+        let expected = metered(&control, 5_000_000);
+        assert!(expected.0.is_ok());
+        assert_eq!(metered(&fast, 5_000_000), expected);
+        for budget in [expected.2 / 2, expected.2 - 1, expected.2] {
+            let a = metered(&fast, budget);
+            let b = metered(&control, budget);
+            assert_eq!((a.0.is_ok(), a.1, a.2, a.3), (b.0.is_ok(), b.1, b.2, b.3));
+        }
     }
 
     #[test]

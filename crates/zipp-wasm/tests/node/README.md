@@ -105,9 +105,56 @@ top of each file if you put it elsewhere).
   CANDIDATE_NODE_DIR` on an idle host, repeat with both package orders, and
   inspect individual cases as well as the raw samples. This is a focused
   startup screen, not a general throughput guarantee.
-- **order-functions.cjs** — not a test: `optimize-wasm.sh` uses it to name
-  each function by its place in a signature-then-body order, which
-  `wasm-opt --reorder-functions-by-name` then applies (and drops the names).
+- **order-functions.cjs** gives each function a name corresponding to its
+  order within its encoded index width. Full builds sort one-byte indices by
+  body and wider indices by signature then body. They group bodies of at
+  least 12 bytes by shared 12-byte sequences present in at most 24 functions.
+  This improves gzip compression while keeping a deterministic order.
+  With `--prefer-raw-size`, Lite places bodies smaller than 1 KiB first, then
+  sorts each class by signature, 4 KiB size group and body. It groups shared
+  sequences only among the larger bodies, with a limit of 32 functions per
+  sequence. Both layouts preserve the short
+  indices assigned by `--reorder-functions`. Full builds first merge similar
+  functions. Lite removes dead arguments and duplicate functions. Both inline
+  tiny functions before ordering, with a higher limit for single-use functions
+  in full builds.
+  `wasm-opt --reorder-functions-by-name` applies the order and drops the names.
+- **hoist-constants.cjs** shortens masked 64-bit equality and inequality
+  tests and unsigned power-of-two bounds before pooling frequent constants.
+  For unsigned lower bounds it uses the leading-zero count to test whether
+  the value has a bit set at or above the required position.
+  Lite also shortens equality and inequality tests against the minimum signed
+  32-bit integer using `i32.ctz`. Appending private
+  immutable globals preserves existing indices. Non-finite floats stay intact.
+  An unpooled 64-bit integer can use a shorter literal with a right rotation,
+  left shift or unsigned right shift in any function. Lite skips the masked
+  comparison rewrite below 128 bytes. In bodies of at least 128 bytes, both builds
+  shorten finite double constants when an integer conversion or single-precision
+  promotion preserves every bit, including the sign of zero.
+  Full builds first select up to 120 literals, including comparison constants
+  produced by shifts. With `--prefer-raw-size`, Lite selects up to 123 literals.
+  It considers encodings of four bytes or more and shorter literals in
+  memory stores, local assignments, returns and block ends.
+  Both builds fill spare one-byte indices with common offsets in trap calls
+  and exclude rewritten arguments from the savings estimate.
+  Once the one-byte slots fill, both builds consider two-byte indices
+  only when they save space after accounting for the global definition
+  and shorter literal encodings. Full reassigns the short indices to the
+  constants that benefit most compared with a wide index or an inline
+  literal, then adds up to 640 constants with wide indices. Lite keeps
+  its short indices in place and adds up to 192 i32 constants. Both builds
+  order the wider entries by encoded bytes to improve compression. Full
+  groups high bytes first within each numeric type. Its static loads can
+  share an immutable address base across a 128-byte range. The load keeps
+  its alignment and uses a single offset byte. Addresses exceeding 32 bits
+  retain their original trapping behaviour.
+  Both builds can use relative offsets for
+  the last argument of a private helper called mostly on trap paths.
+  Callers with computed arguments apply the same reversible rotation and
+  subtraction at runtime. The size estimate includes these instructions
+  and the helper's restoration code.
+  **hoist-constants.test.cjs** checks numeric edge cases, the one-byte
+  index boundary, wider indices, argument recovery and indirect and exported calls.
 - **select-smaller-wasm-policy.cjs** — verifies that full builds retain the
   strict download-size rule and Lite's explicit raw-size preference stays
   within its minimum saving and maximum download-growth limits. Run with Node;

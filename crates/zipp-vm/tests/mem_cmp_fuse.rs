@@ -54,6 +54,40 @@ fn assert_matches_node(src: &str) {
     assert_eq!(ours, node, "zipp != node for: {src}");
 }
 
+#[test]
+fn cmpfuse_parity_ascii_char_and_noncanonical_operands() {
+    assert_matches_node(
+        r#"
+        "use strict";
+        function classify(x) {
+          if (x === "\x00" || x === "\x7f") return 3;
+          if (x !== "x") return 0;
+          return 1;
+        }
+        // A fresh, separately allocated one-byte accumulator must still compare by text.
+        let grown = "";
+        for (let k = 0; k < 1; ++k) grown += "x";
+        const samples = ["x", "z", "\x00", "\x7f", "\x80", "", "xx", grown,
+                         120, null, undefined, false, NaN, 0.5, new String("x"),
+                         { valueOf() { throw "coerced"; } }];
+        let yes = 0, no = 0, tags = 0, chain = 0;
+        for (let i = 0; i < 16000; i++) {
+          const x = samples[i & 15];
+          if (x === "x") yes++;
+          if (x !== "x") no++;
+          if (x === "\x00" || x === "x" || x === "\x7f") chain++;
+          tags += classify(x);
+        }
+        const chars = "ax\x7f\x00\u00e9\uD800";
+        let indexed = 0;
+        for (let i = 0; i < 12000; ++i) {
+          if (chars[i % chars.length] === "x") ++indexed;
+        }
+        console.log(yes, no, tags, chain, indexed);
+        "#,
+    );
+}
+
 /// The `parse-large-js` tokenize shape, scaled down: a charCodeAt scanner whose
 /// dispatch is chained `c === k` ORs (each arm's JumpIf is entered BOTH by
 /// fall-through from its own Eq and by direct jumps from earlier arms), with
@@ -337,4 +371,30 @@ fn all_modes_answer_identically() {
             "the cmpfuse_parity_ filter matched nothing under {key}={val}:\n{stdout}"
         );
     }
+}
+
+#[test]
+fn cmpfuse_parity_hoisted_length_and_string_index() {
+    assert_matches_node(
+        r#"
+        let text, hits;
+        for (const x of ["x_".repeat(5000), "éx\ud800".repeat(4000),
+                         "\0x".repeat(5000), new String("xa".repeat(2000)),
+                         Array(5000).fill("x"), {0:"x", length:1}]) {
+          text = x;
+          hits = 0;
+          for (let i = 0; i < text.length; i++)
+            if (text[i] === "x") hits++;
+          console.log(hits);
+        }
+        text = "xyz".repeat(4000);
+        String.prototype[-1] = "x";
+        hits = 0;
+        try {
+          for (let i = -1; i < text.length; ++i)
+            if (text[i] === "x") hits++;
+        } finally { delete String.prototype[-1]; }
+        console.log(hits);
+        "#,
+    );
 }

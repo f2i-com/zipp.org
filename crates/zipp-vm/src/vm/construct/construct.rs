@@ -186,7 +186,70 @@ impl<'p> Vm<'p> {
     /// `new cv(args)` with newTarget defaulting to the constructor itself (the
     /// common case for `new` / a plain `Reflect.construct(cv, args)`).
     pub(crate) fn construct(&mut self, cv: Value, args: &[Value]) -> Result<Value, Thrown> {
+        // Boot normally allocates a prototype and a constructor per TA kind.
+        // The stride is only a hint: verify exact intrinsic identity, otherwise
+        // fall back to full [[Construct]] (including its table search).
+        if cv.is_heap() {
+            let ci = cv.heap_index();
+            let kind = ci.wrapping_sub(self.ta_ctors[0]) as usize / 2;
+            if ci != 0 && self.ta_ctors.get(kind) == Some(&ci) && self.obj_realm.is_empty() {
+                let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+                // With the intrinsic as newTarget its prototype is fixed.
+                // Numeric lengths cannot invoke guest code, so no prototype
+                // lookup or host roots are needed across argument coercion.
+                if arg.is_number() || arg == Value::UNDEFINED {
+                    return self.typed_array_with_length(kind as u8, arg);
+                }
+            }
+        }
         self.construct_with_newtarget(cv, args, cv)
+    }
+
+    /// A single Number argument to Array is a length. Keep validation
+    /// independent of throwing so compiled callers may deopt without effects.
+    #[inline]
+    pub(crate) fn valid_array_length(n: f64) -> Option<u32> {
+        // The saturating cast round-trips precisely the uint32 values.
+        // Negative zero equals zero, and NaN never compares equal.
+        let len = n as u32;
+        (len as f64 == n).then_some(len)
+    }
+
+    /// Build the initial holes and optional sparse length. A subclass can
+    /// replace its existing instance in place and reuse a pooled buffer.
+    pub(crate) fn array_ctor_holes(
+        &mut self,
+        n: f64,
+        for_super: bool,
+    ) -> Result<(Vec<Value>, Option<u32>), Thrown> {
+        let Some(len) = Self::valid_array_length(n) else {
+            return Err(Thrown::from_static("RangeError: Invalid array length"));
+        };
+        if len as usize > super::MAX_DENSE_ARRAY_LEN {
+            return Ok((Vec::new(), Some(len)));
+        }
+        let len = len as usize;
+        let items = if for_super
+            && crate::vm::array_subclass_super_fast_enabled()
+            && len > 0
+            && len <= crate::heap::ARR_POOL_MAX_CAP
+        {
+            let mut items = self.heap.take_arr_buf(len);
+            items.resize(len, Value::HOLE);
+            items
+        } else {
+            vec![Value::HOLE; len]
+        };
+        Ok((items, None))
+    }
+
+    pub(crate) fn alloc_array_by_length(&mut self, n: f64) -> Result<Value, Thrown> {
+        let (items, sparse) = self.array_ctor_holes(n, false)?;
+        let idx = self.heap.alloc(HeapObj::Array(items));
+        if let Some(len) = sparse {
+            self.array_js_len.insert(idx, len);
+        }
+        Ok(Value::heap(idx))
     }
 
     /// OrdinaryCreateFromConstructor's prototype selection: when `new_target`
@@ -1066,29 +1129,11 @@ impl<'p> Vm<'p> {
             // newTarget.prototype rather than the built-in's default `p`.
             let over = self.newtarget_proto_override(new_target, cv, p)?;
             if p == self.arr_proto && self.arr_proto != 0 {
-                let mut virtual_len: Option<u32> = None;
-                let arr = if args.len() == 1 && a0.is_number() {
-                    let n = a0.as_f64();
-                    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-                        return Err(Thrown::from_static("RangeError: Invalid array length"));
-                    }
-                    if n as usize > super::MAX_DENSE_ARRAY_LEN {
-                        // Past the eager-materialization cap: a SPARSE array — no
-                        // elements, just a virtual length in the side table.
-                        virtual_len = Some(n as u32);
-                        Vec::new()
-                    } else {
-                        // `new Array(n)` / `Array(n)` creates n HOLES (absent
-                        // elements), not n present `undefined`s.
-                        vec![Value::HOLE; n as usize]
-                    }
+                let r = if args.len() == 1 && a0.is_number() {
+                    self.alloc_array_by_length(a0.as_f64())?
                 } else {
-                    args.to_vec()
+                    Value::heap(self.heap.alloc(HeapObj::Array(args.to_vec())))
                 };
-                let r = Value::heap(self.heap.alloc(HeapObj::Array(arr)));
-                if let Some(n) = virtual_len {
-                    self.array_js_len.insert(r.heap_index(), n);
-                }
                 return Ok(self.set_ctor_proto(r, over));
             }
             if p == self.obj_proto && self.obj_proto != 0 {
@@ -1177,29 +1222,7 @@ impl<'p> Vm<'p> {
                 // unrelated foreign newTarget alone does not change it.
                 let resolver_realm = self.native_callee_realm.unwrap_or(0);
                 return self.with_promise_operation_roots(&roots, |vm| {
-                    let pair = vm.new_resolver_pair();
-                    let res = vm.heap.alloc(HeapObj::BoundResolver {
-                        promise: prom,
-                        is_reject: false,
-                        pair,
-                    });
-                    vm.adopt_fresh_result_to_realm(res, vm.fn_proto, resolver_realm);
-                    let res = Value::heap(res);
-                    let rej = vm.heap.alloc(HeapObj::BoundResolver {
-                        promise: prom,
-                        is_reject: true,
-                        pair,
-                    });
-                    vm.adopt_fresh_result_to_realm(rej, vm.fn_proto, resolver_realm);
-                    let rej = Value::heap(rej);
-                    if vm.call_value(a0, Value::UNDEFINED, &[res, rej]).is_err() {
-                        let reason = vm.pending_throw.take().unwrap_or(Value::UNDEFINED);
-                        // Step 10.a Call([[Reject]]): no-op once the pair fired
-                        // (resolve-then-throw keeps the resolution).
-                        if vm.resolver_pair_fire(pair) {
-                            vm.reject(prom, reason);
-                        }
-                    }
+                    vm.run_promise_executor(prom, a0, resolver_realm);
                     Ok(vm.set_ctor_proto(Value::heap(prom), over))
                 });
             }
@@ -1920,23 +1943,9 @@ impl<'p> Vm<'p> {
                 let items = if args.is_empty() {
                     Vec::new()
                 } else if args.len() == 1 && args[0].is_number() {
-                    let n = args[0].as_f64();
-                    if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-                        return Err(Thrown::from_static("RangeError: Invalid array length"));
-                    }
-                    if n as usize > super::MAX_DENSE_ARRAY_LEN {
-                        virtual_len = Some(n as u32);
-                        Vec::new()
-                    } else if crate::vm::array_subclass_super_fast_enabled()
-                        && (n as usize) > 0
-                        && (n as usize) <= crate::heap::ARR_POOL_MAX_CAP
-                    {
-                        let mut v = self.heap.take_arr_buf(n as usize);
-                        v.resize(n as usize, Value::HOLE);
-                        v
-                    } else {
-                        vec![Value::HOLE; n as usize]
-                    }
+                    let (items, sparse) = self.array_ctor_holes(args[0].as_f64(), true)?;
+                    virtual_len = sparse;
+                    items
                 } else if crate::vm::array_subclass_super_fast_enabled()
                     && args.len() <= crate::heap::ARR_POOL_MAX_CAP
                 {
@@ -2010,28 +2019,7 @@ impl<'p> Vm<'p> {
             if sub_proto.is_heap() {
                 self.proto_of.insert(oidx, sub_proto);
             }
-            let pair = self.new_resolver_pair();
-            let res = self.heap.alloc(HeapObj::BoundResolver {
-                promise: oidx,
-                is_reject: false,
-                pair,
-            });
-            self.adopt_fresh_result_to_realm(res, self.fn_proto, builtin_realm);
-            let res = Value::heap(res);
-            let rej = self.heap.alloc(HeapObj::BoundResolver {
-                promise: oidx,
-                is_reject: true,
-                pair,
-            });
-            self.adopt_fresh_result_to_realm(rej, self.fn_proto, builtin_realm);
-            let rej = Value::heap(rej);
-            if self.call_value(a0, Value::UNDEFINED, &[res, rej]).is_err() {
-                let reason = self.pending_throw.take().unwrap_or(Value::UNDEFINED);
-                // Step 10.a Call([[Reject]]): no-op once the pair fired.
-                if self.resolver_pair_fire(pair) {
-                    self.reject(oidx, reason);
-                }
-            }
+            self.run_promise_executor(oidx, a0, builtin_realm);
             return Ok(true);
         }
         // Temporal value types (immutable kind+fields, no back-references): the parent

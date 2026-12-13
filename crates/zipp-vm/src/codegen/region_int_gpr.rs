@@ -18,8 +18,8 @@
 //! frame slot so rsi itself is a home (rdi joins too when the VM is unmetered).
 //!
 //! Scope is bounded aggressively (see [`gpr_home_map`]): no cold blocks, no
-//! B94 splits / B97 write-through / DV fusion, at least one Bitwise/imul op
-//! (else the xmm form is already optimal), and the live set must fit the pool.
+//! unguarded write-through or DV fusion. The live set must fit the pool.
+//! Bitwise/imul chains and simple checked sums can both use this emitter.
 //! Anything outside falls back to the xmm emitter unchanged — except a pool
 //! OVERFLOW, which first earns one re-plan with forced home sharing (B119:
 //! the enclosing region of a loop nest carries the inner loop's counters and
@@ -1433,8 +1433,37 @@ fn gpr_home_map(
                 }
         )
     });
-    if !pays {
-        crate::codegen::region_int_gpr::gpr_decline_note("no Bitwise/imul to pay for the lane");
+    // A checked accumulator needs its integer value for the i53 guard
+    // each lap. Keep it in a GPR alongside the loop comparison operands.
+    let simple_sum = !pays
+        && !allow_spill
+        && proto.code[s..=e].iter().enumerate().any(|(i, op)| {
+            matches!(op, Instr::Add { .. } | Instr::Sub { .. })
+                && !plan.elide_guard.contains(&(s + i))
+        })
+        && proto.code[s..=e].iter().all(|op| {
+            matches!(
+                op,
+                Instr::Add { .. }
+                    | Instr::Sub { .. }
+                    | Instr::AddInt { .. }
+                    | Instr::Move { .. }
+                    | Instr::LoadConst { .. }
+                    | Instr::LoadInt { .. }
+                    | Instr::LoadGlobal { .. }
+                    | Instr::StoreGlobal { .. }
+                    | Instr::StoreGlobalStrict { .. }
+                    | Instr::Jump { .. }
+                    | Instr::JumpIfNotLt { .. }
+                    | Instr::JumpIfNotLe { .. }
+                    | Instr::JumpIfFalse { .. }
+                    | Instr::JumpIfTrue { .. }
+                    | Instr::Lt { .. }
+                    | Instr::Le { .. }
+            )
+        });
+    if !pays && !simple_sum {
+        crate::codegen::region_int_gpr::gpr_decline_note("no integer chain to pay for the lane");
         return Err(false);
     }
     // Hoisted constants: reg → i32 value (from the hoist ips' own opcodes).
@@ -1506,7 +1535,7 @@ fn gpr_home_map(
                 imm != 0 && !hoist_c.contains_key(&a) && !plan.elide_guard.contains(&ip)
             }
             Instr::Mul { .. } => {
-                !plan.mul_shift.contains_key(&ip) && !plan.elide_guard.contains(&ip)
+                !plan.elide_guard.contains(&ip)
             }
             _ => false,
         }
@@ -1528,7 +1557,7 @@ fn gpr_home_map(
                     imm != 0 && !hoist_c.contains_key(&a) && !plan.elide_guard.contains(&ip)
                 }
                 Instr::Mul { .. } => {
-                    !plan.mul_shift.contains_key(&ip) && !plan.elide_guard.contains(&ip)
+                    !plan.elide_guard.contains(&ip)
                 }
                 _ => false,
             };
@@ -2425,36 +2454,35 @@ fn emit_i53_guard_gpr(
     ops: &mut crate::codegen::X64Asm,
     h: Loc,
     resume_ip: i32,
-    ip_slot: i32,
     inline: bool,
-    flush_exit: dynasmrt::DynamicLabel,
+    exits: &mut FxHashMap<u32, dynasmrt::DynamicLabel>,
 ) {
-    let done = ops.new_dynamic_label();
+    // On overflow the result is already in its home. Share the ordinary
+    // exit that stores the next IP and flushes all live registers.
+    let exit = *exits.entry(resume_ip as u32).or_insert_with(|| ops.new_dynamic_label());
     match h {
+        Loc::R(h) if !inline => {
+            dynasm!(ops
+                ; lea rax, [r13 + Rq(h)]
+                ; cmp rax, r14
+                ; ja => exit
+            );
+            return;
+        }
         Loc::R(h) => dynasm!(ops ; mov rax, Rq(h)),
-        // W10.3 spilled dst: the def's raw slot store already ran.
         Loc::S(d) => dynasm!(ops ; mov rax, [rsp + d]),
     }
     if inline {
         dynasm!(ops
             ; mov rcx, QWORD TWO_POW_53
-            ; add rax, rcx           // + 2^53 (no i64 overflow: |x| ≤ 2^54 here)
+            ; add rax, rcx
             ; mov rcx, QWORD TWO_POW_54
             ; cmp rax, rcx
-            ; jbe => done
         );
     } else {
-        dynasm!(ops
-            ; add rax, r13           // + 2^53 (no i64 overflow: |x| ≤ 2^54 here)
-            ; cmp rax, r14           // 2^54
-            ; jbe => done
-        );
+        dynasm!(ops ; add rax, r13 ; cmp rax, r14);
     }
-    emit_store_ip(ops, ip_slot, resume_ip); // resume AFTER this op (result flushed)
-    dynasm!(ops
-        ; jmp => flush_exit
-        ; => done
-    );
+    dynasm!(ops ; ja => exit);
 }
 
 /// Load operand `s` into 64-bit scratch `Rq(scratch)` (imm sign-extends, the
@@ -3200,14 +3228,7 @@ pub(crate) fn compile_region_int_gpr(
                     }
                     wt_pre = emit_int_wt_gpr(&mut ops, plan, &map, &shadow, &lazy, ip, dst, false);
                     if !plan.elide_guard.contains(&ip) {
-                        emit_i53_guard_gpr(
-                            &mut ops,
-                            dl,
-                            rip_after,
-                            ip_slot,
-                            inline_guards,
-                            flush_exit,
-                        );
+                        emit_i53_guard_gpr(&mut ops, dl, rip_after, inline_guards, &mut exit_stubs);
                     }
                 } else {
                     let d = dst_reg(dl); // resident (nothing spilled on this op)
@@ -3278,26 +3299,18 @@ pub(crate) fn compile_region_int_gpr(
                     }
                     wt_pre = emit_int_wt_gpr(&mut ops, plan, &map, &shadow, &lazy, ip, dst, false);
                     if !plan.elide_guard.contains(&ip) {
-                        emit_i53_guard_gpr(
-                            &mut ops,
-                            dl,
-                            rip_after,
-                            ip_slot,
-                            inline_guards,
-                            flush_exit,
-                        );
+                        emit_i53_guard_gpr(&mut ops, dl, rip_after, inline_guards, &mut exit_stubs);
                     }
                 }
             }
             Instr::Mul { dst, a, b } => {
                 let dl = g(dst);
                 if let Some(&(val_reg, shift)) = plan.mul_shift.get(&ip) {
-                    // Guard-elided multiply by a constant power of two.
+                    // Positive power-of-two product fits i64.
                     if let Some(&v) = hoist_c.get(&val_reg) {
                         // BOTH operands are hoisted constants (the swizzle
                         // bound `4096 * 4`): the shifted product is itself a
-                        // compile-time constant, exact in i64 (the elided
-                        // guard proved it fits i53). `g(val_reg)` must not
+                        // compile-time constant, exact in i64. `g(val_reg)` must not
                         // run here — a hoisted-only home is deliberately
                         // unmapped, and the lookup panicked the first time a
                         // const×const Mul region engaged this tier.
@@ -3328,6 +3341,10 @@ pub(crate) fn compile_region_int_gpr(
                                 }
                             }
                         }
+                    }
+                    if !plan.elide_guard.contains(&ip) {
+                        wt_pre = emit_int_wt_gpr(&mut ops, plan, &map, &shadow, &lazy, ip, dst, false);
+                        emit_i53_guard_gpr(&mut ops, dl, rip_after, inline_guards, &mut exit_stubs);
                     }
                 } else if plan.elide_guard.contains(&ip) {
                     // A zero product with a negative operand (-0) bails at THIS
@@ -3396,7 +3413,7 @@ pub(crate) fn compile_region_int_gpr(
                         ; => done
                     );
                     wt_pre = emit_int_wt_gpr(&mut ops, plan, &map, &shadow, &lazy, ip, dst, false);
-                    emit_i53_guard_gpr(&mut ops, dl, rip_after, ip_slot, inline_guards, flush_exit);
+                    emit_i53_guard_gpr(&mut ops, dl, rip_after, inline_guards, &mut exit_stubs);
                 }
             }
             Instr::Mod { dst, a, b } => {
@@ -3457,14 +3474,7 @@ pub(crate) fn compile_region_int_gpr(
                                 &mut ops, plan, &map, &shadow, &lazy, ip, dst, false,
                             );
                             if !plan.elide_guard.contains(&ip) {
-                                emit_i53_guard_gpr(
-                                    &mut ops,
-                                    dl,
-                                    rip_after,
-                                    ip_slot,
-                                    inline_guards,
-                                    flush_exit,
-                                );
+                                emit_i53_guard_gpr(&mut ops, dl, rip_after, inline_guards, &mut exit_stubs);
                             }
                         }
                     }
@@ -3493,14 +3503,7 @@ pub(crate) fn compile_region_int_gpr(
                                 &mut ops, plan, &map, &shadow, &lazy, ip, dst, false,
                             );
                             if !plan.elide_guard.contains(&ip) {
-                                emit_i53_guard_gpr(
-                                    &mut ops,
-                                    dl,
-                                    rip_after,
-                                    ip_slot,
-                                    inline_guards,
-                                    flush_exit,
-                                );
+                                emit_i53_guard_gpr(&mut ops, dl, rip_after, inline_guards, &mut exit_stubs);
                             }
                         }
                     }
@@ -3528,7 +3531,7 @@ pub(crate) fn compile_region_int_gpr(
                 }
                 wt_pre = emit_int_wt_gpr(&mut ops, plan, &map, &shadow, &lazy, ip, dst, false);
                 if !plan.elide_guard.contains(&ip) {
-                    emit_i53_guard_gpr(&mut ops, dl, rip_after, ip_slot, inline_guards, flush_exit);
+                    emit_i53_guard_gpr(&mut ops, dl, rip_after, inline_guards, &mut exit_stubs);
                 }
             }
             Instr::Lt { dst, a, b }

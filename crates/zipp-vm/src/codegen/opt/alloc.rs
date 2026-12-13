@@ -170,6 +170,21 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
     }
     // ── intervals ── the hull of the value's def, its reads and the blocks
     // it is live into or out of.
+    // Positions are two apart. For emitters which finish all reads and
+    // bailouts before their destination write, end the input half a step
+    // earlier. This lets the result take a dying operand's register or slot.
+    // Keep calls, phis and operations with late exits on their original
+    // lifetimes. CharCodeStr, for example, can need its input after a write.
+    let reads_first = |op: &Op| matches!(op,
+        Op::TaggedToI32(_) | Op::TaggedToI32Exact(_) | Op::Box(_)
+        | Op::AddI(..) | Op::AddIK(..) | Op::SubI(..) | Op::ImulI(..)
+        | Op::Bit(..) | Op::BitNotI(_) | Op::UshrI(..)
+        | Op::CmpI(..) | Op::I32Truthy(_) | Op::CmpB(..) | Op::NotB(_)
+        | Op::InRangeI(..) | Op::InBitmaskI(..) | Op::StrictEqBits(..)
+        | Op::ShapeVals { .. } | Op::TryShapeVals { .. }
+        | Op::HotVals(_) | Op::LoadSlot { .. } | Op::TryD3Target(_)
+        | Op::AddF(..) | Op::SubF(..) | Op::MulF(..) | Op::DivF(..) | Op::NegF(_)
+    );
     let mut start = pos.clone();
     let mut end = pos.clone();
     #[inline(always)]
@@ -201,7 +216,8 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
             let i = &f.insts[v as usize];
             if !matches!(i.op, Op::Phi(_)) {
                 let pv = pos[v as usize];
-                i.op.for_each_operand(|u| extend(u as usize, pv, &mut start, &mut end));
+                let read = if reads_first(&i.op) { pv - 1 } else { pv };
+                i.op.for_each_operand(|u| extend(u as usize, read, &mut start, &mut end));
                 if !d3_mode {
                     if let Some(s) = i.fs {
                         // A state written after a native call is read after it.
@@ -212,7 +228,7 @@ pub(crate) fn allocate(f: &Func, d3_can_ret: Option<&[bool]>) -> Alloc {
                         );
                         #[cfg(feature = "safe-sandbox")]
                         let split_after = false;
-                        let at = if i.op.state_after_call() || split_after { pv + 1 } else { pv };
+                        let at = if i.op.state_after_call() || split_after { pv + 1 } else { read };
                         f.states[s as usize].for_each_val(|u| extend(u as usize, at, &mut start, &mut end));
                     }
                 }

@@ -175,11 +175,8 @@ impl<'a> FnCompiler<'a> {
                 };
                 #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
                 let (body, dirs): (&[ast::Stmt], &[ast::Directive]) = (orig_body, fn_directives(f));
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&f.params));
-                names.extend(hoisted_var_names(body)); // function-scoped `var`s (capture)
-                let captured = capture::captured_locals(&names, Some(&f.params), body);
-                self.stash_child_with_shadows(&names, body);
+                let captured = capture::captured_locals(None, Some(&f.params), body);
+                self.stash_child_with_shadows(&params, &rest, None, &f.params, body);
                 let res = self.cx.compile_function_body(
                     name.as_deref(),
                     None, // a declaration's name lives in the enclosing scope, not self-bound
@@ -2257,21 +2254,44 @@ impl<'a> FnCompiler<'a> {
     /// this function's active `with` scopes first, then the ones it inherited
     /// itself. `bound` is the child's own binding set (params + self-name +
     /// hoisted vars); no-op outside any `with` (the common path).
-    pub(crate) fn stash_child_with_shadows(&mut self, bound: &[String], body: &[ast::Stmt]) {
+    fn stash_child_with_shadows(
+        &mut self,
+        params: &[String],
+        rest: &Option<String>,
+        self_name: Option<&str>,
+        params_ast: &ast::Params,
+        body: &[ast::Stmt],
+    ) {
         if self.with_stack.is_empty() && self.inherited_with_shadows.is_empty() {
             return;
         }
-        self.stash_child_free_names(capture::free_vars(bound, body));
+        let mut bound = with_rest(params, rest);
+        bound.extend(param_pattern_leaves(params_ast));
+        if let Some(name) = self_name {
+            bound.push(name.to_string());
+        }
+        bound.extend(hoisted_var_names(body));
+        self.stash_child_free_names(capture::free_vars(&bound, body));
     }
 
     /// Arrow-body counterpart of `stash_child_with_shadows`. The capture walk
     /// accepts both block and bare-expression bodies directly, so an expression
     /// arrow never needs a cloned synthetic `ExpressionStatement`.
-    fn stash_arrow_child_with_shadows(&mut self, bound: &[String], body: &ast::ArrowBody) {
+    fn stash_arrow_child_with_shadows(
+        &mut self,
+        params: &[String],
+        rest: &Option<String>,
+        arrow: &ast::Arrow,
+    ) {
         if self.with_stack.is_empty() && self.inherited_with_shadows.is_empty() {
             return;
         }
-        self.stash_child_free_names(capture::free_vars_arrow(bound, body));
+        let mut bound = with_rest(params, rest);
+        bound.extend(param_pattern_leaves(&arrow.params));
+        if let ast::ArrowBody::Block(b) = &arrow.body {
+            bound.extend(hoisted_var_names(&b.stmts));
+        }
+        self.stash_child_free_names(capture::free_vars_arrow(&bound, &arrow.body));
     }
 
     fn stash_child_free_names(&mut self, free_names: HashSet<String>) {
@@ -2377,14 +2397,9 @@ impl<'a> FnCompiler<'a> {
                 };
                 #[cfg(any(feature = "meter-only", feature = "safe-sandbox"))]
                 let (body, dirs): (&[ast::Stmt], &[ast::Directive]) = (orig_body, fn_directives(f));
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&f.params));
-                if let Some(sn) = &self_name {
-                    names.push(sn.clone());
-                }
-                names.extend(hoisted_var_names(body)); // function-scoped `var`s (capture)
-                let captured = capture::captured_locals(&names, Some(&f.params), body);
-                self.stash_child_with_shadows(&names, body);
+                let sn = self_name.as_deref();
+                let captured = capture::captured_locals(sn, Some(&f.params), body);
+                self.stash_child_with_shadows(&params, &rest, sn, &f.params, body);
                 let res = self.cx.compile_function_body(
                     name.as_deref(),
                     self_name.as_deref(),
@@ -2497,15 +2512,8 @@ impl<'a> FnCompiler<'a> {
                 let a_ref = a;
                 let params = param_slot_names(&a_ref.params)?;
                 let rest = rest_name(&a_ref.params)?;
-                let mut names = with_rest(&params, &rest);
-                names.extend(param_pattern_leaves(&a_ref.params));
-                // A bare expression cannot contain this arrow's own `var` declaration;
-                // block bodies retain the ordinary hoisting analysis.
-                if let ast::ArrowBody::Block(b) = &a_ref.body {
-                    names.extend(hoisted_var_names(&b.stmts));
-                }
-                let captured = capture::captured_locals_arrow(&names, &a_ref.params, &a_ref.body);
-                self.stash_arrow_child_with_shadows(&names, &a_ref.body);
+                let captured = capture::captured_locals_arrow(&a_ref.params, &a_ref.body);
+                self.stash_arrow_child_with_shadows(&params, &rest, a_ref);
                 let res = self.cx.compile_arrow_body(
                     &params,
                     rest.as_deref(),

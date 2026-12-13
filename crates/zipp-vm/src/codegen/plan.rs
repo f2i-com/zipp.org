@@ -80,9 +80,8 @@ pub(crate) struct RegionPlan {
     /// in-region def of these globals provably writes i32 (`|0`-truncated
     /// accumulators). Empty for every non-DV plan.
     pub(crate) strict_entry_globs: FxHashSet<u32>,
-    /// Guard-elided `Mul` ips whose one operand is a single-def constant power of
-    /// two: `(value operand reg, shift)` — emitted as `psllq` instead of an
-    /// imul gpr round-trip. INT path only (f64 keeps `mulsd`).
+    /// Positive power-of-two multiplies proven to fit i64, keyed by IP.
+    /// The i53 result check is still governed by `elide_guard`.
     pub(crate) mul_shift: FxHashMap<usize, (u16, u8)>,
     /// `AddInt` immediates hoisted into spare xmm const homes (filled once in the
     /// prologue; the int path stores the i64, the double path the f64 bits).

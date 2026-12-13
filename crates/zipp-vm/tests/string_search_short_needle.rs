@@ -1,6 +1,6 @@
 //! A positional `indexOf` / `includes` / `lastIndexOf` searches a needle of
-//! up to eight bytes by its first byte and a compare instead of memmem's
-//! per-call searcher. Every needle length on both sides of that bound,
+//! up to eight bytes by probing its first byte before falling back to
+//! memmem. Every needle length on both sides of that bound,
 //! overlapping and self-similar needles, matches at the ends, positions
 //! before, inside and past the string, and non-ASCII haystacks and needles
 //! must give Node's answers.
@@ -62,4 +62,81 @@ fn string_search_short_needle_matches_node() {
     assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
     let lines: Vec<String> = out.output.join("\n").lines().map(str::to_owned).collect();
     assert_eq!(lines, node_output(SOURCE));
+}
+
+#[test]
+fn compiled_search_preserves_code_units_and_captured_methods() {
+    let source = r#"
+        function search(h, n, p) {
+            return +h.startsWith(n, p) + 2 * h.endsWith(n, p) + 4 * h.includes(n);
+        }
+        for (let i = 0; i < 12000; ++i) {
+            if (search("a-a", "-", 1) !== 5) throw "bad search";
+        }
+        for (const h of ["a-a", "", "abc\0", "🌐a", "x\ud800"]) {
+            for (const n of ["", "a", "-", "🌐", "\ud800", "\ud83c", "\0"]) {
+                console.log([-1, 0, 1, 2, 3, 2147483647, NaN, Infinity, 1.4, undefined]
+                    .map(p => search(h, n, p)).join(""));
+            }
+        }
+        try { search("a-a", /-/, 1); } catch (e) { console.log(e.name); }
+        const saved = String.prototype.startsWith;
+        const pos = {valueOf() { String.prototype.startsWith = () => false; return 1; }};
+        try { console.log(search("a-a", "-", pos), search("a-a", "-", 1)); }
+        finally { String.prototype.startsWith = saved; }
+    "#;
+    let out = zipp_vm::run(source).expect("source compiles");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.output, node_output(source));
+}
+
+#[test]
+fn short_search_preserves_overlapping_matches_after_failed_probes() {
+    let source = r#"
+        function check(s, n) {
+            console.log(s.indexOf(n), s.lastIndexOf(n), s.includes(n),
+                        s.indexOf(n, 1), s.lastIndexOf(n, s.length - 2));
+        }
+        // The fifth candidate overlaps the fourth in each direction.
+        check("aaaaaaab", "aaab");
+        check("aaabaaxxxy", "aaab");
+        check("aaa", "aaaaaaa");
+        check("aaaa", "ab");
+        check("aaaaa", "ab");
+        check("a".repeat(4096), "aaaaaaab");
+        check("a".repeat(4096) + "baaaaaaaa", "aaaaaaab");
+        check("\ud800🚀" + "é".repeat(32) + "zéééééé", "ééz");
+    "#;
+    let out = zipp_vm::run(source).expect("source compiles");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.output, node_output(source));
+}
+
+#[test]
+fn includes_literal_keeps_utf16_and_dynamic_method_semantics() {
+    let source = r#"
+        function has(s) { return s.includes("-"); }
+        function control(s) { return s.includes("\0") || s.includes("\x7f"); }
+        const samples = ["", "-", "\uD800-", "x\0", "z\x7f", "é", "😃-", "\uDC00"];
+        let hits = 0;
+        for (let i = 0; i < 12000; ++i) {
+            const s = samples[i & 7];
+            hits += has(s) + control(s);
+        }
+        console.log(hits, has(["-"]), has(new String("é-")), has({includes(x) { return x; }}));
+        const desc = Object.getOwnPropertyDescriptor(String.prototype, "includes");
+        let calls = 0;
+        try {
+            String.prototype.includes = () => "changed";
+            console.log(has("x"), desc.value.call("a-b", "-"));
+            Object.defineProperty(String.prototype, "includes", {
+                configurable: true, get() { calls++; throw 42; }
+            });
+            try { has("-"); } catch (e) { console.log(e, calls); }
+        } finally { Object.defineProperty(String.prototype, "includes", desc); }
+        console.log(has("x-y"));
+    "#;
+    let out = zipp_vm::run(source).expect("source compiles");
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.output, node_output(source));
 }

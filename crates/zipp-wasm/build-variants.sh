@@ -92,9 +92,8 @@ for v in "${variants[@]}"; do
   mv "$out/zipp_wasm_bg.stripped.wasm" "$out/zipp_wasm_bg.wasm"
   opt_flags=()
   [ "$v" = lite ] && opt_flags+=(--prefer-raw-size)
-  bash optimize-wasm.sh "$out/zipp_wasm_bg.wasm" "${opt_flags[@]}"
+  ZIPP_WASM_PRECOMPRESS=1 bash optimize-wasm.sh "$out/zipp_wasm_bg.wasm" "${opt_flags[@]}"
   node tests/node/check-wasm-memory.cjs "$out/zipp_wasm_bg.wasm"
-  compress "$out/zipp_wasm_bg.wasm"
   sizes+=("$v $(wc -c < "$out/zipp_wasm_bg.wasm") $(wc -c < "$out/zipp_wasm_bg.wasm.br")")
 done
 

@@ -754,6 +754,11 @@ pub(crate) fn region_op_admitted(
         // receiver/reference — same completion/deopt protocol via their
         // respective exact-call helpers.
         Instr::Call { .. } | Instr::CallWithThis { .. } | Instr::RegExpMethod { .. } => {}
+        // MEM shares Tier C's RegExp helpers. The test IC packs each
+        // constant index into 24 bits. The probe passes full u32 indices.
+        Instr::NewRegExp { .. } | Instr::RegExpLitProbe { .. } if const_strs.is_some() => {}
+        Instr::RegExpLitTest { pattern, flags, .. }
+            if const_strs.is_some() && pattern < 1 << 24 && flags < 1 << 24 => {}
         // `new F(…)`: the construct helper, with the call protocol.
         Instr::New { .. } => {}
         // `v instanceof c`: the operator's helper, with the call protocol (a
@@ -2183,6 +2188,7 @@ pub(crate) fn compile_region(
     end: u32,
     globals_base_helper: usize,
     heap: HeapHelpers,
+    shared: &mut Option<proto_mem::SharedStubs>,
     const_strs: &FxHashMap<u32, u64>,
     ta_plan: &TaPinPlan,
     leaf_plan: &FxHashMap<usize, LeafInlinePlan>,
@@ -2260,6 +2266,7 @@ pub(crate) fn compile_region(
         end,
         globals_base_helper,
         heap,
+        shared,
         const_strs,
         fallback_plan,
         leaf_plan,

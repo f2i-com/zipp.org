@@ -73,3 +73,40 @@ fn legacy_statics_follow_global_match_over_a_non_ascii_subject() {
         ]
     );
 }
+
+#[test]
+fn deferred_captures_shrink_across_replacements_and_short_subjects() {
+    let out = run_ok(
+        r#"
+        const wide = /(a)(b)(c)(d)(e)(f)(g)(h)(i)(jk)/;
+        function replace(s) {
+            return s.replace(/-([a-z])?(b)/g, (_, a, b) => b.toUpperCase());
+        }
+        function record() {
+            return [RegExp.lastMatch, RegExp.lastParen, RegExp.$1, RegExp.$2,
+                    RegExp.$9, RegExp.leftContext, RegExp.rightContext].join("|");
+        }
+        wide.test("abcdefghijk");
+        console.log(record());
+        for (let i = 0; i < 1800; ++i) replace("Q-abR-b!");
+        wide.test("abcdefghijk");
+        console.log(replace("Q-abR-b!"), record());
+        wide.test("abcdefghijk");
+        const long = replace("x".repeat(70) + "-b-ab!");
+        console.log(long.length, RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.$9.length);
+        wide.test("abcdefghijk");
+        /(Ω)/.test("Ω");
+        console.log(record());
+        wide.test("abcdefghijk");
+        /z/.test("z");
+        console.log(record());
+        "#,
+    );
+    assert_eq!(out, [
+        "abcdefghijk|jk|a|b|i||",
+        "QBRB! -b|b||b||Q-abR|!",
+        "73 -ab a b 0",
+        "Ω|Ω|Ω||||",
+        "z||||||",
+    ]);
+}

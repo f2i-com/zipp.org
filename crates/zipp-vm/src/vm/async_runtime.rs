@@ -164,154 +164,58 @@ env_off_switch! {
     fn primitive_await_direct_enabled() = "ZIPP_NO_PRIMITIVE_AWAIT_DIRECT"
 }
 
-/// Collapse the next already-settled await job into the current AsyncResume job
-/// when no older microtask is waiting. A bounded trampoline preserves FIFO job
-/// ordering while avoiding register-window parking and heap-state churn.
-#[inline]
-fn async_settled_trampoline_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_ASYNC_SETTLED_TRAMPOLINE").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
-}
-
-/// `ZIPP_NO_PROMISE_ALL_DIRECT=1` restores the heap-allocated
-/// `CombinatorResolver` callback for every intrinsic `Promise.all` element.
-/// Keeping a one-binary switch makes the allocation and wall-time result
-/// independently measurable without a fat-LTO layout comparison.
-#[inline]
-/// B218: run the intrinsic `Promise.all` resolve-element job EAGERLY at
-/// subscription when the microtask queue is EMPTY and the element is already
-/// fulfilled, instead of queueing one job per element.
-///
-/// WHY THIS IS ORDER-PRESERVING, which is the whole question (job ordering is
-/// observable): an EMPTY queue means the job being collapsed would have been
-/// the very next one to run anyway, and the job itself runs NO user code — it
-/// records a value into the result array and decrements `remaining`, both of
-/// them combinator-internal. So running it now rather than at the head of the
-/// drain is unobservable. The one event that IS observable — the result
-/// promise settling — is not run eagerly: it is re-queued as a single
-/// `CombinatorFinish` standing where the FIRST element job would have been,
-/// and since the spec's settle happens at the LAST element job (which queues
-/// the result's own reactions behind everything already queued), both
-/// arrangements put those reactions in the same place. `microtasks.is_empty()`
-/// is what carries the argument; the moment anything else is queued (a
-/// thenable's `then` getter, a pending element, an enclosing job) the lane
-/// switches itself off and the ordinary one-job-per-element FIFO runs.
-///
-/// `ZIPP_NO_EAGER_COMB=1` restores that FIFO (the pricing comparator).
-fn eager_combinator_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_EAGER_COMB").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
-}
-
-fn promise_all_direct_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_PROMISE_ALL_DIRECT").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
-}
-
-/// `ZIPP_NO_PROMISE_RESOLVE_DIRECT=1` restores the historical
-/// allocate-pending-then-settle sequence. The direct form is valid only for a
-/// fresh intrinsic promise wrapping a non-heap primitive: no thenable lookup,
-/// adoption, user code, reaction, or old-to-young edge can exist in that gap.
-#[inline]
-pub(super) fn promise_resolve_direct_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_PROMISE_RESOLVE_DIRECT").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
-}
-
-/// `ZIPP_NO_PROMISE_CAPABILITY_DIRECT=1` makes NewPromiseCapability(%Promise%)
-/// construct the promise through its executor again (see
-/// `intrinsic_promise_capability`). The two sides of a one-binary A/B.
-#[inline]
-fn promise_capability_direct_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_PROMISE_CAPABILITY_DIRECT").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
-}
-
-/// `ZIPP_NO_COMBINATOR_LEAN=1` restores the per-call work of the intrinsic
-/// combinators that this switch's paths skip when it cannot be observed:
-/// GetIterator's `@@iterator` Get on a plain array, GetPromiseResolve's Get of
-/// `%Promise%.resolve`, and the call of the result capability's own resolve
-/// function when the result settles. The two sides of a one-binary A/B.
-#[inline]
-fn combinator_lean_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_COMBINATOR_LEAN").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
+env_off_switch! {
+    /// Collapse the next already-settled await job into the current AsyncResume job
+    /// when no older microtask is waiting. A bounded trampoline preserves FIFO job
+    /// ordering while avoiding register-window parking and heap-state churn.
+    #[inline]
+    fn async_settled_trampoline_enabled() = "ZIPP_NO_ASYNC_SETTLED_TRAMPOLINE"
 }
 
 env_off_switch! {
-    /// `ZIPP_NO_JOB_WINDOW=1` runs every reaction job through `run_microtask`
+    /// An already fulfilled Promise.all element can be recorded immediately
+    /// when its job would be next and runs no user code. A CombinatorFinish
+    /// job keeps the result promise's settlement in FIFO order.
+    #[inline]
+    fn eager_combinator_enabled() = "ZIPP_NO_EAGER_COMB"
+}
+
+env_off_switch! {
+    /// Use the intrinsic Promise.all element job instead of allocating an
+    /// individual CombinatorResolver callback for each element.
+    #[inline]
+    fn promise_all_direct_enabled() = "ZIPP_NO_PROMISE_ALL_DIRECT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_PROMISE_RESOLVE_DIRECT=1` restores the historical
+    /// allocate-pending-then-settle sequence. The direct form is valid only for a
+    /// fresh intrinsic promise wrapping a non-heap primitive: no thenable lookup,
+    /// adoption, user code, reaction, or old-to-young edge can exist in that gap.
+    #[inline]
+    fn promise_resolve_direct_enabled() = "ZIPP_NO_PROMISE_RESOLVE_DIRECT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_PROMISE_CAPABILITY_DIRECT=1` makes NewPromiseCapability(%Promise%)
+    /// construct the promise through its executor again (see
+    /// `intrinsic_promise_capability`). The two sides of a one-binary A/B.
+    #[inline]
+    fn promise_capability_direct_enabled() = "ZIPP_NO_PROMISE_CAPABILITY_DIRECT"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_COMBINATOR_LEAN=1` restores the per-call work of the intrinsic
+    /// combinators that this switch's paths skip when it cannot be observed:
+    /// GetIterator's `@@iterator` Get on a plain array, GetPromiseResolve's Get of
+    /// `%Promise%.resolve`, and the call of the result capability's own resolve
+    /// function when the result settles. The two sides of a one-binary A/B.
+    #[inline]
+    fn combinator_lean_enabled() = "ZIPP_NO_COMBINATOR_LEAN"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_JOB_WINDOW=1` runs every reaction job through `run_current_microtask`
     /// again (see `Vm::run_job_windowed`). The two sides of a one-binary A/B.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
@@ -344,7 +248,7 @@ enum Notified {
 }
 
 /// The pristine-%Promise.prototype% proof, resolved to SLOT INDICES. The full
-/// proof (`promise_proto_pristine_uncached`) re-found `then`/`constructor`/
+/// proof (`promise_pristine_resolve_slots`) re-found `then`/`constructor`/
 /// `@@species` with 2-4 linear `pos()` scans plus 3-4 `heap.get`s on EVERY
 /// `.then` / `await` / `Promise.all` element; the slots cannot move without a
 /// version bump, so once resolved the warm re-proof is version compares plus
@@ -368,15 +272,12 @@ pub(crate) struct PromisePristineSlots {
     /// Slots of `then` / `constructor` in %Promise.prototype%'s `ObjMap`.
     then_slot: u32,
     ctor_slot: u32,
-    /// `@@species` on %Promise%: `(slot, getter heap index, getter slot
-    /// version)` — the getter was proven `Native(SPECIES_GET)` at fill time,
-    /// and its slot version pins that identity (only `Heap::replace`/GC reuse
-    /// can change a `Native`, and both bump). `None` when the key was absent
-    /// at fill time (also pristine; adding it would bump the ctor version).
-    species: Option<(u32, u32, u32)>,
+    /// An own @@species accessor is required. Its getter was proven
+    /// intrinsic at fill time and the getter version pins that identity.
+    species_slot: u32,
+    getter_version: u32,
     /// The exact value BITS the proof read at `then_slot` / `ctor_slot` /
-    /// the `@@species` slot (`UNDEFINED` when `species` is `None`). The lean
-    /// warm re-check (`promise_pristine_bit_identical`) compares a slot's
+    /// the @@species slot. The warm re-check compares a slot's
     /// live `Value` against these in one `u64` compare instead of unpacking
     /// `is_heap()`/`heap_index()`; stored rather than rebuilt from the index
     /// so the compare is "unchanged since the proof" regardless of how a heap
@@ -386,52 +287,21 @@ pub(crate) struct PromisePristineSlots {
     species_val: Value,
 }
 
-/// `ZIPP_NO_PROMISE_SLOT_CACHE=1` makes `promise_proto_pristine` run the
-/// original full scan on every call, bypassing the slot cache entirely — the
-/// rollback switch and the two sides of a one-binary A/B (`tools/bench.py
-/// --ab-env`, no fat-LTO layout confound). Same idiom as
-/// `ZIPP_NO_PROMISE_PRISTINE` / `ZIPP_NO_ENUM_HOIST`.
-#[inline]
-fn promise_slot_cache_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_PROMISE_SLOT_CACHE").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
+env_off_switch! {
+    /// `ZIPP_NO_PROMISE_SLOT_CACHE=1` makes `promise_proto_pristine` run the
+    /// original full scan on every call, bypassing the slot cache entirely — the
+    /// rollback switch and the two sides of a one-binary A/B (`tools/bench.py
+    /// --ab-env`, no fat-LTO layout confound). Same idiom as
+    /// `ZIPP_NO_PROMISE_PRISTINE` / `ZIPP_NO_ENUM_HOIST`.
+    #[inline]
+    fn promise_slot_cache_enabled() = "ZIPP_NO_PROMISE_SLOT_CACHE"
 }
 
-/// `ZIPP_NO_PRISTINE_LEAN=1` makes the warm pristine re-check run the
-/// original `promise_pristine_from_slots` on every call — the key-string
-/// compares, the `PropAttrs::at` calls and the `is_heap()`/`heap_index()`
-/// unpacking — instead of the bit-identity prefix
-/// (`promise_pristine_bit_identical`). Read once; the two sides of a
-/// one-binary A/B (`tools/bench.py --ab-env`). Same idiom as
-/// `ZIPP_NO_PROMISE_SLOT_CACHE`.
-#[inline]
-fn pristine_lean_enabled() -> bool {
-    if crate::WASM_STATIC_SWITCHES {
-        return true;
-    }
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
-    match ON.load(Ordering::Relaxed) {
-        0 => false,
-        1 => true,
-        _ => {
-            let v = crate::env_var_os("ZIPP_NO_PRISTINE_LEAN").is_none() as u8;
-            ON.store(v, Ordering::Relaxed);
-            v == 1
-        }
-    }
+env_off_switch! {
+    /// ZIPP_NO_PRISTINE_LEAN=1 restores the original name, attribute and
+    /// heap identity checks instead of comparing the cached value bits.
+    #[inline]
+    fn pristine_lean_enabled() = "ZIPP_NO_PRISTINE_LEAN"
 }
 
 /// The `done_dst` of a generator step `Vm::gen_enter_inline` runs for a
@@ -474,6 +344,27 @@ pub(crate) fn gen_fast_pipeline_enabled() -> bool {
         1 => true,
         _ => {
             let v = crate::env_var_os("ZIPP_NO_GEN_FAST_PIPELINE").is_none() as u8;
+            ON.store(v, Ordering::Relaxed);
+            v == 1
+        }
+    }
+}
+
+/// `ZIPP_NO_GEN_DISPATCH_INLINE=1`: disable Step 53A inline `Instr::Yield` in
+/// `dispatch_body`, single-match `IterNext` array/generator dispatch, hoisted
+/// `interp_fuse_ok`, and single-lookup `gen_enter_inline`.
+#[inline]
+pub(crate) fn gen_dispatch_inline_enabled() -> bool {
+    if crate::WASM_STATIC_SWITCHES {
+        return true;
+    }
+    use std::sync::atomic::Ordering;
+    static ON: crate::EnvSwitchCell = crate::EnvSwitchCell::new(2);
+    match ON.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let v = crate::env_var_os("ZIPP_NO_GEN_DISPATCH_INLINE").is_none() as u8;
             ON.store(v, Ordering::Relaxed);
             v == 1
         }
@@ -1298,6 +1189,99 @@ impl<'p> Vm<'p> {
         if self.py_rt.is_some() {
             return false;
         }
+        if gen_dispatch_inline_enabled() {
+            if self.frames.len() >= MAX_FRAMES
+                || (!self.gen_args_obj.is_empty() && self.gen_args_obj.contains_key(&idx))
+                || (!self.closure_eval_scope.is_empty() && self.closure_eval_scope.contains_key(&idx))
+            {
+                return false;
+            }
+            let new_base = self.regs.len();
+            // Fast single-lookup path: most resumed generators already have
+            // `gen_inline_ok[fid] == 1` and fit inside existing `self.regs` capacity.
+            let need_slow_check: (u32, usize) = if let HeapObj::Generator(g) = self.heap.get_mut(idx) {
+                let GenState::Suspended(resume_ip) = g.state else {
+                    return false;
+                };
+                let fid = g.func;
+                if resume_ip == usize::MAX {
+                    return false;
+                }
+                let reg_count = g.regs.len();
+                let fi = fid as usize;
+                let ok_byte = self.gen_inline_ok.get(fi).copied().unwrap_or(0);
+                if ok_byte == 2 {
+                    return false;
+                }
+                let needed = new_base + reg_count;
+                let cap_ok = needed <= self.regs.capacity() && {
+                    #[cfg(feature = "jit")]
+                    {
+                        self.reg_capacity == 0 || needed <= self.reg_capacity
+                    }
+                    #[cfg(not(feature = "jit"))]
+                    {
+                        true
+                    }
+                };
+                if ok_byte == 1 && cap_ok {
+                    let code: &[Instr] = &self.funcs[fi].code;
+                    let (dst, mode_dst) = match code.get(resume_ip) {
+                        Some(Instr::Yield { dst, .. }) => (*dst, u16::MAX),
+                        Some(Instr::YieldDelegate { mode_dst, val_dst, .. }) => (*val_dst, *mode_dst),
+                        Some(Instr::GenStart) => (u16::MAX, u16::MAX),
+                        _ => return false,
+                    };
+                    let crate::heap::GeneratorData {
+                        closure,
+                        callee,
+                        state,
+                        regs,
+                        handlers,
+                        ..
+                    } = &mut **g;
+                    let (closure, callee) = (*closure, *callee);
+                    *state = GenState::Running;
+                    self.regs.extend_from_slice(regs);
+                    let handlers = std::mem::take(handlers);
+                    self.bump_regs_hw(needed);
+                    if dst != u16::MAX {
+                        self.regs[new_base + dst as usize] = sent;
+                    }
+                    if mode_dst != u16::MAX {
+                        self.regs[new_base + mode_dst as usize] = Value::int(0);
+                    }
+                    let top = self.frames.len() - 1;
+                    self.frames[top].ip = caller_ip;
+                    self.frames.push(Frame {
+                        super_done: delegate,
+                        args_obj: u32::MAX,
+                        eval_scope: u32::MAX,
+                        arg_win: u32::MAX,
+                        argc: done_dst,
+                        is_eval: false,
+                        construct_this: true,
+                        gen: idx,
+                        func: fid,
+                        base: new_base,
+                        ip: resume_ip + 1,
+                        ret_dst: value_dst,
+                        closure,
+                        handlers,
+                        new_target: Value::UNDEFINED,
+                        callee,
+                    });
+                    return true;
+                }
+                (fid, reg_count)
+            } else {
+                return false;
+            };
+            let (fid, reg_count) = need_slow_check;
+            if !self.gen_inline_fn_ok(fid) || self.regs_would_overflow(new_base + reg_count) {
+                return false;
+            }
+        }
         let (fid, closure, resume_ip, reg_count, callee) = match self.heap.get(idx) {
             HeapObj::Generator(g) => match g.state {
                 GenState::Suspended(ip) => (g.func, g.closure, ip, g.regs.len(), g.callee),
@@ -1375,6 +1359,15 @@ impl<'p> Vm<'p> {
         self.gen_inline_deliver(value_dst, done_dst, delegate, v, false);
     }
 
+    /// Inlineable sibling of `gen_yield_inline` for `dispatch_body`'s native
+    /// `Instr::Yield` fast path (Step 53A).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn gen_yield_inline_fast(&mut self, v: Value, yield_ip: usize) {
+        let (value_dst, done_dst, delegate) = self.gen_park_inline(yield_ip);
+        self.gen_inline_deliver(value_dst, done_dst, delegate, v, false);
+    }
+
     /// The `yield*` suspension at `yield_ip` of a frame `gen_enter_inline`
     /// pushed: park it, and complete the consumer's step with `v`, not done.
     /// `raw`: `v` is the inner iterator's own result object, which a `yield*`
@@ -1417,6 +1410,7 @@ impl<'p> Vm<'p> {
     /// generator suspended at `yield_ip` as `gen_resume_step` parks it: its
     /// window and handlers. Returns the frame's step registers and whether
     /// its consumer is a `yield*`.
+    #[inline]
     fn gen_park_inline(&mut self, yield_ip: usize) -> (u16, u16, bool) {
         let f = self.frames.pop().unwrap();
         let idx = f.gen;
@@ -1579,9 +1573,14 @@ impl<'p> Vm<'p> {
     // ── promises / microtasks ──
 
     pub(crate) fn alloc_promise(&mut self) -> u32 {
+        self.alloc_promise_state(PromiseState::Pending, Value::UNDEFINED)
+    }
+
+    /// Both constructors publish a fresh promise before it has subscribers.
+    fn alloc_promise_state(&mut self, state: PromiseState, result: Value) -> u32 {
         let promise = self.heap.alloc(HeapObj::Promise {
-            state: PromiseState::Pending,
-            result: Value::UNDEFINED,
+            state,
+            result,
             reactions: Reactions::None,
             handled: false,
         });
@@ -1601,14 +1600,7 @@ impl<'p> Vm<'p> {
         if value.is_heap() || !promise_resolve_direct_enabled() {
             return None;
         }
-        let promise = self.heap.alloc(HeapObj::Promise {
-            state: PromiseState::Fulfilled,
-            result: value,
-            reactions: Reactions::None,
-            handled: false,
-        });
-        self.realm_born(promise, self.promise_proto);
-        Some(promise)
+        Some(self.alloc_promise_state(PromiseState::Fulfilled, value))
     }
 
     /// Settle a pending promise (no-op if already settled — the one-shot guard
@@ -1617,7 +1609,9 @@ impl<'p> Vm<'p> {
     pub(crate) fn settle(&mut self, p: u32, state: PromiseState, val: Value) {
         // Nursery barrier + B6 oracle: docs/archive/NURSERY_DESIGN.md §1 case 5 —
         // resolving an old promise with a young value.
-        self.store_barrier(crate::heap::gcoracle::PROMISE_SETTLE, p, val);
+        if val.is_heap() {
+            self.store_barrier(crate::heap::gcoracle::PROMISE_SETTLE, p, val);
+        }
         let (reactions, unhandled) = match self.heap.get_mut(p) {
             HeapObj::Promise {
                 state: s,
@@ -1630,7 +1624,11 @@ impl<'p> Vm<'p> {
                 }
                 *s = state;
                 *result = val;
-                if state == PromiseState::Pending {
+                // A fulfilled promise with no subscribers is complete. A
+                // rejection still needs the host's unhandled-rejection hooks.
+                if state == PromiseState::Pending
+                    || (state == PromiseState::Fulfilled && reactions.is_empty())
+                {
                     return;
                 }
                 // Both handlers of every subscription leave together. The two
@@ -1661,7 +1659,7 @@ impl<'p> Vm<'p> {
         } else {
             ReactionKind::Reject
         };
-        for r in reactions {
+        for r in reactions.as_slice() {
             if r.is_combinator_all {
                 debug_assert!(r.on_fulfilled.is_int() && r.on_fulfilled.as_int() >= 0);
                 debug_assert!(matches!(self.heap.get(r.dependent), HeapObj::Combinator(_)));
@@ -1742,61 +1740,6 @@ impl<'p> Vm<'p> {
         first
     }
 
-    /// True when adopting `value` (a native promise) into a resolution can skip
-    /// the observable Get("then") + PromiseResolveThenableJob + `then` call: the
-    /// instance is a PLAIN promise (its [[Prototype]] is exactly
-    /// %Promise.prototype%, no own `then`/`constructor`) and the prototype's
-    /// `then`/`constructor` are still the intrinsic data properties. Anything
-    /// else (a subclass instance, a patched `Promise.prototype.then`, a shadowed
-    /// `constructor`) takes the spec path — the thenable job's `then` call and
-    /// its SpeciesConstructor lookups are observable (finally/species tests).
-    fn promise_adoption_unobservable(&mut self, value: Value) -> bool {
-        if self.promise_proto == 0
-            || self.prototype_of(value) != Some(Value::heap(self.promise_proto))
-            || self.has_own_property(value, "then")
-            || self.has_own_property(value, "constructor")
-        {
-            return false;
-        }
-        // %Promise.prototype%: own `then` must still be the intrinsic native
-        // data prop, own `constructor` the intrinsic %Promise% data prop.
-        let (then_ok, ctor_ok) = match self.heap.get(self.promise_proto) {
-            HeapObj::Object(m) => {
-                let check = |key: &str, pred: &dyn Fn(Value) -> bool| {
-                    m.pos(key)
-                        .is_some_and(|i| !m.attr_at(i).accessor && pred(m.val_at(i)))
-                };
-                (
-                    check("then", &|v: Value| {
-                        v.is_heap() && v.heap_index() == self.promise_then_intrinsic
-                    }),
-                    check("constructor", &|v: Value| {
-                        v.is_heap() && v.heap_index() == self.promise_ctor_intrinsic
-                    }),
-                )
-            }
-            _ => (false, false),
-        };
-        if !(then_ok && ctor_ok) {
-            return false;
-        }
-        // %Promise%[@@species] must still be the intrinsic getter (the species
-        // lookup inside `then` would observably call a replacement).
-        match self.heap.get(self.promise_ctor_intrinsic) {
-            HeapObj::Object(m) => match m.pos("@@species") {
-                None => true,
-                Some(i) => {
-                    let v = m.val_at(i);
-                    m.attr_at(i).accessor
-                        && v.is_heap()
-                        && matches!(self.heap.get(v.heap_index()),
-                                    HeapObj::Native(id) if *id == native::SPECIES_GET)
-                }
-            },
-            _ => false,
-        }
-    }
-
     /// %Promise.prototype%'s `then`/`constructor` are still the pristine
     /// intrinsic data properties, and %Promise%[@@species] is still the
     /// intrinsic getter — the shared half of the plain-promise fast-lane
@@ -1814,18 +1757,9 @@ impl<'p> Vm<'p> {
             return false;
         }
         if !promise_slot_cache_enabled() {
-            return self.promise_proto_pristine_uncached();
+            return self.promise_pristine_resolve_slots().is_some();
         }
-        // Warm path. The lean prefix answers `Some(true)` when every guarded
-        // word is bit-identical to the fill-time proof and otherwise defers
-        // to the original slot re-check, which alone decides every other
-        // outcome (fast `false`, or `None` to re-prove).
-        let known = if pristine_lean_enabled() && self.promise_pristine_bit_identical() {
-            Some(true)
-        } else {
-            self.promise_pristine_from_slots()
-        };
-        if let Some(known) = known {
+        if let Some(known) = self.promise_pristine_from_slots() {
             return known;
         }
         // Cold cache, or a guarded version moved: run the full proof and
@@ -1835,43 +1769,6 @@ impl<'p> Vm<'p> {
         let slots = self.promise_pristine_resolve_slots();
         self.promise_pristine_slots = slots;
         slots.is_some()
-    }
-
-    /// The original linear proof, kept verbatim: the whole path under
-    /// `ZIPP_NO_PROMISE_SLOT_CACHE=1`, and the re-proof a cold or invalidated
-    /// slot cache falls back to (via `promise_pristine_resolve_slots`, which
-    /// mirrors it read-for-read).
-    fn promise_proto_pristine_uncached(&self) -> bool {
-        let proto_ok = match self.heap.get(self.promise_proto) {
-            HeapObj::Object(m) => {
-                let intrinsic = |key: &str, target: u32| {
-                    m.pos(key).is_some_and(|i| {
-                        !m.attr_at(i).accessor
-                            && m.val_at(i).is_heap()
-                            && m.val_at(i).heap_index() == target
-                    })
-                };
-                intrinsic("then", self.promise_then_intrinsic)
-                    && intrinsic("constructor", self.promise_ctor_intrinsic)
-            }
-            _ => false,
-        };
-        if !proto_ok {
-            return false;
-        }
-        match self.heap.get(self.promise_ctor_intrinsic) {
-            HeapObj::Object(m) => match m.pos("@@species") {
-                None => true,
-                Some(i) => {
-                    let v = m.val_at(i);
-                    m.attr_at(i).accessor
-                        && v.is_heap()
-                        && matches!(self.heap.get(v.heap_index()),
-                                    HeapObj::Native(id) if *id == native::SPECIES_GET)
-                }
-            },
-            _ => false,
-        }
     }
 
     /// Answer the pristine question from the resolved slots: `Some(answer)`
@@ -1887,7 +1784,7 @@ impl<'p> Vm<'p> {
     /// `Promise.prototype.then = f` is observed on the very next call.
     #[inline]
     fn promise_pristine_from_slots(&self) -> Option<bool> {
-        let c = self.promise_pristine_slots?;
+        let c = self.promise_pristine_slots.as_ref()?;
         if self.heap.version_of(self.promise_proto) != c.proto_version
             || self.heap.version_of(self.promise_ctor_intrinsic) != c.ctor_version
         {
@@ -1900,139 +1797,48 @@ impl<'p> Vm<'p> {
             _ => return None,
         };
         let (ts, cs) = (c.then_slot as usize, c.ctor_slot as usize);
-        // Belt-and-braces: the versions say the layout is unchanged; verify
-        // the slots still name their keys anyway, so an un-bumped structural
-        // change could only ever cost a re-proof, never a wrong answer.
-        if m.key_get(ts).map_or(true, |k| k != "then")
-            || m.key_get(cs).map_or(true, |k| k != "constructor")
-        {
-            return None;
-        }
-        if m.attr_at(ts).accessor
-            || !m.val_at(ts).is_heap()
-            || m.val_at(ts).heap_index() != self.promise_then_intrinsic
-            || m.attr_at(cs).accessor
-            || !m.val_at(cs).is_heap()
-            || m.val_at(cs).heap_index() != self.promise_ctor_intrinsic
-        {
-            // The slots provably still name `then`/`constructor`, so this IS
-            // the full proof's answer: an in-place overwrite (or an attr
-            // flip) made the prototype non-pristine. The cache stays — a
-            // later in-place RESTORE of the intrinsic re-answers true.
+        // Version equality pins slot indices. Ordinary writes may still
+        // change values without a bump. Check their bits on every read.
+        let lean = pristine_lean_enabled();
+        let ok = if lean {
+            m.val_get(ts)? == c.then_val
+                && m.val_get(cs)? == c.ctor_val
+                && !m.is_accessor_at(ts)
+                && !m.is_accessor_at(cs)
+        } else {
+            if m.key_get(ts)? != "then" || m.key_get(cs)? != "constructor" {
+                return None;
+            }
+            !m.attr_at(ts).accessor
+                && m.val_at(ts).is_heap()
+                && m.val_at(ts).heap_index() == self.promise_then_intrinsic
+                && !m.attr_at(cs).accessor
+                && m.val_at(cs).is_heap()
+                && m.val_at(cs).heap_index() == self.promise_ctor_intrinsic
+        };
+        if !ok {
+            // An in-place assignment can also restore the prior values.
             return Some(false);
         }
-        let mc = match self.heap.get(self.promise_ctor_intrinsic) {
-            HeapObj::Object(mc) => mc,
-            _ => return None,
+        let HeapObj::Object(mc) = self.heap.get(self.promise_ctor_intrinsic) else {
+            return None;
         };
-        match c.species {
-            // No `@@species` key at fill time; adding one (assignment can't —
-            // there is no setter to hit — so a define/key-add) bumps the ctor
-            // version, which already mismatched above if it happened.
-            None => Some(true),
-            Some((slot, getter, getter_version)) => {
-                let s = slot as usize;
-                if mc.key_get(s).map_or(true, |k| k != "@@species") {
-                    return None;
-                }
-                if mc.attr_at(s).accessor
-                    && mc.val_at(s).is_heap()
-                    && mc.val_at(s).heap_index() == getter
-                    && self.heap.version_of(getter) == getter_version
-                {
-                    // The same getter object, un-replaced since fill proved
-                    // it `Native(SPECIES_GET)` — no `heap.get` needed.
-                    Some(true)
-                } else {
-                    // A DIFFERENT value here could still be pristine (any
-                    // other `Native(SPECIES_GET)` identity answers the same
-                    // question), so a mismatch is never a fast `false` —
-                    // re-prove in full and re-resolve.
-                    None
-                }
-            }
+        let s = c.species_slot as usize;
+        let getter_ok = if lean {
+            mc.val_get(s)? == c.species_val && mc.is_accessor_at(s)
+        } else {
+            mc.key_get(s)? == "@@species" && mc.attr_at(s).accessor && mc.val_at(s) == c.species_val
+        };
+        if !getter_ok || self.heap.version_of(c.species_val.heap_index()) != c.getter_version
+        {
+            // A different getter could itself be intrinsic. Re-prove it.
+            return None;
         }
+        Some(true)
     }
 
-    /// The lean warm re-check: true only when EVERY word the fill-time proof
-    /// read is bit-identical now — %Promise.prototype%'s and %Promise%'s
-    /// versions, the value bits at the `then`/`constructor` slots, their
-    /// accessor bits, and for `@@species` the slot's value bits, accessor bit
-    /// and the getter's version. A `false` here decides nothing: the caller
-    /// runs [`Self::promise_pristine_from_slots`] unchanged, so the fast
-    /// `false` for an in-place patch, the `None` that re-proves, and the
-    /// provenance of every answer are exactly what they were. This is a pure
-    /// prefix on the `true` side.
-    ///
-    /// What the original re-check spent per call that this does not: three
-    /// key-string compares (`keys[i] != "then"`, …), three `PropAttrs::at`
-    /// calls (an `assert!` + `match` the compiler keeps out of line — 3.5% of
-    /// `async-promise-chain`'s await part on their own), and `is_heap()` +
-    /// `heap_index()` unpacking before each identity compare. Here a slot's
-    /// value is one `u64` compare against the bits the proof saw (`Value:
-    /// PartialEq` is by bits), and an accessor bit is one direct read
-    /// (`ObjMap::is_accessor_at`).
-    ///
-    /// Why the key compares can go: a matching version proves the slot
-    /// indices still name their keys — every key add/delete/redefine,
-    /// `Heap::replace` and GC slot reuse bumps the owner — and compiled code
-    /// already relies on exactly that for MEMORY safety (a baked
-    /// `vals_ptr[slot]` under a version guard). The original re-check kept
-    /// them as belt-and-braces; this one trusts what the JIT trusts, and no
-    /// more. What a version does NOT guard — an in-place `vals[i] = v` from
-    /// the interpreter's `set_prop`, the JIT's `SetProp` own-data hit,
-    /// `Reflect.set`, `Object.assign`, … — is caught by the value compare
-    /// itself: any such write changes the bits. An accessor flip
-    /// (`defineProperty` with `get`) bumps, and the bit is re-read anyway.
-    ///
-    /// GC safety: nothing raw is held. Every read is a bounds-checked index
-    /// (`heap.get`, `version_of`, `val_at`) taken fresh on this call; the
-    /// bounds checks against `vals_len()` are belt-and-braces for a slot the
-    /// version already proves in range.
-    #[inline]
-    fn promise_pristine_bit_identical(&self) -> bool {
-        let Some(c) = self.promise_pristine_slots else {
-            return false;
-        };
-        if self.heap.version_of(self.promise_proto) != c.proto_version
-            || self.heap.version_of(self.promise_ctor_intrinsic) != c.ctor_version
-        {
-            return false;
-        }
-        let m = match self.heap.get(self.promise_proto) {
-            HeapObj::Object(m) => m,
-            _ => return false,
-        };
-        let (ts, cs) = (c.then_slot as usize, c.ctor_slot as usize);
-        if m.val_get(ts) != Some(c.then_val)
-            || m.val_get(cs) != Some(c.ctor_val)
-            || m.is_accessor_at(ts)
-            || m.is_accessor_at(cs)
-        {
-            return false;
-        }
-        match c.species {
-            // No `@@species` key at fill time: adding one bumps the ctor
-            // version, which already matched above.
-            None => true,
-            Some((slot, getter, getter_version)) => {
-                let mc = match self.heap.get(self.promise_ctor_intrinsic) {
-                    HeapObj::Object(mc) => mc,
-                    _ => return false,
-                };
-                let s = slot as usize;
-                mc.val_get(s) == Some(c.species_val)
-                    && mc.is_accessor_at(s)
-                    && self.heap.version_of(getter) == getter_version
-            }
-        }
-    }
-
-    /// Run the FULL pristine proof — read-for-read the same checks as
-    /// `promise_proto_pristine_uncached` — and, when it holds, capture the
-    /// slot indices plus the version of every heap object the proof read:
-    /// %Promise.prototype%, %Promise%, and the @@species getter. `Some` is
-    /// "pristine, and how to re-check it warm"; `None` is "not pristine".
+    /// Capture the slot indices and versions only after proving all three
+    /// intrinsic properties. The uncached mode uses this same proof.
     fn promise_pristine_resolve_slots(&self) -> Option<PromisePristineSlots> {
         let m = match self.heap.get(self.promise_proto) {
             HeapObj::Object(m) => m,
@@ -2051,32 +1857,23 @@ impl<'p> Vm<'p> {
             HeapObj::Object(mc) => mc,
             _ => return None,
         };
-        let mut species_val = Value::UNDEFINED;
-        let species = match mc.pos("@@species") {
-            None => None,
-            Some(i) => {
-                let v = mc.val_at(i);
-                let pristine = mc.attr_at(i).accessor
-                    && v.is_heap()
-                    && matches!(self.heap.get(v.heap_index()),
-                                HeapObj::Native(id) if *id == native::SPECIES_GET);
-                if !pristine {
-                    return None;
-                }
-                species_val = v;
-                Some((
-                    i as u32,
-                    v.heap_index(),
-                    self.heap.version_of(v.heap_index()),
-                ))
-            }
-        };
+        // A missing own property may expose an inherited species getter.
+        let species = mc.pos("@@species")?;
+        let species_val = mc.val_at(species);
+        if !mc.is_accessor_at(species)
+            || !species_val.is_heap()
+            || !matches!(self.heap.get(species_val.heap_index()),
+                        HeapObj::Native(id) if *id == native::SPECIES_GET)
+        {
+            return None;
+        }
         Some(PromisePristineSlots {
             proto_version: self.heap.version_of(self.promise_proto),
             ctor_version: self.heap.version_of(self.promise_ctor_intrinsic),
             then_slot: then_slot as u32,
             ctor_slot: ctor_slot as u32,
-            species,
+            species_slot: species as u32,
+            getter_version: self.heap.version_of(species_val.heap_index()),
             then_val: m.val_at(then_slot),
             ctor_val: m.val_at(ctor_slot),
             species_val,
@@ -2128,21 +1925,8 @@ impl<'p> Vm<'p> {
                 self.reject(p, e);
                 return;
             }
-            if matches!(self.heap.get(value.heap_index()), HeapObj::Promise { .. })
-                && self.promise_adoption_unobservable(value)
-            {
-                // A PLAIN native promise reached through the INTRINSIC `then`
-                // adopts state directly (a valid optimisation of the resolve
-                // procedure — no observable Get/call differs). A subclass
-                // instance or patched `then`/`constructor` must be OBSERVED
-                // instead — the spec does Get(resolution,"then") and enqueues
-                // PromiseResolveThenableJob, whose `then` call runs
-                // SpeciesConstructor — so those fall through to the generic
-                // thenable adoption below.
-                let inner = value.heap_index();
-                self.then_internal(inner, Value::UNDEFINED, Value::UNDEFINED, Some(p));
-                return;
-            }
+            // Native promises also use the thenable job. Even an intrinsic
+            // then must run at its FIFO turn, including the species lookup.
             // Thenable adoption (the Promise resolve function, steps 8-12): an
             // object with a callable `then` is adopted — defer
             // `then.call(value, resolveFn, rejectFn)` to a microtask (spec ordering).
@@ -2310,58 +2094,51 @@ impl<'p> Vm<'p> {
         into: Option<u32>,
     ) -> u32 {
         let dep = into.unwrap_or_else(|| self.alloc_promise());
-        // Nursery barrier + B6 oracle: docs/archive/NURSERY_DESIGN.md §1 case 5 — `.then`
-        // on an old promise with young callbacks / dependent.
-        self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, on_f);
-        self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, on_r);
-        self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, Value::heap(dep));
         let (state, result) = match self.heap.get(p) {
             HeapObj::Promise { state, result, .. } => (*state, *result),
             _ => return dep,
         };
-        match state {
-            PromiseState::Pending => {
-                if let HeapObj::Promise {
-                    reactions, handled, ..
-                } = self.heap.get_mut(p)
-                {
-                    asyncstats::subscribe(reactions.is_empty());
-                    reactions.push(ReactionPair {
-                        on_fulfilled: on_f,
-                        on_rejected: on_r,
-                        dependent: dep,
-                        finally: false,
-                        is_async: false,
-                        is_combinator_all: false,
-                    });
-                    // PerformPromiseThen marks the promise handled with or
-                    // without an onRejected: a rejection then flows to the
-                    // dependent, and that is the promise that goes unhandled
-                    // (internal adoption passes no handlers at all).
-                    *handled = true;
-                }
-            }
-            PromiseState::Fulfilled => {
-                self.microtasks.push_back(Microtask::Reaction {
-                    callback: on_f,
-                    arg: result,
+        if state == PromiseState::Pending {
+            // Only a pending promise stores the handlers and dependent.
+            // For a settled promise the new edge belongs to the job queue.
+            self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, on_f);
+            self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, on_r);
+            self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, Value::heap(dep));
+            if let HeapObj::Promise {
+                reactions, handled, ..
+            } = self.heap.get_mut(p)
+            {
+                asyncstats::subscribe(reactions.is_empty());
+                reactions.push(ReactionPair {
+                    on_fulfilled: on_f,
+                    on_rejected: on_r,
                     dependent: dep,
-                    kind: ReactionKind::Fulfill,
                     finally: false,
+                    is_async: false,
+                    is_combinator_all: false,
                 });
+                // PerformPromiseThen marks the promise handled with or
+                // without an onRejected: a rejection then flows to the
+                // dependent, and that is the promise that goes unhandled
+                // (internal adoption passes no handlers at all).
+                *handled = true;
             }
-            PromiseState::Rejected => {
+        } else {
+            let (callback, kind) = if state == PromiseState::Fulfilled {
+                (on_f, ReactionKind::Fulfill)
+            } else {
                 if let HeapObj::Promise { handled, .. } = self.heap.get_mut(p) {
                     *handled = true;
                 }
-                self.microtasks.push_back(Microtask::Reaction {
-                    callback: on_r,
-                    arg: result,
-                    dependent: dep,
-                    kind: ReactionKind::Reject,
-                    finally: false,
-                });
-            }
+                (on_r, ReactionKind::Reject)
+            };
+            self.microtasks.push_back(Microtask::Reaction {
+                callback,
+                arg: result,
+                dependent: dep,
+                kind,
+                finally: false,
+            });
         }
         dep
     }
@@ -2369,30 +2146,39 @@ impl<'p> Vm<'p> {
     /// A warm proof for skipping unobservable method/species lookups. Be
     /// conservative once another realm exists, and require an own species
     /// getter: an absent own property could expose an inherited accessor.
-    #[cfg_attr(feature = "wasm-lite", inline)]
-    #[cfg_attr(not(feature = "wasm-lite"), inline(always))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(crate) fn promise_inline_plain(&mut self, idx: u32) -> bool {
         super::builtins::promise_pristine_enabled()
             && self.promise_pristine_slots.is_some()
             && self.realm_global_objs.is_empty()
             && self.active_realm.is_none()
             && self.promise_plain_unobservable(idx)
-            && self.promise_pristine_slots.is_some_and(|c| c.species.is_some())
     }
 
     /// Register handlers after `promise_plain_unobservable` has proved the
     /// default species. Keep proof and registration adjacent: no guest code
     /// may execute between them. Callable checks do not invoke proxy traps.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(crate) fn perform_plain_promise_then(
         &mut self,
         idx: u32,
         on_f: Value,
         on_r: Value,
     ) -> Value {
-        let on_f = if self.is_callable(on_f) { on_f } else { Value::UNDEFINED };
-        let on_r = if self.is_callable(on_r) { on_r } else { Value::UNDEFINED };
+        let on_f = self.promise_handler(on_f);
+        let on_r = self.promise_handler(on_r);
         Value::heap(self.then_internal(idx, on_f, on_r, None))
+    }
+
+    /// Non-callable handlers forward the completion. An omitted handler
+    /// is the common case and needs no heap or callable lookup.
+    #[inline]
+    fn promise_handler(&self, v: Value) -> Value {
+        if v.is_heap() && self.is_callable(v) {
+            v
+        } else {
+            Value::UNDEFINED
+        }
     }
 
     /// `Promise.prototype.{then,catch}` PerformPromiseThen with SpeciesConstructor.
@@ -2420,23 +2206,11 @@ impl<'p> Vm<'p> {
             return Ok(self.perform_plain_promise_then(idx, on_f, on_r));
         }
         let c = self.promise_species_constructor(Value::heap(idx))?;
-        // PerformPromiseThen steps 3-4: a NON-CALLABLE handler is Identity /
-        // Thrower — `then_internal`'s undefined callback is exactly that
-        // pass-through (so `p.then(3, 5)` forwards instead of throwing).
-        let on_f = if self.is_callable(on_f) {
-            on_f
-        } else {
-            Value::UNDEFINED
-        };
-        let on_r = if self.is_callable(on_r) {
-            on_r
-        } else {
-            Value::UNDEFINED
-        };
         if c == self.promise_ctor_value() {
-            let dep = self.then_internal(idx, on_f, on_r, None);
-            return Ok(Value::heap(dep));
+            return Ok(self.perform_plain_promise_then(idx, on_f, on_r));
         }
+        let on_f = self.promise_handler(on_f);
+        let on_r = self.promise_handler(on_r);
         let (cap_promise, cap_resolve, cap_reject) = self.new_promise_capability(c)?;
         if cap_promise.is_heap()
             && matches!(
@@ -2452,18 +2226,16 @@ impl<'p> Vm<'p> {
             // CAP_REACTION wrappers (called in the reaction job itself). The
             // throwaway native dependent only receives the wrappers' undefined.
             let _gc = self.gc_lock_guard(); // cap_* held across allocs
-            let f_native = Value::heap(self.heap.alloc(HeapObj::Native(native::CAP_REACTION)));
-            let r_native = Value::heap(self.heap.alloc(HeapObj::Native(native::CAP_REACTION)));
-            let f_cb = Value::heap(self.heap.alloc(HeapObj::Bound {
-                target: f_native,
-                this: Value::UNDEFINED,
-                args: vec![on_f, cap_resolve, cap_reject, Value::FALSE],
-            }));
-            let r_cb = Value::heap(self.heap.alloc(HeapObj::Bound {
-                target: r_native,
-                this: Value::UNDEFINED,
-                args: vec![on_r, cap_resolve, cap_reject, Value::TRUE],
-            }));
+            let target = Value::heap(self.heap.alloc(HeapObj::Native(native::CAP_REACTION)));
+            let mut wrap = |handler, is_reject| {
+                Value::heap(self.heap.alloc(HeapObj::Bound {
+                    target,
+                    this: Value::UNDEFINED,
+                    args: vec![handler, cap_resolve, cap_reject, is_reject],
+                }))
+            };
+            let f_cb = wrap(on_f, Value::FALSE);
+            let r_cb = wrap(on_r, Value::TRUE);
             let dep = self.alloc_promise();
             self.then_internal(idx, f_cb, r_cb, Some(dep));
         }
@@ -3258,45 +3030,62 @@ impl<'p> Vm<'p> {
     /// (the native `Promise` takes the internal path; any other `C` runs
     /// NewPromiseCapability and observably calls its resolve).
     pub(crate) fn promise_resolve_with(&mut self, c: Value, x: Value) -> Result<Value, Thrown> {
-        let is_promise = x.is_heap() && matches!(self.heap.get(x.heap_index()), HeapObj::Promise { .. });
-        if c == self.promise_ctor_value() {
-            // Step 2: `x` is returned as is only when Get(x, "constructor")
-            // is C; a promise whose constructor was changed is adopted.
-            if is_promise && self.get_prop(x, "constructor")? != c {
-                let p = self.alloc_promise();
-                self.resolve_fresh_promise(p, x);
-                return Ok(Value::heap(p));
-            }
-            return Ok(Value::heap(self.to_promise(x)));
-        }
+        let is_promise =
+            x.is_heap() && matches!(self.heap.get(x.heap_index()), HeapObj::Promise { .. });
+        // The observable constructor read is shared by every constructor.
         if is_promise && self.get_prop(x, "constructor")? == c {
             return Ok(x);
         }
-        let (promise, resolve, _) = self.new_promise_capability(c)?;
-        self.with_promise_operation_roots(&[promise, resolve], |vm| vm.call_value(resolve, Value::UNDEFINED, &[x]))?;
-        Ok(promise)
+        if c != self.promise_ctor_value() {
+            return self.settle_custom_capability(c, x, false);
+        }
+        Ok(Value::heap(self.adopt_into_new_promise(x)))
+    }
+
+    /// Promise.reject and an abrupt Promise.try both reject a capability
+    /// of the supplied constructor. A thrown value can be held only here
+    /// across a custom constructor and the call of its reject function.
+    pub(super) fn promise_reject_with(&mut self, c: Value, reason: Value) -> Result<Value, Thrown> {
+        if c == self.promise_ctor_value() {
+            let p = self.alloc_promise();
+            self.reject(p, reason);
+            return Ok(Value::heap(p));
+        }
+        self.settle_custom_capability(c, reason, true)
+    }
+
+    fn settle_custom_capability(
+        &mut self,
+        c: Value,
+        value: Value,
+        rejected: bool,
+    ) -> Result<Value, Thrown> {
+        self.with_host_roots(&[value], |vm| {
+            let (promise, resolve, reject) = vm.new_promise_capability(c)?;
+            let settle = if rejected { reject } else { resolve };
+            vm.with_promise_operation_roots(&[promise, settle], |vm| {
+                vm.call_value(settle, Value::UNDEFINED, &[value])
+            })?;
+            Ok(promise)
+        })
     }
 
     /// `Promise.resolve` as an internal helper: a Promise passes through (identity
     /// preserved); any other value is wrapped in a fulfilled promise. The basis of
     /// awaiting a non-promise (`await 5` still yields a microtask tick).
     pub(crate) fn to_promise(&mut self, v: Value) -> u32 {
-        if v.is_heap() {
-            if matches!(self.heap.get(v.heap_index()), HeapObj::Promise { .. }) {
-                return v.heap_index();
-            }
-            let p = self.alloc_promise();
-            self.resolve_fresh_promise(p, v);
+        if v.is_heap() && matches!(self.heap.get(v.heap_index()), HeapObj::Promise { .. }) {
+            return v.heap_index();
+        }
+        self.adopt_into_new_promise(v)
+    }
+
+    fn adopt_into_new_promise(&mut self, v: Value) -> u32 {
+        if let Some(p) = self.try_alloc_fulfilled_primitive_promise(v) {
             return p;
         }
-        if let Some(promise) = self.try_alloc_fulfilled_primitive_promise(v) {
-            return promise;
-        }
-        // The kill-switch comparator keeps the historical primitive path exact:
-        // a non-heap value cannot run a then getter or allocate while resolving,
-        // so the temporary root stack is neither needed nor charged to OFF.
         let p = self.alloc_promise();
-        self.resolve(p, v);
+        self.resolve_fresh_promise(p, v);
         p
     }
 
@@ -3305,13 +3094,6 @@ impl<'p> Vm<'p> {
     /// the await point. If `p` is already settled, schedule the resume as a
     /// microtask (so `await` always yields to the queue, per spec).
     pub(crate) fn settle_subscribe(&mut self, p: u32, activation: u32) {
-        // Nursery barrier + B6 oracle: §1 case 5's await form — an old promise
-        // gaining a young suspended activation as its reaction.
-        self.store_barrier(
-            crate::heap::gcoracle::PROMISE_REACT,
-            p,
-            Value::heap(activation),
-        );
         let (state, result) = match self.heap.get(p) {
             HeapObj::Promise { state, result, .. } => (*state, *result),
             _ => {
@@ -3324,6 +3106,7 @@ impl<'p> Vm<'p> {
         };
         match state {
             PromiseState::Pending => {
+                self.store_barrier(crate::heap::gcoracle::PROMISE_REACT, p, Value::heap(activation));
                 if let HeapObj::Promise {
                     reactions, handled, ..
                 } = self.heap.get_mut(p)
@@ -3537,25 +3320,40 @@ impl<'p> Vm<'p> {
         {
             return None;
         }
-        // `alloc` never collects: the promise needs no root until it is
-        // returned.
+        Some(self.alloc_promise_capability())
+    }
+
+    /// Build the intrinsic capability after the caller has proved its
+    /// constructor. No guest code or GC safe point intervenes in these allocs.
+    pub(super) fn alloc_promise_capability(&mut self) -> (Value, Value, Value) {
         let promise = self.alloc_promise();
+        let (_, resolve, reject) = self.promise_resolvers(promise);
+        (Value::heap(promise), resolve, reject)
+    }
+
+    /// Both functions share one AlreadyResolved record. The job's exception
+    /// path also needs the id to test whether the thenable already settled it.
+    fn promise_resolvers(&mut self, promise: u32) -> (u32, Value, Value) {
         let pair = self.new_resolver_pair();
-        let resolve = self.heap.alloc(HeapObj::BoundResolver {
-            promise,
-            is_reject: false,
-            pair,
-        });
-        let reject = self.heap.alloc(HeapObj::BoundResolver {
-            promise,
-            is_reject: true,
-            pair,
-        });
-        Some((
-            Value::heap(promise),
-            Value::heap(resolve),
-            Value::heap(reject),
-        ))
+        let mut alloc = |is_reject| {
+            Value::heap(self.heap.alloc(HeapObj::BoundResolver { promise, is_reject, pair }))
+        };
+        (pair, alloc(false), alloc(true))
+    }
+
+    /// Promise construction and subclass super() use the same executor
+    /// protocol. Both functions belong to the constructor's realm.
+    pub(super) fn run_promise_executor(&mut self, promise: u32, executor: Value, realm: u32) {
+        let (pair, resolve, reject) = self.promise_resolvers(promise);
+        self.adopt_fresh_result_to_realm(resolve.heap_index(), self.fn_proto, realm);
+        self.adopt_fresh_result_to_realm(reject.heap_index(), self.fn_proto, realm);
+        if self.call_value(executor, Value::UNDEFINED, &[resolve, reject]).is_err() {
+            let reason = self.pending_throw.take().unwrap_or(Value::UNDEFINED);
+            // A throw after either resolving function has run is ignored.
+            if self.resolver_pair_fire(pair) {
+                self.reject(promise, reason);
+            }
+        }
     }
 
     /// `Get(%Promise%, "resolve")` when it is an own data property, read from
@@ -3953,15 +3751,10 @@ impl<'p> Vm<'p> {
                 // this lane can run user code (whatever could demotes first),
                 // so that half cannot have changed; what differs from element
                 // to element is the instance half.
-                let inert = !val.is_heap()
-                    || !self.is_object_value(val)
-                    || (matches!(self.heap.get(val.heap_index()), HeapObj::Promise { .. })
-                        && if intrinsic_resolve {
-                            self.promise_instance_plain(val.heap_index())
-                        } else {
-                            self.promise_plain_unobservable(val.heap_index())
-                        });
-                if !intrinsic_resolve || !inert {
+                if !intrinsic_resolve
+                    || (val.is_heap() && !self.promise_instance_plain(val.heap_index())
+                        && self.is_object_value(val))
+                {
                     iter = Value::heap(self.heap.alloc(HeapObj::Iterator {
                         items: Vec::new(),
                         index: pos,
@@ -3997,13 +3790,7 @@ impl<'p> Vm<'p> {
                 // constructor Get is unobservable and yields %Promise%); a
                 // non-object coerces to a fresh fulfilled native promise (a
                 // primitive can never be a thenable — no callout).
-                if val.is_heap()
-                    && matches!(self.heap.get(val.heap_index()), HeapObj::Promise { .. })
-                {
-                    val
-                } else {
-                    Value::heap(self.to_promise(val))
-                }
+                Value::heap(self.to_promise(val))
             } else {
                 match promise_resolve {
                     Some(pr) => match self.call_value(pr, ctor, &[val]) {
@@ -4451,35 +4238,22 @@ impl<'p> Vm<'p> {
     }
 
     fn drive_async_body(&mut self, idx: u32, input: Resume, allow_trampoline: bool) {
-        let (state, fid, closure, result, callee) = match self.heap.get(idx) {
-            HeapObj::AsyncState(a) => (a.state, a.func, a.closure, a.result, a.callee),
-            _ => return,
-        };
-        let mut resume_ip = match state {
-            GenState::Completed | GenState::Running => return,
-            GenState::Suspended(ip) => ip,
-        };
-        // Detach the saved window + handlers, then splice the window onto the top
-        // of the live register file.
-        let (saved, saved_handlers) = match self.heap.get_mut(idx) {
-            HeapObj::AsyncState(a) => {
-                a.state = GenState::Running;
-                (std::mem::take(&mut a.regs), std::mem::take(&mut a.handlers))
-            }
-            _ => return,
-        };
+        let HeapObj::AsyncState(a) = self.heap.get_mut(idx) else { return };
+        let GenState::Suspended(mut resume_ip) = a.state else { return };
+        let (fid, closure, result, callee) = (a.func, a.closure, a.result, a.callee);
+        a.state = GenState::Running;
+        // While this activation runs, its window belongs to this invocation.
+        // A suspension parks it back on the heap. Completion returns it to the pool.
+        let saved = std::mem::take(&mut a.regs);
+        let saved_handlers = std::mem::take(&mut a.handlers);
         let reg_count = saved.len();
         let new_base = self.regs.len();
         if self.regs_would_overflow(new_base + reg_count) {
             // Can't make progress — abandon the activation and reject its result.
-            let spare = if let HeapObj::AsyncState(a) = self.heap.get_mut(idx) {
+            if let HeapObj::AsyncState(a) = self.heap.get_mut(idx) {
                 a.state = GenState::Completed;
-                a.handlers.clear();
-                std::mem::take(&mut a.regs)
-            } else {
-                Vec::new()
-            };
-            self.give_activation_regs(spare);
+            }
+            self.give_activation_regs(saved);
             let e = self.alloc_error_from_message("RangeError: Maximum call stack size exceeded");
             self.reject_thrown_job(result, e);
             return;
@@ -4560,34 +4334,24 @@ impl<'p> Vm<'p> {
                 break outcome;
             };
 
-            let settled = if self.async_inline_budget != 0
-                && self.microtasks.is_empty()
-                && awaited.is_heap()
-            {
-                match self.heap.get(awaited.heap_index()) {
-                    HeapObj::Promise {
-                        state: PromiseState::Fulfilled,
-                        result,
-                        ..
-                    } => Some(Resume::Value(*result)),
-                    HeapObj::Promise {
-                        state: PromiseState::Rejected,
-                        result,
-                        ..
-                    } => Some(Resume::Throw(*result)),
+            // A settled native promise already has the value or reason
+            // needed for the next job. Read it once, including when another
+            // job is waiting and the continuation must go to the queue.
+            let settled = if awaited.is_heap() {
+                match self.heap.get_mut(awaited.heap_index()) {
+                    HeapObj::Promise { state: PromiseState::Fulfilled, result, .. } => {
+                        Some(Resume::Value(*result))
+                    }
+                    HeapObj::Promise { state: PromiseState::Rejected, result, handled, .. } => {
+                        *handled = true;
+                        Some(Resume::Throw(*result))
+                    }
                     _ => None,
                 }
             } else {
                 None
             };
-            if let Some(next_input) = settled {
-                if matches!(next_input, Resume::Throw(_)) {
-                    if let HeapObj::Promise { handled, .. } =
-                        self.heap.get_mut(awaited.heap_index())
-                    {
-                        *handled = true;
-                    }
-                }
+            if let Some(next_input) = settled.filter(|_| self.async_inline_budget != 0 && self.microtasks.is_empty()) {
                 self.async_inline_budget -= 1;
                 asyncstats::inline_await();
                 resume_ip = await_ip;
@@ -4609,28 +4373,24 @@ impl<'p> Vm<'p> {
             // settled promise queues this activation's resume at once. The
             // promise reaches nothing else (no handler, no rejection to
             // track), so queue the resume job itself, in the same place.
-            if primitive_await_direct_enabled() && !self.is_object_value(awaited) {
-                self.microtasks.push_back(Microtask::AsyncResume {
-                    activation: idx,
-                    input: Resume::Value(awaited),
-                });
+            let direct = settled.or_else(|| {
+                (primitive_await_direct_enabled() && !self.is_object_value(awaited))
+                    .then_some(Resume::Value(awaited))
+            });
+            if let Some(input) = direct {
+                self.microtasks.push_back(Microtask::AsyncResume { activation: idx, input });
                 return;
             }
             let p = self.to_promise(awaited);
             self.settle_subscribe(p, idx);
             return;
         };
-        // Otherwise the activation finished — settle `result`.
+        if let HeapObj::AsyncState(a) = self.heap.get_mut(idx) {
+            a.state = GenState::Completed;
+        }
+        self.give_activation_regs(saved);
         match outcome {
             Ok(ret) => {
-                let spare = if let HeapObj::AsyncState(a) = self.heap.get_mut(idx) {
-                    a.state = GenState::Completed;
-                    a.handlers.clear();
-                    std::mem::take(&mut a.regs)
-                } else {
-                    Vec::new()
-                };
-                self.give_activation_regs(spare);
                 if self.module_body_results.remove(&result) {
                     // Module body: the capability resolves with undefined —
                     // a thenable completion value must not be adopted
@@ -4652,14 +4412,6 @@ impl<'p> Vm<'p> {
                 };
                 // The unwind already truncated the window; keep regs consistent.
                 self.regs.truncate(new_base);
-                let spare = if let HeapObj::AsyncState(a) = self.heap.get_mut(idx) {
-                    a.state = GenState::Completed;
-                    a.handlers.clear();
-                    std::mem::take(&mut a.regs)
-                } else {
-                    Vec::new()
-                };
-                self.give_activation_regs(spare);
                 self.reject_thrown_job(result, e);
             }
         }
@@ -4669,8 +4421,12 @@ impl<'p> Vm<'p> {
     /// the VM; a throw REJECTS the dependent, never unwinds the drain), a native
     /// BoundResolver, or undefined (pass-through). `AsyncResume` resumes an async
     /// activation (Stage 2).
-    pub(crate) fn run_microtask(&mut self, t: Microtask) {
-        match t {
+    fn run_current_microtask(&mut self) {
+        // Copy just this variant's fields before guest code can re-enter.
+        let Some(task) = self.active_microtasks.last() else {
+            return;
+        };
+        match *task {
             Microtask::Reaction {
                 callback,
                 arg,
@@ -4678,23 +4434,15 @@ impl<'p> Vm<'p> {
                 kind,
                 finally,
             } => {
-                if finally {
-                    // Run cb (no args) for its side effect, then forward the
-                    // original value/reason — unless cb itself throws.
-                    if !callback.is_undefined() {
-                        if let Err(_) = self.call_value(callback, Value::UNDEFINED, &[]) {
-                            let r = self.pending_throw.take().unwrap_or(Value::UNDEFINED);
-                            self.reject_thrown_job(dependent, r);
-                            return;
-                        }
+                if finally || callback.is_undefined() {
+                    // A finally callback runs without arguments before forwarding.
+                    if finally && !callback.is_undefined()
+                        && self.call_value(callback, Value::UNDEFINED, &[]).is_err()
+                    {
+                        let r = self.pending_throw.take().unwrap_or(Value::UNDEFINED);
+                        self.reject_thrown_job(dependent, r);
+                        return;
                     }
-                    match kind {
-                        ReactionKind::Fulfill => self.resolve(dependent, arg),
-                        ReactionKind::Reject => self.reject(dependent, arg),
-                    }
-                    return;
-                }
-                if callback.is_undefined() {
                     match kind {
                         ReactionKind::Fulfill => self.resolve(dependent, arg),
                         ReactionKind::Reject => self.reject(dependent, arg),
@@ -4702,33 +4450,24 @@ impl<'p> Vm<'p> {
                     return;
                 }
                 if callback.is_heap() {
-                    if let HeapObj::BoundResolver {
-                        promise,
-                        is_reject,
-                        pair,
-                    } = self.heap.get(callback.heap_index())
-                    {
-                        let (pr, isr, pid) = (*promise, *is_reject, *pair);
-                        // [[AlreadyResolved]]: only the pair's FIRST call acts.
-                        if self.resolver_pair_fire(pid) {
-                            if isr {
-                                self.reject(pr, arg);
-                            } else {
-                                self.resolve(pr, arg);
+                    match *self.heap.get(callback.heap_index()) {
+                        HeapObj::BoundResolver { promise, is_reject, pair } => {
+                            // [[AlreadyResolved]]: only the pair's first call acts.
+                            if self.resolver_pair_fire(pair) {
+                                if is_reject {
+                                    self.reject(promise, arg);
+                                } else {
+                                    self.resolve(promise, arg);
+                                }
                             }
+                            return;
                         }
-                        return;
-                    }
-                    // A combinator reaction (Promise.all/allSettled/race/any). The
-                    // kind comes from the reaction list (is_reject is for the
-                    // direct-call path only).
-                    if let HeapObj::CombinatorResolver {
-                        combinator, index, ..
-                    } = self.heap.get(callback.heap_index())
-                    {
-                        let (c, i) = (*combinator, *index);
-                        self.combinator_step(c, i, kind, arg);
-                        return;
+                        HeapObj::CombinatorResolver { combinator, index, .. } => {
+                            // Here the kind comes from the reaction list.
+                            self.combinator_step(combinator, index, kind, arg);
+                            return;
+                        }
+                        _ => {}
                     }
                 }
                 match self.call_value(callback, Value::UNDEFINED, &[arg]) {
@@ -4772,28 +4511,30 @@ impl<'p> Vm<'p> {
                 promise,
                 ..
             } => {
-                let pair = self.new_resolver_pair();
-                let res = Value::heap(self.heap.alloc(HeapObj::BoundResolver {
-                    promise,
-                    is_reject: false,
-                    pair,
-                }));
-                // The running task is the traced owner of its freshly-created
-                // resolvers. Publish each one BEFORE the next allocation: under
-                // ZIPP_GC_STRESS an otherwise local-only resolver may be swept
-                // and its slot reused before `then` receives it.
-                if let Some(Microtask::ThenableJob { resolve, .. }) =
-                    self.current_microtask.as_mut()
+                // Get("then") ran during Resolve. At the job's FIFO turn,
+                // verify both the captured function and the current species.
+                // An intrinsic then cannot expose either resolver or its
+                // unused result promise. A forwarding reaction does the same
+                // work at the same later tick, including a second thenable Get.
+                if then == Value::heap(self.promise_then_intrinsic)
+                    && thenable.is_heap()
+                    && self.promise_inline_plain(thenable.heap_index())
+                {
+                    self.then_internal(
+                        thenable.heap_index(),
+                        Value::UNDEFINED,
+                        Value::UNDEFINED,
+                        Some(promise),
+                    );
+                    return;
+                }
+                let (pair, res, rej) = self.promise_resolvers(promise);
+                // The active job is a traced owner across the guest call,
+                // even if that call recursively drains the queue.
+                if let Some(Microtask::ThenableJob { resolve, reject, .. }) =
+                    self.active_microtasks.last_mut()
                 {
                     *resolve = res;
-                }
-                let rej = Value::heap(self.heap.alloc(HeapObj::BoundResolver {
-                    promise,
-                    is_reject: true,
-                    pair,
-                }));
-                if let Some(Microtask::ThenableJob { reject, .. }) = self.current_microtask.as_mut()
-                {
                     *reject = rej;
                 }
                 if let Err(Thrown(msg)) = self.call_value(then, thenable, &[res, rej]) {
@@ -4878,38 +4619,49 @@ impl<'p> Vm<'p> {
         // job. WeakRef targets kept during it may now be cleared before the
         // first queued job starts.
         self.finish_weak_job();
+        if self.microtasks.is_empty() {
+            return;
+        }
         // A run of reaction jobs calling the same compiled callback (a
         // `.then(f)` chain) shares one register window: see `run_job_windowed`.
         let mut window: Option<JobWindow> = None;
         // The callback of the last reaction job the window path looked at.
         let mut last_callback = 0u64;
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        let mut numeric = None;
+        let root_jobs = crate::vm::microtask_root_enabled();
         while let Some(t) = self.microtasks.pop_front() {
             // The job leaves from the front: one fewer job from before the
             // last collection, if it was one (`microtasks_old`).
             self.microtasks_old = self.microtasks_old.saturating_sub(1);
-            // B214: the popped task's Values are kept reachable by ROOTING a
-            // copy in `current_microtask` (traced by mark_roots) instead of
-            // suspending GC for the task's whole scope — a top-level-await
-            // module's entire body is one microtask, and the old whole-scope
-            // lock ran such programs with collection off (the npm-nanoid
-            // starvation; an unbounded-heap hole for long-lived TLA shapes).
-            // Save/restore handles a nested drain. run_microtask's internals
-            // need no more than any other native-to-interpreter path: frame
-            // registers root call arguments exactly as the lockless builtin
-            // callers (map/forEach) rely on.
-            if crate::vm::microtask_root_enabled() {
-                let prev = self.current_microtask.replace(t.clone());
-                if !self.run_job_windowed(&t, &mut window, &mut last_callback) {
-                    self.close_job_window(&mut window);
-                    self.run_microtask(t);
+            // The pure unary evaluator checks the frame and meter limits
+            // and charges the callback at its normal FIFO turn. It produces
+            // only a number or Boolean. Neither it nor settling that primitive
+            // can re-enter JS or collect, so this job needs no temporary root.
+            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            if let Microtask::Reaction { callback, arg, dependent, finally: false, .. } = t {
+                if let Some(value) = self.try_unary_numeric_callback(callback, arg, &mut numeric) {
+                    debug_assert!(!value.is_heap());
+                    self.settle(dependent, PromiseState::Fulfilled, value);
+                    self.finish_weak_job();
+                    continue;
                 }
-                self.current_microtask = prev;
-            } else {
-                self.close_job_window(&mut window);
-                // The pre-B214 comparator: suspend GC for the task's scope.
-                let _gc = self.gc_lock_guard();
-                self.run_microtask(t);
             }
+            // Ordinary jobs can run guest code. Do not carry a plan across them.
+            #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+            { numeric = None; }
+            // A nested drain must keep the suspended job's dependent
+            // promise and resolver functions reachable throughout.
+            self.active_microtasks.push(t);
+            if !root_jobs {
+                self.close_job_window(&mut window);
+                let _gc = self.gc_lock_guard();
+                self.run_current_microtask();
+            } else if !self.run_job_windowed(&mut window, &mut last_callback) {
+                self.close_job_window(&mut window);
+                self.run_current_microtask();
+            }
+            self.active_microtasks.pop();
             // Between microtasks no un-rooted local survives, so reclaim now.
             self.finish_weak_job();
         }
@@ -4926,26 +4678,25 @@ impl<'p> Vm<'p> {
     /// The call is the job's `Call(handler, undefined, «argument»)` exactly:
     /// `native_cb_entry` binds `this` as OrdinaryCallBindThis does, a bail
     /// past the entry resumes the body on a frame of its own, and a throw
-    /// rejects the dependent as `run_microtask` does. Only an int-tier body
+    /// rejects the dependent as `run_current_microtask` does. Only an int-tier body
     /// already compiled is taken: it calls no helper that needs a frame
     /// under it (the drain has none), and a cold callback is not compiled
     /// early. Between two jobs the window's registers are ordinary GC roots
     /// holding the last call's values; each call resets them first.
     fn run_job_windowed(
         &mut self,
-        t: &Microtask,
         window: &mut Option<JobWindow>,
         last: &mut u64,
     ) -> bool {
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         {
-            let Microtask::Reaction {
+            let Some(&Microtask::Reaction {
                 callback,
                 arg,
                 dependent,
                 finally: false,
                 ..
-            } = *t
+            }) = self.active_microtasks.last()
             else {
                 return false;
             };
@@ -4998,7 +4749,7 @@ impl<'p> Vm<'p> {
         }
         #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
         {
-            let _ = (t, window, last);
+            let _ = (window, last);
             false
         }
     }
@@ -5372,4 +5123,28 @@ impl<'p> Vm<'p> {
     }
 
     // ── property / index access ──
+}
+
+#[cfg(all(test, not(feature = "meter-only")))]
+#[test]
+fn async_completion_returns_detached_windows_to_pool() {
+    let src = r#"
+        async function task(v, fail) {
+            const n = await Promise.resolve(v);
+            if (fail) throw n;
+            return n;
+        }
+        // Both tasks must suspend before either buffer can be reused.
+        const a = task(41, false);
+        const b = task(42, true);
+        Promise.all([a, b.catch(e => e)]).then(values => console.log(values.join(",")));
+    "#;
+    let ast = crate::front::parse_auto(src).unwrap();
+    let program = crate::compile::compile_program(&ast, src).unwrap();
+    let mut vm = Vm::new(&program);
+    vm.run().unwrap();
+    vm.drain_microtasks();
+    assert_eq!(vm.output, ["41,42"]);
+    assert!(vm.activation_regs_pool.len() >= 2);
+    assert!(vm.activation_regs_pool.iter().all(|v| v.is_empty() && v.capacity() > 0));
 }

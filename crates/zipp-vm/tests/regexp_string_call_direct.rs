@@ -165,6 +165,110 @@ fn replace_fast_path_updates_annex_b_regexp_statics() {
 }
 
 #[test]
+fn unchanged_replacements_and_literal_matches_preserve_the_last_hit() {
+    assert_matches_node(
+        r#"
+        function replace(s, pattern, template) {
+          const value = s.replace(pattern, template);
+          console.log(JSON.stringify([value, pattern.lastIndex, RegExp.lastMatch,
+              RegExp.leftContext, RegExp.rightContext, RegExp.$1, RegExp.$9]));
+        }
+        for (let i = 0; i < 2000; i++) 'a b c'.replace(/\s+/g, ' ');
+        for (const s of ['a b c', 'a b  c d', 'a\tb c', '  a b ', ' ', 'none']) {
+          replace(s, /\s+/g, ' ');
+          replace(s, /(\s+)/g, ' ');
+          replace(s, /(\s+)/g, '$&');
+        }
+        for (const template of ['', '$&', '$$', '$', '$0 $01 $2 $10 $11 $99', "$' $& $`", '\ud800$&\udc00']) {
+          replace('a9b9', /9/g, template);
+          replace('a9b9', /([ab])(8)?9/g, template);
+          replace('0123456789abcd0123456789', /(0)(1)(2)(3)(4)(5)(6)(7)(8)(9)/g, template);
+        }
+        replace('aaa', /a/g, '');
+        replace('abc', /(?:)/g, '');
+        replace('abc', /^/g, 'prefix');
+        for (const re of [/z/g, /a/g, /a1/g, /12/g, /😀/gu, /é/g]) {
+          const s = 'aa1😀a12é😀z12';
+          const hits = s.match(re);
+          console.log(JSON.stringify([hits, re.lastIndex, RegExp.lastMatch,
+              RegExp.leftContext, RegExp.rightContext]));
+        }
+        console.log('a'.repeat(1000).match(/a/g).length, 'abc'.match(/missing/g));
+        "#,
+    );
+}
+
+#[test]
+fn repeated_literal_and_class_replacements_match_node() {
+    assert_matches_node(
+        r#"
+        function check(s, re, template) {
+          re.lastIndex = 2;
+          const out = s.replace(re, template);
+          console.log(JSON.stringify([out, re.lastIndex, RegExp.lastMatch,
+              RegExp.leftContext, RegExp.rightContext]));
+        }
+        for (const template of ['', 'aa', 'longer', '$&', '$$-$&', '\ud800']) {
+          check('xaaaaayaaaaaa', /aa/g, template);
+          check('aaXabcYbZaa', /[a-c]+/g, template);
+          check('aaXabcYbZaa', /[a-c]{2,3}/g, template);
+        }
+        check(' \t\n  a b\r\nc\t d ', /\s+/g, ' ');
+        check('fox!'.repeat(128), /fox/g, 'foxes');
+        // The maximum possible growth exceeds the VM limit, but two hits fit.
+        const gap = 'x'.repeat(32768), template = 'y'.repeat(16384);
+        const out = ('aa' + gap + 'aa').replace(/aa/g, template);
+        console.log(out === template + gap + template, RegExp.leftContext.length);
+        "#,
+    );
+}
+
+#[test]
+fn inline_regexp_callback_preserves_captures_and_fallback_identity() {
+    assert_matches_node(
+        r#"
+        "use strict";
+        function upper(s) { return s.replace(/[-:]([a-z])/g, (_, c) => c.toUpperCase()); }
+        function keep(s) { return s.replace(/[ab]([a-c])/g, (m, c, i) => c + i + m); }
+        function once(s) { return s.replace(/[^0]([0-9])/, (_, c) => c); }
+        function receiver(s) { return s.replace(/[a]([b])/g, () => this.tag); }
+        const self = { tag: 'A', receiver };
+        for (let n = 0; n < 6000; n++) {
+          if (upper("a:b-cd") !== "aBCd" || keep("aaab") !== "a0aab2ab" ||
+              once("00a1a2") !== "001a2" || self.receiver("ab") !== "A") throw Error(n);
+        }
+        for (const s of ["", "a", "-:", "--a:b-c", "aaaabcbc", "00x1y2", "a:é-ç", "😀a:b-cd"]) {
+          for (const fn of [upper, keep, once]) {
+            console.log(JSON.stringify([fn(s), RegExp.$1, RegExp.lastMatch, RegExp.leftContext, RegExp.rightContext]));
+          }
+        }
+        const saved = [];
+        function retain(re, fn) {
+          if (re.lastIndex || !re.global || saved.some(([r, f]) => re === r || fn === f)) throw Error("identity");
+          saved.push([re, fn]);
+          re.lastIndex = 2;
+          return "saved";
+        }
+        const original = String.prototype.replace;
+        try {
+          String.prototype.replace = retain;
+          upper("x:y");
+          upper("x:y");
+          self.receiver("ab");
+        } finally { String.prototype.replace = original; }
+        const hook = RegExp.prototype[Symbol.replace];
+        try {
+          RegExp.prototype[Symbol.replace] = function (s, fn) { return retain(this, fn); };
+          upper("x:y");
+        } finally { RegExp.prototype[Symbol.replace] = hook; }
+        upper({replace: retain});
+        self.tag = 'B';
+        console.log(saved.length, saved.map(([, fn]) => fn("ab", "q")).join(","));
+        "#,
+    );
+}
+
+#[test]
 fn global_replace_normalises_negative_zero_last_index() {
     assert_matches_node(
         r#""use strict";

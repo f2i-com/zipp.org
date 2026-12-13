@@ -491,7 +491,9 @@ impl<'p> Vm<'p> {
             // B220: the delete path is the key pool's best feed (see
             // `Heap::recycle_key_buf`).
             #[cfg(not(feature = "safe-sandbox"))]
-            self.heap.recycle_key_buf(freed);
+            if let Some(key) = freed {
+                self.heap.recycle_key_buf(key);
+            }
             #[cfg(feature = "safe-sandbox")]
             drop(freed);
         }
@@ -1861,17 +1863,7 @@ impl<'p> Vm<'p> {
         // (double coercion, RangeError on non-uint32, truncation deletes its
         // own integer-index properties >= n).
         if key == "length" && obj.heap_index() == self.arr_proto && self.arr_proto != 0 {
-            let nu = self.to_number_strict(val)?;
-            let u = if nu.is_finite() {
-                (nu.trunc() as i64 as u32) as f64
-            } else {
-                0.0
-            };
-            let number_len = self.to_number_strict(val)?;
-            if u != number_len {
-                return Err(Thrown::from_static("RangeError: Invalid array length"));
-            }
-            let n = u as u32;
+            let n = self.coerce_array_length(val)?;
             if let HeapObj::Object(m) = self.heap.get_mut(self.arr_proto) {
                 let doomed: Vec<String> = m
                     .keys_iter()
@@ -2124,51 +2116,7 @@ impl<'p> Vm<'p> {
             && matches!(self.heap.get(idx), HeapObj::Array(_))
             && !self.arguments_objs.contains_key(&idx)
         {
-            // ArraySetLength steps 2-5: newLen = ToUint32(value) AND
-            // numberLen = ToNumber(value) are BOTH computed (valueOf runs
-            // TWICE), and newLen != numberLen (a non-uint32 length like -1 /
-            // NaN / 1.5 / 2^32) is a RangeError — same model as the
-            // defineProperty path in props.rs.
-            let nu = self.to_number_strict(val)?; // ToNumber inside ToUint32
-            let u = if nu.is_finite() {
-                (nu.trunc() as i64 as u32) as f64
-            } else {
-                0.0
-            };
-            let number_len = self.to_number_strict(val)?; // numberLen
-            if u != number_len {
-                return Err(Thrown::from_static("RangeError: Invalid array length"));
-            }
-            let n = u;
-            // A `defineProperty`'d non-writable `length`, or a frozen array (freeze
-            // makes `length` non-writable), rejects assignment (sloppy no-op / strict
-            // TypeError) — the ToNumber/RangeError coercion above still runs first,
-            // per OrdinarySet.
-            // A frozen array's `length` is non-writable (freeze records it in
-            // array_length_nonwritable); a merely sealed array keeps a writable
-            // length, so use the explicit `frozen` flag, not the vacuous is_frozen().
-            if self.array_length_nonwritable.contains(&idx)
-                || self.arr_props.get(&idx).is_some_and(|m| m.frozen)
-            {
-                return self.reject_write("length", strict);
-            }
-            // Truncation deletes index properties >= newLen in DESCENDING
-            // order, stopping at the first NON-CONFIGURABLE one: it survives
-            // and the final length becomes thatIndex + 1 (ArraySetLength).
-            let mut final_len = n as usize;
-            let blocked = self.array_shrink_blocker(idx, final_len);
-            if let Some(ki) = blocked {
-                final_len = ki + 1;
-            }
-            // Sweeps the doomed arr_props index entries, truncates/extends the
-            // dense store (extending adds HOLES — absent elements), and keeps
-            // the virtual length (a sparse `n` past the dense cap) consistent.
-            self.array_apply_length(idx, final_len);
-            // ArraySetLength step 17.b.iii: a blocked shrink applies the partial
-            // truncation AND returns FALSE, so a strict-mode `a.length = n`
-            // throws (staging/sm/strict/15.4.5.1.js). Reporting true here made
-            // the strict assignment silently succeed.
-            if blocked.is_some() {
+            if !self.array_write_length(idx, val)? {
                 return self.reject_write("length", strict);
             }
             return Ok(true);

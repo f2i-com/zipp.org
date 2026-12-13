@@ -67,3 +67,109 @@ fn search_and_slice_match_node() {
     let lines: Vec<String> = out.output.join("\n").lines().map(str::to_owned).collect();
     assert_eq!(lines, node_output(SOURCE));
 }
+
+#[test]
+fn dense_search_matches_node_after_warmup_and_from_index_coercion() {
+    let src = r#"
+function has(a, x) { return a.includes(x); }
+function last(a, x) { return a.lastIndexOf(x); }
+const a = ['foo', 'bar', 'foo', , NaN, -0, undefined, BigInt('42')];
+let sum = 0;
+for (let i = 0; i < 3000; i++) {
+  sum += last(a, 'foo') + has(a, 'bar') + has('foo:bar', ':');
+}
+console.log(sum, last(a, BigInt('42')), last(a, undefined), last(a, 0), last(a, NaN));
+console.log(has(a, NaN), has([,], undefined), last([,], undefined));
+console.log(has('a\ud800b', 'b'), has('😀', '\ude00'), has('😀', '😀'), has('', ''));
+console.log(last('abcabc', ''), last('abcabc', 'bc'), last('éaé', 'é'));
+for (const p of [undefined, null, true, false, '2', '-1', ' 0x2 ', 'bad', NaN, 2.8, -0.5, -1, -8, -9, Infinity, -Infinity, 2**40]) {
+  console.log(a.indexOf('foo', p), a.lastIndexOf('foo', p), a.includes(undefined, p));
+}
+// Capture the original length, then observe mutations made during ToInteger.
+const grow = ['x', 'y'], getter = ['x', 'y'], proto = ['x', 'y'];
+console.log(grow.indexOf('z', {valueOf() { grow.push('z'); return 0; }}));
+console.log(getter.lastIndexOf('z', {valueOf() {
+  Object.defineProperty(getter, '1', {get() { return 'z'; }}); return 1;
+}}));
+console.log(proto.includes('z', {valueOf() {
+  delete proto[1]; Object.setPrototypeOf(proto, {1: 'z'}); return 0;
+}}));
+console.log([].lastIndexOf(1, {valueOf() { throw Error('unreachable'); }}));
+"#;
+    let out = zipp_vm::run(src).expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(out.output, node_output(src));
+}
+
+#[test]
+fn array_search_rechecks_the_store_after_coercion() {
+    let src = r#"
+const a = [0, 'x', , 'x', undefined, NaN];
+for (const pos of [new Number(2), Object('-2'), Object(true), [1], {valueOf() {return -1.8;}}]) {
+  console.log(a.indexOf('x', pos), a.lastIndexOf('x', pos), a.includes(NaN, pos));
+}
+let calls = 0;
+for (const method of ['indexOf', 'lastIndexOf', 'includes']) {
+  for (const start of [-3, -1, 0, 1, 2, 4, Infinity]) {
+    const b = [0, 1, 2, 3];
+    console.log(b[method](undefined, {valueOf() { calls++; b.length = 1; return start; }}));
+  }
+  const c = [0, 0, 0];
+  console.log(c[method](1, {valueOf() { calls++; c[1] = 1; c[2**22] = 1; return -1; }}));
+  const d = new Array(2**32 - 1);
+  console.log(d[method](undefined, {valueOf() {
+    calls++; d.length = 2; return method === 'lastIndexOf' ? 3 : -2;
+  }}));
+  try { a[method](1, {valueOf() { calls++; throw 'stop'; }}); } catch (e) { console.log(e); }
+  const seen = [];
+  const proxy = new Proxy([0, , 2], {
+    get(o, k) { seen.push('get' + k); return o[k]; },
+    has(o, k) { seen.push('has' + k); return k in o; }
+  });
+  const p = {valueOf() { seen.push('from'); return method === 'lastIndexOf' ? 2 : 0; }};
+  console.log(Array.prototype[method].call(proxy, 5, p), seen.join('|'));
+}
+console.log(calls);
+const inherited = [0, 1, 2];
+console.log(inherited.includes(8, {valueOf() {
+  inherited.length = 1;
+  Array.prototype[2] = 8;
+  return -1;
+}}));
+delete Array.prototype[2];
+"#;
+    let out = zipp_vm::run(src).expect("source compiles");
+    assert!(out.error.is_none(), "unexpected runtime error: {:?}", out.error);
+    assert_eq!(out.output, node_output(src));
+}
+
+#[test]
+fn colliding_slices_and_shared_outputs() {
+    let out = zipp_vm::run(
+        r##"
+function checkStrings() {
+    const saved = [];
+    for (let k = 0; k < 800; k++) {
+        const value = "abcdefgh" + (1000 + k % 7) + "ijklmnop";
+        const source = "(" + value + ")";
+        const piece = source.slice(1,-1);
+        const other = /\((.*)\)/.exec(source)[1];
+        let growing = source.substring(1,21);
+        growing += "!";
+        if (growing !== value + "!" || piece !== value || other !== piece) throw "piece";
+        if (k < 7) saved.push(other);
+        for (const n of [9, 23, 24, 64, 256, 257]) {
+            const txt = value.padEnd(n, "xyz").slice(0,n);
+            const slice = ("#" + txt + "#").slice(1,-1);
+            if (slice !== txt || ("é" + txt).slice(1) !== slice) throw "length";
+        }
+    }
+    console.log(saved.join("|"));
+}
+checkStrings();
+"##,
+    )
+    .unwrap();
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.output, ["abcdefgh1000ijklmnop|abcdefgh1001ijklmnop|abcdefgh1002ijklmnop|abcdefgh1003ijklmnop|abcdefgh1004ijklmnop|abcdefgh1005ijklmnop|abcdefgh1006ijklmnop"]);
+}

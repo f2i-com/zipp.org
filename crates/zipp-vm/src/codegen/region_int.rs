@@ -1839,17 +1839,21 @@ pub(crate) fn compile_region_int_maybe_cold(
                 let d = xh(&plan, dst);
                 copy_clobber(&mut lc, d);
                 if let Some(&(val_reg, shift)) = plan.mul_shift.get(&ip) {
-                    // Guard-elided multiply by a constant power of two: a left
+                    // Multiply by a constant power of two with a left
                     // shift (logical == arithmetic for the proven-in-range i64).
                     // `mul_shift` requires that constant to be a POSITIVE power
                     // of two (`k >= 2`), so a zero product means a zero value
                     // operand and JS's answer is +0 — the -0 case below cannot
-                    // arise here and this arm stays branch-free.
+                    // arise here.
                     let vx = xh(&plan, val_reg);
                     if d != vx {
                         dynasm!(ops ; movdqa Rx(d), Rx(vx));
                     }
                     dynasm!(ops ; psllq Rx(d), shift as i8);
+                    if !plan.elide_guard.contains(&ip) {
+                        wt_pre = emit_int_wt(&mut ops, &plan, dst, false) || wt_pre;
+                        emit_i53_guard(&mut ops, d, rip_after, flush_exit);
+                    }
                 } else if plan.elide_guard.contains(&ip) {
                     // Result proven within ±2^53 ⇒ no i64 overflow possible and
                     // no 2^53 guard needed; bare imul through the gprs. A ZERO

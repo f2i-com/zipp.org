@@ -12,4 +12,37 @@ for (const preferRawSize of [false, true]) {
   assert.equal(chooseCandidate(before, {raw:before.raw+1,brotli11:before.brotli11-1000}, preferRawSize), false, 'raw size must shrink');
   assert.equal(chooseCandidate(before, {raw:before.raw-1,brotli11:before.brotli11}, preferRawSize), true, 'no download penalty needs no allowance');
 }
-console.log('WASM size policy: strict defaults and bounded Lite tradeoffs passed');
+// A rejected candidate must never supply the compressed download.
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const {execFileSync} = require('node:child_process');
+const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'zipp-br-'));
+try {
+  const empty = Buffer.from('0061736d01000000', 'hex');
+  const padded = Buffer.concat([empty, Buffer.from([0, 65, 0]), Buffer.alloc(64)]);
+  const input = path.join(dir, 'in.wasm');
+  const candidate = path.join(dir, 'candidate.wasm');
+  for (const accepted of [true, false]) {
+    fs.writeFileSync(input, accepted ? padded : empty);
+    fs.writeFileSync(candidate, accepted ? empty : padded);
+    const output = execFileSync(process.execPath, [require.resolve('./select-smaller-wasm.cjs'), input, candidate],
+      {env: {...process.env, ZIPP_WASM_PRECOMPRESS: '1'}});
+    assert.equal(JSON.parse(output).accepted, accepted);
+    assert.deepEqual(fs.readFileSync(input), empty);
+    const br = fs.readFileSync(input + '.br');
+    assert.deepEqual(zlib.brotliDecompressSync(br), empty);
+    assert.ok(br.length <= zlib.brotliCompressSync(empty).length);
+    const c = zlib.constants;
+    for (const [block, mode] of [[17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT]]) {
+      const trial = zlib.brotliCompressSync(empty, {params: {
+        [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block, [c.BROTLI_PARAM_MODE]: mode,
+      }});
+      assert.ok(br.length <= trial.length);
+    }
+    fs.unlinkSync(input + '.br');
+  }
+} finally {
+  fs.rmSync(dir, {recursive: true, force: true});
+}
+console.log('WASM size policy and compressed downloads passed');

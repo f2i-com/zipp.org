@@ -87,3 +87,90 @@ fn matches_node() {
     assert_eq!(out.error, None, "{:?}", out.errput);
     assert_eq!(out.output.join("\n"), EXPECTED);
 }
+
+#[test]
+fn live_descriptors_and_ignored_holes() {
+    let program = r#"
+// Kernels may ignore their element. They still must skip absent indices.
+const input = [1, 2, , 4];
+const constant = () => 7, keep = () => true, count = n => n + 1;
+let last;
+for (let i = 0; i < 400; i++) {
+  const m = input.map(constant);
+  last = [m.join(), 2 in m, input.filter(keep).join(), input.reduce(count, 0)].join("|");
+}
+console.log(last);
+console.log([, , 5, , 8].reduce((a, b) => a + b));
+
+// A live callback can replace an element that still has a dense value.
+function change(a) {
+  Object.defineProperty(a, "1", { get() { return 9; } });
+}
+console.log([1, 2, 3].map((v, i, a) => { if (!i) change(a); return v; }).join());
+console.log([1, 2, 3].some((v, i, a) => { if (!i) change(a); return v === 9; }));
+console.log([1, 2, 3].reduce((s, v, i, a) => { if (!i) change(a); return s + v; }, 0));
+
+// Intrinsic Boolean callbacks must consult inherited elements at holes.
+const proto = Object.create(Array.prototype);
+const source = [, , ];
+Object.setPrototypeOf(source, proto);
+proto[0] = 0;
+proto[1] = 6;
+console.log([source.some(Boolean), source.every(Boolean), source.filter(Boolean).join()].join("|"));
+
+// CreateDataProperty constructs an internal record, independent of Object.prototype.
+class Source extends Array {
+  static get [Symbol.species]() { return class {}; }
+}
+let result;
+Object.prototype.get = function () {};
+try {
+  result = new Source(3, 4).map(v => v * 2);
+} finally {
+  delete Object.prototype.get;
+}
+const d = Object.getOwnPropertyDescriptor(result, "0");
+console.log([d.value, d.writable, d.enumerable, d.configurable, result[1]].join("|"));
+"#;
+    let out = zipp_vm::run(program).expect("compiles");
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(
+        out.output.join("\n"),
+        "7,7,,7|false|1,2,4|3\n13\n1,9,3\ntrue\n13\ntrue|false|6\n6|true|true|true|8"
+    );
+}
+
+#[test]
+fn live_elements_after_reallocation_and_override() {
+    let out = zipp_vm::run(
+        r##"
+function checkArrays() {
+    let calls = 0;
+    for (let k = 0; k < 200; k++) {
+        const a = [1, 2, 3, 4, 5, 6];
+        a.label = k;
+        const proto = Object.create(Array.prototype);
+        proto[3] = 23;
+        Object.setPrototypeOf(a, proto);
+        const out = a.map((x, i) => {
+            if (!i) {
+                for (let j = 0; j < 32; j++) a.push(j);
+                a[1] = 9;
+                Object.defineProperty(a, 2, {get() { calls++; return 15; }});
+                delete a[3];
+                a.length = 5;
+            }
+            return x;
+        });
+        if (out.join() !== "1,9,15,23,5," || 5 in out) throw "stale element";
+    }
+    const mapped = Function("a", "b", "return Array.prototype.map.call(arguments, (v,i) => { if(!i) b = 71; return v; }).join()");
+    console.log(calls, mapped(5, 6));
+}
+checkArrays();
+"##,
+    )
+    .unwrap();
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.output, ["200 5,71"]);
+}

@@ -374,16 +374,16 @@ unsafe fn finish(cx: Cx, r: Result<Value, Thrown>) -> Done {
 
 /// Declare a handler: `h!(name, |cx| { … })`, the body answering a [`Step`].
 macro_rules! h {
-    ($(#[$m:meta])* $name:ident, |$cx:ident| $body:block) => {
+    ($(#[$m:meta])* $name:ident $(<const $slot:ident: usize>)?, |$cx:ident| $body:block) => {
         $(#[$m])*
         #[cfg(target_arch = "x86_64")]
-        unsafe extern "sysv64" fn $name(vm: *mut c_void, regs: *mut u64, op: *const Op, fuel: u64) -> Step {
+        unsafe extern "sysv64" fn $name $(<const $slot: usize>)?(vm: *mut c_void, regs: *mut u64, op: *const Op, fuel: u64) -> Step {
             let $cx = Cx { vm, regs, op, fuel };
             $body
         }
         $(#[$m])*
         #[cfg(not(target_arch = "x86_64"))]
-        unsafe extern "C" fn $name(vm: *mut c_void, regs: *mut u64, op: *const Op, fuel: u64) -> Step {
+        unsafe extern "C" fn $name $(<const $slot: usize>)?(vm: *mut c_void, regs: *mut u64, op: *const Op, fuel: u64) -> Step {
             let $cx = Cx { vm, regs, op, fuel };
             $body
         }
@@ -541,6 +541,27 @@ arith!(h_add, h_add_fp, s_add, h_add_any, checked_add, +, |_, _, _| true);
 arith!(h_sub, h_sub_fp, s_sub, h_out, checked_sub, -, |_, _, _| true);
 // A zero product with a negative operand is -0, a double: the arm's.
 arith!(h_mul, h_mul_fp, s_mul, h_out, checked_mul, *, |x, y, v| v != 0 || (x | y) >= 0);
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+h!(
+    /// Numeric product immediately truncated with `| 0`. Keep the actual
+    /// product (including -0) in its own register before applying ToInt32.
+    h_mul_trunc,
+    |cx| {
+        let x = Value::from_bits(cx.get(cx.a()));
+        let y = Value::from_bits(cx.get(cx.b()));
+        if x.is_number() && y.is_number() {
+            let product = x.as_f64() * y.as_f64();
+            if product.abs() < 9_223_372_036_854_775_808.0 {
+                cx.put(cx.c(), Value::num(product).bits());
+                cx.put(cx.d(), int(0));
+                cx.put(cx.k() as u32, int(product as i64 as i32));
+                return go(cx, cx.after(3));
+            }
+        }
+        again!(cx, h_mul)
+    }
+);
 
 /// Whether `+` on `x` and `y` runs no program code: neither is an object,
 /// whose conversion calls its `valueOf` or `toString`, nor a Symbol (a
@@ -901,11 +922,10 @@ fn ushr_lhs_u32(x: u64) -> Option<u32> {
 
 #[inline(always)]
 fn ushr_pack(u: u32) -> u64 {
-    if u <= i32::MAX as u32 {
-        int(u as i32)
-    } else {
-        Value::num(u as f64).bits()
-    }
+    // Every u32 converts exactly. Select the canonical representation
+    // without branching on the often unpredictable top bit of the result.
+    let high = ((u as i32) >> 31) as u64;
+    (int(u as i32) & !high) | ((u as f64).to_bits() & high)
 }
 
 slow!(s_ushr, |cx| {
@@ -1105,6 +1125,47 @@ macro_rules! int_cmp_jump {
 }
 int_cmp_jump!(h_int_lt_jump, s_int_lt_jump, <);
 int_cmp_jump!(h_int_le_jump, s_int_le_jump, <=);
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+h!(
+    /// A mask and the following strict literal comparison branch. The
+    /// comparison keeps its normal position, including its relative target.
+    h_mask_branch<const WHEN: usize>,
+    |cx| {
+        let x = cx.get(cx.a());
+        if !is_int(x) {
+            return again!(cx, h_li_and);
+        }
+        let mask = cx.k();
+        let masked = int((x & mask) as i32);
+        cx.put(cx.b(), mask);
+        cx.put(cx.c(), masked);
+        let cmp = Cx { op: cx.after(2), ..cx };
+        let eq = masked == cmp.k();
+        cmp.put(cmp.b(), cmp.k());
+        cmp.put(cmp.c(), BOOL | eq as u64);
+        go(cx, if eq == (WHEN != 0) { cmp.target() } else { cmp.after(3) })
+    }
+);
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+h!(
+    /// `x ^ (x >>> n)` with an effective nonzero shift. In this case the
+    /// intermediate is always a signed-representable nonnegative integer.
+    h_shift_xor,
+    |cx| {
+        let x = cx.get(cx.a());
+        if !is_int(x) {
+            return again!(cx, h_li_ushr);
+        }
+        let k = cx.k();
+        let shifted = (x as u32) >> (k as u32 & 31);
+        cx.put(cx.b(), k);
+        cx.put(cx.c(), int(shifted as i32));
+        cx.put(cx.d(), int((x as u32 ^ shifted) as i32));
+        go(cx, cx.after(3))
+    }
+);
 
 /// `a === k` for an Int32 literal's bits `k`: an Int of that value or a
 /// double equal to it.
@@ -1407,6 +1468,52 @@ h!(
     }
 );
 
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+h!(
+    /// Load a global array and index it with a local or a second global.
+    /// The original GetIndex stays independently executable on a miss, so
+    /// holes, accessors and TypedArrays retain their normal dispatch.
+    h_global_index<const SECOND_GLOBAL: usize>,
+    |cx| {
+        let array = *cx.global(cx.d());
+        let key = if SECOND_GLOBAL == 1 { *cx.global(cx.k() as u32) } else { cx.get(cx.a()) };
+        let obj = Value::from_bits(array);
+        if obj.is_heap() && is_int(key) && key as i32 >= 0 {
+            if let Some(v) = cx.vm().heap.arr_mirror_get_fast(obj.heap_index(), key as i32 as usize) {
+                cx.put(cx.c(), array);
+                if SECOND_GLOBAL == 1 {
+                    cx.put(cx.a(), key);
+                }
+                cx.put(cx.b(), v.bits());
+                return go(cx, cx.after(2 + SECOND_GLOBAL));
+            }
+        }
+        if SECOND_GLOBAL == 1 {
+            again!(cx, h_load_global2)
+        } else {
+            again!(cx, h_load_global)
+        }
+    }
+);
+
+h!(
+    /// Load a global and the following DataView property together. On a miss
+    /// leave the property read to its own handler, preserving the global load.
+    h_global_get_dv,
+    |cx| {
+        let g = *cx.global(cx.d());
+        let v = Value::from_bits(g);
+        if v.is_heap() {
+            if let Some(bits) = cx.vm().dataview_proto_read_slot(v.heap_index(), cx.k() as usize) {
+                cx.put(cx.c(), g);
+                cx.put(cx.a(), bits);
+                return go(cx, cx.after(2));
+            }
+        }
+        again!(cx, h_load_global)
+    }
+);
+
 h!(
     /// `StoreGlobal`, `StoreGlobalStrict`, `StoreGlobalResolved`:
     /// `globals[d] = a`.
@@ -1432,6 +1539,31 @@ h!(
         cx.put(cx.c(), g);
         cx.put(cx.a(), g2);
         go(cx, cx.after(2))
+    }
+);
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+h!(
+    /// `x ^= x << n` or `x ^= x >>> n` on a plain global. Both loads
+    /// observe the same value. The integer path cannot run user code.
+    h_global_shift_xor<const RIGHT: usize>,
+    |cx| {
+        let slot = cx.global(cx.d());
+        let x = *slot;
+        if !is_int(x) {
+            return again!(cx, h_load_global2);
+        }
+        let shift = Cx { op: cx.after(2), ..cx };
+        let n = shift.k() as u32 & 31;
+        let bits = if RIGHT != 0 { (x as u32) >> n } else { (x as u32) << n };
+        let result = int((x as u32 ^ bits) as i32);
+        cx.put(cx.c(), x);
+        cx.put(cx.a(), x);
+        shift.put(shift.b(), shift.k());
+        shift.put(shift.c(), int(bits as i32));
+        cx.put(cx.c(), result);
+        *slot = result;
+        go(cx, cx.after(6))
     }
 );
 
@@ -2763,11 +2895,11 @@ heavy!(
     h_call_dv,
     b_call_dv,
     |cx, go, out| {
-        let vm = cx.vm();
-        let bits = vm.dataview_site_call(
+        let base = cx.frame_base();
+        let bits = cx.vm().dataview_site_call(
             Value::from_bits(cx.get(cx.a())),
             cx.k() as usize,
-            cx.frame_base(),
+            base,
             cx.b() as u16,
             cx.d() as u16,
         );
@@ -2785,11 +2917,11 @@ heavy!(
     h_call_this_dv_heavy,
     b_call_this_dv,
     |cx, go, out| {
-        let vm = cx.vm();
-        let bits = vm.dataview_site_captured(
+        let base = cx.frame_base();
+        let bits = cx.vm().dataview_site_captured(
             Value::from_bits(cx.get(cx.b())),
             Value::from_bits(cx.get(cx.a())),
-            cx.frame_base(),
+            base,
             cx.d() as u16,
             cx.k() as u16,
         );
@@ -2805,15 +2937,15 @@ h!(
     /// `CallWithThisDv`: light handler hitting `dv_cache` directly without
     /// `heavy!` call overhead (`a` callee, `b` this DataView, `d` arg_base, `k` argc).
     #[inline(never)]
-    h_call_this_dv,
+    h_call_this_dv<const GETTER: usize>,
     |cx| {
-        let bits = cx.vm().dataview_site_captured_cached(
-            Value::from_bits(cx.get(cx.b())),
-            Value::from_bits(cx.get(cx.a())),
-            cx.frame_base(),
-            cx.d() as u16,
-            cx.k() as u16,
-        );
+        // The decoded call owns the same verified register range as CallWithThis.
+        // Only arguments below argc are read, including on aliased calls.
+        let this = Value::from_bits(cx.get(cx.b()));
+        let callee = Value::from_bits(cx.get(cx.a()));
+        let bits = cx.vm().dataview_site_captured_cached::<GETTER>(this, callee, cx.k() as u16, |i| {
+            Value::from_bits(cx.get(cx.d() + i as u32))
+        });
         if bits != crate::vm::typedarray::DV_SITE_DECLINE {
             cx.put(cx.c(), bits);
             return go(cx, cx.after(1));
@@ -2826,7 +2958,7 @@ h!(
     /// Light `MathOp(Imul)` on two Int32s while `Math` and `Math.imul` are the
     /// boot intrinsics (`a`: arg_base, `b`: callee, `c`: dst, `d`: this_v).
     #[inline(never)]
-    h_math_imul,
+    h_math_imul<const OR_ZERO: usize>,
     |cx| {
         let vm = cx.vm();
         let math_slot = vm.builtin_ns_slots[0];
@@ -2838,7 +2970,16 @@ h!(
         {
             let (x, y) = (cx.get(cx.a()), cx.get(cx.a() + 1));
             if ints(x, y) {
-                cx.put(cx.c(), int((x as i32).wrapping_mul(y as i32)));
+                let product = int((x as i32).wrapping_mul(y as i32));
+                cx.put(cx.c(), product);
+                // A guarded imul already returns a signed Int32. Only the
+                // intrinsic hit can fold the following coercion into two moves.
+                if OR_ZERO != 0 {
+                    let cast = Cx { op: cx.after(1), ..cx };
+                    cast.put(cast.b(), int(0));
+                    cast.put(cast.c(), product);
+                    return go(cx, cx.after(3));
+                }
                 return go(cx, cx.after(1));
             }
         }
@@ -3385,16 +3526,21 @@ const METHOD_CALL: u64 = 4;
 h!(
     /// Light `s.charCodeAt(i)` handler for flat ASCII strings when
     /// `%String.prototype%.charCodeAt` is pristine and diagnostics are off;
-    /// misses tail-call `h_call_method` with identical `Op` fields.
+    /// split member calls must also match the function captured before
+    /// argument evaluation. On a miss each form keeps its own operands.
     #[inline(never)]
-    h_char_code_at,
+    h_char_code_at<const CAPTURED: usize>,
     |cx| {
-        let (recv, arg) = (Value::from_bits(cx.get(cx.a())), cx.get(cx.b()));
+        let (obj, at) = if CAPTURED == 1 { (cx.b(), cx.d()) } else { (cx.a(), cx.b()) };
+        let (recv, arg) = (Value::from_bits(cx.get(obj)), cx.get(at));
         if recv.is_heap() && is_int(arg) {
             let vm = cx.vm();
             if !vm.builtin_stats_enabled
                 && !crate::vm::prof::enabled()
                 && vm.str_memo_hit(super::builtins::STR_MEMO_CHAR_CODE_AT)
+                && (CAPTURED == 0
+                    || vm.str_intrinsic_memo[super::builtins::STR_MEMO_CHAR_CODE_AT]
+                        .is_some_and(|(_, _, bits)| bits == cx.get(cx.a())))
             {
                 if let HeapObj::Str(s) = vm.heap.get(recv.heap_index()) {
                     if s.is_ascii() {
@@ -3411,7 +3557,11 @@ h!(
                 }
             }
         }
-        again!(cx, h_call_method)
+        if CAPTURED == 1 {
+            again!(cx, h_call_this)
+        } else {
+            again!(cx, h_call_method)
+        }
     }
 );
 
@@ -4730,48 +4880,34 @@ h!(
 );
 
 heavy!(
-    /// `StrAppendIndex`: `dst = a + obj[key]`, as the dispatch arm makes it
-    /// (its registers are the instruction's).
+    /// `StrAppendIndex`: `c = a + b[d]`, scratch register in `k`.
     h_str_append_index,
     b_str_append_index,
     |cx, go, out| {
         let vm = cx.vm();
-        let Instr::StrAppendIndex {
-            dst,
-            a,
-            obj,
-            key,
-            scratch,
-        } = *(vm.lite.loops.code as *const Instr).add(cx.ip())
-        else {
-            return out(cx);
-        };
-        let base = cx.frame_base();
-        let (av, ov, kv) = (vm.get(base, a), vm.get(base, obj), vm.get(base, key));
-        let r = match vm.str_append_index_ascii_fast(av, ov, kv) {
-            Some(r) => Ok(r),
-            // The element's read may run code and move the register file:
-            // the registers by their indices from here.
-            None => match vm.get_index(ov, kv) {
-                Ok(bv) => {
-                    vm.set(base, scratch, bv);
-                    let (av, bv) = (vm.get(base, a), vm.get(base, scratch));
-                    match vm.str_append_inplace(av, bv) {
-                        Some(r) => Ok(r),
-                        None => vm.add_values(av, bv),
-                    }
-                }
-                Err(e) => Err(e),
-            },
-        };
-        let (cx, on) = settle(cx);
-        match r {
-            Ok(v) => {
-                cx.put(dst as u32, v.bits());
-                then(cx, cx.after(1), on)
-            }
-            Err(e) => raise(cx, e),
+        let av = Value::from_bits(cx.get(cx.a()));
+        let ov = Value::from_bits(cx.get(cx.b()));
+        let kv = Value::from_bits(cx.get(cx.d()));
+        // A flat byte append may allocate, but cannot re-enter JS or move
+        // the register file. Only the general indexed read needs settle.
+        if let Some(v) = vm.str_append_index_ascii_fast(av, ov, kv) {
+            cx.put(cx.c(), v.bits());
+            return after_alloc(cx, cx.after(1));
         }
+        let base = cx.frame_base();
+        let scratch = cx.k() as u16;
+        let r = match vm.get_index(ov, kv) {
+            Ok(bv) => {
+                vm.set(base, scratch, bv);
+                let (av, bv) = (vm.get(base, cx.a() as u16), vm.get(base, scratch));
+                match vm.str_append_inplace(av, bv) {
+                    Some(r) => Ok(r),
+                    None => vm.add_values(av, bv),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        finish(cx, r)
     }
 );
 
@@ -5097,7 +5233,15 @@ fn decode(
         Instr::FuseMove2 { dst, src, dst2, src2 } => op(h_move2, src, src2, dst, dst2 as u32, 0),
         Instr::Add { dst, a, b } => op(h_add, a, b, dst, 0, 0),
         Instr::Sub { dst, a, b } => op(h_sub, a, b, dst, 0, 0),
-        Instr::Mul { dst, a, b } => op(h_mul, a, b, dst, 0, 0),
+        Instr::Mul { dst, a, b } => {
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if let Some(&Instr::FuseLoadIntBitwise { ldst, val: 0, dst: out, a: x, b: y, op: BitwiseOp::Or }) = code.get(ip + 1) {
+                if x == dst && y == ldst && dst != ldst && !jump_targets[ip + 1] {
+                    return op(h_mul_trunc, a, b, dst, ldst as u32, out as u64);
+                }
+            }
+            op(h_mul, a, b, dst, 0, 0)
+        }
         Instr::Div { dst, a, b } => op(h_div, a, b, dst, 0, 0),
         Instr::Mod { dst, a, b } => op(h_mod, a, b, dst, 0, 0),
         Instr::Neg { dst, a } => op(h_neg, a, 0, dst, 0, 0),
@@ -5111,6 +5255,28 @@ fn decode(
             op(bitwise_handler(bop, [h_and, h_or, h_xor, h_shl, h_shr, h_ushr]), a, b, dst, 0, 0)
         }
         Instr::FuseLoadIntBitwise { ldst, val, dst, a, b, op: bop } if b == ldst && a != ldst => {
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if let Some(&next) = code.get(ip + 2).filter(|_| !jump_targets[ip + 2]) {
+                match (bop, next) {
+                    (BitwiseOp::And, Instr::FuseIntEqJump { ldst: tmp, a: x, target, .. }
+                        | Instr::FuseIntNeJump { ldst: tmp, a: x, target, .. })
+                        if x == dst && x != tmp && fits(target) && target as usize > ip + 4 =>
+                    {
+                        let h: Handler = if matches!(next, Instr::FuseIntEqJump { .. }) {
+                            h_mask_branch::<1>
+                        } else {
+                            h_mask_branch::<0>
+                        };
+                        return op(h, a, ldst, dst, 0, lit(val));
+                    }
+                    (BitwiseOp::Ushr, Instr::Bitwise { dst: out, a: x, b: y, op: BitwiseOp::Xor })
+                        if val & 31 != 0 && dst != a && x == a && y == dst =>
+                    {
+                        return op(h_shift_xor, a, ldst, dst, out as u32, lit(val));
+                    }
+                    _ => {}
+                }
+            }
             let h = bitwise_handler(bop, [h_li_and, h_li_or, h_li_xor, h_li_shl, h_li_shr, h_li_ushr]);
             op(h, a, ldst, dst, 0, lit(val))
         }
@@ -5160,6 +5326,17 @@ fn decode(
             op(h_add_int_jump, a, 0, dst, at(target), imm as u32 as u64)
         }
         Instr::LoadGlobal { dst, idx } | Instr::LoadGlobalOrUndefined { dst, idx } if global(idx) => {
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if let Some(&Instr::GetIndex { obj, key, dst: value }) = code.get(ip + 1) {
+                if obj == dst && key != dst && !jump_targets[ip + 1] {
+                    return op(h_global_index::<0>, key, value, dst, idx, 0);
+                }
+            }
+            if let Some(&Instr::GetPropDv { obj, dst: prop, slot, .. }) = code.get(ip + 1) {
+                if obj == dst && !jump_targets[ip + 1] {
+                    return op(h_global_get_dv, prop, 0, dst, idx, slot as u64);
+                }
+            }
             op(h_load_global, 0, 0, dst, idx, 0)
         }
         Instr::StoreGlobal { idx, src } | Instr::StoreGlobalStrict { idx, src } | Instr::StoreGlobalResolved { idx, src }
@@ -5168,6 +5345,30 @@ fn decode(
             op(h_store_global, src, 0, 0, idx, 0)
         }
         Instr::FuseLoadGlobal2 { dst, idx, dst2, idx2 } if global(idx) && global(idx2) => {
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if idx == idx2 && dst != dst2 && ip + 5 < code.len() {
+                if let (
+                    Instr::FuseLoadIntBitwise { ldst, val, dst: mid, a, b, op: shift },
+                    Instr::Bitwise { dst: out, a: left, b: right, op: BitwiseOp::Xor },
+                    Instr::StoreGlobal { idx: to, src } | Instr::StoreGlobalStrict { idx: to, src }
+                        | Instr::StoreGlobalResolved { idx: to, src },
+                ) = (code[ip + 2], code[ip + 4], code[ip + 5]) {
+                    if a == dst2 && b == ldst && ldst != dst2 && ldst != dst && mid != dst
+                        && left == dst && right == mid && out == dst && to == idx && src == out
+                        && !jump_targets[ip + 2..=ip + 5].contains(&true)
+                        && (shift == BitwiseOp::Shl || (shift == BitwiseOp::Ushr && val & 31 != 0))
+                    {
+                        let h: Handler = if shift == BitwiseOp::Shl { h_global_shift_xor::<0> } else { h_global_shift_xor::<1> };
+                        return op(h, dst2, 0, dst, idx, idx2 as u64);
+                    }
+                }
+            }
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            if let Some(&Instr::GetIndex { obj, key, dst: value }) = code.get(ip + 2) {
+                if obj == dst && key == dst2 && dst != dst2 && !jump_targets[ip + 2] {
+                    return op(h_global_index::<1>, key, value, dst, idx, idx2 as u64);
+                }
+            }
             op(h_load_global2, dst2, 0, dst, idx, idx2 as u64)
         }
         Instr::FuseGlobalCmpJump { gdst, idx, a, le, target }
@@ -5276,8 +5477,30 @@ fn decode(
             this_v,
             arg_base,
             argc,
-            ..
-        } => op(h_call_this_dv, callee, this_v, dst, arg_base as u32, argc as u64),
+            name,
+        } => {
+            // Give each numeric getter its own read width and dispatch site.
+            // The name is a hint only: the handler checks the captured native.
+            let dynamic: Handler = h_call_this_dv::<{ usize::MAX }>;
+            #[cfg(target_arch = "x86_64")]
+            let handler = {
+                const GETTERS: [Handler; 8] = [
+                    h_call_this_dv::<0>, h_call_this_dv::<1>, h_call_this_dv::<2>, h_call_this_dv::<3>,
+                    h_call_this_dv::<4>, h_call_this_dv::<5>, h_call_this_dv::<6>, h_call_this_dv::<7>,
+                ];
+                f.string_constants
+                    .get(name as usize)
+                    .and_then(|s| crate::vm::typedarray::dataview_proto_slot(s))
+                    .and_then(|slot| GETTERS.get(slot).copied())
+                    .unwrap_or(dynamic)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let handler = {
+                let _ = name;
+                dynamic
+            };
+            op(handler, callee, this_v, dst, arg_base as u32, argc as u64)
+        }
         Instr::MathOp {
             dst,
             op: mop,
@@ -5289,7 +5512,17 @@ fn decode(
             use crate::bytecode::MathFn as M;
             if callee != crate::bytecode::NO_REG {
                 match (mop, argc) {
-                    (M::Imul, 2) => op(h_math_imul, arg_base, callee, dst, this_v as u32, mop as u64),
+                    (M::Imul, 2) => {
+                        let h: Handler = if matches!(code.get(ip + 1),
+                            Some(&Instr::FuseLoadIntBitwise { ldst, val: 0, a, b, op: BitwiseOp::Or, .. })
+                                if a == dst && b == ldst && a != b && !jump_targets[ip + 1])
+                        {
+                            h_math_imul::<1>
+                        } else {
+                            h_math_imul::<0>
+                        };
+                        op(h, arg_base, callee, dst, this_v as u32, mop as u64)
+                    }
                     (M::Floor | M::Trunc | M::Ceil | M::Abs, 1) => {
                         op(h_math_unary, arg_base, callee, dst, this_v as u32, mop as u64)
                     }
@@ -5362,7 +5595,7 @@ fn decode(
         } if !private(name) => {
             if argc == 1 && named(name, "charCodeAt") {
                 return op(
-                    h_char_code_at,
+                    h_char_code_at::<0>,
                     obj,
                     arg_base,
                     dst,
@@ -5397,7 +5630,14 @@ fn decode(
             arg_base,
             argc,
             name,
-        } => op(h_call_this, callee, this_v, dst, arg_base as u32, argc as u64 | (name as u64) << 32),
+        } => {
+            let handler: Handler = if argc == 1 && named(name, "charCodeAt") {
+                h_char_code_at::<1>
+            } else {
+                h_call_this
+            };
+            op(handler, callee, this_v, dst, arg_base as u32, argc as u64 | (name as u64) << 32)
+        }
         Instr::FuseAddReturn { dst, a, b, src } => op(h_add_return, a, b, dst, src as u32, 0),
         Instr::Return { src } => op(h_return, src, 0, 0, 0, 0),
         Instr::ReturnUndefined => op(h_return_undefined, 0, 0, 0, 0, 0),
@@ -5467,7 +5707,7 @@ fn decode(
         Instr::StrConcatChain { dst, a, b } => op(h_str_chain, a, b, dst, 0, 0),
         Instr::StrAppendInPlace { dst, a, b } => op(h_str_append, a, b, dst, 0, 0),
         Instr::ToStr { dst, a } => op(h_to_str, a, 0, dst, 0, 0),
-        Instr::StrAppendIndex { .. } => op(h_str_append_index, 0, 0, 0, 0, 0),
+        Instr::StrAppendIndex { dst, a, obj, key, scratch } => op(h_str_append_index, a, obj, dst, key as u32, scratch as u64),
         Instr::GetIterator { dst, src } => op(h_get_iterator, src, 0, dst, 0, 0),
         Instr::SuperBase { dst, home_class_id } => op(h_super_base, f.super_static as u16, 0, dst, home_class_id, 0),
         Instr::SuperGet { dst, home_class_id, name } => {
@@ -6812,6 +7052,12 @@ impl<'p> Vm<'p> {
                 return head;
             }
         }
+        // A getter can change global routes and re-enter this function.
+        // Rebuilding its decoded ops would free the outer handler's cursor.
+        // Stay in dispatch until the outer handler settles and leaves.
+        if self.lite.loops.floor != 0 && self.lite.loops.route_epoch != epoch {
+            return head;
+        }
         // A collection due now is the dispatch loop's to run, and under the
         // collector's stress mode every back-edge is.
         if self.heap.gc_requested() || self.gc_stress || !self.loop_globals_env_ok() {
@@ -6931,6 +7177,179 @@ impl<'p> Vm<'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_getter_can_change_routes_and_reenter_its_loop() {
+        let src = r#"
+implicitRoute = 42;
+function collect(source) {
+    var out = "";
+    for (var i = 0; i < 1024; ++i) out += source[0];
+    return out;
+}
+var hits = 0, nested;
+collect("a");
+var result = collect({get 0() {
+    if (++hits === 513) {
+        delete globalThis.implicitRoute;
+        nested = collect("x");
+    }
+    return "z";
+}});
+console.log(hits, result === "z".repeat(1024), nested === "x".repeat(1024), typeof implicitRoute);
+"#;
+        let ast = crate::front::parse_auto(src).expect("parse");
+        let program = crate::compile::compile_program(&ast, src).expect("compile");
+        let mut vm = Vm::new(&program);
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        vm.set_jit_enabled(false);
+        let epoch = vm.global_route_epoch;
+        vm.run().expect("run");
+        assert!(vm.global_route_epoch > epoch);
+        assert_eq!(vm.output, ["1024 true true undefined"]);
+    }
+
+    #[test]
+    fn global_shift_xor_truncation_and_indexed_append_observe_fallbacks() {
+        let src = r#"
+var state = 123;
+var hits = 0;
+function step() {
+  state ^= state << 7;
+  state ^= state >>> 19;
+  if (state === -123) state ^= state >>> 32;
+  state = (state + 0x7135) | 0;
+}
+function collect(source, size) {
+  var out = "";
+  for (var i = 0; i < 12; i++) {
+    step();
+    var offset = (((state >>> 0) / 4294967296) * size) | 0;
+    out += source[offset];
+  }
+  return out;
+}
+var hash = 0;
+for (var j = 0; j < 5000; j++) {
+  if (j === 4100) state = {valueOf() { hits++; return -123; }};
+  var src = j === 3077 ? {get 0(){ hits++; return "z"; }} : "abcdefgh";
+  var s = collect(src, j === 3077 ? 0 : 8);
+  hash = (Math.imul(hash, 33) ^ s.charCodeAt(2)) | 0;
+}
+console.log(hash, state, hits);
+"#;
+        let ast = crate::front::parse_auto(src).expect("parse");
+        let program = crate::compile::compile_program(&ast, src).expect("compile");
+        let mut vm = Vm::new(&program);
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        vm.set_jit_enabled(false);
+        vm.run().expect("run");
+        assert_eq!(vm.output, ["1497884273 941563386 14"]);
+    }
+
+    #[test]
+    fn masked_branch_and_shift_xor_keep_coercions_and_imul_overrides() {
+        let src = r#"
+function mix(x, i) {
+  let flags = 0;
+  if ((i & 31) === 17) flags++;
+  if ((i & 7) === 3 || (i & 3) === 1) flags += 2;
+  let y = x ^ (x >>> 13);
+  return ((Math.imul(y, 101) | 0) + flags) | 0;
+}
+let sum = 0, n = 0;
+const old = Math.imul;
+for (let i = 0; i < 18000; i++) {
+  if (i === 6000) Math.imul = () => 4294967301.5;
+  if (i === 9000) Math.imul = old;
+  let v = i === 12000 ? { valueOf() { n++; return -2; } } : i;
+  sum = (sum + mix(i === 11000 ? 4294967295 : ~i, v)) | 0;
+}
+console.log(sum, n);
+"#;
+        let ast = crate::front::parse_auto(src).expect("parse");
+        let program = crate::compile::compile_program(&ast, src).expect("compile");
+        let mut vm = Vm::new(&program);
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        vm.set_jit_enabled(false);
+        vm.run().expect("run");
+        assert_eq!(vm.output, ["1475388333 3"]);
+    }
+
+    #[test]
+    fn global_indexes_and_captured_char_code_preserve_fallbacks() {
+        // Exercise both subscript forms and change the array type. Calls must
+        // use the function captured before offset restores the prototype.
+        let src = r#"
+var xs = [10,20,30], index = 1, text = "Az!", sum = 0;
+function localRead(k) { var n=0; for(var j=0;j<4000;j++) n+=xs[k]; return n; }
+console.log(localRead(2));
+for(var i=0;i<10000;i++){
+    if(i===2500) xs = new Uint8Array([0,42]);
+    if(i===5000) xs = {0:0, get 1(){ return 12; }};
+    if(i===7500) xs = [9,1];
+    sum+=xs[index];
+    sum+=text.charCodeAt(xs[0] & 1);
+}
+console.log(sum);
+var old=String.prototype.charCodeAt, acc=0;
+function offset(i){ if(i===4999) String.prototype.charCodeAt=old; return 0; }
+for(var i=0;i<8000;i++){
+    if(i===3000) String.prototype.charCodeAt=function(){return 777;};
+    acc+=text.charCodeAt(offset(i));
+}
+console.log(acc);
+var raw = 0;
+for(var j=0;j<9999;j++) raw = (raw ^ (j & 1 ? 0xffffffff : 0x80000000)) >>> 0;
+console.log(raw, (-1 >>> 0), (-2147483648 >>> 0));
+"#;
+        let ast = crate::front::parse_auto(src).expect("parse");
+        let program = crate::compile::compile_program(&ast, src).expect("compile");
+        let mut vm = Vm::new(&program);
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        vm.set_jit_enabled(false);
+        vm.run().expect("run");
+        assert_eq!(vm.output, ["120000", "980000", "1944000", "4294967295 4294967295 2147483648"]);
+    }
+
+    #[test]
+    fn dataview_loop_uses_captured_getter_and_checks_bounds() {
+        // Global argument loads keep [[Get]] separate from the call. The same
+        // warmed site sees a different native, then the original getter again.
+        let src = r#"
+var proto = DataView.prototype, saved = proto.getUint16;
+var dv = new DataView(new ArrayBuffer(4)), offset = 0, sum = 0;
+dv.setUint32(0, 0x80fe0102);
+for (var i = 0; i < 12000; i++) {
+    if (i === 4000) proto.getUint16 = proto.getInt8;
+    if (i === 8000) proto.getUint16 = saved;
+    sum += dv.getUint16(offset, (i & 1) === 1);
+}
+console.log(sum);
+function change() { proto.getUint16 = proto.getUint8; return 0; }
+console.log(dv.getUint16(change()), dv.getUint16(offset));
+proto.getUint16 = saved;
+try {
+    for (var j = 0; j < 6000; j++) {
+        offset = j === 5000 ? 3 : 0;
+        dv.getUint16(offset);
+    }
+} catch (e) { console.log(e.name, j); }
+var words = [0, 2147483647, 2147483648, 4294967295], total = 0;
+for (var k = 0; k < 12000; k++) {
+    dv.setUint32(0, words[k & 3], (k & 4) === 0);
+    total += dv.getUint32(0, (k & 4) === 0);
+}
+console.log(total);
+"#;
+        let ast = crate::front::parse_auto(src).expect("parse");
+        let program = crate::compile::compile_program(&ast, src).expect("compile");
+        let mut vm = Vm::new(&program);
+        #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        vm.set_jit_enabled(false);
+        vm.run().expect("run");
+        assert_eq!(vm.output, ["392184000", "33022 128", "RangeError 5000", "25769803770000"]);
+    }
 
     /// Loops through every kind of handler (arithmetic on Int32s and
     /// doubles, a script's globals, typed arrays, arrays, own and inherited

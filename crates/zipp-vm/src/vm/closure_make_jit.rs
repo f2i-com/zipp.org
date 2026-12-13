@@ -755,15 +755,12 @@ pub(crate) extern "win64" fn jit_array_ctor(
         }
         let read = |offset: usize| Value::from_bits(unsafe { *regs.add(arg_base + offset) });
         let arr = if argc == 1 && read(0).is_number() {
-            let n = read(0).as_f64();
-            if n < 0.0
-                || n.fract() != 0.0
-                || n > u32::MAX as f64
-                || n as usize > crate::vm::MAX_DENSE_ARRAY_LEN
-            {
+            let Some(n) = Vm::valid_array_length(read(0).as_f64())
+                .filter(|&len| len as usize <= crate::vm::MAX_DENSE_ARRAY_LEN)
+            else {
                 // RangeError / sparse virtual-length: interpreter semantics.
                 return crate::codegen::SELF_CALL_DEOPT;
-            }
+            };
             let n = n as usize;
             let mut v = if n > 0 {
                 vm.heap.take_arr_buf(n)

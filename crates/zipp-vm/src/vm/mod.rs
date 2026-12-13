@@ -142,6 +142,13 @@ pub(crate) const COLL_LOOKUP_MEMO_SLOTS: usize = COLL_LOOKUP_MEMO_BUCKETS * 2;
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 env_off_switch! {
+    /// `ZIPP_NO_CLASS_MEMO_COMPACT=1`: restore the legacy 256 KB `class_prop_memo`
+    /// (4096 buckets) instead of the L2-friendly 64 KB size (1024 buckets, Step 53D).
+    fn class_memo_compact_enabled() = "ZIPP_NO_CLASS_MEMO_COMPACT"
+}
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+env_off_switch! {
     /// `ZIPP_NO_COLL_LOOKUP_MEMO=1`: bypass `<stub:coll_lookup>` and its
     /// version-guarded Map/Set lookup memo, calling `jit_coll_lookup_direct`
     /// directly (same-binary A/B).
@@ -208,9 +215,8 @@ env_off_switch! {
 }
 
 env_off_switch! {
-    /// `ZIPP_NO_REGEX_REPLACE_FAST=1`: disable unified `ascii_dispatch_cached`
-    /// early no-match short-circuiting and direct pure-D3 callable execution in
-    /// `jit_str_replace_direct_reg` / `regex_replace_ascii` (same-binary A/B).
+    /// `ZIPP_NO_REGEX_REPLACE_FAST=1` disables direct JIT no-match probes
+    /// and pure-D3 callable replacements. The VM still scans for matches.
     #[cfg(not(feature = "safe-sandbox"))]
     fn regex_replace_fast_enabled() = "ZIPP_NO_REGEX_REPLACE_FAST"
 }
@@ -658,9 +664,17 @@ pub(crate) const SHAPE_PROP_CLASS_MISS: u32 = 0x8000_0002;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const CLASS_PROP_MEMO_BUCKETS: usize = 4096;
 
+/// Compact buckets of `Vm::class_prop_memo` (1024 × 2 × 32B = 64 KB, L2-resident).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const CLASS_PROP_MEMO_BUCKETS_COMPACT: usize = 1024;
+
 /// Total slots of `Vm::class_prop_memo` (`CLASS_PROP_MEMO_BUCKETS * 2`).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const CLASS_PROP_MEMO_SLOTS: usize = CLASS_PROP_MEMO_BUCKETS * 2;
+
+/// Total compact slots of `Vm::class_prop_memo` (`CLASS_PROP_MEMO_BUCKETS_COMPACT * 2`).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const CLASS_PROP_MEMO_SLOTS_COMPACT: usize = CLASS_PROP_MEMO_BUCKETS_COMPACT * 2;
 
 /// Cached class-chain method or proved-absent lookup result (`value_bits`)
 /// keyed by `(class_id, key_id)`, guarded by `version_of(class_id)`,
@@ -1130,11 +1144,12 @@ impl DvCacheSlot {
                 }
                 let raw = unsafe { (p.add(pos) as *const u32).read_unaligned() };
                 let u = if little { u32::from_le(raw) } else { u32::from_be(raw) };
-                Some(if u <= i32::MAX as u32 {
-                    Value::int(u as i32)
-                } else {
-                    Value::num(u as f64)
-                })
+                // All u32 values are exactly representable. Select the integer
+                // tag or the double directly for data with unpredictable high bits.
+                let int = Value::int(u as i32).bits();
+                let double = (u as f64).to_bits();
+                let high = ((u as i32) >> 31) as u64;
+                Some(Value::from_bits((int & !high) | (double & high)))
             }
             2 => {
                 if self.byte_len < 2 || pos > self.byte_len - 2 {
@@ -2005,9 +2020,9 @@ pub(crate) struct RegexpLastLazy {
     /// the units -- the same text `exec` matched against, recomputed on the
     /// rare read instead of copied for every match.
     pub ascii: bool,
-    /// True when any capture range (`ranges[1]` or `ranges[4..13]`) may be
-    /// `Some`, so a subsequent zero-capture match knows whether to clear them.
-    pub has_caps: bool,
+    /// Number of current $1..$9 ranges. Ignore the rest until a getter
+    /// materialises them. The lastParen range is independent of this cap.
+    pub capture_count: u8,
     /// Starting byte offset within `subj` for fused `str.slice(start).match(re)`
     /// ASCII matches (`0` for whole-string matches). When non-zero, `regexp_last[0]`
     /// holds `Value::UNDEFINED` until materialised (unless overwritten by `RegExp.input = x`).
@@ -3730,15 +3745,9 @@ pub struct Vm<'p> {
     /// (idx, version, name_id, kind); idx == u32::MAX is empty.
     pub(crate) coll_proof_cache: [(u32, u32, u8, u8); COLL_PROOF_SLOTS],
     microtasks: std::collections::VecDeque<Microtask>,
-    /// B214: the microtask currently EXECUTING, kept reachable for the GC.
-    /// `drain_microtasks` used to suspend collection for each task's whole
-    /// scope instead — but a top-level-await module's entire body is ONE
-    /// microtask, so a TLA program ran with GC off (npm-nanoid: 1 minor for
-    /// 240k allocs, peak 241k slots vs the 16k budget; a long-lived TLA
-    /// server shape grows without bound). Rooting the in-flight task lets
-    /// the interpreter's ordinary safepoints work inside resumed bodies.
-    /// Saved/restored around nested drains.
-    current_microtask: Option<Microtask>,
+    /// The executing job and any callers suspended by nested drains.
+    /// All remain GC roots while callbacks and resumed modules allocate.
+    active_microtasks: Vec<Microtask>,
     /// How many jobs at the front of `microtasks` were already queued when
     /// the last collection finished. Every Value they hold was a root of that
     /// collection and survived it, so it is OLD now, and a job never changes
@@ -4754,18 +4763,9 @@ pub struct Vm<'p> {
     /// GC roots for the VM's lifetime, and never resized, transferred or
     /// detached, so the host's view stays over the bytes it was given.
     pub(crate) pinned_buffers: rustc_hash::FxHashSet<u32>,
-    /// Heap indices of objects that have the [[ErrorData]] internal slot (real
-    /// Error instances — built-in error ctors, internal throws, and
-    /// `class X extends Error` instances). Distinguishes a true error from a
-    /// plain object that merely inherits Error.prototype (which `is_error_instance`
-    /// cannot, being prototype-chain based); drives `Error.prototype.stack`'s
-    /// getter. Pruned on GC sweep. Written once for every error made and
-    /// removed once for every error collected, so it is a bit a slot: as a
-    /// hashed set of slots those two were 7% of a throw-and-catch loop.
-    error_data: crate::slot_table::SlotSet,
-    /// The stack each error object was created on, for Error.prototype.stack`r
-    /// (error_stack): its frames until the first read, then that read's text.
-    /// Pruned on GC sweep with error_data.
+    /// Presence is [[ErrorData]], including an empty stack for an error
+    /// created outside a running frame. The first stack read replaces the
+    /// frames with text without dropping the brand. Pruned on GC sweep.
     error_stacks: crate::slot_table::SlotTable<error_stack::ErrorStack>,
     /// The name the main program's frames give their script in a stack, as
     /// the host supplies it (the zipp command, a file's path); None is
@@ -6486,33 +6486,21 @@ impl<'p> Vm<'p> {
     /// `SetProp`, and `CallMethod` string constant in `func_id`, returning a
     /// dense slice indexed by `name_idx` (`0` for unused non-property constants).
     pub(crate) fn build_prop_key_ids(&mut self, func_id: u32) -> Vec<u32> {
-        let f = func_id as usize;
-        let code_len = self.func(f).code.len();
-        let mut max_name: usize = 0;
-        let mut has_prop = false;
-        for ip in 0..code_len {
-            let name = match self.func(f).code[ip] {
-                crate::bytecode::Instr::GetProp { name, .. }
-                | crate::bytecode::Instr::SetProp { name, .. }
-                | crate::bytecode::Instr::CallMethod { name, .. } => name as usize,
-                _ => continue,
-            };
-            has_prop = true;
-            if name >= max_name {
-                max_name = name + 1;
-            }
-        }
-        if !has_prop {
-            return Vec::new();
-        }
-        let mut out = vec![0u32; max_name];
-        for ip in 0..code_len {
-            let name = match self.func(f).code[ip] {
+        let proto = self.func(func_id as usize);
+        let mut out = Vec::new();
+        for instr in &proto.code {
+            let name = match *instr {
                 crate::bytecode::Instr::GetProp { name, .. }
                 | crate::bytecode::Instr::SetProp { name, .. }
                 | crate::bytecode::Instr::CallMethod { name, .. } => name,
                 _ => continue,
             };
+            if name as usize >= out.len() {
+                if out.is_empty() {
+                    out.reserve(proto.string_constants.len().min(32));
+                }
+                out.resize(name as usize + 1, 0);
+            }
             if out[name as usize] == 0 {
                 out[name as usize] = self.prop_key_id(func_id, name);
             }

@@ -34,6 +34,7 @@ impl<'p> Vm<'p> {
     /// slot-table probe, and one whose table names no element (a RegExp match
     /// result's `index`/`input`/`groups`) returns before spelling the key and
     /// scanning for it.
+    #[inline]
     pub(crate) fn array_index_override(&self, arr_idx: u32, i: usize) -> Option<(PropAttr, Value)> {
         let m = self.arr_props.get(&arr_idx)?;
         if !m.has_element_key() {
@@ -335,6 +336,37 @@ impl<'p> Vm<'p> {
                     && i >= self.js_array_len(arr_idx)))
     }
 
+    /// ArraySetLength computes ToUint32(value) and ToNumber(value)
+    /// separately before any descriptor checks. Only an actual Number can
+    /// take the constructor's validation path without observable coercions.
+    pub(crate) fn coerce_array_length(&mut self, value: Value) -> Result<u32, Thrown> {
+        let len = if value.is_number() {
+            Self::valid_array_length(value.as_f64())
+        } else {
+            let n = crate::vm::to_uint32(self.to_number_strict(value)?);
+            (self.to_number_strict(value)? == n as f64).then_some(n)
+        };
+        len.ok_or_else(|| Thrown::from_static("RangeError: Invalid array length"))
+    }
+
+    /// Assignment and Reflect.set on the array itself. Coercion can make
+    /// length non-writable. A sealed array can still have writable length,
+    /// so consult the frozen flag separately from the shrink blocker.
+    pub(crate) fn array_write_length(&mut self, idx: u32, value: Value) -> Result<bool, Thrown> {
+        let len = self.coerce_array_length(value)? as usize;
+        if self.array_length_nonwritable.contains(&idx)
+            || self.arr_props.get(&idx).is_some_and(|m| m.frozen)
+        {
+            return Ok(false);
+        }
+        // Delete down to the highest non-configurable index. A partial
+        // shrink still returns false, which a strict assignment turns into
+        // a TypeError after the length and sparse elements have changed.
+        let blocked = self.array_shrink_blocker(idx, len);
+        self.array_apply_length(idx, blocked.map_or(len, |i| i + 1));
+        Ok(blocked.is_none())
+    }
+
     /// ArraySetLength truncation blocker: the highest NON-configurable own array
     /// index `>= new_len` (it survives the shrink and the final length becomes
     /// blocker + 1). A defineProperty'd override in `arr_props` can be
@@ -427,161 +459,63 @@ impl<'p> Vm<'p> {
         self.require_object_coercible(props)?;
         let props = self.to_object(props)?;
         let pidx = props.heap_index();
-        // ObjectDefineProperties step 3 is `props.[[OwnPropertyKeys]]()`, so the
-        // walk is in OWN-KEY order — array indices ascending, then the string
-        // keys in insertion order, then the symbol keys — NOT the raw insertion
-        // order, in which zipp interleaves its `@@`-prefixed symbol keys with
-        // the string ones. The difference is observable as the order of the
-        // [[DefineOwnProperty]] calls on a Proxy target.
-        let enum_keys = |m: &ObjMap| -> Vec<String> {
-            let ordered = spec_key_order_map(&m);
-            let live = |i: &usize| m.attr_at(*i).enumerable;
-            ordered
-                .iter()
-                .filter(|i| live(i) && !is_hidden_key(m.key_at(**i)))
-                .chain(
-                    ordered
-                        .iter()
-                        .filter(|i| live(i) && is_hidden_key(m.key_at(**i))),
-                )
-                .map(|i| m.key_at(*i).to_owned())
-                .collect()
-        };
-        // A PROXY descriptor bag follows the spec protocol exactly:
-        // props.[[OwnPropertyKeys]]() (the ownKeys trap, or the target's
-        // ordinary integer-first key order when absent), then per key
-        // [[GetOwnProperty]] (the gopd trap — an undefined or non-enumerable
-        // result skips the key), then Get + ToPropertyDescriptor, with ALL
-        // descriptors collected/validated BEFORE any define lands on `obj`
-        // (defineProperties/proxy-no-ownkeys-returned-keys-order).
-        if self.proxy_parts(pidx).is_some() {
-            // `keys`/`pending` hold Values across user trap calls — hold GC off.
-            let _gc = self.gc_lock_guard();
-            let keys_arr = self.object_own_keys(props)?;
-            let keys = self.array_snapshot(keys_arr.heap_index());
-            let mut pending: Vec<(String, Value)> = Vec::new();
-            for kv in keys {
-                let k = self.key_of(kv);
-                let desc = self.proxy_gopd(props, &k)?.unwrap_or(Value::UNDEFINED);
-                if desc == Value::UNDEFINED {
-                    continue;
-                }
-                let en = self.get_prop(desc, "enumerable")?;
-                if !self.truthy(en) {
-                    continue;
-                }
-                let desc_obj = self.get_prop(props, &k)?;
-                // ToPropertyDescriptor (validation), its getters run once.
-                let record = self.descriptor_record(desc_obj)?;
-                pending.push((k, record));
-            }
-            for (k, d) in pending {
-                self.object_define_property(obj, &k, d)?;
-            }
-            return Ok(());
-        }
-        // OwnPropertyKeys(ToObject(props)) filtered to enumerable. The descriptor
-        // bag may be any object — a function (own props in fn_props) or an exotic
-        // object (arr_props) — not only a plain Object.
+        // Snapshot keys first, including non-enumerable keys. An earlier
+        // getter can change a later key's enumerability before its turn.
+        let _gc = self.gc_lock_guard(); // Pending fields survive user calls.
         let keys: Vec<String> = match self.heap.get(pidx) {
-            HeapObj::Object(m) => enum_keys(m),
-            HeapObj::Func(_)
-            | HeapObj::Closure { .. }
-            | HeapObj::Bound { .. }
-            | HeapObj::Wrapped { .. }
-            | HeapObj::Native(_)
-            | HeapObj::NativeClosure { .. }
-            | HeapObj::BoundResolver { .. }
-            | HeapObj::CombinatorResolver { .. } => {
-                self.fn_props.get(&pidx).map(enum_keys).unwrap_or_default()
-            }
-            // A boxed String (e.g. `Object.create(O, "abc")` → ToObject) exposes its
-            // char indices as own enumerable keys; reading each yields a char string,
-            // which then fails ToPropertyDescriptor (a non-object) → TypeError.
-            HeapObj::Boxed { kind: 0, value } => {
-                let v = *value;
-                let n = self.heap.str_units(v.heap_index()).unwrap_or(0);
-                let mut ks: Vec<String> = (0..n).map(|i| i.to_string()).collect();
-                // Plus any own enumerable properties added to the String wrapper.
-                if let Some(m) = self.arr_props.get(&pidx) {
-                    ks.extend(enum_keys(m));
+            HeapObj::Object(m) => {
+                // Avoid creating a JS array and string values for ordinary
+                // bags. Integer keys lead and symbols follow the strings.
+                let order = spec_key_order_map(m);
+                let mut keys = Vec::with_capacity(order.len());
+                for symbols in [false, true] {
+                    for &i in &order {
+                        let k = m.key_at(i);
+                        if is_hidden_key(k) == symbols {
+                            keys.push(k.to_owned());
+                        }
+                    }
                 }
-                ks
+                keys
             }
-            _ => self.arr_props.get(&pidx).map(enum_keys).unwrap_or_default(),
+            _ => {
+                // Proxy ownKeys order, array indices and exotic own keys.
+                let keys = self.object_own_keys(props)?;
+                self.array_snapshot(keys.heap_index())
+                    .into_iter()
+                    .map(|kv| self.key_of(kv))
+                    .collect()
+            }
         };
-        // Same two-phase protocol as the Proxy branch: every descriptor is read
-        // and validated (ToPropertyDescriptor) BEFORE any define lands, so a
-        // later invalid or throwing descriptor leaves `obj` untouched. A key an
-        // earlier getter deleted (or made non-enumerable) is skipped — the
-        // spec re-reads [[GetOwnProperty]] per key.
-        let _gc = self.gc_lock_guard(); // `pending` holds descriptor Values
-        let mut pending: Vec<(String, Value)> = Vec::with_capacity(keys.len());
+        // Read and validate every descriptor before the first definition.
+        // These internal records have no prototype or observable field reads.
+        let mut pending = Vec::with_capacity(keys.len());
         for k in keys {
-            if !self.own_enumerable_now(pidx, &k) {
+            let enumerable = match self.heap.get(pidx) {
+                HeapObj::Array(_) => {
+                    let i = canonical_u32_key(&k).map(|i| i as usize);
+                    self.array_key_still_enumerable(pidx, i, &k)
+                }
+                HeapObj::Object(_) | HeapObj::Proxy { .. } | HeapObj::Class(_)
+                | HeapObj::Boxed { kind: 0, .. } | HeapObj::TypedArray { .. } => {
+                    self.own_is_enumerable_dyn(props, &k)?
+                }
+                // Other callables and exotics store their own properties
+                // in side tables. Their synthetic keys are non-enumerable.
+                _ => self.fn_props.get(&pidx)
+                    .or_else(|| self.arr_props.get(&pidx))
+                    .is_some_and(|m| m.pos(&k).is_some_and(|i| m.attr_at(i).enumerable)),
+            };
+            if !enumerable {
                 continue;
             }
             let desc = self.get_prop(props, &k)?;
-            let record = self.descriptor_record(desc)?;
-            pending.push((k, record));
+            pending.push((k, self.read_descriptor(desc)?));
         }
-        for (k, desc) in pending {
-            self.object_define_property(obj, &k, desc)?;
+        for (k, fields) in &pending {
+            self.define_property_record(obj, k, fields)?;
         }
         Ok(())
-    }
-
-    /// ToPropertyDescriptor(`desc`) — running its field getters exactly once —
-    /// captured as a fresh plain object holding just the present fields, so
-    /// the later [[DefineOwnProperty]] re-reads the record, not user code.
-    fn descriptor_record(&mut self, desc: Value) -> Result<Value, Thrown> {
-        let (value, get, set, wr, en, cf) = self.read_descriptor(desc)?;
-        let mut m = ObjMap::new();
-        if let Some(v) = value {
-            m.set("value", v);
-        }
-        if let Some(w) = wr {
-            m.set("writable", Value::bool(w));
-        }
-        if let Some(g) = get {
-            m.set("get", g);
-        }
-        if let Some(s) = set {
-            m.set("set", s);
-        }
-        if let Some(e) = en {
-            m.set("enumerable", Value::bool(e));
-        }
-        if let Some(c) = cf {
-            m.set("configurable", Value::bool(c));
-        }
-        Ok(Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m)))))
-    }
-
-    /// Is `key` still an own ENUMERABLE property of the descriptor bag `pidx`
-    /// (an ordinary object, a callable, a String wrapper or another exotic —
-    /// the same stores `object_define_properties` collected its keys from)?
-    fn own_enumerable_now(&self, pidx: u32, key: &str) -> bool {
-        let side = |m: Option<&ObjMap>| {
-            m.and_then(|m| m.pos(key).map(|i| m.attr_at(i).enumerable))
-                .unwrap_or(false)
-        };
-        match self.heap.get(pidx) {
-            HeapObj::Object(m) => side(Some(m)),
-            HeapObj::Func(_)
-            | HeapObj::Closure { .. }
-            | HeapObj::Bound { .. }
-            | HeapObj::Wrapped { .. }
-            | HeapObj::Native(_)
-            | HeapObj::NativeClosure { .. }
-            | HeapObj::BoundResolver { .. }
-            | HeapObj::CombinatorResolver { .. } => side(self.fn_props.get(&pidx)),
-            HeapObj::Boxed { kind: 0, value } => {
-                let n = self.heap.str_units(value.heap_index()).unwrap_or(0);
-                canonical_index_str(key).is_some_and(|i| i < n) || side(self.arr_props.get(&pidx))
-            }
-            _ => side(self.arr_props.get(&pidx)),
-        }
     }
 
     /// The `(name, length)` of a callable value (function, closure, or class) for

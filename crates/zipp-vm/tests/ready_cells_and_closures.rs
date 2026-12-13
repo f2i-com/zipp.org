@@ -114,6 +114,28 @@ for (let i = 0; i < 500; i++) {
 }
 out.push("hygiene-stale=" + stale);
 
+// 6. Alternate batches of strict method and bare calls to the same factory.
+// Escaping arrows must keep their lexical receiver across nursery recycling.
+function makeReader(value) {
+  "use strict";
+  return () => this === undefined ? value : value + this.delta;
+}
+function checkReaders(host) {
+  const readers = [];
+  let correct = 0;
+  for (let batch = 0; batch < 32; batch++) {
+    for (let i = 0; i < 64; i++) {
+      readers[i] = batch & 1 ? makeReader(i) : host.makeReader(i);
+    }
+    const delta = batch & 1 ? 0 : host.delta;
+    for (let i = 0; i < 64; i++) {
+      if (readers[i]() === i + delta) correct++;
+    }
+  }
+  return correct;
+}
+out.push("receivers=" + checkReaders({ makeReader, delta: 100 }));
+
 for (const line of out) print(line);
 "#;
 
@@ -129,6 +151,7 @@ fn ready_cells_and_closures_answers_as_node() {
             "class-arrows=300",
             "eval-scope=20900",
             "hygiene-stale=0",
+            "receivers=2048",
         ]
     );
 }

@@ -1672,6 +1672,7 @@ impl Jit {
                 ext_end,
                 globals_base_helper,
                 helpers,
+                &mut self.shared_stubs[helpers.inline_store_lane_ok as usize],
                 const_strs,
                 &TaPinPlan::default(),
                 leaf_plan,

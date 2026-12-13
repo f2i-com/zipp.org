@@ -1051,13 +1051,14 @@ impl Vm<'_> {
         if let Some((v, _, _)) = &self.pending_await {
             root_val!(*v);
         }
-        // B214: the queue AND the in-flight task (see `current_microtask`).
+        // The queue prefix may be old. Every active job can acquire new
+        // roots during execution, even when the queue is empty.
         let fresh = if minor && old_jobs_skip_enabled() {
             self.microtasks_old.min(self.microtasks.len())
         } else {
             0
         };
-        for mt in self.microtasks.range(fresh..).chain(self.current_microtask.iter()) {
+        for mt in self.microtasks.range(fresh..).chain(&self.active_microtasks) {
             match mt {
                 Microtask::Reaction {
                     callback,
@@ -1616,7 +1617,6 @@ impl Vm<'_> {
         self.shared_buffers.retain_marked(&marks);
         self.immutable_buffers.retain_marked(&marks);
         self.pinned_buffers.retain_marked(&marks);
-        self.error_data.retain(|&k| marks[k as usize]);
         self.error_stacks.retain_marked(&marks);
         self.notified_rejections.retain(|&k| marks[k as usize]);
         self.arguments_objs.retain_marked(&marks);
@@ -1693,13 +1693,8 @@ impl Vm<'_> {
     /// `mark_roots`; keyed directed edges such as `closure_home` are traced
     /// from their reachable holder instead. Cost is O(roots + young live +
     /// dirty edge lists + entries of every registered weak container),
-    /// otherwise independent of the old heap — the ephemeron fixpoint and the
-    /// weak sweep still visit each live WeakMap/WeakSet/FinalizationRegistry
-    /// in full, so a large long-lived WeakMap is paid for at every minor. The
-    /// term the stage-1 full mark
-    /// still paid on every minor (B120's refutation), and the whole
-    /// economics flip of stage 3: regex-log-scan's ~128ms/run of 95.8%-old
-    /// trace work simply stops happening at minors.
+    /// except that weak maps and sets normally visit only positions
+    /// recorded in this epoch. Shifting those positions forces a full scan.
     #[inline(never)]
     fn gc_minor(&mut self, n: usize) {
         self.gc_runs += 1;
@@ -1711,10 +1706,9 @@ impl Vm<'_> {
         // Every non-young slot (old, pinned prefix, free tombstone) is
         // presumed live: the shared root walk and the unchanged `trace_edges`
         // push only unmarked — i.e. YOUNG — objects from here on. W10: the
-        // vector is CACHED between minors (a fresh O(heap) build per minor
-        // measured 25.4ms/run on async-promise-chain — B123); the take
-        // re-derives it in O(young log). Equivalence with the fresh build is
-        // re-proven per minor under the verifier.
+        // vector is cached between minors. Sparse updates touch only the
+        // young log. Dense updates read the generation bytes in order.
+        // The verifier checks both paths against a fresh build.
         let mut marks = self.heap.take_nonyoung_marks();
         if nursery_verify::enabled() {
             let fresh = self.heap.gen_nonyoung_marks();
@@ -1821,7 +1815,7 @@ impl Vm<'_> {
         // it for the next threshold. Skipped under stress: epochs of ~1 alloc
         // make the ratio noise, and stress ignores gc_threshold anyway.
         if !self.gc_stress {
-            self.heap.adapt_young_budget(log_len - swept, allocated);
+            self.heap.adapt_young_budget(log_len - swept, allocated, self.globals.len());
         }
         // A minor prunes only what it FREED (see `prune_freed_minor`); the
         // whole-table retains are the major's. Recycled `ready` slots are
@@ -1833,28 +1827,7 @@ impl Vm<'_> {
         self.prune_freed_minor(&freed[free_before..], &ready, &marks);
         self.heap.restore_free(freed);
         self.heap.restore_young(ready);
-        // W10: restore the freed slots to TRUE (their tombstones are OLD) —
-        // survivors were already set true by the trace — and the vector is
-        // all-true again: exactly the next minor's base. Stash it for reuse.
-        // A ready object's slot goes back to true too: the next minor finds
-        // it in the young log, as it finds every young slot.
-        const MARKS_PREFETCH: usize = 16;
-        let freed_suffix = &self.heap.free_indices()[free_before..];
-        let mptr = marks.as_ptr();
-        for (j, &i) in freed_suffix.iter().enumerate() {
-            if j + MARKS_PREFETCH < freed_suffix.len() {
-                crate::heap::prefetch_line(mptr.wrapping_add(freed_suffix[j + MARKS_PREFETCH] as usize));
-            }
-            marks[i as usize] = true;
-        }
-        let young_slice = self.heap.young_log();
-        for (j, &i) in young_slice.iter().enumerate() {
-            if j + MARKS_PREFETCH < young_slice.len() {
-                crate::heap::prefetch_line(mptr.wrapping_add(young_slice[j + MARKS_PREFETCH] as usize));
-            }
-            marks[i as usize] = true;
-        }
-        self.heap.stash_nonyoung_marks(marks);
+        self.heap.finish_minor_marks(marks, free_before);
         // Dirty holders' young referents were just promoted: their edges are
         // old→old now, so they go back to clean (the scan roots persist).
         self.heap.remset_reset();
@@ -2033,7 +2006,6 @@ impl Vm<'_> {
         prune_both!(self.dispose_stacks);
         // A derived Error or AsyncDisposableStack is an ordinary class
         // instance whose empty slab can be recycled by ready_reset.
-        prune_both!(self.error_data);
         prune_both!(self.error_stacks);
         prune_both!(self.async_stacks);
         // Cell and closure side tables (needed for recycled ready cells/closures).
@@ -2171,19 +2143,26 @@ impl Vm<'_> {
             }
         }
 
-        while let Some(idx) = stack.pop() {
-            // `idx` has just transitioned to marked. Activate every reachable
-            // map entry waiting on it before tracing the object's ordinary
-            // outgoing edges.
-            self.mark_values_waiting_on(idx, marks, stack, n, &mut pending);
-            self.trace_edges(idx, marks, stack, n);
+        self.drain_ephemerons(marks, stack, n, &mut pending);
+    }
 
-            // A WeakMap can itself become reachable as an ephemeron value.
-            // Check the cheap HeapObj tag BEFORE scanning `weak_containers`.
+    /// Each newly marked key activates its waiting values. A map reached
+    /// this way may itself have edges to queue.
+    #[inline(never)]
+    fn drain_ephemerons(
+        &self,
+        marks: &mut [bool],
+        stack: &mut Vec<u32>,
+        n: usize,
+        pending: &mut PendingEphemerons,
+    ) {
+        while let Some(idx) = stack.pop() {
+            self.mark_values_waiting_on(idx, marks, stack, n, pending);
+            self.trace_edges(idx, marks, stack, n);
             if matches!(self.heap.get(idx), HeapObj::WeakMap { .. })
                 && pending.scanned_maps.insert(idx)
             {
-                self.queue_weak_map_edges_fx(idx, marks, stack, n, &mut pending);
+                self.queue_weak_map_edges_fx(idx, marks, stack, n, pending);
             }
         }
     }
@@ -2230,140 +2209,142 @@ impl Vm<'_> {
         }
     }
 
-    /// Clear dead weak edges before their slots enter the free list. This
-    /// prevents an old WeakRef/token from observing a later occupant of the
-    /// recycled index and turns dead finalization targets into cleanup cells.
+    /// Clear weak edges before recycling slots. A full scan can compact an
+    /// unindexed collection. Indexed ones must keep their positions until
+    /// all the dead keys have been removed from their indexes. Return whether
+    /// a WeakMap changed so minors can invalidate the lookup memo.
+    #[inline(never)]
+    fn sweep_weak_container(
+        &mut self,
+        idx: u32,
+        indexed: bool,
+        marks: &[bool],
+        dead_indexed: &mut Vec<(u32, Value, usize)>,
+    ) -> bool {
+        let dead = |v: Value| {
+            v.is_heap() && !marks.get(v.heap_index() as usize).copied().unwrap_or(false)
+        };
+        match self.heap.get_mut(idx) {
+            HeapObj::WeakMap { keys, vals } if !indexed => {
+                let mut write = 0;
+                for read in 0..keys.len() {
+                    let key = keys[read];
+                    if key.is_heap() && !dead(key) {
+                        if write != read {
+                            keys[write] = key;
+                            vals[write] = vals[read];
+                        }
+                        write += 1;
+                    }
+                }
+                let changed = write != keys.len();
+                keys.truncate(write);
+                vals.truncate(write);
+                changed
+            }
+            HeapObj::WeakSet(items) if !indexed => {
+                items.retain(|&key| key.is_heap() && !dead(key));
+                false
+            }
+            HeapObj::WeakMap { keys, vals } => {
+                let before = dead_indexed.len();
+                for (pos, key) in keys.iter_mut().enumerate() {
+                    if dead(*key) {
+                        dead_indexed.push((idx, *key, pos));
+                        *key = Value::HOLE;
+                        vals[pos] = Value::UNDEFINED;
+                    }
+                }
+                dead_indexed.len() != before
+            }
+            HeapObj::WeakSet(items) => {
+                for (pos, key) in items.iter_mut().enumerate() {
+                    if dead(*key) {
+                        dead_indexed.push((idx, *key, pos));
+                        *key = Value::HOLE;
+                    }
+                }
+                false
+            }
+            HeapObj::WeakRef(target) => {
+                if dead(*target) {
+                    *target = Value::UNDEFINED;
+                }
+                false
+            }
+            HeapObj::FinalizationRegistry(fr) => {
+                let crate::heap::FinRegData { cells, cleared, cleanup_queued, .. } = &mut **fr;
+                // A dead unregister token must not alias a reused heap slot.
+                for cell in cleared.iter_mut().chain(cells.iter_mut()) {
+                    if dead(cell.token) {
+                        cell.token = Value::UNDEFINED;
+                    }
+                }
+                for pos in (0..cells.len()).rev() {
+                    if dead(cells[pos].target) {
+                        let mut cell = cells.swap_remove(pos);
+                        cell.target = Value::UNDEFINED;
+                        cleared.push(cell);
+                    }
+                }
+                if !cleared.is_empty() && !*cleanup_queued {
+                    *cleanup_queued = true;
+                    self.microtasks.push_back(Microtask::FinalizationCleanup { registry: idx });
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn prune_weak_indexes(&mut self, dead_indexed: Vec<(u32, Value, usize)>) {
+        // Removing a key needs its original position. Compact only once all
+        // positions have been consumed, while key objects are still intact.
+        for &(idx, key, pos) in &dead_indexed {
+            self.weak_coll_index_remove(idx, key, pos);
+        }
+        let mut last = None;
+        for (idx, _, _) in dead_indexed {
+            if last != Some(idx) {
+                self.weak_coll_compact_if_sparse(idx);
+                last = Some(idx);
+            }
+        }
+    }
+
     fn process_weak_references(&mut self, marks: &[bool], n: usize) {
+        let marks = &marks[..n];
         let mut weak_containers = std::mem::take(&mut self.weak_containers);
-        // An indexed WeakMap/WeakSet tombstones its dead entries and drops
-        // them from its index in place (`dead_indexed`), as `delete` does;
-        // compacting it would shift every later slot and cost an index rebuild
-        // over every entry at the next lookup. An unindexed one compacts.
-        let mut dead_indexed: Vec<(u32, Value, usize)> = Vec::new();
-        let mut cleanup_jobs = Vec::new();
-        weak_containers.retain(|&raw_idx| {
-            let idx = raw_idx as usize;
-            idx < n
-                && marks[idx]
+        let mut dead_indexed = Vec::new();
+        weak_containers.retain(|&idx| {
+            (idx as usize) < n
+                && marks[idx as usize]
                 && matches!(
-                    self.heap.get(raw_idx),
+                    self.heap.get(idx),
                     HeapObj::WeakMap { .. }
                         | HeapObj::WeakSet(_)
                         | HeapObj::WeakRef(_)
                         | HeapObj::FinalizationRegistry(_)
                 )
         });
-        for &raw_idx in &weak_containers {
-            let idx = raw_idx as usize;
-            if idx >= n || !marks[idx] {
-                continue;
-            }
-            let indexed = self.collection_index.contains_key(&raw_idx);
-            let dead = |v: Value| {
-                v.is_heap() && ((v.heap_index() as usize) >= n || !marks[v.heap_index() as usize])
-            };
-            match self.heap.get_mut(raw_idx) {
-                HeapObj::WeakMap { keys, vals } if indexed => {
-                    for pos in 0..keys.len() {
-                        if dead(keys[pos]) {
-                            dead_indexed.push((raw_idx, keys[pos], pos));
-                            keys[pos] = Value::HOLE;
-                            vals[pos] = Value::UNDEFINED;
-                        }
-                    }
-                }
-                HeapObj::WeakSet(items) if indexed => {
-                    for pos in 0..items.len() {
-                        if dead(items[pos]) {
-                            dead_indexed.push((raw_idx, items[pos], pos));
-                            items[pos] = Value::HOLE;
-                        }
-                    }
-                }
-                HeapObj::WeakMap { keys, vals } => {
-                    let mut write = 0usize;
-                    for read in 0..keys.len() {
-                        let key = keys[read];
-                        if key.is_heap() && !dead(key) {
-                            if write != read {
-                                keys[write] = key;
-                                vals[write] = vals[read];
-                            }
-                            write += 1;
-                        }
-                    }
-                    keys.truncate(write);
-                    vals.truncate(write);
-                }
-                HeapObj::WeakSet(items) => {
-                    items.retain(|&value| value.is_heap() && !dead(value));
-                }
-                HeapObj::WeakRef(target) => {
-                    if target.is_heap()
-                        && ((target.heap_index() as usize) >= n
-                            || !marks[target.heap_index() as usize])
-                    {
-                        *target = Value::UNDEFINED;
-                    }
-                }
-                HeapObj::FinalizationRegistry(fr) => {
-                let crate::heap::FinRegData { cells, cleared, cleanup_queued, .. } = &mut **fr;
-                    let token_is_dead = |token: Value| {
-                        token.is_heap()
-                            && ((token.heap_index() as usize) >= n
-                                || !marks[token.heap_index() as usize])
-                    };
-                    for cell in cleared.iter_mut() {
-                        if token_is_dead(cell.token) {
-                            cell.token = Value::UNDEFINED;
-                        }
-                    }
-                    let mut pos = cells.len();
-                    while pos != 0 {
-                        pos -= 1;
-                        let target_is_dead = cells[pos].target.is_heap()
-                            && ((cells[pos].target.heap_index() as usize) >= n
-                                || !marks[cells[pos].target.heap_index() as usize]);
-                        if token_is_dead(cells[pos].token) {
-                            // A dead unregister token must not alias a future
-                            // occupant of the recycled heap slot.
-                            cells[pos].token = Value::UNDEFINED;
-                        }
-                        if target_is_dead {
-                            let mut cell = cells.swap_remove(pos);
-                            cell.target = Value::UNDEFINED;
-                            cleared.push(cell);
-                        }
-                    }
-                    if !cleared.is_empty() && !*cleanup_queued {
-                        *cleanup_queued = true;
-                        cleanup_jobs.push(raw_idx);
-                    }
-                }
-                _ => {}
-            }
+        for &idx in &weak_containers {
+            let indexed = self.collection_index.contains_key(&idx);
+            self.sweep_weak_container(idx, indexed, marks, &mut dead_indexed);
         }
-        // The dead keys' objects are not swept yet, so hashing them to find
-        // their index entries reads live memory.
-        let mut touched: Vec<u32> = Vec::new();
-        for (idx, key, pos) in dead_indexed {
-            self.weak_coll_index_remove(idx, key, pos);
-            if touched.last() != Some(&idx) {
-                touched.push(idx);
-            }
-        }
-        for idx in touched {
-            self.weak_coll_compact_if_sparse(idx);
-        }
-        for registry in cleanup_jobs {
-            self.microtasks
-                .push_back(Microtask::FinalizationCleanup { registry });
-        }
+        self.prune_weak_indexes(dead_indexed);
         self.weak_containers = weak_containers;
-        self.weak_young_entries.clear();
-        if !self.weak_nonmap_containers.is_empty() {
-            self.weak_nonmap_containers
-                .retain(|&raw_idx| (raw_idx as usize) < n && marks[raw_idx as usize]);
+        self.reset_weak_log();
+        self.weak_nonmap_containers
+            .retain(|&idx| (idx as usize) < n && marks[idx as usize]);
+    }
+
+    /// Reuse the log across collections without retaining an unusually
+    /// large burst of writes for the rest of the VM's lifetime.
+    fn reset_weak_log(&mut self) {
+        if self.weak_young_entries.capacity() > PendingEphemerons::KEEP {
+            self.weak_young_entries = Vec::new();
+        } else {
+            self.weak_young_entries.clear();
         }
     }
 
@@ -2414,15 +2395,7 @@ impl Vm<'_> {
             }
         }
 
-        while let Some(idx) = stack.pop() {
-            self.mark_values_waiting_on(idx, marks, stack, n, pending);
-            self.trace_edges(idx, marks, stack, n);
-            if matches!(self.heap.get(idx), HeapObj::WeakMap { .. })
-                && pending.scanned_maps.insert(idx)
-            {
-                self.queue_weak_map_edges_fx(idx, marks, stack, n, pending);
-            }
-        }
+        self.drain_ephemerons(marks, stack, n, pending);
     }
 
     fn queue_weak_map_edges_fx(
@@ -2460,14 +2433,15 @@ impl Vm<'_> {
     /// entries in `weak_young_entries` (plus `weak_nonmap_containers` for
     /// `WeakRef` / `FinalizationRegistry`) are visited.
     fn process_weak_references_minor(&mut self, marks: &[bool], n: usize) {
+        let marks = &marks[..n];
         let young_entries = std::mem::take(&mut self.weak_young_entries);
-        let mut dead_indexed: Vec<(u32, Value, usize)> = Vec::new();
+        let mut dead_indexed = Vec::new();
         let mut full_scanned: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         let dead = |v: Value| {
             v.is_heap() && ((v.heap_index() as usize) >= n || !marks[v.heap_index() as usize])
         };
 
-        for (raw_idx, pos) in young_entries {
+        for &(raw_idx, pos) in &young_entries {
             let idx = raw_idx as usize;
             if idx >= n || !marks[idx] || full_scanned.contains(&raw_idx) {
                 continue;
@@ -2484,63 +2458,21 @@ impl Vm<'_> {
                     }
                     _ => false,
                 };
-            let mut wm_dropped = false;
-            if (!indexed && !large_unindexed) || pos == usize::MAX {
+            let wm_dropped = if (!indexed && !large_unindexed) || pos == usize::MAX {
                 full_scanned.insert(raw_idx);
-                match self.heap.get_mut(raw_idx) {
-                    HeapObj::WeakMap { keys, vals } if indexed => {
-                        for p in 0..keys.len() {
-                            if dead(keys[p]) {
-                                dead_indexed.push((raw_idx, keys[p], p));
-                                keys[p] = Value::HOLE;
-                                vals[p] = Value::UNDEFINED;
-                                wm_dropped = true;
-                            }
-                        }
-                    }
-                    HeapObj::WeakSet(items) if indexed => {
-                        for p in 0..items.len() {
-                            if dead(items[p]) {
-                                dead_indexed.push((raw_idx, items[p], p));
-                                items[p] = Value::HOLE;
-                            }
-                        }
-                    }
-                    HeapObj::WeakMap { keys, vals } => {
-                        let old_len = keys.len();
-                        let mut write = 0usize;
-                        for read in 0..old_len {
-                            let key = keys[read];
-                            if key.is_heap() && !dead(key) {
-                                if write != read {
-                                    keys[write] = key;
-                                    vals[write] = vals[read];
-                                }
-                                write += 1;
-                            }
-                        }
-                        if write != old_len {
-                            keys.truncate(write);
-                            vals.truncate(write);
-                            wm_dropped = true;
-                        }
-                    }
-                    HeapObj::WeakSet(items) => {
-                        items.retain(|&value| value.is_heap() && !dead(value));
-                    }
-                    _ => {}
-                }
+                self.sweep_weak_container(raw_idx, indexed, marks, &mut dead_indexed)
             } else {
                 match self.heap.get_mut(raw_idx) {
                     HeapObj::WeakMap { keys, vals } => {
-                        if pos < keys.len() && dead(keys[pos]) {
-                            if indexed {
-                                dead_indexed.push((raw_idx, keys[pos], pos));
-                            }
-                            keys[pos] = Value::HOLE;
-                            vals[pos] = Value::UNDEFINED;
-                            wm_dropped = true;
+                        if pos >= keys.len() || !dead(keys[pos]) {
+                            continue;
                         }
+                        if indexed {
+                            dead_indexed.push((raw_idx, keys[pos], pos));
+                        }
+                        keys[pos] = Value::HOLE;
+                        vals[pos] = Value::UNDEFINED;
+                        true
                     }
                     HeapObj::WeakSet(items) => {
                         if pos < items.len() && dead(items[pos]) {
@@ -2549,10 +2481,11 @@ impl Vm<'_> {
                             }
                             items[pos] = Value::HOLE;
                         }
+                        false
                     }
-                    _ => {}
+                    _ => false,
                 }
-            }
+            };
             if wm_dropped {
                 // Invalidate `coll_lookup_memo` entries for swept young keys
                 // before their heap slots can be recycled into new objects.
@@ -2560,85 +2493,25 @@ impl Vm<'_> {
             }
         }
 
-        let mut cleanup_jobs = Vec::new();
+        // Compaction may log a full scan, so reset before pruning indexes.
+        self.weak_young_entries = young_entries;
+        self.reset_weak_log();
         if !self.weak_nonmap_containers.is_empty() {
             let mut nonmap = std::mem::take(&mut self.weak_nonmap_containers);
-            nonmap.retain(|&raw_idx| {
-                let idx = raw_idx as usize;
-                idx < n
-                    && marks[idx]
+            nonmap.retain(|&idx| {
+                (idx as usize) < n
+                    && marks[idx as usize]
                     && matches!(
-                        self.heap.get(raw_idx),
+                        self.heap.get(idx),
                         HeapObj::WeakRef(_) | HeapObj::FinalizationRegistry(_)
                     )
             });
-            for &raw_idx in &nonmap {
-                match self.heap.get_mut(raw_idx) {
-                    HeapObj::WeakRef(target) => {
-                        if target.is_heap()
-                            && ((target.heap_index() as usize) >= n
-                                || !marks[target.heap_index() as usize])
-                        {
-                            *target = Value::UNDEFINED;
-                        }
-                    }
-                    HeapObj::FinalizationRegistry(fr) => {
-                        let crate::heap::FinRegData {
-                            cells,
-                            cleared,
-                            cleanup_queued,
-                            ..
-                        } = &mut **fr;
-                        let token_is_dead = |token: Value| {
-                            token.is_heap()
-                                && ((token.heap_index() as usize) >= n
-                                    || !marks[token.heap_index() as usize])
-                        };
-                        for cell in cleared.iter_mut() {
-                            if token_is_dead(cell.token) {
-                                cell.token = Value::UNDEFINED;
-                            }
-                        }
-                        let mut pos = cells.len();
-                        while pos != 0 {
-                            pos -= 1;
-                            let target_is_dead = cells[pos].target.is_heap()
-                                && ((cells[pos].target.heap_index() as usize) >= n
-                                    || !marks[cells[pos].target.heap_index() as usize]);
-                            if token_is_dead(cells[pos].token) {
-                                cells[pos].token = Value::UNDEFINED;
-                            }
-                            if target_is_dead {
-                                let mut cell = cells.swap_remove(pos);
-                                cell.target = Value::UNDEFINED;
-                                cleared.push(cell);
-                            }
-                        }
-                        if !cleared.is_empty() && !*cleanup_queued {
-                            *cleanup_queued = true;
-                            cleanup_jobs.push(raw_idx);
-                        }
-                    }
-                    _ => {}
-                }
+            for &idx in &nonmap {
+                self.sweep_weak_container(idx, false, marks, &mut dead_indexed);
             }
             self.weak_nonmap_containers = nonmap;
         }
-
-        let mut touched: Vec<u32> = Vec::new();
-        for (idx, key, pos) in dead_indexed {
-            self.weak_coll_index_remove(idx, key, pos);
-            if touched.last() != Some(&idx) {
-                touched.push(idx);
-            }
-        }
-        for idx in touched {
-            self.weak_coll_compact_if_sparse(idx);
-        }
-        for registry in cleanup_jobs {
-            self.microtasks
-                .push_back(Microtask::FinalizationCleanup { registry });
-        }
+        self.prune_weak_indexes(dead_indexed);
     }
 
     /// Push every heap reference held by object `idx` onto the mark stack.
@@ -2724,38 +2597,6 @@ impl Vm<'_> {
         };
         #[cfg(all(not(target_arch = "wasm32"), not(feature = "safe-sandbox")))]
         assert!(marks.len() >= n && self.heap.leaf_table_len() >= n);
-        macro_rules! m_val {
-            ($v:expr) => {{
-                #[cfg(target_arch = "wasm32")]
-                rm.val($v);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let v: Value = $v;
-                    if v.is_heap() {
-                        let i = v.heap_index() as usize;
-                        if i < n {
-                            #[cfg(not(feature = "safe-sandbox"))]
-                            unsafe {
-                                let m = marks.get_unchecked_mut(i);
-                                if !*m {
-                                    *m = true;
-                                    if !self.heap.is_leaf_slot_unchecked(i) {
-                                        stack.push(v.heap_index());
-                                    }
-                                }
-                            }
-                            #[cfg(feature = "safe-sandbox")]
-                            if !marks[i] {
-                                marks[i] = true;
-                                if !self.heap.is_leaf_slot(i) {
-                                    stack.push(v.heap_index());
-                                }
-                            }
-                        }
-                    }
-                }
-            }};
-        }
         macro_rules! m_idx {
             ($i:expr) => {{
                 #[cfg(target_arch = "wasm32")]
@@ -2781,6 +2622,19 @@ impl Vm<'_> {
                                 stack.push(i as u32);
                             }
                         }
+                    }
+                }
+            }};
+        }
+        macro_rules! m_val {
+            ($v:expr) => {{
+                #[cfg(target_arch = "wasm32")]
+                rm.val($v);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let v: Value = $v;
+                    if v.is_heap() {
+                        m_idx!(v.heap_index());
                     }
                 }
             }};
@@ -3043,6 +2897,7 @@ impl Vm<'_> {
         let use_bloom = crate::vm::gc_trace_side_bloom_enabled();
         let use_pbl = crate::vm::slot_page_bloom_enabled();
         let obj = self.heap.get(idx);
+        let mut trace_home = !use_bloom;
         match obj {
             HeapObj::Object(_) => {}
             HeapObj::Array(_) => {
@@ -3064,56 +2919,22 @@ impl Vm<'_> {
             | HeapObj::Native(_)
             | HeapObj::NativeClosure { .. }
             | HeapObj::Bound { .. }
-            | HeapObj::Wrapped { .. } => {
+            | HeapObj::Wrapped { .. }
+            | HeapObj::Class(_) => {
+                trace_home = true;
                 if !self.fn_props.is_empty() && (!use_pbl || self.fn_props.has_page_bloom(idx)) {
                     if let Some(m) = self.fn_props.get(&idx) {
                         m_objmap!(m);
                     }
                 }
-                if !self.prototypes.is_empty() {
+                if !self.prototypes.is_empty() && (!use_pbl || self.prototypes.has_page_bloom(idx)) {
                     if let Some(&p) = self.prototypes.get(&idx) {
                         m_idx!(p);
                     }
                 }
-                if !self.closure_eval_scope.is_empty() {
+                if !self.closure_eval_scope.is_empty() && !matches!(obj, HeapObj::Class(_)) {
                     if let Some(&s) = self.closure_eval_scope.get(&idx) {
                         m_idx!(s);
-                    }
-                }
-                if use_bloom {
-                    if !self.closure_home.is_empty() {
-                        if let Some(&home) = self.closure_home.get(&idx) {
-                            m_val!(home);
-                        }
-                    }
-                    if !self.closure_new_target.is_empty() {
-                        if let Some(&new_target) = self.closure_new_target.get(&idx) {
-                            m_val!(new_target);
-                        }
-                    }
-                }
-            }
-            HeapObj::Class(_) => {
-                if !self.fn_props.is_empty() {
-                    if let Some(m) = self.fn_props.get(&idx) {
-                        m_objmap!(m);
-                    }
-                }
-                if !self.prototypes.is_empty() {
-                    if let Some(&p) = self.prototypes.get(&idx) {
-                        m_idx!(p);
-                    }
-                }
-                if use_bloom {
-                    if !self.closure_home.is_empty() {
-                        if let Some(&home) = self.closure_home.get(&idx) {
-                            m_val!(home);
-                        }
-                    }
-                    if !self.closure_new_target.is_empty() {
-                        if let Some(&new_target) = self.closure_new_target.get(&idx) {
-                            m_val!(new_target);
-                        }
                     }
                 }
             }
@@ -3165,7 +2986,7 @@ impl Vm<'_> {
                 }
             }
         }
-        if !use_bloom {
+        if trace_home {
             if !self.closure_home.is_empty() {
                 if let Some(&home) = self.closure_home.get(&idx) {
                     m_val!(home);
@@ -3281,6 +3102,34 @@ mod closure_side_table_gc_tests {
     }
 
     #[test]
+    fn nested_microtask_drain_roots_suspended_reactions() {
+        let program = program_with_keep_global();
+        let mut vm = Vm::new(&program);
+        vm.run().unwrap();
+        vm.heap.set_nursery(true);
+        let outer = vm.alloc_promise();
+        let inner = vm.alloc_promise();
+        for dependent in [outer, inner] {
+            vm.active_microtasks.push(Microtask::Reaction {
+                callback: Value::UNDEFINED,
+                arg: Value::UNDEFINED,
+                dependent,
+                kind: crate::vm::ReactionKind::Fulfill,
+                finally: false,
+            });
+        }
+        vm.collect_minor_now();
+        vm.collect_major_now();
+        for id in [outer, inner] {
+            assert!(matches!(vm.heap.get(id), HeapObj::Promise { .. }));
+        }
+        vm.active_microtasks.pop();
+        vm.collect_major_now();
+        assert!(matches!(vm.heap.get(outer), HeapObj::Promise { .. }));
+        assert!(!matches!(vm.heap.get(inner), HeapObj::Promise { .. }));
+    }
+
+    #[test]
     fn weakref_kept_objects_are_idempotent_and_clear_at_job_end() {
         let program = program_with_keep_global();
         let mut vm = Vm::new(&program);
@@ -3292,6 +3141,49 @@ mod closure_side_table_gc_tests {
         assert_eq!(vm.kept_alive.len(), 1);
         vm.finish_weak_job();
         assert!(vm.kept_alive.is_empty());
+    }
+
+    #[test]
+    fn weak_sweep_preserves_compaction_records_and_live_values() {
+        let program = program_with_keep_global();
+        let mut vm = Vm::new(&program);
+        vm.run().unwrap();
+        vm.heap.set_nursery(true);
+        vm.collect_major_now();
+        let slot = keep_slot(&program);
+        let mut keys = Vec::new();
+        let mut vals = Vec::new();
+        for _ in 0..32 {
+            let key = vm.heap.alloc(HeapObj::Object(Box::new(ObjMap::new())));
+            vm.heap.set_weak_key(key);
+            keys.push(Value::heap(key));
+            vals.push(Value::heap(vm.heap.alloc(HeapObj::Object(Box::new(ObjMap::new())))));
+        }
+        let (key, value) = (keys[31], vals[31]);
+        let map = vm.heap.alloc(HeapObj::WeakMap { keys, vals });
+        vm.register_weak_container(map);
+        assert_eq!(vm.coll_find_weak(map, key), Some(31));
+        let roots = vm.heap.alloc(HeapObj::Array(vec![Value::heap(map), key]));
+        vm.globals[slot] = Value::heap(roots);
+
+        // The last key moves to position zero. Reusing the previous log
+        // must not overwrite the full-scan request made by compaction.
+        vm.collect_minor_now();
+        assert_eq!(vm.weak_young_entries, [(map, usize::MAX)]);
+        assert_eq!(vm.coll_find_weak(map, key), Some(0));
+        vm.collect_minor_now();
+        assert!(matches!(vm.heap.get(map), HeapObj::WeakMap { vals, .. } if vals == &[value]));
+        assert!(matches!(vm.heap.get(value.heap_index()), HeapObj::Object(_)));
+
+        vm.globals[slot] = Value::heap(map);
+        vm.weak_young_entries.reserve(super::PendingEphemerons::KEEP + 1);
+        vm.collect_major_now();
+        assert_eq!(vm.weak_young_entries.capacity(), 0);
+        assert!(vm.heap.free_indices().contains(&value.heap_index()));
+        assert!(matches!(
+            vm.heap.get(map),
+            HeapObj::WeakMap { keys, .. } if keys.iter().all(|k| k.is_hole())
+        ));
     }
 
     #[test]

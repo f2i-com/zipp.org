@@ -9,6 +9,7 @@ use super::*;
 // them too; an explicit import SHADOWS a glob rather than clashing with it.
 use crate::parse::ast;
 use crate::parse::token::StrVal;
+use std::borrow::Cow;
 
 // Security/source caps: plans duplicate source key text once per literal site,
 // so bound both one hostile literal and aggregate compilation memory. Exceeding
@@ -157,21 +158,14 @@ pub(crate) fn interp_only_bytecode() -> bool {
 // `object_accessor`, `object_data_prop`. If another section lands an identical
 // helper, keep one copy.
 
-/// The TEXT of a non-computed property key, or `None` when the key has no static
-/// spelling (a computed key, or a private name). Property keys are Rust `String`s
-/// engine-wide (`ObjMap.keys`), which cannot hold a lone surrogate — a key that
-/// does decodes LOSSILY here (two distinct lone-surrogate keys collide), the same
-/// documented stage-2 limit `string_literal_key` recorded.
-///
-/// NOTE: a BigInt property key (`({1n: 1})`, whose key is its exact decimal
-/// digits) used to be accepted here via `PropertyKey::BigIntLiteral`. `PropKey`
-/// cannot represent one — an f64 does not round-trip the digits — so such a
-/// literal is now rejected by the parser before it reaches the compiler.
-pub(crate) fn static_key_text(k: &ast::PropKey) -> Option<String> {
+/// Borrow ordinary keys from the AST. Numeric keys need their canonical
+/// spelling, and lone surrogates still use the existing lossy conversion.
+pub(crate) fn static_key_text(k: &ast::PropKey) -> Option<Cow<'_, str>> {
     match k {
-        ast::PropKey::Ident(n) => Some(n.to_string()),
-        ast::PropKey::Str(s) => Some(s.to_lossy_string()),
-        ast::PropKey::Num(n) => Some(fmt_key_num(*n)),
+        ast::PropKey::Ident(n) => Some(Cow::Borrowed(n)),
+        ast::PropKey::Str(StrVal::Utf8(s)) => Some(Cow::Borrowed(s)),
+        ast::PropKey::Str(s) => Some(Cow::Owned(s.to_lossy_string())),
+        ast::PropKey::Num(n) => Some(Cow::Owned(fmt_key_num(*n))),
         ast::PropKey::Computed(_) | ast::PropKey::Private(_) => None,
     }
 }
@@ -1677,54 +1671,24 @@ impl<'a> FnCompiler<'a> {
     }
 
     pub(crate) fn object_literal(&mut self, props: &[ast::ObjectMember], dst: Reg) -> R<Reg> {
-        // Count the plain static data keys so the property vectors are sized
-        // once, and decide which of them can skip `define`'s existence probe.
-        // `appendable` goes false permanently at the first property that could
-        // make a later key collide or reorder — a spread, a computed key, an
-        // accessor, a `__proto__:` colon form, or a repeated static key. After
-        // that everything falls back to `InitDataProp`, which is what runs today.
-        let mut seen: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        let mut appendable = true;
-        let mut static_keys = 0usize;
-        // The members before the first one that ends the run.
-        let mut prefix_end = props.len();
-        for (i, prop) in props.iter().enumerate() {
-            match prop {
-                // A data property with a static key. `static_key_text` returns
-                // None for a computed (or private) key, which ends the run just
-                // as the old `!p.computed` guard did.
+        // Every distinct static data key extends the appendable prefix by
+        // one. Only the colon form of __proto__ sets the prototype.
+        let mut seen = rustc_hash::FxHashSet::default();
+        for prop in props {
+            let key = match prop {
                 ast::ObjectMember::Prop { key, shorthand, .. } => {
-                    match static_key_text(key) {
-                        Some(k) if k != "__proto__" || *shorthand => {
-                            if !seen.insert(k) {
-                                appendable = false; // duplicate key: the second one overwrites
-                            } else {
-                                static_keys += 1;
-                            }
-                        }
-                        _ => appendable = false,
-                    }
+                    static_key_text(key).filter(|k| *shorthand || k.as_ref() != "__proto__")
                 }
-                // A concise method with a static key. `__proto__` is an ordinary
-                // own property in method form, so it does not end the run.
-                ast::ObjectMember::Method { key, .. } => match static_key_text(key) {
-                    Some(k) => {
-                        if !seen.insert(k) {
-                            appendable = false;
-                        } else {
-                            static_keys += 1;
-                        }
-                    }
-                    None => appendable = false,
-                },
-                _ => appendable = false,
-            }
-            if !appendable {
-                prefix_end = i;
+                ast::ObjectMember::Method { key, .. } => static_key_text(key),
+                _ => None,
+            };
+            if !key.is_some_and(|k| seen.insert(k)) {
                 break;
             }
         }
-        let all_appendable = appendable;
+        let static_keys = seen.len();
+        drop(seen);
+        let all_appendable = static_keys == props.len();
         let plan_enabled = crate::bytecode::static_key_plans_enabled();
         // The condition on the goal is load-bearing, not a heuristic: an
         // installed program that does not fit its VM's plan ceilings has its
@@ -1744,7 +1708,7 @@ impl<'a> FnCompiler<'a> {
         if finalize && all_appendable {
             return self.object_literal_finalized(props, dst, static_keys);
         }
-        if prefix_end == 0 && keyed_finalize_enabled() && keyed_finalize_literal(props) {
+        if static_keys == 0 && keyed_finalize_enabled() && keyed_finalize_literal(props) {
             return self.object_literal_keyed(props, dst);
         }
         // A literal whose run of static keys ends in a spread, a computed key,
@@ -1753,8 +1717,8 @@ impl<'a> FnCompiler<'a> {
         // the general way. Its value expressions all come before the rest's,
         // so the order of evaluation is the literal's.
         let rest = if finalize && prefix_end_finalize_enabled() {
-            self.object_literal_finalized(&props[..prefix_end], dst, static_keys)?;
-            &props[prefix_end..]
+            self.object_literal_finalized(&props[..static_keys], dst, static_keys)?;
+            &props[static_keys..]
         } else {
             props
         };
@@ -2104,20 +2068,41 @@ impl<'a> FnCompiler<'a> {
         is_method: bool,
     ) -> R<u32> {
         let key = static_key_text(key).ok_or("unsupported object key in the zipp-vm subset")?;
-        // The property NAME is the internal key form; `key` stays the guest
-        // text (NamedEvaluation below).
-        let name = self.string_name(&crate::vm::helpers_numeric::escape_guest_key(key.clone()));
-        // A concise method gets a [[HomeObject]] (for `super`); the flag scopes
-        // exactly the value compilation, as in `object_data_prop`.
+        let (name, v) = self.object_static_value(slot, key, val, is_method, false)?;
+        if v != slot {
+            self.emit(Instr::Move { dst: slot, src: v });
+        }
+        Ok(name)
+    }
+
+    /// The property name is an internal key. Keep the guest spelling for
+    /// NamedEvaluation, even when the name could be mistaken for a symbol.
+    fn object_static_value(
+        &mut self,
+        slot: Reg,
+        key: Cow<'_, str>,
+        val: PropVal<'_>,
+        is_method: bool,
+        is_proto: bool,
+    ) -> R<(u32, Reg)> {
+        use crate::vm::helpers_numeric::{escape_guest_key, guest_key_needs_escape};
+        let name = if guest_key_needs_escape(&key) {
+            self.string_name(&escape_guest_key(key.to_string()))
+        } else {
+            self.string_name(&key)
+        };
+        // Only a concise method gets a [[HomeObject]] for `super`.
         if is_method {
             self.cx.obj_method_super = true;
         }
         let v = match val {
+            // A prototype setter does not give its function value a name.
+            PropVal::Expr(e) if is_proto => self.expr_into(e, slot)?,
             PropVal::Expr(e) => self.compile_named_init(slot, e, &key)?,
             PropVal::Func(f) => {
                 let n = match &f.name {
                     Some(own) => own.to_string(),
-                    None => key.clone(),
+                    None => key.into_owned(),
                 };
                 let (id, has_up) = self.compile_func_expr(Some(n), f, false)?;
                 self.emit_make_callable(slot, id, has_up);
@@ -2129,10 +2114,7 @@ impl<'a> FnCompiler<'a> {
             let fid = self.cx.functions.len() - 1;
             self.cx.functions[fid].non_constructable = true; // concise method
         }
-        if v != slot {
-            self.emit(Instr::Move { dst: slot, src: v });
-        }
-        Ok(name)
+        Ok((name, v))
     }
 
     /// A property's value into a fresh temp, exactly as `self.expr` would have
@@ -2335,46 +2317,10 @@ impl<'a> FnCompiler<'a> {
         }
         // Static identifier / string / number literal key.
         let key = static_key_text(key).ok_or("unsupported object key in the zipp-vm subset")?;
-        // The property NAME is the internal key form; `key` stays the guest
-        // text (NamedEvaluation below).
-        let name = self.string_name(&crate::vm::helpers_numeric::escape_guest_key(key.clone()));
-        // `{ fn: function(){}, m(){}, C: class{} }` — an anonymous
-        // value function/class takes the property key as its name,
-        // EXCEPT `{ __proto__: fn }` (a proto-setter, not a data
-        // property): its function value stays anonymous.
-        let vtmp = self.alloc_reg();
-        // A concise method gets a [[HomeObject]] (for `super`); a plain
-        // `k: function(){}` data property does NOT.
-        if is_method {
-            self.cx.obj_method_super = true;
-        }
-        // `{ __proto__: v }` — the colon form ONLY (shorthand `{ __proto__ }` and
-        // the method form are ordinary data properties).
+        // Shorthand and method forms of `__proto__` are ordinary data properties.
         let is_proto = key == "__proto__" && !is_method && !shorthand;
-        let v = match val {
-            PropVal::Expr(e) if is_proto => self.expr_into(e, vtmp)?,
-            PropVal::Expr(e) => self.compile_named_init(vtmp, e, &key)?,
-            // NamedEvaluation for a concise method, which `compile_named_init`
-            // used to do via the anonymous-FunctionExpression arm.
-            PropVal::Func(f) => {
-                let n = match &f.name {
-                    Some(own) => own.to_string(),
-                    None => key.clone(),
-                };
-                let (id, has_up) = self.compile_func_expr(Some(n), f, false)?;
-                self.emit_make_callable(vtmp, id, has_up);
-                vtmp
-            }
-        };
-        self.cx.obj_method_super = false;
-        // A shorthand method `{ m(){}, *g(){}, async a(){} }` is non-constructable;
-        // its toString is the whole `m(){}`, which `Function.span` already covers
-        // (see the NOTE in `object_accessor`). A regular `k: function(){}` keeps
-        // the value's own span and is constructable.
-        if is_method {
-            let fid = self.cx.functions.len() - 1;
-            self.cx.functions[fid].non_constructable = true; // concise method
-        }
+        let vtmp = self.alloc_reg();
+        let (name, v) = self.object_static_value(vtmp, key, val, is_method, is_proto)?;
         // `{ __proto__: v }` sets the prototype through the B.3.1 SPECIAL FORM —
         // a direct [[SetPrototypeOf]], NOT a [[Set]] of the key, so it is
         // unaffected by `delete Object.prototype.__proto__` or a replacement
@@ -3703,7 +3649,7 @@ mod discarded_value_tests {
     #[test]
     fn a_string_accumulator_still_appends_in_place() {
         let code = code_of(
-            "function w(n) { let s = ''; for (let i = 0; i < n; i++) s += 'ab' + i; return s.length; }",
+            "function w(n) { let s = ''; for (let i = 0; i < n; i++) s += i; return s.length; }",
             "w",
         );
         assert!(
@@ -3711,6 +3657,24 @@ mod discarded_value_tests {
             "{code:?}"
         );
         assert_eq!(moves(&code), 0, "{code:?}");
+    }
+
+    #[test]
+    fn a_literal_pair_keeps_the_private_accumulator_and_instruction_slots() {
+        let code = code_of(
+            "function w(n) { let s = ''; for (let i = 0; i < n; i++) s += 'ab' + i; return s.length; }",
+            "w",
+        );
+        if super::super::assign::concat_pair_fuse_enabled() {
+            assert!(code.windows(2).any(|w| matches!(w, [
+                Instr::AddRightPair { dst, a, in_place: true, .. },
+                Instr::Move { dst: d, src },
+            ] if dst == a && dst == d && d == src)), "{code:?}");
+            assert_eq!(moves(&code), 1, "{code:?}");
+        } else {
+            assert!(code.iter().any(|i| matches!(i, Instr::StrAppendInPlace { dst, a, .. } if dst == a)));
+            assert_eq!(moves(&code), 0, "{code:?}");
+        }
     }
 
     #[test]

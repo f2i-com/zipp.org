@@ -30,12 +30,41 @@ if (require.main === module) {
     const describe = module => WebAssembly.Module[surface](module).map(item => JSON.stringify(item)).sort();
     assert.deepEqual(describe(modules[1]), describe(modules[0]), `optimizer changed ${surface}`);
   }
-  const size = bytes => ({ raw: bytes.length, brotli11: zlib.brotliCompressSync(bytes, {
-    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
-  }).length });
-  const before = size(original);
-  const after = size(candidate);
+  const c = zlib.constants;
+  const compress = (bytes, block = 0, mode = c.BROTLI_MODE_GENERIC) => zlib.brotliCompressSync(bytes, {
+    params: { [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block, [c.BROTLI_PARAM_MODE]: mode },
+  });
+  const originalBr = compress(original);
+  const candidateBr = compress(candidate);
+  const before = { raw: original.length, brotli11: originalBr.length };
+  const after = { raw: candidate.length, brotli11: candidateBr.length };
   const accepted = chooseCandidate(before, after, preferRawSize);
   if (accepted) fs.writeFileSync(originalPath, candidate);
-  console.log(JSON.stringify({ optimizer: 'Binaryen 125 precompute + RSE, -O1 -O1, ordered by signature and body', preferRawSize, accepted, before, candidate: after }));
+  if (process.env.ZIPP_WASM_PRECOMPRESS === '1') {
+    // Only pay for these trials when producing a download. Brotli's font
+    // mode also works well on binary tables embedded in Wasm.
+    const selected = accepted ? candidate : original;
+    let download = accepted ? candidateBr : originalBr;
+    for (const [block, mode] of [[17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT]]) {
+      const trial = compress(selected, block, mode);
+      if (trial.length < download.length) download = trial;
+    }
+    assert.ok(zlib.brotliDecompressSync(download).equals(selected));
+    fs.writeFileSync(originalPath + '.br', download);
+  }
+  const optimizer = 'Binaryen 125 DAE, three rounds of precompute + RSE + -O1' +
+    ' with code folding before the second and third -O1' +
+    (preferRawSize
+      ? ', GUFA and a fourth folding round, then dead argument and duplicate function elimination and inlining at size 1'
+      : ', merged similar functions, DAE, fourth folding round and inlining at size 1 or 34 for single callers') +
+    ', then a fifth folding round' +
+    ', ordered by reference count then by content within each index width' +
+    (preferRawSize ? ' with bodies below 1 KiB first, then signature and 4 KiB size groups, grouping shared sequences in larger bodies' : ' with shared byte sequences grouped') +
+    ', followed by block and local cleanup, folding, ' + (preferRawSize ? 'branch cleanup, ' : '') +
+    'local merging and reordering and stack IR optimization at shrink level 2' +
+    ', then shortening masked comparisons and unsigned power-of-two bounds, pooling numeric constants in private immutable globals' +
+    ' and compacting unpooled i64 literals with shifts or rotations and f64 literals with exact conversions' +
+    (preferRawSize ? ', including i32.ctz for sign-bit equality tests' : '') +
+    ', and encoding repeated arguments to private trap helpers as relative offsets';
+  console.log(JSON.stringify({ optimizer, preferRawSize, accepted, before, candidate: after }));
 }

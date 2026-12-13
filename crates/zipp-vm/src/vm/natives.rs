@@ -326,33 +326,7 @@ impl<'p> Vm<'p> {
             && matches!(self.heap.get(a0.heap_index()), HeapObj::Array(_))
             && self.same_value(a0, receiver)
         {
-            let nu = self.to_number_strict(value)?;
-            let u = if nu.is_finite() {
-                (nu.trunc() as i64 as u32) as f64
-            } else {
-                0.0
-            };
-            let number_len = self.to_number_strict(value)?;
-            if u != number_len {
-                return Err(Thrown::from_static("RangeError: Invalid array length"));
-            }
-            let aidx = a0.heap_index();
-            if self.array_length_nonwritable.contains(&aidx)
-                || self.arr_props.get(&aidx).is_some_and(|m| m.frozen)
-            {
-                return Ok(false);
-            }
-            // Mirror the ordinary `arr.length = n` path: stop the shrink
-            // at a non-configurable index, sweep the doomed arr_props
-            // entries, and keep the virtual (sparse) length consistent.
-            let mut final_len = u as usize;
-            let blocked = self.array_shrink_blocker(aidx, final_len);
-            if let Some(ki) = blocked {
-                final_len = ki + 1;
-            }
-            self.array_apply_length(aidx, final_len);
-            // ArraySetLength step 17.b.iii: a blocked shrink is partial AND false.
-            return Ok(blocked.is_none());
+            return self.array_write_length(a0.heap_index(), value);
         }
         // OrdinarySet([[Set]](P,V,Receiver)): find the governing descriptor
         // (target's own, then up the prototype chain). Only ordinary Object
@@ -627,24 +601,19 @@ impl<'p> Vm<'p> {
             }
             let key = self.key_of(kv);
             let existing = self.proxy_gopd(receiver, &key)?.unwrap_or(Value::UNDEFINED);
-            let mut m = crate::heap::ObjMap::new();
-            m.set("value", value);
-            if self.is_object_value(existing) {
+            let flag = if self.is_object_value(existing) {
                 let g = self.get_prop(existing, "get")?;
                 let s = self.get_prop(existing, "set")?;
                 let w = self.get_prop(existing, "writable")?;
                 if g != Value::UNDEFINED || s != Value::UNDEFINED || !self.truthy(w) {
                     return Ok(false);
                 }
-                // valueDesc = { [[Value]]: V } only.
+                None // Update only the value of an existing property.
             } else {
-                // CreateDataProperty(Receiver, P, V).
-                m.set("writable", Value::TRUE);
-                m.set("enumerable", Value::TRUE);
-                m.set("configurable", Value::TRUE);
-            }
-            let desc = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m))));
-            return match self.object_define_property(receiver, &key, desc) {
+                Some(true) // CreateDataProperty(Receiver, P, V).
+            };
+            let fields = (Some(value), None, None, flag, flag, flag);
+            return match self.define_property_record(receiver, &key, &fields) {
                 Ok(()) => Ok(true),
                 // OrdinarySetWithOwnDescriptor steps 3.e.iv / 3.f RETURN the
                 // [[DefineOwnProperty]] boolean — a `defineProperty` trap that
@@ -745,10 +714,8 @@ impl<'p> Vm<'p> {
                     self.set_index(receiver, kv, value, false)?;
                     return Ok(true);
                 }
-                let mut m = crate::heap::ObjMap::new();
-                m.set("value", value);
-                let desc = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(m))));
-                match self.object_define_property(receiver, &key, desc) {
+                let fields = (Some(value), None, None, None, None, None);
+                match self.define_property_record(receiver, &key, &fields) {
                     Ok(()) => Ok(true),
                     Err(e)
                         if e.0.starts_with("TypeError: Cannot redefine property")
@@ -1509,6 +1476,29 @@ impl<'p> Vm<'p> {
         Value::heap(idx)
     }
 
+    /// Both Object.create call paths install the explicit prototype before
+    /// any descriptor getter can run. A null prototype is an explicit link.
+    pub(crate) fn object_create(&mut self, proto: Value, props: Value) -> Result<Value, Thrown> {
+        if proto != Value::NULL && !self.is_object_value(proto) {
+            return Err(Thrown::from_static(
+                "TypeError: Object prototype may only be an Object or null",
+            ));
+        }
+        // An explicit prototype can leave the object empty. Keep the native
+        // constructor's preallocated property slots for ordinary construction.
+        #[cfg(not(feature = "safe-sandbox"))]
+        let idx = self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new())));
+        #[cfg(feature = "safe-sandbox")]
+        let idx = self.heap.alloc_ctor_object(0, None);
+        self.proto_of.insert(idx, proto);
+        let obj = Value::heap(idx);
+        if props != Value::UNDEFINED {
+            // Only this Rust local holds the object across descriptor getters.
+            self.with_host_roots(&[obj], |vm| vm.object_define_properties(obj, props))?;
+        }
+        Ok(obj)
+    }
+
     /// OrdinaryObjectCreate for a built-in's result. As with ArrayCreate above,
     /// the implicit `%Object.prototype%` comes from the built-in's own realm.
     /// Main-realm calls pay only the same single Option check.
@@ -1688,6 +1678,7 @@ impl<'p> Vm<'p> {
     /// this VM's own `FuncProto` plan tables. Those outlive the VM and the
     /// heap it owns, so the object's keys borrow the plan instead of counting
     /// it (`PlanHandle`).
+    #[cfg(not(all(feature = "safe-sandbox", target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn alloc_finalized_site(
         &mut self,
@@ -2254,24 +2245,7 @@ impl<'p> Vm<'p> {
                 self.object_enum_own(o, EnumWhat::Entries)?
             }
             OBJ_ASSIGN => self.object_assign(args)?,
-            OBJ_CREATE => {
-                // Object.create(O, Properties): O must be Object or null.
-                if a0 != Value::NULL && !self.is_object_value(a0) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Object prototype may only be an Object or null",
-                    ));
-                }
-                let o = Value::heap(self.heap.alloc(HeapObj::Object(Box::new(ObjMap::new()))));
-                if a0 != Value::UNDEFINED {
-                    self.proto_of.insert(o.heap_index(), a0);
-                }
-                if a1 != Value::UNDEFINED {
-                    // `o` is only a Rust local while the descriptor bag's getters
-                    // and ToPropertyDescriptor field getters run.
-                    self.with_host_roots(&[o], |vm| vm.object_define_properties(o, a1))?;
-                }
-                o
-            }
+            OBJ_CREATE => self.object_create(a0, a1)?,
             PROTO_HAS_OWN => {
                 if let Some(b) = self.has_own_index_fast(this, a0) {
                     self.require_object_coercible(this)?;
@@ -3483,19 +3457,7 @@ impl<'p> Vm<'p> {
                 // its executor so `resolve`/`reject` are ITS captured functions and
                 // `promise` is the object it produced.
                 let (promise, resolve, reject) = if this == self.promise_ctor_value() {
-                    let p = self.alloc_promise();
-                    let pair = self.new_resolver_pair();
-                    let res = Value::heap(self.heap.alloc(HeapObj::BoundResolver {
-                        promise: p,
-                        is_reject: false,
-                        pair,
-                    }));
-                    let rej = Value::heap(self.heap.alloc(HeapObj::BoundResolver {
-                        promise: p,
-                        is_reject: true,
-                        pair,
-                    }));
-                    (Value::heap(p), res, rej)
+                    self.alloc_promise_capability()
                 } else {
                     self.new_promise_capability(this)?
                 };
@@ -3516,12 +3478,7 @@ impl<'p> Vm<'p> {
                         "TypeError: Promise.try called on a non-object",
                     ));
                 }
-                let rest: Vec<Value> = if args.len() > 1 {
-                    args[1..].to_vec()
-                } else {
-                    Vec::new()
-                };
-                match self.call_value(a0, Value::UNDEFINED, &rest) {
+                match self.call_value(a0, Value::UNDEFINED, args.get(1..).unwrap_or(&[])) {
                     Ok(v) => self.with_host_roots(&[v], |vm| vm.promise_resolve_with(this, v))?,
                     Err(Thrown(msg)) => {
                         // Preserve the actual thrown VALUE, not a reconstructed
@@ -3530,19 +3487,7 @@ impl<'p> Vm<'p> {
                             Some(v) => v,
                             None => self.alloc_error_from_message(&msg),
                         };
-                        if this == self.promise_ctor_value() {
-                            let p = self.alloc_promise();
-                            self.reject(p, e);
-                            Value::heap(p)
-                        } else {
-                            self.with_host_roots(&[e], |vm| -> Result<Value, Thrown> {
-                                let (promise, _, reject) = vm.new_promise_capability(this)?;
-                                vm.with_promise_operation_roots(&[promise, reject], |vm| {
-                                    vm.call_value(reject, Value::UNDEFINED, &[e])
-                                })?;
-                                Ok(promise)
-                            })?
-                        }
+                        self.promise_reject_with(this, e)?
                     }
                 }
             }
@@ -3689,16 +3634,11 @@ impl<'p> Vm<'p> {
                 // descriptor's "must be an object" check.
                 let key = self.to_property_key(a1)?;
                 let desc = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-                if !self.is_object_value(desc) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Property description must be an object",
-                    ));
-                }
                 // ToPropertyDescriptor(desc) is validated FIRST: an invalid
                 // descriptor (a non-callable get/set, or mixed accessor+data) is a
                 // THROW that propagates — only a rejected [[DefineOwnProperty]]
                 // (non-configurable redefine, non-extensible new key) returns false.
-                self.read_descriptor(desc)?;
+                let fields = self.read_descriptor(desc)?;
                 // Whether a live defineProperty trap sits anywhere on a0's
                 // proxy chain (structural peek — no observable handler Get):
                 // a trap's ABRUPT completion (or an invariant violation) must
@@ -3719,7 +3659,7 @@ impl<'p> Vm<'p> {
                     }
                     cur = t;
                 }
-                match self.object_define_property(a0, &key, desc) {
+                match self.define_property_record(a0, &key, &fields) {
                     Ok(()) => Value::bool(true),
                     Err(e)
                         if e.0.starts_with("RangeError:")
@@ -4240,19 +4180,9 @@ impl<'p> Vm<'p> {
                 }
                 self.with_host_roots(&[o], |vm| {
                     let key = vm.to_property_key(a0)?;
-                    let mut d = ObjMap::new();
-                    d.set(
-                        if id == OBJPROTO_DEFINE_GETTER {
-                            "get"
-                        } else {
-                            "set"
-                        },
-                        a1,
-                    );
-                    d.set("enumerable", Value::bool(true));
-                    d.set("configurable", Value::bool(true));
-                    let desc = Value::heap(vm.heap.alloc(HeapObj::Object(Box::new(d))));
-                    vm.object_define_property(o, &key, desc)
+                    let get = (id == OBJPROTO_DEFINE_GETTER).then_some(a1);
+                    let set = (id == OBJPROTO_DEFINE_SETTER).then_some(a1);
+                    vm.define_property_record(o, &key, &(None, get, set, None, Some(true), Some(true)))
                 })?;
                 Value::UNDEFINED
             }
@@ -4295,7 +4225,7 @@ impl<'p> Vm<'p> {
                 // Error.isError(arg) (ES2024): true iff arg is an object carrying
                 // the [[ErrorData]] internal slot (a genuine Error instance — NOT a
                 // fake with Error.prototype but no slot, nor a primitive).
-                Value::bool(a0.is_heap() && self.error_data.contains(&a0.heap_index()))
+                Value::bool(a0.is_heap() && self.error_stacks.contains_key(&a0.heap_index()))
             }
             ERROR_STACK_GET => {
                 // get stack: a non-Object receiver throws; an object without
@@ -4306,7 +4236,7 @@ impl<'p> Vm<'p> {
                         "TypeError: Error.prototype.stack getter called on a non-object",
                     ));
                 }
-                if this.is_heap() && self.error_data.contains(&this.heap_index()) {
+                if this.is_heap() && self.error_stacks.contains_key(&this.heap_index()) {
                     self.error_stack_value(this.heap_index())?
                 } else {
                     Value::UNDEFINED
@@ -4715,198 +4645,9 @@ impl<'p> Vm<'p> {
                 let r = unescape_str(&s)?;
                 Value::heap(self.heap.alloc_js(r))
             }
-            U8_TO_BASE64 => {
-                let idx = self.u8_brand(this)?;
-                let opts = args.first().copied().unwrap_or(Value::UNDEFINED);
-                // GetOptionsObject + read alphabet/omitPadding BEFORE the bytes (a
-                // getter on the options object may observably mutate the array).
-                let (url, omit) = if opts == Value::UNDEFINED {
-                    (false, false)
-                } else if self.is_object_value(opts) {
-                    let a = self.get_prop(opts, "alphabet")?;
-                    let url = if a == Value::UNDEFINED {
-                        false
-                    } else if self.is_string_value(a) {
-                        match self.to_js_string(a)?.as_str() {
-                            "base64" => false,
-                            "base64url" => true,
-                            _ => return Err(Thrown::from_static(
-                                "TypeError: toBase64 alphabet must be \"base64\" or \"base64url\"",
-                            )),
-                        }
-                    } else {
-                        return Err(Thrown::from_static(
-                            "TypeError: toBase64 alphabet must be a string",
-                        ));
-                    };
-                    let op = self.get_prop(opts, "omitPadding")?;
-                    (url, self.truthy(op))
-                } else {
-                    return Err(Thrown::from_static(
-                        "TypeError: toBase64 options must be an object",
-                    ));
-                };
-                let bytes = self
-                    .u8_bytes(idx)
-                    .ok_or_else(|| Thrown::from_static("TypeError: Uint8Array buffer is detached"))?;
-                self.preflight_native_iteration_work(bytes.len() as u64)?;
-                let out_len = base64_output_len(bytes.len(), omit)?;
-                let mut out = self.guest_string_with_capacity(out_len)?;
-                to_base64_into(&bytes, url, omit, &mut out);
-                debug_assert_eq!(out.len(), out_len);
-                self.alloc_str(out)
-            }
-            U8_FROM_BASE64 => {
-                let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-                if !self.is_string_value(arg) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Uint8Array.fromBase64 argument must be a string",
-                    ));
-                }
-                let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                let (url, lch) = self.read_b64_decode_opts(opts)?;
-                let s = self.to_js_string(arg)?;
-                self.preflight_native_iteration_work((s.len() as u64).saturating_mul(2))?;
-                let (_, b, err) = from_base64(&s, url, lch, usize::MAX);
-                if let Some(e) = err {
-                    return Err(e);
-                }
-                let buf = self.alloc_array_buffer(b.len())?;
-                if let HeapObj::ArrayBuffer { data, .. } = self.heap.get_mut(buf) {
-                    data.copy_from_slice(&b);
-                }
-                self.alloc_typed_array(buf, 1, 0, b.len())
-            }
-            U8_SET_FROM_BASE64 => {
-                let idx = self.u8_brand(this)?;
-                let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-                if !self.is_string_value(arg) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Uint8Array.prototype.setFromBase64 argument must be a string",
-                    ));
-                }
-                // Writing into an immutable-backed view is a TypeError — verified
-                // BEFORE reading the options object (its getters must not run).
-                if let HeapObj::TypedArray { buffer, .. } = self.heap.get(idx) {
-                    let buffer = *buffer;
-                    if self.immutable_buffers.contains(&buffer) {
-                        return Err(Thrown::from_static(
-                            "TypeError: Cannot setFromBase64 into a TypedArray backed by an immutable ArrayBuffer",
-                        ));
-                    }
-                }
-                let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                let (url, lch) = self.read_b64_decode_opts(opts)?;
-                let s = self.to_js_string(arg)?;
-                self.preflight_native_iteration_work((s.len() as u64).saturating_mul(2))?;
-                let max = self
-                    .ta_effective_len(idx)
-                    .ok_or_else(|| Thrown::from_static("TypeError: Uint8Array buffer is detached"))?;
-                let (read, b, err) = from_base64(&s, url, lch, max);
-                let written = b.len();
-                self.u8_write(idx, &b);
-                if let Some(e) = err {
-                    return Err(e);
-                }
-                let mut m = crate::heap::ObjMap::new();
-                let attr = crate::heap::PropAttr {
-                    writable: true,
-                    enumerable: true,
-                    configurable: true,
-                    accessor: false,
-                    setter: Value::UNDEFINED,
-                };
-                m.define("read", Value::num(read as f64), attr);
-                m.define("written", Value::num(written as f64), attr);
-                let obj = self.heap.alloc(HeapObj::Object(Box::new(m)));
-                if self.obj_proto != 0 {
-                    self.proto_of.insert(obj, Value::heap(self.obj_proto));
-                }
-                Value::heap(obj)
-            }
-            U8_TO_HEX => {
-                let idx = self.u8_brand(this)?;
-                let bytes = self
-                    .u8_bytes(idx)
-                    .ok_or_else(|| Thrown::from_static("TypeError: Uint8Array buffer is detached"))?;
-                self.preflight_native_iteration_work(bytes.len() as u64)?;
-                let out_len = bytes
-                    .len()
-                    .checked_mul(2)
-                    .ok_or_else(invalid_native_string_length)?;
-                let mut s = self.guest_string_with_capacity(out_len)?;
-                for b in bytes {
-                    let h = hex_lower(b);
-                    s.push(h[0] as char);
-                    s.push(h[1] as char);
-                }
-                self.alloc_str(s)
-            }
-            U8_SET_FROM_HEX => {
-                let idx = self.u8_brand(this)?;
-                let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-                if !self.is_string_value(arg) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Uint8Array.prototype.setFromHex argument must be a string",
-                    ));
-                }
-                // Writing into a TypedArray backed by an immutable ArrayBuffer is a
-                // TypeError (checked before any decode/write, so contents are never
-                // mutated — even for an empty input).
-                if let HeapObj::TypedArray { buffer, .. } = self.heap.get(idx) {
-                    let buffer = *buffer;
-                    if self.immutable_buffers.contains(&buffer) {
-                        return Err(Thrown::from_static(
-                            "TypeError: Cannot setFromHex into a TypedArray backed by an immutable ArrayBuffer",
-                        ));
-                    }
-                }
-                let s = self.to_js_string(arg)?;
-                self.preflight_native_iteration_work((s.len() as u64).saturating_mul(2))?;
-                let max = self
-                    .ta_effective_len(idx)
-                    .ok_or_else(|| Thrown::from_static("TypeError: Uint8Array buffer is detached"))?;
-                let (read, bytes, err) = from_hex(&s, max);
-                let written = bytes.len();
-                self.u8_write(idx, &bytes);
-                if let Some(e) = err {
-                    return Err(e);
-                }
-                // The { read, written } result (an ordinary object).
-                let mut m = crate::heap::ObjMap::new();
-                let attr = crate::heap::PropAttr {
-                    writable: true,
-                    enumerable: true,
-                    configurable: true,
-                    accessor: false,
-                    setter: Value::UNDEFINED,
-                };
-                m.define("read", Value::num(read as f64), attr);
-                m.define("written", Value::num(written as f64), attr);
-                let obj = self.heap.alloc(HeapObj::Object(Box::new(m)));
-                if self.obj_proto != 0 {
-                    self.proto_of.insert(obj, Value::heap(self.obj_proto));
-                }
-                Value::heap(obj)
-            }
-            U8_FROM_HEX => {
-                let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-                if !self.is_string_value(arg) {
-                    return Err(Thrown::from_static(
-                        "TypeError: Uint8Array.fromHex argument must be a string",
-                    ));
-                }
-                let s = self.to_js_string(arg)?;
-                self.preflight_native_iteration_work((s.len() as u64).saturating_mul(2))?;
-                let (_, bytes, err) = from_hex(&s, usize::MAX);
-                if let Some(e) = err {
-                    return Err(e);
-                }
-                let buf = self.alloc_array_buffer(bytes.len())?;
-                if let HeapObj::ArrayBuffer { data, .. } = self.heap.get_mut(buf) {
-                    data.copy_from_slice(&bytes);
-                }
-                self.alloc_typed_array(buf, 1, 0, bytes.len())
+            U8_TO_HEX | U8_TO_BASE64 => return self.native_u8_encode(id, this, a0),
+            U8_FROM_HEX | U8_SET_FROM_HEX | U8_FROM_BASE64 | U8_SET_FROM_BASE64 => {
+                return self.native_u8_decode(id, this, a0, a1);
             }
             // ? ToNumber(x): coerce objects (@@toPrimitive/valueOf/toString) and
             // propagate abrupt completions (throwing valueOf, Symbol → TypeError).
@@ -5041,21 +4782,7 @@ impl<'p> Vm<'p> {
                         // is already a promise whose .constructor === this.
                         self.promise_resolve_with(this, a)?
                     }
-                    PROMISE_REJECT => {
-                        // As PROMISE_RESOLVE: a custom `this` settles through its own
-                        // capability's reject function.
-                        if this == self.promise_ctor_value() {
-                            let p = self.alloc_promise();
-                            self.reject(p, a);
-                            Value::heap(p)
-                        } else {
-                            let (promise, _, reject) = self.new_promise_capability(this)?;
-                            self.with_promise_operation_roots(&[promise, reject], |vm| {
-                                vm.call_value(reject, Value::UNDEFINED, &[a])
-                            })?;
-                            promise
-                        }
-                    }
+                    PROMISE_REJECT => self.promise_reject_with(this, a)?,
                     PROMISE_ALL => self.promise_combine(crate::heap::CombKind::All, a, this)?,
                     PROMISE_ALLSETTLED => {
                         self.promise_combine(crate::heap::CombKind::AllSettled, a, this)?
@@ -6549,6 +6276,113 @@ impl<'p> Vm<'p> {
     }
 
     #[inline(never)]
+    fn native_u8_encode(&mut self, id: u16, this: Value, opts: Value) -> Result<Value, Thrown> {
+        let idx = self.u8_brand(this)?;
+        let base64 = id == native::U8_TO_BASE64;
+        // Getters can detach, resize or mutate the view. Read both options
+        // before obtaining its length, and borrow the bytes only after preflight.
+        let (url, omit) = if base64 && opts != Value::UNDEFINED {
+            let url = self.read_b64_alphabet(opts, true)?;
+            let padding = self.get_prop(opts, "omitPadding")?;
+            (url, self.truthy(padding))
+        } else {
+            (false, false)
+        };
+        let detached = || Thrown::from_static("TypeError: Uint8Array buffer is detached");
+        let len = self.ta_effective_len(idx).ok_or_else(detached)?;
+        self.preflight_native_iteration_work(len as u64)?;
+        let out_len = if base64 {
+            base64_output_len(len, omit)?
+        } else {
+            len.checked_mul(2).ok_or_else(invalid_native_string_length)?
+        };
+        let mut out = self.guest_string_with_capacity(out_len)?;
+        let bytes = self.u8_bytes(idx, len).ok_or_else(detached)?;
+        if base64 {
+            to_base64_into(bytes, url, omit, &mut out);
+        } else {
+            for &byte in bytes {
+                let [high, low] = hex_lower(byte);
+                out.push(high as char);
+                out.push(low as char);
+            }
+        }
+        debug_assert_eq!(out.len(), out_len);
+        Ok(self.alloc_str(out))
+    }
+
+    pub(super) fn alloc_codec_counts(&mut self, read: usize, written: usize) -> Value {
+        let mut map = ObjMap::new();
+        map.set("read", Value::num(read as f64));
+        map.set("written", Value::num(written as f64));
+        self.alloc_object_current_realm(map)
+    }
+
+    #[inline(never)]
+    fn native_u8_decode(
+        &mut self,
+        id: u16,
+        this: Value,
+        arg: Value,
+        opts: Value,
+    ) -> Result<Value, Thrown> {
+        use native::*;
+        let base64 = matches!(id, U8_FROM_BASE64 | U8_SET_FROM_BASE64);
+        let target = if matches!(id, U8_SET_FROM_HEX | U8_SET_FROM_BASE64) {
+            Some(self.u8_brand(this)?)
+        } else {
+            None
+        };
+        let Some(units) = arg.is_heap().then(|| self.heap.str_units(arg.heap_index())).flatten() else {
+            return Err(Thrown::from_static(match id {
+                U8_FROM_HEX => "TypeError: Uint8Array.fromHex argument must be a string",
+                U8_SET_FROM_HEX => "TypeError: Uint8Array.prototype.setFromHex argument must be a string",
+                U8_FROM_BASE64 => "TypeError: Uint8Array.fromBase64 argument must be a string",
+                _ => "TypeError: Uint8Array.prototype.setFromBase64 argument must be a string",
+            }));
+        };
+        // Immutable receivers reject before any options getter. Detachment
+        // and view bounds, on the other hand, must be checked afterwards.
+        if let Some(idx) = target {
+            if let HeapObj::TypedArray { buffer, .. } = self.heap.get(idx) {
+                if self.immutable_buffers.contains(buffer) {
+                    return Err(Thrown::from_static(if base64 {
+                        "TypeError: Cannot setFromBase64 into a TypedArray backed by an immutable ArrayBuffer"
+                    } else {
+                        "TypeError: Cannot setFromHex into a TypedArray backed by an immutable ArrayBuffer"
+                    }));
+                }
+            }
+        }
+        let (url, lch) = if base64 {
+            self.read_b64_decode_opts(opts)?
+        } else {
+            (false, 0)
+        };
+        let input = self.to_js_string(arg)?;
+        self.preflight_native_iteration_work((input.len() as u64).saturating_mul(2))?;
+        let max_len = match target {
+            Some(idx) => self.ta_effective_len(idx)
+                .ok_or_else(|| Thrown::from_static("TypeError: Uint8Array buffer is detached"))?,
+            None => usize::MAX,
+        };
+        let mut bytes = Vec::new();
+        let result = if base64 {
+            from_base64(&input, url, lch, max_len, &mut bytes)
+        } else {
+            from_hex(&input, units, max_len, &mut bytes)
+        };
+        if let Some(idx) = target {
+            // A syntax error still commits every successfully decoded chunk.
+            self.u8_write(idx, &bytes);
+            Ok(self.alloc_codec_counts(result?, bytes.len()))
+        } else {
+            result?;
+            self.alloc_u8_array_copy(&bytes)
+        }
+    }
+
+    #[inline(never)]
     fn native_ta_from_of(
         &mut self,
         id: u16,
@@ -7482,202 +7316,108 @@ fn regexp_escape_into(bytes: &[u8], out: &mut String) {
     }
 }
 
-/// FromHex(string, maxLength) (Uint8Array base64/hex proposal): decode hex into
-/// at most `maxLength` bytes. Returns (chars read, decoded bytes, optional
-/// SyntaxError). An odd-length string decodes NOTHING; an illegal hexit pair
-/// decodes the valid prefix then errors; reaching `maxLength` stops without error.
-fn from_hex(s: &str, max_len: usize) -> (usize, Vec<u8>, Option<Thrown>) {
-    let chars: Vec<char> = s.chars().collect();
-    let length = chars.len();
-    let err = || Some(Thrown::from_static("SyntaxError: invalid hexadecimal string"));
-    if length % 2 != 0 {
-        return (0, Vec::new(), err());
+/// Reject an odd UTF-16 length before writing anything, even for a zero
+/// length view. Every successfully decoded pair is ASCII, so byte offsets
+/// and UTF-16 offsets agree up to the first invalid pair.
+fn from_hex(input: &str, units: usize, max_len: usize, out: &mut Vec<u8>) -> Result<usize, Thrown> {
+    let invalid = || Thrown::from_static("SyntaxError: invalid hexadecimal string");
+    if units % 2 != 0 {
+        return Err(invalid());
     }
-    let hexv = |c: char| -> Option<u8> {
-        if c.is_ascii() {
-            hex_val(c as u8).ok()
-        } else {
-            None
-        }
-    };
-    let mut bytes = Vec::new();
-    let mut read = 0;
-    while read < length && bytes.len() < max_len {
-        match (hexv(chars[read]), hexv(chars[read + 1])) {
-            (Some(h), Some(l)) => {
-                bytes.push((h << 4) | l);
-                read += 2;
-            }
-            _ => return (read, bytes, err()),
-        }
+    for pair in input.as_bytes().chunks_exact(2).take(max_len) {
+        let (Ok(h), Ok(l)) = (hex_val(pair[0]), hex_val(pair[1])) else {
+            return Err(invalid());
+        };
+        out.push((h << 4) | l);
     }
-    (read, bytes, None)
+    Ok(out.len() * 2)
 }
 
-/// ASCII whitespace skipped between base64 characters: tab, LF, FF, CR, space.
-fn is_b64_ws(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')
-}
-
-/// A base64 character → its 6-bit value, honouring the alphabet (`url` ⇒ `-_`).
-fn b64_val(c: char, url: bool) -> Option<u8> {
-    match c {
-        'A'..='Z' => Some(c as u8 - b'A'),
-        'a'..='z' => Some(c as u8 - b'a' + 26),
-        '0'..='9' => Some(c as u8 - b'0' + 52),
-        '+' if !url => Some(62),
-        '/' if !url => Some(63),
-        '-' if url => Some(62),
-        '_' if url => Some(63),
-        _ => None,
-    }
-}
-
-/// Decode a base64 chunk of 2/3/4 sextets into 1/2/3 bytes. When
-/// `throw_on_extra` (strict mode), the unused trailing bits of a 2- or
-/// 3-sextet final chunk must be zero (else `None`).
-fn decode_chunk(chunk: &[u8], throw_on_extra: bool) -> Option<Vec<u8>> {
-    match chunk.len() {
-        2 => {
-            if throw_on_extra && (chunk[1] & 0x0f) != 0 {
-                return None;
-            }
-            Some(vec![(chunk[0] << 2) | (chunk[1] >> 4)])
-        }
-        3 => {
-            if throw_on_extra && (chunk[2] & 0x03) != 0 {
-                return None;
-            }
-            Some(vec![
-                (chunk[0] << 2) | (chunk[1] >> 4),
-                ((chunk[1] & 0x0f) << 4) | (chunk[2] >> 2),
-            ])
-        }
-        4 => Some(vec![
-            (chunk[0] << 2) | (chunk[1] >> 4),
-            ((chunk[1] & 0x0f) << 4) | (chunk[2] >> 2),
-            ((chunk[2] & 0x03) << 6) | chunk[3],
-        ]),
-        _ => None,
-    }
-}
-
-/// FromBase64(string, alphabet, lastChunkHandling, maxLength) (Uint8Array
-/// base64/hex proposal). `lch`: 0=loose, 1=strict, 2=stop-before-partial.
-/// Returns (chars read, decoded bytes (≤ maxLength), optional SyntaxError).
-/// Chunks are atomic: a chunk whose full output would exceed `max_len` is not
-/// decoded (the decode stops before it, without error).
-fn from_base64(s: &str, url: bool, lch: u8, max_len: usize) -> (usize, Vec<u8>, Option<Thrown>) {
-    let chars: Vec<char> = s.chars().collect();
-    let length = chars.len();
-    let synerr = || Some(Thrown::from_static("SyntaxError: invalid base64 string"));
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut chunk: Vec<u8> = Vec::new();
-    let mut read = 0usize; // committed position (after the last full chunk)
-    let mut index = 0usize;
+/// FromBase64 (ECMA-262). Accumulate one atomic four-sextet chunk in a
+/// register. Only ASCII characters can be consumed, so the original byte
+/// index also counts code units, including whitespace. The output retains
+/// the committed prefix on error for setFromBase64.
+fn from_base64(
+    input: &str,
+    url: bool,
+    lch: u8,
+    max_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, Thrown> {
+    let invalid = || Thrown::from_static("SyntaxError: invalid base64 string");
     if max_len == 0 {
-        return (0, bytes, None); // no room — read nothing (trailing garbage ignored)
+        return Ok(0);
     }
+    let mut chars = input.bytes().enumerate().filter(|&(_, b)| {
+        !matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+    });
+    let mut read = 0;
+    let mut bits = 0u32;
+    let mut count = 0;
     loop {
-        while index < length && is_b64_ws(chars[index]) {
-            index += 1;
+        let Some((index, byte)) = chars.next() else {
+            if count == 0 {
+                return Ok(input.len());
+            }
+            if lch == 2 {
+                return Ok(read); // stop-before-partial
+            }
+            if lch == 1 || count == 1 {
+                return Err(invalid());
+            }
+            break; // loose, without padding
+        };
+        if byte == b'=' {
+            if count < 2 {
+                return Err(invalid());
+            }
+            if count == 2 {
+                match chars.next() {
+                    Some((_, b'=')) => {}
+                    None if lch == 2 => return Ok(read),
+                    _ => return Err(invalid()),
+                }
+            }
+            if chars.next().is_some() {
+                return Err(invalid());
+            }
+            break;
         }
-        if index == length {
-            if chunk.is_empty() {
-                return (length, bytes, None);
-            }
-            // Partial chunk at end (no padding).
-            match lch {
-                2 => return (read, bytes, None),     // stop-before-partial
-                1 => return (read, bytes, synerr()), // strict
-                _ => {
-                    // loose
-                    if chunk.len() == 1 {
-                        return (read, bytes, synerr());
-                    }
-                    let nb = chunk.len() - 1;
-                    if bytes.len() + nb > max_len {
-                        return (read, bytes, None);
-                    }
-                    match decode_chunk(&chunk, false) {
-                        Some(d) => {
-                            bytes.extend(d);
-                            return (length, bytes, None);
-                        }
-                        None => return (read, bytes, synerr()),
-                    }
-                }
-            }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' if !url => 62,
+            b'/' if !url => 63,
+            b'-' if url => 62,
+            b'_' if url => 63,
+            _ => return Err(invalid()),
+        };
+        // Validate this character before deciding whether accepting it
+        // would overflow the target. Never inspect later input in that case.
+        if count >= 2 && max_len - out.len() == count - 1 {
+            return Ok(read);
         }
-        let c = chars[index];
-        if c == '=' {
-            // Padding: the pending chunk must be 2 or 3 sextets.
-            if chunk.len() < 2 {
-                return (read, bytes, synerr());
+        bits = (bits << 6) | u32::from(value);
+        count += 1;
+        if count == 4 {
+            out.extend_from_slice(&bits.to_be_bytes()[1..]);
+            bits = 0;
+            count = 0;
+            read = index + 1;
+            if out.len() == max_len {
+                return Ok(read);
             }
-            let need_eq = 4 - chunk.len(); // 2 sextets→"==", 3 sextets→"="
-            let mut got = 0;
-            let mut j = index;
-            while got < need_eq {
-                while j < length && is_b64_ws(chars[j]) {
-                    j += 1;
-                }
-                if j < length && chars[j] == '=' {
-                    got += 1;
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if got < need_eq {
-                // Incomplete padding: stop-before-partial stops here; else error.
-                if lch == 2 {
-                    return (read, bytes, None);
-                }
-                return (read, bytes, synerr());
-            }
-            // Only whitespace may follow the padding.
-            let mut k = j;
-            while k < length && is_b64_ws(chars[k]) {
-                k += 1;
-            }
-            if k != length {
-                return (read, bytes, synerr());
-            }
-            let nb = chunk.len() - 1;
-            if bytes.len() + nb > max_len {
-                return (read, bytes, None);
-            }
-            match decode_chunk(&chunk, lch == 1) {
-                Some(d) => {
-                    bytes.extend(d);
-                    return (length, bytes, None);
-                }
-                None => return (read, bytes, synerr()),
-            }
-        }
-        match b64_val(c, url) {
-            Some(v) => {
-                chunk.push(v);
-                index += 1;
-                if chunk.len() == 4 {
-                    if bytes.len() + 3 > max_len {
-                        return (read, bytes, None);
-                    }
-                    if let Some(d) = decode_chunk(&chunk, false) {
-                        bytes.extend(d);
-                    }
-                    chunk.clear();
-                    read = index;
-                    // Output full: stop here, ignoring any trailing characters.
-                    if bytes.len() == max_len {
-                        return (read, bytes, None);
-                    }
-                }
-            }
-            None => return (read, bytes, synerr()),
         }
     }
+    // Strict decoding requires the unused low bits to be zero.
+    let shift = if count == 2 { 4 } else { 2 };
+    if lch == 1 && bits & ((1 << shift) - 1) != 0 {
+        return Err(invalid());
+    }
+    let tail = (bits >> shift).to_be_bytes();
+    out.extend_from_slice(&tail[5 - count..]);
+    Ok(input.len())
 }
 
 /// Encode bytes as base64 (Uint8Array.prototype.toBase64). `url` selects the

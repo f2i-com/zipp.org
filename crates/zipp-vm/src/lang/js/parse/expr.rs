@@ -389,12 +389,23 @@ impl<'s> Parser<'s> {
 
     fn parse_conditional(&mut self) -> PResult<Expr> {
         let start = self.cur().span.start;
-        let test = self.parse_nullish(0)?;
+        let mut test = self.parse_binary(4)?;
         // A bare arrow ends the AssignmentExpression it heads: no `?` may
         // follow one (`(a) => {} ? 1 : 2` has no parse), and a `?` on the next
         // line is left to ASI. Every operator loop below stops the same way —
         // see `parse_binary_inner`.
-        if !self.at(Punct::Question) || is_bare_arrow(&test, start) {
+        if is_bare_arrow(&test, start) {
+            return Ok(test);
+        }
+        // Most expressions end at binary precedence. Only pass the first
+        // operand through the short-circuit parser when a chain follows.
+        if matches!(
+            self.cur().kind.as_punct(),
+            Some(Punct::AmpAmp | Punct::PipePipe | Punct::QuestionQuestion)
+        ) {
+            test = self.parse_short_circuit_tail(test)?;
+        }
+        if !self.at(Punct::Question) {
             return Ok(test);
         }
         self.bump_before_operand()?;
@@ -416,39 +427,31 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// ShortCircuitExpression: either a `??` chain or a `||`/`&&` chain — the
-    /// grammar makes them ALTERNATIVES, so mixing them at one level without
-    /// parentheses is a SyntaxError.
-    ///
-    /// The flag returned by the chain parsers says "a bare `||`/`&&` was
-    /// consumed AT THIS LEVEL". Parenthesized logicals don't set it — the paren
-    /// contents are parsed levels deeper — which is exactly the distinction the
-    /// rule needs: `(a || b) ?? c` is legal, `a || b ?? c` is not. Testing the
-    /// NEXT token (the previous implementation) got the parenthesized case
-    /// wrong, because by then the parens were invisible.
-    fn parse_nullish(&mut self, _min: u8) -> PResult<Expr> {
-        let start = self.cur().span.start;
-        let (mut left, saw_logical) = self.parse_or_chain()?;
-        if !self.at(Punct::QuestionQuestion) || is_bare_arrow(&left, start) {
-            return Ok(left);
+    /// Only operators consumed at this level count towards the ban on
+    /// mixing `??` and `||`/`&&`. Parentheses have already been parsed.
+    fn parse_short_circuit_tail(&mut self, mut left: Expr) -> PResult<Expr> {
+        const MIXED: &str =
+            "SyntaxError: '??' cannot be mixed with '||' or '&&' without parentheses";
+        if !self.at(Punct::QuestionQuestion) {
+            let result = self.parse_or_tail(left)?;
+            if self.at(Punct::QuestionQuestion) {
+                return Err(self.err_here(MIXED));
+            }
+            return Ok(result);
         }
-        if saw_logical {
-            return Err(self.err_here(
-                "SyntaxError: '??' cannot be mixed with '||' or '&&' without parentheses",
-            ));
-        }
+
         let mut links = 0usize;
         while self.at(Punct::QuestionQuestion) {
             self.check_syntax_chain(links)?;
             links += 1;
             self.bump_before_operand()?;
-            let right_start = self.cur().span.start;
-            let (right, saw) = self.parse_or_chain()?;
-            reject_bare_arrow_operand(&right, right_start)?;
-            if saw {
-                return Err(self.err_here(
-                    "SyntaxError: '??' cannot be mixed with '||' or '&&' without parentheses",
-                ));
+            let start = self.cur().span.start;
+            let right = self.parse_binary(4)?;
+            reject_bare_arrow_operand(&right, start)?;
+            if self.at(Punct::AmpAmp) || self.at(Punct::PipePipe) {
+                // Keep the existing diagnostic location after the offending arm.
+                self.parse_or_tail(right)?;
+                return Err(self.err_here(MIXED));
             }
             left = Expr::Logical {
                 op: LogicalOp::Coalesce,
@@ -459,43 +462,34 @@ impl<'s> Parser<'s> {
         Ok(left)
     }
 
-    fn parse_or_chain(&mut self) -> PResult<(Expr, bool)> {
-        let start = self.cur().span.start;
-        let (mut left, mut saw) = self.parse_and_chain()?;
-        if is_bare_arrow(&left, start) {
-            return Ok((left, saw));
-        }
+    fn parse_or_tail(&mut self, first: Expr) -> PResult<Expr> {
+        let mut left = self.parse_and_tail(first)?;
         let mut links = 0usize;
         while self.at(Punct::PipePipe) {
             self.check_syntax_chain(links)?;
             links += 1;
-            saw = true;
             self.bump_before_operand()?;
-            let right_start = self.cur().span.start;
             // An `&&` arm is a sibling subtree, not more links of this spine.
-            let (right, _) = self.with_operand_height(|p| p.parse_and_chain())?;
-            reject_bare_arrow_operand(&right, right_start)?;
+            let right = self.with_operand_height(|p| {
+                let start = p.cur().span.start;
+                let first = p.parse_binary(4)?;
+                reject_bare_arrow_operand(&first, start)?;
+                p.parse_and_tail(first)
+            })?;
             left = Expr::Logical {
                 op: LogicalOp::Or,
                 left: Box::new(left),
                 right: Box::new(right),
             };
         }
-        Ok((left, saw))
+        Ok(left)
     }
 
-    fn parse_and_chain(&mut self) -> PResult<(Expr, bool)> {
-        let start = self.cur().span.start;
-        let mut left = self.parse_binary(4)?;
-        let mut saw = false;
-        if is_bare_arrow(&left, start) {
-            return Ok((left, saw));
-        }
+    fn parse_and_tail(&mut self, mut left: Expr) -> PResult<Expr> {
         let mut links = 0usize;
         while self.at(Punct::AmpAmp) {
             self.check_syntax_chain(links)?;
             links += 1;
-            saw = true;
             self.bump_before_operand()?;
             let right_start = self.cur().span.start;
             let right = self.parse_binary(4)?;
@@ -506,7 +500,7 @@ impl<'s> Parser<'s> {
                 right: Box::new(right),
             };
         }
-        Ok((left, saw))
+        Ok(left)
     }
 
     /// Precedence climbing. `min` is the lowest binding power this call accepts.
@@ -1836,7 +1830,7 @@ impl<'s> Parser<'s> {
         if self.eat(Punct::Colon, true)? {
             let value = self.parse_assign()?;
             let is_proto = matches!(&key, PropKey::Ident(n) if &**n == "__proto__")
-                || matches!(&key, PropKey::Str(s) if s.to_lossy_string() == "__proto__");
+                || matches!(&key, PropKey::Str(StrVal::Utf8(s)) if s == "__proto__");
             return Ok((
                 ObjectMember::Prop {
                     key,
@@ -1922,23 +1916,29 @@ impl<'s> Parser<'s> {
     }
 
     pub(crate) fn parse_prop_key(&mut self) -> PResult<PropKey> {
-        match self.cur().kind.clone() {
-            TokenKind::Str(s) => {
-                self.check_legacy_escape()?;
-                self.bump_after_operand()?;
-                Ok(PropKey::Str(s))
-            }
-            TokenKind::Num(n) => {
-                self.bump_after_operand()?;
-                Ok(PropKey::Num(n.value))
-            }
+        if self.at(Punct::LBracket) {
+            self.bump_before_operand()?;
+            // A computed name is always an expression, even in a pattern.
+            let e = self.with_in(|p| p.parse_assign_full())?;
+            self.expect(Punct::RBracket, false)?;
+            return Ok(PropKey::Computed(e));
+        }
+        if !self.at_property_name_start() {
+            return Err(self.err_here("SyntaxError: expected a property name"));
+        }
+        if matches!(self.cur().kind, TokenKind::Str(_)) {
+            self.check_legacy_escape()?;
+        }
+        // Move the token's owned spelling directly into the AST.
+        match self.bump_after_operand()?.kind {
+            TokenKind::Str(s) => Ok(PropKey::Str(s)),
+            TokenKind::Num(n) => Ok(PropKey::Num(n.value)),
             // A BigInt literal is a legal PropertyName: `{1n: "a"}` has the key
             // "1", because the key is `ToString(NumericValue)` and a BigInt's
             // string form carries no `n` suffix. `{1n: x}` and `{1: x}` are
             // therefore the SAME property, which is why this reuses the numeric
             // key rather than inventing a BigInt one.
             TokenKind::BigInt(digits) => {
-                self.bump_after_operand()?;
                 // …but a BigInt's ToString is EXACT, and f64 is not:
                 // `{999999999999999999n: 1}` keys "999999999999999999", never
                 // the rounded "1000000000000000000". 15 decimal digits is the
@@ -1952,27 +1952,12 @@ impl<'s> Parser<'s> {
                     Ok(PropKey::Str(StrVal::Utf8(digits)))
                 }
             }
-            TokenKind::Ident {
-                private: true,
-                name,
-                ..
-            } => {
-                self.bump_after_operand()?;
-                Ok(PropKey::Private(name.into()))
-            }
-            TokenKind::Punct(Punct::LBracket) => {
-                self.bump_before_operand()?;
-                // `ComputedPropertyName : [ AssignmentExpression[+In] ]`. It
-                // is an expression in every reading — a destructuring
-                // conversion keeps the key as it is — so a CoverInitializedName
-                // inside it can never be discharged and is finalized here:
-                // `({[{a = 1}]: x} = {})` is an error.
-                let e = self.with_in(|p| p.parse_assign_full())?;
-                self.expect(Punct::RBracket, false)?;
-                Ok(PropKey::Computed(e))
-            }
-            TokenKind::Ident { .. } => Ok(PropKey::Ident(self.ident_name()?)),
-            _ => Err(self.err_here("SyntaxError: expected a property name")),
+            TokenKind::Ident { name, private, .. } => Ok(if private {
+                PropKey::Private(name.into())
+            } else {
+                PropKey::Ident(name.into())
+            }),
+            _ => unreachable!(),
         }
     }
 }

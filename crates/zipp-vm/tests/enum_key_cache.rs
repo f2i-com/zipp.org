@@ -162,6 +162,33 @@ console.log(out.join("\n"));
 "####;
 
 #[test]
+fn snapshots_keep_their_own_prefix_and_key_storage() {
+    let lines = run(r#"
+        const a = { x: 1, "@@tag": 2, z: 3 };
+        const b = { x: 4, "@@tag": 5, z: 6 };
+        const keys = Object.keys(a);
+        keys[0] = "edited";
+        keys.length = 1;
+        const seen = [];
+        for (const first in a) {
+            for (const second in b) {
+                if (first === "x" && second === "x") delete a.z;
+                seen.push(first + "/" + second);
+            }
+        }
+        console.log(seen.join(","));
+        console.log(keys.join(","), Object.keys(b).join(","), Object.keys(a).join(","));
+    "#);
+    assert_eq!(
+        lines,
+        [
+            "x/x,x/@@tag,x/z,@@tag/x,@@tag/@@tag,@@tag/z",
+            "edited x,@@tag,z x,@@tag",
+        ]
+    );
+}
+
+#[test]
 fn shaped_enumeration_matches_node() {
     let expected: &[&str] = &[
         r####"order: -1487712896 1,2,4294967294,b,a,@@x,-1,01,4294967295,LONG|1,2,4294967294,b,a,@@x,-1,01,4294967295,LONG"####,

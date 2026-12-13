@@ -686,14 +686,20 @@ pub(crate) fn prefetch_line<T>(p: *const T) {
     let _ = p;
 }
 
-/// Prefetch BOTH cache lines of an [`ObjMap`] (112 bytes: Line 0 holds
-/// `shape`/`class`/`vals`; Line 1 holds `keys`/`attrs`/`index`/`numeric_index`/
-/// `sealed`/`extra_flags`, which both GC sweeps and `trace_edges` read).
+/// Fetch the first two cache lines containing an [`ObjMap`].
 #[inline(always)]
 fn prefetch_objmap(m: &ObjMap) {
     let p = (m as *const ObjMap).cast::<u8>();
     prefetch_line(p);
     prefetch_line(p.wrapping_add(64));
+}
+
+/// A 112-byte map is not cache-line aligned. Its final flags can land on
+/// a third line, which `ready_reset` checks before clearing the map.
+#[inline(always)]
+fn prefetch_recycled_map(m: &ObjMap) {
+    prefetch_objmap(m);
+    prefetch_line(&m.extra_flags);
 }
 
 /// Copy `len` values from `src` to `dst` one 8-byte load at a time. A JIT
@@ -2432,14 +2438,19 @@ impl std::fmt::Debug for ObjMap {
 /// ways rely on today.
 enum ValStore {
     Vec(Vec<Value>),
+    // A small checked literal can live entirely inside its ObjMap.
+    // No separate value allocation or unsafe pointer into a slab.
+    #[cfg(feature = "safe-sandbox")]
+    One([Value; 1]),
+    #[cfg(feature = "safe-sandbox")]
+    Pair([Value; 2]),
     /// `base` and the owner address are exposed-provenance pointers stored as
     /// integers. The owner's low five (alignment-guaranteed zero) address bits
     /// carry `len` 1..=16, keeping this variant at two machine words and the
     /// whole enum at the 24-byte `Vec` size. The containment invariant above
     /// is the Send/aliasing argument: the heap is single-threaded and slab
     /// objects never cross threads. Compiled OUT of the hardened
-    /// `safe-sandbox` build, which forbids `unsafe`; that build always takes
-    /// the `Vec` form.
+    /// `safe-sandbox` build, which forbids `unsafe`.
     #[cfg(not(feature = "safe-sandbox"))]
     Slab {
         base: usize,
@@ -2453,6 +2464,24 @@ const VAL_SLAB_OWNER_LEN_BITS: usize = 6;
 pub(crate) const VAL_SLAB_OWNER_LEN_MASK: usize = (1 << VAL_SLAB_OWNER_LEN_BITS) - 1;
 
 impl ValStore {
+    #[cfg(feature = "safe-sandbox")]
+    #[inline]
+    fn from_literal(vals: &[Value]) -> Self {
+        match vals {
+            [x] => Self::One([*x]),
+            [x, y] => Self::Pair([*x, *y]),
+            _ => Self::Vec(vals.to_vec()),
+        }
+    }
+
+    /// Pool entries have been cleared to an empty vector on insertion.
+    #[cfg(feature = "safe-sandbox")]
+    fn prepare_empty(&mut self, cap: usize) {
+        let Self::Vec(v) = self else { unreachable!() };
+        debug_assert!(v.is_empty());
+        v.reserve(cap);
+    }
+
     #[inline]
     fn is_slab(&self) -> bool {
         #[cfg(not(feature = "safe-sandbox"))]
@@ -2469,15 +2498,22 @@ impl ValStore {
     fn len(&self) -> usize {
         match self {
             ValStore::Vec(v) => v.len(),
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::One(_) => 1,
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::Pair(_) => 2,
             #[cfg(not(feature = "safe-sandbox"))]
             ValStore::Slab { owner_and_len, .. } => owner_and_len & VAL_SLAB_OWNER_LEN_MASK,
         }
     }
 
-    #[cfg_attr(feature = "wasm-lite", inline(always))]
-    #[cfg_attr(not(feature = "wasm-lite"), inline)]
+    #[inline]
     fn as_slice(&self) -> &[Value] {
         match self {
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::One(slots) => slots,
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::Pair(slots) => slots,
             ValStore::Vec(v) => v,
             // SAFETY: the containment invariant — base aims at a live,
             // heap-owned, immovable chunk with at least `len` initialized
@@ -2495,10 +2531,13 @@ impl ValStore {
         }
     }
 
-    #[cfg_attr(feature = "wasm-lite", inline(always))]
-    #[cfg_attr(not(feature = "wasm-lite"), inline)]
+    #[inline]
     fn as_mut_slice(&mut self) -> &mut [Value] {
         match self {
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::One(slots) => slots,
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::Pair(slots) => slots,
             ValStore::Vec(v) => v,
             // SAFETY: as `as_slice`, plus exclusive access via `&mut self`.
             #[cfg(not(feature = "safe-sandbox"))]
@@ -2518,6 +2557,10 @@ impl ValStore {
     fn as_ptr(&self) -> *const Value {
         match self {
             ValStore::Vec(v) => v.as_ptr(),
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::One(slots) => slots.as_ptr(),
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::Pair(slots) => slots.as_ptr(),
             #[cfg(not(feature = "safe-sandbox"))]
             ValStore::Slab { base, .. } => std::ptr::with_exposed_provenance::<Value>(*base),
         }
@@ -2574,6 +2617,10 @@ impl ValStore {
     fn push(&mut self, v: Value) {
         match self {
             ValStore::Vec(vec) => vec.push(v),
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::One(slots) => *self = Self::Pair([slots[0], v]),
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::Pair(slots) => *self = Self::Vec(vec![slots[0], slots[1], v]),
             #[cfg(not(feature = "safe-sandbox"))]
             ValStore::Slab { base, owner_and_len } => {
                 let len = *owner_and_len & VAL_SLAB_OWNER_LEN_MASK;
@@ -2606,8 +2653,25 @@ impl ValStore {
     fn remove(&mut self, i: usize) -> Value {
         match self {
             ValStore::Vec(vec) => vec.remove(i),
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::One(slots) => {
+                let old = slots[i];
+                *self = Self::Vec(Vec::new());
+                old
+            }
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::Pair(slots) => {
+                let old = slots[i];
+                *self = Self::One([slots[1 - i]]);
+                old
+            }
             #[cfg(not(feature = "safe-sandbox"))]
             ValStore::Slab { .. } => {
+                if self.as_slice().len() == 1 {
+                    let out = self.as_slice()[i];
+                    self.strip_slab();
+                    return out;
+                }
                 let mut vec = self.as_slice().to_vec();
                 let out = vec.remove(i);
                 let old = std::mem::replace(self, ValStore::Vec(vec));
@@ -2621,6 +2685,8 @@ impl ValStore {
     fn capacity_bytes(&self) -> usize {
         match self {
             ValStore::Vec(v) => vec_capacity_bytes(v),
+            #[cfg(feature = "safe-sandbox")]
+            ValStore::One(_) | ValStore::Pair(_) => 0,
             // Slab memory is owned and counted WHOLESALE at the heap level
             // (`Heap::resident_bytes` adds every chunk), which over-counts
             // unused cells rather than under-counting — the safe direction
@@ -2633,18 +2699,14 @@ impl ValStore {
 
 impl std::ops::Index<usize> for ValStore {
     type Output = Value;
-    // A size-first build leaves an `#[inline]` hint as a call, and these two
-    // are every read and write of an object's value slot.
-    #[cfg_attr(feature = "wasm-lite", inline(always))]
-    #[cfg_attr(not(feature = "wasm-lite"), inline)]
+    #[inline]
     fn index(&self, i: usize) -> &Value {
         &self.as_slice()[i]
     }
 }
 
 impl std::ops::IndexMut<usize> for ValStore {
-    #[cfg_attr(feature = "wasm-lite", inline(always))]
-    #[cfg_attr(not(feature = "wasm-lite"), inline)]
+    #[inline]
     fn index_mut(&mut self, i: usize) -> &mut Value {
         &mut self.as_mut_slice()[i]
     }
@@ -2674,13 +2736,18 @@ impl Default for ValStore {
 /// Capacity classes for the literal/instance slab: covers 1..=32 fields
 /// (including 17-field Babel NodePath/Scope and TypeScript AST nodes).
 #[cfg(not(feature = "safe-sandbox"))]
-const VAL_SLAB_CLASS_COUNT: usize = 7;
+const VAL_SLAB_CAPS: [usize; 8] = [4, 5, 6, 8, 12, 16, 24, 32];
+#[cfg(not(feature = "safe-sandbox"))]
+const VAL_SLAB_CLASS_COUNT: usize = VAL_SLAB_CAPS.len();
+// The nursery's ready_obj_mask uses one bit per slab class.
+#[cfg(not(feature = "safe-sandbox"))]
+const _: () = assert!(VAL_SLAB_CLASS_COUNT <= u8::BITS as usize);
 
 /// Bucket index in `Heap::obj_pool` for recycled shells carrying no slab cell.
 #[cfg(not(feature = "safe-sandbox"))]
 const OBJ_POOL_OTHER: usize = VAL_SLAB_CLASS_COUNT;
 
-/// Total buckets in `Heap::obj_pool`: one per `ValSlabClass` (0..7) so shells
+/// Total buckets in `Heap::obj_pool`: one per `ValSlabClass` so shells
 /// reuse their attached slab cells with zero class mismatch, plus `OBJ_POOL_OTHER`.
 #[cfg(not(feature = "safe-sandbox"))]
 const OBJ_POOL_BUCKETS: usize = VAL_SLAB_CLASS_COUNT + 1;
@@ -2698,9 +2765,12 @@ pub(crate) fn val_slab_class(count: usize) -> Option<u8> {
         5 => Some(1),
         6 => Some(2),
         7..=8 => Some(3),
-        9..=16 => Some(4),
-        17..=24 => Some(5),
-        25..=32 => Some(6),
+        // Save four Values per medium object while leaving growth room for
+        // 9–11 fields. The extra class allocates its first chunk on demand.
+        9..=12 => Some(4),
+        13..=16 => Some(5),
+        17..=24 => Some(6),
+        25..=32 => Some(7),
         _ => None,
     }
 }
@@ -2708,16 +2778,7 @@ pub(crate) fn val_slab_class(count: usize) -> Option<u8> {
 #[cfg(not(feature = "safe-sandbox"))]
 #[inline]
 fn val_slab_class_cap(class: u8) -> usize {
-    match class {
-        0 => 4,
-        1 => 5,
-        2 => 6,
-        3 => 8,
-        4 => 16,
-        5 => 24,
-        6 => 32,
-        _ => unreachable!("invalid value-slab class {class}"),
-    }
+    VAL_SLAB_CAPS[class as usize]
 }
 
 /// One capacity class of the literal value slab: heap-owned, never-moving
@@ -2737,12 +2798,27 @@ struct ValSlabClass {
     cap: usize,
 }
 
-// The tagged-owner representation above depends on all five low address bits
+// The tagged-owner representation above depends on all six low address bits
 // being zero. Keep this compile-time proof next to the type that supplies it.
 #[cfg(not(feature = "safe-sandbox"))]
 const _: () = assert!(std::mem::align_of::<ValSlabClass>() >= (1 << VAL_SLAB_OWNER_LEN_BITS));
 #[cfg(not(feature = "safe-sandbox"))]
 const _: () = assert!(std::mem::size_of::<ValSlabClass>().is_power_of_two());
+
+/// The fixed-size slab array is boxed, so the JIT loads its base from the
+/// current heap instead of embedding an owner address in generated code.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const VAL_SLAB_OFFSET: usize = core::mem::offset_of!(Heap, val_slab);
+
+/// A ready window contains only cells owned by its slab class, including
+/// recycled maps. Adding this displacement to the aligned array base sets
+/// both the owner and the initial length without reading the cold map.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) fn ready_owner_disp(n: usize) -> i32 {
+    let class = val_slab_class(n).expect("ready object has a slab class");
+    assert!(n <= VAL_SLAB_OWNER_LEN_MASK);
+    (class as usize * core::mem::size_of::<ValSlabClass>() + n) as i32
+}
 
 /// Values per chunk box (32 KiB of `Value`s): big enough that chunk
 /// allocation is rare, small enough that a mostly-dead slab is not a large
@@ -2834,6 +2910,29 @@ pub(crate) struct ReadyObj {
     idx: u32,
 }
 
+/// How to install the empty key plan, fixed for a whole batch or sweep.
+/// Check the process switch once, outside the per-map reset loop.
+#[cfg(not(feature = "safe-sandbox"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadyPlan {
+    Owned,
+    Borrowed,
+    Inline,
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+impl ReadyPlan {
+    fn new(borrow: bool) -> Self {
+        if !borrow {
+            Self::Owned
+        } else if sweep_prefetch_tune_enabled() {
+            Self::Inline
+        } else {
+            Self::Borrowed
+        }
+    }
+}
+
 /// The ready objects of one slab class, `next..end` of `buf`. Compiled code
 /// takes from the front through `next`, and falls to a helper at `end`.
 ///
@@ -2852,42 +2951,11 @@ pub(crate) struct ReadyObj {
 /// Compiled code reads `next` at +0 and `end` at +8.
 #[cfg(not(feature = "safe-sandbox"))]
 #[repr(C)]
-pub(crate) struct ReadyClass {
-    next: usize,
-    end: usize,
-    /// The first of this window.
-    start: usize,
-    buf: Vec<ReadyObj>,
-    /// How many the next refill makes.
-    batch: usize,
-    /// Taken this epoch, before this window.
-    taken: usize,
-    /// How many the next sweep keeps ready.
-    demand: usize,
-    /// The window's objects are not in `Heap::live` yet.
-    uncounted: bool,
-}
-
-#[cfg(not(feature = "safe-sandbox"))]
-impl ReadyClass {
-    /// Take from the whole of `buf`.
-    fn open(&mut self) {
-        self.start = self.buf.as_ptr().expose_provenance();
-        self.next = self.start;
-        self.end = self.start + self.buf.len() * std::mem::size_of::<ReadyObj>();
-    }
-}
-
-/// A pre-allocated empty `HeapObj::Cell` slot pool (`next..end` of `buf`).
-/// Compiled `MakeCell`/`MakeCellTdz` pops a slot index (`u32`) inline and
-/// stores the initial value directly into `cell_vals_mirror[idx]`.
-#[cfg(not(feature = "safe-sandbox"))]
-#[repr(C)]
-pub(crate) struct ReadyCells {
+pub(crate) struct ReadyWindow<T> {
     pub(crate) next: usize,
     pub(crate) end: usize,
     start: usize,
-    buf: Vec<u32>,
+    buf: Vec<T>,
     batch: usize,
     taken: usize,
     demand: usize,
@@ -2895,7 +2963,7 @@ pub(crate) struct ReadyCells {
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
-impl ReadyCells {
+impl<T> ReadyWindow<T> {
     fn new() -> Self {
         Self {
             next: 0,
@@ -2912,9 +2980,44 @@ impl ReadyCells {
     fn open(&mut self) {
         self.start = self.buf.as_ptr().expose_provenance();
         self.next = self.start;
-        self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
+        self.end = self.start + self.buf.len() * std::mem::size_of::<T>();
+    }
+
+    fn prepare(&mut self, budget: usize) {
+        self.demand = self.demand.min(budget);
+        self.buf.clear();
+        self.buf.reserve(self.demand);
+    }
+
+    fn recycled(&mut self) {
+        self.open();
+        self.uncounted = !self.buf.is_empty();
+    }
+
+    /// Record usage for the next sweep. Return the number of untaken
+    /// slots, which must not contribute to the survival estimate.
+    fn abandon(&mut self) -> usize {
+        let size = std::mem::size_of::<T>();
+        let left = (self.end - self.next) / size;
+        let used = self.taken + (self.next - self.start) / size;
+        self.demand = used * 5 / 4;
+        self.taken = 0;
+        self.start = self.end;
+        self.next = self.end;
+        self.buf.clear();
+        self.uncounted = false;
+        left
     }
 }
+
+#[cfg(not(feature = "safe-sandbox"))]
+pub(crate) type ReadyClass = ReadyWindow<ReadyObj>;
+
+/// A pre-allocated empty `HeapObj::Cell` slot pool (`next..end` of `buf`).
+/// Compiled `MakeCell`/`MakeCellTdz` pops a slot index (`u32`) inline and
+/// stores the initial value directly into `cell_vals_mirror[idx]`.
+#[cfg(not(feature = "safe-sandbox"))]
+pub(crate) type ReadyCells = ReadyWindow<u32>;
 
 /// Upvalue capacity supported inline on each ready closure (`0..=8` on 64-bit,
 /// `0..=4` on 32-bit, zero heap allocation).
@@ -2925,77 +3028,13 @@ pub(crate) const READY_CLOSURE_UPVALS: usize = INLINE_UPVALS_CAP;
 /// mirroring [`ReadyCells`]. Each slot already holds an inline `HeapObj::Closure`
 /// with `HotMirror::CLEAR`, `this_mirror = UNDEFINED`, `upvals_mirror = 0`.
 #[cfg(not(feature = "safe-sandbox"))]
-#[repr(C)]
-pub(crate) struct ReadyClosures {
-    pub(crate) next: usize,
-    pub(crate) end: usize,
-    start: usize,
-    buf: Vec<u32>,
-    batch: usize,
-    taken: usize,
-    demand: usize,
-    uncounted: bool,
-}
-
-#[cfg(not(feature = "safe-sandbox"))]
-impl ReadyClosures {
-    fn new() -> Self {
-        Self {
-            next: 0,
-            end: 0,
-            start: 0,
-            buf: Vec::new(),
-            batch: READY_BATCH_MIN,
-            taken: 0,
-            demand: 0,
-            uncounted: false,
-        }
-    }
-
-    fn open(&mut self) {
-        self.start = self.buf.as_ptr().expose_provenance();
-        self.next = self.start;
-        self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
-    }
-}
+pub(crate) type ReadyClosures = ReadyWindow<u32>;
 
 /// Pre-allocated `HeapObj::Func(0)` slots (`next..end` of `buf` of `u32` slot
 /// indices), mirroring [`ReadyClosures`]. Each slot already holds `HeapObj::Func(0)`
 /// with `HotMirror { shape: DICT, fid: 0, vals: 0 }` and `GEN_YOUNG | GEN_LEAF`.
 #[cfg(not(feature = "safe-sandbox"))]
-#[repr(C)]
-pub(crate) struct ReadyFuncs {
-    pub(crate) next: usize,
-    pub(crate) end: usize,
-    start: usize,
-    buf: Vec<u32>,
-    batch: usize,
-    taken: usize,
-    demand: usize,
-    uncounted: bool,
-}
-
-#[cfg(not(feature = "safe-sandbox"))]
-impl ReadyFuncs {
-    fn new() -> Self {
-        Self {
-            next: 0,
-            end: 0,
-            start: 0,
-            buf: Vec::new(),
-            batch: READY_BATCH_MIN,
-            taken: 0,
-            demand: 0,
-            uncounted: false,
-        }
-    }
-
-    fn open(&mut self) {
-        self.start = self.buf.as_ptr().expose_provenance();
-        self.next = self.start;
-        self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
-    }
-}
+pub(crate) type ReadyFuncs = ReadyWindow<u32>;
 
 /// Capacity of pre-allocated `HeapObj::Array` slots in [`ReadyArrays`].
 #[cfg(not(feature = "safe-sandbox"))]
@@ -3006,39 +3045,7 @@ pub(crate) const READY_ARRAY_CAP: usize = 4;
 /// `HeapObj::Array` with `capacity >= READY_ARRAY_CAP`, `len == 0`,
 /// `HotMirror::CLEAR`, and a settled `arr_mirror[idx] = [ptr, 0]`.
 #[cfg(not(feature = "safe-sandbox"))]
-#[repr(C)]
-pub(crate) struct ReadyArrays {
-    pub(crate) next: usize,
-    pub(crate) end: usize,
-    start: usize,
-    buf: Vec<u32>,
-    batch: usize,
-    taken: usize,
-    demand: usize,
-    uncounted: bool,
-}
-
-#[cfg(not(feature = "safe-sandbox"))]
-impl ReadyArrays {
-    fn new() -> Self {
-        Self {
-            next: 0,
-            end: 0,
-            start: 0,
-            buf: Vec::new(),
-            batch: READY_BATCH_MIN,
-            taken: 0,
-            demand: 0,
-            uncounted: false,
-        }
-    }
-
-    fn open(&mut self) {
-        self.start = self.buf.as_ptr().expose_provenance();
-        self.next = self.start;
-        self.end = self.start + self.buf.len() * std::mem::size_of::<u32>();
-    }
-}
+pub(crate) type ReadyArrays = ReadyWindow<u32>;
 
 /// Probed byte offsets of `HeapObj::Array(Vec<Value>)`'s `ptr`, `cap`, and `len`
 /// fields within a 64-byte `HeapObj` slot, for inline `NewArray`, `Array.push`,
@@ -3441,6 +3448,18 @@ env_off_switch! {
 }
 
 env_off_switch! {
+    /// `ZIPP_NO_READY_MAP_PREFETCH=1` restores the earlier lookahead and
+    /// partial-map hints in young sweep and ready-object refill.
+    #[cfg(all(target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    fn ready_map_prefetch_enabled() = "ZIPP_NO_READY_MAP_PREFETCH"
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(feature = "safe-sandbox")))]
+const fn ready_map_prefetch_enabled() -> bool {
+    false
+}
+
+env_off_switch! {
     /// `ZIPP_NO_SWEEP_PREFETCH_TUNE=1`: restore the wider `SLOT_AHEAD=20`
     /// 5-line prefetch and uncollapsed `ready_reset` checks in young sweep
     /// (same-binary A/B).
@@ -3454,6 +3473,14 @@ env_off_switch! {
     /// `GEN_STR_PINNED` mirror prefetches (same-binary A/B, Step 47A).
     #[cfg(not(feature = "safe-sandbox"))]
     fn sweep_early_pf_unchecked_enabled() = "ZIPP_NO_SWEEP_EARLY_PF_UNCHECKED"
+}
+
+env_off_switch! {
+    /// `ZIPP_NO_SWEEP_SLIM_PF=1`: prefetch `hot_mirror` unconditionally at
+    /// `slot_ahead` in `sweep_young_classes` instead of only on dead arms
+    /// that actually write `hot_mirror` (same-binary A/B, Step 53D).
+    #[cfg(all(feature = "jit", not(feature = "safe-sandbox"), not(target_arch = "wasm32")))]
+    fn sweep_slim_pf_enabled() = "ZIPP_NO_SWEEP_SLIM_PF"
 }
 
 env_off_switch! {
@@ -3768,6 +3795,15 @@ pub struct PropAttr {
 }
 
 impl PropAttr {
+    /// Own message, cause and errors data properties on Error instances.
+    pub(crate) const ERROR_DATA: PropAttr = PropAttr {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        accessor: false,
+        setter: Value::UNDEFINED,
+    };
+
     /// The default attributes for an ordinary created property (`obj.x = v`,
     /// object literals): a writable, enumerable, configurable data property.
     pub fn data() -> PropAttr {
@@ -3886,57 +3922,19 @@ impl ObjMap {
     /// planned keys and slab cell.
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(always)]
-    fn ready_reset(&mut self, empty: &'static StaticKeyPlan, empty_borrow: bool) -> bool {
-        if sweep_prefetch_tune_enabled()
-            && self.extra_flags == OBJ_FLAG_INLINE_ADD
-            && empty_borrow
+    fn ready_reset(&mut self, empty: &'static StaticKeyPlan, mode: ReadyPlan) -> bool {
+        // Check the plain-object flags together. They live at opposite ends
+        // of the map, and none depends on the contents of a property.
+        if !self.extensible | self.is_ctor | self.class_proto | self.frozen
+            | self.sealed | self.is_raw_json | self.numeric_index.is_some()
         {
-            if !self.extensible
-                || self.is_ctor
-                || self.class_proto
-                || self.frozen
-                || self.sealed
-                || self.is_raw_json
-                || self.numeric_index.is_some()
-            {
-                return false;
-            }
-            debug_assert!(
-                self.shape != crate::shape::DICT
-                    && !self.has_element_key
-                    && self.index.is_none()
-            );
-            let (
-                PropKeys::Planned { all, visible_len },
-                ValStore::Slab { owner_and_len, .. },
-                PropAttrs::AllData { len, flags },
-            ) = (&mut self.keys, &mut self.vals, &mut self.attrs)
-            else {
-                return false;
-            };
-            debug_assert!(all.is_borrowed() && *flags == PropAttrs::DEFAULT_FLAGS);
-            // SAFETY: `OBJ_FLAG_INLINE_ADD` guarantees `all` is borrowed (no Arc
-            // refcount to drop) and `empty` is `'static`.
-            unsafe { std::ptr::write(all, PlanHandle::borrowed(empty)) };
-            *visible_len = 0;
-            *owner_and_len &= !VAL_SLAB_OWNER_LEN_MASK;
-            *len = 0;
-            self.shape = crate::shape::EMPTY;
-            self.class = None;
-            self.key_bytes = 0;
-            return true;
+            return false;
         }
-        if self.shape == crate::shape::DICT
-            || !self.extensible
-            || self.is_ctor
-            || self.class_proto
-            || self.frozen
-            || self.sealed
-            || self.is_raw_json
+        let inline = mode == ReadyPlan::Inline && self.extra_flags == OBJ_FLAG_INLINE_ADD;
+        if !inline && (self.shape == crate::shape::DICT
             || self.has_element_key
-            || (self.extra_flags & !OBJ_FLAG_INLINE_ADD) != 0
-            || self.index.is_some()
-            || self.numeric_index.is_some()
+            || self.extra_flags & !OBJ_FLAG_INLINE_ADD != 0
+            || self.index.is_some())
         {
             return false;
         }
@@ -3948,20 +3946,28 @@ impl ObjMap {
         else {
             return false;
         };
-        if *flags != PropAttrs::DEFAULT_FLAGS {
+        if inline {
+            debug_assert!(self.shape != crate::shape::DICT && !self.has_element_key && self.index.is_none());
+            debug_assert!(all.is_borrowed() && *flags == PropAttrs::DEFAULT_FLAGS);
+            // SAFETY: OBJ_FLAG_INLINE_ADD guarantees a borrowed handle, and
+            // the replacement plan is static.
+            unsafe { std::ptr::write(all, PlanHandle::borrowed(empty)) };
+        } else {
             *flags = PropAttrs::DEFAULT_FLAGS;
-        }
-        let handle = if empty_borrow {
-            // SAFETY: `empty` is `'static`, so a borrowed handle outlives every map.
-            unsafe { PlanHandle::borrowed(empty) }
-        } else {
-            PlanHandle::owned(empty.clone())
-        };
-        if all.is_borrowed() {
-            // SAFETY: a borrowed handle owns no Arc refcount to drop.
-            unsafe { std::ptr::write(all, handle) };
-        } else {
-            *all = handle;
+            let borrow = mode != ReadyPlan::Owned;
+            let handle = if borrow {
+                // SAFETY: the static empty plan outlives every map.
+                unsafe { PlanHandle::borrowed(empty) }
+            } else {
+                PlanHandle::owned(empty.clone())
+            };
+            if all.is_borrowed() {
+                // SAFETY: a borrowed handle owns no Arc refcount to drop.
+                unsafe { std::ptr::write(all, handle) };
+            } else {
+                *all = handle;
+            }
+            self.extra_flags = if borrow { OBJ_FLAG_INLINE_ADD } else { 0 };
         }
         *visible_len = 0;
         *owner_and_len &= !VAL_SLAB_OWNER_LEN_MASK;
@@ -3969,7 +3975,6 @@ impl ObjMap {
         self.shape = crate::shape::EMPTY;
         self.class = None;
         self.key_bytes = 0;
-        self.extra_flags = if empty_borrow { OBJ_FLAG_INLINE_ADD } else { 0 };
         true
     }
 
@@ -4117,8 +4122,9 @@ impl ObjMap {
     }
 
     /// The stored value at `i` — the data value, or the GETTER for an accessor.
-    #[cfg_attr(feature = "wasm-lite", inline(always))]
-    #[cfg_attr(not(feature = "wasm-lite"), inline)]
+    // Keep the checked inline/vector selection in one place on Wasm.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn val_at(&self, i: usize) -> Value {
         debug_assert!(self.vals[i].bits() != Value::PROP_HOLE.bits(), "val_at({i}) read a hole");
         self.vals[i]
@@ -4750,8 +4756,8 @@ impl ObjMap {
     /// `finalized_from_plan` in every observable respect, over either value
     /// representation. Only [`Heap::alloc_finalized`] passes a `Slab` store.
     /// 100% safe-Rust equivalent of `refit_finalized_inner` for `safe-sandbox`
-    /// (`zipp-wasm`): reuses the pooled `Box<ObjMap>`, its `ValStore::Vec`
-    /// allocation, and its `PlanHandle` when the plan matches, avoiding both
+    /// (`zipp-wasm`): reuses the pooled `Box<ObjMap>`, its value store,
+    /// and its `PlanHandle` when the plan matches, avoiding both
     /// `dlmalloc` round-trips and `Arc` refcount traffic on hot literals.
     #[cfg(feature = "safe-sandbox")]
     fn refit_finalized_safe(&mut self, plan: &StaticKeyPlan, vals: &[Value], shape: u32) {
@@ -4771,11 +4777,12 @@ impl ObjMap {
                 };
             }
         }
+        // The pool clears values on insertion and admits unindexed maps.
+        debug_assert!(self.index.is_none() && self.numeric_index.is_none());
+        debug_assert_eq!(self.vals.len(), 0);
         match &mut self.vals {
-            ValStore::Vec(v) => {
-                v.clear();
-                v.extend_from_slice(vals);
-            }
+            ValStore::Vec(v) if v.capacity() != 0 => v.extend_from_slice(vals),
+            _ => self.vals = ValStore::from_literal(vals),
         }
         self.attrs = PropAttrs::AllData {
             len: n as u32,
@@ -4787,8 +4794,6 @@ impl ObjMap {
         self.is_raw_json = false;
         self.sealed = false;
         self.frozen = false;
-        self.index = None;
-        self.numeric_index = None;
         self.has_element_key = has_element_key;
         self.extra_flags = 0;
         self.class_proto = false;
@@ -4816,14 +4821,7 @@ impl ObjMap {
             PropKeys::Owned(k) => k.clear(),
             _ => self.keys = PropKeys::Owned(Vec::new()),
         }
-        match &mut self.vals {
-            ValStore::Vec(v) => {
-                v.clear();
-                if v.capacity() < cap {
-                    v.reserve(cap);
-                }
-            }
-        }
+        self.vals.prepare_empty(cap);
         self.attrs = PropAttrs::AllData {
             len: 0,
             flags: PropAttrs::DEFAULT_FLAGS,
@@ -4857,14 +4855,7 @@ impl ObjMap {
                 };
             }
         }
-        match &mut self.vals {
-            ValStore::Vec(v) => {
-                v.clear();
-                if v.capacity() < cap {
-                    v.reserve(cap);
-                }
-            }
-        }
+        self.vals.prepare_empty(cap);
         self.attrs = PropAttrs::AllData {
             len: 0,
             flags: PropAttrs::DEFAULT_FLAGS,
@@ -5875,9 +5866,42 @@ impl ObjMap {
     /// a slot from `pos()` or a cache is never one. Only maps that cannot
     /// carry a shape another object shares hold them: owned keys, a value
     /// vector, a flat index (which counts them).
-    pub fn delete_at(&mut self, i: usize) -> String {
+    /// Returns an owned key for recycling when there is one.
+    pub fn delete_at(&mut self, i: usize) -> Option<String> {
+        // Removing the only planned key leaves an empty dictionary. Discard
+        // the shared plan without cloning its key into a one-element vector.
+        if i == 0 && self.keys.is_planned() && self.keys.len() == 1
+            && self.index.is_none() && self.numeric_index.is_none()
+        {
+            self.shape_to_dict();
+            self.mark_planned_append_failed();
+            self.keys = PropKeys::default();
+            self.has_element_key = false;
+            self.vals.remove(0);
+            self.attrs.remove(0);
+            return None;
+        }
+        // The sandbox has no key buffer recycler. When materializing a
+        // shared prefix, copy just the surviving names. Indexed maps and
+        // element keys still need the general removal bookkeeping.
+        #[cfg(feature = "safe-sandbox")]
+        if !self.has_element_key && self.index.is_none() && self.numeric_index.is_none() {
+            if let PropKeys::Planned { all, visible_len } = &self.keys {
+                let names = &all.keys()[..*visible_len];
+                let mut kept = Vec::with_capacity(names.len() - 1);
+                kept.extend_from_slice(&names[..i]);
+                kept.extend_from_slice(&names[i + 1..]);
+                self.shape_to_dict();
+                self.mark_planned_append_failed();
+                self.set_keys(PropKeys::Owned(kept));
+                static_key_stats::materialize();
+                self.vals.remove(i);
+                self.attrs.remove(i);
+                return None;
+            }
+        }
         if !self.hole_ok() {
-            return self.remove_at(i);
+            return Some(self.remove_at(i));
         }
         self.shape_to_dict();
         let PropKeys::Owned(keys) = &mut self.keys else {
@@ -5902,7 +5926,7 @@ impl ObjMap {
         if self.hole_count() * 2 > self.keys.len() {
             self.compact();
         }
-        key
+        Some(key)
     }
 
     /// [`ObjMap::remove`] for the delete operator: [`ObjMap::delete_at`]
@@ -9402,7 +9426,13 @@ impl DetStep {
 pub enum RegExpAsciiPlan {
     None,
     /// Greedy `min..=max` repetition (`min >= 1`) of a 128-bit ASCII byte class.
-    CharClass { lut: [u64; 2], min: u32, max: u32 },
+    CharClass {
+        lut: [u64; 2],
+        min: u32,
+        max: u32,
+        /// An exact one-byte match on ASCII subjects only.
+        single: Option<u8>,
+    },
     /// Non-multiline `^` followed by greedy `min..=max` (`min >= 1`) of `lut`.
     StartClass { lut: [u64; 2], min: u32, max: u32 },
     /// Non-multiline greedy `min..=max` (`min >= 1`) of `lut` followed by `$`.
@@ -9618,6 +9648,14 @@ impl RegExpAsciiPlan {
         panic!("an ASCII plan was given a non-ASCII byte");
     }
 
+    fn lut_single_byte(lut: [u64; 2]) -> Option<u8> {
+        match lut {
+            [lo, 0] if lo.is_power_of_two() => Some(lo.trailing_zeros() as u8),
+            [0, hi] if hi.is_power_of_two() => Some(64 + hi.trailing_zeros() as u8),
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     fn lut_set(lut: &mut [u64; 2], b: u8) {
         if b < 128 {
@@ -9718,7 +9756,7 @@ impl RegExpAsciiPlan {
                 // The attempt itself. A class run is read here (its first
                 // byte is in the class, and `min >= 1`); the other two are
                 // `find_next`'s, called without `find_next_checked` between.
-                if let RegExpAsciiPlan::CharClass { lut, min, max } = self {
+                if let RegExpAsciiPlan::CharClass { lut, min, max, .. } = self {
                     let lim = pos.saturating_add(*max as usize).min(len);
                     let mut i = pos + 1;
                     while i < lim && Self::lut_has(*lut, hay[i]) {
@@ -10495,7 +10533,7 @@ impl RegExpAsciiPlan {
                 AsciiPlanMatch::Found(st, en) => Some((st, en)),
                 _ => None,
             },
-            RegExpAsciiPlan::CharClass { lut, min, max } => {
+            RegExpAsciiPlan::CharClass { lut, min, max, .. } => {
                 let lut = *lut;
                 let min = *min as usize;
                 let max = *max as usize;
@@ -11449,38 +11487,22 @@ impl RegExpAsciiPlan {
             if first_lut == [0, 0] || (lead_lut[0] & first_lut[0]) != 0 || (lead_lut[1] & first_lut[1]) != 0 {
                 return None;
             }
-            let single_first = (first_lut[0].count_ones() + first_lut[1].count_ones() == 1).then(|| {
-                if first_lut[0] != 0 {
-                    first_lut[0].trailing_zeros() as u8
-                } else {
-                    64 + first_lut[1].trailing_zeros() as u8
-                }
-            });
             steps.remove(0);
             return Some(RegExpAsciiPlan::LeadRun {
                 lead_lut,
                 steps: steps.into_boxed_slice(),
                 first_lut,
                 first_tbl: Self::lut_nibble_tbl(first_lut),
-                single_first,
+                single_first: Self::lut_single_byte(first_lut),
             });
         }
-        let single_first = if follow[0].count_ones() + follow[1].count_ones() == 1 {
-            Some(if follow[0] != 0 {
-                follow[0].trailing_zeros() as u8
-            } else {
-                64 + follow[1].trailing_zeros() as u8
-            })
-        } else {
-            None
-        };
         Some(RegExpAsciiPlan::DetSeq {
             anchor_start,
             anchor_end,
             steps: steps.into_boxed_slice(),
             first_lut: follow,
             first_tbl: Self::lut_nibble_tbl(follow),
-            single_first,
+            single_first: Self::lut_single_byte(follow),
         })
     }
 
@@ -11798,7 +11820,12 @@ impl RegExpAsciiPlan {
                 if qi == len && min >= 1 {
                     let lut = piece.to_lut(ci);
                     if lut != [0, 0] {
-                        return Some(RegExpAsciiPlan::CharClass { lut, min, max });
+                        let single = if min == 1 && max == 1 {
+                            Self::lut_single_byte(lut)
+                        } else {
+                            None
+                        };
+                        return Some(RegExpAsciiPlan::CharClass { lut, min, max, single });
                     }
                 }
             }
@@ -12002,8 +12029,16 @@ pub enum RegExpAsciiPrefilter {
     MustContainLiteral(Box<memchr::memmem::Finder<'static>>),
     /// Every match at/after `pos` MUST begin with a byte in this 128-bit ASCII LUT.
     MustContainLut([u64; 2]),
+    /// Two plain classes, with the second captured. The first is also a filter.
+    ClassCapture([u64; 2], [u64; 2]),
     /// Non-multiline `^`: every match MUST start at `pos == 0` with `bytes`.
     MustStartPrefix { bytes: Box<[u8]>, ci: bool },
+}
+
+#[cfg(not(feature = "safe-sandbox"))]
+env_off_switch! {
+    /// Collect the fixed capture directly, without invoking the backtracker.
+    fn class_capture_enabled() = "ZIPP_NO_CLASS_CAPTURE"
 }
 
 #[cfg(not(feature = "safe-sandbox"))]
@@ -12030,7 +12065,7 @@ impl RegExpAsciiPrefilter {
             RegExpAsciiPrefilter::MustContainLiteral(finder) => {
                 pos < hay.len() && finder.find(&hay[pos..]).is_some()
             }
-            RegExpAsciiPrefilter::MustContainLut(lut) => {
+            Self::MustContainLut(lut) | Self::ClassCapture(lut, _) => {
                 if pos >= hay.len() {
                     false
                 } else if sticky {
@@ -12324,11 +12359,34 @@ impl RegExpAsciiPrefilter {
         (best_run, best_byte, best_ci)
     }
 
+    // Match only [class]([class]) with no escapes, quantifiers or extra
+    // alternatives. Both classes consume exactly one byte on ASCII input.
+    fn class_capture(source: &str, flags: &str) -> Option<Self> {
+        let bytes = source.as_bytes();
+        if !bytes.starts_with(b"[") || !bytes.ends_with(b"])")
+            || !source.is_ascii() || bytes.contains(&b'\\')
+            || !flags.bytes().all(|b| matches!(b, b'g' | b'd'))
+        {
+            return None;
+        }
+        let (first, i) = RegExpAsciiPlan::parse_class(source, 0, false, false)?;
+        if !bytes[i..].starts_with(b"([") {
+            return None;
+        }
+        let (second, end) = RegExpAsciiPlan::parse_class(source, i + 1, false, false)?;
+        (end + 1 == bytes.len()).then_some(Self::ClassCapture(first, second))
+    }
+
     pub fn compile(source: &str, flags: &str) -> Self {
         if flags.contains('v') || source.is_empty() {
             return RegExpAsciiPrefilter::None;
         }
         let bytes = source.as_bytes();
+        if class_capture_enabled() {
+            if let Some(pair) = Self::class_capture(source, flags) {
+                return pair;
+            }
+        }
         // Top-level alternation means atom 0 is not required across all branches.
         if RegExpAsciiPlan::find_top_level_pipe(bytes).is_some() {
             return RegExpAsciiPrefilter::None;
@@ -12600,15 +12658,6 @@ impl RegExpCore {
         match self.ascii_dispatch_cached() {
             RegExpAsciiDispatch::AsciiPlan(p) => Some(p),
             _ => None,
-        }
-    }
-
-    #[cfg(not(feature = "safe-sandbox"))]
-    #[inline]
-    pub fn ascii_prefilter_cached(&self) -> &RegExpAsciiPrefilter {
-        match self.ascii_dispatch_cached() {
-            RegExpAsciiDispatch::Prefilter(pf) => pf,
-            _ => &RegExpAsciiPrefilter::None,
         }
     }
 
@@ -13038,6 +13087,12 @@ const CONCAT_MEMO_SLOTS: usize = 2048;
 /// B253: 256 x 20B = 5KB, allocated only after the first eligible miss.
 #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
 const CONCAT_SUFFIX_MEMO_SLOTS: usize = 256;
+
+env_off_switch! {
+    /// Permit a same-binary comparison of repeated ASCII slices.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    fn ascii_piece_memo_enabled() = "ZIPP_NO_ASCII_PIECE_MEMO"
+}
 
 env_off_switch! {
     /// B212 latch: `ZIPP_NO_CONCAT_MEMO=1` disables the memo (every lookup
@@ -13780,15 +13835,10 @@ pub struct Heap {
     /// confusing cumulative allocation churn with resident high-water.
     resident_payload_current: Cell<usize>,
     resident_payload_high_water: Cell<usize>,
-    resident_payload_charged: Vec<Cell<usize>>,
-    /// Whether the eager per-allocation payload charge runs. OFF for a
-    /// trusted, un-instrumented run — the figure has no consumer there and the
-    /// per-object sizing walk is a measurable tax on allocation-heavy code.
-    /// The first `audit_resident_bytes` call (heap ceilings, `heap_bytes`
-    /// reporting) flips it on and simultaneously backfills every live slot's
-    /// charge, so reporting and enforcement never disagree once a consumer
-    /// exists.
-    payload_accounting: Cell<bool>,
+    /// Trusted runs need neither the sizing walk nor a charge word per
+    /// heap slot. A ceiling or the first audit materializes the parallel
+    /// table and backfills existing slots. The table itself is the latch.
+    resident_payload_charged: std::cell::OnceCell<Vec<Cell<usize>>>,
     /// Per-object version, parallel to `objs` (one `u32` per heap object). Bumped
     /// whenever an object gains a NEW key (which may reallocate its `vals`). The
     /// JIT inline cache reads this (by heap index) to validate a cached
@@ -13980,6 +14030,9 @@ pub struct Heap {
     /// B253 weak suffix table, allocated only after the first eligible insert.
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
     concat_suffix_memo: Option<Box<[ConcatSuffixMemoEntry; CONCAT_SUFFIX_MEMO_SLOTS]>>,
+    /// Weak (slot, version) hints for slices too long for the packed mirror.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    ascii_pieces: Option<Box<[(u32, u32); 1024]>>,
     /// Weak hints for repeated short ASCII results. A hit requires the live
     /// string's packed mirror (only published for immutable bytes).
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
@@ -14334,9 +14387,7 @@ pub struct Heap {
     /// Latched absence of `ZIPP_NO_PRETENURE` — the escape hatch that keeps
     /// the nursery trial one-binary.
     pretenure_on: bool,
-    /// W10: the minor mark vector, retained between minors (all-true at
-    /// stash time; one O(young-log) pass re-derives the fresh build — see
-    /// [`Heap::take_nonyoung_marks`]). Empty when invalid or taken.
+    /// Retained minor mark storage. Only a valid cache is all true.
     nonyoung_cache: Vec<bool>,
     /// Whether `nonyoung_cache` may be reused (false after a take, a major's
     /// gen rewrite, `young_reset`, or the `set_nursery` hook).
@@ -14796,13 +14847,9 @@ impl Heap {
         }
         debug_assert_eq!(objs.len(), INTERN_PINNED_END as usize + 1);
         let live = objs.len();
-        let resident_payload_charged: Vec<Cell<usize>> = objs
+        let resident_payload_high_water = objs
             .iter()
-            .map(|obj| Cell::new(obj.resident_payload_bytes()))
-            .collect();
-        let resident_payload_high_water = resident_payload_charged
-            .iter()
-            .fold(0usize, |n, bytes| n.saturating_add(bytes.get()));
+            .fold(0usize, |n, obj| n.saturating_add(obj.resident_payload_bytes()));
         let oracle = crate::env_var_os("ZIPP_GCSTATS").is_some();
         let born = if oracle {
             vec![0; objs.len()]
@@ -14842,8 +14889,7 @@ impl Heap {
             objs,
             resident_payload_current: Cell::new(resident_payload_high_water),
             resident_payload_high_water: Cell::new(resident_payload_high_water),
-            resident_payload_charged,
-            payload_accounting: Cell::new(false),
+            resident_payload_charged: std::cell::OnceCell::new(),
             courier_batch: Vec::new(),
             courier_stats: [0; 6],
             #[cfg(not(feature = "safe-sandbox"))]
@@ -14854,6 +14900,8 @@ impl Heap {
             concat_memo_stats: [0; 2],
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             concat_suffix_memo: None,
+            #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+            ascii_pieces: None,
             #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
             packed_ascii_slots: {
                 let mut t = Box::new([INTERN_EMPTY; PACKED_ASCII_SLOTS_LEN]);
@@ -14873,15 +14921,7 @@ impl Heap {
             courier_small_mass: 0,
             courier_bulk: false,
             #[cfg(not(feature = "safe-sandbox"))]
-            val_slab: Box::new([
-                ValSlabClass::with_cap(4),
-                ValSlabClass::with_cap(5),
-                ValSlabClass::with_cap(6),
-                ValSlabClass::with_cap(8),
-                ValSlabClass::with_cap(16),
-                ValSlabClass::with_cap(24),
-                ValSlabClass::with_cap(32),
-            ]),
+            val_slab: Box::new(VAL_SLAB_CAPS.map(ValSlabClass::with_cap)),
             #[cfg(not(feature = "safe-sandbox"))]
             obj_pool: std::array::from_fn(|_| Vec::new()),
             #[cfg(feature = "safe-sandbox")]
@@ -14988,16 +15028,7 @@ impl Heap {
             #[cfg(feature = "jit")]
             shape_len_cache: Vec::new(),
             #[cfg(not(feature = "safe-sandbox"))]
-            ready: std::array::from_fn(|_| ReadyClass {
-                next: 0,
-                end: 0,
-                start: 0,
-                buf: Vec::new(),
-                batch: READY_BATCH_MIN,
-                taken: 0,
-                demand: 0,
-                uncounted: false,
-            }),
+            ready: std::array::from_fn(|_| ReadyClass::new()),
             #[cfg(not(feature = "safe-sandbox"))]
             ready_cells: ReadyCells::new(),
             #[cfg(not(feature = "safe-sandbox"))]
@@ -15352,7 +15383,7 @@ impl Heap {
 
     fn alloc_cell_new(&mut self, initial: Value) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 #[cfg(feature = "jit")]
                 debug_assert_eq!(
@@ -15390,7 +15421,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn ready_cells_refill(&mut self) -> bool {
-        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting_enabled() {
             return false;
         }
         let rc = &mut self.ready_cells;
@@ -15434,7 +15465,7 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(never)]
     fn ready_closures_refill(&mut self) -> bool {
-        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting_enabled() {
             return false;
         }
         let rc = &mut self.ready_closures;
@@ -15545,7 +15576,7 @@ impl Heap {
     /// JIT, GC always traces its upvalues/`this`).
     #[cfg(not(feature = "safe-sandbox"))]
     fn alloc_ready_closure_slot(&mut self) -> u32 {
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 self.reuse_slot_begin();
                 self.reuse_slot_write(idx, HeapObj::READY_CLOSURE);
@@ -15600,7 +15631,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn ready_funcs_refill(&mut self) -> bool {
-        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting_enabled() {
             return false;
         }
         let rf = &mut self.ready_funcs;
@@ -15631,7 +15662,7 @@ impl Heap {
     /// with `HotMirror { shape: DICT, fid: 0, vals: 0 }` and `GEN_YOUNG | GEN_LEAF`.
     #[cfg(not(feature = "safe-sandbox"))]
     fn alloc_ready_func_slot(&mut self) -> u32 {
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 self.reuse_slot_begin();
                 self.reuse_slot_write(idx, HeapObj::Func(0));
@@ -15684,7 +15715,7 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(never)]
     fn ready_arrays_refill(&mut self) -> bool {
-        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting_enabled() {
             return false;
         }
         let ra = &mut self.ready_arrays;
@@ -16546,6 +16577,28 @@ impl Heap {
         m
     }
 
+    /// Every fresh Error with a message starts with the same one-key shape.
+    /// A key plan can be shared globally, but shape IDs belong to the current
+    /// thread's shape tree. Retry DICT results in case a data-key scope
+    /// temporarily declined to mint a shape.
+    pub(crate) fn alloc_error_message_map(&mut self, val: Value) -> ObjMap {
+        use std::cell::Cell;
+        use std::sync::OnceLock;
+        static MESSAGE: OnceLock<StaticKeyPlan> = OnceLock::new();
+        thread_local! {
+            static SHAPE: Cell<u32> = const { Cell::new(crate::shape::DICT) };
+        }
+        let plan = StaticKeyPlan::get_or_init_keys(&MESSAGE, &["message"]);
+        let mut map = self.alloc_side_table_single_planned_with_attr(val, PropAttr::ERROR_DATA, plan);
+        map.shape = SHAPE.get();
+        if map.shape == crate::shape::DICT {
+            map.shape = crate::shape::EMPTY;
+            map.shape_pushed(&plan.keys()[0], &PropAttr::ERROR_DATA);
+            SHAPE.set(map.shape);
+        }
+        map
+    }
+
     /// Allocate a single-property planned side-table `ObjMap` with custom
     /// `PropAttr` (e.g. `Object.defineProperty(fn, "name", { value: ... })`),
     /// using a `val_slab[0]` cell and inline `PropAttrs::AllData { len: 1, flags }`
@@ -16635,7 +16688,10 @@ impl Heap {
                     && !tm.class_proto
                     && !tm.is_ctor =>
             {
-                sm.keys.len()
+                match &sm.keys {
+                    PropKeys::Planned { visible_len, .. } => *visible_len,
+                    PropKeys::Owned(keys) => keys.len(),
+                }
             }
             _ => return false,
         };
@@ -16710,7 +16766,19 @@ impl Heap {
             base,
             owner_and_len: owner_addr | n,
         };
-        tm.set_keys(sm.keys.clone());
+        match &sm.keys {
+            PropKeys::Planned { all, .. } => {
+                tm.keys = PropKeys::Planned {
+                    // SAFETY: both objects live in this heap.
+                    all: unsafe { all.copy_in_heap() },
+                    visible_len: n,
+                };
+                // Planned keys own no strings. Replacing extra_flags below
+                // also clears INLINE_ADD, as set_keys would.
+                tm.key_bytes = 0;
+            }
+            PropKeys::Owned(_) => tm.set_keys(sm.keys.clone()),
+        }
         tm.attrs = PropAttrs::AllData {
             len: n as u32,
             flags: PropAttrs::DEFAULT_FLAGS,
@@ -16949,7 +17017,7 @@ impl Heap {
             }
             None => Box::new(ObjMap::finalized_from_store(
                 plan.clone(),
-                ValStore::Vec(vals.to_vec()),
+                ValStore::from_literal(vals),
                 shape,
             )),
         };
@@ -17200,7 +17268,7 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline(never)]
     fn ready_refill(&mut self, class: usize) -> bool {
-        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting_enabled() {
             return false;
         }
         let cap = val_slab_class_cap(class as u8);
@@ -17233,6 +17301,16 @@ impl Heap {
                 let owner_addr = std::ptr::from_mut(&mut self.val_slab[class]).expose_provenance();
                 let free_end = self.free.len();
                 let free_start = free_end - n_free;
+                let prefetch_maps = ready_map_prefetch_enabled();
+                // The batch consumes the pool from its tail. Prime the first
+                // window too, including small initial batches.
+                const MAP_LEAD: usize = 12;
+                if prefetch_maps {
+                    for map in self.obj_pool[class].iter().rev().take(n_free.min(MAP_LEAD)) {
+                        prefetch_recycled_map(map);
+                    }
+                }
+                let reset_mode = ReadyPlan::new(true);
                 let mut exact_pops = 0usize;
                 let mut k = free_end;
                 while k > free_start {
@@ -17249,30 +17327,40 @@ impl Heap {
                         prefetch_line(self.hot_mirror.as_ptr().wrapping_add(a));
                     }
                     let plen = self.obj_pool[class].len();
-                    if plen >= 4 {
+                    if prefetch_maps {
+                        if plen > MAP_LEAD && k >= free_start + MAP_LEAD {
+                            prefetch_recycled_map(&self.obj_pool[class][plen - MAP_LEAD - 1]);
+                        }
+                    } else if plen >= 4 {
                         prefetch_line::<ObjMap>(&*self.obj_pool[class][plen - 4]);
                     }
                     let (mut boxed, base) = if let Some(mut b) = self.obj_pool[class].pop() {
                         exact_pops += 1;
-                        let base = match &b.vals {
+                        let (base, reset) = match &b.vals {
                             ValStore::Slab {
                                 base,
                                 owner_and_len,
-                            } if *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK == owner_addr => *base,
-                            ValStore::Slab { .. } => {
-                                b.vals.strip_slab();
-                                self.val_slab[class].alloc_cell(cap)
+                            } if *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK == owner_addr => {
+                                // Keep the cell attached and clear its length in place.
+                                // ready_on requires borrowed plans and elided attributes.
+                                let base = *base;
+                                (base, b.ready_reset(empty, reset_mode))
                             }
-                            ValStore::Vec(_) => self.val_slab[class].alloc_cell(cap),
+                            _ => {
+                                b.vals.strip_slab();
+                                (self.val_slab[class].alloc_cell(cap), false)
+                            }
                         };
-                        b.reset_for_ready(
-                            ValStore::Slab {
-                                base,
-                                owner_and_len: owner_addr,
-                            },
-                            None,
-                            empty,
-                        );
+                        if !reset {
+                            b.reset_for_ready(
+                                ValStore::Slab {
+                                    base,
+                                    owner_and_len: owner_addr,
+                                },
+                                None,
+                                empty,
+                            );
+                        }
                         (b, base)
                     } else {
                         let (shell, vals) = self.take_shell_and_empty_slab(class as u8);
@@ -17360,29 +17448,19 @@ impl Heap {
     /// classes' buffers emptied for it if so.
     #[cfg(not(feature = "safe-sandbox"))]
     fn ready_recycle_begin(&mut self) -> bool {
-        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting.get() {
+        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting_enabled() {
             return false;
         }
         // A window longer than the young budget would put the next collection
         // past it, where the budget's own controller cannot see survival.
         let budget = self.young_budget;
         for r in &mut self.ready {
-            r.demand = r.demand.min(budget);
-            r.buf.clear();
-            r.buf.reserve(r.demand);
+            r.prepare(budget);
         }
-        self.ready_cells.demand = self.ready_cells.demand.min(budget);
-        self.ready_cells.buf.clear();
-        self.ready_cells.buf.reserve(self.ready_cells.demand);
-        self.ready_closures.demand = self.ready_closures.demand.min(budget);
-        self.ready_closures.buf.clear();
-        self.ready_closures.buf.reserve(self.ready_closures.demand);
-        self.ready_funcs.demand = self.ready_funcs.demand.min(budget);
-        self.ready_funcs.buf.clear();
-        self.ready_funcs.buf.reserve(self.ready_funcs.demand);
-        self.ready_arrays.demand = self.ready_arrays.demand.min(budget);
-        self.ready_arrays.buf.clear();
-        self.ready_arrays.buf.reserve(self.ready_arrays.demand);
+        self.ready_cells.prepare(budget);
+        self.ready_closures.prepare(budget);
+        self.ready_funcs.prepare(budget);
+        self.ready_arrays.prepare(budget);
         true
     }
 
@@ -17390,17 +17468,12 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     fn ready_recycle_end(&mut self) {
         for r in &mut self.ready {
-            r.open();
-            r.uncounted = !r.buf.is_empty();
+            r.recycled();
         }
-        self.ready_cells.open();
-        self.ready_cells.uncounted = !self.ready_cells.buf.is_empty();
-        self.ready_closures.open();
-        self.ready_closures.uncounted = !self.ready_closures.buf.is_empty();
-        self.ready_funcs.open();
-        self.ready_funcs.uncounted = !self.ready_funcs.buf.is_empty();
-        self.ready_arrays.open();
-        self.ready_arrays.uncounted = !self.ready_arrays.buf.is_empty();
+        self.ready_cells.recycled();
+        self.ready_closures.recycled();
+        self.ready_funcs.recycled();
+        self.ready_arrays.recycled();
     }
 
     /// Forget the ready objects not taken: a collection is about to run, and
@@ -17408,56 +17481,11 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn ready_abandon(&mut self) {
-        self.ready_untaken = 0;
-        for r in &mut self.ready {
-            self.ready_untaken += (r.end - r.next) / std::mem::size_of::<ReadyObj>();
-            let used = (r.next - r.start) / std::mem::size_of::<ReadyObj>();
-            r.demand = (r.taken + used) * 5 / 4;
-            r.taken = 0;
-            r.start = r.end;
-            r.next = r.end;
-            r.buf.clear();
-            r.uncounted = false;
-        }
-        let rc = &mut self.ready_cells;
-        self.ready_untaken += (rc.end - rc.next) / std::mem::size_of::<u32>();
-        let used = (rc.next - rc.start) / std::mem::size_of::<u32>();
-        rc.demand = (rc.taken + used) * 5 / 4;
-        rc.taken = 0;
-        rc.start = rc.end;
-        rc.next = rc.end;
-        rc.buf.clear();
-        rc.uncounted = false;
-
-        let rl = &mut self.ready_closures;
-        self.ready_untaken += (rl.end - rl.next) / std::mem::size_of::<u32>();
-        let used = (rl.next - rl.start) / std::mem::size_of::<u32>();
-        rl.demand = (rl.taken + used) * 5 / 4;
-        rl.taken = 0;
-        rl.start = rl.end;
-        rl.next = rl.end;
-        rl.buf.clear();
-        rl.uncounted = false;
-
-        let rf = &mut self.ready_funcs;
-        self.ready_untaken += (rf.end - rf.next) / std::mem::size_of::<u32>();
-        let used = (rf.next - rf.start) / std::mem::size_of::<u32>();
-        rf.demand = (rf.taken + used) * 5 / 4;
-        rf.taken = 0;
-        rf.start = rf.end;
-        rf.next = rf.end;
-        rf.buf.clear();
-        rf.uncounted = false;
-
-        let ra = &mut self.ready_arrays;
-        self.ready_untaken += (ra.end - ra.next) / std::mem::size_of::<u32>();
-        let used = (ra.next - ra.start) / std::mem::size_of::<u32>();
-        ra.demand = (ra.taken + used) * 5 / 4;
-        ra.taken = 0;
-        ra.start = ra.end;
-        ra.next = ra.end;
-        ra.buf.clear();
-        ra.uncounted = false;
+        self.ready_untaken = self.ready.iter_mut().map(ReadyWindow::abandon).sum::<usize>()
+            + self.ready_cells.abandon()
+            + self.ready_closures.abandon()
+            + self.ready_funcs.abandon()
+            + self.ready_arrays.abandon();
     }
 
     /// No more ready objects: a second realm exists, whose objects need more
@@ -17661,7 +17689,7 @@ impl Heap {
     #[cfg(not(feature = "safe-sandbox"))]
     #[inline]
     pub(crate) fn ensure_slab_room_for_push(&mut self, oi: u32) {
-        if !self.thin_alloc || self.payload_accounting.get() {
+        if !self.thin_alloc || self.payload_accounting_enabled() {
             return;
         }
         let next_cls = match &self.objs[oi as usize] {
@@ -17807,15 +17835,8 @@ impl Heap {
         }
         let shape = src.shape;
         let borrowed = all.is_borrowed();
-        // SAFETY: if `borrowed`, `all` is a borrowed `PlanHandle` living in this
-        // exact same `Heap`, so copying its non-owning handle into a newly
-        // allocated object in this same `Heap` obeys the identical lifetime
-        // contract as `src`. Otherwise clone the owned `Arc`.
-        let plan_handle = if borrowed {
-            unsafe { std::ptr::read(all) }
-        } else {
-            all.clone()
-        };
+        // SAFETY: the new object and its source both live in this heap.
+        let plan_handle = unsafe { all.copy_in_heap() };
         let mut stack_vals = [Value::UNDEFINED; 16];
         let mut heap_vals = Vec::new();
         let src_slice = src.vals.as_slice();
@@ -17924,10 +17945,7 @@ impl Heap {
     #[cfg(feature = "safe-sandbox")]
     #[inline]
     fn safe_obj_entry_bytes(m: &ObjMap) -> usize {
-        let vals_bytes = match &m.vals {
-            ValStore::Vec(v) => v.capacity() * std::mem::size_of::<Value>(),
-        };
-        std::mem::size_of::<ObjMap>() + vals_bytes
+        std::mem::size_of::<ObjMap>() + m.vals.capacity_bytes() + m.attrs.capacity_bytes()
     }
 
     #[cfg(feature = "safe-sandbox")]
@@ -18057,7 +18075,7 @@ impl Heap {
             "settled mirror must carry the map's own shape"
         );
         let hot = object_hot_mirror(&boxed, shape);
-        if self.payload_accounting.get() {
+        if self.payload_accounting_enabled() {
             return self.alloc_settled(HeapObj::Object(boxed), hot);
         }
         let Some(idx) = self.pop_free() else {
@@ -18199,7 +18217,7 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn alloc_array_settled(&mut self, items: Vec<Value>) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 #[cfg(feature = "jit")]
                 debug_assert_eq!(
@@ -18253,7 +18271,7 @@ impl Heap {
     #[allow(dead_code)] // the x86 JIT helpers are the callers
     pub(crate) fn alloc_func_settled(&mut self, fid: u32) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 self.reuse_slot_begin();
                 self.reuse_slot_write(idx, HeapObj::Func(fid));
@@ -18280,7 +18298,7 @@ impl Heap {
     #[cfg_attr(feature = "safe-sandbox", inline(never))]
     pub(crate) fn alloc_map_settled(&mut self) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 self.reuse_slot_begin();
                 self.reuse_slot_write(
@@ -18309,7 +18327,7 @@ impl Heap {
     #[cfg_attr(feature = "safe-sandbox", inline(never))]
     pub(crate) fn alloc_set_settled(&mut self) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 self.reuse_slot_begin();
                 self.reuse_slot_write(idx, HeapObj::Set(Vec::new()));
@@ -18335,7 +18353,7 @@ impl Heap {
         this_val: Value,
     ) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 #[cfg(feature = "jit")]
                 let upvals_raw = encode_upvals_mirror(idx, &upvalues);
@@ -18418,7 +18436,7 @@ impl Heap {
         #[cfg(not(feature = "jit"))]
         let hot = no_hot_mirror();
         #[cfg(not(feature = "safe-sandbox"))]
-        if self.thin_alloc && !self.payload_accounting.get() {
+        if self.thin_alloc && !self.payload_accounting_enabled() {
             if let Some(idx) = self.pop_free() {
                 self.reuse_slot_begin();
                 self.reuse_slot_write(idx, HeapObj::PyAttrs { layout, vals });
@@ -19057,10 +19075,10 @@ impl Heap {
         }
         // Sizing every allocation is only worth paying once something reads
         // the figure; `audit_resident_bytes` turns accounting on and backfills
-        // (see `payload_accounting`), so lazily-enabled totals stay exact. The
+        // (see `payload_accounting_enabled`), so lazily-enabled totals stay exact. The
         // size is the one just read for the byte schedule: a host with a heap
         // ceiling used to size every object it allocated twice.
-        let payload = if self.payload_accounting.get() {
+        let payload = if self.payload_accounting_enabled() {
             let payload = big;
             let current = self.resident_payload_current.get().saturating_add(payload);
             self.resident_payload_current.set(current);
@@ -19087,11 +19105,9 @@ impl Heap {
             {
                 self.objs[idx as usize] = obj;
             }
-            debug_assert_eq!(self.resident_payload_charged[idx as usize].get(), 0);
-            // B197: skip the (always-zero) charge-cell write with accounting
-            // off — one less line on the slot-reuse alloc path.
-            if self.payload_accounting.get() {
-                self.resident_payload_charged[idx as usize].set(payload);
+            if let Some(charges) = self.resident_payload_charged.get() {
+                debug_assert_eq!(charges[idx as usize].get(), 0);
+                charges[idx as usize].set(payload);
             }
             self.version_reuse(idx);
             #[cfg(feature = "jit")]
@@ -19131,7 +19147,9 @@ impl Heap {
             self.reserve_slot_growth();
         }
         self.objs.push(obj);
-        self.resident_payload_charged.push(Cell::new(payload));
+        if let Some(charges) = self.resident_payload_charged.get_mut() {
+            charges.push(Cell::new(payload));
+        }
         self.versions.push(Cell::new(0));
         self.cell_vals_mirror.push(Value::UNDEFINED.bits());
         #[cfg(feature = "jit")]
@@ -19166,7 +19184,7 @@ impl Heap {
             self.allocs_epoch += 1;
         }
         #[cfg(not(feature = "safe-sandbox"))]
-        if self.thin_alloc && !self.payload_accounting.get() && slot_batch_enabled() {
+        if self.thin_alloc && !self.payload_accounting_enabled() && slot_batch_enabled() {
             self.grow_free_slots();
         }
         idx
@@ -19200,7 +19218,9 @@ impl Heap {
         let start = self.objs.len();
         let len = start + n;
         self.objs.resize_with(len, || HeapObj::Date(f64::NAN));
-        self.resident_payload_charged.resize_with(len, || Cell::new(0));
+        if let Some(charges) = self.resident_payload_charged.get_mut() {
+            charges.resize_with(len, || Cell::new(0));
+        }
         self.versions.resize_with(len, || Cell::new(0));
         self.cell_vals_mirror.resize(len, Value::UNDEFINED.bits());
         #[cfg(feature = "jit")]
@@ -19256,9 +19276,11 @@ impl Heap {
         // the first reconciliation walk -- a handful of 48 MiB spread results
         // filled the WebAssembly build's linked memory before any walk ran.
         if bytes != usize::MAX {
-            self.payload_accounting.set(true);
             #[cfg(not(target_arch = "wasm32"))]
             self.give_back_slot_reservation();
+            if !self.payload_accounting_enabled() {
+                self.audit_resident_bytes();
+            }
         }
     }
 
@@ -19282,7 +19304,9 @@ impl Heap {
             }
         }
         shrink(&mut self.objs, target);
-        shrink(&mut self.resident_payload_charged, target);
+        if let Some(charges) = self.resident_payload_charged.get_mut() {
+            shrink(charges, target);
+        }
         shrink(&mut self.versions, target);
         shrink(&mut self.cell_vals_mirror, target);
         #[cfg(feature = "jit")]
@@ -19317,7 +19341,9 @@ impl Heap {
                 }
             }
         }
-        align(&mut self.resident_payload_charged, cap);
+        if let Some(charges) = self.resident_payload_charged.get_mut() {
+            align(charges, cap);
+        }
         align(&mut self.versions, cap);
         align(&mut self.cell_vals_mirror, cap);
         #[cfg(feature = "jit")]
@@ -19370,7 +19396,7 @@ impl Heap {
             return 0;
         }
         let mut n = vec_capacity_bytes(&self.objs)
-            .saturating_add(vec_capacity_bytes(&self.resident_payload_charged))
+            .saturating_add(self.resident_payload_charged.get().map_or(0, |v| vec_capacity_bytes(v)))
             .saturating_add(vec_capacity_bytes(&self.versions))
             .saturating_add(vec_capacity_bytes(&self.cell_vals_mirror));
         #[cfg(feature = "jit")]
@@ -19488,7 +19514,9 @@ impl Heap {
         self.set_gc_requested(true);
         let step = (cap / 16).max(1024);
         self.objs.reserve_exact(step);
-        self.resident_payload_charged.reserve_exact(step);
+        if let Some(charges) = self.resident_payload_charged.get_mut() {
+            charges.reserve_exact(step);
+        }
         self.versions.reserve_exact(step);
         self.cell_vals_mirror.reserve_exact(step);
         #[cfg(feature = "jit")]
@@ -19724,7 +19752,7 @@ impl Heap {
         let mut log = std::mem::take(&mut self.young);
         let mut swept = 0;
         let mut swept_class = false;
-        let accounting = self.payload_accounting.get();
+        let accounting = self.payload_accounting_enabled();
         #[cfg(not(feature = "safe-sandbox"))]
         {
             self.obj_pool_refill_scope(true);
@@ -19733,7 +19761,7 @@ impl Heap {
         #[cfg(not(feature = "safe-sandbox"))]
         let recycle = self.ready_recycle_begin().then(empty_key_plan);
         #[cfg(not(feature = "safe-sandbox"))]
-        let empty_borrow = crate::bytecode::plan_borrow_enabled();
+        let reset_mode = ReadyPlan::new(crate::bytecode::plan_borrow_enabled());
         #[cfg(not(feature = "safe-sandbox"))]
         let mut ready_obj_mask: u8 = if recycle.is_some() {
             let mut m = 0u8;
@@ -19811,8 +19839,25 @@ impl Heap {
         let tune_pf = !early_pf && sweep_prefetch_tune_enabled();
         #[cfg(feature = "safe-sandbox")]
         let tune_pf = false;
-        let slot_ahead: usize = if tune_pf { 12 } else { 20 };
-        let map_ahead: usize = if tune_pf { 6 } else { 8 };
+        #[cfg(all(feature = "jit", not(feature = "safe-sandbox"), not(target_arch = "wasm32")))]
+        let slim_hot_pf = !tune_pf && sweep_slim_pf_enabled();
+        #[cfg(all(feature = "jit", any(feature = "safe-sandbox", target_arch = "wasm32")))]
+        let slim_hot_pf = false;
+        // Leave time for the scattered slot to arrive before following its
+        // box pointer, then for all lines of that map before recycling it.
+        #[cfg(not(feature = "safe-sandbox"))]
+        let prefetch_maps = recycle.is_some() && ready_map_prefetch_enabled();
+        #[cfg(feature = "safe-sandbox")]
+        let prefetch_maps = false;
+        let (slot_ahead, map_ahead) = if tune_pf {
+            (12, 6)
+        } else if prefetch_maps {
+            // Give the independent slot load 24 iterations before chasing
+            // its map pointer, then allow 16 for that second cache miss.
+            (40, 16)
+        } else {
+            (20, 8)
+        };
         let log_len = log.len();
         for j in 0..log_len {
             let idx = log[j];
@@ -19824,20 +19869,25 @@ impl Heap {
                     prefetch_line(self.versions.as_ptr().wrapping_add(a));
                     prefetch_line(self.gen.as_ptr().wrapping_add(a));
                     #[cfg(feature = "jit")]
-                    prefetch_line(self.hot_mirror.as_ptr().wrapping_add(a));
+                    if !slim_hot_pf {
+                        prefetch_line(self.hot_mirror.as_ptr().wrapping_add(a));
+                    }
                 }
             }
             if j + map_ahead < log_len {
                 let near = log[j + map_ahead] as usize;
                 #[cfg(not(feature = "safe-sandbox"))]
-                let near_dead = {
+                let prefetch_payload = {
                     debug_assert!(near < n_objs);
+                    // Most young slots die. The early x64 sweep can fetch the
+                    // payload immediately and read the mark once at the slot.
                     // SAFETY: every young-log entry is `< n_objs <= marks.len()`.
-                    unsafe { !*marks.get_unchecked(near) }
+                    (cfg!(target_arch = "x86_64") && early_pf)
+                        || unsafe { !*marks.get_unchecked(near) }
                 };
                 #[cfg(feature = "safe-sandbox")]
-                let near_dead = !marks[near];
-                if near_dead {
+                let prefetch_payload = !marks[near];
+                if prefetch_payload {
                     if tune_pf {
                         prefetch_line(self.versions.as_ptr().wrapping_add(near));
                         prefetch_line(self.gen.as_ptr().wrapping_add(near));
@@ -19848,9 +19898,13 @@ impl Heap {
                     let near_obj = &self.objs[near];
                     match near_obj {
                         HeapObj::Object(m) => {
-                            prefetch_objmap(&**m);
+                            if prefetch_maps {
+                                prefetch_recycled_map(m);
+                            } else {
+                                prefetch_objmap(m);
+                            }
                             #[cfg(feature = "jit")]
-                            if tune_pf {
+                            if tune_pf || slim_hot_pf {
                                 prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
                             }
                         }
@@ -19865,7 +19919,7 @@ impl Heap {
                             }
                             if ready_clo_want == 0 || !upvalues.is_inline() {
                                 prefetch_line(self.upvals_mirror.as_ptr().wrapping_add(near));
-                                if tune_pf {
+                                if tune_pf || slim_hot_pf {
                                     prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
                                 }
                             }
@@ -19879,7 +19933,7 @@ impl Heap {
                         }
                         #[cfg(feature = "jit")]
                         HeapObj::Str(_) => {
-                            if tune_pf {
+                            if tune_pf || slim_hot_pf {
                                 prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
                             }
                             #[cfg(not(feature = "safe-sandbox"))]
@@ -19894,13 +19948,13 @@ impl Heap {
                         }
                         #[cfg(feature = "jit")]
                         HeapObj::Func(_) => {
-                            if tune_pf && ready_func_want == 0 {
+                            if (tune_pf || slim_hot_pf) && ready_func_want == 0 {
                                 prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
                             }
                         }
                         _ => {
                             #[cfg(feature = "jit")]
-                            if tune_pf {
+                            if tune_pf || slim_hot_pf {
                                 prefetch_line(self.hot_mirror.as_ptr().wrapping_add(near));
                             }
                         }
@@ -19935,7 +19989,7 @@ impl Heap {
                         nursery,
                         slab_base,
                         recycle,
-                        empty_borrow,
+                        reset_mode,
                         &mut ready_obj_mask,
                         &mut ready_cell_want,
                         &mut ready_clo_want,
@@ -20263,7 +20317,7 @@ impl Heap {
     /// W10 survival-adaptive young budget (B123): called by `gc_minor` after
     /// each sweep with the just-ended epoch's survivor and log counts,
     /// BEFORE `note_minor_done` reads the budget for the next threshold.
-    /// Bang-bang with a 5×-wide dead band: survival above ~25% doubles the
+    /// Survival above 40% doubles the
     /// budget (minors are reclaiming little — the async chain-build shape,
     /// which measured −3.3% at a 64k budget while paying +7.6% at 8k), below
     /// ~5% halves it back toward the 16k floor (churn rows: json 0.2%
@@ -20286,7 +20340,7 @@ impl Heap {
     /// (54% -> 15% survival on `survival.js`) every doubling pays and the
     /// budget still climbs. `ZIPP_NO_NURSERY_MARGINAL=1` restores the plain
     /// controller.
-    pub fn adapt_young_budget(&mut self, survivors: usize, log_len: usize) {
+    pub fn adapt_young_budget(&mut self, survivors: usize, log_len: usize, globals: usize) {
         if self.budget_pinned || log_len == 0 {
             return;
         }
@@ -20298,10 +20352,20 @@ impl Heap {
             }
             return;
         }
+        // Each minor walks the entire global table, including live imports.
+        // Amortize that scan over up to 16 allocations per binding. Stay
+        // below the 64K ceiling so high survival can still trigger growth.
+        // Let the first major establish the live set before enlarging the nursery.
+        let floor = if cfg!(feature = "safe-sandbox") || self.majors_done == 0 {
+            NURSERY_BUDGET_MIN
+        } else {
+            globals.saturating_mul(16).clamp(NURSERY_BUDGET_MIN, 3 * NURSERY_BUDGET_MIN)
+        };
+        self.young_budget = self.young_budget.max(floor);
         let survival = (survivors * 1000 / log_len) as u32;
         if survivors * 5 > log_len * 2 {
             if self.grew_from_survival != 0 && survival * 5 > self.grew_from_survival * 4 {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_YOUNG_BUDGET);
+                self.young_budget = (self.young_budget / 2).max(floor);
                 self.grew_from_survival = 0;
                 self.grow_hold = NURSERY_GROW_HOLD;
                 return;
@@ -20320,7 +20384,7 @@ impl Heap {
         } else {
             self.grew_from_survival = 0;
             if survivors * 20 < log_len {
-                self.young_budget = (self.young_budget / 2).max(NURSERY_BUDGET_MIN);
+                self.young_budget = (self.young_budget / 2).max(floor);
             }
         }
     }
@@ -20350,44 +20414,46 @@ impl Heap {
             .collect()
     }
 
-    /// W10: the minor's mark vector WITHOUT the O(heap) rebuild. Building
-    /// `gen_nonyoung_marks` fresh at every minor measured 0.039ns/slot — at
-    /// async-promise-chain's 1.37M slots × 463 minors that was 25.4ms/run,
-    /// misattributed to "roots" (B123). A minor ends with the vector ALL TRUE
-    /// (every young-log slot was either promoted — marked live by the trace —
-    /// or freed and restored by `gc_minor`), which is exactly the next
-    /// minor's starting point for every slot that is not in the NEW young
-    /// log: an old slot stays old between minors, a recycled slot re-enters
-    /// the log, a fresh push is either logged (young) or pretenured (old,
-    /// covered by the `resize(.., true)`). So the stashed vector plus one
-    /// O(young-log) clearing pass reproduces the fresh build. The dangerous
-    /// direction — a stale TRUE on a young slot, whose referents the trace
-    /// would then skip and sweep alive — is impossible by construction (every
-    /// current log entry is cleared unconditionally); a stale FALSE on an old
-    /// slot only over-traces. `gc_minor` re-verifies equivalence against the
-    /// fresh build under `ZIPP_NURSERY_VERIFY=1`.
-    /// `ZIPP_NO_NONYOUNG_CACHE=1` restores the per-minor rebuild.
+    /// Every completed minor leaves an all-true base. Only the new young
+    /// log needs clearing, including slots allocated from the free list.
+    /// The nursery verifier compares this with a fresh generation scan.
     pub fn take_nonyoung_marks(&mut self) -> Vec<bool> {
-        if !self.nonyoung_cache_on || !self.nonyoung_cache_valid {
+        if !self.nonyoung_cache_on || !std::mem::take(&mut self.nonyoung_cache_valid) {
             return self.gen_nonyoung_marks();
         }
-        let mut m = std::mem::take(&mut self.nonyoung_cache);
-        self.nonyoung_cache_valid = false;
-        m.resize(self.objs.len(), true);
+        let mut marks = std::mem::take(&mut self.nonyoung_cache);
+        marks.resize(self.gen.len(), true);
         for &i in &self.young {
-            m[i as usize] = false;
+            marks[i as usize] = false;
         }
-        m
+        marks
     }
 
-    /// W10: hand the minor's mark vector back for reuse. Called by `gc_minor`
-    /// only after the freed-slot restore, when the vector is all-true again.
-    pub fn stash_nonyoung_marks(&mut self, m: Vec<bool>) {
+    /// Store an all-true base for the next young-log update.
+    pub fn stash_nonyoung_marks(&mut self, marks: Vec<bool>) {
+        if self.nonyoung_cache_on {
+            self.nonyoung_cache = marks;
+            self.nonyoung_cache_valid = true;
+        }
+    }
+
+    /// The trace already marked every survivor. The free suffix and the
+    /// recycled slots left in the log are exactly the remaining false bits.
+    pub(crate) fn finish_minor_marks(&mut self, mut marks: Vec<bool>, free_before: usize) {
         if !self.nonyoung_cache_on {
             return;
         }
-        self.nonyoung_cache = m;
-        self.nonyoung_cache_valid = true;
+        let freed = &self.free[free_before..];
+        // At high density a contiguous fill is cheaper than restoring
+        // individual slots. Keep the sparse path O(young) on large heaps.
+        if freed.len() + self.young.len() >= marks.len().div_ceil(16) {
+            marks.fill(true);
+        } else {
+            for &idx in freed.iter().chain(&self.young) {
+                marks[idx as usize] = true;
+            }
+        }
+        self.stash_nonyoung_marks(marks);
     }
 
     /// W10: drop the cached mark vector — called wherever `gen` is rewritten
@@ -20487,7 +20553,12 @@ impl Heap {
     /// the objects' payloads.
     fn resident_table_bytes(&self) -> usize {
         self.charged_slot_bytes(&self.objs)
-            .saturating_add(self.charged_slot_bytes(&self.resident_payload_charged))
+            .saturating_add(self.resident_payload_charged.get().map_or_else(
+                // Quote the table that a ceiling would materialize. It
+                // grows in lockstep with the other slot tables.
+                || self.charged_slot_bytes(&self.cell_vals_mirror) / 8 * std::mem::size_of::<usize>(),
+                |table| self.charged_slot_bytes(table),
+            ))
             .saturating_add({
                 #[cfg(not(feature = "safe-sandbox"))]
                 {
@@ -20530,6 +20601,7 @@ impl Heap {
                             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                             {
                                 std::mem::size_of_val(self.packed_ascii_slots.as_ref())
+                                    + self.ascii_pieces.as_ref().map_or(0, |m| std::mem::size_of_val(m.as_ref()))
                                     + self.concat_suffix_memo.as_ref().map_or(0, |memo| {
                                         std::mem::size_of_val(memo.as_ref())
                                     })
@@ -20580,20 +20652,24 @@ impl Heap {
             .saturating_add(self.charged_slot_bytes(&self.gen))
             .saturating_add(vec_capacity_bytes(&self.remset))
             .saturating_add(vec_capacity_bytes(&self.scan_roots))
-            .saturating_add(self.nonyoung_cache.capacity().div_ceil(8))
+            .saturating_add(vec_capacity_bytes(&self.nonyoung_cache))
             .saturating_add(vec_capacity_bytes(&self.vremset))
     }
 
     /// Reconcile in-place payload growth into the current and peak caches. This
     /// is O(n) in heap slots and is therefore deliberately called much less
     /// often than the abort/step poll; new objects are charged eagerly once a
-    /// first audit proves a consumer exists (see `payload_accounting`) — this
+    /// first audit proves a consumer exists (see `payload_accounting_enabled`) — this
     /// full walk doubles as the backfill for allocations made before that.
     pub fn audit_resident_bytes(&self) -> usize {
-        self.payload_accounting.set(true);
-        debug_assert_eq!(self.objs.len(), self.resident_payload_charged.len());
+        let charges = self.resident_payload_charged.get_or_init(|| {
+            let mut table = Vec::with_capacity(self.objs.capacity());
+            table.resize_with(self.objs.len(), || Cell::new(0));
+            table
+        });
+        debug_assert_eq!(self.objs.len(), charges.len());
         let mut payload = 0usize;
-        for (obj, charged) in self.objs.iter().zip(&self.resident_payload_charged) {
+        for (obj, charged) in self.objs.iter().zip(charges) {
             let bytes = obj.resident_payload_bytes();
             charged.set(bytes);
             payload = payload.saturating_add(bytes);
@@ -20611,7 +20687,7 @@ impl Heap {
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn payload_accounting_enabled(&self) -> bool {
-        self.payload_accounting.get()
+        self.resident_payload_charged.get().is_some()
     }
 
     /// Whether the dispatch loop should run a collection (live count passed the
@@ -20653,8 +20729,8 @@ impl Heap {
 
     #[inline(always)]
     fn clear_payload_charge(&mut self, idx: u32) {
-        if self.payload_accounting.get() {
-            let payload = self.resident_payload_charged[idx as usize].replace(0);
+        if let Some(charges) = self.resident_payload_charged.get() {
+            let payload = charges[idx as usize].replace(0);
             self.resident_payload_current
                 .set(self.resident_payload_current.get().saturating_sub(payload));
         }
@@ -20693,7 +20769,7 @@ impl Heap {
         nursery: bool,
         slab_base: usize,
         recycle: Option<&'static StaticKeyPlan>,
-        empty_borrow: bool,
+        reset_mode: ReadyPlan,
         ready_obj_mask: &mut u8,
         ready_cell_want: &mut usize,
         ready_clo_want: &mut usize,
@@ -20726,7 +20802,7 @@ impl Heap {
                             let owner = *owner_and_len & !VAL_SLAB_OWNER_LEN_MASK;
                             let class = (owner - slab_base) / std::mem::size_of::<ValSlabClass>();
                             if (*ready_obj_mask & (1u8 << class)) != 0
-                                && m.ready_reset(empty, empty_borrow)
+                                && m.ready_reset(empty, reset_mode)
                             {
                                 let map_ptr =
                                     std::ptr::from_mut::<ObjMap>(&mut **m).expose_provenance();
@@ -21132,7 +21208,7 @@ impl Heap {
     /// branch out of line to [`Self::free_slot_cold`].
     #[inline(always)]
     fn free_slot_inner(&mut self, idx: u32) -> bool {
-        let accounting = self.payload_accounting.get();
+        let accounting = self.payload_accounting_enabled();
         #[cfg(not(feature = "safe-sandbox"))]
         let pool_ok = self.obj_pool_refill && obj_pool_enabled();
         #[cfg(feature = "safe-sandbox")]
@@ -21384,10 +21460,12 @@ impl Heap {
                     && m.index.is_none()
                     && m.numeric_index.is_none()
                     && matches!(m.keys, PropKeys::Planned { .. })
-                    && matches!(&m.vals, ValStore::Vec(v) if v.capacity() <= 16)
+                    && m.vals.capacity_bytes() <= 16 * std::mem::size_of::<Value>()
                 {
-                    let ValStore::Vec(v) = &mut m.vals;
-                    v.clear();
+                    match &mut m.vals {
+                        ValStore::Vec(v) => v.clear(),
+                        ValStore::One(_) | ValStore::Pair(_) => m.vals = ValStore::Vec(Vec::new()),
+                    }
                     self.safe_pool_bytes += Self::safe_obj_entry_bytes(&m);
                     self.safe_obj_pool.push(m);
                 } else {
@@ -21779,6 +21857,11 @@ impl Heap {
         // decay to 0). The excess rides this same courier batch.
         #[cfg(not(feature = "safe-sandbox"))]
         {
+            // A burst of live objects may span several minor collections.
+            // Keep room for the next burst when a major collection frees
+            // them together. Inactive buckets still halve on every major.
+            let capped = self.resident_ceiling != usize::MAX;
+            let burst_cap = if capped { 16 * 1024 } else { 32 * 1024 };
             let address_sort = self.obj_pool_addr_order && obj_pool_sort_enabled();
             let run_sort = address_sort && obj_pool_run_sort_enabled();
             let obj_refill_start = self.obj_pool_refill_start;
@@ -21798,12 +21881,12 @@ impl Heap {
                     let mpops = self.obj_pool_pops_major[b];
                     self.obj_pool_pops_major[b] = 0;
                     pops.saturating_mul(2)
-                        .max(mpops.min(16384))
+                        .max(mpops.min(burst_cap))
                         .max(self.obj_pool[b].len() / 2)
                         .max(floor)
                 } else {
                     pops.saturating_mul(2)
-                        .max(self.obj_pool[b].len().min(16384))
+                        .max(self.obj_pool[b].len().min(burst_cap))
                         .max(floor)
                 };
                 while self.obj_pool[b].len() > keep {
@@ -21867,13 +21950,16 @@ impl Heap {
                 } else {
                     0
                 };
-                let minor_cap = 16384 >> cls.min(3);
+                let burst = burst_cap >> cls.min(3);
                 let keep = pops
                     .saturating_mul(2)
                     .max(if is_major {
-                        self.arr_pool[cls].len() / 2
+                        // Array demand counts just the last window. Allow
+                        // up to four such windows within the burst limit.
+                        let extra = if capped { 0 } else { pops.saturating_mul(4).min(burst) };
+                        (self.arr_pool[cls].len() / 2).max(extra)
                     } else {
-                        self.arr_pool[cls].len().min(minor_cap)
+                        self.arr_pool[cls].len().min(burst)
                     })
                     .max(floor);
                 while self.arr_pool[cls].len() > keep {
@@ -22040,9 +22126,9 @@ impl Heap {
     /// invariant, and it is not one a shape-keyed guard should have to make.
     #[inline]
     pub fn replace(&mut self, idx: u32, obj: HeapObj) {
-        if self.payload_accounting.get() {
+        if let Some(charges) = self.resident_payload_charged.get() {
             let new_payload = obj.resident_payload_bytes();
-            let old_payload = self.resident_payload_charged[idx as usize].replace(new_payload);
+            let old_payload = charges[idx as usize].replace(new_payload);
             let current = self
                 .resident_payload_current
                 .get()
@@ -22546,7 +22632,9 @@ impl Heap {
             1 if b[0] < 128 => return b[0] as u32,
             _ => {}
         }
-        if b.len() <= STR_INLINE_CAP {
+        // The sandbox has no byte pool. Copy the validated &str directly
+        // into Utf8 storage instead of validating a temporary Vec again.
+        if cfg!(feature = "safe-sandbox") || b.len() <= STR_INLINE_CAP {
             return self.alloc_str_settled(JsStr::from_str_slice(s));
         }
         if b.len() <= BYTE_POOL_MAX_CAP {
@@ -22574,7 +22662,7 @@ impl Heap {
     pub(crate) fn alloc_str_settled(&mut self, js: JsStr) -> u32 {
         #[cfg(not(feature = "safe-sandbox"))]
         if self.thin_alloc
-            && !self.payload_accounting.get()
+            && !self.payload_accounting_enabled()
             && js.byte_capacity() < BIG_PAYLOAD_BYTES
             && ALLOCATOR_REPORTS.load(Ordering::Relaxed)
         {
@@ -22603,6 +22691,86 @@ impl Heap {
         self.alloc(HeapObj::Str(js))
     }
 
+    /// Look up a 9..=256 byte ASCII result by value. A version check rejects
+    /// retired slots and the full comparison covers collisions and appends.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn ascii_piece_probe(&self, bytes: &[u8]) -> Result<u32, usize> {
+        let head = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let tail = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+        let hash = head ^ tail.rotate_left(27) ^ bytes.len() as u64;
+        let slot = (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize;
+        if let Some(table) = &self.ascii_pieces {
+            let (idx, version) = table[slot];
+            if self.versions.get(idx as usize).is_some_and(|v| v.get() == version)
+                && matches!(self.objs.get(idx as usize), Some(HeapObj::Str(s)) if s.as_bytes() == bytes)
+            {
+                return Ok(idx);
+            }
+        }
+        Err(slot)
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn remember_ascii_piece(&mut self, slot: usize, idx: u32) -> u32 {
+        let entry = (idx, self.version_of(idx));
+        self.ascii_pieces.get_or_insert_with(|| Box::new([(INTERN_EMPTY, 0); 1024]))[slot] = entry;
+        idx
+    }
+
+    /// Reuse a short ASCII result after computing all its bytes. This also
+    /// preserves key identity for the cache used by computed property reads.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn alloc_short_ascii_result(&mut self, bytes: &[u8]) -> u32 {
+        debug_assert!(bytes.is_ascii() && (2..=STR_INLINE_CAP).contains(&bytes.len()));
+        if bytes.len() <= 8 {
+            return self.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(bytes));
+        }
+        if self.payload_accounting_enabled() || !ascii_piece_memo_enabled() {
+            return self.alloc_str_settled(JsStr::from_ascii_slice(bytes));
+        }
+        match self.ascii_piece_probe(bytes) {
+            Ok(idx) => {
+                self.freeze_shared_str(idx);
+                idx
+            }
+            Err(slot) => {
+                let idx = self.alloc_str_settled(JsStr::from_ascii_slice(bytes));
+                self.remember_ascii_piece(slot, idx)
+            }
+        }
+    }
+
+    /// Share a known-ASCII match or substring by value across subjects.
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    pub(crate) fn memo_ascii_piece(&mut self, src: u32, r: std::ops::Range<usize>) -> Option<u32> {
+        if !(9..=256).contains(&r.len()) || self.payload_accounting_enabled() || !ascii_piece_memo_enabled() {
+            return None;
+        }
+        let HeapObj::Str(subject) = self.get(src) else { return None };
+        let bytes = &subject.as_bytes()[r.clone()];
+        let slot = match self.ascii_piece_probe(bytes) {
+            Ok(idx) => {
+                self.freeze_shared_str(idx);
+                return Some(idx);
+            }
+            Err(slot) => slot,
+        };
+        let idx = if r.len() <= STR_INLINE_CAP {
+            #[cfg(target_pointer_width = "64")]
+            { self.alloc_ascii_piece_settled(src, r) }
+            #[cfg(not(target_pointer_width = "64"))]
+            { self.alloc_str_settled(JsStr::from_ascii_slice(bytes)) }
+        } else {
+            let mut buf = self.take_byte_buf(r.len());
+            let HeapObj::Str(subject) = self.get(src) else { return None };
+            buf.extend_from_slice(&subject.as_bytes()[r]);
+            self.alloc_str_settled(JsStr::from_ascii(buf))
+        };
+        Some(self.remember_ascii_piece(slot, idx))
+    }
+
     /// [`Self::alloc_str_settled`] of bytes `r` of the flat string in slot
     /// `src`, which the caller knows to be ASCII, non-empty and no more than
     /// [`STR_INLINE_CAP`]: a match, a capture, a piece of a split. The string
@@ -22614,7 +22782,7 @@ impl Heap {
     #[inline]
     pub(crate) fn alloc_ascii_piece_settled(&mut self, src: u32, r: std::ops::Range<usize>) -> u32 {
         debug_assert!(!r.is_empty() && r.len() <= STR_INLINE_CAP);
-        if self.thin_alloc && !self.payload_accounting.get() && ALLOCATOR_REPORTS.load(Ordering::Relaxed) {
+        if self.thin_alloc && !self.payload_accounting_enabled() && ALLOCATOR_REPORTS.load(Ordering::Relaxed) {
             if let Some(idx) = self.pop_free() {
                 #[cfg(feature = "jit")]
                 debug_assert_eq!(
@@ -22662,7 +22830,7 @@ impl Heap {
     fn alloc_concat_inline_settled_fast(&mut self, left: u32, right: u32, units: usize) -> u32 {
         debug_assert!(units > 0);
         if self.thin_alloc
-            && !self.payload_accounting.get()
+            && !self.payload_accounting_enabled()
             && ALLOCATOR_REPORTS.load(Ordering::Relaxed)
         {
             if let Some(idx) = self.pop_free() {
@@ -22800,19 +22968,10 @@ impl Heap {
         let packed = Self::pack_ascii_le8(js.as_bytes());
         #[cfg(not(feature = "safe-sandbox"))]
         {
-            let slot =
-                (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
-            let idx = self.packed_ascii_slots[slot];
-            let i = idx as usize;
-            // The mirrors are cleared on death/replacement. A closure can
-            // also encode its captures in upvals_mirror, so check its kind.
-            if self.upvals_mirror[i] == packed
-                && self.this_mirror[i] == len as u64
-                && self.hot_mirror[i].fid == FID_MIRROR_STR
-            {
-                return idx;
-            }
-            return self.alloc_str_settled_packed_ascii_known(js, packed, slot);
+            return match self.packed_ascii_word_probe(packed, len) {
+                Ok(idx) => idx,
+                Err((_, slot)) => self.alloc_str_settled_packed_ascii_known(js, packed, slot),
+            };
         }
         #[cfg(feature = "safe-sandbox")]
         {
@@ -22841,8 +23000,14 @@ impl Heap {
     #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
     #[inline(always)]
     pub(crate) fn packed_ascii_probe(&self, bytes: &[u8]) -> Result<u32, (u64, usize)> {
-        let len = bytes.len();
-        let packed = Self::pack_ascii_le8(bytes);
+        self.packed_ascii_word_probe(Self::pack_ascii_le8(bytes), bytes.len())
+    }
+
+    // Death and replacement clear the mirrors. Closures can also have a
+    // packed word, and trailing NULs make the exact length significant.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    fn packed_ascii_word_probe(&self, packed: u64, len: usize) -> Result<u32, (u64, usize)> {
         let slot =
             (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
         let idx = self.packed_ascii_slots[slot];
@@ -22850,6 +23015,9 @@ impl Heap {
         if self.upvals_mirror[i] == packed
             && self.this_mirror[i] == len as u64
             && self.hot_mirror[i].fid == FID_MIRROR_STR
+            // Pretenured split arrays are born old without a store barrier.
+            // On a young hit, the normal miss path makes a fresh old copy.
+            && (!self.is_pretenuring() || !self.is_young(idx))
         {
             Ok(idx)
         } else {
@@ -22942,6 +23110,28 @@ impl Heap {
         self.alloc(HeapObj::Str(JsStr::from_wtf8(out)))
     }
 
+    /// Materialize a packed ASCII word after a failed probe. The length
+    /// includes trailing NULs. Clear the tag before reading the eighth byte.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(never)]
+    pub(crate) fn alloc_packed_ascii_word(&mut self, packed: u64, len: usize, slot: usize) -> u32 {
+        let bytes = (packed & !STR_MIRROR_INLINE_BIT).to_le_bytes();
+        let js = JsStr::from_ascii_slice(&bytes[..len]);
+        self.alloc_str_settled_packed_ascii_known(js, packed, slot)
+    }
+
+    /// Extend a packed ASCII prefix by one byte without allocating on a hit.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    fn append_packed_ascii(&mut self, prefix: u64, len: usize, byte: u32) -> u32 {
+        debug_assert!(byte < 128 && (1..8).contains(&len));
+        let packed = prefix | (u64::from(byte) << (len * 8));
+        match self.packed_ascii_word_probe(packed, len + 1) {
+            Ok(idx) => idx,
+            Err((_, slot)) => self.alloc_packed_ascii_word(packed, len + 1, slot),
+        }
+    }
+
     /// Single-match fast path for `left + right` when both operands are already
     /// flat well-formed `HeapObj::Str`s within `max_units` (the dominant case in
     /// `jit_concat` / `add_values`). Returns `None` for ropes, non-strings,
@@ -22955,9 +23145,7 @@ impl Heap {
         max_units: usize,
         allow_empty_identity: bool,
     ) -> Option<u32> {
-        // 1-char + 1-char ASCII bigram fast path (e.g. `compact[i] + compact[i + 1]`):
-        // zero-alloc hit for `"00".."99"` and 1024-slot `packed_ascii_slots`
-        // deduplication with inline mirror seeding for downstream `charCodeAt`/`length`.
+        // Pinned ASCII characters are indexed by their byte value.
         if left < 128 && right < 128 && max_units >= 2 {
             let b0 = left as u8;
             let b1 = right as u8;
@@ -22967,27 +23155,22 @@ impl Heap {
                 );
             }
             #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
-            {
-                let packed = STR_MIRROR_INLINE_BIT | u64::from(b0) | (u64::from(b1) << 8);
-                let slot = (packed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> PACKED_ASCII_SLOTS_SHIFT) as usize;
-                let idx = self.packed_ascii_slots[slot];
-                let i = idx as usize;
-                if self.upvals_mirror[i] == packed
-                    && self.this_mirror[i] == 2
-                    && self.hot_mirror[i].fid == FID_MIRROR_STR
-                {
-                    return Some(idx);
-                }
-                return Some(self.alloc_str_settled_packed_ascii_known(
-                    JsStr::from_ascii_slice(&[b0, b1]),
-                    packed,
-                    slot,
-                ));
-            }
+            return Some(self.append_packed_ascii(STR_MIRROR_INLINE_BIT | u64::from(left), 1, right));
             #[cfg(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))))]
             return Some(
                 self.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(&[b0, b1])),
             );
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        if right < 128 {
+            let i = left as usize;
+            let prefix = self.upvals_mirror[i];
+            if prefix & STR_MIRROR_INLINE_BIT != 0 && self.hot_mirror[i].fid == FID_MIRROR_STR {
+                let len = self.this_mirror[i] as usize;
+                if (1..8).contains(&len) && len < max_units {
+                    return Some(self.append_packed_ascii(prefix, len, right));
+                }
+            }
         }
         let small_cons = small_cons_concat_enabled();
         match (&self.objs[left as usize], &self.objs[right as usize]) {
@@ -23956,6 +24139,24 @@ pub(crate) mod gcoracle {
 mod tests {
     use super::*;
 
+    #[test]
+    fn copied_text_preserves_interning_and_utf16_length() {
+        let mut h = Heap::new();
+        assert_eq!(h.alloc_str_copy(""), INTERN_EMPTY);
+        assert_eq!(h.alloc_str_copy("a"), b'a' as u32);
+        for text in ["Invalid array length", "a\0b", "é", "𝄞λ"] {
+            for n in [1, BYTE_POOL_MAX_CAP / text.len(), BYTE_POOL_MAX_CAP / text.len() + 1] {
+                let s = text.repeat(n);
+                let idx = h.alloc_str_copy(&s);
+                let HeapObj::Str(js) = h.get(idx) else { panic!("expected a string") };
+                assert!(js.is_wellformed());
+                assert_eq!(js.is_ascii(), s.is_ascii());
+                assert_eq!(js.as_str_wf(), s.as_str());
+                assert_eq!(js.units(), s.encode_utf16().count());
+            }
+        }
+    }
+
     /// The atoms (`Heap::atoms`): the single characters and the empty string
     /// from birth, not the two-digit table (a `"07"` literal has that text
     /// too), a marked string, and no string once its slot is freed.
@@ -24120,6 +24321,71 @@ mod tests {
             u64::MAX,
             "MAX is a permanent fail-closed dirty state"
         );
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn packed_ascii_append_checks_length_tag_and_operand_kind() {
+        let mut heap = Heap::new();
+        let text = b"ab\0de\0g\x7fx";
+        let mut prefix = u32::from(text[0]);
+        for n in 1..text.len() {
+            let byte = u32::from(text[n]);
+            assert_eq!(heap.try_concat_flat_wellformed(prefix, byte, 256, n, true), None);
+            let idx = heap.try_concat_flat_wellformed(prefix, byte, 256, n + 1, true).unwrap();
+            assert!(matches!(heap.get(idx), HeapObj::Str(s) if s.as_bytes() == &text[..=n]));
+            if n < 8 {
+                assert!(matches!(heap.get(idx), HeapObj::Str(s) if s.frozen()));
+                assert_eq!(heap.try_concat_flat_wellformed(prefix, byte, 256, 9, true), Some(idx));
+            }
+            prefix = idx;
+        }
+
+        // A closure with one capture and a subnormal receiver has both
+        // the high bit of a packed string and a plausible string length.
+        let closure = heap.alloc_closure_settled(4, Upvals::from_slice(&[97]), Value::from_bits(2));
+        assert_eq!(heap.try_concat_flat_wellformed(closure, 98, 256, 9, true), None);
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn short_ascii_results_share_only_identical_live_strings() {
+        let mut heap = Heap::new();
+        let key = b"first123Aend45678";
+        let same_hash = b"first123Bend45678";
+        let first = heap.alloc_short_ascii_result(key);
+        if !heap.payload_accounting_enabled() && ascii_piece_memo_enabled() {
+            assert_eq!(heap.alloc_short_ascii_result(key), first);
+            assert!(matches!(heap.get(first), HeapObj::Str(s) if s.frozen()));
+        }
+        let other = heap.alloc_short_ascii_result(same_hash);
+        assert_ne!(other, first);
+        assert!(matches!(heap.get(other), HeapObj::Str(s) if s.as_bytes() == same_hash));
+        heap.free_slot(other);
+        let reused = heap.alloc_js(JsStr::from_ascii_slice(same_hash));
+        assert_eq!(reused, other);
+        assert_ne!(heap.alloc_short_ascii_result(same_hash), reused);
+    }
+
+    #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
+    #[test]
+    fn pretenured_split_cannot_reuse_a_young_packed_string() {
+        let mut heap = Heap::new();
+        heap.set_nursery(true);
+        heap.pretenure_on = true;
+        let piece = |heap: &mut Heap| {
+            heap.alloc_str_settled_packed_ascii(JsStr::from_ascii_slice(b"piece"))
+        };
+        let young = piece(&mut heap);
+        assert!(heap.is_young(young));
+        heap.pretenure_begin();
+        let old = piece(&mut heap);
+        let repeated = piece(&mut heap);
+        heap.pretenure_end();
+        assert_ne!(old, young);
+        assert!(!heap.is_young(old));
+        assert_eq!(repeated, old);
+        assert_eq!(piece(&mut heap), old);
     }
 
     #[cfg(all(not(feature = "safe-sandbox"), feature = "jit", target_arch = "x86_64"))]
@@ -24358,6 +24624,64 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "safe-sandbox")]
+    #[test]
+    fn delete_from_shared_plan_preserves_order_and_attributes() {
+        let mut heap = Heap::new();
+        let plan = StaticKeyPlan::new(vec!["a".into(), "b".into(), "c".into()]);
+        let initial = [Value::int(1), Value::int(2), Value::int(3)];
+        for i in 0..3 {
+            let idx = heap.alloc_finalized(&plan, &initial, crate::shape::DICT);
+            let HeapObj::Object(m) = heap.get_mut(idx) else { panic!() };
+            let mut attr = m.attr_at(2);
+            attr.writable = false;
+            m.set_attr_at(2, attr);
+            assert_eq!(m.delete_at(i), None);
+            assert_eq!(m.key_bytes, 2);
+            for (j, k) in (0..3).filter(|&k| k != i).enumerate() {
+                assert_eq!(m.key_at(j), ["a", "b", "c"][k]);
+                assert_eq!(m.val_at(j), initial[k]);
+                assert_eq!(m.attr_at(j).writable, k != 2);
+            }
+        }
+    }
+
+    #[cfg(feature = "safe-sandbox")]
+    #[test]
+    fn small_literal_spill_and_recycle() {
+        let mut heap = Heap::new();
+        let plan = StaticKeyPlan::new(vec!["a".into(), "b".into()]);
+        let initial = [Value::int(1), Value::int(2)];
+        let idx = heap.alloc_finalized(&plan, &initial, crate::shape::DICT);
+        let HeapObj::Object(m) = heap.get_mut(idx) else { panic!() };
+        assert_eq!(m.vals.capacity_bytes(), 0);
+        assert_eq!(m.vals.as_slice(), initial);
+        assert!(!m.set("a", Value::int(5)));
+        assert_eq!(m.vals[0], Value::int(5));
+        let mut attr = m.attr_at(0);
+        attr.enumerable = false;
+        m.set_attr_at(0, attr);
+        let bytes = m.attrs.capacity_bytes();
+        assert!(bytes > 0);
+        heap.free_slot(idx);
+        assert_eq!(heap.safe_pool_bytes, std::mem::size_of::<ObjMap>() + bytes);
+        assert_eq!(heap.safe_obj_pool.len(), 1);
+        let idx = heap.alloc_finalized(&plan, &initial, crate::shape::DICT);
+        assert_eq!(heap.safe_pool_bytes, 0);
+        let HeapObj::Object(m) = heap.get_mut(idx) else { panic!() };
+        assert_eq!(m.vals.as_slice(), initial);
+        assert!(m.attr_at(0).enumerable);
+        assert_eq!(m.delete_at(0), None);
+        assert_eq!(m.key_at(0), "b");
+        assert_eq!(m.vals.as_slice(), &[Value::int(2)]);
+        m.push_data("c".into(), Value::int(3));
+        m.push_data("d".into(), Value::int(4));
+        assert_eq!(m.vals.as_slice(), &[Value::int(2), Value::int(3), Value::int(4)]);
+        assert!(m.vals.capacity_bytes() >= 3 * std::mem::size_of::<Value>());
+        assert!(m.remove("b"));
+        assert_eq!(m.vals.as_slice(), &[Value::int(3), Value::int(4)]);
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn static_key_plan_keeps_hot_layout_sizes_exact() {
@@ -24490,6 +24814,52 @@ mod tests {
 
     #[cfg(not(feature = "safe-sandbox"))]
     #[test]
+    fn ready_refill_resets_matching_cells_even_when_the_fast_reset_declines() {
+        let mut heap = Heap::new();
+        if !heap.ready_on
+            || heap.oracle
+            || !heap.shell_cell
+            || !obj_pool_enabled()
+            || !ready_batch_fast_enabled()
+        {
+            return;
+        }
+        let (plan, vals, shape) = slab_fixture();
+        let class = val_slab_class(vals.len()).unwrap() as usize;
+        let plain = heap.alloc_finalized(&plan, &vals, shape);
+        let locked = heap.alloc_finalized(&plan, &vals, shape);
+        let entries = [locked, plain].map(|idx| (idx, object_slab_identity(&heap, idx)));
+        // This shell can be pooled, but ready_reset must decline it.
+        let HeapObj::Object(map) = &mut heap.objs[locked as usize] else {
+            unreachable!()
+        };
+        map.extensible = false;
+        heap.obj_pool_refill_scope(true);
+        heap.free_slot(plain);
+        heap.free_slot(locked);
+        heap.obj_pool_refill_scope(false);
+        assert_eq!(heap.obj_pool[class].len(), 2);
+
+        for (idx, cell) in entries {
+            let ready = heap.ready_take(class).unwrap();
+            assert_eq!(ready.idx, idx);
+            assert_eq!(ready.vals, cell.0);
+            assert_eq!(object_slab_identity(&heap, idx), cell);
+            let HeapObj::Object(map) = heap.get(idx) else {
+                unreachable!()
+            };
+            assert!(map.extensible && map.is_empty() && map.class.is_none());
+            assert_eq!(map.vals.len(), 0);
+            assert_eq!(map.attrs_len(), 0);
+            assert_eq!(map.shape(), crate::shape::EMPTY);
+            map.verify_shape().unwrap();
+            #[cfg(feature = "jit")]
+            assert_eq!(heap.hot_mirror[idx as usize].vals, ready.vals as u64);
+        }
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
     fn slab_spills_return_once_to_the_exact_moved_heap_owner() {
         let (plan, vals, shape) = slab_fixture();
         let mut heaps = vec![Heap::new(), Heap::new()];
@@ -24564,7 +24934,7 @@ mod tests {
 
     #[cfg(not(feature = "safe-sandbox"))]
     #[test]
-    fn slab_capacity_classes_keep_five_and_six_field_cells_exact() {
+    fn slab_capacity_classes_cover_all_boundaries() {
         let expected = [
             (0, None),
             (1, Some((0, 4))),
@@ -24573,12 +24943,14 @@ mod tests {
             (6, Some((2, 6))),
             (7, Some((3, 8))),
             (8, Some((3, 8))),
-            (9, Some((4, 16))),
-            (16, Some((4, 16))),
-            (17, Some((5, 24))),
-            (24, Some((5, 24))),
-            (25, Some((6, 32))),
-            (32, Some((6, 32))),
+            (9, Some((4, 12))),
+            (12, Some((4, 12))),
+            (13, Some((5, 16))),
+            (16, Some((5, 16))),
+            (17, Some((6, 24))),
+            (24, Some((6, 24))),
+            (25, Some((7, 32))),
+            (32, Some((7, 32))),
             (33, None),
         ];
         for (count, want) in expected {
@@ -24586,6 +24958,24 @@ mod tests {
             assert_eq!(got, want, "wrong value-slab class for {count} fields");
         }
         assert_eq!(Heap::new().val_slab.len(), VAL_SLAB_CLASS_COUNT);
+    }
+
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn medium_slab_cells_pack_across_chunk_boundaries() {
+        // The first 257 retained objects fit into a single 12-slot chunk
+        // but would have needed a second chunk at the old 16-slot stride.
+        for (width, expected_chunks) in [(8, 1), (9, 1), (12, 1), (16, 2)] {
+            let mut heap = Heap::new();
+            let class = val_slab_class(width).unwrap();
+            let slab = &mut heap.val_slab[class as usize];
+            let cap = val_slab_class_cap(class);
+            assert_eq!(slab.cap, cap);
+            for _ in 0..=VAL_SLAB_CHUNK / 16 {
+                slab.alloc_cell(cap);
+            }
+            assert_eq!(slab.chunks.len(), expected_chunks, "width {width}");
+        }
     }
 
     #[cfg(not(feature = "safe-sandbox"))]
@@ -25804,6 +26194,38 @@ mod tests {
         assert!(marks.iter().all(|&marked| marked));
     }
 
+    #[test]
+    fn minor_marks_reuse_dense_and_sparse_sweeps() {
+        let mut h = Heap::new();
+        h.set_nursery(true);
+        h.nonyoung_cache_on = true;
+        let count = h.len().max(512);
+        for _ in 0..count {
+            h.alloc(HeapObj::Str(JsStr::new("temporary".into())));
+        }
+        let mut marks = h.take_nonyoung_marks();
+        assert_eq!(marks, h.gen_nonyoung_marks());
+        let live = h.young_log()[0];
+        marks[live as usize] = true;
+        let before = h.free_indices().len();
+        h.sweep_young(&marks);
+        h.finish_minor_marks(marks, before);
+        assert!(h.nonyoung_cache_valid);
+        assert!(h.nonyoung_cache.iter().all(|&mark| mark));
+
+        for _ in 0..2 {
+            let next = h.alloc(HeapObj::Str(JsStr::new("new".into())));
+            let marks = h.take_nonyoung_marks();
+            assert_eq!(marks, h.gen_nonyoung_marks());
+            assert!(marks[live as usize]);
+            assert!(!marks[next as usize]);
+            let before = h.free_indices().len();
+            h.sweep_young(&marks);
+            h.finish_minor_marks(marks, before);
+            assert!(h.nonyoung_cache_valid);
+        }
+    }
+
     /// The stage-3 barrier state machine, pinned at the unit level: only an
     /// OLD-CLEAN holder with a YOUNG heap value enters the remembered set;
     /// the DIRTY state dedups repeat stores; a minor's `remset_reset` returns
@@ -25970,6 +26392,33 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[test]
+    fn nursery_root_scan_floor_is_bounded_and_respects_pinning() {
+        let mut h = Heap::new();
+        h.budget_pinned = false;
+        h.young_budget = NURSERY_BUDGET_MIN;
+        h.adapt_young_budget(0, 16_384, usize::MAX);
+        assert_eq!(h.young_budget(), NURSERY_BUDGET_MIN);
+        h.majors_done = 1;
+        h.adapt_young_budget(0, 16_384, 128);
+        assert_eq!(h.young_budget(), NURSERY_BUDGET_MIN);
+        if nursery_marginal_enabled() {
+            h.adapt_young_budget(0, 16_384, 2048);
+            assert_eq!(h.young_budget(), 32_768);
+            h.adapt_young_budget(0, 32_768, usize::MAX);
+            assert_eq!(h.young_budget(), 49_152);
+            h.adapt_young_budget(40_000, 49_152, 4096);
+            assert_eq!(h.young_budget(), NURSERY_BUDGET_MAX);
+            h.adapt_young_budget(54_000, 65_536, 4096);
+            assert_eq!(h.young_budget(), 49_152);
+        }
+        h.budget_pinned = true;
+        h.young_budget = 8192;
+        h.adapt_young_budget(0, 8192, 4096);
+        assert_eq!(h.young_budget(), 8192);
+    }
+
     #[test]
     fn default_backstop_streak_scales_with_the_heap_a_major_found() {
         let mut h = Heap::new();
@@ -25994,7 +26443,7 @@ mod tests {
         h.audit_resident_bytes();
         let baseline = h.resident_payload_current.get();
         let first = h.alloc(HeapObj::Str(JsStr::new("x".repeat(1024))));
-        let charge = h.resident_payload_charged[first as usize].get();
+        let charge = h.resident_payload_charged.get().unwrap()[first as usize].get();
         assert!(charge > 0, "eager charging must be on after an audit");
         assert_eq!(h.resident_payload_current.get(), baseline + charge);
         let first_peak = h.resident_payload_high_water.get();
@@ -26111,27 +26560,53 @@ mod tests {
         assert!(!m.attr_at(2).enumerable && m.attr_at(3).enumerable);
     }
 
+    #[cfg(feature = "instrument")]
+    #[test]
+    fn late_resident_ceiling_charges_existing_slots_and_reuse() {
+        let mut h = Heap::new();
+        let idx = h.alloc(HeapObj::Str(JsStr::new("x".repeat(8192))));
+        let freed = h.alloc(HeapObj::Str(JsStr::new("y".repeat(4096))));
+        h.free_slot(freed);
+        assert!(!h.payload_accounting_enabled());
+        h.set_resident_ceiling(64 << 20);
+        let charges = h.resident_payload_charged.get().unwrap();
+        assert_eq!(charges.len(), h.objs.len());
+        assert!(charges.capacity() >= h.objs.capacity());
+        assert!(charges[idx as usize].get() >= 8192);
+        assert_eq!(charges[freed as usize].get(), 0);
+        let initial = h.resident_payload_current.get();
+        h.audit_resident_bytes();
+        assert_eq!(h.resident_payload_current.get(), initial);
+
+        h.set_resident_ceiling(usize::MAX);
+        h.replace(idx, HeapObj::Str(JsStr::new("z".repeat(1024))));
+        assert!(h.resident_payload_current.get() < initial);
+        h.free_slot(idx);
+        let again = h.alloc(HeapObj::Str(JsStr::new("w".repeat(3072))));
+        assert_eq!(again, idx);
+        let reused = h.resident_payload_current.get();
+        h.set_resident_ceiling(64 << 20);
+        h.audit_resident_bytes();
+        assert_eq!(h.resident_payload_current.get(), reused);
+    }
+
     #[test]
     fn payload_accounting_defers_until_first_audit_then_backfills_exactly() {
         let mut h = Heap::new();
-        assert!(!h.payload_accounting.get(), "trusted runs skip the charge");
+        assert!(!h.payload_accounting_enabled(), "trusted runs skip the charge");
         let idx = h.alloc(HeapObj::Str(JsStr::new("x".repeat(4096))));
-        assert_eq!(
-            h.resident_payload_charged[idx as usize].get(),
-            0,
-            "no consumer yet — the sizing walk must not run"
-        );
+        assert!(h.resident_payload_charged.get().is_none(), "no charge table before the first audit");
         // First audit (a ceiling or `heap_bytes` read) backfills every live
         // slot, so the lazily-started total matches eager-from-birth exactly.
         h.audit_resident_bytes();
-        assert!(h.payload_accounting.get());
-        let charged = h.resident_payload_charged[idx as usize].get();
+        assert!(h.payload_accounting_enabled());
+        let charged = h.resident_payload_charged.get().unwrap()[idx as usize].get();
         assert!(charged >= 4096);
         let current = h.resident_payload_current.get();
         let again = h.alloc(HeapObj::Str(JsStr::new("y".repeat(2048))));
         assert_eq!(
             h.resident_payload_current.get(),
-            current + h.resident_payload_charged[again as usize].get(),
+            current + h.resident_payload_charged.get().unwrap()[again as usize].get(),
             "post-audit allocations are charged eagerly again"
         );
     }

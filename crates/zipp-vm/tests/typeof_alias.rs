@@ -135,3 +135,37 @@ fn typeof_alias_matches_in_every_mode_and_with_the_latches_off() {
         );
     }
 }
+
+#[test]
+fn typeof_alias_heap_tests_keep_null_and_immediate_bigints_distinct() {
+    let out = zipp_vm::run(r#"
+        function classify(v) {
+            if (typeof v === "object") return 1;
+            if (typeof v === "function") return 2;
+            if (typeof v === "symbol") return 3;
+            if (typeof v === "bigint") return 4;
+            return 0;
+        }
+        function agrees(v, kind) {
+            const isObject = typeof v === "object";
+            const nonCallable = typeof v !== "function";
+            const nonSymbol = typeof v !== "symbol";
+            const isBig = typeof v === "bigint";
+            return isObject === (kind === 1) && nonCallable === (kind !== 2)
+                && nonSymbol === (kind !== 3) && isBig === (kind === 4);
+        }
+        const values = [null, 0n, -1n, 1n << 60n, Symbol("x"), {}, {a: 1}, [],
+            new Map(), new Set(), function f() {}, Object, "text", 3, false, undefined];
+        const kinds = [1, 4, 4, 4, 3, 1, 1, 1, 1, 1, 2, 2, 0, 0, 0, 0];
+        let calls = 0;
+        function next(i) { calls++; return values[i]; }
+        for (let i = 0; i < 12000; i++) {
+            const k = i & 15;
+            if (classify(values[k]) !== kinds[k] || !agrees(values[k], kinds[k])) throw i;
+            if (typeof next(k) === "invalid-type") throw i;
+        }
+        console.log(calls);
+    "#).expect("source compiles");
+    assert_eq!(out.error, None);
+    assert_eq!(out.output, ["12000"]);
+}

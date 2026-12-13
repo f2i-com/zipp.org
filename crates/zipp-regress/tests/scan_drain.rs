@@ -10,6 +10,44 @@ use regress::{Flags, Regex};
 type Caps = Vec<Option<std::ops::Range<usize>>>;
 type Stream = Vec<(std::ops::Range<usize>, Caps)>;
 
+#[cfg(all(feature = "utf16", feature = "rx-jit"))]
+#[test]
+fn repeated_unit_searches_do_not_share_positions_or_captures() {
+    let inputs = [
+        "á💡abcΩβ".encode_utf16().collect::<Vec<_>>(),
+        vec![0xd800, b'b' as u16, 0xdc00],
+        vec![],
+    ];
+    for unicode in [false, true] {
+        for pattern in [
+            r"(a(b)?)+|(Ω)?(β)",
+            r"(?<=á)(.)(?=a)",
+            r"(?<first>.)(a+)?",
+            r"((?:a|b){1,3})?c",
+            r"(a)?\1",
+            r"^$",
+            r".*",
+        ] {
+            let re = compile(pattern, if unicode { "u" } else { "" });
+            for units in &inputs {
+                for start in (0..=units.len()).rev() {
+                    for sticky in [false, true] {
+                        let expected = match (unicode, sticky) {
+                            (true, false) => re.find_from_utf16(units, start).next(),
+                            (false, false) => re.find_from_ucs2(units, start).next(),
+                            (true, true) => re.match_at_utf16(units, start),
+                            (false, true) => re.match_at_ucs2(units, start),
+                        };
+                        let actual = re.find_first_units(units, start, unicode, sticky);
+                        let spans = |m: regress::Match| (m.range, m.captures);
+                        assert_eq!(actual.map(spans), expected.map(spans), "{pattern} at {start}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn stream_iter(re: &Regex, text: &str, start: usize) -> Stream {
     re.find_from_ascii(text, start)
         .map(|m| (m.range(), m.captures.clone()))

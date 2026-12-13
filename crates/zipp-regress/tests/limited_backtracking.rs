@@ -56,6 +56,29 @@ fn backtrack_storage_ceiling_is_distinct_from_no_match() {
 }
 
 #[test]
+fn captures_restore_across_assertions_and_successive_matches() {
+    // Exercise both the inline capacity and its first spill. The failed
+    // first arm must undo its lookahead capture; the next match must not
+    // reuse the previous capture when its backreference is unmatched.
+    for extra in ["", "()"] {
+        let regex = unoptimized(&format!(r"(?:(?=(a))ax|(a)|(b))\2(c){extra}"));
+        let mut iter = regex.find_from_ascii_with_limits("aacbc", 0, MatchLimits::SANDBOX);
+        for (span, a, b) in [(0..3, Some(0..1), None), (3..5, None, Some(3..4))] {
+            let m = iter.next().expect("expected a match");
+            let end = span.end;
+            let mut captures = vec![None, a, b, Some(end - 1..end)];
+            if !extra.is_empty() {
+                captures.push(Some(end..end));
+            }
+            assert_eq!(m.range, span);
+            assert_eq!(m.captures, captures);
+        }
+        assert!(iter.next().is_none());
+        assert_eq!(iter.match_usage().exhaustion, None);
+    }
+}
+
+#[test]
 fn capture_and_loop_state_is_inside_the_memory_ceiling() {
     let pattern = format!("{}z", "()?".repeat(128));
     let regex = unoptimized(&pattern);

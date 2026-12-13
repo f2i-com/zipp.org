@@ -1385,7 +1385,14 @@
         listInit.c2 = (self, x) => { self.items = (x !== null && typeof x === "object" && (x.cls === T.list || x.cls === T.tuple)) ? x.items.slice() : drain(x); return null; };
         L.dict.set("__init__", listInit);
     }
-    method(L, "append", 2, (a) => { const l = listSelf(a); if (l.items.length >= rt.MAX_ITEMS) fail(E.MemoryError, "list limit exceeded"); l.items.push(a[1]); return null; });
+    function listAppend(self, value) {
+        const l = self !== null && typeof self === "object" && self.cls === L && self.items !== undefined ? self : listSelf([self]);
+        if (l.items.length >= rt.MAX_ITEMS) fail(E.MemoryError, "list limit exceeded");
+        l.items.push(value);
+        return null;
+    }
+    method(L, "append", 2, (a) => listAppend(a[0], a[1]));
+    L.dict.get("append").c2 = listAppend;
     method(L, "extend", 2, (a) => { const l = listSelf(a); const items = drain(a[1]); for (const x of items) l.items.push(x); return null; });
     method(L, "insert", 3, (a) => { const l = listSelf(a); let i = Number(needInt(a[1])); if (i < 0) i = Math.max(0, i + l.items.length); l.items.splice(Math.min(i, l.items.length), 0, a[2]); return null; });
     method(L, "pop", 2, (a) => { const l = listSelf(a); if (l.items.length === 0) fail(E.IndexError, "pop from empty list"); if (a[1] === undefined) return l.items.pop(); let i = Number(needInt(a[1])); if (i < 0) i += l.items.length; if (i < 0 || i >= l.items.length) fail(E.IndexError, "pop index out of range"); return l.items.splice(i, 1)[0]; }, 1);
@@ -1874,7 +1881,13 @@
         T.frozenset.c1 = (x) => (x !== null && typeof x === "object" && x.cls === T.frozenset) ? x : setFrom(x, T.frozenset);
         T.range.c1 = (stop) => rt.range(0n, rt.indexOf(stop, "range"), 1n);
         T.range.c2 = (start, stop) => rt.range(rt.indexOf(start, "range"), rt.indexOf(stop, "range"), 1n);
-        T.range.c3 = (start, stop, step) => { const st = rt.indexOf(step, "range"); if (st === 0n) fail(E.ValueError, "range() arg 3 must not be zero"); return rt.range(rt.indexOf(start, "range"), rt.indexOf(stop, "range"), st); };
+        T.range.c3 = (start, stop, step) => {
+            // __index__ can run user code or raise. Keep the constructor's
+            // left-to-right conversion order before checking for a zero step.
+            const a = rt.indexOf(start, "range"), b = rt.indexOf(stop, "range"), st = rt.indexOf(step, "range");
+            if (st === 0n) fail(E.ValueError, "range() arg 3 must not be zero");
+            return rt.range(a, b, st);
+        };
         T.slice.c1 = (stop) => R.slice(null, stop, null);
         T.slice.c2 = (start, stop) => R.slice(start, stop, null);
         T.slice.c3 = (start, stop, step) => R.slice(start, stop, step);

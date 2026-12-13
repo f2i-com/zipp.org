@@ -62,14 +62,39 @@ pub enum Goal {
     FunctionBody,
 }
 
-#[derive(Debug, Clone)]
+/// Cooked identifiers that may require extra closure analysis. A parser
+/// that synthesizes code cannot prove absence from its token stream.
+#[derive(Clone, Copy)]
+pub(crate) struct DynamicNames {
+    pub eval: bool,
+    pub arguments: bool,
+}
+
+impl DynamicNames {
+    pub const UNKNOWN: Self = Self { eval: true, arguments: true };
+}
+
+#[derive(Clone)]
 pub struct Program {
     pub goal: Goal,
     /// `"use strict"` was in effect for the whole program (directive prologue,
     /// module goal, or forced by a strict eval caller).
     pub strict: bool,
+    pub(crate) dynamic_names: DynamicNames,
     pub directives: Vec<Directive>,
     pub body: Vec<Stmt>,
+}
+
+// Keep compiler hints out of the public AST dump.
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Program")
+            .field("goal", &self.goal)
+            .field("strict", &self.strict)
+            .field("directives", &self.directives)
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 /// A directive-prologue entry. The RAW text matters, not the cooked value:
@@ -1033,6 +1058,7 @@ mod tests {
         let p = Program {
             goal: Goal::Script,
             strict: false,
+            dynamic_names: DynamicNames::UNKNOWN,
             directives: vec![],
             body: vec![Stmt::Expr(Expr::Num(1.0))],
         };

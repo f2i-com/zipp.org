@@ -29,10 +29,16 @@ impl SourceIndex {
         while i < bytes.len() {
             if let Some(word) = bytes.get(i..i + 8) {
                 let w = u64::from_le_bytes(word.try_into().expect("eight bytes"));
-                if (has_zero(w ^ (ONES * u64::from(b'\n'))) | has_zero(w ^ (ONES * u64::from(b'\r'))) | (w & HIGH)) == 0 {
+                let special = has_zero(w ^ (ONES * u64::from(b'\n')))
+                    | has_zero(w ^ (ONES * u64::from(b'\r')))
+                    | (w & HIGH);
+                if special == 0 {
                     i += 8;
                     continue;
                 }
+                // A borrow in has_zero may flag later bytes, but never
+                // precedes the first match in this little-endian word.
+                i += (special.trailing_zeros() / 8) as usize;
             }
             let b = bytes[i];
             if b < 0x80 {

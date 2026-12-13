@@ -66,6 +66,9 @@ pub(crate) fn optimize(f: &mut Func) {
     if super::opt_ushr_i32_enabled() {
         simplify_ushr_and_i32_bits(f);
     }
+    if super::opt_counted_add_wrap_enabled() {
+        relax_counted_add_wrap(f);
+    }
     dce_pure(f);
     hoist_commit_tail_guards(f);
     if super::opt_branch_fuse_const_enabled() {
@@ -257,6 +260,104 @@ fn simplify_ushr_and_i32_bits(f: &mut Func) {
                 Term::Return(u) => *u = subst[*u as usize],
                 Term::Jump(_) | Term::Exit => {}
             }
+        }
+    }
+}
+
+/// Prove overflow-freedom for `Op::AddIK(v, +1 / -1, false)` in counted loops
+/// (Step 53E): when a dominating single-predecessor branch edge proves
+/// `CmpI(Lt, a, b)` (so `a < b <= i32::MAX`, hence `a + 1` cannot overflow
+/// `i32`, and `b > a >= i32::MIN`, hence `b - 1` cannot underflow `i32`) or
+/// symmetrically `CmpI(Gt, a, b)` (and their negations on the false edge),
+/// set `wrap = true` and drop `fs = None` on the dominated `AddIK`.
+fn relax_counted_add_wrap(f: &mut Func) {
+    let nb = f.blocks.len();
+    if nb == 0 {
+        return;
+    }
+    let idom = compute_idom(f);
+    let mut children = vec![Vec::new(); nb];
+    for b in 1..nb {
+        let d = idom[b];
+        if d < nb {
+            children[d].push(b);
+        }
+    }
+    // Single-predecessor branch facts: block `succ` enters ONLY when
+    // `(v, step)` cannot overflow (`step` is `+1` or `-1`).
+    let mut edge_facts: Vec<([(V, i32); 2], u8)> = vec![([(0, 0); 2], 0); nb];
+    let mut any_facts = false;
+    for b in 0..nb {
+        let Term::Branch { cond, t, f: fb } = f.blocks[b].term else {
+            continue;
+        };
+        let Op::CmpI(cmp, a, rhs) = f.insts[cond as usize].op else {
+            continue;
+        };
+        if f.insts[a as usize].rep != Rep::I32 || f.insts[rhs as usize].rep != Rep::I32 {
+            continue;
+        }
+        let ti = t as usize;
+        let fi = fb as usize;
+        let t_only = f.blocks[ti].preds.len() == 1 && f.blocks[ti].preds[0] as usize == b;
+        let f_only = f.blocks[fi].preds.len() == 1 && f.blocks[fi].preds[0] as usize == b;
+        match cmp {
+            Cmp::Lt => {
+                if t_only {
+                    edge_facts[ti] = ([(a, 1), (rhs, -1)], 2);
+                    any_facts = true;
+                }
+            }
+            Cmp::Gt => {
+                if t_only {
+                    edge_facts[ti] = ([(a, -1), (rhs, 1)], 2);
+                    any_facts = true;
+                }
+            }
+            Cmp::Ge => {
+                if f_only {
+                    edge_facts[fi] = ([(a, 1), (rhs, -1)], 2);
+                    any_facts = true;
+                }
+            }
+            Cmp::Le => {
+                if f_only {
+                    edge_facts[fi] = ([(a, -1), (rhs, 1)], 2);
+                    any_facts = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !any_facts {
+        return;
+    }
+    let mut active: Vec<(V, i32)> = Vec::new();
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((b, leaving)) = stack.pop() {
+        if leaving {
+            let n = edge_facts[b].1 as usize;
+            active.truncate(active.len() - n);
+            continue;
+        }
+        let (facts, n) = edge_facts[b];
+        if n > 0 {
+            active.extend_from_slice(&facts[..n as usize]);
+            stack.push((b, true));
+        }
+        if !active.is_empty() {
+            for &v in &f.blocks[b].insts {
+                let vi = v as usize;
+                if let Op::AddIK(a, k, ref mut wrap) = f.insts[vi].op {
+                    if !*wrap && (k == 1 || k == -1) && active.contains(&(a, k)) {
+                        *wrap = true;
+                        f.insts[vi].fs = None;
+                    }
+                }
+            }
+        }
+        for &c in children[b].iter().rev() {
+            stack.push((c, false));
         }
     }
 }
@@ -1278,7 +1379,9 @@ fn fold_implied_branches(f: &mut Func) -> bool {
         if let Term::Branch { cond, t, f: fb } = f.blocks[b].term {
             if t != fb {
                 let use_struct = implied_struct_branch_enabled();
-                let decided = if use_struct {
+                let decided = if let Op::ConstBool(value) = f.insts[cond as usize].op {
+                    Some(value)
+                } else if use_struct {
                     known
                         .iter()
                         .find_map(|&(c, kv)| branch_fact_implies(f, c, kv, cond))
@@ -1559,16 +1662,14 @@ fn rebuild_rpo(f: &mut Func) {
     let nb = f.blocks.len();
     let mut order = Vec::with_capacity(nb);
     let mut seen = vec![false; nb];
-    let mut stack: Vec<(usize, Vec<B>, usize)> = vec![(0, f.blocks[0].term.succs(), 0)];
+    let mut stack = vec![(0usize, f.blocks[0].term.succs())];
     seen[0] = true;
-    while let Some((b, succs, k)) = stack.last_mut() {
-        if *k < succs.len() {
-            let s = succs[*k] as usize;
-            *k += 1;
+    while let Some((b, succs)) = stack.last_mut() {
+        if let Some(s) = succs.next() {
+            let s = s as usize;
             if !seen[s] {
                 seen[s] = true;
-                let ss = f.blocks[s].term.succs();
-                stack.push((s, ss, 0));
+                stack.push((s, f.blocks[s].term.succs()));
             }
         } else {
             order.push(*b);
@@ -2183,6 +2284,8 @@ struct GvnEnv {
     slots: FxHashMap<(V, u32), V>,
     char_code_strs: FxHashMap<V, V>,
     guard_char_code_strs: FxHashMap<V, V>,
+    // `priv_lanes`-proved private data fields: `(obj, brand, id) -> value`.
+    priv_fields: FxHashMap<(V, u64, u32), V>,
 }
 
 impl GvnEnv {
@@ -2200,6 +2303,7 @@ impl GvnEnv {
         self.slots.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
+        self.priv_fields.clear();
     }
 
     fn clear_globals(&mut self) {
@@ -2211,6 +2315,10 @@ impl GvnEnv {
         self.slots.clear();
         self.char_code_strs.clear();
         self.guard_char_code_strs.clear();
+    }
+
+    fn clear_priv(&mut self) {
+        self.priv_fields.clear();
     }
 }
 
@@ -2230,10 +2338,11 @@ fn between_effects(
     blk_reshapes: &[bool],
     blk_stores_global: &[bool],
     blk_stores_slot: &[bool],
-) -> (bool, bool, bool) {
+    blk_stores_priv: &[bool],
+) -> (bool, bool, bool, bool) {
     let preds = &f.blocks[c].preds;
     if preds.len() == 1 && preds[0] as usize == d {
-        return (false, false, false);
+        return (false, false, false, false);
     }
     let nb = f.blocks.len();
     let mut seen = vec![false; nb];
@@ -2249,11 +2358,13 @@ fn between_effects(
     let mut any_reshape = false;
     let mut any_global = false;
     let mut any_slot = false;
+    let mut any_priv = false;
     while let Some(u) = work.pop() {
         any_reshape |= blk_reshapes[u];
         any_global |= blk_stores_global[u];
         any_slot |= blk_stores_slot[u];
-        if any_reshape && any_global && any_slot {
+        any_priv |= blk_stores_priv[u];
+        if any_reshape && any_global && any_slot && any_priv {
             break;
         }
         for &p in &f.blocks[u].preds {
@@ -2264,7 +2375,7 @@ fn between_effects(
             }
         }
     }
-    (any_reshape, any_global, any_slot)
+    (any_reshape, any_global, any_slot, any_priv)
 }
 
 fn dom_gvn(f: &mut Func) -> bool {
@@ -2277,16 +2388,39 @@ fn dom_gvn(f: &mut Func) -> bool {
             children[d].push(b);
         }
     }
+    let priv_gvn = super::opt_priv_gvn_enabled();
+    let priv_lane_at = |f: &Func, ip: u32| -> Option<crate::codegen::PrivLane> {
+        if !priv_gvn {
+            return None;
+        }
+        f.heap
+            .and_then(|h| h.priv_lanes)
+            .and_then(|p| p.lanes.get(&(ip as usize)).copied())
+    };
     let mut blk_reshapes = vec![false; nb];
     let mut blk_stores_global = vec![false; nb];
     let mut blk_stores_slot = vec![false; nb];
+    let mut blk_stores_priv = vec![false; nb];
     for b in 0..nb {
         for &v in &f.blocks[b].insts {
             let op = &f.insts[v as usize].op;
+            match *op {
+                Op::GetPriv { ip, .. } if priv_lane_at(f, ip).is_some() => continue,
+                Op::SetPriv {
+                    ip,
+                    is_init: false,
+                    ..
+                } if priv_lane_at(f, ip).is_some() => {
+                    blk_stores_priv[b] = true;
+                    continue;
+                }
+                _ => {}
+            }
             if op.may_reshape() {
                 blk_reshapes[b] = true;
                 blk_stores_global[b] = true;
                 blk_stores_slot[b] = true;
+                blk_stores_priv[b] = true;
                 break;
             }
             match op {
@@ -2459,6 +2593,18 @@ fn dom_gvn(f: &mut Func) -> bool {
                         env.const_objs.insert((obj, oidx, ver));
                         None
                     }
+                }
+                Op::IsClassPoly { obj, ref ways, epoch } => {
+                    // A dominating class guard can prove the branch into an
+                    // inlined method too. Keep the body's own cold exits.
+                    let obj = resolve(&subst, obj);
+                    if ways.iter().any(|&(shape, class, ver)| {
+                        env.classes.contains(&(obj, shape, class, ver, epoch))
+                    }) {
+                        rewrites.push((v, Op::ConstBool(true)));
+                        any_changed = true;
+                    }
+                    None
                 }
                 Op::GuardClass {
                     obj,
@@ -2663,6 +2809,41 @@ fn dom_gvn(f: &mut Func) -> bool {
                     }
                     None
                 }
+                Op::GetPriv { obj, ip, .. } => {
+                    if let Some(lane) = priv_lane_at(f, ip) {
+                        let obj = resolve(&subst, obj);
+                        if let Some(&prev) = env.priv_fields.get(&(obj, lane.brand, lane.id)) {
+                            Some(Some(prev))
+                        } else {
+                            env.priv_fields.insert((obj, lane.brand, lane.id), v);
+                            None
+                        }
+                    } else {
+                        env.clear_reshape();
+                        None
+                    }
+                }
+                Op::SetPriv {
+                    obj,
+                    val,
+                    ip,
+                    is_init: false,
+                    ..
+                } => {
+                    if let Some(lane) = priv_lane_at(f, ip) {
+                        let obj = resolve(&subst, obj);
+                        let val = resolve(&subst, val);
+                        // Aliasing safety: another SSA receiver may alias `obj`, so
+                        // invalidate every cached read of `(brand, id)` before
+                        // recording the new value for `obj`.
+                        env.priv_fields
+                            .retain(|&(_, br, id), _| br != lane.brand || id != lane.id);
+                        env.priv_fields.insert((obj, lane.brand, lane.id), val);
+                    } else {
+                        env.clear_reshape();
+                    }
+                    None
+                }
                 _ => {
                     if op.may_reshape() {
                         env.clear_reshape();
@@ -2686,7 +2867,15 @@ fn dom_gvn(f: &mut Func) -> bool {
         let ch = &children[b];
         for &c in ch.iter().rev() {
             let mut child_env = env.clone();
-            let (r, g, s) = between_effects(b, c, f, &blk_reshapes, &blk_stores_global, &blk_stores_slot);
+            let (r, g, s, p) = between_effects(
+                b,
+                c,
+                f,
+                &blk_reshapes,
+                &blk_stores_global,
+                &blk_stores_slot,
+                &blk_stores_priv,
+            );
             if r {
                 child_env.clear_reshape();
             } else {
@@ -2695,6 +2884,9 @@ fn dom_gvn(f: &mut Func) -> bool {
                 }
                 if s {
                     child_env.clear_slots();
+                }
+                if p {
+                    child_env.clear_priv();
                 }
             }
             stack.push((c, child_env));
@@ -2819,7 +3011,15 @@ fn try_shape_cse(f: &mut Func) {
             }
         }
         for &c in children[b].iter().rev() {
-            let (any_r, _, _) = between_effects(b, c, f, &blk_reshapes, &blk_reshapes, &blk_reshapes);
+            let (any_r, _, _, _) = between_effects(
+                b,
+                c,
+                f,
+                &blk_reshapes,
+                &blk_reshapes,
+                &blk_reshapes,
+                &blk_reshapes,
+            );
             if any_r {
                 stack.push((c, FxHashMap::default()));
             } else {
@@ -4636,12 +4836,12 @@ pub(crate) fn optimize_regexp_exec(
                     }
                 }
                 if let Some(sid) = inst.fs {
-                    for &(_, u) in &f.states[sid as usize].regs {
+                    f.states[sid as usize].for_each_val(|u| {
                         let list = &mut fs_users[u as usize];
                         if list.last() != Some(&v) {
                             list.push(v);
                         }
-                    }
+                    });
                 }
             }
             match blk.term {
@@ -4686,6 +4886,39 @@ pub(crate) fn optimize_regexp_exec(
         } else {
             0u8
         };
+        // Keep the original call's frame state at the adjacent length
+        // instruction. No other instruction, branch or deopt may observe
+        // the array, and a miss has to replay both operations.
+        #[cfg(not(feature = "safe-sandbox"))]
+        if ev_op == R::Match && !all_generic && !is_generic(ev_ip) && argc == 1
+            && super::opt_match_count_fuse_enabled()
+            && f.insts[this_ssa as usize].rep == Rep::Tagged
+            && f.insts[callee_v as usize].rep == Rep::Tagged
+            && arg0_v.is_some_and(|arg| f.insts[arg as usize].rep == Rep::Tagged)
+            && inst_uses[ev as usize].len() == 1
+            && !in_branch_term[ev as usize] && f.insts[ev as usize].fs.is_some()
+        {
+            let len = &inst_uses[ev as usize][0];
+            let (bi, pos) = def_loc[ev as usize].unwrap();
+            let output = &f.insts[*len as usize];
+            if matches!(output.op, Op::Length { obj, ip, .. } if obj == ev && !is_generic(ip))
+                && matches!(output.rep, Rep::I32 | Rep::Tagged)
+                && f.blocks[bi].insts.get(pos + 1) == Some(len)
+                && fs_users[ev as usize].iter().all(|u| u == len)
+            {
+                let call = &mut f.insts[ev as usize];
+                if let Op::RegExpMethod { exec_mode, .. } = &mut call.op {
+                    *exec_mode = RegExpExecMode::CountNonEmpty;
+                }
+                let state = call.fs.take();
+                let op = std::mem::replace(&mut call.op, Op::ConstTagged(Value::UNDEFINED.bits()));
+                let output = &mut f.insts[*len as usize];
+                output.op = op;
+                output.fs = state;
+                f.blocks[bi].insts.remove(pos);
+                continue;
+            }
+        }
         if match_re_kind == 2 {
             continue;
         }
@@ -9469,6 +9702,12 @@ pub(crate) fn rewrite_pure_factory_calls(
     }
 }
 
+#[cfg(not(feature = "safe-sandbox"))]
+env_off_switch! {
+    /// Allow a fresh inline arrow as the second argument of replace.
+    fn rx_lit_arrow_enabled() = "ZIPP_NO_RX_LIT_ARROW"
+}
+
 /// Elide single-use non-escaping inline `NewRegExp` literals (`/pat/flags`)
 /// passed directly as `arg0` to `str.replace`, `str.match` (all exec modes,
 /// including `slice_from`), `str.matchAll` (`CountOnly`), or `str.split`
@@ -9547,6 +9786,7 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
         call_ip: u32,
         lit_packed: u64,
         re_fs: Option<u32>,
+        arrow: Option<(V, u32)>,
     }
     let mut plans: Vec<ElidePlan> = Vec::new();
     let mut claimed_calls: rustc_hash::FxHashSet<V> = rustc_hash::FxHashSet::default();
@@ -9602,9 +9842,28 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
                 continue;
             };
 
+            // A noncapturing arrow can be made by the inline closure lane.
+            // Its guard failure must restart at NewRegExp, never at MakeArrow
+            // with a missing first argument. Keep the ordinary escape checks.
+            let mut arrow = None;
             let mut matched: Option<(V, u32, u16, bool)> = None;
             for &vc in &b.insts[k + 1..] {
                 let ic = &f.insts[vc as usize];
+                if let Op::MakeClosure { ip, inlined_plan: None, .. } = ic.op {
+                    if arrow.is_none()
+                        && ip == ip_re + 1
+                        && matches!(code.get(ip as usize), Some(Instr::MakeArrow { .. }))
+                        && !is_target[ip as usize]
+                        && use_count[vc as usize] == 1
+                        && rx_lit_arrow_enabled()
+                        && super::stress_every() == 0
+                        && f.plain_closures.get(&ip).is_some_and(|p| p.upvalues.is_empty())
+                        && super::emit::d3_make_closure_ok(f, ip, None)
+                    {
+                        arrow = Some(vc);
+                        continue;
+                    }
+                }
                 let hit = match ic.op {
                     Op::RegExpMethod {
                         op: R::Replace,
@@ -9653,7 +9912,7 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
                         } else {
                             let use_re_fs = matches!(
                                 exec_mode,
-                                RegExpExecMode::CountOnly | RegExpExecMode::Spans { .. }
+                                RegExpExecMode::CountOnly | RegExpExecMode::CountNonEmpty | RegExpExecMode::Spans { .. }
                             );
                             Some((call_ip, arg_base, use_re_fs))
                         }
@@ -9729,13 +9988,27 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
             let Some((v_call, call_ip, arg_base, use_re_fs)) = matched else {
                 continue;
             };
+            if let Some(cb) = arrow {
+                if call_ip != ip_re + 2
+                    || is_target.get(call_ip as usize) != Some(&false)
+                    || !matches!(
+                        f.insts[v_call as usize].op,
+                        Op::RegExpMethod {
+                            op: R::Replace, exec_mode: RegExpExecMode::Normal,
+                            arg1_v: Some(a1), ..
+                        } if a1 == cb
+                    )
+                {
+                    continue;
+                }
+            }
             if claimed_calls.contains(&v_call) {
                 continue;
             }
             let Some(s_call) = f.insts[v_call as usize].fs else {
                 continue;
             };
-            if use_re_fs {
+            if use_re_fs || arrow.is_some() {
                 if f.states[s_re as usize].ip != ip_re {
                     continue;
                 }
@@ -9765,6 +10038,10 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
                     let Some(sid) = f.insts[iv as usize].fs else {
                         continue;
                     };
+                    if Some(iv) == arrow {
+                        // This one state is replaced by the verified pre-literal state.
+                        continue;
+                    }
                     let st = &f.states[sid as usize];
                     if iv == v_call && sid == s_call {
                         if st.regs.iter().any(|&(r, u)| u == v_re && r != arg_base)
@@ -9801,11 +10078,23 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
                 call_ip,
                 lit_packed,
                 re_fs: use_re_fs.then_some(s_re),
+                arrow: arrow.map(|v| (v, s_re)),
             });
         }
     }
 
     for p in plans {
+        if let Some((cb, s_re)) = p.arrow {
+            // Use the same no-helper allocation and pre-effect bail as an
+            // inlined callback. The normal call fallback materializes a fresh
+            // RegExp and passes this exact closure to any observable method.
+            let make = &mut f.insts[cb as usize];
+            if let Op::MakeClosure { ip, ref mut inlined_plan, .. } = make.op {
+                *inlined_plan = Some(f.inlined_closures.len() as u32);
+                f.inlined_closures.push(f.plain_closures[&ip].clone());
+                make.fs = Some(s_re);
+            }
+        }
         if let Some(s_re) = p.re_fs {
             let mut cloned = f.states[s_re as usize].clone();
             cloned.why = p.call_ip;

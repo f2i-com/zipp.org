@@ -59,17 +59,15 @@ impl Cursor {
     fn advance(&mut self) {
         let days = TRANS_BYTES[self.pos];
         self.pos += 1;
-        self.day += if days < 255 {
-            i64::from(days)
+        // Summer/winter transitions usually alternate between two times
+        // of day. Only exceptions and long or negative steps need varints.
+        let tod = if days < 255 {
+            self.day += i64::from(days);
+            self.prev_tod
         } else {
             let n = self.varint();
-            ((n >> 1) as i64) ^ -((n & 1) as i64)
-        };
-        // 0 is the time of the transition two before (never written for a
-        // block's second transition, which has none in its block).
-        let tod = match self.varint() {
-            0 => self.prev_tod,
-            n => TRANS_TOD[n as usize - 1],
+            self.day += ((n >> 1) as i64) ^ -((n & 1) as i64);
+            TRANS_TOD[self.varint() as usize]
         };
         self.prev_tod = self.tod;
         self.tod = tod;

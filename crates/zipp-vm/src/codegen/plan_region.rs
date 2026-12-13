@@ -3418,11 +3418,11 @@ fn plan_region_cold_inner(
         hoist_len_ips.sort_unstable();
     }
 
-    // Exact values of single-def integer-constant regs (hoisted or not): used by
-    // the analysis entry state, the Mul strength reduction and the gpr mirrors.
+    // Only substitute constants proven to dominate every use. A single
+    // definition alone may be conditional or follow the first multiply.
     let mut const_vals: FxHashMap<u16, i64> = FxHashMap::default();
     for (&r, &ip) in &const_def_ip {
-        if def_count.get(&r) != Some(&1) {
+        if !hoisted.contains(&r) && !slot_consts.contains_key(&r) {
             continue;
         }
         match code[ip] {
@@ -3571,19 +3571,16 @@ fn plan_region_cold_inner(
         }
         elide_guard =
             analyze_int_guards_strict(proto, s, e, entry, dv_prover, &mut strict_entry_globs);
-        // Strength-reduce a guard-elided `Mul` by a constant power of two into a
-        // left shift (`psllq`), skipping the imul gpr round-trip.
+        // Even without a tighter interval, |x| <= 2^53 makes x << 9
+        // fit in i64. Keep the ordinary result guard for these products.
         for ip in s..=e {
-            if !elide_guard.contains(&ip) {
-                continue;
-            }
             if let Instr::Mul { a, b, .. } = code[ip] {
                 let (val_reg, k) = match (const_vals.get(&a), const_vals.get(&b)) {
                     (_, Some(&k)) => (a, k),
                     (Some(&k), _) => (b, k),
                     _ => continue,
                 };
-                if k >= 2 && (k as u64).is_power_of_two() {
+                if k >= 2 && (k as u64).is_power_of_two() && (k <= 512 || elide_guard.contains(&ip)) {
                     mul_shift.insert(ip, (val_reg, (k as u64).trailing_zeros() as u8));
                 }
             }

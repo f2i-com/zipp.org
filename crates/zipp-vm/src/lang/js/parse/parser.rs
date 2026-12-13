@@ -1099,6 +1099,21 @@ impl<'s> Parser<'s> {
         self.lx.intern(s)
     }
 
+    pub(super) fn dynamic_names(&self) -> super::ast::DynamicNames {
+        use super::ast::DynamicNames;
+        if self.ts() || self.jsx_on() {
+            return DynamicNames::UNKNOWN;
+        }
+        #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
+        if self.skip_fn_bodies {
+            return DynamicNames::UNKNOWN;
+        }
+        DynamicNames {
+            eval: self.lx.saw_identifier("eval"),
+            arguments: self.lx.saw_identifier("arguments"),
+        }
+    }
+
     /// The source text from byte `pos` on.
     pub(crate) fn rest_from(&self, pos: u32) -> &'s str {
         self.src.get(pos as usize..).unwrap_or("")

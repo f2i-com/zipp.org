@@ -221,6 +221,10 @@ const _: () = {
     assert!(JIT_IC_TABLE_RAW_OFFSET % core::mem::align_of::<u64>() == 0);
 };
 
+/// Base pointer of the heap's fixed-size array of slab classes.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(crate) const JIT_VAL_SLAB_OFFSET: usize =
+    core::mem::offset_of!(Vm<'static>, heap) + crate::heap::VAL_SLAB_OFFSET;
 /// The heap's ready objects (`Heap::ready`): each class's `next` and `end`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) const JIT_READY_OFFSET: usize =
@@ -1471,6 +1475,22 @@ impl Default for HostValueBudget {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn host_symbols_keep_slot_order_and_function_precedence() {
+    let mut state = crate::embed::compile_script(
+        "var both; function both() { return Math.PI; } let single = 1; var both;",
+    )
+    .unwrap();
+    state.run_init().unwrap();
+    let symbols = state.symbols();
+    assert!(symbols.windows(2).all(|w| w[0].index < w[1].index));
+    assert_eq!(symbols.iter().filter(|s| s.name == "both").count(), 1);
+    assert!(symbols.iter().any(|s| s.name == "both" && s.scope == SymbolScope::Function));
+    assert!(symbols.iter().any(|s| s.name == "single" && s.scope == SymbolScope::Variable));
+    assert!(!symbols.iter().any(|s| s.name == "Math"));
+}
+
 impl<'p> Vm<'p> {
     /// The program's top-level bindings, in slot order.
     ///
@@ -1480,31 +1500,32 @@ impl<'p> Vm<'p> {
     /// state would try to sync the entire standard library.
     pub(crate) fn host_symbols(&self) -> Vec<Symbol> {
         let p: &Program = self.program;
-        let mut out: Vec<Symbol> = Vec::new();
-        let push = |slot: u32, scope: SymbolScope, out: &mut Vec<Symbol>| {
-            if let Some(name) = p.global_names.get(slot as usize) {
-                if !name.is_empty() {
-                    out.push(Symbol {
-                        name: name.clone(),
-                        index: slot,
-                        scope,
-                    });
-                }
-            }
-        };
-        // Functions and classes first so a name declared both ways reports as
-        // callable, then the ordinary variable bindings.
-        for &s in &p.decl_globals {
-            push(s, SymbolScope::Function, &mut out);
+        let declarations = p.decl_globals.len() + p.hoisted_globals.len() + p.lexical_globals.len();
+        if declarations == 0 {
+            return Vec::new();
         }
-        for &s in p.hoisted_globals.iter().chain(p.lexical_globals.iter()) {
-            if p.decl_globals.contains(&s) {
-                continue;
+        // Slots are dense. Mark declarations once, then emit in slot order
+        // without sorting or searching the function list for each variable.
+        let mut scopes = vec![None; p.global_names.len()];
+        for &slot in p.hoisted_globals.iter().chain(&p.lexical_globals) {
+            if let Some(scope) = scopes.get_mut(slot as usize) {
+                *scope = Some(SymbolScope::Variable);
             }
-            push(s, SymbolScope::Variable, &mut out);
         }
-        crate::cold_sort::sort_by_key(&mut out, |s| s.index);
-        out.dedup_by_key(|s| s.index);
+        // A function/class declaration takes precedence over a variable.
+        for &slot in &p.decl_globals {
+            if let Some(scope) = scopes.get_mut(slot as usize) {
+                *scope = Some(SymbolScope::Function);
+            }
+        }
+        let mut out = Vec::with_capacity(declarations.min(scopes.len()));
+        for (index, scope) in scopes.into_iter().enumerate() {
+            let Some(scope) = scope else { continue };
+            let name = &p.global_names[index];
+            if !name.is_empty() {
+                out.push(Symbol { name: name.clone(), index: index as u32, scope });
+            }
+        }
         out
     }
 

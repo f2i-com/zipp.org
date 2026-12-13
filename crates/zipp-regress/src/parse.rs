@@ -404,21 +404,23 @@ fn make_alt(nodes: ir::NodeList) -> ir::Node {
     // IR walk: see `ALT_SPINE_LEAVES`. A source disjunction is flat, and
     // properties of strings such as `\p{RGI_Emoji}` expand one atom into
     // thousands of alternatives.
-    let mut level = Vec::with_capacity(nodes.len().div_ceil(ALT_SPINE_LEAVES));
-    let mut spine = None;
-    for (index, node) in nodes.into_iter().enumerate().rev() {
-        spine = Some(match spine {
-            None => node,
-            Some(right) => ir::Node::Alt(Box::new(node), Box::new(right)),
-        });
-        if index % ALT_SPINE_LEAVES == 0 {
-            level.extend(spine.take());
+    // With one node per leaf the parser already produced the first level.
+    let mut level = nodes;
+    if ALT_SPINE_LEAVES > 1 {
+        let mut leaves = Vec::with_capacity(level.len().div_ceil(ALT_SPINE_LEAVES));
+        let mut spine = None;
+        for (index, node) in level.into_iter().enumerate().rev() {
+            spine = Some(match spine {
+                None => node,
+                Some(right) => ir::Node::Alt(Box::new(node), Box::new(right)),
+            });
+            if index % ALT_SPINE_LEAVES == 0 {
+                leaves.extend(spine.take());
+            }
         }
+        leaves.reverse();
+        level = leaves;
     }
-    if level.is_empty() {
-        return ir::Node::Empty;
-    }
-    level.reverse();
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut it = level.into_iter();
@@ -430,7 +432,7 @@ fn make_alt(nodes: ir::NodeList) -> ir::Node {
         }
         level = next;
     }
-    level.pop().unwrap()
+    level.pop().unwrap_or(ir::Node::Empty)
 }
 
 /// \return a CodePointSet for a given character escape (positive or negative).
@@ -732,7 +734,11 @@ where
     fn consume_disjunction_inner(&mut self) -> Result<ir::Node, Error> {
         // No limit on the number of alternatives, in either profile: `make_alt`
         // keeps the tree they become shallow.
-        let mut terms = vec![self.consume_term()?];
+        let first = self.consume_term()?;
+        if !self.try_consume('|') {
+            return Ok(first);
+        }
+        let mut terms = vec![first, self.consume_term()?];
         while self.try_consume('|') {
             terms.push(self.consume_term()?)
         }

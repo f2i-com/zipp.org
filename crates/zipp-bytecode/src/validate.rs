@@ -153,7 +153,7 @@ impl UpvalReq {
 ///
 /// Rejects forged raw heap indices (any `TAG_HEAP` without `STRING_CONST_BIT`),
 /// out-of-bounds string constant indices, internal VM sentinels
-/// (`UNINITIALIZED`, `HOLE`, `PROP_HOLE`), and malformed tagged payloads.
+/// (`UNINITIALIZED`, `HOLE`, `PROP_HOLE`), noncanonical NaNs and malformed tagged payloads.
 fn validate_const_value(
     fn_idx: usize,
     slot: usize,
@@ -161,6 +161,13 @@ fn validate_const_value(
     str_count: usize,
 ) -> Result<(), String> {
     if v.is_double() {
+        // The JIT uses otherwise impossible NaN payloads as control results.
+        // External bytecode must obey the same invariant as Value::num.
+        if v.as_f64().is_nan() && v != Value::num(f64::NAN) {
+            return Err(format!(
+                "function {fn_idx}: constant {slot} has a noncanonical NaN payload"
+            ));
+        }
         return Ok(());
     }
     if v.is_int() {
@@ -2342,6 +2349,16 @@ mod tests {
             1,
         );
         assert!(validate_program(&prog).is_err());
+    }
+
+    #[test]
+    fn constant_pool_requires_canonical_nan() {
+        for bits in [u64::MAX - 5, u64::MAX - 4, 0x7FFE_DEAD_BEEF_0000, 0x7FF0_0000_0000_0001] {
+            assert!(validate_const_value(0, 0, Value::from_bits(bits), 0).is_err());
+        }
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 1.25] {
+            assert!(validate_const_value(0, 0, Value::num(n), 0).is_ok());
+        }
     }
 
     #[test]

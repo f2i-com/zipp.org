@@ -1568,11 +1568,14 @@ pub struct Cross3MethodPlan {
 
 /// Flags for [`CrossEntryRec::dyn_flags`], enabling `cross3_dyn_stub` to
 /// dispatch ANY already-compiled Tier-C/Tier-O callee natively without baking
-/// its `fid` at the call site.
+/// its `fid` at the call site. The OK bit also guarantees a non-null native
+/// entry. Invalidation clears the entry and its flags together.
 pub(crate) const CROSS_DYN_OK: u32 = 1 << 0;
 pub(crate) const CROSS_DYN_ARROW: u32 = 1 << 1;
 pub(crate) const CROSS_DYN_STRICT: u32 = 1 << 2;
-pub(crate) const CROSS_DYN_SLOPPY: u32 = 1 << 3;
+/// A fully supplied call still needs a local fill or rest setup. Sloppy
+/// callees are already identified by the absence of ARROW and STRICT.
+pub(crate) const CROSS_DYN_EXTRA_INIT: u32 = 1 << 3;
 /// Callee has `reg_count > 64` or an unanalyzed `uninit_mask` (`u64::MAX`);
 /// `cross3_dyn_stub` zeroes `[copy_n + 1 .. reg_count]` when reusing a window.
 pub(crate) const CROSS_DYN_WIDE_ZERO: u32 = 1 << 4;
@@ -3069,10 +3072,46 @@ const MARKDOWN_INLINE_SOURCE: &str = r#"function renderInline(s) {
   return out;
 }"#;
 
+env_off_switch! {
+    /// Compare against the allocating CRLF normalization.
+    fn crlf_source_compare_enabled() = "ZIPP_NO_CRLF_SOURCE_COMPARE"
+}
+
 #[inline]
 fn exact_function_source(source: &str, expected: &str) -> bool {
-    source == expected
-        || (source.as_bytes().contains(&b'\r') && source.replace("\r\n", "\n") == expected)
+    if source.len() <= expected.len() {
+        return source == expected;
+    }
+    if !crlf_source_compare_enabled() {
+        return source.replace("\r\n", "\n") == expected;
+    }
+    // Compare unchanged spans in place, dropping only the CR in each CRLF.
+    // Bare CR, a final newline and mixed line endings all remain significant.
+    let bytes = source.as_bytes();
+    let mut rest = expected.as_bytes();
+    let mut start = 0;
+    for cr in memchr::memchr_iter(b'\r', bytes) {
+        if bytes.get(cr + 1) == Some(&b'\n') {
+            let Some(next) = rest.strip_prefix(&bytes[start..cr]) else {
+                return false;
+            };
+            rest = next;
+            start = cr + 1;
+        }
+    }
+    rest == &bytes[start..]
+}
+
+#[test]
+fn exact_source_normalizes_only_crlf() {
+    let cases = ["", "x", "\r", "\n", "\r\n", "x\r\n", "x\n", "x\r", "\r\r\n",
+        "\r\n\r\n", "\n\n", "a\r\nb\nc", "a\nb\nc", "a\nb\nc\n", "Ω\r\nπ", "Ω\nπ"];
+    for source in cases {
+        for expected in cases {
+            let equal = source == expected || source.replace("\r\n", "\n") == expected;
+            assert_eq!(exact_function_source(source, expected), equal, "{source:?} vs {expected:?}");
+        }
+    }
 }
 
 /// Runtime validation for the live helper binding used by
@@ -3507,7 +3546,54 @@ pub(crate) type X64Asm = dynasmrt::VecAssembler<dynasmrt::x64::X64Relocation>;
 
 #[inline]
 pub(crate) fn new_x64_asm() -> X64Asm {
-    X64Asm::new(0)
+    new_x64_body_asm(0)
+}
+
+// Keep one assembler per compiler thread. Taking it out leaves nested
+// compilation (e.g. a lazily built stub) free to use its own label space.
+thread_local! {
+    static SPARE_ASM: std::cell::RefCell<Option<X64Asm>> = const { std::cell::RefCell::new(None) };
+}
+
+fn new_x64_body_asm(units: usize) -> X64Asm {
+    let mut ops = SPARE_ASM
+        .try_with(|slot| slot.take())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| X64Asm::new(0));
+    // Reserve for the prologue, exits and a typical instruction sequence.
+    // Large or sparse bodies can grow on demand.
+    ops.reserve_ops(1024 + 192 * units.min(256));
+    ops
+}
+
+// The assembler selects an imm32 even for a BYTE operand of CMP rax.
+// Use the sign-extended imm8 encoding (REX.W 83 /7) for these two tests.
+const CMP_DEOPT: [u8; 4] = [0x48, 0x83, 0xf8, SELF_CALL_DEOPT as u8];
+const CMP_THREW: [u8; 4] = [0x48, 0x83, 0xf8, CALL_THREW as u8];
+
+/// Compare the entire returned Value. A throw has already performed the
+/// call's side effects, whereas a decline can replay the call.
+fn emit_call_exits(
+    ops: &mut X64Asm,
+    decline: dynasmrt::DynamicLabel,
+    threw: dynasmrt::DynamicLabel,
+) {
+    if decline == threw {
+        // Normalize the two adjacent sentinels to 0 and 1.
+        dynasm!(ops
+            ; lea r10, [BYTE rax - (SELF_CALL_DEOPT as i8)]
+            ; cmp r10, BYTE 1
+            ; jbe => decline
+        );
+    } else {
+        dynasm!(ops
+            ; .bytes CMP_DEOPT
+            ; je => decline
+            ; .bytes CMP_THREW
+            ; je => threw
+        );
+    }
 }
 
 env_off_switch!(
@@ -3627,7 +3713,10 @@ mod win_wx {
         static CODE_POOL: RefCell<WxSlabPool> = const { RefCell::new(WxSlabPool { current: None }) };
     }
 
-    pub(super) fn alloc_from_slab(bytes: &[u8]) -> Option<(Rc<WxSlab>, *const u8, usize)> {
+    pub(super) fn alloc_from_slab(
+        bytes: &mut [u8],
+        link: &dyn Fn(&mut [u8], usize) -> usize,
+    ) -> Option<(Rc<WxSlab>, *const u8, usize)> {
         if bytes.is_empty() || bytes.len() > SLAB_SIZE || !super::code_slab_enabled() {
             return None;
         }
@@ -3645,6 +3734,8 @@ mod win_wx {
                 let start = (*used + 15) & !15;
                 if let Some(end) = start.checked_add(bytes.len()) {
                     if end <= slab.cap {
+                        let len = link(bytes, slab.rx.wrapping_add(start) as usize);
+                        let bytes = &bytes[..len];
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 bytes.as_ptr(),
@@ -3653,19 +3744,20 @@ mod win_wx {
                             );
                             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                             let rx_ptr = slab.rx.add(start);
-                            *used = end;
-                            return Some((Rc::clone(slab), rx_ptr, bytes.len()));
+                            *used = start + len;
+                            return Some((Rc::clone(slab), rx_ptr, len));
                         }
                     }
                 }
             }
             let slab = Rc::new(WxSlab::new(SLAB_SIZE)?);
+            let len = link(bytes, slab.rx as usize);
+            let bytes = &bytes[..len];
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), slab.rw, bytes.len());
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             }
             let rx_ptr = slab.rx;
-            let len = bytes.len();
             pool.current = Some((Rc::clone(&slab), len));
             Some((slab, rx_ptr, len))
         })
@@ -3684,12 +3776,12 @@ pub(crate) enum CodeBuf {
 }
 
 impl CodeBuf {
-    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    fn from_bytes(bytes: &mut [u8], _link: &dyn Fn(&mut [u8], usize) -> usize) -> Option<Self> {
         if bytes.is_empty() {
             return None;
         }
         #[cfg(windows)]
-        if let Some((slab, ptr, len)) = win_wx::alloc_from_slab(bytes) {
+        if let Some((slab, ptr, len)) = win_wx::alloc_from_slab(bytes, _link) {
             return Some(CodeBuf::Slab {
                 _slab: slab,
                 ptr,
@@ -3741,8 +3833,23 @@ impl core::ops::Deref for CodeBuf {
 }
 
 pub(crate) fn finalize_code(ops: X64Asm) -> Option<CodeBuf> {
-    let bytes = ops.finalize().ok()?;
-    CodeBuf::from_bytes(&bytes)
+    finalize_linked_code(ops, &|bytes, _| bytes.len())
+}
+
+/// Run final address-dependent fixups on the private assembly buffer only
+/// once space is reserved in a slab. The original code must also work in
+/// an independent mapping, where the final RX address is not yet known.
+fn finalize_linked_code(
+    mut ops: X64Asm,
+    link: &dyn Fn(&mut [u8], usize) -> usize,
+) -> Option<CodeBuf> {
+    // take() resolves relocations, clears the labels and transfers the
+    // bytes. Discard failed and unusually large assemblers outright.
+    let mut bytes = ops.take().ok()?;
+    if bytes.len() <= 64 * 1024 {
+        let _ = SPARE_ASM.try_with(|slot| slot.replace(Some(ops)));
+    }
+    CodeBuf::from_bytes(&mut bytes, link)
 }
 
 /// One compiled native function plus the buffer backing it.
@@ -4102,6 +4209,48 @@ const _: () = assert!(
 #[cfg(test)]
 mod identity_ic_marker_tests {
     use super::*;
+
+    #[test]
+    fn compact_call_exits_compare_full_nan_payloads() {
+        for bits in [SELF_CALL_DEOPT, CALL_THREW] {
+            assert_eq!(Value::num(f64::from_bits(bits)).bits(), QNAN_BITS);
+        }
+        let mut ops = new_x64_asm();
+        let decline = ops.new_dynamic_label();
+        let threw = ops.new_dynamic_label();
+        emit_call_exits(&mut ops, decline, threw);
+        dynasm!(ops ; =>decline ; =>threw ; ret);
+        let bytes = ops.take().unwrap();
+        // REX.W + cmp rax, sign-extended imm8, followed by each near je.
+        assert_eq!(&bytes[..6], &[0x48, 0x83, 0xf8, 0xfa, 0x0f, 0x84]);
+        assert_eq!(&bytes[10..16], &[0x48, 0x83, 0xf8, 0xfb, 0x0f, 0x84]);
+    }
+
+    #[test]
+    fn property_feedback_from_overlapping_bodies_is_newest_first() {
+        let mut jit = Jit::new();
+        let code: Vec<_> = (0..100)
+            .map(|i| if i % 3 == 0 {
+                Instr::LoadUndefined { dst: 0 }
+            } else {
+                Instr::GetProp { dst: 0, obj: 1, name: 0 }
+            })
+            .collect();
+        for (func, start, end) in [(17, 0, 100), (18, 0, 100), (17, 30, 60), (17, 36, 90)] {
+            let body = &code[start..end];
+            let n = body.iter().filter(|op| matches!(op, Instr::GetProp { .. })).count();
+            let base = jit.reserve_ic_sites(n);
+            jit.register_ic_sites(base, func, start as u32, body, start as u32);
+        }
+        for ip in 0..=100 {
+            let expected: Vec<_> = jit.ic_site_meta.iter().enumerate().rev()
+                .filter(|(_, m)| m.func_id == 17 && m.op_ip == ip)
+                .map(|(site, _)| site as u32)
+                .collect();
+            assert_eq!(jit.ic_sites_for(17, ip).collect::<Vec<_>>(), expected);
+        }
+        assert_eq!(jit.ic_sites_for(19, 40).next(), None);
+    }
 
     #[test]
     fn empty_identity_marker_cannot_survive_numeric_boxing() {
@@ -4700,7 +4849,7 @@ pub struct Jit {
     /// VM-wide shared JIT helper stubs (compiled once per `Jit` instance and
     /// kept alive after `compiled`/`retired_fns` drop).
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-    shared_stubs: Option<(bool, proto_mem::SharedStubs)>,
+    shared_stubs: [Option<proto_mem::SharedStubs>; 2],
     /// One-entry cache of the most recent self-call target `(func_id, native
     /// entry)`. A self-recursive function (e.g. `fib`) always recurses into the
     /// SAME `func_id`, so this hits on every call and skips the `compiled`
@@ -4834,7 +4983,7 @@ impl Jit {
     pub(crate) fn cross_dyn_ok(&self, fid: u32) -> bool {
         self.cross_table
             .get(fid as usize)
-            .is_some_and(|r| r.entry != 0 && (r.dyn_flags & CROSS_DYN_OK) != 0)
+            .is_some_and(|r| (r.dyn_flags & CROSS_DYN_OK) != 0)
     }
     pub fn new() -> Jit {
         let mut jit = Jit::default();
@@ -5193,6 +5342,11 @@ impl Jit {
             PY_OSR_THRESHOLD
         } else if self.large_loop_threshold != 0 {
             self.large_loop_threshold
+        } else if self.opt_counters.len() >= opt::MANY_CANDIDATES {
+            // A module graph grows after the main program's thresholds
+            // were set. Give short loops time to finish before spending a
+            // separate region compile, as for dynamically loaded code.
+            RUNTIME_OSR_THRESHOLD
         } else {
             OSR_THRESHOLD
         }
@@ -5664,7 +5818,7 @@ impl Jit {
         };
         let rest_apply = proto.rest_reg.is_some()
             && crate::codegen::proto_mem::proto_rest_apply_only(proto);
-        let dyn_ok = !needs_frame
+        let dyn_ok = self.cross_table[i].entry != 0
             && func_id < 0x0100_0000
             && !proto.is_generator
             && !proto.is_async
@@ -5689,6 +5843,11 @@ impl Jit {
                 CROSS_DYN_OK
                     | if wide_zero { CROSS_DYN_WIDE_ZERO } else { 0 }
                     | if rest_apply { CROSS_DYN_REST_APPLY } else { 0 }
+                    | if wide_zero || dyn_uninit_mask != 0 || rest_apply {
+                        CROSS_DYN_EXTRA_INIT
+                    } else {
+                        0
+                    }
                     | if cross3_act_free_enabled() && activation_free(proto) {
                         CROSS_DYN_ACT_FREE
                     } else {
@@ -5699,7 +5858,7 @@ impl Jit {
                     } else if proto.is_strict {
                         CROSS_DYN_STRICT
                     } else {
-                        CROSS_DYN_SLOPPY
+                        0
                     }
             } else {
                 0
@@ -5964,8 +6123,10 @@ impl Jit {
     #[inline]
     pub(crate) fn d3_call_bridge(&self) -> Option<usize> {
         self.shared_stubs
-            .as_ref()
-            .map(|(_, s)| s.addrs.d3_call_bridge)
+            .iter()
+            .flatten()
+            .next()
+            .map(|s| s.addrs.d3_call_bridge)
     }
 
     fn clear_cross_entry(&mut self, func_id: u32) {
@@ -6238,16 +6399,8 @@ impl Jit {
             }
             let opt_heap = heap_helpers.to_heap_helpers(func_id, ic_base.unwrap_or(0));
             let gen_lane = heap_helpers.inline_store_lane_ok;
-            if !self
-                .shared_stubs
-                .as_ref()
-                .is_some_and(|&(gl, _)| gl == gen_lane)
-            {
-                if let Some(s) = proto_mem::SharedStubs::compile(&opt_heap, gen_lane) {
-                    self.shared_stubs = Some((gen_lane, s));
-                }
-            }
-            if let Some(&(_, ref shared)) = self.shared_stubs.as_ref() {
+            let slot = &mut self.shared_stubs[gen_lane as usize];
+            if let Some(shared_stubs) = proto_mem::SharedStubs::ensure(slot, &opt_heap) {
                 let env = opt::Env {
                     const_strs,
                     math: heap_helpers.math_imul_guard,
@@ -6261,7 +6414,7 @@ impl Jit {
                     callable_make,
                     enum_switches,
                     slow_global_loads,
-                    shared_stubs: shared.addrs,
+                    shared_stubs,
                     route_epoch,
                     opt_non_d3: &self.opt_non_d3,
                 };
@@ -6433,9 +6586,10 @@ impl Jit {
                 && !self.opt_ready.contains(&func_id)
                 && opt::admits(proto, const_strs, heap_helpers.math_imul_guard.as_ref())
             {
+                let candidates = self.opt_counters.len();
                 let c = self.opt_counters.entry(func_id).or_insert_with(|| {
                     Box::new(
-                        opt::tier_up_entries_for(proto.code.len())
+                        opt::tier_up_entries_for(proto.code.len(), candidates)
                             .saturating_mul(opt::TIER_UP_SCALE),
                     )
                 });
@@ -6446,6 +6600,7 @@ impl Jit {
             let direct_yield = self.direct_yield_targets(func_id, yield_heads);
             #[cfg(feature = "python")]
             let py_attr_plan = take_py_attr_plan(self as *const Self as usize, func_id);
+            let stubs = &mut self.shared_stubs[helpers.inline_store_lane_ok as usize];
             let compiled_proto = {
                 #[cfg(feature = "python")]
                 {
@@ -6455,6 +6610,7 @@ impl Jit {
                             func_id,
                             globals_base_helper,
                             helpers,
+                            stubs,
                             const_strs,
                             leaf_plan,
                             method_plan,
@@ -6487,6 +6643,7 @@ impl Jit {
                         func_id,
                         globals_base_helper,
                         helpers,
+                        stubs,
                         const_strs,
                         leaf_plan,
                         method_plan,
@@ -7374,6 +7531,7 @@ impl Jit {
                     end,
                     globals_base_helper,
                     helpers,
+                    &mut self.shared_stubs[helpers.inline_store_lane_ok as usize],
                     const_strs,
                     &empty_ta,
                     &empty_leaf,
@@ -7623,6 +7781,7 @@ impl Jit {
             end,
             globals_base_helper,
             helpers,
+            &mut self.shared_stubs[helpers.inline_store_lane_ok as usize],
             const_strs,
             ta_plan,
             leaf_plan,
@@ -8325,6 +8484,8 @@ impl Jit {
         }
     }
 
+    const PAIR_OFFS: [(usize, usize); 4] = [(0, 20), (8, 16), (24, 32), (40, 48)];
+
     /// B188: pack a SHAPE PAIR into a direct-form site's ways — four
     /// `(pattern, slot)` pairs per 64-byte way at the fixed offsets the
     /// emitted 4-pair probe reads: (pat@0, slot@20), (pat@8, slot@16),
@@ -8336,7 +8497,6 @@ impl Jit {
     /// overwrite round-robin. Direct sites hold ONLY shape pairs, so the
     /// packing never coexists with identity fields.
     pub fn fill_shape_pair(&mut self, site: u32, shape: u32, slot: u32) {
-        const PAIR_OFFS: [(usize, usize); 4] = [(0, 20), (8, 16), (24, 32), (40, 48)];
         if (slot > 0x00FF_FFFF && slot != SHAPE_PAIR_ABSENT_SLOT) || shape == crate::shape::DICT {
             return;
         }
@@ -8355,11 +8515,11 @@ impl Jit {
             )
         };
         let read_pat = |bytes: &[u8], w: usize, k: usize| {
-            let off = w * JIT_IC_STRIDE + PAIR_OFFS[k].0;
+            let off = w * JIT_IC_STRIDE + Self::PAIR_OFFS[k].0;
             u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8 bytes"))
         };
         let write_pair = |bytes: &mut [u8], w: usize, k: usize, pat: u64, slot: u32| {
-            let (po, so) = PAIR_OFFS[k];
+            let (po, so) = Self::PAIR_OFFS[k];
             let off = w * JIT_IC_STRIDE;
             bytes[off + po..off + po + 8].copy_from_slice(&pat.to_le_bytes());
             bytes[off + so..off + so + 4].copy_from_slice(&slot.to_le_bytes());
@@ -8402,27 +8562,28 @@ impl Jit {
         *r = r.wrapping_add(1);
     }
 
+    /// Each compilation registers one site per property operation in
+    /// increasing bytecode order. Look up just that operation, visiting
+    /// newer bodies first so a recompile wins over stale feedback.
+    fn ic_sites_for(&self, func_id: u32, op_ip: u32) -> impl Iterator<Item = u32> + '_ {
+        self.fn_ic_ranges.get(&func_id).into_iter().flatten().rev().filter_map(move |&(base, len)| {
+            let start = base as usize;
+            let sites = self.ic_site_meta.get(start..start + len as usize)?;
+            let i = sites.binary_search_by_key(&op_ip, |m| m.op_ip).ok()?;
+            Some(base + i as u32)
+        })
+    }
+
+    pub(crate) fn any_ic_site_for(&self, func_id: u32, op_ip: u32, pred: impl FnMut(u32) -> bool) -> bool {
+        self.ic_sites_for(func_id, op_ip).any(pred)
+    }
+
     /// Harvest distinct `(shape, slot)` pairs already populated in direct-form
     /// 32-way native IC sites for `(func_id, op_ip)` (e.g. shapes Tier C or an
     /// OSR region learned before Tier O compiles), appending up to `max_ways`
     /// total entries into `out`. Includes `SHAPE_PAIR_ABSENT_SLOT` entries only
     /// when `allow_absent` is true (caller proved `%Object.prototype%` lacks
     /// the key and is still at `obj_proto_setup_ver`).
-    /// Returns true if any registered IC site for `(func_id, op_ip)` satisfies `pred`.
-    pub(crate) fn any_ic_site_for(&self, func_id: u32, op_ip: u32, mut pred: impl FnMut(u32) -> bool) -> bool {
-        let Some(ranges) = self.fn_ic_ranges.get(&func_id) else {
-            return false;
-        };
-        for &(base, len) in ranges.iter().rev() {
-            for site in base..base.saturating_add(len) {
-                if self.ic_site_meta.get(site as usize).is_some_and(|m| m.op_ip == op_ip) && pred(site) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     pub fn harvest_ic_shape_pairs(
         &self,
         func_id: u32,
@@ -8431,62 +8592,53 @@ impl Jit {
         out: &mut Vec<(u32, u32)>,
         max_ways: usize,
     ) {
-        const PAIR_OFFS: [(usize, usize); 4] = [(0, 20), (8, 16), (24, 32), (40, 48)];
         if out.len() >= max_ways {
             return;
         }
-        let Some(ranges) = self.fn_ic_ranges.get(&func_id) else {
-            return;
-        };
-        for &(base, len) in ranges.iter().rev() {
-            for site in base..base.saturating_add(len) {
-                let Some(&m) = self.ic_site_meta.get(site as usize) else {
-                    continue;
-                };
-                if m.op_ip != op_ip || !m.direct_miss_emitted {
-                    continue;
-                }
-                let wbase = (site as usize).wrapping_mul(JIT_IC_WAYS);
-                let Some(ways) = self.ic_table.get(wbase..wbase + JIT_IC_WAYS) else {
-                    continue;
-                };
-                // SAFETY: `IcEntry` is `repr(C)` with compile-checked `JIT_IC_STRIDE`
-                // bytes; `direct_miss_emitted` guarantees this site holds only
-                // packed `(pat, slot)` pairs written by `fill_shape_pair`.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        ways.as_ptr() as *const u8,
-                        JIT_IC_WAYS * JIT_IC_STRIDE,
-                    )
-                };
-                for w in 0..JIT_IC_WAYS {
-                    for &(po, so) in &PAIR_OFFS {
-                        let off = w * JIT_IC_STRIDE;
-                        let pat = u64::from_le_bytes(
-                            bytes[off + po..off + po + 8].try_into().expect("8 bytes"),
-                        );
-                        if (pat >> 32) != 1 {
+        for site in self.ic_sites_for(func_id, op_ip) {
+            if !self.ic_site_meta[site as usize].direct_miss_emitted {
+                continue;
+            }
+            let wbase = (site as usize).wrapping_mul(JIT_IC_WAYS);
+            let Some(ways) = self.ic_table.get(wbase..wbase + JIT_IC_WAYS) else {
+                continue;
+            };
+            // SAFETY: `IcEntry` is `repr(C)` with compile-checked `JIT_IC_STRIDE`
+            // bytes; `direct_miss_emitted` guarantees this site holds only
+            // packed `(pat, slot)` pairs written by `fill_shape_pair`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    ways.as_ptr() as *const u8,
+                    JIT_IC_WAYS * JIT_IC_STRIDE,
+                )
+            };
+            for w in 0..JIT_IC_WAYS {
+                for &(po, so) in &Self::PAIR_OFFS {
+                    let off = w * JIT_IC_STRIDE;
+                    let pat = u64::from_le_bytes(
+                        bytes[off + po..off + po + 8].try_into().expect("8 bytes"),
+                    );
+                    if (pat >> 32) != 1 {
+                        continue;
+                    }
+                    let shape = pat as u32;
+                    if shape == crate::shape::DICT {
+                        continue;
+                    }
+                    let slot = u32::from_le_bytes(
+                        bytes[off + so..off + so + 4].try_into().expect("4 bytes"),
+                    );
+                    if slot == SHAPE_PAIR_ABSENT_SLOT {
+                        if !allow_absent {
                             continue;
                         }
-                        let shape = pat as u32;
-                        if shape == crate::shape::DICT {
-                            continue;
-                        }
-                        let slot = u32::from_le_bytes(
-                            bytes[off + so..off + so + 4].try_into().expect("4 bytes"),
-                        );
-                        if slot == SHAPE_PAIR_ABSENT_SLOT {
-                            if !allow_absent {
-                                continue;
-                            }
-                        } else if slot > 0x00FF_FFFF {
-                            continue;
-                        }
-                        if !out.iter().any(|&(sh, _)| sh == shape) {
-                            out.push((shape, slot));
-                            if out.len() >= max_ways {
-                                return;
-                            }
+                    } else if slot > 0x00FF_FFFF {
+                        continue;
+                    }
+                    if !out.iter().any(|&(sh, _)| sh == shape) {
+                        out.push((shape, slot));
+                        if out.len() >= max_ways {
+                            return;
                         }
                     }
                 }

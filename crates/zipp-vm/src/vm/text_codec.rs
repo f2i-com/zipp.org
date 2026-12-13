@@ -231,11 +231,7 @@ impl<'p> Vm<'p> {
                 } else {
                     self.to_js_string(a0)?.into_bytes()
                 };
-                let buf = self.alloc_array_buffer(bytes.len())?;
-                if let HeapObj::ArrayBuffer { data, .. } = self.heap.get_mut(buf) {
-                    data.copy_from_slice(&bytes);
-                }
-                self.alloc_typed_array(buf, 1, 0, bytes.len())
+                self.alloc_u8_array_copy(&bytes)?
             }
             native::TE_ENCODE_INTO => {
                 self.text_codec_of(this, false, "TextEncoder.prototype.encodeInto")?;
@@ -260,10 +256,7 @@ impl<'p> Vm<'p> {
                     read += c.len_utf16();
                 }
                 self.u8_write(didx, &src.as_bytes()[..written]);
-                let mut map = ObjMap::new();
-                map.set("read", Value::num(read as f64));
-                map.set("written", Value::num(written as f64));
-                self.alloc_object_current_realm(map)
+                self.alloc_codec_counts(read, written)
             }
             native::TD_ENCODING_GET | native::TD_FATAL_GET | native::TD_IGNORE_BOM_GET => {
                 let what = match id {

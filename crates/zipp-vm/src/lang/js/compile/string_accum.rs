@@ -564,6 +564,10 @@ pub(crate) fn write_dst_unobservable(
         if rp == write_ip || Some(rp) == ignored_read || !accum_may_read(instr, t) {
             continue;
         }
+        // A branch to the read itself can bypass the preceding write.
+        if targets[rp] {
+            return false;
+        }
         let mut ip = rp;
         while ip > 0 {
             ip -= 1;
@@ -597,6 +601,47 @@ pub(crate) fn write_dst_unobservable(
     true
 }
 
+/// Run once on freshly emitted bytecode. Both proofs require an initializer
+/// from the string constant pool and a backward Jump. Only these two passes
+/// can emit the StrAppendInPlace instructions consumed by the last pass.
+pub(crate) fn rewrite_accumulators(f: &mut FuncProto, is_top_level: bool) {
+    if !f.constants.iter().copied().any(is_string_const) {
+        return;
+    }
+    let mut back_edges = Vec::new();
+    let mut has_add = false;
+    let mut has_self_add = false;
+    let mut has_global_store = false;
+    for (j, instr) in f.code.iter().enumerate() {
+        match *instr {
+            Instr::Jump { target } if (target as usize) < j => {
+                back_edges.push((target as usize, j));
+            }
+            Instr::Add { dst, a, .. } => {
+                has_add = true;
+                has_self_add |= dst == a && dst > f.param_count;
+            }
+            Instr::AddRightPair { in_place: false, .. } => has_add = true,
+            Instr::StoreGlobal { .. }
+            | Instr::StoreGlobalStrict { .. }
+            | Instr::StoreGlobalResolved { .. } => has_global_store = true,
+            _ => {}
+        }
+    }
+    if back_edges.is_empty() || !has_add || !(has_self_add || has_global_store) {
+        return;
+    }
+    if has_global_store {
+        rewrite_global_accumulators(f, is_top_level, &back_edges);
+    }
+    // Global rewrites may consume a self-add, but never create one or
+    // change a jump. The local proof reads the post-rewrite instructions.
+    if has_self_add {
+        rewrite_local_accumulators(f, &back_edges);
+    }
+    rewrite_append_indexes(f);
+}
+
 /// Rewrite `out = out + b` inside a loop to `StrAppendInPlace` for a
 /// FUNCTION-LOCAL accumulator register. The global proof
 /// (`loop_inplace_safe`) restricts the body to call-free simple ops because a
@@ -624,30 +669,12 @@ pub(crate) fn write_dst_unobservable(
 /// direct-eval/`with` scope) never matches structurally: those locals compile
 /// to cell operations, not a plain-register `Add{dst:r, a:r}` fed by a
 /// `LoadConst` init.
-pub(crate) fn rewrite_local_accumulators(f: &mut FuncProto) {
+fn rewrite_local_accumulators(f: &mut FuncProto, back_edges: &[(usize, usize)]) {
     if f.is_generator || f.is_async || f.arguments_reg.is_some() || f.rest_reg.is_some() {
         return;
     }
     let n = f.code.len();
     let param_top: Reg = f.param_count;
-    // Single O(n) pre-scan: collect back-edges, all jumps, and check whether
-    // any self-append `Add { dst: r, a: r }` (r > param_top) exists at all.
-    let mut back_edges: Vec<(usize, usize)> = Vec::new();
-    let mut has_self_add = false;
-    for (j, instr) in f.code.iter().enumerate() {
-        match *instr {
-            Instr::Jump { target } if (target as usize) < j => {
-                back_edges.push((target as usize, j));
-            }
-            Instr::Add { dst, a, .. } if dst == a && dst > param_top => {
-                has_self_add = true;
-            }
-            _ => {}
-        }
-    }
-    if back_edges.is_empty() || !has_self_add {
-        return;
-    }
     // Precompute jump-target bitmap and branch list ONCE per function instead
     // of O(L * C * n) inside the nested back-edge × accumulator loops.
     let mut targets = vec![false; n];
@@ -681,7 +708,7 @@ pub(crate) fn rewrite_local_accumulators(f: &mut FuncProto) {
         }
     }
     let mut rewrites: Vec<usize> = Vec::new();
-    for (start, end) in back_edges {
+    for &(start, end) in back_edges {
         // Not enclosed by another back-edge, and no OUTSIDE jump into the
         // interior (falling in at `start`, or a pre-loop jump TO `start`, is
         // the canonical entry and fine).
@@ -748,6 +775,28 @@ pub(crate) fn rewrite_local_accumulators(f: &mut FuncProto) {
     }
     for k in rewrites {
         if let Instr::Add { dst, a, b } = f.code[k] {
+            // Only after proving that the local buffer is private can we
+            // append both pieces of `out += "prefix" + value` directly.
+            // Keep instruction positions stable, as in rewrite_append_indexes.
+            if k >= 2 && !targets[k] && !targets[k - 1] && super::assign::concat_pair_fuse_enabled() {
+                if let (Instr::LoadConst { dst: prefix, idx }, Instr::Add { dst: tmp, a: left, b: right }) =
+                    (&f.code[k - 2], &f.code[k - 1])
+                {
+                    // The scratch proof skips its own write instruction. A
+                    // read there must not depend on a previous iteration.
+                    if *tmp == b && b != a && *left == *prefix && *left != a
+                        && *right != a && *right != b
+                        && f.constants.get(*idx as usize).copied().is_some_and(is_string_const)
+                        && write_dst_unobservable(&f.code, &targets, b, k - 1, Some(k))
+                    {
+                        f.code[k - 1] = Instr::AddRightPair {
+                            dst, a, b: *left, c: *right, in_place: true,
+                        };
+                        f.code[k] = Instr::Move { dst, src: dst };
+                        continue;
+                    }
+                }
+            }
             f.code[k] = Instr::StrAppendInPlace { dst, a, b };
         }
     }
@@ -759,34 +808,10 @@ pub(crate) fn rewrite_local_accumulators(f: &mut FuncProto) {
 /// buffer, no per-element allocation) when `loop_inplace_safe` PROVES the
 /// accumulator is never aliased. Numeric accumulators (`sum += x`) keep `Add` and
 /// stay on the faster integer region. `is_top_level` is true for the script body.
-pub(crate) fn rewrite_string_accumulators(f: &mut FuncProto, is_top_level: bool) {
-    // Fast O(n) pre-scan: skip immediately when the function has no back-edges,
-    // no candidate Add/AddRightPair, or no global stores.
-    let mut back_edges: Vec<(usize, usize)> = Vec::new();
-    let mut has_add = false;
-    let mut has_global_store = false;
-    for (j, instr) in f.code.iter().enumerate() {
-        match *instr {
-            Instr::Jump { target } if (target as usize) < j => {
-                back_edges.push((target as usize, j));
-            }
-            Instr::Add { .. } | Instr::AddRightPair { in_place: false, .. } => {
-                has_add = true;
-            }
-            Instr::StoreGlobal { .. }
-            | Instr::StoreGlobalStrict { .. }
-            | Instr::StoreGlobalResolved { .. } => {
-                has_global_store = true;
-            }
-            _ => {}
-        }
-    }
-    if back_edges.is_empty() || !has_add || !has_global_store {
-        return;
-    }
+fn rewrite_global_accumulators(f: &mut FuncProto, is_top_level: bool, back_edges: &[(usize, usize)]) {
     // (ip, in_place)
     let mut rewrites: Vec<(usize, bool)> = Vec::new();
-    for (start, j) in back_edges {
+    for &(start, j) in back_edges {
         for k in start..=j {
             let (dst, a) = match f.code[k] {
                 Instr::Add { dst, a, .. }
@@ -879,7 +904,7 @@ pub(crate) fn rewrite_string_accumulators(f: &mut FuncProto, is_top_level: bool)
 /// remains valid. The scratch write may be omitted on the native ASCII hit only
 /// after a whole-function dominating-write proof establishes that no other read
 /// can observe it; the interpreter retains it as the slow path's GC root.
-pub(crate) fn rewrite_append_indexes(f: &mut FuncProto) {
+fn rewrite_append_indexes(f: &mut FuncProto) {
     if !append_index_fuse_enabled() || f.code.len() < 2 {
         return;
     }

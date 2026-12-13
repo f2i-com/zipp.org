@@ -223,6 +223,35 @@ console.log(saved, acc.length, acc.slice(-7));
     );
 }
 
+#[test]
+fn local_pair_keeps_branch_join_values_and_observable_coercions() {
+    assert_matches_node(r#"
+        function escaped(out) {
+            let s = "";
+            for (let i = 0; i < 3; i++) {
+                let x = (s += "/" + i);
+                if (i < 0) x = "other";
+                let copy = x;
+                out[i] = copy;
+            }
+            return out.join("|");
+        }
+        function join(xs) {
+            let s = "";
+            for (let i = 0; i < xs.length; i++) {
+                let x = xs[i];
+                s += "/" + x;
+            }
+            return JSON.stringify(s);
+        }
+        let calls = 0;
+        const obj = { valueOf() { calls++; return "ok" } };
+        console.log(escaped([]), join([-2147483648, 0, 2147483647, -0, "a", obj]), calls);
+        console.log(join(["\ud800", "漢", "\udc00", 1n, null, undefined]));
+        try { join([obj, Symbol()]); } catch (e) { console.log(e.name, calls); }
+    "#);
+}
+
 const BYTECODE_SRC: &str = r#"var path = ""; path += "/" + 7; console.log(path);"#;
 
 #[test]
@@ -230,6 +259,20 @@ fn pair_bytecode_child() {
     if std::env::var_os("ZIPP_PAIR_BC_CHILD").is_none() {
         return;
     }
+    let local = zipp_vm::compile_to_text(
+        r#"function f(n) { var s = ""; for (var i = 0; i < n; i++) s += "/" + i; return s; } console.log(f(20));"#,
+        false,
+    ).expect("compile local accumulator");
+    if std::env::var_os("ZIPP_NO_CONCAT_PAIR_FUSE").is_some() {
+        assert!(local.contains("StrAppendInPlace") && !local.contains("AddRightPair"), "{local}");
+    } else {
+        assert!(local.contains("AddRightPair") && local.contains("in_place: true"), "{local}");
+    }
+    let escaped = zipp_vm::compile_to_text(
+        r#"function f(n) { let s = "", copy; for (let i=0; i<n; i++) {copy=s; s += "/" + i} return [s,copy]; }"#,
+        false,
+    ).expect("compile aliased local");
+    assert!(!escaped.contains("AddRightPair") && !escaped.contains("StrAppendInPlace"), "{escaped}");
     let bc = zipp_vm::compile_to_text(BYTECODE_SRC, false).expect("compile bytecode");
     if std::env::var_os("ZIPP_NO_CONCAT_PAIR_FUSE").is_some() {
         assert!(
@@ -255,25 +298,10 @@ fn pair_bytecode_child() {
     }
 }
 
-/// Compiler switches latch process-wide, so inspect ON and OFF in isolated
-/// children.  Also pin the non-overlap rule: a mutable function-local loop
-/// keeps the pre-existing proven-linear StrAppendInPlace lowering.
+/// Check both compiler settings in fresh children. Pair fusion must
+/// preserve a private local accumulator's in-place append licence.
 #[test]
 fn pair_bytecode_switch_and_local_append_license() {
-    let local = zipp_vm::compile_to_text(
-        r#"function f(n) { var s = ""; for (var i = 0; i < n; i++) s += "/" + i; return s; } console.log(f(20));"#,
-        false,
-    )
-    .expect("compile local accumulator");
-    assert!(
-        !local.contains("AddRightPair"),
-        "mutable local was pair-fused:\n{local}"
-    );
-    assert!(
-        local.contains("StrAppendInPlace"),
-        "pair lowering displaced the local append licence:\n{local}"
-    );
-
     let exe = std::env::current_exe().expect("test exe path");
     for off in [false, true] {
         let mut cmd = Command::new(&exe);

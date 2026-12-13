@@ -2763,8 +2763,20 @@ impl<'p> Vm<'p> {
     /// iteration it already proved unobservable. That GetIterator is the
     /// pattern's one (a default initializer that patched the iterator
     /// prototype since must not be seen), so no `@@iterator` is read here.
-    pub(crate) fn destructure_rest(&mut self, v: Value) -> Result<Vec<Value>, Thrown> {
-        self.positional_iteration_elements(v)
+    pub(crate) fn destructure_rest(&mut self, v: Value, start: usize) -> Result<Value, Thrown> {
+        let mut elems = self.positional_iteration_elements(v)?;
+        let start = start.min(elems.len());
+        // The snapshot is private. Keep its allocation for short lists
+        // and large tails, but don't pin a large buffer for a small tail.
+        let rest = if start == elems.len() {
+            Vec::new()
+        } else if elems.capacity() <= 16 || start <= elems.len() / 2 {
+            elems.drain(..start);
+            elems
+        } else {
+            elems.split_off(start)
+        };
+        Ok(Value::heap(self.heap.alloc(HeapObj::Array(rest))))
     }
 
     /// The elements of a built-in iterable whose pristine protocol the caller
