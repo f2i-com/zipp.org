@@ -2497,14 +2497,29 @@ impl<'p> Vm<'p> {
                 json_expect(b, i, "null")?;
                 Ok(Value::NULL)
             }
-            // A delimiter proves the entire unsigned digit token. Fractions,
-            // exponents, negative zero and leading zeroes keep the full parser.
+            // A delimiter proves the entire unsigned token. Full Wasm can
+            // accumulate up to nine digits in one pass without overflowing
+            // i32. A leading zero must stand alone. Longer numbers, fractions,
+            // exponents and negative zero reach the full parser at the same offset.
             #[cfg(any(target_arch = "wasm32", test))]
-            Some(c @ b'0'..=b'9') if matches!(b.get(*i + 1), Some(b',' | b']' | b'}'))
-                && crate::vm::helpers_json::json_int_fast_enabled() =>
-            {
-                *i += 1;
-                Ok(Value::int(i32::from(c - b'0')))
+            Some(c @ b'0'..=b'9') if crate::vm::helpers_json::json_int_fast_enabled() => {
+                let mut end = *i + 1;
+                let mut n = i32::from(c - b'0');
+                if cfg!(not(feature = "wasm-lite")) && n != 0 {
+                    while let Some(d @ b'0'..=b'9') = b.get(end).copied() {
+                        if n >= 100_000_000 {
+                            break;
+                        }
+                        n = n * 10 + i32::from(d - b'0');
+                        end += 1;
+                    }
+                }
+                if matches!(b.get(end), Some(b',' | b']' | b'}')) {
+                    *i = end;
+                    Ok(Value::int(n))
+                } else {
+                    json_parse_number(b, i)
+                }
             }
             Some(c) if c == b'-' || c.is_ascii_digit() => json_parse_number(b, i),
             _ => Err(Thrown::from_static("SyntaxError: Unexpected token in JSON")),
@@ -3068,7 +3083,9 @@ impl<'p> Vm<'p> {
                 // correspondence check dropped `source` altogether
                 // (staging/sm/JSON/parse-with-source.js line 76,
                 // `{ "b": 2, "b": 1, "b": 4 }`).
-                if !srcs.contains_key(&key) {
+                // Only a full table needs to distinguish replacement from
+                // insertion before reserving. Otherwise insert hashes once.
+                if srcs.len() == srcs.capacity() && !srcs.contains_key(&key) {
                     srcs.try_reserve(1).map_err(|_| {
                         Thrown::from_static("RangeError: JSON parse source-map allocation failed")
                     })?;
@@ -3092,8 +3109,16 @@ impl<'p> Vm<'p> {
         #[cfg(not(feature = "wasm-lite"))]
         let map = {
             let mut map = crate::heap::ObjMap::with_capacity(pairs.len());
+            // Both collections use the same decoded, guest-escaped names.
+            // Equal counts prove that every key is new, so the object index
+            // needs just an insertion. Duplicates retain their first slot.
+            let unique = cfg!(any(target_arch = "wasm32", test)) && srcs.len() == pairs.len();
             for (key, value) in pairs {
-                map.set_owned(key, value);
+                if unique {
+                    map.push_data(key, value);
+                } else {
+                    map.set_owned(key, value);
+                }
             }
             map
         };
@@ -3216,6 +3241,41 @@ fn json_repeated_records_preserve_keys_and_number_grammar() {
         r#"[{"x":1,"y":2},{"x":3,"y":4},{"y":5,"x":6},{"x":8}]"#,
         "[0,9,10,2.5,300,0] true",
         "5",
+    ]);
+}
+
+#[cfg(test)]
+#[test]
+fn json_wide_objects_preserve_numeric_spans_and_decoded_duplicates() {
+    let outcome = crate::run(
+        r#"
+        const fields = [];
+        for (let i = 0; i < 80; i++) fields.push('"n' + i + '":' + (i + 10));
+        function parse(extra) {
+            let first, last;
+            const obj = JSON.parse('{' + fields.join(',') + extra + '}', (k,v,c) => {
+                if (k === 'n0') first = c.source;
+                if (k === 'n79') last = c.source;
+                return v;
+            });
+            const keys = Object.keys(obj);
+            console.log(keys.length, keys[0], keys[79], obj.n0, first, last);
+        }
+        parse('');
+        parse(',"\\u006e0":12.50e1');
+        const values = JSON.parse('[999999999,1000000000,2147483648,123.5,123e2,45 ]');
+        console.log(JSON.stringify(values));
+        for (const bad of ['[012]', '[123e+]', '[123.]', '[123456789x]']) {
+            try { JSON.parse(bad); console.log('accepted', bad); }
+            catch (e) { if (e.name !== 'SyntaxError') throw e; }
+        }
+        "#,
+    ).expect("script compiles");
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.output, vec![
+        "80 n0 n79 10 10 89",
+        "80 n0 n79 125 12.50e1 89",
+        "[999999999,1000000000,2147483648,123.5,12300,45]",
     ]);
 }
 
