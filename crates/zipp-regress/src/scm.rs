@@ -247,6 +247,28 @@ fn dyn_matches_cp(re: &CompiledRegex, insn: &Insn, c: u32) -> bool {
     }
 }
 
+/// A literal or a range within one 1024-code-point block fixes the high
+/// surrogate. Check the two units directly, counting one attempt per pair.
+#[cfg(feature = "compact-utf16")]
+fn pair_run(text: &[u16], limit: usize, first: u32, last: u32, forward: bool) -> usize {
+    debug_assert!(first >= 0x10000 && first >> 10 == last >> 10);
+    let high = 0xd800 + ((first - 0x10000) >> 10) as u16;
+    let low = 0xdc00 + (first & 0x3ff) as u16;
+    let width = (last - first) as u16;
+    if forward {
+        text.chunks_exact(2)
+            .take(limit)
+            .take_while(|p| p[0] == high && p[1].wrapping_sub(low) <= width)
+            .count()
+    } else {
+        // An odd number of preceding units must not change pair alignment.
+        text.rchunks_exact(2)
+            .take(limit)
+            .take_while(|p| p[1].wrapping_sub(low) <= width && p[0] == high)
+            .count()
+    }
+}
+
 /// Return the units and iterations consumed by a forward dot repeat.
 /// In code-unit mode every match is one unit, even for a surrogate pair.
 #[cfg(feature = "compact-utf16")]
@@ -261,7 +283,13 @@ fn dot_run(text: &[u16], combine: bool, all: bool, limit: usize) -> (usize, usiz
         };
         return (n, n);
     }
-    let (mut units, mut count) = (0, 0);
+    // A run of pairs contains no line terminators. Scan it with a fixed
+    // stride, then resume at the first BMP character or lone surrogate.
+    let mut count = text.chunks_exact(2)
+        .take(limit)
+        .take_while(|p| p[0] & 0xfc00 == 0xd800 && p[1] & 0xfc00 == 0xdc00)
+        .count();
+    let mut units = count * 2;
     while count < limit && let Some(&c) = text.get(units) {
         if c & 0xfc00 == 0xd800 && text.get(units + 1).is_some_and(|v| v & 0xfc00 == 0xdc00) {
             // Both units form a single non-line-terminator.
@@ -279,7 +307,7 @@ fn dot_run(text: &[u16], combine: bool, all: bool, limit: usize) -> (usize, usiz
 
 impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Dyn<'_> {
     // Decode the common forward repeat bodies once per run. Keep the budget
-    // and backtracking machinery shared, as well as all reverse scans.
+    // and backtracking machinery shared in both directions.
     #[cfg(feature = "compact-utf16")]
     #[inline(always)]
     fn scan(
@@ -289,6 +317,16 @@ impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Dyn<
         pos: Input::Position,
         limit: usize,
     ) -> (Input::Position, usize) {
+        if let &Insn::Char(cp) = self.insn
+            && (0x10000..=0x10ffff).contains(&cp)
+            && let Some((text, true)) = input.utf16_units()
+        {
+            let i = input.pos_to_offset(pos);
+            let rest = if Dir::FORWARD { &text[i..] } else { &text[..i] };
+            let n = pair_run(rest, limit, cp, cp, Dir::FORWARD);
+            let end = if Dir::FORWARD { pos + 2 * n } else { pos - 2 * n };
+            return (end, n);
+        }
         if Dir::FORWARD {
             match self.insn {
                 &Insn::Char(cp) => {
@@ -316,23 +354,32 @@ impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Dyn<
                 &Insn::Bracket(idx) => {
                     let bc = &self.re.brackets[idx];
                     let ranges = bc.cps.intervals();
-                    // A positive BMP class disjoint from the surrogates can
-                    // only consume one unit per hit in either iteration mode.
-                    // The first surrogate is necessarily a miss.
-                    let units = || input.utf16_units().map(|(text, _)| {
-                        let rest = &text[input.pos_to_offset(pos)..];
-                        &rest[..rest.len().min(limit)]
+                    let units = || input.utf16_units().map(|(text, combine)| {
+                        (&text[input.pos_to_offset(pos)..], combine)
                     });
                     if !bc.invert
                         && let [range] = ranges
-                        && (range.last < 0xd800 || (range.first > 0xdfff && range.last <= 0xffff))
-                        && let Some(text) = units()
+                        && let Some((text, combine)) = units()
                     {
-                        let width = range.last - range.first;
-                        let n = text.iter()
-                            .position(|&u| u32::from(u).wrapping_sub(range.first) > width)
-                            .unwrap_or(text.len());
-                        return (pos + n, n);
+                        // In code-unit mode a surrogate is just another unit.
+                        // In Unicode mode only a BMP class disjoint from the
+                        // surrogates can use the one-unit scan.
+                        if !combine || range.last < 0xd800
+                            || (range.first > 0xdfff && range.last <= 0xffff)
+                        {
+                            let text = &text[..text.len().min(limit)];
+                            let width = range.last - range.first;
+                            let n = text.iter()
+                                .position(|&u| u32::from(u).wrapping_sub(range.first) > width)
+                                .unwrap_or(text.len());
+                            return (pos + n, n);
+                        }
+                        if range.first >= 0x10000 && range.last <= 0x10ffff
+                            && range.first >> 10 == range.last >> 10
+                        {
+                            let n = pair_run(text, limit, range.first, range.last, true);
+                            return (pos + 2 * n, n);
+                        }
                     }
                     if !bc.invert && limit >= 8 && (2..=2 * MAX_CHAR_SET_LENGTH).contains(&ranges.len()) {
                         let last = ranges[ranges.len() - 1].first;
@@ -341,9 +388,10 @@ impl<Input: InputIndexer, Dir: Direction> SingleCharMatcher<Input, Dir> for Dyn<
                             *out = r.first;
                             r.first == r.last
                         }) {
-                            if let Some(text) = units()
+                            if let Some((text, _)) = units()
                                 && ranges.iter().all(|r| r.first < 0xd800 || (0xe000..=0xffff).contains(&r.first))
                             {
+                                let text = &text[..text.len().min(limit)];
                                 let n = text.iter()
                                     .position(|&u| !set.contains(u32::from(u)))
                                     .unwrap_or(text.len());

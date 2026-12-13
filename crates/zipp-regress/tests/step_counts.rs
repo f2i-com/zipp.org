@@ -89,8 +89,12 @@ fn repeated_classes_stop_at_the_scalar_budget_boundary() {
         (r"[Α-Ω]+", "u", "ΩΣΑ😀", Mode::Utf16, 3, 4),
         (r"[\ue000-\uffff]+", "u", "\u{e000}\u{ffff}😀", Mode::Utf16, 2, 3),
         (r"[\ud800-\udfff]+", "", "😀!", Mode::Ucs2, 2, 3),
+        (r"[\ud800-\udfff]{1,3}", "", "😀😀", Mode::Ucs2, 3, 3),
         (r"[αζψ😀🙏]+", "u", "αζψ😀🙏αζψ😀🙏!", Mode::Utf16, 14, 11),
         (r"[😀-🙏]+", "u", "😀😃🙏!", Mode::Utf16, 6, 4),
+        (r"[😀-🙏]{2,3}", "u", "😀😃🙏😁", Mode::Utf16, 6, 3),
+        (r"[😀-🙏]+", "u", "😀🙏🚀", Mode::Utf16, 4, 3),
+        (r"[\u{10000}-\u{103ff}]+", "u", "\u{10000}\u{103ff}\u{10400}", Mode::Utf16, 4, 3),
         (r"[^α]+", "u", "😀bα", Mode::Utf16, 3, 3),
         (r"[sk]+", "iu", "ſKsk!", Mode::Utf16, 4, 5),
         (r"[sk]+", "iu", "ſKskKSKſKſ!", Mode::Utf16, 10, 11),
@@ -101,6 +105,7 @@ fn repeated_classes_stop_at_the_scalar_budget_boundary() {
         (r".+", "su", "😀a\n", Mode::Utf16, 4, 4),
         (r".+", "u", "a😀😃😄\u{2029}", Mode::Utf16, 7, 5),
         (r".{1,3}", "u", "a😀😃😄\n", Mode::Utf16, 5, 3),
+        (r".+", "u", "😀😃😄a😀\r", Mode::Utf16, 9, 6),
         (r".{1,3}", "", "a😀😃😄\n", Mode::Ucs2, 3, 3),
         (r"α+", "", "αααα!", Mode::Ucs2, 4, 5),
         (r"😀+", "u", "😀😀😀!", Mode::Utf16, 6, 4),
@@ -128,6 +133,25 @@ fn repeated_classes_stop_at_the_scalar_budget_boundary() {
             assert_eq!(found.map(|m| m.range), ok.then_some(0..end), "{context}");
         }
     }
+}
+
+#[test]
+fn utf16_pair_runs_preserve_lone_units_and_capture_boundaries() {
+    let compile = |pattern: &str| Regex::from_unicode(pattern.chars().map(u32::from), "u").unwrap();
+    // A lone lead, three pairs, a lone lead and a line terminator.
+    let text = [0xd800, 0xd83d, 0xde00, 0xd83d, 0xde00, 0xd83d, 0xde00, 0xd83d, 10];
+    for (pattern, end) in [("😀+", 7), ("[😀-🙏]+", 7), (".+", 8)] {
+        assert_eq!(compile(pattern).match_at_utf16(&text, 1).unwrap().range, 1..end);
+    }
+    for (pattern, capture) in [("(?<=(😀+))", 1..7), ("(?<=(😀{1,2}))", 3..7)] {
+        let found = compile(pattern).match_at_utf16(&text, 7).unwrap();
+        assert_eq!(found.range, 7..7);
+        assert_eq!(found.captures, [Some(capture)]);
+    }
+    // The greedy repeat must give back exactly one complete pair.
+    let found = compile("(😀+)😀").match_at_utf16(&text, 1).unwrap();
+    assert_eq!(found.range, 1..7);
+    assert_eq!(found.captures, [Some(1..5)]);
 }
 
 #[test]
