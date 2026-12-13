@@ -32,6 +32,7 @@ const CHECKS = [
   ["accelerator-reply-budget.cjs"],
   ["buffer-ceiling.cjs"],
   ["budget-and-seed.cjs"],
+  ["metered-string-fold.cjs"],
   ["large-alloc-gc.cjs"],
   ["in-place-growth.cjs"],
   ["output-budget.cjs"],
