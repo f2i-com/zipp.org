@@ -173,3 +173,40 @@ fn mixed_function_and_dictionary_stores_survive_version_misses() {
     assert_eq!(out.error, None, "{:?}", out.errput);
     assert_eq!(out.output, ["1000 23981 23984 23987 5"]);
 }
+
+#[test]
+fn mixed_dictionary_and_function_updates_recheck_deleted_slots() {
+    let out = zipp_vm::run(
+        r#"
+        "use strict";
+        const list = [];
+        for (let i = 0; i < 32; ++i) {
+            const o = i % 3 ? {} : function () {};
+            o["p" + i] = i;
+            o.drop = 7;
+            o.value = i;
+            o.base = 2 * i;
+            if (i % 2) delete o.drop;
+            list.push(o);
+        }
+        function adjust(o, n) {
+            o.value = o.value + n;
+            return o.base + o.value;
+        }
+        let sum = 0;
+        for (let i = 0; i < 48000; ++i) {
+            const o = list[i & 31];
+            if (i === 16001 || i === 32003) {
+                delete o.value;
+                o.base = i;
+                o.value = -3;
+            }
+            sum += adjust(o, 1);
+        }
+        console.log(sum, list[1].value, list[3].value);
+        "#,
+    )
+    .unwrap();
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, ["69246500 997 497"]);
+}

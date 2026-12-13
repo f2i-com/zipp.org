@@ -124,3 +124,36 @@ fn nested_dynamic_calls_restore_live_captures_after_unwinding() {
     assert!(out.error.is_none(), "{:?}", out.error);
     assert_eq!(out.output, ["107017500 5500 500"]);
 }
+
+// Rotate the same call sites through strict and sloppy functions. Four
+// supplied arguments reach the wide copy loop even on a partial call.
+#[test]
+fn partial_wide_calls_preserve_this_and_clear_the_parameter_suffix() {
+    let out = zipp_vm::run(
+        r#"
+        function strict(a, b, c, d, e, f, g) {
+            "use strict";
+            const tag = this === undefined ? 1 : this === null ? 2 : this === false ? 3 : 4;
+            return tag * 1000 + a + b + c + d + (e ?? 50) + (f ?? 60) + (g ?? 70);
+        }
+        function sloppy(a, b, c, d, e, f, g) {
+            const tag = this === globalThis ? 5 : this === obj ? 6 : 7;
+            return tag * 1000 + a + b + c + d + (e ?? 50) + (f ?? 60) + (g ?? 70);
+        }
+        const obj = {};
+        function invoke(fn, k) {
+            if (k === 0) return fn.call(obj, 1, 2, 3, 4, 5, 6, 7);
+            if (k === 1) return fn(1, 2, 3, 4);
+            if (k === 2) return fn.call(null, 1, 2, 3, 4, 5);
+            return fn.call(false, 1, 2, 3, 4, 5, 6);
+        }
+        let sum = 0;
+        for (let i = 0; i < 16000; ++i)
+            sum += invoke(i & 4 ? strict : sloppy, i & 3);
+        console.log(sum);
+        "#,
+    )
+    .unwrap();
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.output, ["67816000"]);
+}

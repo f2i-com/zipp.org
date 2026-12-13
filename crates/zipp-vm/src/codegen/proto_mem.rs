@@ -13218,12 +13218,13 @@ pub(crate) fn emit_mega_get_prop_stub(
 /// On a hit r10 points to the receiver mirror and [r11 + rax] to the
 /// selected way. The hit code must return or jump. The miss after packing
 /// has the key in the high half of rcx. All earlier exits retain ecx.
+/// A dictionary receiver can reuse the full key hash in r11d.
 fn emit_mega_shape_probe(
     ops: &mut crate::codegen::X64Asm,
     shape_shift: i8,
     slow: dynasmrt::DynamicLabel,
     check_fn_dict: dynasmrt::DynamicLabel,
-    dict_body: dynasmrt::DynamicLabel,
+    dict_hashed: dynasmrt::DynamicLabel,
     packed_miss: dynasmrt::DynamicLabel,
     hit: impl FnOnce(&mut crate::codegen::X64Asm),
 ) {
@@ -13250,11 +13251,11 @@ fn emit_mega_shape_probe(
         ; add r10, rax
         // The mirror packs shape below fid.
         ; mov rax, [r10]
-        ; shr r11d, shape_shift
         ; test rax, rax
         ; jns => check_fn_dict
         ; and eax, eax
-        ; jz => dict_body
+        ; jz => dict_hashed
+        ; shr r11d, shape_shift
         ; shl rcx, 32
         ; or rcx, rax
         ; xor eax, r11d
@@ -13286,11 +13287,14 @@ fn emit_mega_dict_probe(
     ops: &mut crate::codegen::X64Asm,
     dict_shift: i8,
     slow: dynasmrt::DynamicLabel,
+    dict_hashed: dynasmrt::DynamicLabel,
 ) {
     use crate::vm::host_api::{JIT_DICT_PROP_MEMO_RAW_OFFSET, JIT_VERSIONS_RAW_OFFSET};
     dynasm!(ops
-        ; imul eax, edx, 0x9E37_79B1u32 as i32
+        // Function guards and dictionary-only stores can enter without a hash.
         ; imul r11d, ecx, 0xC2B2_AE35u32 as i32
+        ; => dict_hashed
+        ; imul eax, edx, 0x9E37_79B1u32 as i32
         ; xor eax, r11d
         ; shr eax, dict_shift
         ; shl eax, 5
@@ -13330,6 +13334,7 @@ fn emit_mega_get_prop_body(
     let fn_check_absent = ops.new_dynamic_label();
     let fn_proto_ok = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
+    let dict_hashed = ops.new_dynamic_label();
     let getter = ops.new_dynamic_label();
     let shape_special = ops.new_dynamic_label();
     let shape_special_raw = ops.new_dynamic_label();
@@ -13359,7 +13364,7 @@ fn emit_mega_get_prop_body(
         dynasm!(ops ; ret);
     };
     let shaped = |ops: &mut crate::codegen::X64Asm, own: bool| {
-        emit_mega_shape_probe(ops, shape_shift, slow, check_fn_dict, dict_body, slow_hi, |ops| {
+        emit_mega_shape_probe(ops, shape_shift, slow, check_fn_dict, dict_hashed, slow_hi, |ops| {
             dynasm!(ops
                 ; mov eax, DWORD [BYTE r11 + rax + 8]
                 ; test eax, eax
@@ -13585,7 +13590,7 @@ fn emit_mega_get_prop_body(
     dynasm!(ops
         ; => dict_body
     );
-    emit_mega_dict_probe(ops, dict_shift, slow);
+    emit_mega_dict_probe(ops, dict_shift, slow, dict_hashed);
     dynasm!(ops
         ; mov eax, DWORD [r11 + 12]
         ; test eax, eax
@@ -13655,6 +13660,7 @@ pub(crate) fn emit_mega_set_prop_stub(
     let rl = crate::heap::ready_layout();
     let check_fn_dict = ops.new_dynamic_label();
     let dict_body = ops.new_dynamic_label();
+    let dict_hashed = ops.new_dynamic_label();
     let add_way_packed = ops.new_dynamic_label();
     let add_way_try = ops.new_dynamic_label();
     let add_slow = ops.new_dynamic_label();
@@ -13666,7 +13672,7 @@ pub(crate) fn emit_mega_set_prop_stub(
     let shape_shift: i8 = if compact_memo { 21 } else { 19 };
     let dict_shift: i8 = if compact_memo { 22 } else { 20 };
     dynasm!(ops ; => full_lbl);
-    emit_mega_shape_probe(ops, shape_shift, slow, check_fn_dict, dict_body, add_way_packed, |ops| {
+    emit_mega_shape_probe(ops, shape_shift, slow, check_fn_dict, dict_hashed, add_way_packed, |ops| {
         dynasm!(ops
             ; cmp DWORD [BYTE r11 + rax + 12], 1
             ; jne => add_way_packed
@@ -13712,7 +13718,7 @@ pub(crate) fn emit_mega_set_prop_stub(
     dynasm!(ops
         ; => dict_body
     );
-    emit_mega_dict_probe(ops, dict_shift, slow);
+    emit_mega_dict_probe(ops, dict_shift, slow, dict_hashed);
     dynasm!(ops
         ; cmp QWORD [BYTE r11 + 24], 1
         ; jne => slow
@@ -14144,6 +14150,7 @@ pub(crate) fn emit_fn_call_dyn_stub(
 
 struct CrossDynFill {
     slow: dynasmrt::DynamicLabel,
+    missing: Option<dynasmrt::DynamicLabel>,
     done: dynasmrt::DynamicLabel,
 }
 
@@ -14190,20 +14197,21 @@ fn emit_cross_dyn_args(
         dynasm!(ops ; movzx edx, WORD [BYTE r11 + 26]);
     }
     dynasm!(ops ; => copy_done);
-    if fast_fill {
+    let missing = fast_fill.then(|| ops.new_dynamic_label());
+    if let Some(missing) = missing {
         // All arguments supplied, no live uninitialized locals and no rest
         // parameter: both fresh and reused windows can go straight to the call.
         dynasm!(ops
             ; test BYTE [BYTE r11 + 12], CROSS_DYN_EXTRA_INIT as i8
             ; jnz => slow
             ; cmp ecx, edx
-            ; jne => slow
+            ; jb => missing
         );
     } else {
         dynasm!(ops ; jmp => slow);
     }
     dynasm!(ops ; => done);
-    CrossDynFill { slow, done }
+    CrossDynFill { slow, missing, done }
 }
 
 /// Out-of-line undefined fills for cross3_dyn, super_ctor and new_class.
@@ -14216,7 +14224,23 @@ fn emit_cross_dyn_fill(
     rest_apply: Option<dynasmrt::DynamicLabel>,
 ) {
     use crate::codegen::{CROSS_DYN_REST_APPLY, CROSS_DYN_WIDE_ZERO};
-    let CrossDynFill { slow, done } = fill;
+    let CrossDynFill { slow, missing, done } = fill;
+    if let Some(missing) = missing {
+        // With EXTRA_INIT clear the only work is the contiguous suffix
+        // of missing parameters. Copying left ecx < edx = param_count,
+        // so write slots edx down through ecx + 1 without building a mask.
+        let again = ops.new_dynamic_label();
+        dynasm!(ops
+            ; => missing
+            ; mov r10, QWORD Value::UNDEFINED.bits() as i64
+            ; => again
+            ; mov [r9 + rdx * 8], r10
+            ; dec edx
+            ; cmp edx, ecx
+            ; ja BYTE => again
+            ; jmp => done
+        );
+    }
     let wide_zero = ops.new_dynamic_label();
     let zero_loop = ops.new_dynamic_label();
     // Only cross3_dyn supports rest and can grow a fresh, already initialized
@@ -14410,8 +14434,7 @@ pub(crate) fn emit_cross3_dyn_stub(
     let fn_apply_one_arg = ops.new_dynamic_label();
     let decline_pop = ops.new_dynamic_label();
     let this_arrow = ops.new_dynamic_label();
-    let this_plain = ops.new_dynamic_label();
-    let this_sloppy_method = ops.new_dynamic_label();
+    let this_sloppy = ops.new_dynamic_label();
     let this_sloppy_plain = ops.new_dynamic_label();
     let this_ready = ops.new_dynamic_label();
     let inline_noroot = ops.new_dynamic_label();
@@ -14560,11 +14583,14 @@ pub(crate) fn emit_cross3_dyn_stub(
         );
     }
     dynasm!(ops
+        // Keep the validated fid live in r9d through the final entry
+        // guard. It is already the low 24 bits needed by the bail record.
         ; mov r11, [rdi + JIT_CROSS_TABLE_RAW_OFFSET as i32]
-        ; shl r9, 5
-        ; add r11, r9
-        ; mov r9d, DWORD [r11 + 12]
-        ; test r9b, CROSS_DYN_OK as i8
+        ; mov eax, r9d
+        ; shl rax, 5
+        ; add r11, rax
+        ; mov eax, DWORD [BYTE r11 + 12]
+        ; test al, CROSS_DYN_OK as i8
         ; jz => fast_decline
 
         // 2. Allocate stub frame and resolve `this` before mutating VM state.
@@ -14572,41 +14598,33 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov [rsp + 32], r8
         // CROSS_DYN_OK limits fid to 24 bits. Only a bail needs to
         // read the combined word. The growth and rest paths read argc.
-        ; mov eax, DWORD [BYTE r11 + 28]
-        ; mov DWORD [rsp + 80], eax
+        ; mov DWORD [rsp + 80], r9d
         ; mov BYTE [rsp + 83], cl
-        // Route-epoch guard against `dyn_flags` (already in r9d; eax is free here).
-        ; test r9b, CROSS_DYN_NO_GLOBALS as i8
+        // Keep dyn_flags in eax for the receiver checks below.
+        ; test al, CROSS_DYN_NO_GLOBALS as i8
         ; jnz BYTE => dyn_route_ok
-        ; test r9b, CROSS_DYN_EPOCH_OK as i8
+        ; test al, CROSS_DYN_EPOCH_OK as i8
         ; jz => decline_pop
-        ; mov eax, r9d
-        ; shr eax, CROSS_DYN_ROUTE_SHIFT as i8
-        ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], eax
+        ; mov r9d, eax
+        ; shr r9d, CROSS_DYN_ROUTE_SHIFT as i8
+        ; cmp DWORD [rdi + JIT_GLOBAL_ROUTE_EPOCH_OFFSET as i32], r9d
         ; jne => decline_pop
         ; => dyn_route_ok
 
-        ; test r9b, CROSS_DYN_ARROW as i8
+        ; test al, CROSS_DYN_ARROW as i8
         ; jnz BYTE => this_arrow
+        ; test al, CROSS_DYN_STRICT as i8
+        ; jz => this_sloppy
+        // A strict call needs the explicit receiver verbatim or undefined
+        // when absent. Avoid branching on plain vs method at this shared site.
+        ; mov rax, QWORD Value::UNDEFINED.bits() as i64
         ; test ch, 1
-        ; jz BYTE => this_plain
-        ; test r9b, CROSS_DYN_STRICT as i8
-        ; jz => this_sloppy_method
+        ; cmovz rdx, rax
         ; jmp BYTE => this_ready
 
         ; => this_arrow
         ; mov rdx, [rdi + JIT_THIS_MIRROR_RAW_OFFSET as i32]
         ; mov rdx, [rdx + r10 * 8]
-        ; jmp BYTE => this_ready
-
-        ; => this_plain
-        ; test r9b, CROSS_DYN_STRICT as i8
-        ; jz BYTE => this_sloppy_plain
-        ; mov rdx, QWORD Value::UNDEFINED.bits() as i64
-        ; jmp BYTE => this_ready
-
-        ; => this_sloppy_plain
-        ; mov rdx, [rdi + JIT_GLOBAL_THIS_BITS_OFFSET as i32]
 
         ; => this_ready
         // Keep this (rdx) and the callee index (r10d) live until all
@@ -14647,13 +14665,15 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov [rsp + 40], rax
         ; movdqu xmm0, [rdi + act + 8]
         ; movdqu [rsp + 48], xmm0
+        // Tag only the saved window. Keep r9 ready for argument stores.
+        ; mov r10, r9
         ; cmp ax, 0x0101
         ; jne BYTE => inline_noroot
         ; mov eax, DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32]
         ; cmp eax, crate::vm::native_call_cap() as i32 - 2
         ; jae => decline_pop
         // Commit after the last guard.
-        ; or r9, 2
+        ; lea r10, [r9 + 2]
         ; movq [rdi + rax * 8 + JIT_ROOT_SLOTS_OFFSET as i32], xmm0
         ; inc eax
         ; mov DWORD [rdi + JIT_ROOT_DEPTH_OFFSET as i32], eax
@@ -14666,9 +14686,7 @@ pub(crate) fn emit_cross3_dyn_stub(
     }
     dynasm!(ops
         ; => inline_noroot
-        ; mov [rsp + 64], r9
-        ; and r9, -8
-        ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
+        ; mov [rsp + 64], r10
         ; mov QWORD [rdi + act], 0x0101
         ; movdqu [rdi + act + 8], xmm1
         ; jmp BYTE => inline_fill_done
@@ -14679,8 +14697,8 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; mov DWORD [rsp + 40], r10d
         ; lea rax, [r9 + 4]
         ; mov [rsp + 64], rax
-        ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
         ; => inline_fill_done
+        ; mov [rdi + JIT_REGS_LEN_OFFSET as i32], r8
     );
     if let Some(addr) = fill_counter {
         dynasm!(ops
@@ -14781,9 +14799,12 @@ pub(crate) fn emit_cross3_dyn_stub(
         ; add rsp, STUB_FRAME
         ; jmp => fast_decline
 
-        // Only sloppy methods need the full ToObject preflight. Keep it
-        // out of the instruction stream for strict, plain and arrow calls.
-        ; => this_sloppy_method
+        ; => this_sloppy_plain
+        ; mov rdx, [rdi + JIT_GLOBAL_THIS_BITS_OFFSET as i32]
+        ; jmp => this_ready
+        ; => this_sloppy
+        ; test ch, 1
+        ; jz BYTE => this_sloppy_plain
         // Sloppy method / `fn.call(thisArg, ...)`: substitute `globalThis` for
         // `null`/`undefined` (OrdinaryCallBindThis), and accept heap JS objects
         // (shaped Object, class instance, or dense Array) verbatim without
