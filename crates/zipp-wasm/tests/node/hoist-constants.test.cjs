@@ -129,9 +129,9 @@ function staticLoads(origin, offset) {
     ...section(10, [1, ...leb(body.length), ...body]),
   ])
 }
-{
+for (const lite of [false, true]) {
   const source = staticLoads(0x1fff00, 257)
-  const packed = hoistConstants(source)
+  const packed = hoistConstants(source, lite)
   assert(packed.length < source.length)
   assert(packed.includes(Buffer.from([0x23, 0, 0x28, 2, 1])))
   assert(packed.includes(Buffer.from([0x23, 0, 0x29, 0, 6])))
@@ -144,7 +144,7 @@ function staticLoads(origin, offset) {
   assert.equal(evaluate(packed), evaluate(source))
   for (const input of [staticLoads(0x20fffc, 1), staticLoads(0xf0000000, 0x10200001)]) {
     assert.throws(() => evaluate(input), WebAssembly.RuntimeError)
-    assert.throws(() => evaluate(hoistConstants(input)), WebAssembly.RuntimeError)
+    assert.throws(() => evaluate(hoistConstants(input, lite)), WebAssembly.RuntimeError)
   }
 }
 
@@ -216,8 +216,8 @@ assert.equal(run(pooled), total)
 // adding one byte to its LEB length field.
 assert.equal(many.length - pooled.length, 120 * (4 * repetitions - 9) - 1)
 
-// With a single short slot left, the first operand gets index 127. Full
-// also pools the second at 128. The third would only break even and the
+// With a single short slot left, the first operand gets index 127. Both
+// builds pool the second at 128. The third would only break even and the
 // fourth is cheaper as a shift than its definition plus three wide gets.
 {
   const add = (n, count) => Array(count).fill([...literal(n), 0x7c]).flat()
@@ -231,7 +231,9 @@ assert.equal(many.length - pooled.length, 120 * (4 * repetitions - 9) - 1)
   assert.equal(run(lite), run(src))
   assert(full.includes(Buffer.from([0x23, 0x80, 1, 0x7c])))
   assert(!full.includes(Buffer.from([0x23, 0x81, 1, 0x7c])))
-  assert.equal(lite.length - full.length, 6 * 3 - 9)
+  assert.equal(lite.length, full.length)
+  assert(lite.includes(Buffer.from([0x23, 0x80, 1, 0x7c])))
+  assert(!lite.includes(Buffer.from([0x23, 0x81, 1, 0x7c])))
 
   // The longer literal wins the original savings ranking but the shorter
   // one is used more often. Give its six references the last short index.
@@ -264,7 +266,7 @@ assert.equal(many.length - pooled.length, 120 * (4 * repetitions - 9) - 1)
   assert(!capped.includes(Buffer.from([0x23, ...leb(1152), 0x7c])))
 }
 
-// Lite keeps the last short slot and adds at most 384 wide i32 globals,
+// Lite keeps the last short slot and adds at most 384 wide numeric globals,
 // even when one more literal would save space.
 {
   const terms = Array.from({ length: 386 }, (_, i) => {

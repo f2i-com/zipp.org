@@ -142,10 +142,10 @@ top of each file if you put it elsewhere).
   and shorter literal encodings. Full reassigns the short indices to the
   constants that benefit most compared with a wide index or an inline
   literal, then adds up to 1,024 constants with wide indices. Lite keeps
-  its short indices in place and adds up to 384 i32 constants. Both builds
+  its short indices in place and adds up to 384 numeric constants. Both builds
   order the wider entries by encoded bytes to improve compression. Full
-  groups high bytes first within each numeric type. Its static loads can
-  share an immutable address base across a 128-byte range. The load keeps
+  groups high bytes first within each numeric type. Both profiles can
+  share an immutable address base for static loads across a 128-byte range. The load keeps
   its alignment and uses a single offset byte. Addresses exceeding 32 bits
   retain their original trapping behaviour.
   Both builds can use relative offsets for

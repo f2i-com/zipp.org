@@ -297,7 +297,7 @@ function scan(body, pool, lite, candidates) {
       // Nearby static loads can share one address and use a single unsigned
       // LEB byte for the offset. Wasm adds the offset without wrapping, so
       // check the full effective address before extracting its low bits.
-      if (!lite && op === 0x41 && r.at - at >= 4 && next >= 0x28 && next <= 0x35) {
+      if (op === 0x41 && r.at - at >= 4 && next >= 0x28 && next <= 0x35) {
         const mem = new Reader(body, r.at + 1)
         const align = mem.u32()
         if (align >= 64) throw new Error('unsupported memory index')
@@ -493,13 +493,13 @@ function hoistConstants(input, lite = false) {
     // A two-byte index makes global.get three bytes. Count only actual
     // uses left after trap rewriting, against the encoding each site would
     // otherwise use. Each new definition also pays for type, mutability
-    // and end. Lite only adds i32 literals to the wider tier.
+    // and end. Both profiles can reuse any profitable numeric type.
     const gains = new Map()
     for (const { sites } of bodies) {
       for (const { entry, canCompact } of sites) {
         const literal = entry.base || entry.offset || entry.tag || entry
         if (literal.get || literal.bytes.length <= 2) continue
-        if (lite && (literal.bytes.length <= 3 || literal.bytes[0] !== 0x41)) continue
+        if (lite && literal.bytes.length <= 3) continue
         literal.uses = (literal.uses || 0) + 1
         const fallback = (canCompact && literal.compact) || literal.bytes
         const previous = gains.get(literal) ?? -literal.bytes.length - 3
