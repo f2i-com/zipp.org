@@ -23055,11 +23055,11 @@ impl Heap {
         if len == 0 {
             return INTERN_EMPTY;
         }
-        // On crossing a 256-unit boundary, pack a run of tiny appends.
+        // On crossing a 256-unit boundary, pack a run of tiny fragments.
         // Most concatenations need only the length check. Never flatten
         // the whole accumulator: repeatedly copying it would be quadratic.
         if len >= 256 && len % 256 < 32 {
-            if let Some(node) = self.pack_cons_tail(left, right, len) {
+            if let Some(node) = self.pack_cons_run(left, right, len) {
                 return node;
             }
         }
@@ -23067,41 +23067,46 @@ impl Heap {
     }
 
     #[inline(never)]
-    fn pack_cons_tail(&mut self, mut prefix: u32, right: u32, len: usize) -> Option<u32> {
-        let mut units = self.str_units(right)?;
+    fn pack_cons_run(&mut self, left: u32, right: u32, len: usize) -> Option<u32> {
+        // The shorter end is the new fragment. It may itself be a rope
+        // (e.g. two surrogate halves). Leave the shared remainder intact.
+        let prepend = self.str_units(left)? <= 32;
+        let (mut rest, part) = if prepend { (right, left) } else { (left, right) };
+        let mut units = self.str_units(part)?;
         if units <= len % 256 || units > 32 {
             return None;
         }
-        // Walk only the left spine. A tiny fragment may itself be a rope,
-        // e.g. two surrogate halves. Previously packed chunks and saved
-        // prefixes are never mutated. Every index costs at least one unit.
+        // Walk one spine. Each collected index costs at least one unit.
         let mut parts = [0; 256];
-        parts[0] = right;
+        parts[0] = part;
         let mut n = 1;
-        while let HeapObj::Cons { left, right, .. } = *self.get(prefix) {
-            let k = self.str_units(right)?;
+        while let HeapObj::Cons { left, right, .. } = *self.get(rest) {
+            let (next, part) = if prepend { (right, left) } else { (left, right) };
+            let k = self.str_units(part)?;
             if k == 0 || k > 32 || units + k > parts.len() {
                 break;
             }
-            parts[n] = right;
+            parts[n] = part;
             n += 1;
             units += k;
-            prefix = left;
+            rest = next;
         }
         if n < 8 {
             return None;
         }
         let mut bytes = Vec::with_capacity(units);
-        for &idx in parts[..n].iter().rev() {
+        for i in 0..n {
+            let idx = parts[if prepend { i } else { n - 1 - i }];
             match self.get(idx) {
                 HeapObj::Str(s) => wtf8_push(&mut bytes, s.as_bytes()),
                 _ => self.write_wtf8(idx, &mut bytes),
             }
         }
-        let tail = JsStr::from_wtf8(bytes);
-        debug_assert_eq!(tail.units(), units);
-        let right = self.alloc_str_settled(tail);
-        Some(self.alloc(HeapObj::Cons { left: prefix, right, len }))
+        let chunk = JsStr::from_wtf8(bytes);
+        debug_assert_eq!(chunk.units(), units);
+        let chunk = self.alloc_str_settled(chunk);
+        let (left, right) = if prepend { (chunk, rest) } else { (rest, chunk) };
+        Some(self.alloc(HeapObj::Cons { left, right, len }))
     }
 
     /// Concatenate two string-likes into a fresh FLAT string. Used by `+` for
@@ -24209,6 +24214,28 @@ mod tests {
             heap.write_wtf8(idx, &mut text);
             assert_eq!(text, vec![b'x'; len]);
         }
+    }
+
+    #[test]
+    fn tiny_rope_prepends_keep_their_order() {
+        let mut heap = Heap::new();
+        let mut head = heap.alloc_str("end".repeat(100));
+        let mut expected = "end".repeat(100);
+        for i in 0..4096 {
+            let byte = b'a' + (i % 26) as u8;
+            expected.insert(0, byte as char);
+            head = heap.alloc_cons(byte as u32, head, expected.len());
+        }
+        let mut cursor = head;
+        let mut depth = 0;
+        while let HeapObj::Cons { right, .. } = *heap.get(cursor) {
+            depth += 1;
+            cursor = right;
+        }
+        assert!(depth < 100, "retained {depth} concatenations");
+        let mut text = Vec::new();
+        heap.write_wtf8(head, &mut text);
+        assert_eq!(text, expected.as_bytes());
     }
 
     #[test]

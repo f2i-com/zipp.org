@@ -107,16 +107,21 @@ try {
 const seams = new Engine();
 try {
   seams.initScript(String.raw`
-    const tails = [];
+    const tails = [], heads = [];
     for (let i = 0; i < 100; i++) {
       let text = "";
       for (let j = 0; j < 5000; j++) text += "\ud83d".charAt(0) + "\ude03".charAt(0);
       tails.push(text);
+      let reverse = "";
+      for (let j = 0; j < 5000; j++) reverse = "b".charAt(0) + "a".charAt(0) + reverse;
+      heads.push(reverse);
     }
     function verifyPairs() {
       const expected = "\ud83d\ude03".repeat(5000);
       for (const text of tails) if (text !== expected) return false;
-      return tails.length === 100;
+      const reverse = "ba".repeat(5000);
+      for (const text of heads) if (text !== reverse) return false;
+      return tails.length === 100 && heads.length === 100;
     }
     let part = "a";
     for (let i = 0; i < 255; ++i) part += "\ud83d\ude03";
