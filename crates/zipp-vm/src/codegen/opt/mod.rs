@@ -957,15 +957,18 @@ fn tier_up_override() -> Option<u32> {
 /// persist, so the count can only increase during a JIT's lifetime.
 pub(super) const MANY_CANDIDATES: usize = 64;
 
-/// Wait longer before paying to optimize large bodies. Raise the floor in
-/// two stages as the set of compiled functions grows. Moving straight from
-/// 256 to 1024 entries delayed useful work well into the first few calls.
-pub(crate) fn tier_up_entries_for(code_len: usize, candidates: usize) -> u32 {
-    tier_up_override().unwrap_or_else(|| default_tier_up_entries(code_len, candidates))
+/// Wait longer before optimizing large bodies or collecting feedback at
+/// many property sites. Use the site count already computed for Tier C.
+pub(crate) fn tier_up_entries_for(code_len: usize, property_sites: usize, candidates: usize) -> u32 {
+    tier_up_override().unwrap_or_else(|| default_tier_up_entries(code_len, property_sites, candidates))
 }
 
-fn default_tier_up_entries(code_len: usize, candidates: usize) -> u32 {
-    if code_len > 160 || candidates >= 3 * MANY_CANDIDATES {
+fn default_tier_up_entries(code_len: usize, property_sites: usize, candidates: usize) -> u32 {
+    // Small helpers with few property caches are cheap to optimize even
+    // when unrelated modules have already populated the candidate set.
+    if code_len <= 64 && property_sites <= 2 {
+        TIER_UP_ENTRIES
+    } else if code_len > 160 || candidates >= 3 * MANY_CANDIDATES {
         TIER_UP_ENTRIES * 4
     } else if code_len > 64 || candidates >= MANY_CANDIDATES {
         TIER_UP_ENTRIES * 2
@@ -983,8 +986,12 @@ fn tier_up_cost_and_candidate_floors() {
         (3 * MANY_CANDIDATES - 1, [2, 2, 2, 4]),
         (3 * MANY_CANDIDATES, [4; 4]),
     ] {
-        let actual = [64, 65, 160, 161].map(|n| default_tier_up_entries(n, count));
+        let actual = [64, 65, 160, 161].map(|n| default_tier_up_entries(n, 3, count));
         assert_eq!(actual, expected.map(|weight| weight * TIER_UP_ENTRIES));
+        for sites in 0..=2 {
+            assert_eq!(default_tier_up_entries(64, sites, count), TIER_UP_ENTRIES);
+            assert_eq!(default_tier_up_entries(65, sites, count), actual[1]);
+        }
     }
 }
 

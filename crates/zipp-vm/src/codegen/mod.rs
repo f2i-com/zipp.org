@@ -6589,7 +6589,7 @@ impl Jit {
                 let candidates = self.opt_counters.len();
                 let c = self.opt_counters.entry(func_id).or_insert_with(|| {
                     Box::new(
-                        opt::tier_up_entries_for(proto.code.len(), candidates)
+                        opt::tier_up_entries_for(proto.code.len(), n_sites, candidates)
                             .saturating_mul(opt::TIER_UP_SCALE),
                     )
                 });
