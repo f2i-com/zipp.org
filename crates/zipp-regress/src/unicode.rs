@@ -139,61 +139,38 @@ impl FoldRange {
 ///
 /// [spec]: https://tc39.es/ecma262/#sec-runtime-semantics-canonicalize-ch
 pub(crate) fn fold_code_point(cu: u32, unicode: bool) -> u32 {
-    if unicode {
-        return fold(cu);
+    // UTF-16 subjects often contain mostly ASCII. Only the input may
+    // take this shortcut: non-ASCII characters may fold into ASCII in /iu.
+    if cu < 128 {
+        let byte = cu as u8;
+        return u32::from(if unicode {
+            byte.to_ascii_lowercase()
+        } else {
+            byte.to_ascii_uppercase()
+        });
     }
-    // Canonicalize step 9: a code unit >= 128 whose uppercase mapping lands
-    // BELOW 128 canonicalizes to itself. Without the guard `/s/i` matched
-    // U+017F (LATIN SMALL LETTER LONG S, which uppercases to "S") and `/k/i`
-    // matched U+212A — the case closure across the ASCII boundary is what the
-    // `u`/`v` flags buy, and a legacy pattern must not get it.
-    let up = uppercase(cu);
-    if cu >= 128 && up < 128 {
-        return cu;
-    }
-    up
+    let mapped = lookup_case(cu, canon_table(unicode));
+    if canon_applies(cu, mapped, unicode) { mapped } else { cu }
 }
 
 pub fn fold(cu: u32) -> u32 {
-    let searched = FOLDS.binary_search_by(|fr| {
-        if fr.first() > cu {
-            Ordering::Greater
-        } else if fr.last() < cu {
-            Ordering::Less
-        } else {
-            Ordering::Equal
-        }
-    });
-    if let Ok(index) = searched {
-        #[cfg(feature = "prohibit-unsafe")]
-        let fr: &FoldRange = FOLDS.get(index).expect("Invalid index");
-        #[cfg(not(feature = "prohibit-unsafe"))]
-        let fr: &FoldRange = unsafe { FOLDS.get_unchecked(index) };
-        fr.apply(cu)
-    } else {
-        cu
-    }
+    fold_code_point(cu, true)
 }
 
-fn uppercase(cu: u32) -> u32 {
-    let searched = TO_UPPERCASE.binary_search_by(|fr| {
-        if fr.first() > cu {
-            Ordering::Greater
-        } else if fr.last() < cu {
-            Ordering::Less
+fn lookup_case(cu: u32, table: &[FoldRange]) -> u32 {
+    let mut ranges = table;
+    while !ranges.is_empty() {
+        let mid = ranges.len() / 2;
+        let range = &ranges[mid];
+        if cu < range.first() {
+            ranges = &ranges[..mid];
+        } else if cu > range.last() {
+            ranges = &ranges[mid + 1..];
         } else {
-            Ordering::Equal
+            return range.apply(cu);
         }
-    });
-    if let Ok(index) = searched {
-        #[cfg(feature = "prohibit-unsafe")]
-        let fr: &FoldRange = TO_UPPERCASE.get(index).expect("Invalid index");
-        #[cfg(not(feature = "prohibit-unsafe"))]
-        let fr: &FoldRange = unsafe { TO_UPPERCASE.get_unchecked(index) };
-        fr.apply(cu)
-    } else {
-        cu
     }
+    cu
 }
 
 /// The transform table Canonicalize (22.2.2.9.2) runs on: simple case folding
@@ -535,6 +512,20 @@ pub(crate) fn unicode_property_from_str(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn ascii_canonicalization_matches_both_tables() {
+        for unicode in [false, true] {
+            for c in 0..128 {
+                assert_eq!(fold_code_point(c, unicode), lookup_case(c, canon_table(unicode)));
+            }
+        }
+        for (ch, folded) in [('ſ', 's'), ('K', 'k'), ('Σ', 'σ'), ('ς', 'σ')] {
+            assert_eq!(fold_code_point(ch as u32, true), folded as u32);
+        }
+        assert_eq!(fold_code_point(0x017f, false), 0x017f);
+        assert_eq!(fold_code_point(0x212a, false), 0x212a);
+    }
 
     #[test]
     fn identifier_lookups_agree_with_the_property_tables() {
