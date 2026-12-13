@@ -23,8 +23,8 @@ buffer:true:6:8
 functions:true:7:true:8
 function-identity:true:true:true:4:5
 function-syntax:4:0
-async:true:9
-async-generator:true:10
 grown:12
 view-order:offset,length,proto
 shrink:RangeError
+async:true:9
+async-generator:true:10
