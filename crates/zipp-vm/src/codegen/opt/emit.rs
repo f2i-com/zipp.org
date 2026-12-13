@@ -406,12 +406,11 @@ enum ColdTask {
     },
     StrictEqHSlow {
         lbl: DynamicLabel,
+        non_heap: DynamicLabel,
         chk_other: DynamicLabel,
         chk_atoms: DynamicLabel,
+        eq_lbl: DynamicLabel,
         ne_lbl: DynamicLabel,
-        eq: bool,
-        dst: Option<(u8, DynamicLabel)>,
-        branch: Option<(DynamicLabel, DynamicLabel)>,
     },
     StrictEqIdSlow {
         lbl: DynamicLabel,
@@ -12516,15 +12515,26 @@ impl Em<'_> {
             }
             ColdTask::StrictEqHSlow {
                 lbl,
+                non_heap,
                 chk_other,
                 chk_atoms,
+                eq_lbl,
                 ne_lbl,
-                eq,
-                dst,
-                branch,
             } => {
                 let stub = self.shared.strict_eq as i64;
                 dynasm!(self.ops
+                    // EDX and R8D still hold both tags. Only compare raw bits
+                    // after excluding a double on the left (NaN !== NaN).
+                    ; => non_heap
+                    ; sub edx, 0x7FF9
+                    ; cmp edx, BYTE 3
+                    ; ja => lbl
+                    ; cmp rax, rcx
+                    ; je => eq_lbl
+                    ; sub r8d, 0x7FF9
+                    ; cmp r8d, BYTE 4
+                    ; jbe => ne_lbl
+                    ; jmp => lbl
                     ; => chk_other
                     ; cmp DWORD [BYTE r11 + rdx * 8 + HOT_FID_DISP], crate::heap::FID_MIRROR_NONE as i32
                     ; jne => ne_lbl
@@ -12548,22 +12558,10 @@ impl Em<'_> {
                     ; jc => ne_lbl
                     ; => lbl
                     ;; self.stub_calls.call(&mut self.ops, stub, R10)
+                    ; test eax, eax
+                    ; jnz => eq_lbl
+                    ; jmp => ne_lbl
                 );
-                if let Some((d, done)) = dst {
-                    if !eq {
-                        dynasm!(self.ops ; xor eax, 1);
-                    }
-                    dynasm!(self.ops
-                        ; mov Rd(d), eax
-                        ; jmp => done
-                    );
-                } else if let Some((eq_lbl, ne_lbl)) = branch {
-                    dynasm!(self.ops
-                        ; test eax, eax
-                        ; jnz => eq_lbl
-                        ; jmp => ne_lbl
-                    );
-                }
             }
             ColdTask::HasPropSlow {
                 lbl,
@@ -14726,6 +14724,7 @@ impl Em<'_> {
     ) {
         let ra = self.gpr(x, RDX);
         let rb = self.gpr(y, R11);
+        let non_heap = self.ops.new_dynamic_label();
         let chk_other = self.ops.new_dynamic_label();
         let chk_atoms = self.ops.new_dynamic_label();
         let do_stub = self.ops.new_dynamic_label();
@@ -14747,21 +14746,17 @@ impl Em<'_> {
             ; mov rax, Rq(ra)
             ; mov rcx, Rq(rb)
             ; mov rdx, rax
+            ; mov r8, rcx
             ; shr rdx, 48
-            ; sub edx, 0x7FF9
-            // A double (including a same-bit NaN) needs the numeric path.
-            ; cmp edx, BYTE 4
-            ; ja => do_stub
+            ; shr r8, 48
+            // A heap value can only equal another heap value. The two
+            // independent shifts also supply the tags for the cold path.
+            ; cmp edx, 0x7FFD
+            ; jne => non_heap
             ; cmp rax, rcx
             ; je => eq_lbl
-            ; mov r8, rcx
-            ; shr r8, 48
-            ; sub r8d, 0x7FF9
-            ; cmp r8d, BYTE 4
-            ; ja => do_stub
-            ; and edx, r8d
-            ; test dl, 4
-            ; jz => ne_lbl
+            ; cmp r8d, edx
+            ; jne => ne_lbl
             ; mov edx, eax
             ; mov r10, [rdi + crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET as i32]
             ; lea r11, [r10 + rdx * 8]
@@ -14800,15 +14795,6 @@ impl Em<'_> {
                 ; mov Rd(d), i32::from(eq)
                 ; => done
             );
-            self.deferred_cold.push(ColdTask::StrictEqHSlow {
-                lbl: do_stub,
-                chk_other,
-                chk_atoms,
-                ne_lbl,
-                eq,
-                dst: Some((d, done)),
-                branch: None,
-            });
         } else {
             let _ = branch.expect("branch mode");
             if fid_first && fallthrough == Some(ne_lbl) {
@@ -14821,16 +14807,15 @@ impl Em<'_> {
                     ; jmp => ne_lbl
                 );
             }
-            self.deferred_cold.push(ColdTask::StrictEqHSlow {
-                lbl: do_stub,
-                chk_other,
-                chk_atoms,
-                ne_lbl,
-                eq,
-                dst: None,
-                branch: Some((eq_lbl, ne_lbl)),
-            });
         }
+        self.deferred_cold.push(ColdTask::StrictEqHSlow {
+            lbl: do_stub,
+            non_heap,
+            chk_other,
+            chk_atoms,
+            eq_lbl,
+            ne_lbl,
+        });
     }
 
     /// Emit `Op::HasProp` (`key in obj`, non-brand), supporting both materialized

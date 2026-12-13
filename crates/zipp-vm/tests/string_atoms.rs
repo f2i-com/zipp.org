@@ -9,6 +9,7 @@
 //! off; the expected lines are Node 24's.
 
 const EXPECTED: &str = r####"branches 12000 2000
+mixed 0
 acc 6545200
 found 256
 digits 07,42,99"####;
@@ -86,6 +87,31 @@ for (let i = 0; i < 8000; ++i) {
   accents += differs(word);
 }
 out.push("branches " + chosen + " " + accents);
+// Dynamic comparisons in both orders exercise the heap tag guard, numeric
+// fallback and both destinations of the fused and materialized comparisons.
+function sameValue(a, b) { return a === b; }
+function compareBranch(a, b) { if (a !== b) return 0; return 1; }
+const make = x => () => x;
+const obj = { name: "div" }, fn = make(1);
+const pairs = [
+  ["div", ["d", "iv"].join(""), 1], ["div", "div\0", 0],
+  [obj, obj, 1], [obj, { name: "div" }, 0], [fn, fn, 1], [fn, make(1), 0],
+  [fn, "div", 0], ["div", 3.5, 0], [obj, null, 0],
+  [0, -0, 1], [NaN, NaN, 0], [1, 1.5, 0], [Infinity, Infinity, 1],
+  [null, undefined, 0], [true, true, 1], [false, 0, 0],
+  [7n, 7n, 1], [0n, null, 0], [7n, 1n << 60n, 0],
+  [1n << 60n, BigInt("1152921504606846976"), 1]
+];
+let wrong = 0;
+for (let i = 0; i < 8000; ++i) {
+  const pair = pairs[i % pairs.length];
+  const a = pair[0], b = pair[1];
+  wrong += sameValue(a, b) ^ pair[2];
+  wrong += compareBranch(a, b) ^ pair[2];
+  wrong += sameValue(b, a) ^ pair[2];
+  wrong += compareBranch(b, a) ^ pair[2];
+}
+out.push("mixed " + wrong);
 const lits = ["num", "var", "bin", "call", "", "a", "z", "07", "42", "number", "string", "undefined", "key", "é", "€uro", "x".repeat(0)];
 function builtFor(s, i) {
   switch (i % 9) {
