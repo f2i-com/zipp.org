@@ -8485,7 +8485,7 @@ pub(crate) fn compile_proto_mem(
                 }
                 emit_ic_probe(
                     &mut ops,
-                    IcProbe::Get { dst },
+                    IcProbe::Get { dst: Some(dst) },
                     obj,
                     off,
                     cont,

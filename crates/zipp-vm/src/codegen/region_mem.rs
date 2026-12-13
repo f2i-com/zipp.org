@@ -2425,7 +2425,7 @@ pub(crate) fn compile_region_mem(
                 }
                 emit_ic_probe(
                     &mut ops,
-                    IcProbe::Get { dst },
+                    IcProbe::Get { dst: Some(dst) },
                     obj,
                     off,
                     cont,

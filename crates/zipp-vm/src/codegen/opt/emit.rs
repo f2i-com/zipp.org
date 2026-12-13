@@ -20,7 +20,7 @@ use super::build::{
     CallLane, Cmp, Func, JumpFinallyMode, MethodIntr, Op, PropSlow, RegExpExecMode, Rep, Term, V,
 };
 use crate::bytecode::{BitwiseOp, MathFn};
-use crate::codegen::{emit_class_guard, JitFn};
+use crate::codegen::{emit_class_guard, IcProbe, JitFn};
 use crate::value::Value;
 
 /// The outgoing area at the bottom of the frame: a helper's 32-byte shadow
@@ -1594,118 +1594,41 @@ impl Em<'_> {
         Some((cross_done, dst))
     }
 
-    /// Emit a slow property read's inline cache probe (`emit_ic_probe`).
-    /// On IC hit, restores `r13`/`r14` (if saved) and jumps to `done` with the
-    /// result in `[rbx + 8*dst]`. On miss, jumps to `miss_lbl` with `rax` =
-    /// receiver bits and `r13`/`r14` still loaded (`versions`/`ic_table`).
-    /// Returns `Some((site, direct))` when an IC probe was emitted.
-    #[allow(clippy::too_many_arguments)]
+    /// Both property operations borrow r13/r14 for the version and IC
+    /// tables. On a miss the cold task restores them, and rax still holds
+    /// the receiver. Reads return their result directly in rax.
     fn prop_ic_probe(
         &mut self,
         obj: u16,
-        dst: u16,
-        is_call: bool,
-        is_apply: bool,
+        probe: IcProbe,
         ip: u32,
-        done: DynamicLabel,
         miss_lbl: DynamicLabel,
     ) -> Option<(u32, bool)> {
-        use super::super::{emit_ic_probe, IcProbe, JIT_IC_STRIDE, JIT_IC_WAYS};
+        use super::super::{emit_ic_probe, JIT_IC_STRIDE, JIT_IC_WAYS};
         let &(site, direct) = self.f.ic_sites.get(&ip)?;
-        let _heap = self.f.heap?;
-        if is_call || is_apply {
-            let stub = if is_apply {
-                self.shared.fn_get_apply as i64
-            } else {
-                self.shared.fn_get_call as i64
-            };
-            let miss = self.ops.new_dynamic_label();
-            dynasm!(self.ops
-                ; mov rax, [rbx + 8 * obj as i32]
-                ; mov r10, QWORD stub
-                ; call r10
-                ; .bytes crate::codegen::CMP_DEOPT
-                ; je => miss
-                ; mov [rbx + 8 * dst as i32], rax
-                ; jmp => done
-                ; => miss
-            );
-        }
         let off = (site as usize * JIT_IC_WAYS * JIT_IC_STRIDE) as i32;
         let c3 = self.c3;
         let hit = self.ops.new_dynamic_label();
         if self.save_ic_r13 {
-            dynasm!(self.ops ; mov [rsp + c3], r13);
+            frame_mov!(self.ops, rsp, c3, 13, store);
         }
         if self.save_ic_r14 {
-            dynasm!(self.ops ; mov [rsp + c3 + 8], r14);
+            frame_mov!(self.ops, rsp, c3 + 8, 14, store);
         }
         dynasm!(self.ops
             ; mov r13, [rdi + crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32]
             ; mov r14, [rdi + crate::vm::host_api::JIT_IC_TABLE_RAW_OFFSET as i32]
         );
-        emit_ic_probe(&mut self.ops, IcProbe::Get { dst }, obj, off, hit, None, direct);
+        emit_ic_probe(&mut self.ops, probe, obj, off, hit, None, direct);
         dynasm!(self.ops
             ; jmp => miss_lbl
             ; => hit
         );
         if self.save_ic_r13 {
-            dynasm!(self.ops ; mov r13, [rsp + c3]);
+            frame_mov!(self.ops, rsp, c3, 13, load);
         }
         if self.save_ic_r14 {
-            dynasm!(self.ops ; mov r14, [rsp + c3 + 8]);
-        }
-        Some((site, direct))
-    }
-
-    /// Emit a slow property store's inline cache probe (`emit_ic_probe(IcProbe::Set)`).
-    /// On IC hit, restores `r13`/`r14` (if saved) and falls through to `done`.
-    /// On miss, jumps to `miss_lbl` with `rax` = receiver bits and `r13`/`r14`
-    /// still loaded (`versions`/`ic_table`).
-    fn set_prop_ic_probe(
-        &mut self,
-        obj: u16,
-        val: u16,
-        ip: u32,
-        miss_lbl: DynamicLabel,
-    ) -> Option<(u32, bool)> {
-        use super::super::{emit_ic_probe, IcProbe, JIT_IC_STRIDE, JIT_IC_WAYS};
-        let (site, direct) = *self.f.ic_sites.get(&ip)?;
-        let _heap = self.f.heap?;
-        let off = (site as usize * JIT_IC_WAYS * JIT_IC_STRIDE) as i32;
-        let c3 = self.c3;
-        let hit = self.ops.new_dynamic_label();
-        if self.save_ic_r13 {
-            dynasm!(self.ops ; mov [rsp + c3], r13);
-        }
-        if self.save_ic_r14 {
-            dynasm!(self.ops ; mov [rsp + c3 + 8], r14);
-        }
-        dynasm!(self.ops
-            ; mov r13, [rdi + crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32]
-            ; mov r14, [rdi + crate::vm::host_api::JIT_IC_TABLE_RAW_OFFSET as i32]
-        );
-        emit_ic_probe(
-            &mut self.ops,
-            IcProbe::Set {
-                val,
-                gen_lane: self.f.gen_lane,
-            },
-            obj,
-            off,
-            hit,
-            None,
-            direct,
-        );
-        dynasm!(self.ops
-            ; jmp => miss_lbl
-            ; => hit
-        );
-        if self.save_ic_r13 {
-            dynasm!(self.ops ; mov r13, [rsp + c3]);
-        }
-        if self.save_ic_r14 {
-            dynasm!(self.ops ; mov r14, [rsp + c3 + 8]);
+            frame_mov!(self.ops, rsp, c3 + 8, 14, load);
         }
         Some((site, direct))
     }
@@ -4824,7 +4747,7 @@ impl Em<'_> {
                         let miss = self.ops.new_dynamic_label();
                         let done = self.ops.new_dynamic_label();
                         let (ic_site, ic_direct) = self
-                            .set_prop_ic_probe(obj, val, ip, miss)
+                            .prop_ic_probe(obj, IcProbe::Set { val, gen_lane: self.f.gen_lane }, ip, miss)
                             .expect("checked ic_sites and heap");
                         dynasm!(self.ops ; => done);
                         if let Some(done_li) = done_li {
@@ -4943,11 +4866,18 @@ impl Em<'_> {
                             );
                         }
                         self.ensure_window_reg(obj, obj_v);
+                        // Only legacy prototype probes materialize a window
+                        // result. Avoid a store/load pair on normal IC hits.
+                        let mut reload = false;
+                        let mut window_hit = || {
+                            reload = true;
+                            done
+                        };
                         if let Some(clane) = self.f.class_read.get(&ip).copied() {
-                            super::super::proto_mem::emit_class_read_get(&mut self.ops, obj, dst, &clane, done);
+                            super::super::proto_mem::emit_class_read_get(&mut self.ops, obj, dst, &clane, window_hit());
                         }
                         if str_char_code_at {
-                            super::super::emit_misc::emit_inline_str_prop_char_code_at(&mut self.ops, obj, dst, done);
+                            super::super::emit_misc::emit_inline_str_prop_char_code_at(&mut self.ops, obj, dst, window_hit());
                         } else if str_slot_ptr != 0 && heap.str_proto_ver != u32::MAX {
                             super::super::emit_misc::emit_inline_str_proto_prop(
                                 &mut self.ops,
@@ -4955,7 +4885,7 @@ impl Em<'_> {
                                 dst,
                                 heap.str_proto_ver,
                                 str_slot_ptr,
-                                done,
+                                window_hit(),
                             );
                         }
                         if !array_first && arr_slot_ptr != 0 && heap.arr_proto_ver != u32::MAX {
@@ -4965,7 +4895,7 @@ impl Em<'_> {
                                 dst,
                                 heap.arr_proto_ver,
                                 arr_slot_ptr,
-                                done,
+                                window_hit(),
                             );
                         }
                         if let Some(ki) = kind_idx {
@@ -4976,18 +4906,30 @@ impl Em<'_> {
                                 ki as usize,
                                 &heap.kind_proto_vers,
                                 &heap.kind_proto_slot_ptrs,
-                                done,
+                                window_hit(),
                             );
                         }
-                        let ic_miss = self.prop_ic_probe(obj, dst, is_call, is_apply, ip, done, miss);
+                        if (is_call || is_apply) && self.f.ic_sites.contains_key(&ip) {
+                            let stub = if is_apply { self.shared.fn_get_apply } else { self.shared.fn_get_call };
+                            frame_mov!(self.ops, rbx, 8 * obj as i32, RAX, load);
+                            dynasm!(self.ops
+                                ; mov r10, QWORD stub as i64
+                                ; call r10
+                                ; .bytes crate::codegen::CMP_DEOPT
+                                ; jne => join
+                            );
+                        }
+                        let ic_miss = self.prop_ic_probe(obj, IcProbe::Get { dst: None }, ip, miss);
                         if ic_miss.is_none() {
                             dynasm!(self.ops ; jmp => miss);
+                        } else if reload {
+                            dynasm!(self.ops ; jmp BYTE => join);
                         }
-                        dynasm!(self.ops
-                            ; => done
-                            ; mov rax, [rbx + 8 * dst as i32]
-                            ; => join
-                        );
+                        if reload {
+                            dynasm!(self.ops ; => done);
+                            frame_mov!(self.ops, rbx, 8 * dst as i32, RAX, load);
+                        }
+                        dynasm!(self.ops ; => join);
                         self.deferred_cold.push(ColdTask::CallOutPropMiss {
                             lbl: miss,
                             join,

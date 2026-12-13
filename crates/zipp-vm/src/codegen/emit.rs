@@ -552,8 +552,9 @@ pub(crate) fn emit_dcmp(
 #[derive(Clone, Copy)]
 pub(crate) enum IcProbe {
     /// `dst = recv.name` — walks the guarded proto-chain hops, because a read
-    /// may resolve on a prototype.
-    Get { dst: u16 },
+    /// may resolve on a prototype. Tier O consumes the result in rax
+    /// without a window destination. Other tiers write it to the window.
+    Get { dst: Option<u16> },
     /// `recv.name = val` — no hop walk: the miss helper only ever fills OWN ways
     /// for a store (`IcEntry::own`), since identity plus the receiver's version
     /// fully guard an own writable data slot. `gen_lane`: the heap keeps
@@ -819,6 +820,12 @@ pub(crate) fn emit_ic_probe(
     acc: Option<dynasmrt::DynamicLabel>,
     direct_miss: bool,
 ) {
+    fn store_result(ops: &mut crate::codegen::X64Asm, dst: Option<u16>) {
+        if let Some(dst) = dst {
+            dynasm!(ops ; mov [rbx + dreg(dst)], rax);
+        }
+    }
+
     if direct_miss {
         // The stable site has proved identity-thrashing while its guarded
         // shape-slot memo hits. Enter the unchanged miss-helper sequence with
@@ -965,7 +972,9 @@ pub(crate) fn emit_ic_probe(
                 ; mov rcx, [r10 + hot_vals]           // live vals base (already in r10!)
                 ; and edx, 0x00FF_FFFF                // slot (low 24)
                 ; mov rax, [rcx + rdx*8]              // vals[slot] (CALL-FREE)
-                ; mov [rbx + dreg(dst)], rax
+            );
+            store_result(ops, dst);
+            dynasm!(ops
                 ; jmp => cont
                 ; => hit_absent
                 ; cmp DWORD [r10 + hot_fid], crate::heap::FID_MIRROR_NONE as i32
@@ -985,7 +994,9 @@ pub(crate) fn emit_ic_probe(
                 ; je => skip
                 ; => absent_ok
                 ; mov rax, QWORD crate::value::Value::UNDEFINED.bits() as i64
-                ; mov [rbx + dreg(dst)], rax
+            );
+            store_result(ops, dst);
+            dynasm!(ops
                 ; jmp => cont
                 ; => skip
             );
@@ -1062,10 +1073,10 @@ pub(crate) fn emit_ic_probe(
         ; and edx, 0x00FF_FFFF                // slot (low 24)
     );
     match probe_kind {
-        IcProbe::Get { dst } => dynasm!(ops
-            ; mov rax, [rcx + rdx*8]          // vals[slot] (CALL-FREE)
-            ; mov [rbx + dreg(dst)], rax
-        ),
+        IcProbe::Get { dst } => {
+            dynasm!(ops ; mov rax, [rcx + rdx*8]);
+            store_result(ops, dst);
+        }
         IcProbe::Set { val, gen_lane } => {
             // The store, then the nursery value-grain barrier for a heap value
             // into a holder that is not young, as the shape-way hit above runs

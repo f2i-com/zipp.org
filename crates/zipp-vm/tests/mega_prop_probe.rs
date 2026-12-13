@@ -49,6 +49,36 @@ console.log(walk(48000),hits);
 }
 
 #[test]
+fn named_read_results_survive_intervening_calls_and_shadowing() {
+    let out = zipp_vm::run(
+        r#"
+        "use strict";
+        function f() {}
+        function replace(o, i) { o.value = { id: i + 1 }; }
+        function read(o, fn, i, call, apply) {
+            const old = o.value, c = fn.call, a = fn.apply;
+            replace(o, i);
+            if (old.id !== i || c !== call || a !== apply) throw i;
+        }
+        const o = { value: { id: 0 } };
+        for (let i = 0; i < 12000; ++i)
+            read(o, f, i, Function.prototype.call, Function.prototype.apply);
+        const x = {}, y = {};
+        f.call = x;
+        f.apply = y;
+        for (let i = 12000; i < 24000; ++i) read(o, f, i, x, y);
+        delete f.call;
+        delete f.apply;
+        read(o, f, 24000, Function.prototype.call, Function.prototype.apply);
+        console.log(o.value.id);
+        "#,
+    )
+    .expect("compiles");
+    assert_eq!(out.error, None, "{:?}", out.errput);
+    assert_eq!(out.output, ["24001"]);
+}
+
+#[test]
 fn deleting_a_literal_key_keeps_other_instances_and_later_writes_intact() {
     let out = zipp_vm::run(r#"
         function make(i) { return { field: i }; }
