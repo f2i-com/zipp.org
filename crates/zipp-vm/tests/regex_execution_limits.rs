@@ -750,9 +750,19 @@ fn left_deep_rope_scratch_is_bounded_and_released() {
         }
     "#;
 
-    // The UTF-16 output copy alone fits. The iterative traversal's pending
-    // stack must also be charged before geometric growth on this left spine.
-    assert_regex_memory_failure(source, "scanLeftDeep", 32 * 1024);
+    // Single-unit appends now pack into short chunks, so this particular
+    // subject no longer needs a pending stack of 8192 entries.
+    assert_regex_completes(source, "scanLeftDeep", 32 * 1024);
+
+    // Keep exercising the full left spine with leaves beyond the packing
+    // limit. The UTF-16 output (270593 units) alone fits, but the traversal
+    // stack must still be charged before geometric growth.
+    let deep = source.replace(
+        r#"leftDeepSubject + "é""#,
+        r#"leftDeepSubject + "é".repeat(33)"#,
+    );
+    let source = deep.as_str();
+    assert_regex_memory_failure(source, "scanLeftDeep", 544 * 1024);
 
     let mut state = embed::compile_script(source).expect("script compiles");
     state.run_init().expect("script initializes");
@@ -760,11 +770,11 @@ fn left_deep_rope_scratch_is_bounded_and_released() {
     let baseline = state.heap_bytes();
     // One copy + traversal stack fits; two simultaneously retained copies do
     // not. Sequential scans prove both scoped reservations unwind on success.
-    state.set_heap_limit(baseline + 88 * 1024);
+    state.set_heap_limit(baseline + 600 * 1024);
     let value = state
         .call_slot(slot(&state, "scanLeftDeepTwice"), &[])
         .expect("left-deep traversal reservations are reused");
-    assert_eq!(value, HostValue::String("8449,false,false".into()));
+    assert_eq!(value, HostValue::String("270593,false,false".into()));
     assert_eq!(state.resource_limit_error(), None);
 }
 

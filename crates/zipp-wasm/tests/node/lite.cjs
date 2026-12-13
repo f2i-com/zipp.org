@@ -77,6 +77,60 @@ try {
   `);
   assert.deepEqual(e.takeOutput(), ["variant checks passed"]);
 } finally { e.dispose(); e.free(); }
+
+// Keep the roots alive and measure before any comparison or character
+// access can flatten the ropes. Use the default heap and instruction limits.
+const retained = new Engine();
+try {
+  retained.initScript(String.raw`
+    const saved = [];
+    for (let i = 0; i < 440; ++i) {
+      let text = "";
+      for (let j = 0; j < 5000; ++j) {
+        text += "A".charAt(0) + "A".charAt(0);
+      }
+      saved.push(text);
+    }
+    function verifyRetained() {
+      const expected = "A".repeat(10000);
+      for (const text of saved) if (text !== expected) return false;
+      return saved.length === 440;
+    }
+  `);
+  const {heapBytes} = retained.resourceUsage();
+  assert.ok(heapBytes > 0 && heapBytes < 64 * 1024 * 1024, `retained heap: ${heapBytes}`);
+  assert.equal(retained.callFunction("verifyRetained", []), true);
+} finally { retained.dispose(); retained.free(); }
+
+// Append surrogate halves on opposite sides of a chunk boundary and keep
+// the original prefix alive while extending both branches.
+const seams = new Engine();
+try {
+  seams.initScript(String.raw`
+    const tails = [];
+    for (let i = 0; i < 100; i++) {
+      let text = "";
+      for (let j = 0; j < 5000; j++) text += "\ud83d".charAt(0) + "\ude03".charAt(0);
+      tails.push(text);
+    }
+    function verifyPairs() {
+      const expected = "\ud83d\ude03".repeat(5000);
+      for (const text of tails) if (text !== expected) return false;
+      return tails.length === 100;
+    }
+    let part = "a";
+    for (let i = 0; i < 255; ++i) part += "\ud83d\ude03";
+    part += "\ud83d";
+    const saved = part;
+    part += "\ude03";
+    const other = saved + "!";
+    const expected = "a" + "\ud83d\ude03".repeat(255);
+    if (saved !== expected + "\ud83d" || part !== expected + "\ud83d\ude03" ||
+        other !== expected + "\ud83d!") throw new Error("broken concatenation seam");
+  `);
+  assert.ok(seams.resourceUsage().heapBytes < 64 * 1024 * 1024);
+  assert.equal(seams.callFunction("verifyPairs", []), true);
+} finally { seams.dispose(); seams.free(); }
 if (lite) {
   const py = new Engine();
   try { assert.throws(() => py.initSource("print(42)", "python"), /python|Python/); }

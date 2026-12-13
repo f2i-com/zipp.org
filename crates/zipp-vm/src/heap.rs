@@ -23055,7 +23055,53 @@ impl Heap {
         if len == 0 {
             return INTERN_EMPTY;
         }
+        // On crossing a 256-unit boundary, pack a run of tiny appends.
+        // Most concatenations need only the length check. Never flatten
+        // the whole accumulator: repeatedly copying it would be quadratic.
+        if len >= 256 && len % 256 < 32 {
+            if let Some(node) = self.pack_cons_tail(left, right, len) {
+                return node;
+            }
+        }
         self.alloc(HeapObj::Cons { left, right, len })
+    }
+
+    #[inline(never)]
+    fn pack_cons_tail(&mut self, mut prefix: u32, right: u32, len: usize) -> Option<u32> {
+        let mut units = self.str_units(right)?;
+        if units <= len % 256 || units > 32 {
+            return None;
+        }
+        // Walk only the left spine. A tiny fragment may itself be a rope,
+        // e.g. two surrogate halves. Previously packed chunks and saved
+        // prefixes are never mutated. Every index costs at least one unit.
+        let mut parts = [0; 256];
+        parts[0] = right;
+        let mut n = 1;
+        while let HeapObj::Cons { left, right, .. } = *self.get(prefix) {
+            let k = self.str_units(right)?;
+            if k == 0 || k > 32 || units + k > parts.len() {
+                break;
+            }
+            parts[n] = right;
+            n += 1;
+            units += k;
+            prefix = left;
+        }
+        if n < 8 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(units);
+        for &idx in parts[..n].iter().rev() {
+            match self.get(idx) {
+                HeapObj::Str(s) => wtf8_push(&mut bytes, s.as_bytes()),
+                _ => self.write_wtf8(idx, &mut bytes),
+            }
+        }
+        let tail = JsStr::from_wtf8(bytes);
+        debug_assert_eq!(tail.units(), units);
+        let right = self.alloc_str_settled(tail);
+        Some(self.alloc(HeapObj::Cons { left: prefix, right, len }))
     }
 
     /// Concatenate two string-likes into a fresh FLAT string. Used by `+` for
@@ -24138,6 +24184,32 @@ pub(crate) mod gcoracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_rope_appends_bound_the_retained_chain_and_preserve_shared_prefixes() {
+        let mut heap = Heap::new();
+        let mut head = heap.alloc_str("x".repeat(256));
+        let mut snapshots = Vec::new();
+        for len in 257..=10_000 {
+            head = heap.alloc_cons(head, b'x' as u32, len);
+            if matches!(len % 256, 0 | 255) {
+                snapshots.push((head, len));
+            }
+        }
+        let mut cursor = head;
+        let mut depth = 0;
+        while let HeapObj::Cons { left, .. } = *heap.get(cursor) {
+            depth += 1;
+            cursor = left;
+        }
+        assert!(depth < 64, "retained {depth} concatenations");
+        snapshots.push((head, 10_000));
+        for (idx, len) in snapshots {
+            let mut text = Vec::new();
+            heap.write_wtf8(idx, &mut text);
+            assert_eq!(text, vec![b'x'; len]);
+        }
+    }
 
     #[test]
     fn copied_text_preserves_interning_and_utf16_length() {
