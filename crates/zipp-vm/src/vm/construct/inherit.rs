@@ -1280,23 +1280,30 @@ impl<'p> Vm<'p> {
                             "TypeError: Abstract class TypedArray not directly constructable",
                         ));
                     }
-                    // A non-class parent is the base that creates the object: a
-                    // Proxy or a bound function through its own [[Construct]]
-                    // (which reads, or not, newTarget.prototype itself),
-                    // anything else as its OrdinaryCreateFromConstructor, which
-                    // reads it first.
-                    let constructs_itself = self.proxy_parts(cval.heap_index()).is_some()
-                        || matches!(self.heap.get(cval.heap_index()), HeapObj::Bound { .. });
-                    if constructs_itself {
+                    // Proxies and bound functions perform [[Construct]] with
+                    // the original newTarget. The Proxy intrinsic also creates
+                    // its own result, even when given a writable .prototype
+                    // that aliases another intrinsic's prototype.
+                    let index = cval.heap_index();
+                    let main = self.realm_ctor_main.get(&index).copied().unwrap_or(index);
+                    if (main == self.proxy_ctor && main != 0)
+                        || self.proxy_parts(index).is_some()
+                        || matches!(self.heap.get(index), HeapObj::Bound { .. })
+                    {
                         self.pending_ctor_proto.remove(&obj.heap_index());
-                    } else {
-                        self.settle_pending_ctor_proto(obj, cval)?;
+                        if !self.is_constructor(cval) {
+                            return Err(Thrown::from_static(
+                                "TypeError: the superclass is not a constructor",
+                            ));
+                        }
+                        return self.construct_with_newtarget(cval, args, new_target);
                     }
+                    self.settle_pending_ctor_proto(obj, cval)?;
                     // `super(...)` to a BUILT-IN EXOTIC parent (`class X extends Set/…`):
                     // brand the plain-Object instance with the builtin's internal
                     // representation so its methods work and it is a real instanceof. The
                     // instance keeps its own (subclass) prototype, recorded in proto_of.
-                    if self.brand_builtin_subclass(cval, obj, args)? {
+                    if self.brand_builtin_subclass(cval, main, obj, args)? {
                         return Ok(obj);
                     }
                     // `class X extends SuppressedError`: super(error, suppressed, msg)
@@ -1372,31 +1379,6 @@ impl<'p> Vm<'p> {
                             let errors_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
                             self.install_agg_errors(obj, errors_arg)?;
                         }
-                    }
-                    // `class X extends someProxy`: SuperCall is
-                    // `Construct(parent, args, newTarget)`, so the PROXY's
-                    // [[Construct]] runs — its `construct` trap, or (trap-less) the
-                    // forward to its target. The result IS the instance: with
-                    // newTarget still the derived class, OrdinaryCreateFromConstructor
-                    // gives it the derived prototype, and `super_ctor_complete`
-                    // rebinds `this` to it. Without this arm the parent constructor
-                    // never ran at all and `this` kept the pre-made empty object
-                    // (staging/sm/class/superCall{BaseInvoked,ProperBase}.js).
-                    //
-                    // A bound function likewise: its [[Construct]] constructs
-                    // its target with the bound arguments in front and this
-                    // newTarget, and ignores the bound `this`. It was CALLED
-                    // here, with the instance as a `this` a bound function
-                    // does not take: a bound class threw "is not a function",
-                    // and a bound function ran on its bound `this`, leaving
-                    // the instance untouched.
-                    if constructs_itself {
-                        if !self.is_constructor(cval) {
-                            return Err(Thrown::from_static(
-                                "TypeError: the superclass is not a constructor",
-                            ));
-                        }
-                        return self.construct_with_newtarget(cval, args, new_target);
                     }
                     // `class X extends f` where f is a PLAIN user function: super(...)
                     // must actually INVOKE the parent with this = the instance and the

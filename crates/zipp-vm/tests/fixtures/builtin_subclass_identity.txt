@@ -7,3 +7,6 @@ user:RegExp:true:1:true:42
 user:Map:true:1:true:42
 user:Set:true:1:true:42
 user:Promise:true:1:true:42
+proxy:Number:7:42
+proxy:RegExp:7:42
+proxy:Map:7:42

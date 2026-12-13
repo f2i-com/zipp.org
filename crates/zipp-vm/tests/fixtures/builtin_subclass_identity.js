@@ -10,3 +10,16 @@
       calls + ':' + (target === Child) + ':' + shared.field);
   }
 })();
+(() => {
+  try {
+    for (const Base of [Number, RegExp, Map]) {
+      Proxy.prototype = Base.prototype;
+      class Wrapped extends Proxy { field = 42; }
+      const target = {value: 6};
+      const wrapped = new Wrapped(target, {get: (obj, key) => obj[key] + 1});
+      console.log('proxy:' + Base.name + ':' + wrapped.value + ':' + target.field);
+    }
+  } finally {
+    delete Proxy.prototype;
+  }
+})();

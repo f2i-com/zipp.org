@@ -1570,21 +1570,16 @@ impl<'p> Vm<'p> {
     /// (subclass) prototype is captured first and re-recorded in `proto_of` (so subclass
     /// methods/fields still resolve — exotic get_member walks proto_of when present), and
     /// later field initializers write named props into the exotic `arr_props` side table.
-    /// Returns `true` when `cval` was a recognised builtin exotic ctor (and obj branded).
+    /// Returns `true` when `ci` was a recognised builtin exotic ctor (and obj branded).
     pub(crate) fn brand_builtin_subclass(
         &mut self,
-        cval: Value,
+        original: Value,
+        ci: u32,
         obj: Value,
         args: &[Value],
     ) -> Result<bool, Thrown> {
-        if !cval.is_heap() {
-            return Ok(false);
-        }
-        // Realm facades use the main intrinsic for branding. The promise
-        // executor below still needs the realm of the original constructor.
-        let original = cval;
-        let ci = cval.heap_index();
-        let ci = self.realm_ctor_main.get(&ci).copied().unwrap_or(ci);
+        // Use the main intrinsic for branding and the original realm
+        // for a promise executor.
         if ci == 0 {
             return Ok(false);
         }
