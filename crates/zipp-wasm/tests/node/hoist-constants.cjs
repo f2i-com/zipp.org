@@ -368,9 +368,10 @@ function scan(body, pool, lite, candidates) {
         sites.push({ at, entry, canCompact: true })
         continue
       }
-      // Keep short literals in Lite expressions available for folding.
-      // An encoding of four or more bytes saves at least two per use.
-      const canPool = !lite || r.at - at >= 4 || (next >= 0x36 && next <= 0x3e) || next === 0x21 ||
+      // Repeated i32 offsets in address arithmetic can justify a short
+      // global even with a two-byte immediate. Keep short i64 operands in
+      // Lite expressions available for folding.
+      const canPool = !lite || op === 0x41 || r.at - at >= 4 || (next >= 0x36 && next <= 0x3e) || next === 0x21 ||
           next === 0x22 || next === 0x0b || next === 0x0f
       // Constant shifts and rotations can shorten i64 literals even in
       // small bodies. Keep doubles in those bodies available for folding.
@@ -503,7 +504,6 @@ function hoistConstants(input, lite = false) {
       for (const { entry, canCompact } of sites) {
         const literal = entry.base || entry.offset || entry.tag || entry
         if (literal.get || literal.bytes.length <= 2) continue
-        if (lite && literal.bytes.length <= 3) continue
         literal.uses = (literal.uses || 0) + 1
         const fallback = (canCompact && literal.compact) || literal.bytes
         const previous = gains.get(literal) ?? -literal.bytes.length - 3
@@ -511,16 +511,14 @@ function hoistConstants(input, lite = false) {
       }
     }
     const order = (a, b) => Buffer.compare(a.bytes, b.bytes)
-    if (!lite) {
-      // Each short slot saves one more byte per use over a wide slot.
-      // When a wide definition would lose space, compare against leaving
-      // the literal inline instead. Lite retains its original short indices.
-      const benefit = e => e.uses + Math.min(0, gains.get(e))
-      const ranked = [...gains.keys()].filter(e => benefit(e) > 0)
-        .sort((a, b) => benefit(b) - benefit(a) || order(a, b))
-      chosen.length = 0
-      chosen.push(...ranked.slice(0, 128 - count))
-    }
+    // Each short slot saves one more byte per use over a wide slot.
+    // When a wide definition would lose space, compare against leaving
+    // the literal inline instead. This includes three-byte i32 constants.
+    const benefit = e => e.uses + Math.min(0, gains.get(e))
+    const ranked = [...gains.keys()].filter(e => benefit(e) > 0)
+      .sort((a, b) => benefit(b) - benefit(a) || order(a, b))
+    chosen.length = 0
+    chosen.push(...ranked.slice(0, 128 - count))
     for (const entry of chosen) gains.delete(entry)
     const wide = [...gains.keys()].filter(e => gains.get(e) > 0)
       .sort((a, b) => gains.get(b) - gains.get(a) || order(a, b))

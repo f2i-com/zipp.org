@@ -266,7 +266,23 @@ assert.equal(many.length - pooled.length, 120 * (4 * repetitions - 9) - 1)
   assert(!capped.includes(Buffer.from([0x23, ...leb(1152), 0x7c])))
 }
 
-// Lite keeps the last short slot and adds at most 384 wide numeric globals,
+// A three-byte i32 offset saves one byte only with a short global index.
+// Put its fourteen uses at 127 and six uses of the longer operand at 128.
+// Ranking just by the initial saving would put the longer operand first.
+{
+  const add = (n, count) => Array(count).fill([0x41, ...literal(n).slice(1), 0x6a]).flat()
+  const src = singleLiteral([
+    0x41, 0, ...add(0x12345678n, 6), ...add(512n, 14), 0xad,
+  ], 0, 127)
+  for (const lite of [false, true]) {
+    const packed = hoistConstants(src, lite)
+    assert.equal(run(packed), run(src))
+    assert(packed.includes(Buffer.from(Array(14).fill([0x23, 127, 0x6a]).flat())))
+    assert(packed.includes(Buffer.from(Array(6).fill([0x23, 128, 1, 0x6a]).flat())))
+  }
+}
+
+// Lite fills the last short slot and adds at most 384 wide numeric globals,
 // even when one more literal would save space.
 {
   const terms = Array.from({ length: 386 }, (_, i) => {
