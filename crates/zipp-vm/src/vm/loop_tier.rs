@@ -1574,6 +1574,21 @@ h!(
     }
 );
 
+h!(
+    /// Two global loads and a forward loop test. Keep the ordinary load
+    /// operands intact so doubles, coercions and TDZ take their usual path.
+    h_globals_lt_jump,
+    |cx| {
+        let (x, y) = (*cx.global(cx.d()), *cx.global(cx.k() as u32));
+        if !ints(x, y) {
+            return again!(cx, h_load_global2);
+        }
+        cx.put(cx.c(), x);
+        cx.put(cx.a(), y);
+        go(cx, cx.after(if (x as i32) < (y as i32) { 3 } else { (cx.k() >> 32) as usize }))
+    }
+);
+
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 h!(
     /// `x ^= x << n` or `x ^= x >>> n` on a plain global. Both loads
@@ -5390,6 +5405,14 @@ fn decode(
             op(h_store_global, src, 0, 0, idx, 0)
         }
         Instr::FuseLoadGlobal2 { dst, idx, dst2, idx2 } if global(idx) && global(idx2) => {
+            if let Some(&Instr::JumpIfNotLt { a, b, target }) = code.get(ip + 2) {
+                if a == dst && b == dst2 && dst != dst2 && !jump_targets[ip + 2]
+                    && fits(target) && target as usize > ip + 2
+                {
+                    let k = idx2 as u64 | (((target as usize - ip) as u64) << 32);
+                    return op(h_globals_lt_jump, dst2, 0, dst, idx, k);
+                }
+            }
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
             if idx == idx2 && dst != dst2 && ip + 5 < code.len() {
                 if let (

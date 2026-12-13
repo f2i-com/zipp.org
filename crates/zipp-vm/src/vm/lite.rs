@@ -1758,17 +1758,22 @@ impl<'p> Vm<'p> {
                 }
                 self.maybe_gc();
                 top = self.frames.len() - 1;
-                func_id = self.frames[top].func;
-                if !self.lite_eligible(func_id) {
-                    short_entry!();
-                    exit!(LiteStep::Exit(LiteExit::Resume));
-                }
-                if !FULL && self.lite_is_full(func_id) {
-                    exit!(LiteStep::Full);
+                let caller = self.frames[top].func;
+                // A recursive caller in the small loop shares this code.
+                // Its frame and captured variables still change as usual.
+                if FULL || caller != func_id {
+                    func_id = caller;
+                    if !self.lite_eligible(func_id) {
+                        short_entry!();
+                        exit!(LiteStep::Exit(LiteExit::Resume));
+                    }
+                    if !FULL && self.lite_is_full(func_id) {
+                        exit!(LiteStep::Full);
+                    }
+                    code = self.lite_fn_code(func_id);
                 }
                 base = self.frames[top].base;
                 ip = self.frames[top].ip;
-                code = self.lite_fn_code(func_id);
                 upv = crate::vm::dispatch::UpvalCache::EMPTY;
             }};
         }
@@ -2660,22 +2665,24 @@ impl<'p> Vm<'p> {
                     steps += LITE_CALL_STEPS;
                     // The main loop's frame-transition safe point.
                     self.maybe_gc();
-                    if !self.lite_eligible(fid) {
-                        // The callee runs in the main loop, and the caller
-                        // after it until its next frame transition.
-                        self.lite_handed_over(func_id);
-                        exit!(LiteStep::Exit(LiteExit::Resume));
-                    }
-                    if !FULL && self.lite_is_full(fid) {
-                        exit!(LiteStep::Full);
+                    if FULL || fid != func_id {
+                        if !self.lite_eligible(fid) {
+                            // The callee runs in the main loop, and the caller
+                            // after it until its next frame transition.
+                            self.lite_handed_over(func_id);
+                            exit!(LiteStep::Exit(LiteExit::Resume));
+                        }
+                        if !FULL && self.lite_is_full(fid) {
+                            exit!(LiteStep::Full);
+                        }
+                        func_id = fid;
+                        code = self.lite_fn_code(func_id);
                     }
                     top += 1;
                     debug_assert_eq!(top, self.frames.len() - 1);
                     debug_assert_eq!(callee_base, self.frames[top].base);
-                    func_id = fid;
                     base = callee_base;
                     ip = 0;
-                    code = self.lite_fn_code(func_id);
                     upv = crate::vm::dispatch::UpvalCache::EMPTY;
                 }
                 Instr::Return { src } => {

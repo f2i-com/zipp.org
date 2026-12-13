@@ -61,10 +61,19 @@ function replaced(n) {
 }
 out.push(replaced(4000));
 
+// 5. A pair of global loads and a forward '<' guard. The bound changes
+// from an integer to a double, then coerces once and replaces itself.
+var i = -7, end = 5000, hits = 0;
+for (; i < end; i++) {
+  if (i === 1700) end = 4000.5;
+  if (i === 3200) end = { valueOf() { hits++; end = 3500; return 3202; } };
+}
+out.push(i + ":" + hits);
+
 console.log(out.join("\n"));
 "##;
 
-const EXPECTED: &str = "1794773224\n-90000:7000:-241570\n12000:11010000111\n2399:1000:TypeError";
+const EXPECTED: &str = "1794773224\n-90000:7000:-241570\n12000:11010000111\n2399:1000:TypeError\n3500:1";
 
 /// Every switch a mode below may set, cleared before each run.
 const SWITCHES: [&str; 6] = [
