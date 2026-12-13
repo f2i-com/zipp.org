@@ -1095,11 +1095,6 @@ impl Vm<'_> {
                     root_val!(*resolve);
                     root_val!(*reject);
                 }
-                // B218: the deferred settle job roots its combinator, which
-                // owns the element values recorded eagerly.
-                Microtask::CombinatorFinish { combinator } => {
-                    root_idx!(*combinator);
-                }
                 Microtask::FinalizationCleanup { registry } => {
                     root_idx!(*registry);
                 }

@@ -1,5 +1,5 @@
 "use strict";
-// Ordering litmus for an eager Promise.all resolve-element collapse.
+// Ordering litmus for coalescing adjacent Promise.all fulfillments.
 // Every case prints a SEQUENCE; node is the oracle. The optimisation is only
 // legal if every one of these is byte-identical with it on and off.
 const log = [];
@@ -65,7 +65,7 @@ function caseMixedPending() {
 function caseInsideAJob() {
   pending++;
   const t = [];
-  // The queue is NON-empty when Promise.all runs — the eager lane must be off.
+  // The first fulfillment must stay behind the jobs already in the queue.
   Promise.resolve().then(() => {
     Promise.all([Promise.resolve(1), Promise.resolve(2)]).then(() => t.push("all"));
     Promise.resolve().then(() => t.push("g1"));

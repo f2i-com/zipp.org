@@ -1908,7 +1908,6 @@ pub(crate) enum Microtask {
     CombinatorStep {
         combinator: u32,
         index: u32,
-        kind: ReactionKind,
         arg: Value,
     },
     /// PromiseResolveThenableJob: resolving `promise` with a thenable defers
@@ -1922,15 +1921,6 @@ pub(crate) enum Microtask {
         /// their traced owner across stress collection and arbitrary `then`.
         resolve: Value,
         reject: Value,
-    },
-    /// B218: the deferred finish for a `Promise.all` whose resolve-element
-    /// jobs all ran EAGERLY at subscription (queue empty, every element
-    /// already fulfilled, no user code in any job). This single job stands
-    /// where the FIRST element job would have been queued, which puts the
-    /// result promise's reactions exactly where the spec's last element job
-    /// would have put them — see `eager_combinator_enabled`.
-    CombinatorFinish {
-        combinator: u32,
     },
     /// CleanupFinalizationRegistry job. The registry owns the callback and
     /// cleared cells; the job roots only the registry identity.

@@ -132,6 +132,28 @@ fn promise_all_direct_child() {
     );
     assert_eq!(adjacent, ["before|between|array:1,2,1,3|after|same:true"]);
 
+    // A custom then can finish its own element synchronously and queue
+    // a callback during iteration. The intrinsic prefix settles first.
+    let demoted = run_ok(
+        r#"
+        "use strict";
+        const log = [];
+        const q = Promise.resolve(42);
+        q.then = ok => {
+          ok(42);
+          Promise.resolve().then(() => log.push("tick"));
+        };
+        Object.defineProperty(Array.prototype, "then", {
+          get() { log.push("settle"); }
+        });
+        Promise.all([1, 2, q]).then(values => {
+          log.push(values.join(","));
+          console.log(log.join("|"));
+        });
+        "#,
+    );
+    assert_eq!(demoted, ["settle|tick|1,2,42"]);
+
     let arguments = run_ok(
         r#"
         "use strict";

@@ -3129,19 +3129,15 @@ impl<'p> Vm<'p> {
         self.microtasks.push_back(Microtask::AsyncResume { activation, input });
     }
 
-    /// Adjacent intrinsic Promise.all fulfillments have only one observable
-    /// effect: the final step resolves the result array. If the previous
-    /// step is still at the queue tail, it owns a distinct outstanding
-    /// count. Recording this value now cannot finish the combinator. Leave
-    /// that queued step to perform the settle at the same FIFO position,
-    /// before any later job. An intervening callback or rejection breaks
-    /// the run, and user-visible resolve-element functions never enter here.
+    /// Queue the first intrinsic Promise.all fulfillment immediately. A later
+    /// input can override `then`, call its resolver synchronously and enqueue
+    /// user code before iteration ends. The first job must stay ahead of it.
+    /// While that job remains at the tail, adjacent fulfillments can record
+    /// their values now. Its outstanding count keeps the result pending.
     fn queue_all_fulfillment(&mut self, combinator: u32, index: u32, arg: Value) {
         if eager_combinator_enabled()
             && matches!(self.microtasks.back(),
-                Some(Microtask::CombinatorStep {
-                    combinator: prior, kind: ReactionKind::Fulfill, ..
-                }) if *prior == combinator)
+                Some(Microtask::CombinatorStep { combinator: prior, .. }) if *prior == combinator)
         {
             debug_assert!(matches!(self.heap.get(combinator),
                 HeapObj::Combinator(c) if c.remaining >= 2));
@@ -3150,7 +3146,6 @@ impl<'p> Vm<'p> {
             self.microtasks.push_back(Microtask::CombinatorStep {
                 combinator,
                 index,
-                kind: ReactionKind::Fulfill,
                 arg,
             });
         }
@@ -3162,10 +3157,6 @@ impl<'p> Vm<'p> {
     /// `promise_combine`: constructor/resolve/prototype and iterator are
     /// pristine, and `p` is a plain native promise. Pending and already-settled
     /// inputs both preserve FIFO order through `queue_all_fulfillment`.
-    /// Returns `true` when the element's resolve-element job ran EAGERLY at
-    /// subscription (already-fulfilled element, empty queue — see
-    /// `eager_combinator_enabled`); the caller then owes the result promise a
-    /// queued `CombinatorFinish` in place of a synchronous settle.
     fn then_combinator_all_direct(
         &mut self,
         p: u32,
@@ -3173,11 +3164,11 @@ impl<'p> Vm<'p> {
         index: u32,
         cap_reject: Value,
         result: u32,
-    ) -> bool {
+    ) {
         debug_assert!(index <= i32::MAX as u32);
         let (state, value) = match self.heap.get(p) {
             HeapObj::Promise { state, result, .. } => (*state, *result),
-            _ => return false,
+            _ => return,
         };
         match state {
             PromiseState::Pending => {
@@ -3206,43 +3197,6 @@ impl<'p> Vm<'p> {
                 }
             }
             PromiseState::Fulfilled => {
-                // EAGER lane: the job is a pure internal record (no user code,
-                // no allocation, no queue push — `remaining` stays >= 1 while
-                // the iteration holds its own count, so `combinator_finish`
-                // cannot fire in here). With the queue EMPTY nothing can
-                // observe the collapsed job boundaries; the observable settle
-                // is deferred to a queued CombinatorFinish by the caller.
-                if eager_combinator_enabled() && self.microtasks.is_empty() {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let done = if let HeapObj::Combinator(c) = self.heap.get_mut(combinator) {
-                            debug_assert_eq!(c.kind, crate::heap::CombKind::All);
-                            let idx = index as usize;
-                            let s = &mut c.settled[idx];
-                            if *s {
-                                return true;
-                            }
-                            *s = true;
-                            c.results[idx] = value;
-                            c.remaining -= 1;
-                            c.remaining == 0
-                        } else {
-                            return true;
-                        };
-                        if value.is_heap() {
-                            self.heap.write_barrier_val(combinator, value);
-                        }
-                        if done {
-                            self.combinator_finish(combinator);
-                        }
-                        return true;
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        self.combinator_step(combinator, index, ReactionKind::Fulfill, value);
-                        return true;
-                    }
-                }
                 self.queue_all_fulfillment(combinator, index, value);
             }
             PromiseState::Rejected => {
@@ -3258,7 +3212,6 @@ impl<'p> Vm<'p> {
                 });
             }
         }
-        false
     }
 
     // ── Promise combinators ──
@@ -3689,10 +3642,6 @@ impl<'p> Vm<'p> {
         // combinator itself.
         let element_roots = self.host_result_roots.len();
         let mut native_work = 0u64;
-        // Whether any resolve-element job ran eagerly at subscription (see
-        // `eager_combinator_enabled`): the result promise then owes its settle
-        // to a queued CombinatorFinish instead of the synchronous tail call.
-        let mut eager_used = false;
         let direct_all = arr_fast && intrinsic_resolve && kind == CombKind::All && promise_all_direct_enabled();
         loop {
             self.host_result_roots.truncate(element_roots);
@@ -3798,7 +3747,7 @@ impl<'p> Vm<'p> {
             // path for this and all following elements.
             if direct_all && fast_pos.is_some() && index <= i32::MAX as u32 {
                 let p = self.to_promise(val);
-                eager_used |= self.then_combinator_all_direct(p, comb, index, cap_reject, result);
+                self.then_combinator_all_direct(p, comb, index, cap_reject, result);
                 continue;
             }
             self.host_result_roots.push(val);
@@ -3901,19 +3850,7 @@ impl<'p> Vm<'p> {
             } else {
                 false
             };
-            // remaining==0 with eager steps used means EVERY element was
-            // recorded eagerly (an un-run queued step would still hold its
-            // count), and the queue is still empty — so the spec's settle
-            // moment is the first element job's queue position. Defer the
-            // observable settle there; a burst-queued job after this return
-            // lands behind it, exactly as it would land behind the spec's
-            // element jobs. Without eager steps (incl. the empty iterable,
-            // which the spec settles synchronously) the tail is unchanged.
-            if now_zero && eager_used {
-                debug_assert!(self.microtasks.is_empty());
-                self.microtasks
-                    .push_back(Microtask::CombinatorFinish { combinator: comb });
-            } else {
+            if now_zero {
                 self.combinator_finish(comb);
             }
         }
@@ -4486,16 +4423,9 @@ impl<'p> Vm<'p> {
                     self.drive_async_resumed(activation, input);
                 }
             }
-            Microtask::CombinatorStep {
-                combinator,
-                index,
-                kind,
-                arg,
-            } => self.combinator_step(combinator, index, kind, arg),
-            // The deferred finish of an eagerly-recorded Promise.all (see
-            // `eager_combinator_enabled`): all element jobs already ran at
-            // subscription; this job carries only the observable settle.
-            Microtask::CombinatorFinish { combinator } => self.combinator_finish(combinator),
+            Microtask::CombinatorStep { combinator, index, arg } => {
+                self.combinator_step(combinator, index, ReactionKind::Fulfill, arg)
+            }
             Microtask::FinalizationCleanup { registry } => {
                 self.run_finalization_cleanup(registry)
             }
