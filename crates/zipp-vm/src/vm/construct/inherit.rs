@@ -1291,6 +1291,12 @@ impl<'p> Vm<'p> {
                     let main = self.realm_ctor_main.get(&index).copied().unwrap_or(index);
                     if (main == self.proxy_ctor && main != 0)
                         || self.realm_main_ctor_is_fn_like(main)
+                        // A derived DataView normally reuses the placeholder.
+                        // An observable length conversion or prototype read
+                        // needs the constructor's final buffer validation.
+                        || (main == self.dataview_ctor && main != 0
+                            && (self.pending_ctor_proto.contains_key(&obj.heap_index())
+                                || args.get(2).is_some_and(|v| v.is_heap())))
                         || self.proxy_parts(index).is_some()
                         || matches!(self.heap.get(index), HeapObj::Bound { .. })
                     {

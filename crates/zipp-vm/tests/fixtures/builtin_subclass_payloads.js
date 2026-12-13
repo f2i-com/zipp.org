@@ -65,3 +65,22 @@
   af(5).then(v => console.log('async:' + (af instanceof AsyncF) + ':' + v));
   ag(5).next().then(r => console.log('async-generator:' + (ag instanceof AsyncG) + ':' + r.value));
 })();
+(() => {
+  class View extends DataView {}
+  const buffer = new ArrayBuffer(1, {maxByteLength: 16});
+  const view = new View(buffer, {valueOf() { buffer.resize(16); return 4; }});
+  console.log('grown:' + view.byteLength);
+  const order = [];
+  const nt = new Proxy(function () {}, {
+    get(target, key) { if (key === 'prototype') order.push('proto'); return target[key]; }
+  });
+  Reflect.construct(View, [buffer,
+    {valueOf() { order.push('offset'); return 0; }},
+    {valueOf() { order.push('length'); return 4; }}
+  ], nt);
+  console.log('view-order:' + order.join(','));
+  try {
+    new View(buffer, 0, {valueOf() { buffer.resize(1); return 4; }});
+    console.log('shrink accepted');
+  } catch (e) { console.log('shrink:' + e.name); }
+})();

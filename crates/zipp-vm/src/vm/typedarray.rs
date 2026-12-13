@@ -3781,7 +3781,6 @@ impl<'p> Vm<'p> {
         let buf = self
             .as_array_buffer(a0)
             .ok_or_else(|| Thrown::from_static("TypeError: DataView requires an ArrayBuffer"))?;
-        let buf_len = self.array_buffer_len(buf);
         let byte_offset = match args.get(1) {
             Some(&v) if v != Value::UNDEFINED => self.to_index(v)?,
             _ => 0,
@@ -3796,6 +3795,7 @@ impl<'p> Vm<'p> {
                 "TypeError: Cannot construct a DataView on a detached ArrayBuffer",
             ));
         }
+        let buf_len = self.array_buffer_len(buf);
         if byte_offset > buf_len {
             return Err(Thrown::from_static("RangeError: invalid DataView offset"));
         }
