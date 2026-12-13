@@ -466,18 +466,17 @@ impl<'p> Vm<'p> {
     ) -> Option<usize> {
         let proto = self.func(fid as usize);
         let body = proto.code.get(head + 1..exit)?;
-        let [ops @ .., Instr::Add { dst: acc, a, b }, Instr::AddInt { dst, a: src, imm: 1, .. },
+        let [terms @ .., Instr::AddInt { dst, a: src, imm: 1, .. },
              Instr::Jump { target }] = body else { return None };
         let back = *target as usize;
         let reload = back != head;
-        if (reload && (head.checked_sub(1) != Some(back) || !matches!(ops, [Instr::GetIndex { .. }, ..])))
-            || *acc != *a || *dst != index || *src != index
-            || *acc == index || *acc == limit || index == limit
+        if (reload && head.checked_sub(1) != Some(back))
+            || *dst != index || *src != index || index == limit
         {
             return None;
         }
-        let (i, bound, sum) = (self.get(base, index), self.get(base, limit), self.get(base, *acc));
-        if !i.is_int() || !bound.is_int() || !sum.is_number() || i.as_int() < 0
+        let (i, bound) = (self.get(base, index), self.get(base, limit));
+        if !i.is_int() || !bound.is_int() || i.as_int() < 0
             || self.gc_stress || self.heap.gc_requested() || crate::heap::footprint_tripped()
         {
             return None;
@@ -491,6 +490,80 @@ impl<'p> Vm<'p> {
             return None;
         }
         let mut end = start + count as i32;
+        // A rolling integer mix over string code units. Neither method
+        // lookup may call user code or change during this batch.
+        if let [
+            Instr::LoadGlobal { dst: ns, idx },
+            Instr::GetProp { dst: fun, obj, name },
+            Instr::CallMethod { dst: code, obj: text, name: method, arg_base: pos, argc: 1 },
+            Instr::Bitwise { dst: mixed, a: state, b: unit, op: crate::bytecode::BitwiseOp::Xor },
+            Instr::LoadInt { dst: factor, val },
+            Instr::MathOp { dst: out, op: crate::bytecode::MathFn::Imul, callee, this_v, arg_base, argc: 2 },
+        ] = terms {
+            let Instr::GetProp { dst, obj: input, name: key } = proto.code[back] else { return None };
+            if !reload || dst != limit || input != *text || *pos != index || unit != code
+                || state != out || mixed != arg_base || mixed.checked_add(1)? != *factor
+                || ns != obj || ns != this_v || fun != callee || *fun == crate::bytecode::NO_REG
+                || proto.string_constants[key as usize] != "length"
+                || proto.string_constants[*method as usize] != "charCodeAt"
+                || proto.string_constants[*name as usize] != "imul"
+                || self.global_route_epoch != 0 || super::prof::enabled()
+            {
+                return None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.builtin_stats_enabled { return None; }
+            // Collisions (including register numbers equal modulo 64)
+            // conservatively decline the fold.
+            let mut seen = 0u64;
+            for r in [index, limit, *text, *state, *ns, *fun, *code, *mixed, *factor] {
+                let bit = 1u64.wrapping_shl(u32::from(r));
+                if seen & bit != 0 { return None; }
+                seen |= bit;
+            }
+            let receiver = self.globals[*idx as usize];
+            let (_, map) = self.ic_recv_map(receiver)?;
+            let slot = self.own_pos(map, "imul")?;
+            let cv = map.val_at(slot);
+            let native_id = native::MATH_METHOD_BASE + crate::bytecode::MathFn::Imul as u16;
+            if map.is_accessor_at(slot)
+                || !self.native_on_intrinsic_receiver(self.builtin_ns_slots[0], native_id, cv, receiver)
+                || !self.char_code_at_is_intrinsic()
+            {
+                return None;
+            }
+            let string = self.get(base, *text);
+            if !string.is_heap() { return None; }
+            let HeapObj::Str(s) = self.heap.get(string.heap_index()) else { return None };
+            if !s.is_ascii() || s.as_bytes().len() != bound.as_int() as usize { return None; }
+            let bytes = &s.as_bytes()[start as usize..end as usize];
+            let mut h = number_int32(self.get(base, *state))?;
+            let mut x = 0;
+            for &byte in bytes {
+                x = h ^ i32::from(byte);
+                h = x.wrapping_mul(*val);
+            }
+            // Preserve even the temporary registers for a meter stop
+            // immediately after the final comparison.
+            let last = Value::int(i32::from(*bytes.last()?));
+            self.set(base, *ns, receiver);
+            self.set(base, *fun, cv);
+            self.set(base, *code, last);
+            self.set(base, *mixed, Value::int(x));
+            self.set(base, *factor, Value::int(*val));
+            self.set(base, *state, Value::int(h));
+            self.set(base, index, Value::int(end));
+            self.charge_steps(count * steps);
+            return Some(if end == bound.as_int() { exit } else { head + 1 });
+        }
+        let [ops @ .., Instr::Add { dst: acc, a, b }] = terms else { return None };
+        if *acc != *a || *acc == index || *acc == limit
+            || (reload && !matches!(ops, [Instr::GetIndex { .. }, ..]))
+        {
+            return None;
+        }
+        let sum = self.get(base, *acc);
+        if !sum.is_number() { return None; }
         let mut total = sum.as_number_f64();
         // A temporary must not alias any live loop input or the accumulator.
         let temp = |r| r != index && r != limit && r != *acc;
@@ -799,14 +872,14 @@ impl<'p> Vm<'p> {
             return Ok(target as usize);
         }
         // The metered Wasm interpreter sees ordinary counted loops again
-        // on the AddInt + Jump back edge. Only an array-length reload
+        // on the AddInt + Jump back edge. Only a length reload
         // jumps to GetProp instead of the test. That reduction
         // must still be considered here, after the actual length read.
         #[cfg(all(feature = "meter-only", feature = "safe-sandbox", not(feature = "jit"), not(test)))]
         let probe = if cfg!(target_arch = "wasm32") && !BACK_EDGE {
-            matches!((target as usize).wrapping_sub(ip), 5 | 6)
+            matches!((target as usize).wrapping_sub(ip), 5 | 6 | 9)
         } else {
-            matches!((target as usize).checked_sub(ip), Some(4..=8))
+            matches!((target as usize).checked_sub(ip), Some(4..=9))
         };
         #[cfg(all(feature = "meter-only", feature = "safe-sandbox", not(feature = "jit"), not(test)))]
         if probe {
