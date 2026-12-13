@@ -775,6 +775,14 @@ pub(crate) fn emit_priv_lane(
     }
 }
 
+/// Windowed code pins both tables for the whole run and may dispatch
+/// tagged accessor ways. Tier O leaves all nonvolatile registers to its
+/// allocator and resolves accessors via the miss path.
+pub(crate) enum IcTables {
+    Pinned(Option<dynasmrt::DynamicLabel>),
+    Volatile,
+}
+
 /// Emit the 8-way inline-cache probe for one `GetProp`/`SetProp` site.
 ///
 /// On a full match this reads or writes `vals_ptr[slot]` with **no call** and
@@ -792,11 +800,10 @@ pub(crate) fn emit_priv_lane(
 /// identical to before — the tag tests sit on the chain-walk arm (Get) and
 /// between the guards and the store (Set) only.
 ///
-/// Registers: `r14` = IC table base and `r13` = the heap's parallel version
-/// array base, both pinned for the whole native run; `rbx` = the caller's
+/// Pinned registers: `r14` = IC table base and `r13` = the heap's parallel
+/// version array base. In both modes `rbx` = the caller's
 /// register window. The probe clobbers `rax` (hit only), `rcx`, `rdx`, `r8d`,
-/// `r9`, `r10` and `r11` (the identity walk touches only `r11d`; the
-/// shape-way direct form composes a 64-bit pattern in full `r11`).
+/// `r9`, `r10` and `r11`.
 ///
 /// SAFETY (`[r13 + idx*4]` is in bounds): the receiver's version is read only
 /// after the identity compare matched a FILLED way, whose `obj_bits` the miss
@@ -817,7 +824,7 @@ pub(crate) fn emit_ic_probe(
     obj: u16,
     ic_off: i32,
     cont: dynasmrt::DynamicLabel,
-    acc: Option<dynasmrt::DynamicLabel>,
+    tables: IcTables,
     direct_miss: bool,
 ) {
     fn store_result(ops: &mut crate::codegen::X64Asm, dst: Option<u16>) {
@@ -826,6 +833,28 @@ pub(crate) fn emit_ic_probe(
         }
     }
 
+    // Both paths use r9 as the way cursor. Tier O can load its base
+    // directly there. Only identity probes need versions on every hit.
+    let pinned = matches!(tables, IcTables::Pinned(_));
+    let (acc, versions, hop_ver) = match tables {
+        IcTables::Pinned(acc) => (acc, 13u8, 11u8),
+        IcTables::Volatile => {
+            if !direct_miss || super::shape_ways_enabled() {
+                dynasm!(ops ; mov r9, [rdi + crate::vm::host_api::JIT_IC_TABLE_RAW_OFFSET as i32]);
+            }
+            if !direct_miss {
+                dynasm!(ops ; mov r11, [rdi + crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32]);
+            }
+            (None, 11, 2)
+        }
+    };
+    let way_zero = |ops: &mut crate::codegen::X64Asm| {
+        if pinned {
+            dynasm!(ops ; lea r9, [r14 + ic_off]);
+        } else if ic_off != 0 {
+            dynasm!(ops ; add r9, ic_off);
+        }
+    };
     if direct_miss {
         // The stable site has proved identity-thrashing while its guarded
         // shape-slot memo hits. Enter the unchanged miss-helper sequence with
@@ -866,7 +895,7 @@ pub(crate) fn emit_ic_probe(
                 ; test r11d, r11d                     // DICT (0) never matches a shape pair
                 ; jz => skip
                 ; bts r11, 32                         // compose (1<<32)|shape
-                ; lea r9, [r14 + ic_off]              // way 0 of this site
+                ;; way_zero(ops)
                 ; mov r8d, JIT_IC_WAYS as i32
                 // B188: the 4-pair walk, identical to the GET form.
                 ; => ways
@@ -943,7 +972,7 @@ pub(crate) fn emit_ic_probe(
                 ; test r11d, r11d                     // DICT (0) never matches a shape pair
                 ; jz => skip
                 ; bts r11, 32                         // compose (1<<32)|shape
-                ; lea r9, [r14 + ic_off]              // way 0 of this site
+                ;; way_zero(ops)
                 ; mov r8d, JIT_IC_WAYS as i32
                 // B188: FOUR (pattern, slot) pairs per way — offsets are the
                 // `fill_shape_pair` layout; edx receives the matched slot.
@@ -980,7 +1009,14 @@ pub(crate) fn emit_ic_probe(
                 ; cmp DWORD [r10 + hot_fid], crate::heap::FID_MIRROR_NONE as i32
                 ; jne => skip
                 ; mov r10d, DWORD [rdi + crate::vm::host_api::JIT_OBJ_PROTO_IDX_OFFSET as i32]
-                ; mov r11d, DWORD [r13 + r10*4]
+            );
+            // The shape in r11 is dead and there are no further way
+            // retries. Only this absent case needs the prototype version.
+            if !pinned {
+                dynasm!(ops ; mov r11, [rdi + crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32]);
+            }
+            dynasm!(ops
+                ; mov r11d, DWORD [Rq(versions) + r10*4]
                 ; cmp r11d, DWORD [rdi + crate::vm::host_api::JIT_OBJ_PROTO_SETUP_VER_OFFSET as i32]
                 ; jne => skip
                 ; cmp rcx, [rdi + crate::vm::host_api::JIT_PROTO_LEN_OFFSET as i32]
@@ -1009,13 +1045,13 @@ pub(crate) fn emit_ic_probe(
     let hop = ops.new_dynamic_label();
     dynasm!(ops
         ; mov rax, [rbx + dreg(obj)]          // receiver bits (probe-invariant)
-        ; lea r9, [r14 + ic_off]              // way 0 of this site
+        ;; way_zero(ops)
         ; mov r8d, JIT_IC_WAYS as i32
         ; => probe
         ; cmp rax, [r9]                       // identity (impossible empty marker never matches)
         ; jne => next
         ; mov ecx, eax                        // recv heap idx (low 32)
-        ; mov edx, [r13 + rcx*4]              // live recv version
+        ; mov edx, [Rq(versions) + rcx*4]     // live recv version
         ; cmp edx, [r9 + 16]
         ; jne => next
     );
@@ -1040,8 +1076,10 @@ pub(crate) fn emit_ic_probe(
             ; lea r10, [r9 + 24]              // hop cursor
             ; => hop
             ; mov edx, [r10]                  // hop heap idx
-            ; mov r11d, [r13 + rdx*4]         // live hop version
-            ; cmp r11d, [r10 + 4]
+            // Tier O reuses the dead index in edx. The versions
+            // pointer in r11 must survive a retry at the next way.
+            ; mov Rd(hop_ver), [Rq(versions) + rdx*4]
+            ; cmp Rd(hop_ver), [r10 + 4]
             ; jne => next
             ; add r10, 8
             ; dec ecx

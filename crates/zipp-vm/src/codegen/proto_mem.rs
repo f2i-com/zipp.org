@@ -8489,7 +8489,7 @@ pub(crate) fn compile_proto_mem(
                     obj,
                     off,
                     cont,
-                    acc,
+                    IcTables::Pinned(acc),
                     site_emit.direct_miss,
                 );
                 // Outline the cold miss / slow / accessor / refetch tail to
@@ -8640,7 +8640,7 @@ pub(crate) fn compile_proto_mem(
                     obj,
                     off,
                     cont,
-                    acc,
+                    IcTables::Pinned(acc),
                     site_emit.direct_miss,
                 );
                 let miss_lbl = ops.new_dynamic_label();

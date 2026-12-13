@@ -245,9 +245,6 @@ struct Em<'a> {
     pending_jtabs: Vec<(DynamicLabel, Vec<DynamicLabel>)>,
     /// Out-of-line cold paths emitted after all hot basic blocks.
     deferred_cold: Vec<ColdTask>,
-    /// Whether `prop_ic`/`set_prop_ic` must spill/restore `r13`/`r14` around probes.
-    save_ic_r13: bool,
-    save_ic_r14: bool,
     /// Per-block cache of `(bytecode_reg, ssa_value)` already boxed into
     /// `[rbx + 8*r]` by an earlier unconditional `write_state` in this block.
     window_known: Vec<(u16, V)>,
@@ -1594,9 +1591,8 @@ impl Em<'_> {
         Some((cross_done, dst))
     }
 
-    /// Both property operations borrow r13/r14 for the version and IC
-    /// tables. On a miss the cold task restores them, and rax still holds
-    /// the receiver. Reads return their result directly in rax.
+    /// Hits fall through with the read result in rax. Misses jump
+    /// to the cold task with the original receiver still in rax.
     fn prop_ic_probe(
         &mut self,
         obj: u16,
@@ -1604,32 +1600,15 @@ impl Em<'_> {
         ip: u32,
         miss_lbl: DynamicLabel,
     ) -> Option<(u32, bool)> {
-        use super::super::{emit_ic_probe, JIT_IC_STRIDE, JIT_IC_WAYS};
+        use super::super::{emit_ic_probe, IcTables, JIT_IC_STRIDE, JIT_IC_WAYS};
         let &(site, direct) = self.f.ic_sites.get(&ip)?;
         let off = (site as usize * JIT_IC_WAYS * JIT_IC_STRIDE) as i32;
-        let c3 = self.c3;
         let hit = self.ops.new_dynamic_label();
-        if self.save_ic_r13 {
-            frame_mov!(self.ops, rsp, c3, 13, store);
-        }
-        if self.save_ic_r14 {
-            frame_mov!(self.ops, rsp, c3 + 8, 14, store);
-        }
-        dynasm!(self.ops
-            ; mov r13, [rdi + crate::vm::host_api::JIT_VERSIONS_RAW_OFFSET as i32]
-            ; mov r14, [rdi + crate::vm::host_api::JIT_IC_TABLE_RAW_OFFSET as i32]
-        );
-        emit_ic_probe(&mut self.ops, probe, obj, off, hit, None, direct);
+        emit_ic_probe(&mut self.ops, probe, obj, off, hit, IcTables::Volatile, direct);
         dynasm!(self.ops
             ; jmp => miss_lbl
             ; => hit
         );
-        if self.save_ic_r13 {
-            frame_mov!(self.ops, rsp, c3, 13, load);
-        }
-        if self.save_ic_r14 {
-            frame_mov!(self.ops, rsp, c3 + 8, 14, load);
-        }
         Some((site, direct))
     }
 
@@ -13174,12 +13153,6 @@ impl Em<'_> {
                     } else {
                         dynasm!(self.ops ; je => decline);
                     }
-                    if self.save_ic_r13 {
-                        dynasm!(self.ops ; mov r13, [rsp + c3]);
-                    }
-                    if self.save_ic_r14 {
-                        dynasm!(self.ops ; mov r14, [rsp + c3 + 8]);
-                    }
                     if self.f.harvest_poly && !self.stress && mega_addr.is_some() {
                         self.emit_opt_poly_harvest_hook(obj_v, f.func_id, ip, name);
                     }
@@ -13191,12 +13164,6 @@ impl Em<'_> {
                             ; => cg
                             ; mov [rsp + c3 + 48], r11
                         );
-                        if self.save_ic_r13 {
-                            dynasm!(self.ops ; mov r13, [rsp + c3]);
-                        }
-                        if self.save_ic_r14 {
-                            dynasm!(self.ops ; mov r14, [rsp + c3 + 8]);
-                        }
                         if super::opt_d3_enabled() {
                             let d3_getter_miss = self.ops.new_dynamic_label();
                             dynasm!(self.ops ; mov rdx, [rbx + 8 * obj as i32]);
@@ -13218,12 +13185,6 @@ impl Em<'_> {
                         );
                     }
                     dynasm!(self.ops ; => decline);
-                    if self.save_ic_r13 {
-                        dynasm!(self.ops ; mov r13, [rsp + c3]);
-                    }
-                    if self.save_ic_r14 {
-                        dynasm!(self.ops ; mov r14, [rsp + c3 + 8]);
-                    }
                 }
                 self.write_state_full(s);
                 dynasm!(self.ops ; => slow_written);
@@ -13250,7 +13211,6 @@ impl Em<'_> {
                 let mega_addr = (!crate::vm::icstats_enabled() && key_id != 0).then(|| self.mega_set_addr(ic_direct));
                 let decline = self.ops.new_dynamic_label();
                 let packed_fn = ((f.func_id as u64) << 32) | name as u64;
-                let c3 = self.c3;
                 dynasm!(self.ops ; => lbl);
                 if let Some(maddr) = mega_addr {
                     dynasm!(self.ops
@@ -13281,12 +13241,6 @@ impl Em<'_> {
                     ; cmp rax, r10
                     ; je => decline
                 );
-                if self.save_ic_r13 {
-                    dynasm!(self.ops ; mov r13, [rsp + c3]);
-                }
-                if self.save_ic_r14 {
-                    dynasm!(self.ops ; mov r14, [rsp + c3 + 8]);
-                }
                 if self.f.harvest_poly && !self.stress && mega_addr.is_some() {
                     self.emit_opt_poly_harvest_hook(
                         obj_v,
@@ -13299,12 +13253,6 @@ impl Em<'_> {
                     ; jmp => done
                     ; => decline
                 );
-                if self.save_ic_r13 {
-                    dynasm!(self.ops ; mov r13, [rsp + c3]);
-                }
-                if self.save_ic_r14 {
-                    dynasm!(self.ops ; mov r14, [rsp + c3 + 8]);
-                }
                 self.write_state_full(s);
                 self.call_written(helper, ip, packed, argc);
                 dynasm!(self.ops ; jmp => done);
@@ -19865,28 +19813,6 @@ pub(crate) fn emit(
             _ => {}
         }
     }
-    let has_ic_probe = !f.ic_sites.is_empty()
-        && f.insts.iter().any(|inst| {
-            matches!(
-                inst.op,
-                Op::CallOut {
-                    lane: CallLane::Prop { .. } | CallLane::SetProp { .. },
-                    ..
-                }
-            )
-        });
-    let save_ic_r13 = if has_ic_probe && !gpr_saves.contains(&13) {
-        gpr_saves.push(13);
-        false
-    } else {
-        true
-    };
-    let save_ic_r14 = if has_ic_probe && !gpr_saves.contains(&14) {
-        gpr_saves.push(14);
-        false
-    } else {
-        true
-    };
     gpr_saves.sort_unstable();
     xmm_saves.sort_unstable();
     let pushes = 2 + gpr_saves.len() as i32;
@@ -20104,8 +20030,6 @@ pub(crate) fn emit(
         raw_bails: Vec::new(),
         pending_jtabs: Vec::new(),
         deferred_cold: Vec::new(),
-        save_ic_r13,
-        save_ic_r14,
         window_known: Vec::new(),
         vol_save,
         uses_r8,
@@ -20977,8 +20901,6 @@ pub(crate) fn emit(
             raw_bails: Vec::new(),
             pending_jtabs: Vec::new(),
             deferred_cold: Vec::new(),
-            save_ic_r13: false,
-            save_ic_r14: false,
             window_known: Vec::new(),
             vol_save: d3_vol_save,
             uses_r8: d3_uses_r8,

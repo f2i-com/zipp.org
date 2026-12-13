@@ -2429,7 +2429,7 @@ pub(crate) fn compile_region_mem(
                     obj,
                     off,
                     cont,
-                    acc,
+                    IcTables::Pinned(acc),
                     site_emit.direct_miss,
                 );
                 let miss_lbl = ops.new_dynamic_label();
@@ -2553,7 +2553,7 @@ pub(crate) fn compile_region_mem(
                     obj,
                     off,
                     method_write_cont,
-                    acc,
+                    IcTables::Pinned(acc),
                     site_emit.direct_miss,
                 );
                 let miss_lbl = ops.new_dynamic_label();
