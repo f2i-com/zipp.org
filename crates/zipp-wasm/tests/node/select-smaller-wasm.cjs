@@ -49,14 +49,21 @@ if (require.main === module) {
     // Try one adjacent window. Only larger modules can use references
     // beyond the default 4 MiB, and a shorter window can help Lite.
     const adjacent = selected.length > (1 << 22) ? 23 : 21;
-    for (const [block, mode, window, direct] of [
-      [17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT],
-      [17, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT, adjacent],
-      // Reserve direct distance codes for short repeated instruction sequences.
-      [17, c.BROTLI_MODE_GENERIC, Math.max(22, adjacent), adjacent === 23 ? 8 : 12],
-    ]) {
+    function consider(block, mode, window, direct) {
       const trial = compress(selected, block, mode, window, direct);
       if (trial.length < download.length) download = trial;
+    }
+    consider(17, c.BROTLI_MODE_GENERIC);
+    consider(16, c.BROTLI_MODE_FONT);
+    consider(17, c.BROTLI_MODE_FONT);
+    consider(17, c.BROTLI_MODE_FONT, adjacent);
+    // Reserve direct codes for short distances between repeated instructions.
+    // Larger modules can benefit from either the narrow or wider set.
+    if (adjacent === 23) {
+      consider(17, c.BROTLI_MODE_GENERIC, adjacent, 8);
+      consider(17, c.BROTLI_MODE_GENERIC, adjacent, 13);
+    } else {
+      consider(17, c.BROTLI_MODE_GENERIC, 22, 12);
     }
     assert.ok(zlib.brotliDecompressSync(download).equals(selected));
     fs.writeFileSync(originalPath + '.br', download);

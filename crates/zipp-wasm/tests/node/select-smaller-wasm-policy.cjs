@@ -44,6 +44,7 @@ try {
       [17, c.BROTLI_MODE_GENERIC], [16, c.BROTLI_MODE_FONT],
       [17, c.BROTLI_MODE_FONT], [17, c.BROTLI_MODE_FONT, window],
       [17, c.BROTLI_MODE_GENERIC, Math.max(22, window), window === 23 ? 8 : 12],
+      ...(window === 23 ? [[17, c.BROTLI_MODE_GENERIC, window, 13]] : []),
     ]) {
       const trial = zlib.brotliCompressSync(expected, {params: {
         [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block, [c.BROTLI_PARAM_MODE]: mode,
