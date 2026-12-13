@@ -1061,17 +1061,32 @@ impl Em<'_> {
         }
     }
 
+    // Shared assembly stubs that leave xmm4/xmm5 intact only need
+    // the volatile GPRs. Most frames put both slots within disp8 reach.
+    fn save_vol_gprs(&mut self) {
+        if self.uses_r8 {
+            frame_mov!(self.ops, rsp, self.vol_save, 8, store);
+        }
+        if self.uses_r9 {
+            frame_mov!(self.ops, rsp, self.vol_save + 8, 9, store);
+        }
+    }
+
+    fn restore_vol_gprs(&mut self) {
+        if self.uses_r8 {
+            frame_mov!(self.ops, rsp, self.vol_save, 8, load);
+        }
+        if self.uses_r9 {
+            frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
+        }
+    }
+
     /// Save all volatile allocator registers actually used by this function
     /// into `[rsp + self.vol_save]`. Preserves `rax`, `rcx`, `rdx`, `r10`,
     /// `r11`, and CPU flags without shifting `rsp`.
     fn save_vol(&mut self) {
+        self.save_vol_gprs();
         let vs = self.vol_save;
-        if self.uses_r8 {
-            dynasm!(self.ops ; mov [rsp + vs], r8);
-        }
-        if self.uses_r9 {
-            dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-        }
         if self.uses_x4 {
             dynasm!(self.ops ; movdqu [rsp + vs + 16], xmm4);
         }
@@ -1083,13 +1098,8 @@ impl Em<'_> {
     /// Restore all volatile allocator registers saved by `save_vol()`.
     /// Preserves `rax`, `rcx`, `rdx`, `r10`, `r11`, and CPU flags.
     fn restore_vol(&mut self) {
+        self.restore_vol_gprs();
         let vs = self.vol_save;
-        if self.uses_r8 {
-            dynasm!(self.ops ; mov r8, [rsp + vs]);
-        }
-        if self.uses_r9 {
-            dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-        }
         if self.uses_x4 {
             dynasm!(self.ops ; movdqu xmm4, [rsp + vs + 16]);
         }
@@ -2201,7 +2211,6 @@ impl Em<'_> {
         let arr_raw = JIT_ARR_MIRROR_RAW_OFFSET as i32;
         let arr_len = JIT_ARR_MIRROR_LEN_OFFSET as i32;
         let hot_raw = JIT_HOT_MIRROR_RAW_OFFSET as i32;
-        let vs = self.vol_save;
         for &(k, obj) in items {
             let rec = self.ta_base + TA_RECORD * i32::from(k);
             let need_fill = self.ops.new_dynamic_label();
@@ -2243,12 +2252,7 @@ impl Em<'_> {
             );
             #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
             if crate::codegen::ta_read_cache_jit_enabled() {
-                if self.uses_r8 {
-                    dynasm!(self.ops ; mov [rsp + vs], r8);
-                }
-                if self.uses_r9 {
-                    dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                }
+                self.save_vol_gprs();
                 let ro_f = self.gpr(obj, RDX);
                 if ro_f != RDX {
                     dynasm!(self.ops ; mov rdx, Rq(ro_f));
@@ -2259,12 +2263,7 @@ impl Em<'_> {
                     ; mov r10, QWORD self.shared.ta_fill_cache as i64
                     ; call r10
                 );
-                if self.uses_r8 {
-                    dynasm!(self.ops ; mov r8, [rsp + vs]);
-                }
-                if self.uses_r9 {
-                    dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                }
+                self.restore_vol_gprs();
                 dynasm!(self.ops
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; jne => chk_filled
@@ -3406,8 +3405,7 @@ impl Em<'_> {
                             }
                             if let Some(heap) = self.f.heap {
                                 use crate::vm::host_api::{
-                                    JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET,
-                                    JIT_ARR_PROTO_IDX_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET,
+                                    JIT_HOT_MIRROR_RAW_OFFSET,
                                     JIT_MAP_PROTO_IDX_OFFSET, JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
                                     JIT_REALM_GLOBALS_NONEMPTY_OFFSET, JIT_REGEXP_PROTO_IDX_OFFSET,
                                     JIT_SET_PROTO_IDX_OFFSET, JIT_STR_PROTO_CCA_FN_BITS_OFFSET,
@@ -3482,37 +3480,8 @@ impl Em<'_> {
                                     );
                                 }
                                 if arr_slot_ptr != 0 && heap.arr_proto_ver != u32::MAX {
-                                    let next = self.ops.new_dynamic_label();
-                                    let proto_ok = self.ops.new_dynamic_label();
-                                    dynasm!(self.ops
-                                        ; mov rax, rdx
-                                        ; shr rax, 48
-                                        ; cmp eax, 0x7FFD
-                                        ; jne => next
-                                        ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-                                        ; jne => next
-                                        ; mov ecx, edx
-                                        ; cmp ecx, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
-                                        ; jae => next
-                                        ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
-                                        ; mov rax, rcx
-                                        ; shl rax, 4
-                                        ; cmp QWORD [r10 + rax], 0
-                                        ; je => next
-                                        ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
-                                        ; jae => proto_ok
-                                        ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
-                                        ; cmp QWORD [r10 + rcx * 8], 0
-                                        ; jne => next
-                                        ; => proto_ok
-                                        ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
-                                        ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
-                                        ; cmp DWORD [r10 + rax * 4], heap.arr_proto_ver as i32
-                                        ; jne => next
-                                        ; mov r10, QWORD arr_slot_ptr as i64
-                                        ; mov rax, [r10]
-                                        ; jmp => prop_done
-                                        ; => next
+                                    super::super::emit_misc::emit_arr_proto_read(
+                                        &mut self.ops, heap.arr_proto_ver, arr_slot_ptr, None, prop_done,
                                     );
                                 }
                                 if let Some(ki) = kind_idx {
@@ -3593,9 +3562,8 @@ impl Em<'_> {
                                     } else {
                                         self.shared.fn_get_call as i64
                                     };
-                                    let vs = self.vol_save;
                                     if self.uses_r9 {
-                                        dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                                        frame_mov!(self.ops, rsp, self.vol_save + 8, 9, store);
                                     }
                                     dynasm!(self.ops
                                         ; mov [rsp + 0], rdx
@@ -3605,7 +3573,7 @@ impl Em<'_> {
                                         ; mov rdx, [rsp + 0]
                                     );
                                     if self.uses_r9 {
-                                        dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                                        frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
                                     }
                                     dynasm!(self.ops
                                         ; .bytes crate::codegen::CMP_DEOPT
@@ -4923,6 +4891,26 @@ impl Em<'_> {
                                 ; => not_re
                             );
                         }
+                        // Split member calls capture the callee before evaluating
+                        // their arguments. Read it directly from the live slot when
+                        // the array probe comes first, without a round trip through
+                        // either bytecode register. The call still guards the array
+                        // again since evaluating arguments can mutate it.
+                        let array_first = arr_slot_ptr != 0
+                            && heap.arr_proto_ver != u32::MAX
+                            && self.rep(obj_v) == Rep::Tagged
+                            && !str_char_code_at
+                            && str_slot_ptr == 0
+                            && !self.f.class_read.contains_key(&ip);
+                        if array_first {
+                            let ro = self.gpr(obj_v, RDX);
+                            if ro != RDX {
+                                dynasm!(self.ops ; mov rdx, Rq(ro));
+                            }
+                            super::super::emit_misc::emit_arr_proto_read(
+                                &mut self.ops, heap.arr_proto_ver, arr_slot_ptr, None, join,
+                            );
+                        }
                         self.ensure_window_reg(obj, obj_v);
                         if let Some(clane) = self.f.class_read.get(&ip).copied() {
                             super::super::proto_mem::emit_class_read_get(&mut self.ops, obj, dst, &clane, done);
@@ -4939,7 +4927,7 @@ impl Em<'_> {
                                 done,
                             );
                         }
-                        if arr_slot_ptr != 0 && heap.arr_proto_ver != u32::MAX {
+                        if !array_first && arr_slot_ptr != 0 && heap.arr_proto_ver != u32::MAX {
                             super::super::emit_misc::emit_inline_arr_proto_prop(
                                 &mut self.ops,
                                 obj,
@@ -4984,7 +4972,8 @@ impl Em<'_> {
                         });
                         self.invalidate_window_state(s);
                         self.invalidate_window_reg(dst);
-                        if is_last_index && self.rep(obj_v) == Rep::Tagged {
+                        // The fast paths can bypass ensure_window_reg above.
+                        if array_first || (is_last_index && self.rep(obj_v) == Rep::Tagged) {
                             self.invalidate_window_reg(obj);
                         }
                         if i.rep != Rep::Void {
@@ -9159,14 +9148,13 @@ impl Em<'_> {
                                 ; => lane
                             );
                             self.ta_record_check_split(ro, rec, oob, fill, slow);
-                            let vs = self.vol_save;
                             dynasm!(self.ops
                                 ; cmp rax, r11
                                 ; jae => slow
                                 ; mov rdx, rax
                             );
                             if self.uses_r9 {
-                                dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                                frame_mov!(self.ops, rsp, self.vol_save + 8, 9, store);
                             }
                             dynasm!(self.ops
                                 ; mov r9, [rsp + rec + 8]
@@ -9175,7 +9163,7 @@ impl Em<'_> {
                                 ; call r10
                             );
                             if self.uses_r9 {
-                                dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                                frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
                             }
                             dynasm!(self.ops ; mov Rq(d), rax);
                         }
@@ -9331,7 +9319,6 @@ impl Em<'_> {
                         let fill = self.ops.new_dynamic_label();
                         ta_fill = Some((fill, rec));
                         let stub_ta = self.shared.ta_write as i64;
-                        let vs = self.vol_save;
                         dynasm!(self.ops
                             ; jmp => done
                             ; => lane
@@ -9363,12 +9350,7 @@ impl Em<'_> {
                                 ; jmp => done
                                 ; => other_ta_w
                             );
-                            if self.uses_r8 {
-                                dynasm!(self.ops ; mov [rsp + vs], r8);
-                            }
-                            if self.uses_r9 {
-                                dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                            }
+                            self.save_vol_gprs();
                             dynasm!(self.ops ; mov rdx, rax);
                             let xv2 = self.xmm(val, X1);
                             self.box_f64(xv2, 8);
@@ -9378,23 +9360,13 @@ impl Em<'_> {
                                 ; mov r10, QWORD stub_ta
                                 ; call r10
                             );
-                            if self.uses_r8 {
-                                dynasm!(self.ops ; mov r8, [rsp + vs]);
-                            }
-                            if self.uses_r9 {
-                                dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                            }
+                            self.restore_vol_gprs();
                             dynasm!(self.ops
                                 ; test eax, eax
                                 ; jz => slow
                             );
                         } else {
-                            if self.uses_r8 {
-                                dynasm!(self.ops ; mov [rsp + vs], r8);
-                            }
-                            if self.uses_r9 {
-                                dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                            }
+                            self.save_vol_gprs();
                             let rv = self.gpr(val, 8);
                             dynasm!(self.ops
                                 ; mov r8, Rq(rv)
@@ -9404,12 +9376,7 @@ impl Em<'_> {
                                 ; mov r10, QWORD stub_ta
                                 ; call r10
                             );
-                            if self.uses_r8 {
-                                dynasm!(self.ops ; mov r8, [rsp + vs]);
-                            }
-                            if self.uses_r9 {
-                                dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                            }
+                            self.restore_vol_gprs();
                             dynasm!(self.ops
                                 ; test eax, eax
                                 ; jz => slow
@@ -13570,7 +13537,6 @@ impl Em<'_> {
             } => {
                 if let (Some((lane, fill, rec, ro)), Some(oob)) = (ta_check, oob_or_str) {
                     let stub_ta = self.shared.ta_read as i64;
-                    let vs = self.vol_save;
                     dynasm!(self.ops ; => lane);
                     self.ta_record_check_split(ro, rec, oob, fill, lbl);
                     dynasm!(self.ops
@@ -13579,7 +13545,7 @@ impl Em<'_> {
                         ; mov rdx, rax
                     );
                     if self.uses_r9 {
-                        dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                        frame_mov!(self.ops, rsp, self.vol_save + 8, 9, store);
                     }
                     dynasm!(self.ops
                         ; mov r9, [rsp + rec + 8]
@@ -13588,7 +13554,7 @@ impl Em<'_> {
                         ; call r10
                     );
                     if self.uses_r9 {
-                        dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                        frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
                     }
                     dynasm!(self.ops
                         ; mov Rq(d), rax
@@ -13681,13 +13647,7 @@ impl Em<'_> {
                     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
                     if crate::codegen::ta_read_cache_jit_enabled() {
                         let fill_miss = self.ops.new_dynamic_label();
-                        let vs = self.vol_save;
-                        if self.uses_r8 {
-                            dynasm!(self.ops ; mov [rsp + vs], r8);
-                        }
-                        if self.uses_r9 {
-                            dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                        }
+                        self.save_vol_gprs();
                         let ro = self.gpr(obj, RDX);
                         dynasm!(self.ops ; mov rdx, Rq(ro));
                         self.key_to_r8(key);
@@ -13696,12 +13656,7 @@ impl Em<'_> {
                             ; mov r10, QWORD self.shared.ta_fill_cache as i64
                             ; call r10
                         );
-                        if self.uses_r8 {
-                            dynasm!(self.ops ; mov r8, [rsp + vs]);
-                        }
-                        if self.uses_r9 {
-                            dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                        }
+                        self.restore_vol_gprs();
                         dynasm!(self.ops
                             ; .bytes crate::codegen::CMP_DEOPT
                             ; je => fill_miss
@@ -13731,13 +13686,7 @@ impl Em<'_> {
                 // `<stub:keyed_get_pure>` touches only `rax, rcx, rdx, r9, r10, r11`
                 // (never XMMs; `r8` is input-only). Save only `r8`/`r9` around the
                 // fast memo probe and defer full `save_vol()` to actual misses.
-                let vs = self.vol_save;
-                if self.uses_r8 {
-                    dynasm!(self.ops ; mov [rsp + vs], r8);
-                }
-                if self.uses_r9 {
-                    dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                }
+                self.save_vol_gprs();
                 let ro = self.gpr(obj, RDX);
                 dynasm!(self.ops ; mov rdx, Rq(ro));
                 self.key_to_r8(key);
@@ -13745,12 +13694,7 @@ impl Em<'_> {
                     ; mov r10, QWORD kstub_pure
                     ; call r10
                 );
-                if self.uses_r8 {
-                    dynasm!(self.ops ; mov r8, [rsp + vs]);
-                }
-                if self.uses_r9 {
-                    dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                }
+                self.restore_vol_gprs();
                 dynasm!(self.ops
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; je => cold_miss
@@ -13809,12 +13753,11 @@ impl Em<'_> {
                 use crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET;
                 let unbox_rax = self.ops.new_dynamic_label();
                 let unbox_int = self.ops.new_dynamic_label();
-                let vs = self.vol_save;
                 if let Some(other) = ta_other {
                     let stub_ta = self.shared.ta_read as i64;
                     dynasm!(self.ops ; => other);
                     if self.uses_r9 {
-                        dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                        frame_mov!(self.ops, rsp, self.vol_save + 8, 9, store);
                     }
                     dynasm!(self.ops
                         ; mov rdx, rax
@@ -13823,7 +13766,7 @@ impl Em<'_> {
                         ; call r10
                     );
                     if self.uses_r9 {
-                        dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                        frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
                     }
                     dynasm!(self.ops ; jmp => unbox_rax);
                 }
@@ -13841,12 +13784,7 @@ impl Em<'_> {
                     );
                     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
                     if crate::codegen::ta_read_cache_jit_enabled() {
-                        if self.uses_r8 {
-                            dynasm!(self.ops ; mov [rsp + vs], r8);
-                        }
-                        if self.uses_r9 {
-                            dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                        }
+                        self.save_vol_gprs();
                         let ro = self.gpr(obj, RDX);
                         dynasm!(self.ops ; mov rdx, Rq(ro));
                         self.key_to_r8(key);
@@ -13855,12 +13793,7 @@ impl Em<'_> {
                             ; mov r10, QWORD self.shared.ta_fill_cache as i64
                             ; call r10
                         );
-                        if self.uses_r8 {
-                            dynasm!(self.ops ; mov r8, [rsp + vs]);
-                        }
-                        if self.uses_r9 {
-                            dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                        }
+                        self.restore_vol_gprs();
                         dynasm!(self.ops
                             ; .bytes crate::codegen::CMP_DEOPT
                             ; jne => unbox_rax
@@ -13885,12 +13818,7 @@ impl Em<'_> {
                 let kstub_pure = self.shared.keyed_get_pure as i64;
                 let heap_get_index = f.heap.expect("Tier O bodies have their helpers").get_index as i64;
                 dynasm!(self.ops ; => lbl);
-                if self.uses_r8 {
-                    dynasm!(self.ops ; mov [rsp + vs], r8);
-                }
-                if self.uses_r9 {
-                    dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                }
+                self.save_vol_gprs();
                 let ro = self.gpr(obj, RDX);
                 dynasm!(self.ops ; mov rdx, Rq(ro));
                 self.key_to_r8(key);
@@ -13898,12 +13826,7 @@ impl Em<'_> {
                     ; mov r10, QWORD kstub_pure
                     ; call r10
                 );
-                if self.uses_r8 {
-                    dynasm!(self.ops ; mov r8, [rsp + vs]);
-                }
-                if self.uses_r9 {
-                    dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                }
+                self.restore_vol_gprs();
                 dynasm!(self.ops
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; jne => unbox_rax
@@ -13952,7 +13875,6 @@ impl Em<'_> {
                 use crate::vm::host_api::JIT_HOT_MIRROR_RAW_OFFSET;
                 let unbox_rax = self.ops.new_dynamic_label();
                 let unbox_dbl = self.ops.new_dynamic_label();
-                let vs = self.vol_save;
                 if let Some((lane, fill, other, rec, ro)) = ta_check {
                     let load_32 = self.ops.new_dynamic_label();
                     let chk_u8 = self.ops.new_dynamic_label();
@@ -13985,7 +13907,7 @@ impl Em<'_> {
                     let stub_ta = self.shared.ta_read as i64;
                     dynasm!(self.ops ; => other);
                     if self.uses_r9 {
-                        dynasm!(self.ops ; mov [rsp + vs + 8], r9);
+                        frame_mov!(self.ops, rsp, self.vol_save + 8, 9, store);
                     }
                     dynasm!(self.ops
                         ; mov rdx, rax
@@ -13994,7 +13916,7 @@ impl Em<'_> {
                         ; call r10
                     );
                     if self.uses_r9 {
-                        dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
+                        frame_mov!(self.ops, rsp, self.vol_save + 8, 9, load);
                     }
                     dynasm!(self.ops ; jmp => unbox_rax);
                 }
@@ -14012,12 +13934,7 @@ impl Em<'_> {
                     );
                     #[cfg(not(any(feature = "meter-only", feature = "safe-sandbox")))]
                     if crate::codegen::ta_read_cache_jit_enabled() {
-                        if self.uses_r8 {
-                            dynasm!(self.ops ; mov [rsp + vs], r8);
-                        }
-                        if self.uses_r9 {
-                            dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                        }
+                        self.save_vol_gprs();
                         let ro = self.gpr(obj, RDX);
                         dynasm!(self.ops ; mov rdx, Rq(ro));
                         self.key_to_r8(key);
@@ -14026,12 +13943,7 @@ impl Em<'_> {
                             ; mov r10, QWORD self.shared.ta_fill_cache as i64
                             ; call r10
                         );
-                        if self.uses_r8 {
-                            dynasm!(self.ops ; mov r8, [rsp + vs]);
-                        }
-                        if self.uses_r9 {
-                            dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                        }
+                        self.restore_vol_gprs();
                         dynasm!(self.ops
                             ; .bytes crate::codegen::CMP_DEOPT
                             ; jne => unbox_rax
@@ -14056,12 +13968,7 @@ impl Em<'_> {
                 let kstub_pure = self.shared.keyed_get_pure as i64;
                 let heap_get_index = f.heap.expect("Tier O bodies have their helpers").get_index as i64;
                 dynasm!(self.ops ; => lbl);
-                if self.uses_r8 {
-                    dynasm!(self.ops ; mov [rsp + vs], r8);
-                }
-                if self.uses_r9 {
-                    dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                }
+                self.save_vol_gprs();
                 let ro = self.gpr(obj, RDX);
                 dynasm!(self.ops ; mov rdx, Rq(ro));
                 self.key_to_r8(key);
@@ -14069,12 +13976,7 @@ impl Em<'_> {
                     ; mov r10, QWORD kstub_pure
                     ; call r10
                 );
-                if self.uses_r8 {
-                    dynasm!(self.ops ; mov r8, [rsp + vs]);
-                }
-                if self.uses_r9 {
-                    dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                }
+                self.restore_vol_gprs();
                 dynasm!(self.ops
                     ; .bytes crate::codegen::CMP_DEOPT
                     ; jne => unbox_rax
@@ -14137,7 +14039,6 @@ impl Em<'_> {
                 };
                 if let Some(arr_append) = arr_append {
                     let pstub = self.shared.arr_push as i64;
-                    let vs = self.vol_save;
                     dynasm!(self.ops
                         ; => arr_append
                         ; cmp QWORD [r10], 0
@@ -14145,12 +14046,7 @@ impl Em<'_> {
                         ; cmp rax, [r10 + 8]
                         ; jne => lbl
                     );
-                    if self.uses_r8 {
-                        dynasm!(self.ops ; mov [rsp + vs], r8);
-                    }
-                    if self.uses_r9 {
-                        dynasm!(self.ops ; mov [rsp + vs + 8], r9);
-                    }
+                    self.save_vol_gprs();
                     if self.rep(val) == Rep::F64 {
                         let xv = self.xmm(val, X1);
                         self.box_f64(xv, R10);
@@ -14165,12 +14061,7 @@ impl Em<'_> {
                         ; mov r10, QWORD pstub
                         ; call r10
                     );
-                    if self.uses_r8 {
-                        dynasm!(self.ops ; mov r8, [rsp + vs]);
-                    }
-                    if self.uses_r9 {
-                        dynasm!(self.ops ; mov r9, [rsp + vs + 8]);
-                    }
+                    self.restore_vol_gprs();
                     dynasm!(self.ops
                         ; .bytes crate::codegen::CMP_DEOPT
                         ; jne => done

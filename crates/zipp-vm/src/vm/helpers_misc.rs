@@ -15861,12 +15861,13 @@ pub(crate) extern "win64" fn jit_shape_set_barrier(
     vm: *mut core::ffi::c_void,
     holder_idx: u32,
     val_bits: u64,
-) {
+) -> u64 {
     // SAFETY: exclusive view; the running native frame holds no conflicting
     // borrow (same contract as every jit_* helper in this file).
     let vm = unsafe { &mut *(vm as *mut Vm) };
     vm.heap
         .write_barrier_val(holder_idx, Value::from_bits(val_bits));
+    0 // Also the success result for tail calls from the store stub.
 }
 
 /// Prototype hops an [`AddWay`] / `jit_class_read_fill` / `set_index` proof may walk

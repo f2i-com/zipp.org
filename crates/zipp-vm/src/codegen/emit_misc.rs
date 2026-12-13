@@ -3284,6 +3284,20 @@ pub(crate) fn emit_inline_arr_proto_prop(
     slot_ptr: u64,
     done_lbl: dynasmrt::DynamicLabel,
 ) {
+    dynasm!(ops ; mov rdx, [rbx + dreg(obj)]);
+    emit_arr_proto_read(ops, arr_proto_ver, slot_ptr, Some(dst), done_lbl);
+}
+
+/// Read an array method with the receiver already in rdx. Leave rdx intact
+/// on a miss for subsequent probes. The optimizing tier consumes rax directly,
+/// while baseline and region code also need the boxed destination in the frame.
+pub(crate) fn emit_arr_proto_read(
+    ops: &mut crate::codegen::X64Asm,
+    arr_proto_ver: u32,
+    slot_ptr: u64,
+    dst: Option<u16>,
+    done_lbl: dynasmrt::DynamicLabel,
+) {
     use crate::vm::host_api::{
         JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET, JIT_ARR_PROTO_IDX_OFFSET,
         JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET, JIT_REALM_GLOBALS_NONEMPTY_OFFSET,
@@ -3292,34 +3306,36 @@ pub(crate) fn emit_inline_arr_proto_prop(
     let slow = ops.new_dynamic_label();
     let proto_ok = ops.new_dynamic_label();
     dynasm!(ops
-        ; mov rdx, [rbx + dreg(obj)]
         ; mov rax, rdx
         ; shr rax, 48
         ; cmp eax, 0x7FFD                           // TAG_HEAP >> 48
-        ; jne => slow
+        ; jne BYTE => slow
         ; cmp BYTE [rdi + JIT_REALM_GLOBALS_NONEMPTY_OFFSET as i32], 0
-        ; jne => slow
+        ; jne BYTE => slow
         ; mov ecx, edx
         ; cmp ecx, DWORD [rdi + JIT_ARR_MIRROR_LEN_OFFSET as i32]
-        ; jae => slow
+        ; jae BYTE => slow
         ; mov r10, [rdi + JIT_ARR_MIRROR_RAW_OFFSET as i32]
-        ; mov rax, rcx
-        ; shl rax, 4
-        ; cmp QWORD [r10 + rax], 0                  // a settled plain dense Array
-        ; je => slow
+        ; lea r10, [r10 + rcx * 8]
+        ; cmp QWORD [r10 + rcx * 8], 0                  // a settled plain dense Array
+        ; je BYTE => slow
         ; cmp rcx, [rdi + JIT_PROTO_LEN_OFFSET as i32]
-        ; jae => proto_ok
+        ; jae BYTE => proto_ok
         ; mov r10, [rdi + JIT_PROTO_RAW_OFFSET as i32]
         ; cmp QWORD [r10 + rcx * 8], 0              // no [[Prototype]] override
-        ; jne => slow
+        ; jne BYTE => slow
         ; => proto_ok
         ; mov eax, DWORD [rdi + JIT_ARR_PROTO_IDX_OFFSET as i32]
         ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; cmp DWORD [r10 + rax * 4], arr_proto_ver as i32
-        ; jne => slow
+        ; jne BYTE => slow
         ; mov r10, QWORD slot_ptr as i64
         ; mov rax, [r10]
-        ; mov [rbx + dreg(dst)], rax
+    );
+    if let Some(dst) = dst {
+        dynasm!(ops ; mov [rbx + dreg(dst)], rax);
+    }
+    dynasm!(ops
         ; jmp => done_lbl
         ; => slow
     );

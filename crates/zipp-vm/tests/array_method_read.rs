@@ -178,6 +178,40 @@ fn array_method_read_late_own_methods_answer_as_node() {
     );
 }
 
+/// Evaluating a literal can run getters between reading the method and
+/// calling it. Keep the captured method and revalidate the receiver.
+#[test]
+fn array_method_read_before_effectful_argument() {
+    let src = r#"
+function append(a, item) {
+    return a.push({value: item.value});
+}
+for (let i = 0; i < 5000; i++) {
+    const a = [];
+    if (append(a, {value: i}) !== 1 || a[0].value !== i) throw Error("warmup");
+}
+const a = [];
+const shadow = {get value() {
+    a.push = function (item) { return this === a ? item.value + 40 : -1; };
+    return 17;
+}};
+console.log(append(a, shadow), a[0].value, append(a, {value: 2}), a.length);
+const b = [];
+try {
+    append(b, {get value() { Object.freeze(b); return 3; }});
+} catch (e) { console.log(e instanceof TypeError, b.length); }
+let order = "";
+const c = {get push() {
+    order += "P";
+    return function (item) { order += "C"; return this === c && item.value; };
+}};
+console.log(append(c, {get value() { order += "V"; return 9; }}), order);
+const d = [];
+console.log(append(d, {value: 7}), d[0].value);
+"#;
+    assert_eq!(run_ok(src), ["1 17 42 1", "true 0", "9 PVC", "1 7"]);
+}
+
 /// The same answers with the JIT compiling at once, with a collection at
 /// every safe point, and with no native code.
 #[test]
@@ -203,8 +237,8 @@ fn array_method_read_all_modes_answer_identically() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            stdout.contains("2 passed"),
-            "both programs must run in {name} mode:\n{stdout}"
+            stdout.contains("3 passed"),
+            "all three programs must run in {name} mode:\n{stdout}"
         );
     }
 }

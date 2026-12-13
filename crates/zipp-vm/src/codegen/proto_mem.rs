@@ -13686,7 +13686,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; jnz => slow
         ; mov eax, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; lea r10, [r10 + rax * 8]
+        ; add rax, rax
         ; lea r10, [r10 + rax * 8]
         ; test DWORD [r10 + JIT_HOT_FID_OFF as i32], 0x8000_0000u32 as i32
         ; jz => check_fn_dict
@@ -13729,7 +13729,7 @@ pub(crate) fn emit_mega_set_prop_stub(
         // Zero-FFI inline property append (`AddWay`) via 4096 × 64B `jit_add_memo`.
         // Reached from shaped misses on both `full_lbl` and `dict_lbl` (including
         // constructor `this.x = v` sites). Uses caller's Win64 shadow slots
-        // `[rsp + 8]`/`[rsp + 16]` and preserves `rdi, rdx, r8, r9` on bail.
+        // `[rsp + 8]`/`[rsp + 24]` and preserves `rdi, rdx, r8, r9` on bail.
         ; => add_way_packed
         ; shr rcx, 32
         ; => add_way_try
@@ -13756,10 +13756,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; test rax, rax
         ; jnz => slow
         ; and r11d, 0x7FFF_FFFF
-        ; mov DWORD [rsp + 16], 1
         ; jmp > add_probe
         ; add_plain_owner:
-        ; mov DWORD [rsp + 16], 0
         ; test rax, rax
         ; jz > add_plain_default
         ; mov r11d, eax
@@ -13798,12 +13796,15 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; je => slow
         ; mov DWORD [rsp + 24], ecx
         ; movzx ecx, BYTE [r11 + 40]
-        ; mov eax, ecx
-        ; and eax, 1
-        ; cmp eax, DWORD [rsp + 16]
-        ; jne => add_slow
-        ; test ecx, 1
-        ; jz > add_chk_chain
+        // The receiver mirror still carries the class bit. Compare it
+        // here instead of storing a separate flag in the caller's frame.
+        ; cmp DWORD [BYTE r10 + JIT_HOT_FID_OFF as i8], BYTE -1
+        ; setne al
+        ; xor al, cl
+        ; test al, 1
+        ; jnz => add_slow
+        ; test cl, 1
+        ; jz BYTE > add_chk_chain
         ; mov eax, DWORD [rdi + JIT_CLASS_PROTO_EPOCH_OFFSET as i32]
         ; cmp DWORD [r11 + 20], eax
         ; jne => add_slow
@@ -13813,8 +13814,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; cmp DWORD [r11 + 16], eax
         ; jne => add_slow
         ; add_chk_chain:
-        ; test ecx, 2
-        ; jz > add_chk_ver
+        ; test cl, 2
+        ; jz BYTE > add_chk_ver
         ; mov eax, DWORD [rdi + JIT_CHAIN_EPOCH_OFFSET as i32]
         ; cmp DWORD [r11 + 24], eax
         ; jne => add_slow
@@ -13872,9 +13873,8 @@ pub(crate) fn emit_mega_set_prop_stub(
         ; mov DWORD [r10 + rl.shape], eax
         ; mov ecx, edx
         ; mov r10, [rdi + JIT_HOT_MIRROR_RAW_OFFSET as i32]
-        ; shl rcx, 4
-        ; mov DWORD [r10 + rcx], eax
-        ; mov ecx, edx
+        ; lea r11, [rcx + rcx]
+        ; mov DWORD [r10 + r11 * 8], eax
         ; mov r10, [rdi + JIT_VERSIONS_RAW_OFFSET as i32]
         ; inc DWORD [r10 + rcx * 4]
 
@@ -13887,11 +13887,11 @@ pub(crate) fn emit_mega_set_prop_stub(
     );
     super::emit_misc::emit_store_barrier_filter(ops, gen_lane, 8, ret_ok);
     dynasm!(ops
-        ; sub rsp, 40
+        // The caller already provided Win64 shadow space. The barrier
+        // returns the same success code as the fast no-barrier path.
         ; mov rcx, rdi
         ; mov rax, QWORD crate::vm::jit_shape_set_barrier as *const () as i64
-        ; call rax
-        ; add rsp, 40
+        ; jmp rax
         ; => ret_ok
         ; xor eax, eax
         ; ret
@@ -14502,9 +14502,9 @@ pub(crate) fn emit_cross3_dyn_stub(
             ; mov [rsp + 16], r8
             ; mov DWORD [rsp + 24], r10d
             ; mov DWORD [rsp + 28], r9d
-            ; and r11, -2
+            ; and r11, BYTE -2
             ; mov rax, QWORD Value::UNDEFINED.bits() as i64
-            ; test ecx, 0x100
+            ; test ch, 1
             ; cmovz rdx, rax
             ; mov r9, rax
             ; movzx eax, cl
