@@ -2624,6 +2624,37 @@ impl Em<'_> {
         );
     }
 
+    // The allocator keeps values live across a CallOut in nonvolatile
+    // registers or slots. Only the call's own inputs may need restoring
+    // between probes, including the state a miss can materialize. D3
+    // returns a deopt sentinel instead of writing that state.
+    fn inst_call_out(&mut self, v: V, guarded_obj: Option<V>) {
+        let saved = (self.uses_r8, self.uses_r9, self.uses_x4, self.uses_x5);
+        let i = &self.f.insts[v as usize];
+        let loc = &self.a.loc;
+        let mut used = (false, false, false, false);
+        let mut mark = |u: V| match loc[u as usize] {
+            Loc::Gpr(8) => used.0 = true,
+            Loc::Gpr(9) => used.1 = true,
+            Loc::Xmm(4) => used.2 = true,
+            Loc::Xmm(5) => used.3 = true,
+            _ => {}
+        };
+        i.op.for_each_operand(&mut mark);
+        if self.d3_deopt.is_none() {
+            if let Some(s) = i.fs {
+                self.f.states[s as usize].for_each_val(mark);
+            }
+        }
+        self.uses_r8 &= used.0;
+        self.uses_r9 &= used.1;
+        self.uses_x4 &= used.2;
+        self.uses_x5 &= used.3;
+        self.inst(v, guarded_obj);
+        // Deferred cold tasks still use the full frame's save set.
+        (self.uses_r8, self.uses_r9, self.uses_x4, self.uses_x5) = saved;
+    }
+
     fn inst(&mut self, v: V, guarded_obj: Option<V>) {
         let f = self.f;
         let i = &f.insts[v as usize];
@@ -17305,7 +17336,11 @@ impl Em<'_> {
                             self.poly_slow_done = Some(slow_done);
                         }
                     }
-                    self.inst(v, guarded_obj);
+                    if matches!(f.insts[v as usize].op, Op::CallOut { .. }) {
+                        self.inst_call_out(v, guarded_obj);
+                    } else {
+                        self.inst(v, guarded_obj);
+                    }
                     guarded_obj = match f.insts[v as usize].op {
                         Op::GuardClass { obj, .. } => Some(obj),
                         _ => None,
