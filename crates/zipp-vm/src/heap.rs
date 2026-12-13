@@ -23068,35 +23068,61 @@ impl Heap {
 
     #[inline(never)]
     fn pack_cons_run(&mut self, left: u32, right: u32, len: usize) -> Option<u32> {
-        // The shorter end is the new fragment. It may itself be a rope
-        // (e.g. two surrogate halves). Leave the shared remainder intact.
-        let prepend = self.str_units(left)? <= 32;
-        let (mut rest, part) = if prepend { (right, left) } else { (left, right) };
-        let mut units = self.str_units(part)?;
-        if units <= len % 256 || units > 32 {
-            return None;
-        }
-        // Walk one spine. Each collected index costs at least one unit.
+        // Peel tiny fragments from either end. For "a" + s + "b" the
+        // growing child changes sides at every node. Store both runs in
+        // text order, leaving the shared middle and all aliases intact.
         let mut parts = [0; 256];
-        parts[0] = part;
-        let mut n = 1;
-        while let HeapObj::Cons { left, right, .. } = *self.get(rest) {
-            let (next, part) = if prepend { (right, left) } else { (left, right) };
-            let k = self.str_units(part)?;
-            if k == 0 || k > 32 || units + k > parts.len() {
+        let (mut front, mut back) = (0, parts.len());
+        let (mut head_units, mut tail_units) = (0, 0);
+        let (mut l, mut r) = (left, right);
+        let mut rest = None;
+        loop {
+            let left_len = self.str_units(l)?;
+            let prepend = left_len <= 32;
+            let k = if prepend { left_len } else { self.str_units(r)? };
+            if rest.is_none() && k <= len % 256 {
+                return None;
+            }
+            if k == 0 || k > 32 || head_units + tail_units + k > parts.len() {
                 break;
             }
-            parts[n] = part;
-            n += 1;
-            units += k;
-            rest = next;
+            if prepend {
+                parts[front] = l;
+                front += 1;
+                head_units += k;
+                rest = Some(r);
+            } else {
+                back -= 1;
+                parts[back] = r;
+                tail_units += k;
+                rest = Some(l);
+            }
+            let HeapObj::Cons { left, right, .. } = *self.get(rest?) else {
+                break;
+            };
+            (l, r) = (left, right);
         }
-        if n < 8 {
+        if front + parts.len() - back < 8 {
             return None;
         }
+        let mut left = rest?;
+        if front != 0 {
+            let head = self.pack_cons_parts(&parts[..front], head_units);
+            left = self.alloc(HeapObj::Cons { left: head, right: left, len: len - tail_units });
+        }
+        if back != parts.len() {
+            let right = self.pack_cons_parts(&parts[back..], tail_units);
+            left = self.alloc(HeapObj::Cons { left, right, len });
+        }
+        Some(left)
+    }
+
+    fn pack_cons_parts(&mut self, parts: &[u32], units: usize) -> u32 {
+        if parts.len() == 1 {
+            return parts[0];
+        }
         let mut bytes = Vec::with_capacity(units);
-        for i in 0..n {
-            let idx = parts[if prepend { i } else { n - 1 - i }];
+        for &idx in parts {
             match self.get(idx) {
                 HeapObj::Str(s) => wtf8_push(&mut bytes, s.as_bytes()),
                 _ => self.write_wtf8(idx, &mut bytes),
@@ -23104,9 +23130,7 @@ impl Heap {
         }
         let chunk = JsStr::from_wtf8(bytes);
         debug_assert_eq!(chunk.units(), units);
-        let chunk = self.alloc_str_settled(chunk);
-        let (left, right) = if prepend { (chunk, rest) } else { (rest, chunk) };
-        Some(self.alloc(HeapObj::Cons { left, right, len }))
+        self.alloc_str_settled(chunk)
     }
 
     /// Concatenate two string-likes into a fresh FLAT string. Used by `+` for
@@ -24236,6 +24260,25 @@ mod tests {
         let mut text = Vec::new();
         heap.write_wtf8(head, &mut text);
         assert_eq!(text, expected.as_bytes());
+    }
+
+    #[test]
+    fn wrapping_a_shared_rope_preserves_both_ends() {
+        let mut heap = Heap::new();
+        let mut text = b'!' as u32;
+        let mut snapshots = Vec::new();
+        for i in 1..=4096 {
+            text = heap.alloc_cons(b'a' as u32, text, 2 * i);
+            text = heap.alloc_cons(text, b'b' as u32, 2 * i + 1);
+            if i % 127 == 0 {
+                snapshots.push((i, text));
+            }
+        }
+        for (n, saved) in snapshots {
+            let mut bytes = Vec::new();
+            heap.write_wtf8(saved, &mut bytes);
+            assert_eq!(bytes, format!("{}!{}", "a".repeat(n), "b".repeat(n)).as_bytes());
+        }
     }
 
     #[test]
