@@ -142,6 +142,44 @@ fn derived_construction_answers_as_node() {
     );
 }
 
+#[test]
+fn derived_construction_answers_for_live_function_parents() {
+    let source = r#"
+function parent(prefix) {
+    return function (x) {
+        this.value = prefix + x;
+        this.target = new.target;
+        return x === 0 ? { value: prefix + "!" } : 7;
+    };
+}
+class Child extends parent("a") {}
+function Other() {}
+const first = new Child(1);
+console.log(first.value, first.target === Child, first instanceof Child);
+Object.setPrototypeOf(Child, parent("b"));
+const second = Reflect.construct(Child, [2], Other);
+console.log(second.value, second.target === Other, second instanceof Other);
+const override = new Child(0);
+console.log(override.value, override instanceof Child);
+for (const fn of [() => {}, ({ m() {} }).m, async function () {}, function* () {}]) {
+    Object.setPrototypeOf(Child, fn);
+    try { new Child(3); } catch (e) { console.log(e.name); }
+}
+"#;
+    assert_eq!(
+        run_ok(source),
+        [
+            "a1 true true",
+            "b2 true true",
+            "b! false",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+        ]
+    );
+}
+
 /// The same answers with the JIT compiling at once, with a collection at
 /// every safe point, and with no native code.
 #[test]

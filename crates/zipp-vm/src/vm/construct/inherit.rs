@@ -1266,18 +1266,24 @@ impl<'p> Vm<'p> {
                     c.parent,
                     c.extends_null,
                 ),
-                // Ordinary functions need neither intrinsic branding nor a
-                // constructor identity scan. Honour the original new.target
-                // and the parent's object return override.
+                // Resolve the ordinary parent once for both IsConstructor
+                // and the call, after any reentrant newTarget.prototype Get.
                 HeapObj::Func(_) | HeapObj::Closure { .. } => {
-                    self.settle_pending_ctor_proto(obj, cval)?;
-                    if !self.is_constructor(cval) {
+                    if !self.pending_ctor_proto.is_empty() {
+                        self.settle_pending_ctor_proto(obj, cval)?;
+                    }
+                    // plain_fn_entry excludes generators and async functions.
+                    // Apply the remaining checks from flat_new_instance.
+                    let Some((fid, closure)) = self.plain_fn_entry(cval).filter(|&(fid, _)| {
+                        let f = self.func(fid as usize);
+                        !f.non_constructable && !f.lexical_this
+                    }) else {
                         return Err(Thrown::from_static(
                             "TypeError: the superclass is not a constructor",
                         ));
-                    }
+                    };
                     self.pending_new_target = new_target;
-                    let r = self.call_value(cval, obj, args)?;
+                    let r = self.call_value_plain(cval, obj, args, fid, closure)?;
                     return Ok(if self.is_object_value(r) { r } else { obj });
                 }
                 // `super(...)` to a BUILT-IN parent (`class X extends Error`). We model
