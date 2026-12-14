@@ -609,8 +609,8 @@ impl<'a> Emitter<'a> {
         let ast::Expr::Name(n) = c.func.as_ref() else {
             return None;
         };
-        if !self.fast
-            || n.id.as_str() != "range"
+        if n.id.as_str() != "range"
+            || (!self.fast && !super::plugin_counted_ranges())
             || c.args.is_empty()
             || c.args.len() > 3
             || !c.keywords.is_empty()

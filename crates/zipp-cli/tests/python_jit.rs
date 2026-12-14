@@ -144,6 +144,62 @@ except ValueError:
 }
 
 #[test]
+fn plugin_range_loops_guard_the_builtin_and_preserve_argument_order() {
+    let fixture = Fixture::new(r#"
+def walk(a, b, step):
+    out = []
+    for i in range(a, b, step):
+        out.append(i)
+    return out
+
+print(walk(1, 7, 2), walk(7, 1, -2), walk(1, 7, -2))
+try:
+    walk(0, 0, 0)
+except ValueError:
+    print("zero")
+big = 2 ** 80
+print([x - big for x in walk(big - 1, big + 3, 2)], walk(False, True, True))
+
+class Index:
+    def __init__(self, n):
+        self.n = n
+    def __index__(self):
+        print("index", self.n)
+        return self.n
+
+print(walk(Index(4), Index(0), Index(-2)))
+print([(i, j) for i in range(3) for j in range(i, -1, -1)])
+
+def rebind():
+    global range
+    range = lambda n: [70 + n]
+    return 2
+
+for i in range(rebind()):
+    print("original", i)
+for i in range(3):
+    print("shadow", i)
+"#);
+    let expected = "[1, 3, 5] [7, 5, 3] []
+zero
+[-1, 1] [0]
+index 4
+index 0
+index -2
+[4, 2]
+[(0, 0), (1, 1), (1, 0), (2, 2), (2, 1), (2, 0)]
+original 0
+original 1
+shadow 73
+";
+    for env in [&[("ZIPP_NOJIT", "1")][..], &[], &[("ZIPP_JIT_THRESHOLD", "1")]] {
+        let (ok, stdout, stderr) = fixture.run(env);
+        assert!(ok, "{env:?}: {stderr}");
+        assert_eq!(stdout.replace('\r', ""), expected, "{env:?}");
+    }
+}
+
+#[test]
 fn int_and_float_arithmetic() {
     same_everywhere(
         r#"
