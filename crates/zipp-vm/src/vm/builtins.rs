@@ -359,18 +359,25 @@ impl<'p> Vm<'p> {
             let bytes = len * size;
             // BigInt64Array sorts as signed, BigUint64Array as unsigned.
             let mask = if kind == 9 { SIGN } else { 0 };
-            let mut keys: Vec<u64> = if bigint {
-                let src = self.u8_bytes(idx, bytes).ok_or_else(|| {
-                    Thrown::from_static("TypeError: out-of-bounds TypedArray")
-                })?;
-                src.as_chunks::<8>().0.iter().map(|&b| u64::from_le_bytes(b) ^ mask).collect()
-            } else {
-                // ta_read_numbers canonicalizes NaNs. Inverting negatives
-                // puts -0 just before +0 and leaves every NaN at the end.
-                self.ta_read_numbers(idx).into_iter().map(|x| {
-                    let bits = x.to_bits();
-                    if bits & SIGN != 0 { !bits } else { bits ^ SIGN }
+            // Inverting negatives puts -0 just before +0. All NaN payloads
+            // (including negative ones) become the VM's single positive NaN.
+            let float_key = |bits: u64| if bits & SIGN != 0 { !bits } else { bits ^ SIGN };
+            let float_bits = |key: u64| if key & SIGN == 0 { !key } else { key ^ SIGN };
+            let invalid = || Thrown::from_static("TypeError: out-of-bounds TypedArray");
+            let mut keys: Vec<u64> = if size == 8 {
+                let src = self.u8_bytes(idx, bytes).ok_or_else(invalid)?;
+                src.as_chunks::<8>().0.iter().map(|&b| {
+                    let bits = u64::from_le_bytes(b);
+                    if bigint {
+                        bits ^ mask
+                    } else if f64::from_bits(bits).is_nan() {
+                        float_key(Value::num(f64::NAN).bits())
+                    } else {
+                        float_key(bits)
+                    }
                 }).collect()
+            } else {
+                self.ta_read_numbers(idx).into_iter().map(|x| float_key(x.to_bits())).collect()
             };
             keys.sort_unstable();
             let result = if copy {
@@ -379,13 +386,23 @@ impl<'p> Vm<'p> {
             } else {
                 Value::heap(idx)
             };
-            if bigint {
-                let sorted: Vec<_> = keys.into_iter().map(|k| (k ^ mask).to_le_bytes()).collect();
-                self.u8_write(result.heap_index(), sorted.as_flattened());
+            if size == 8 {
+                // Decode directly into the validated view, avoiding a second
+                // allocation for the little-endian output words.
+                let (buffer, off) = match self.heap.get(result.heap_index()) {
+                    HeapObj::TypedArray { buffer, byte_offset, .. } => (*buffer, *byte_offset),
+                    _ => return Err(invalid()),
+                };
+                let HeapObj::ArrayBuffer { data, detached: false } = self.heap.get_mut(buffer) else {
+                    return Err(invalid());
+                };
+                let dst = data.get_mut(off..off + bytes).ok_or_else(invalid)?;
+                for (word, key) in dst.as_chunks_mut::<8>().0.iter_mut().zip(keys) {
+                    let bits = if bigint { key ^ mask } else { float_bits(key) };
+                    *word = bits.to_le_bytes();
+                }
             } else {
-                let sorted: Vec<f64> = keys.into_iter().map(|key| {
-                    f64::from_bits(if key & SIGN == 0 { !key } else { key ^ SIGN })
-                }).collect();
+                let sorted: Vec<f64> = keys.into_iter().map(|key| f64::from_bits(float_bits(key))).collect();
                 self.ta_store_numbers(result.heap_index(), 0, sorted.into_iter());
             }
             return Ok(result);

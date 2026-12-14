@@ -37,6 +37,21 @@ try {
       const result = input[method]();
       check(Array.from(result, key).join(',') === '-3,-0,0,2,nan,nan', method + ' numeric');
       check(method === 'sort' ? result === input : Number.isNaN(input[0]) && result !== input, method + ' identity');
+      // Supply raw NaNs of both signs without first converting them to JS Numbers.
+      const storage = new Float64Array([77, 0, Infinity, 0, -0, 0, -Infinity, 0, -0, 88]);
+      const raw = new BigUint64Array(storage.buffer);
+      raw[1] = 0xfff8000000000042n;
+      raw[5] = 0x7ff0000000000001n;
+      const portion = new Float64Array(storage.buffer, 8, 8);
+      const ordered = portion[method]();
+      check(Array.from(ordered, key).join() === '-Infinity,-0,-0,0,0,Infinity,nan,nan', method + ' Float64 offset');
+      const bits = new BigUint64Array(ordered.buffer, ordered.byteOffset, ordered.length);
+      check(bits[6] === 0x7ff8000000000000n && bits[7] === bits[6], method + ' canonical NaNs');
+      check(storage[0] === 77 && storage[9] === 88, method + ' sentinels');
+      if (method === 'toSorted') {
+        check(ordered.buffer !== storage.buffer && raw[1] === 0xfff8000000000042n &&
+          raw[5] === 0x7ff0000000000001n, 'toSorted preserves raw input');
+      }
       const ties = new Int32Array([21, 11, 22, 12])[method]((a, b) => Math.floor(a / 10) - Math.floor(b / 10));
       check(Array.from(ties).join(',') === '11,12,21,22', method + ' stable ties');
       const visits = [];
