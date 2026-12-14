@@ -463,3 +463,49 @@ fn promise_all_direct_keeps_exact_metering() {
     };
     assert_eq!(run(false), run(true), "direct lane must not change gas");
 }
+
+#[test]
+fn checked_default_subclass_preserves_prototype_and_declines_observable_work() {
+    let result = run_ok(
+        r#"
+    class Plain extends Promise {}
+    const p = Plain.resolve(1);
+    const q = p.then(v => v + 2);
+    console.log(p instanceof Plain, Object.getPrototypeOf(q) === Plain.prototype);
+    const pair = Plain.withResolvers();
+    console.log(pair.promise instanceof Plain, Plain.resolve(pair.promise) === pair.promise);
+    pair.resolve("first");
+    pair.reject("later");
+    let calls = 0;
+    class Custom extends Promise {
+      constructor(fn) { super(fn); ++calls; }
+    }
+    class Fields extends Promise { tag = ++calls; }
+    class Private extends Promise { #v = 4; get() { return this.#v; } }
+    const field = Fields.resolve(1);
+    console.log(field.tag, Custom.resolve(2) instanceof Custom, calls, Private.resolve(3).get());
+    class Switch extends Promise {}
+    Switch.resolve(4);
+    Object.setPrototypeOf(Switch, Custom);
+    console.log(Switch.resolve(5) instanceof Switch, calls);
+    let species = 0;
+    class Other extends Promise {
+      static get [Symbol.species]() { ++species; return Plain; }
+    }
+    const mapped = Other.resolve(4).then(() => 7);
+    console.log(mapped instanceof Plain, mapped instanceof Other, species);
+    class Late extends Promise {}
+    Late.resolve(0);
+    class Redirect extends Promise {
+      static get [Symbol.species]() { Object.setPrototypeOf(Late, Custom); return Late; }
+    }
+    console.log(Redirect.resolve(1).then() instanceof Late, calls);
+    pair.promise.then(v => console.log(v));
+    q.then(v => console.log(v));
+        "#,
+    );
+    assert_eq!(
+        result,
+        ["true true", "true true", "1 true 2 4", "true 3", "true false 1", "true 4", "first", "3"]
+    );
+}

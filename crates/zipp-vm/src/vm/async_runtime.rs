@@ -3283,8 +3283,9 @@ impl<'p> Vm<'p> {
 
     /// NewPromiseCapability(%Promise%) without the construction: the promise
     /// and its two resolving functions, allocated directly, exactly as
-    /// `new Promise(executor)` makes them for its executor. `None` for any
-    /// other `c`, with another realm alive, or under
+    /// `new Promise(executor)` makes them for its executor. The checked
+    /// interpreter can also handle an empty direct subclass. Disabled
+    /// with another realm alive or under
     /// `ZIPP_NO_PROMISE_CAPABILITY_DIRECT=1`.
     ///
     /// Nothing the construction did is observable for the intrinsic: its
@@ -3298,13 +3299,33 @@ impl<'p> Vm<'p> {
     fn intrinsic_promise_capability(&mut self, c: Value) -> Option<(Value, Value, Value)> {
         if !c.is_heap()
             || self.promise_ctor_intrinsic == 0
-            || c.heap_index() != self.promise_ctor_intrinsic
+            || (!cfg!(feature = "safe-sandbox") && c.heap_index() != self.promise_ctor_intrinsic)
             || !self.realm_global_objs.is_empty()
             || self.active_realm.is_some()
             || self.native_callee_realm.is_some()
             || !promise_capability_direct_enabled()
         {
             return None;
+        }
+        // The caller already performed constructor and species lookups.
+        // A direct, untouched default constructor only forwards the hidden
+        // executor to Promise. Its class prototype is a fixed data property.
+        #[cfg(feature = "safe-sandbox")]
+        if c.heap_index() != self.promise_ctor_intrinsic {
+            let idx = c.heap_index();
+            let HeapObj::Class(class) = self.heap.get(idx) else { return None };
+            if class.parent != Some(self.promise_ctor_intrinsic)
+                || class.has_explicit_ctor || class.ctor.is_some()
+                || class.has_private_names || class.field_thunk.is_some()
+                || class.extends_null || class.dec.is_some()
+                || self.proto_of.has(idx) || self.fn_proto_override.contains_key(&idx)
+            {
+                return None;
+            }
+            let &proto = self.prototypes.get(&idx)?;
+            let cap = self.alloc_promise_capability();
+            self.proto_of.insert(cap.0.heap_index(), Value::heap(proto));
+            return Some(cap);
         }
         Some(self.alloc_promise_capability())
     }
