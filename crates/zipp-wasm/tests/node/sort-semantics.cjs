@@ -7,6 +7,14 @@ const engine = new Engine();
 try {
   engine.initScript(`
     function check(value, name) { if (!value) throw new Error(name); }
+    // Include equal decimal strings, a NUL after a prefix, and keys that
+    // first differ beyond the eighth byte. Mixed equal keys stay stable.
+    const keys = [1, '1', 10, '10', '1\\u0000', 0, -1, -10, 11, 2, -2,
+      1234567891, 1234567890, -2147483648, 2147483647, 123456789, '1234567890'];
+    const show = x => typeof x === 'string' ? '[' + x.replace('\\u0000', '!') + ']' : x;
+    const order = '-1,-10,-2,-2147483648,0,1,[1],[1!],10,[10],11,123456789,1234567890,[1234567890],1234567891,2,2147483647';
+    check(keys.toSorted().map(show).join() === order, 'toSorted integer prefixes');
+    check(keys.sort().map(show).join() === order, 'sort integer prefixes');
     function key(x) { return Number.isNaN(x) ? 'nan' : Object.is(x, -0) ? '-0' : String(x); }
     for (const method of ['sort', 'toSorted']) {
       const input = new Float64Array([NaN, 2, -0, 0, -3, NaN]);

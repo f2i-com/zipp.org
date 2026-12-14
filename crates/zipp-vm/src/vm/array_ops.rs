@@ -5852,6 +5852,9 @@ impl<'p> Vm<'p> {
         impl Key {
             fn bytes(&self) -> (&[u8], bool) {
                 match self {
+                    #[cfg(feature = "wasm-lite")]
+                    Self::Int(buf, len) => (&buf[..*len as usize], true),
+                    #[cfg(not(feature = "wasm-lite"))]
                     Self::Int(buf, start) => (&buf[*start as usize..], true),
                     Self::Text(bytes, plain) => (bytes, *plain),
                 }
@@ -5860,8 +5863,17 @@ impl<'p> Vm<'p> {
         let mut keyed = Vec::with_capacity(values.len());
         for v in values {
             let key = if v.is_int() {
-                let (buf, start) = super::coerce::fmt_i32_buf(v.as_int());
-                Some(Key::Int(buf, start as u8))
+                let (buf, bound) = super::coerce::fmt_i32_buf(v.as_int());
+                // Lite compares two integer keys as fixed-width words.
+                // Right padding with zeros preserves prefix order because
+                // every decimal digit and the minus sign sort above NUL.
+                #[cfg(feature = "wasm-lite")]
+                let (buf, bound) = {
+                    let mut key = [0u8; 12];
+                    key[..12 - bound].copy_from_slice(&buf[bound..]);
+                    (key, 12 - bound)
+                };
+                Some(Key::Int(buf, bound as u8))
             } else if v == Value::UNDEFINED {
                 None
             } else {
@@ -5873,6 +5885,12 @@ impl<'p> Vm<'p> {
             keyed.push((key, v));
         }
         keyed.sort_by(|(ka, _), (kb, _)| match (ka, kb) {
+            #[cfg(feature = "wasm-lite")]
+            (Some(Key::Int(a, _)), Some(Key::Int(b, _))) => {
+                let prefix = |x: &[u8; 12]| u64::from_be_bytes(x[..8].try_into().unwrap());
+                let suffix = |x: &[u8; 12]| u32::from_be_bytes(x[8..].try_into().unwrap());
+                prefix(a).cmp(&prefix(b)).then_with(|| suffix(a).cmp(&suffix(b)))
+            }
             (Some(a), Some(b)) => {
                 let (a, pa) = a.bytes();
                 let (b, pb) = b.bytes();
