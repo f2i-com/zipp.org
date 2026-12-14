@@ -3892,6 +3892,26 @@ impl<'p> Vm<'p> {
         self.regexp_literal_object(func_id, pat, flg)
     }
 
+    /// A D3 probe can only read the cache. The regular call path fills misses
+    /// and resets lastIndex. A hit may also be the uncacheable sentinel.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline]
+    pub(crate) fn regexp_lit_lookup(
+        &self,
+        func_id: u32,
+        pat: u32,
+        flg: u32,
+    ) -> (usize, Option<u32>) {
+        let slot = ((func_id.wrapping_mul(0x9e37_79b1)
+            ^ pat.wrapping_mul(0x85eb_ca77)
+            ^ flg.wrapping_mul(0xc2b2_ae35)) as usize)
+            & 255;
+        let hit = self.regexp_lit_cache.get(slot).filter(|e| {
+            e.vehicle != 0 && e.func_id == func_id && e.pat == pat && e.flg == flg
+        });
+        (slot, hit.map(|e| e.vehicle))
+    }
+
     /// Look up (or lazily populate) a hidden main-realm `HeapObj::RegExp`
     /// vehicle for `(func_id, pat, flg)` in the direct-mapped 256-slot cache,
     /// resetting `last_index` to `0` if dirty. Zero `FxHashMap` probe, zero
@@ -3908,23 +3928,18 @@ impl<'p> Vm<'p> {
         if !self.realm_global_objs.is_empty() {
             return Ok(None);
         }
-        let slot = ((func_id.wrapping_mul(0x9e37_79b1)
-            ^ pat.wrapping_mul(0x85eb_ca77)
-            ^ flg.wrapping_mul(0xc2b2_ae35)) as usize)
-            & 255;
-        if let Some(&e) = self.regexp_lit_cache.get(slot) {
-            if e.vehicle != 0 && e.func_id == func_id && e.pat == pat && e.flg == flg {
-                if e.vehicle == u32::MAX {
-                    return Ok(None);
-                }
-                if matches!(
-                    self.heap.get(e.vehicle),
-                    HeapObj::RegExp(r) if r.last_index != Value::int(0)
-                ) {
-                    self.heap.set_regexp_last_index(e.vehicle, Value::int(0));
-                }
-                return Ok(Some(e.vehicle));
+        let (slot, cached) = self.regexp_lit_lookup(func_id, pat, flg);
+        if let Some(idx) = cached {
+            if idx == u32::MAX {
+                return Ok(None);
             }
+            if matches!(
+                self.heap.get(idx),
+                HeapObj::RegExp(r) if r.last_index != Value::int(0)
+            ) {
+                self.heap.set_regexp_last_index(idx, Value::int(0));
+            }
+            return Ok(Some(idx));
         }
         self.regexp_lit_cached_vehicle_miss(slot, func_id, pat, flg)
     }

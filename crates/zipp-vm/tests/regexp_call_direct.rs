@@ -98,6 +98,38 @@ fn repeated_exec_misses_preserve_statics_and_strict_last_index_writes() {
 }
 
 #[test]
+fn escaping_exec_keeps_live_values_when_a_hot_call_needs_coercion() {
+    let out = run_ok(
+        r#"
+        function scan(re, input, tag) {
+          const before = {tag};
+          const hit = re.exec(input);
+          return [before, hit, re.lastIndex];
+        }
+        const re = /(?<letter>x)/dg;
+        let saved;
+        for (let i = 0; i < 3000; ++i) {
+          const row = scan(re, "ax", i);
+          if (i === 2000) saved = row;
+        }
+        const [before, hit, end] = saved;
+        console.log([before.tag, hit.index, hit.groups.letter, hit.indices[1], end].join("|"));
+        let calls = "";
+        const input = {toString() {
+          calls += "s";
+          re.lastIndex = {valueOf() { calls += "i"; return 1; }};
+          return "xx";
+        }};
+        const row = scan(re, input, 42);
+        console.log([calls, row[0].tag, row[1].index, row[2]].join("|"));
+        re.lastIndex = {valueOf() { calls += "!"; throw "index"; }};
+        try { scan(re, "xx", 43); } catch (e) { console.log(calls + "|" + e); }
+        "#,
+    );
+    assert_eq!(out, ["2000|1|x|1,2|2", "si|42|1|2", "si!|index"]);
+}
+
+#[test]
 fn captured_test_callee_survives_argument_mutation_and_keeps_all_effects() {
     let out = run_ok(
         r#"

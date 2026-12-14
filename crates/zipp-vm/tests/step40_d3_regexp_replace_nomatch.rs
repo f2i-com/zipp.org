@@ -1,6 +1,6 @@
 //! Step 40 (`40B` `ZIPP_NO_OPT_D3_REGEXP_REPLACE_NOMATCH`):
 //! Pure zero-GC, zero-mutation Tier O D3 admission of `Op::RegExpMethod`
-//! (`Replace`, `argc == 2`, non-`rx_lit_ips`) via `jit_d3_str_replace_nomatch`,
+//! (`Replace`, `argc == 2`, including elided literals) via `jit_d3_str_replace_nomatch`,
 //! routing `SELF_CALL_DEOPT` to `d3_deopt_transient` so actual matches never
 //! permanently taint callers (`unescapeCSS`-style helpers).
 //!
@@ -43,6 +43,30 @@ for (let i = 0; i < 60; i++) {
   if (unescapeCss("section") === "section") okCnt++;
 }
 log("40B_CALL:", okCnt, escCalls, m1, nm1, m2, nm2.length);
+
+// Elided regular expression and callback literals. The miss path may use a
+// cached pattern, but overrides must see a fresh literal and callback.
+function normalize(s) {
+  return s.replace(/[-:]([a-z])/g, (_, c) => c.toUpperCase());
+}
+function forward(s) { return normalize(s); }
+let inlineOK = 0;
+for (let i = 0; i < 2000; ++i) {
+  if (forward("plain_key") === "plain_key") ++inlineOK;
+  if ((i % 10) === 0 && forward("data-id:a") === "dataIdA") ++inlineOK;
+}
+const protoReplace = RegExp.prototype[Symbol.replace];
+let previous, previousFn;
+RegExp.prototype[Symbol.replace] = function (s, fn) {
+  const fresh = previous !== this && previousFn !== fn && this.lastIndex === 0;
+  previous = this;
+  previousFn = fn;
+  this.lastIndex = 4;
+  return fresh;
+};
+const once = forward("plain_key"), twice = forward("plain_key");
+RegExp.prototype[Symbol.replace] = protoReplace;
+log("40B_INLINE:", inlineOK, once, twice, forward("a-b:cd"), forward("π:x"));
 
 // 2. D3 primitive string replacer (global literal, non-global AsciiPlan, Cons subject & replacer)
 const reLit = /__XYZ__/g;
@@ -201,6 +225,7 @@ fn run_ok(src: &str) -> Vec<String> {
 fn step40_answers_as_node() {
     let expected: &[&str] = &[
         "40B_CALL: 360 3 foo.bar:baz plainSelector a20b 0",
+        "40B_INLINE: 2200 true true aBCd πX",
         "40B_STR: 600 true prefix_[REPL]_end foo[b]ar-baz foo_bar",
         "40B_UNI: a!b a!b 6 d800",
         "40B_LI: hello 0 true xxxXyyy 6 xxxfooyyy 0 XXbar 0 abc 1 TypeError",
