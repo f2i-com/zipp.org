@@ -5545,13 +5545,7 @@ impl<'p> Vm<'p> {
                     ));
                 }
                 let mut snapshot = self.array_snapshot_get(idx)?;
-                if self.is_callable(cmp) {
-                    self.comparator_sort(&mut snapshot, cmp)?;
-                } else {
-                    // Default SortCompare, shared with sort(): code-unit order,
-                    // undefined last.
-                    snapshot = self.default_sort(snapshot)?;
-                }
+                self.sort_values(&mut snapshot, cmp)?;
                 Ok(Some(self.alloc_array_current_realm(snapshot)))
             }
             "toReversed" => {
@@ -5897,7 +5891,7 @@ impl<'p> Vm<'p> {
     /// (on `<= 0`, and on the NaN that SortCompare maps to +0) the LEFT run's
     /// element wins, preserving original order. The comparator re-enters the VM
     /// (`call_value`) and may throw — from the call or from its own ToNumber.
-    fn exact_numeric_sub_sort_cmp(&mut self, cmp: Value, items: &[Value]) -> Option<&'p [Instr]> {
+    fn exact_numeric_sub_sort_cmp(&mut self, cmp: Value, items: &[Value]) -> Option<&'p [Instr; 2]> {
         // This is deliberately an exact-bytecode specialization, not a
         // source-text heuristic. Only a real immutable user Func/Closure can
         // enter; Bound/Proxy/native callables and closures with lexical cells
@@ -5961,7 +5955,7 @@ impl<'p> Vm<'p> {
         self.regs.truncate(win);
         debug_assert_eq!(self.regs.len(), win);
 
-        Some(p.code.as_slice())
+        p.code.as_slice().try_into().ok()
     }
 
     #[inline(always)]
@@ -5971,7 +5965,7 @@ impl<'p> Vm<'p> {
     )]
     fn run_exact_numeric_sub_sort_cmp(
         &mut self,
-        code: &'p [Instr],
+        code: &'p [Instr; 2],
         left: Value,
         right: Value,
     ) -> Result<f64, Thrown> {
@@ -6001,7 +5995,7 @@ impl<'p> Vm<'p> {
             self.instrument_step(0, 0, &code[0])
                 .map_err(|msg| Thrown(msg.to_string()))?;
         }
-        let result = left.as_f64() - right.as_f64();
+        let result = left.as_number_f64() - right.as_number_f64();
         #[cfg(all(feature = "safe-sandbox", feature = "meter-only", not(feature = "jit")))]
         if self.instr_rec.is_some() {
             self.instrument_step(0, 1, &code[1])
@@ -6056,9 +6050,11 @@ impl<'p> Vm<'p> {
         // that re-enters the VM and allocates can't invalidate them). Every caller
         // owns a private gathered/snapshot list and propagates an abrupt comparator
         // completion before committing it, so moving that Vec here is unobservable
-        // on error and avoids both the old input clone and final slice copy.
+        // on error and avoids a final copy back into the caller's slice.
         let mut a = std::mem::take(items);
-        let mut b: Vec<Value> = vec![Value::UNDEFINED; n];
+        // Each pass overwrites all scratch slots. Copy initializes them
+        // with a bulk memory operation instead of a tagged-value fill.
+        let mut b = a.clone();
         let mut width = 1;
         let mut err: Option<Thrown> = None;
         'outer: while width < n {
@@ -6069,8 +6065,9 @@ impl<'p> Vm<'p> {
                 // Merge a[lo..mid] and a[mid..hi] into b[lo..hi], stably.
                 let (mut l, mut r, mut k) = (lo, mid, lo);
                 while l < mid && r < hi {
+                    let (left, right) = (a[l], a[r]);
                     let fast_ord: Option<Result<f64, Thrown>> = numeric_sub_code
-                        .map(|code| self.run_exact_numeric_sub_sort_cmp(code, a[l], a[r]));
+                        .map(|code| self.run_exact_numeric_sub_sort_cmp(code, left, right));
                     let ord = match fast_ord {
                         Some(Ok(n)) => n,
                         Some(Err(e)) => {
@@ -6091,8 +6088,8 @@ impl<'p> Vm<'p> {
                                         vm_ptr,
                                         undef,
                                         cb_idx,
-                                        a[l].bits(),
-                                        a[r].bits(),
+                                        left.bits(),
+                                        right.bits(),
                                         undef,
                                     );
                                     if r_bits == crate::codegen::SELF_CALL_DEOPT {
@@ -6127,7 +6124,7 @@ impl<'p> Vm<'p> {
                                     &native,
                                     win,
                                     cmp,
-                                    &[a[l], a[r]],
+                                    &[left, right],
                                     Value::UNDEFINED,
                                 ) {
                                     Ok(c) => c,
@@ -6142,7 +6139,7 @@ impl<'p> Vm<'p> {
                             // BigInt/Symbol throws); NaN maps to +0, retaining
                             // the stable left-run order.
                             if c.is_number() {
-                                c.as_f64()
+                                c.as_number_f64()
                             } else {
                                 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                                 {
@@ -6161,10 +6158,10 @@ impl<'p> Vm<'p> {
                         }
                     };
                     if !(ord > 0.0) {
-                        b[k] = a[l];
+                        b[k] = left;
                         l += 1;
                     } else {
-                        b[k] = a[r];
+                        b[k] = right;
                         r += 1;
                     }
                     k += 1;

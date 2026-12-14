@@ -19,6 +19,13 @@ out.push(show([-0, 0, -0].sort((x, y) => x - y)));
 out.push(show([Infinity, -Infinity, 0, 5, -Infinity].sort((x, y) => x - y)));
 // undefined sorts last and is never passed to the comparator.
 out.push(show([3, undefined, 1, undefined, 2].sort((x, y) => x - y)));
+const sparse = [undefined, 3, , 1];
+const dense = sparse.toSorted((x, y) => {
+    if (x === undefined || y === undefined) throw "undefined reached comparator";
+    return x - y;
+});
+out.push(show(dense), 2 in dense, 3 in dense, 2 in sparse, sparse[1]);
+out.push(show([undefined, 3, 1].toSorted((x, y) => x - y)));
 // A large array, in place and through toSorted.
 const big = [];
 for (let i = 0; i < 5000; i++) big.push(((i * 7919) % 5003) - 2500 + (i % 3) * 0.5);

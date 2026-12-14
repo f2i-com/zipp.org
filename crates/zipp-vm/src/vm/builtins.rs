@@ -337,90 +337,87 @@ fn typed_array_sort_work_bound(len: usize, callback: bool) -> u64 {
 }
 
 impl<'p> Vm<'p> {
-    /// Shared stable ordering for TypedArray.sort and TypedArray.toSorted.
-    /// Keep callback and ToNumber errors in their original comparison order.
-    fn sort_typed_array_values(&mut self, snap: &mut [Value], cmp: Value) -> Result<(), Thrown> {
-        if self.is_callable(cmp) {
-            let n = snap.len();
-            for i in 1..n {
-                let mut j = i;
-                while j > 0 {
-                    let r =
-                        self.call_value(cmp, Value::UNDEFINED, &[snap[j - 1], snap[j]])?;
-                    // ToNumber on the comparator result (observable on
-                    // objects; abrupt propagates; NaN acts as +0).
-                    if self.to_number_strict(r)? > 0.0 {
-                        snap.swap(j - 1, j);
-                        j -= 1;
-                    } else {
-                        break;
-                    }
+    /// Both operations snapshot before the first comparator call. A default
+    /// numeric sort runs no guest code, so it can read and write the view in
+    /// bulk, without boxing or coercing individual elements.
+    fn sort_typed_array(
+        &mut self, idx: u32, kind: u8, len: usize, cmp: Value, copy: bool,
+    ) -> Result<Value, Thrown> {
+        let callback = cmp != Value::UNDEFINED;
+        if callback && !self.is_callable(cmp) {
+            return Err(Thrown::from_static(
+                "TypeError: the comparator argument must be a function or undefined",
+            ));
+        }
+        self.preflight_native_iteration_work(typed_array_sort_work_bound(len, callback))?;
+        if !callback {
+            // No guest code can resize the validated view during the sort.
+            // Encode both domains as unsigned keys. Equal keys represent
+            // identical values, so an unstable sort preserves visible ties.
+            const SIGN: u64 = 1 << 63;
+            let (_, size, bigint, _) = native::TA_KINDS[kind as usize];
+            let bytes = len * size;
+            // BigInt64Array sorts as signed, BigUint64Array as unsigned.
+            let mask = if kind == 9 { SIGN } else { 0 };
+            let mut keys: Vec<u64> = if bigint {
+                let src = self.u8_bytes(idx, bytes).ok_or_else(|| {
+                    Thrown::from_static("TypeError: out-of-bounds TypedArray")
+                })?;
+                src.as_chunks::<8>().0.iter().map(|&b| u64::from_le_bytes(b) ^ mask).collect()
+            } else {
+                // ta_read_numbers canonicalizes NaNs. Inverting negatives
+                // puts -0 just before +0 and leaves every NaN at the end.
+                self.ta_read_numbers(idx).into_iter().map(|x| {
+                    let bits = x.to_bits();
+                    if bits & SIGN != 0 { !bits } else { bits ^ SIGN }
+                }).collect()
+            };
+            keys.sort_unstable();
+            let result = if copy {
+                let buf = self.alloc_array_buffer(bytes)?;
+                self.alloc_typed_array(buf, kind, 0, len)
+            } else {
+                Value::heap(idx)
+            };
+            if bigint {
+                let sorted: Vec<_> = keys.into_iter().map(|k| (k ^ mask).to_le_bytes()).collect();
+                self.u8_write(result.heap_index(), sorted.as_flattened());
+            } else {
+                let sorted: Vec<f64> = keys.into_iter().map(|key| {
+                    f64::from_bits(if key & SIGN == 0 { !key } else { key ^ SIGN })
+                }).collect();
+                self.ta_store_numbers(result.heap_index(), 0, sorted.into_iter());
+            }
+            return Ok(result);
+        }
+
+        // The comparator can allocate and re-enter the VM. Keep the snapshot
+        // (including any heap BigInts) alive until all stores have finished.
+        let _gc = self.gc_lock_guard();
+        let mut snap = self.ta_snapshot(idx);
+        let n = snap.len();
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 {
+                let r =
+                    self.call_value(cmp, Value::UNDEFINED, &[snap[j - 1], snap[j]])?;
+                // ToNumber on the comparator result (observable on
+                // objects; abrupt propagates; NaN acts as +0).
+                if self.to_number_strict(r)? > 0.0 {
+                    snap.swap(j - 1, j);
+                    j -= 1;
+                } else {
+                    break;
                 }
             }
-        } else {
-            // Default TypedArray sort: ascending with -0 before +0 and ALL
-            // NaNs last regardless of their sign bit; BigInts by exact value.
-            // Each element becomes a u64 whose unsigned order is that order,
-            // the keys go through the integer sort the engine already has
-            // (a sort of Values with its own comparison was a further 10 KB
-            // copy of the standard library's sort in every module), and the
-            // elements are rebuilt from their keys. Elements with equal keys
-            // are the same value (there is one NaN), so an unstable sort
-            // gives what a stable one does.
-            const SIGN: u64 = 1 << 63;
-            // A BigInt64Array with a negative element is ordered as signed;
-            // without one (and in a BigUint64Array) the values are in u64.
-            let signed = snap
-                .iter()
-                .any(|&v| self.bigint_i128(v).is_some_and(|n| n < 0));
-            let mut bigint = false;
-            let mut keys: Vec<u64> = Vec::with_capacity(snap.len());
-            for &v in snap.iter() {
-                keys.push(if let Some(n) = self.bigint_i128(v) {
-                    bigint = true;
-                    if signed {
-                        n as i64 as u64 ^ SIGN
-                    } else {
-                        n as u64
-                    }
-                } else {
-                    let x = if v.is_number() {
-                        v.as_f64()
-                    } else {
-                        self.value_num(v)
-                    };
-                    if x.is_nan() {
-                        u64::MAX
-                    } else {
-                        // total_cmp's order: negatives (bits inverted) below
-                        // positives (sign bit set).
-                        let bits = x.to_bits();
-                        if bits & SIGN != 0 {
-                            !bits
-                        } else {
-                            bits | SIGN
-                        }
-                    }
-                });
-            }
-            keys.sort_unstable();
-            for (slot, key) in snap.iter_mut().zip(keys) {
-                *slot = if bigint {
-                    self.make_bigint(if signed {
-                        i128::from((key ^ SIGN) as i64)
-                    } else {
-                        i128::from(key)
-                    })
-                } else if key == u64::MAX {
-                    Value::num(f64::NAN)
-                } else if key & SIGN != 0 {
-                    Value::num(f64::from_bits(key ^ SIGN))
-                } else {
-                    Value::num(f64::from_bits(!key))
-                };
-            }
         }
-        Ok(())
+        if copy {
+            return self.ta_build_from(kind, &snap);
+        }
+        for (i, v) in snap.into_iter().enumerate() {
+            self.ta_element_set(idx, i, v)?;
+        }
+        Ok(Value::heap(idx))
     }
 
     /// Try a builtin method on an array or string receiver. Returns
@@ -3708,12 +3705,6 @@ impl<'p> Vm<'p> {
             && matches!(self.heap.get(m.heap_index()), HeapObj::Native(id) if *id == generic_id))
     }
 
-    /// Infallible ToNumber (Symbol/etc. → NaN) — for index/length args in the
-    /// TypedArray/DataView methods, where a closure can't propagate `?`.
-    pub(crate) fn value_num(&self, v: Value) -> f64 {
-        self.to_number(v).unwrap_or(f64::NAN)
-    }
-
     /// `Object.prototype.toString`'s tag: the builtin tag (Array/Function/Error/…),
     /// overridden by a string `@@toStringTag` if present. (`[object <tag>]`.)
     pub(crate) fn object_to_string_tag(&mut self, this: Value) -> Result<String, Thrown> {
@@ -4450,21 +4441,7 @@ impl<'p> Vm<'p> {
                 snap.reverse();
                 Ok(Some(self.ta_build_from(kind, &snap)?))
             }
-            "toSorted" => {
-                let cmp = a0;
-                if cmp != Value::UNDEFINED && !self.is_callable(cmp) {
-                    return Err(Thrown::from_static(
-                        "TypeError: the comparator argument must be a function or undefined",
-                    ));
-                }
-                self.preflight_native_iteration_work(typed_array_sort_work_bound(
-                    len,
-                    self.is_callable(cmp),
-                ))?;
-                let mut snap = self.ta_snapshot(idx);
-                self.sort_typed_array_values(&mut snap, cmp)?;
-                Ok(Some(self.ta_build_from(kind, &snap)?))
-            }
+            "sort" | "toSorted" => self.sort_typed_array(idx, kind, len, a0, name == "toSorted").map(Some),
             "with" => {
                 // %TypedArray%.prototype.with(index, value) (23.2.3.36): a copy with
                 // one element replaced. Spec coercion ORDER, all BEFORE the range
@@ -4659,24 +4636,6 @@ impl<'p> Vm<'p> {
                     ));
                 }
                 Ok(Some(result))
-            }
-            "sort" => {
-                let cmp = a0;
-                if cmp != Value::UNDEFINED && !self.is_callable(cmp) {
-                    return Err(Thrown::from_static(
-                        "TypeError: the comparator argument must be a function or undefined",
-                    ));
-                }
-                self.preflight_native_iteration_work(typed_array_sort_work_bound(
-                    len,
-                    self.is_callable(cmp),
-                ))?;
-                let mut snap = self.ta_snapshot(idx);
-                self.sort_typed_array_values(&mut snap, cmp)?;
-                for (i, v) in snap.into_iter().enumerate() {
-                    self.ta_element_set(idx, i, v)?;
-                }
-                Ok(Some(recv))
             }
             "copyWithin" => {
                 let target = self.ta_rel_index(a0, 0, len)?;
@@ -6538,6 +6497,38 @@ impl<'p> Vm<'p> {
 
 #[cfg(test)]
 mod typed_array_default_sort_tests {
+    #[test]
+    fn subview_bounds_and_callback_snapshots() {
+        let outcome = crate::run(
+            r#"
+                const buffer = new ArrayBuffer(12, { maxByteLength: 24 });
+                const all = new Int16Array(buffer);
+                all.set([42, 4, -2, 3, -1, 77]);
+                const sub = new Int16Array(buffer, 2, 4);
+                console.log(sub.toSorted().join(), all.join());
+                console.log(sub.sort() === sub, all.join());
+                buffer.resize(8);
+                const tail = new Int16Array(buffer, 2);
+                console.log(tail.toSorted((a,b) => { tail[0] = 99; return b-a; }).join(), all.join());
+                try { tail.sort(() => { throw 123; }); } catch (e) { console.log(e, tail.join()); }
+                const big = new BigUint64Array([1n, 0n, 2n ** 64n - 1n]);
+                console.log(big.toSorted((a,b) => a < b ? 1 : -1).join(), big.join());
+            "#,
+        )
+        .expect("script compiles");
+        assert_eq!(outcome.error, None);
+        assert_eq!(
+            outcome.output,
+            vec![
+                "-2,-1,3,4 42,4,-2,3,-1,77",
+                "true 42,-2,-1,3,4,77",
+                "3,-1,-2 42,99,-1,3",
+                "123 99,-1,3",
+                "18446744073709551615,1,0 1,0,18446744073709551615",
+            ]
+        );
+    }
+
     /// The default order of `%TypedArray%.prototype.sort` and `toSorted`:
     /// ascending, -0 before +0, every NaN last, and BigInts by exact value
     /// (two BigInts one `f64` apart used to compare equal and keep their
