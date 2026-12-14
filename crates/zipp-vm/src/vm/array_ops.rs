@@ -6064,6 +6064,38 @@ impl<'p> Vm<'p> {
                 let hi = (lo + 2 * width).min(n);
                 // Merge a[lo..mid] and a[mid..hi] into b[lo..hi], stably.
                 let (mut l, mut r, mut k) = (lo, mid, lo);
+                // A merge makes at most hi - lo - 1 comparisons. If even
+                // that many Sub/Return pairs cannot reach a poll or budget
+                // stop, charge once for the actual number of comparisons.
+                // At a boundary the original loop below replays every tick.
+                #[cfg(all(feature = "safe-sandbox", feature = "meter-only", not(any(feature = "jit", feature = "wasm-lite", test))))]
+                // Keep the scalar comparison for short merges and when
+                // one side consistently wins. Only the interleaved case
+                // benefits from selecting a value without a branch. These
+                // probes decide the strategy, never the order of the sort.
+                if width >= 16 && numeric_sub_code.is_some() && mid < hi
+                    && a[mid - 1].as_number_f64() > a[mid].as_number_f64()
+                    && a[hi - 1].as_number_f64() > a[lo].as_number_f64()
+                    && a[lo].as_number_f64() != a[mid].as_number_f64()
+                {
+                    if let Some(rec) = self.instr_rec.as_mut() {
+                        let bound = 2 * (hi - lo - 1) as i64;
+                        if rec.remaining > bound && rec.remaining - bound > rec.stop {
+                            while l < mid && r < hi {
+                                let (left, right) = (a[l], a[r]);
+                                // The sign test on x - y also takes the left
+                                // value for NaNs, equal infinities and ±0.
+                                let take_right = left.as_number_f64() > right.as_number_f64();
+                                b[k] = if take_right { right } else { left };
+                                r += take_right as usize;
+                                l += (!take_right) as usize;
+                                k += 1;
+                            }
+                            rec.remaining -= 2 * (k - lo) as i64;
+                            self.tail_reuse_streak = 0;
+                        }
+                    }
+                }
                 while l < mid && r < hi {
                     let (left, right) = (a[l], a[r]);
                     let fast_ord: Option<Result<f64, Thrown>> = numeric_sub_code
