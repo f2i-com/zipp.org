@@ -314,17 +314,6 @@ function condition(op) {
   return op === 0x04 || op === 0x0d || op === 0x1b || op === 0x1c
 }
 
-// clz is nonzero exactly for signed x >= 0. Only a direct condition
-// may use that count as a boolean. Even clz64(0) fits in an i32.
-function compactZero(wide, cmp, direct, lite) {
-  if (direct && cmp === (wide ? 0x59 : 0x4e)) return wide ? [0x79, 0xa7] : [0x67]
-  // eqz on the count produces an exact 0 or 1 for x < 0. In Full,
-  // keeping i32.lt_s on branches was faster on Unicode regex workloads.
-  if ((wide || (lite && direct)) && cmp === (wide ? 0x53 : 0x48)) return wide ? [0x79, 0x50] : [0x67, 0x45]
-  // x != 0: the first eqz always produces an i32. Full favors i32.ne.
-  if ((wide || lite) && cmp === (wide ? 0x52 : 0x47)) return [wide ? 0x50 : 0x45, 0x45]
-}
-
 // Stack optimization can leave gaps in a function's locals. Drop a slot
 // only when no local.get, local.set or local.tee refers to it, even in
 // unreachable code. Preserve parameter indices and the remaining order.
@@ -369,21 +358,46 @@ function scan(body, pool, lite, candidates, arity) {
       if (op <= 0x42) r.skipLeb()
       else if (!Number.isFinite(op === 0x43 ? r.take(4).readFloatLE() : r.take(8).readDoubleLE())) continue
       const next = body[r.at]
-      if (op <= 0x42 && body[at + 1] === 0) {
-        const ops = compactZero(op === 0x42, next, condition(body[r.at + 1]), lite)
-        if (ops) {
-          r.at++
-          sites.push({ at, entry: { bytes: body.subarray(at, r.at), get: Buffer.from(ops) } })
-          continue
-        }
+      // In Lite, test the sign of an i64 via its leading zero count.
+      // eqz gives an exact negative test. For a nonnegative branch
+      // the raw count suffices, and even clz(0) fits in i32.
+      if (lite && op === 0x42 && body[at + 1] === 0 &&
+          (next === 0x53 || (next === 0x59 && condition(body[r.at + 1])))) {
+        const get = Buffer.from([0x79, next === 0x53 ? 0x50 : 0xa7])
+        r.at++
+        sites.push({ at, entry: { bytes: body.subarray(at, r.at), get } })
+        continue
+      }
+      // Signed x >= 0 iff i32.clz(x) is nonzero, including clz(0) = 32.
+      // Only replace direct conditions. Lite also saves space compressing
+      // the inverse test (x < 0) as i32.clz followed by i32.eqz.
+      if (op === 0x41 && body[at + 1] === 0 &&
+          (next === 0x4e || (lite && next === 0x48)) && condition(body[r.at + 1])) {
+        const get = Buffer.from(next === 0x4e ? [0x67] : [0x67, 0x45])
+        r.at++
+        sites.push({ at, entry: { bytes: body.subarray(at, r.at), get } })
+        continue
       }
       // ctz(x) is zero for odd x and ctz(0) is 32. An eqz after
       // ctz gives the exact low bit. Only use ctz alone when an
       // evenness test feeds a condition that just needs zero/nonzero.
       if (op === 0x41 && body[at + 1] === 1 && next === 0x71) {
         const even = body[r.at + 1] === 0x45 && condition(body[r.at + 2])
-        const get = Buffer.from(even ? [0x68] : [0x68, 0x45])
-        r.at += even ? 2 : 1
+        // Full benefits from retaining AND for the remaining uses.
+        if (even || lite) {
+          const get = Buffer.from(even ? [0x68] : [0x68, 0x45])
+          r.at += even ? 2 : 1
+          sites.push({ at, entry: { bytes: body.subarray(at, r.at), get } })
+          continue
+        }
+      }
+      // x != 0 is eqz followed by i32.eqz, saving the literal byte.
+      // The first eqz produces an i32 even when x is an i64. Keep the
+      // i32 form in Full, where it compressed better than two i32.eqz.
+      if (body[at + 1] === 0 &&
+          ((op === 0x42 && next === 0x52) || (lite && op === 0x41 && next === 0x47))) {
+        const get = Buffer.from([op === 0x41 ? 0x45 : 0x50, 0x45])
+        r.at++
         sites.push({ at, entry: { bytes: body.subarray(at, r.at), get } })
         continue
       }
