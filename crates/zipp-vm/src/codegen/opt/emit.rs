@@ -734,6 +734,12 @@ enum ColdTask {
         packed: u64,
         argc: u16,
     },
+    IterPureSlow {
+        lbl: DynamicLabel,
+        done: DynamicLabel,
+        helper: u64,
+        stub: DynamicLabel,
+    },
     IterStepSlow {
         lbl: DynamicLabel,
         done: DynamicLabel,
@@ -1978,6 +1984,18 @@ impl Em<'_> {
         }
         dynasm!(self.ops ; => decline);
         Some(done)
+    }
+
+    /// Both iterator guards leave the input in rdx on every miss.
+    /// A declined pure helper replays this instruction at its original snapshot.
+    fn call_iter_pure(&mut self, helper: u64, stub: DynamicLabel) {
+        dynasm!(self.ops
+            ; mov rcx, rdi
+            ; mov rax, QWORD helper as i64
+            ; call rax
+            ; .bytes crate::codegen::CMP_DEOPT
+            ; je => stub
+        );
     }
 
     /// `call_out` with the frame state already in the window.
@@ -6213,6 +6231,7 @@ impl Em<'_> {
                 let is_get_iter = helper == crate::vm::jit_get_iterator as *const () as usize as u64;
                 let done = self.ops.new_dynamic_label();
                 let slow = self.ops.new_dynamic_label();
+                let mut guarded = is_iter_prime;
                 if is_iter_prime {
                     use crate::vm::host_api::{
                         JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET,
@@ -6245,11 +6264,10 @@ impl Em<'_> {
                         ; jne => slow
                         ; => ret_undef
                         ; mov rax, QWORD Value::UNDEFINED.bits() as i64
-                        ; jmp => done
-                        ; => slow
                     );
                 } else if is_get_iter {
                     if let Some(w) = self.f.heap.and_then(|h| h.arr_iter_witness) {
+                        guarded = true;
                         use crate::vm::host_api::{
                             JIT_ARR_MIRROR_LEN_OFFSET, JIT_ARR_MIRROR_RAW_OFFSET,
                             JIT_PROTO_LEN_OFFSET, JIT_PROTO_RAW_OFFSET,
@@ -6299,19 +6317,15 @@ impl Em<'_> {
                             ; cmp [r10], r11
                             ; jne => slow
                             ; mov rax, rdx
-                            ; jmp => done
-                            ; => slow
                         );
                     }
                 }
-                dynasm!(self.ops
-                    ; mov rcx, rdi
-                    ; mov rax, QWORD helper as i64
-                    ; call rax
-                    ; .bytes crate::codegen::CMP_DEOPT
-                    ; je => stub
-                    ; => done
-                );
+                if guarded {
+                    self.deferred_cold.push(ColdTask::IterPureSlow { lbl: slow, done, helper, stub });
+                    dynasm!(self.ops ; => done);
+                } else {
+                    self.call_iter_pure(helper, stub);
+                }
                 let (d, st) = self.dst_gpr(v);
                 dynasm!(self.ops ; mov Rq(d), rax);
                 self.done_gpr(d, st);
@@ -14430,6 +14444,11 @@ impl Em<'_> {
                 dynasm!(self.ops ; => lbl);
                 self.call_written(crate::vm::jit_new_ic as *const () as u64, ip, packed, argc);
                 dynasm!(self.ops ; jmp => join);
+            }
+            ColdTask::IterPureSlow { lbl, done, helper, stub } => {
+                dynasm!(self.ops ; => lbl);
+                self.call_iter_pure(helper, stub);
+                dynasm!(self.ops ; jmp => done);
             }
             ColdTask::IterStepSlow {
                 lbl,

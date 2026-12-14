@@ -9,7 +9,7 @@
 //! every function compiled at once, under GC stress and with the emitted step
 //! off; the expected line is Node 24's.
 
-const EXPECTED: &str = "200000|1;undefined;3;|1;P;3;|0;P;2;undefined;4;|8:1.2.11.12.21.22.31.32|123|123|145|1;undefined;undefined;undefined;undefined;6;|6|18|6|104.233.128512.111|3;4;|1,2;|6|12000|v4|3|6|100|300|100|10";
+const EXPECTED: &str = "200000|1;undefined;3;|1;P;3;|0;P;2;undefined;4;|8:1.2.11.12.21.22.31.32|123|123|145|1;undefined;undefined;undefined;undefined;6;|6|18|6|104.233.128512.111|3;4;|1,2;|6|12000|v4|3|6|100|300|100|10|5|3|next|1|1|3";
 
 #[test]
 fn for_of_array_steps_child() {
@@ -104,5 +104,19 @@ AIP.next = function () { const r = savedNext.call(this); if (!r.done) r.value *=
 out.push(sum(a4));
 AIP.next = savedNext;
 out.push(sum(a4));
+// Train a single loop on arrays. Both iterator helpers can then succeed on
+// matchAll, whose prime result is a real next function. An observable next
+// getter must instead throw exactly once, preserving the original iterator.
+function lengths(xs) { let n = 0; for (const x of xs) n += x.length; return n; }
+const words = ["ab", "c"];
+for (let r = 0; r < 2000; r++) lengths(words);
+out.push(lengths(new Set(["ab", "cde"])), lengths("aabba".matchAll(/a/g)));
+let opened = 0, primed = 0;
+const custom = {
+  [Symbol.iterator]() { opened++; return this; },
+  get next() { primed++; throw "next"; }
+};
+try { lengths(custom); } catch (e) { out.push(e); }
+out.push(opened, primed, lengths(words));
 console.log(out.join("|"));
 "####;
