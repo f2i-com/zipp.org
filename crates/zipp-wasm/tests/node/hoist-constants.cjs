@@ -318,9 +318,9 @@ function condition(op) {
 // may use that count as a boolean. Even clz64(0) fits in an i32.
 function compactZero(wide, cmp, direct, lite) {
   if (direct && cmp === (wide ? 0x59 : 0x4e)) return wide ? [0x79, 0xa7] : [0x67]
-  // x < 0: eqz on the count produces an exact i32 0 or 1. Retain i32
-  // comparisons outside conditions, where they compress better.
-  if ((wide || direct) && cmp === (wide ? 0x53 : 0x48)) return wide ? [0x79, 0x50] : [0x67, 0x45]
+  // eqz on the count produces an exact 0 or 1 for x < 0. In Full,
+  // keeping i32.lt_s on branches was faster on Unicode regex workloads.
+  if ((wide || (lite && direct)) && cmp === (wide ? 0x53 : 0x48)) return wide ? [0x79, 0x50] : [0x67, 0x45]
   // x != 0: the first eqz always produces an i32. Full favors i32.ne.
   if ((wide || lite) && cmp === (wide ? 0x52 : 0x47)) return [wide ? 0x50 : 0x45, 0x45]
 }
