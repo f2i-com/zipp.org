@@ -13,3 +13,8 @@ proxy:Map:7:42
 source:55296,55296,true,true,true,1,0
 source:55296,55296,true,true,true,1,0
 snapshot:match/prototype/flags,old,true,true
+like:match/source/flags/prototype/string/mode,55296,g,true
+explicit:match/source/prototype/string
+abrupt:match/source/flags
+compile:true,0,abc,i,true
+slots:55296,g,true,TypeError

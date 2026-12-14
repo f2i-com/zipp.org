@@ -47,3 +47,50 @@
   const re = Reflect.construct(Derived, [pattern, flags], target);
   console.log('snapshot:' + [log.join('/'), re.source, re.test('OLD'), re === re.self].join(','));
 })();
+(() => {
+  class D extends RegExp {}
+  const log = [];
+  const pattern = {
+    get [Symbol.match]() { log.push('match'); return true; },
+    get source() {
+      log.push('source');
+      return {toString() { log.push('string'); return '\ud800'; }};
+    },
+    get flags() {
+      log.push('flags');
+      return {toString() { log.push('mode'); return 'g'; }};
+    }
+  };
+  const nt = new Proxy(function(){}, {get(t, k) {
+    if (k !== 'prototype') return t[k];
+    log.push('prototype');
+    return D.prototype;
+  }});
+  const re = Reflect.construct(D, [pattern], nt);
+  console.log('like:' + [log.join('/'), re.source.charCodeAt(0), re.flags, re.test('\ud800')].join(','));
+  log.length = 0;
+  Reflect.construct(RegExp, [pattern, 'i'], nt);
+  console.log('explicit:' + log.join('/'));
+  log.length = 0;
+  Object.defineProperty(pattern, 'flags', {get() { throw 'flags'; }});
+  try { Reflect.construct(D, [pattern], nt); } catch (e) { log.push(e); }
+  console.log('abrupt:' + log.join('/'));
+})();
+(() => {
+  const re = /old/g;
+  const pattern = {
+    get [Symbol.match]() { throw 'unexpected @@match'; },
+    get source() { throw 'unexpected source'; },
+    get flags() { throw 'unexpected flags'; },
+    toString() { return 'abc'; }
+  };
+  re.lastIndex = 3;
+  console.log('compile:' + [re.compile(pattern, 'i') === re, re.lastIndex,
+    re.source, re.flags, re.test('ABC')].join(','));
+  const real = new RegExp('\ud800', 'g');
+  Object.defineProperty(real, Symbol.match, {get() { throw 'unexpected @@match'; }});
+  re.compile(real);
+  let error;
+  try { re.compile(real, 'i'); } catch (e) { error = e.name; }
+  console.log('slots:' + [re.source.charCodeAt(0), re.flags, re.test('\ud800'), error].join(','));
+})();

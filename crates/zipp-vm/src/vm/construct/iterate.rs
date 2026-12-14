@@ -570,8 +570,7 @@ impl<'p> Vm<'p> {
                     return Ok(pattern);
                 }
             }
-            let pre = self.regexp_pattern_snapshot_after(pattern, pattern_is_regexp);
-            return self.build_regexp_snapshot(pattern, flags, pre);
+            return self.regexp_after_match(pattern, flags, pattern_is_regexp, None);
         }
         let proto = match self.heap.get(callee.heap_index()) {
             HeapObj::Object(m) => m

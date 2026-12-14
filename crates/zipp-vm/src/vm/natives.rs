@@ -2693,29 +2693,22 @@ impl<'p> Vm<'p> {
                 }
                 // AnnexB step 3: if pattern has [[RegExpMatcher]], flags must be
                 // undefined (TypeError) — never stringified into a flags string.
-                if matches!(
+                if a1 != Value::UNDEFINED && matches!(
                     a0.is_heap().then(|| self.heap.get(a0.heap_index())),
                     Some(HeapObj::RegExp(_))
-                ) && a1 != Value::UNDEFINED
-                {
+                ) {
                     return Err(Thrown::from_static(
                         "TypeError: RegExp.prototype.compile: flags must be undefined when pattern is a RegExp",
                     ));
                 }
-                // Reuse the constructor path (validates flags, builds and
-                // preflights the matcher), then give the receiver the freshly
-                // built core. Sharing it also avoids compiling and retaining
-                // an un-preflighted duplicate program; it has no twin yet, as
-                // the old one compiled the OLD pattern (rebuilt lazily on the
-                // next ASCII-subject exec).
-                let built = self.build_regexp(a0, a1)?;
+                // Annex B copies a real RegExp's slots or coerces the pattern
+                // directly. Reuse validation and preflight without reading @@match.
+                let built = self.regexp_after_match(a0, a1, false, None)?;
                 let core = match self.heap.get(built.heap_index()) {
                     HeapObj::RegExp(re) => re.core.clone(),
                     _ => unreachable!(),
                 };
-                // EXACT pattern bytes (lone surrogates): `build_regexp` recorded
-                // them for the throwaway `built` — take the entry so it can move
-                // to the receiver below (the struct's `source` is lossy).
+                // Move any exact lone-surrogate source along with the core.
                 let exact = self.regexp_exact_source.remove(&built.heap_index());
                 if let HeapObj::RegExp(re) = self.heap.get_mut(this.heap_index()) {
                     re.core = core;

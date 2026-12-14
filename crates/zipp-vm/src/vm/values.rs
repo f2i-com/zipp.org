@@ -98,14 +98,6 @@ fn private_memo_index(head: u64, site: u64) -> usize {
 /// installed (PrivateBrandAdd). No private name is interned with it.
 pub(crate) const BRAND_ENTRY: u32 = u32::MAX;
 
-/// Everything the RegExp constructor reads out of `pattern` BEFORE RegExpAlloc.
-/// See [`Vm::regexp_pattern_snapshot`].
-pub(crate) struct RegExpPre {
-    pattern_is_regexp: bool,
-    real_regexp: Option<std::sync::Arc<crate::heap::RegExpCore>>,
-    exact_bytes: Option<Vec<u8>>,
-}
-
 const REGEX_CORE_CACHE_LEN: usize = 1024;
 
 #[inline]
@@ -3234,31 +3226,13 @@ impl<'p> Vm<'p> {
         self.to_bigint(prim)
     }
 
-    /// Build a RegExp from a pattern value + flags value (`/x/g`, `new RegExp(p,f)`).
-    /// A RegExp pattern contributes its source (+ its flags when none are given);
-    /// else ToString. Validates flags + compiles via `regress` (bad → SyntaxError).
-    pub(crate) fn build_regexp(&mut self, p: Value, f: Value) -> Result<Value, Thrown> {
-        let pre = self.regexp_pattern_snapshot(p)?;
-        self.build_regexp_snapshot(p, f, pre)
-    }
-
     /// RegExpCreate(P, F) (22.2.3.1): RegExpAlloc + RegExpInitialize, which
     /// coerces the pattern with ToString and nothing else. There is no
     /// IsRegExp, so no `@@match` read, and a RegExp pattern is its ToString
     /// (`"/a/g"`), not its source. String.prototype.match, search and matchAll
     /// build theirs this way, after their own one `@@match`/`@@matchAll` Get.
     pub(crate) fn regexp_create(&mut self, p: Value, f: Value) -> Result<Value, Thrown> {
-        let exact_bytes = if p.is_heap() && self.heap.is_str_like(p.heap_index()) {
-            self.heap.str_exact_if_not_wellformed(p.heap_index())
-        } else {
-            None
-        };
-        let pre = RegExpPre {
-            pattern_is_regexp: false,
-            real_regexp: None,
-            exact_bytes,
-        };
-        self.build_regexp_snapshot(p, f, pre)
+        self.regexp_alloc(p, f, None, None)
     }
 
     /// Admit one newly-compiled immutable RegExp program before it is wrapped
@@ -3278,51 +3252,58 @@ impl<'p> Vm<'p> {
         Ok(())
     }
 
-    /// The RegExp constructor's steps 1-4a: every OBSERVABLE read of `pattern`
-    /// that PRECEDES RegExpAlloc — `IsRegExp(pattern)` plus, for a real RegExp
-    /// exotic, its [[OriginalSource]]/[[OriginalFlags]]. Split out so
-    /// `Reflect.construct(RegExp, [re], nt)` can run RegExpAlloc's `Get(nt,
-    /// "prototype")` between this and RegExpInitialize: a `prototype` getter that
-    /// calls `re.compile("b")` must not change the source the new RegExp is built
-    /// from (staging/sm/RegExp/constructor-ordering.js), while `ToString(flags)`
-    /// stays in RegExpInitialize, i.e. AFTER the lookup
-    /// (staging/sm/RegExp/constructor-ordering-2.js).
-    pub(crate) fn regexp_pattern_snapshot(&mut self, p: Value) -> Result<RegExpPre, Thrown> {
-        // IsRegExp is an observable Get(pattern, @@match) which may itself MUTATE
-        // the pattern, so it runs before the slot snapshot. (Non-objects return
-        // false with no Get.)
-        let pattern_is_regexp = self.is_regexp(p)?;
-        Ok(self.regexp_pattern_snapshot_after(p, pattern_is_regexp))
-    }
-
-    /// `regexp_pattern_snapshot` for a caller that has already run
-    /// IsRegExp(pattern): `RegExp(p)` called as a function needs the answer
-    /// for its `constructor` shortcut too, and reads `@@match` once for both.
-    pub(crate) fn regexp_pattern_snapshot_after(&self, p: Value, pattern_is_regexp: bool) -> RegExpPre {
-        // A real RegExp exotic contributes its [[OriginalSource]] (+ flags when
-        // none are given) via its slots, regardless of a falsy @@match override.
-        let real_regexp = match p.is_heap().then(|| self.heap.get(p.heap_index())) {
+    /// Snapshot the pattern before RegExpAlloc reads newTarget.prototype.
+    /// The constructor supplies IsRegExp's answer. Annex B compile uses only
+    /// the internal slots, so it passes false without consulting @@match.
+    pub(crate) fn regexp_after_match(
+        &mut self,
+        p: Value,
+        f: Value,
+        matched: bool,
+        target: Option<(Value, Value)>,
+    ) -> Result<Value, Thrown> {
+        let real = match p.is_heap().then(|| self.heap.get(p.heap_index())) {
             Some(HeapObj::RegExp(re)) => Some(std::sync::Arc::clone(&re.core)),
             _ => None,
         };
-        // EXACT pattern bytes, captured when the pattern VALUE is a string
-        // holding lone surrogates: `new RegExp('\uD800')` must compile the
-        // surrogate itself (ToString below is LOSSY — it would compile U+FFFD).
-        // `regress::Regex::from_unicode` accepts the pattern characters directly.
-        // A RegExp pattern with an exact-source side entry contributes its
-        // exact bytes the same way (`new RegExp(re)` round-trips them).
-        let exact_bytes: Option<Vec<u8>> = if p.is_heap() && self.heap.is_str_like(p.heap_index()) {
-            self.heap.str_exact_if_not_wellformed(p.heap_index())
-        } else if real_regexp.is_some() {
-            self.regexp_exact_source.get(&p.heap_index()).cloned()
-        } else {
-            None
-        };
-        RegExpPre {
-            pattern_is_regexp,
-            real_regexp,
-            exact_bytes,
+        if matched && real.is_none() {
+            // A RegExp-like object's getters can return fresh objects. Keep
+            // both live through the prototype getter and subsequent coercions.
+            let source = self.get_prop(p, "source")?;
+            return self.with_host_roots(&[source], |vm| {
+                let flags = if f.is_undefined() { vm.get_prop(p, "flags")? } else { f };
+                vm.push_host_root(flags);
+                vm.regexp_alloc(source, flags, None, target)
+            });
         }
+        self.regexp_alloc(p, f, real, target)
+    }
+
+    fn regexp_alloc(
+        &mut self,
+        mut p: Value,
+        f: Value,
+        real: Option<std::sync::Arc<crate::heap::RegExpCore>>,
+        target: Option<(Value, Value)>,
+    ) -> Result<Value, Thrown> {
+        // A prototype getter may recompile the original RegExp. Its core and
+        // any exact lone-surrogate source must belong to the same snapshot.
+        let mut exact = real.as_ref()
+            .and_then(|_| self.regexp_exact_source.get(&p.heap_index()).cloned());
+        let over = match target {
+            Some((cv, nt)) => self.newtarget_proto_override(nt, cv, self.regexp_proto)?,
+            None => None,
+        };
+        // RegExpInitialize converts the source before the flags. Keep lone
+        // surrogates intact even when ToPrimitive returned the pattern.
+        if real.is_none() && p.is_heap() {
+            if !self.heap.is_str_like(p.heap_index()) {
+                p = self.to_str_value(p)?;
+            }
+            exact = self.heap.str_exact_if_not_wellformed(p.heap_index());
+        }
+        let result = self.build_regexp_snapshot(p, f, real, exact)?;
+        Ok(self.set_ctor_proto(result, over))
     }
 
     /// `new RegExp(p, f)` (`is_construct`), `RegExp(p, f)`, and a regular
@@ -3345,22 +3326,16 @@ impl<'p> Vm<'p> {
                 return Ok(p);
             }
         }
-        let pre = self.regexp_pattern_snapshot_after(p, pattern_is_regexp);
-        self.build_regexp_snapshot(p, f, pre)
+        self.regexp_after_match(p, f, pattern_is_regexp, None)
     }
 
-    /// RegExpInitialize against an already-taken pattern snapshot.
-    pub(crate) fn build_regexp_snapshot(
+    fn build_regexp_snapshot(
         &mut self,
         p: Value,
         f: Value,
-        pre: RegExpPre,
+        real_regexp: Option<std::sync::Arc<crate::heap::RegExpCore>>,
+        exact_bytes: Option<Vec<u8>>,
     ) -> Result<Value, Thrown> {
-        let RegExpPre {
-            pattern_is_regexp,
-            real_regexp,
-            exact_bytes,
-        } = pre;
         // Fast path 1: `new RegExp(re)` with no override flags — reuse the
         // existing `Arc<RegExpCore>` directly (zero string clones, zero flag
         // revalidation, shares the compiled regex, ASCII twin, and pure-literal
@@ -3390,10 +3365,7 @@ impl<'p> Vm<'p> {
         // Fast path 2: direct-mapped `Arc<RegExpCore>` cache hit for flat
         // well-formed string pattern/flags without allocating `source`, `flags`,
         // `rflags`, or a new `RegExpCore`.
-        if exact_bytes.is_none()
-            && !self.regex_core_cache.is_empty()
-            && (!pattern_is_regexp || real_regexp.is_some())
-        {
+        if exact_bytes.is_none() && !self.regex_core_cache.is_empty() {
             if real_regexp.is_none()
                 && p.is_heap()
                 && matches!(self.heap.get(p.heap_index()), HeapObj::Cons { .. })
@@ -3451,27 +3423,6 @@ impl<'p> Vm<'p> {
             (core.source.to_string(), Some(core.flags.to_string()))
         } else if p.is_undefined() {
             (String::new(), None)
-        } else if pattern_is_regexp {
-            // A RegExp-LIKE object (truthy `@@match`, but not a real RegExp exotic):
-            // read `source`/`flags` via Get (observable, may throw) per the RegExp
-            // constructor, instead of ToString(pattern).
-            let src_v = self.get_prop(p, "source")?;
-            let src = if src_v.is_undefined() {
-                "(?:)".to_string()
-            } else {
-                self.to_js_string(src_v)?
-            };
-            let inh = if f.is_undefined() {
-                let fl_v = self.get_prop(p, "flags")?;
-                Some(if fl_v.is_undefined() {
-                    String::new()
-                } else {
-                    self.to_js_string(fl_v)?
-                })
-            } else {
-                None
-            };
-            (src, inh)
         } else {
             (self.to_js_string(p)?, None)
         };

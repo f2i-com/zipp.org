@@ -1106,18 +1106,10 @@ impl<'p> Vm<'p> {
             if p == self.promise_proto && self.promise_proto != 0 && !self.is_callable(a0) {
                 return Err(Thrown::join3("TypeError: Promise resolver ", &self.display(a0), " is not a function"));
             }
-            // RegExp(pattern, flags) snapshots the pattern's [[OriginalSource]] /
-            // [[OriginalFlags]] in steps 4-6, BEFORE RegExpAlloc (step 7) reads
-            // newTarget.prototype. Building it after the shared override below
-            // let a `prototype` getter that calls `pattern.compile(…)` change the
-            // source the new RegExp is built from
-            // (staging/sm/RegExp/constructor-ordering.js: source became "b").
             if p == self.regexp_proto && self.regexp_proto != 0 {
-                let pre = self.regexp_pattern_snapshot(a0)?;
-                let over = self.newtarget_proto_override(new_target, cv, p)?;
+                let matched = self.is_regexp(a0)?;
                 let f = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                let r = self.build_regexp_snapshot(a0, f, pre)?;
-                return Ok(self.set_ctor_proto(r, over));
+                return self.regexp_after_match(a0, f, matched, Some((cv, new_target)));
             }
             // OrdinaryCreateFromConstructor: a foreign newTarget (Reflect.construct /
             // cross-realm / derived super) sets the instance's [[Prototype]] to
