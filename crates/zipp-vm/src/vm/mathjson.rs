@@ -2497,7 +2497,7 @@ impl<'p> Vm<'p> {
                 json_expect(b, i, "null")?;
                 Ok(Value::NULL)
             }
-            // A delimiter proves the entire unsigned token. Full Wasm can
+            // A delimiter proves the entire unsigned token. Wasm can
             // accumulate up to nine digits in one pass without overflowing
             // i32. A leading zero must stand alone. Longer numbers, fractions,
             // exponents and negative zero reach the full parser at the same offset.
@@ -2505,7 +2505,7 @@ impl<'p> Vm<'p> {
             Some(c @ b'0'..=b'9') if crate::vm::helpers_json::json_int_fast_enabled() => {
                 let mut end = *i + 1;
                 let mut n = i32::from(c - b'0');
-                if cfg!(not(feature = "wasm-lite")) && n != 0 {
+                if n != 0 {
                     while let Some(d @ b'0'..=b'9') = b.get(end).copied() {
                         if n >= 100_000_000 {
                             break;
@@ -2672,7 +2672,7 @@ impl<'p> Vm<'p> {
             pairs.extend((0..n).map(|k| (names[k].to_string(), vals[k])));
         }
         #[cfg(feature = "wasm-lite")]
-        let map = pairs.into_map();
+        let map = pairs.into_map(false);
         #[cfg(not(feature = "wasm-lite"))]
         let map = {
             let mut map = crate::heap::ObjMap::with_capacity(pairs.len());
@@ -3105,7 +3105,10 @@ impl<'p> Vm<'p> {
         }
         *i += 1; // '}'
         #[cfg(feature = "wasm-lite")]
-        let map = pairs.into_map();
+        let map = {
+            let unique = srcs.len() == pairs.len;
+            pairs.into_map(unique)
+        };
         #[cfg(not(feature = "wasm-lite"))]
         let map = {
             let mut map = crate::heap::ObjMap::with_capacity(pairs.len());
@@ -3152,15 +3155,21 @@ impl JsonObjectPairs {
         self.len += 1;
     }
 
-    fn into_map(self) -> crate::heap::ObjMap {
+    fn into_map(self, unique: bool) -> crate::heap::ObjMap {
         let mut map = crate::heap::ObjMap::with_capacity(self.len);
         for pair in self.inline {
             if let Some((key, value)) = pair {
                 map.set_owned(key, value);
             }
         }
+        // The reviver's source map can prove all decoded keys distinct.
+        // Avoid a second tree lookup for each new key on wide objects.
         for (key, value) in self.overflow {
-            map.set_owned(key, value);
+            if unique {
+                map.push_data(key, value);
+            } else {
+                map.set_owned(key, value);
+            }
         }
         map
     }

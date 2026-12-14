@@ -26,11 +26,20 @@ const source = String.raw`
   const log=[];
   const dup=JSON.parse(duplicate,function(k,v,c){if(typeof v==='number')log.push(k+':'+c.source);return v;});
   print(JSON.stringify(dup),log.join('|'));
+  // Preserve the last source spelling when a decoded duplicate crosses the
+  // inline boundary, and distinguish short integers from longer tokens.
+  const wide='{"a":10,"b":99,"c":999999999,"d":1000000000,"e":-0,"f":123e2,"g":456 ,"\\u0061":12.50e1}';
+  const spans=[];
+  const parsed=JSON.parse(wide,(k,v,c)=>{
+    if(k)spans.push(k+'='+c.source);
+    return v;
+  });
+  print(JSON.stringify(JSON.parse(wide)),JSON.stringify(parsed),Object.is(parsed.e,-0),spans.join('|'));
   const special=JSON.parse('{"__proto__":1,"constructor":2,"@@x":3,"a\u0062":4,"ab":5,"é☃":6}');
   print(Object.getPrototypeOf(special)===Object.prototype,JSON.stringify(special));
   const nested=JSON.parse('{"a":{"b":[{}, {"c":1,"d":2,"e":3,"f":4,"g":5}]}}');
   print(JSON.stringify(nested));
-  for(const bad of ['{','{"a":1,','{"a":1,"b":2,"c":3,"d":4,"e":5,','{"a":1,"b":2,"c":3,"d":4,"e":5,"f":','{"a":1,}']) {
+  for(const bad of ['[01]','[123.]','[123e+]','[123456789x]','{','{"a":1,','{"a":1,"b":2,"c":3,"d":4,"e":5,','{"a":1,"b":2,"c":3,"d":4,"e":5,"f":','{"a":1,}']) {
     for(const reviver of [undefined,function(k,v){return v;}]) {
       let threw=false;
       try{JSON.parse(bad,reviver);}catch(e){threw=e instanceof SyntaxError;}
