@@ -306,6 +306,11 @@ function pooled(pool, bytes, canPool, reuse = false) {
   return entry
 }
 
+// if, br_if, select and typed select consume an i32 condition on top.
+function condition(op) {
+  return op === 0x04 || op === 0x0d || op === 0x1b || op === 0x1c
+}
+
 // Decode the instruction boundaries for the features in optimize-wasm.sh.
 // Never search for opcode bytes inside the immediates of other instructions.
 function scan(body, pool, lite, candidates) {
@@ -324,13 +329,16 @@ function scan(body, pool, lite, candidates) {
       if (op <= 0x42) r.skipLeb()
       else if (!Number.isFinite(op === 0x43 ? r.take(4).readFloatLE() : r.take(8).readDoubleLE())) continue
       const next = body[r.at]
-      // (x & 1) == 0 iff i32.ctz(x) is nonzero, including ctz(0) == 32.
-      // Only replace an immediate condition. A numeric consumer needs 0/1.
-      if (op === 0x41 && body[at + 1] === 1 && next === 0x71 && body[r.at + 1] === 0x45) {
-        const consumer = body[r.at + 2] // if, br_if, select or typed select
-        if (consumer === 0x04 || consumer === 0x0d || consumer === 0x1b || consumer === 0x1c) {
-          r.at += 2
-          sites.push({ at, entry: { bytes: body.subarray(at, r.at), get: Buffer.from([0x68]) } })
+      // ctz(x) is zero for odd x and ctz(0) is 32. An eqz after
+      // ctz gives the exact low bit. Only use ctz alone when an
+      // evenness test feeds a condition that just needs zero/nonzero.
+      if (op === 0x41 && body[at + 1] === 1 && next === 0x71) {
+        const even = body[r.at + 1] === 0x45 && condition(body[r.at + 2])
+        // Full benefits from retaining AND for the remaining uses.
+        if (even || lite) {
+          const get = Buffer.from(even ? [0x68] : [0x68, 0x45])
+          r.at += even ? 2 : 1
+          sites.push({ at, entry: { bytes: body.subarray(at, r.at), get } })
           continue
         }
       }
