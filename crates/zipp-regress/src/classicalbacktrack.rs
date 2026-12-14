@@ -2430,6 +2430,16 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
 
     fn successful_match(&mut self, start: Input::Position, end: Input::Position) -> Match {
         let ngroups = self.matcher.re.groups as usize;
+        // No group slots to reserve, charge or reset. In particular, a
+        // capture-free match succeeds even with zero result storage left.
+        #[cfg(feature = "bounded-backtracking")]
+        if ngroups == 0 {
+            return Match {
+                range: self.input.pos_to_offset(start)..self.input.pos_to_offset(end),
+                captures: Vec::new(),
+                group_names: None,
+            };
+        }
         // We want to simultaneously map our groups to offsets, and clear the groups.
         // A for loop is the easiest way to do this while satisfying the borrow checker.
         // TODO: avoid allocating so much.

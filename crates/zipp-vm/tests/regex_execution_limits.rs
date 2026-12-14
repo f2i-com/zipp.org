@@ -999,6 +999,29 @@ fn deferred_legacy_statics_preflight_aggregate_and_handoff_to_heap() {
 }
 
 #[test]
+fn capture_free_results_keep_empty_matches_and_clear_previous_groups() {
+    let out = zipp_vm::run(
+        r#"
+    /(z)/.exec('z');
+    const text = '😀β';
+    const r = /a*/uy;
+    r.lastIndex = 2;
+    const m = r.exec(text);
+    console.log(m.length, m[0].length, m.index, m.input === text, r.lastIndex);
+    console.log(m.groups, 'indices' in m, RegExp.$1 === '', RegExp.rightContext);
+    const d = /β/d.exec(text);
+    console.log(d[0], d.indices[0].join(','), d.indices.groups);
+"#,
+    )
+    .expect("script compiles");
+    assert_eq!(out.error, None);
+    assert_eq!(
+        out.output,
+        ["1 0 2 true 2", "undefined false true β", "β 2,3 undefined"]
+    );
+}
+
+#[test]
 fn whole_match_and_capture_preserve_utf16_units_and_indices() {
     let out = zipp_vm::run(
         r#"

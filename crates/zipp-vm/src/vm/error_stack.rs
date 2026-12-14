@@ -158,14 +158,24 @@ impl<'p> Vm<'p> {
             let (func, ip) = ((site >> 32) as u32, site as u32 as u64);
             (depth, func, (func as u64) << 32 | ((ip + 1) & (NO_POS - 1)))
         });
+        let encode = |f: &Frame| {
+            let construct = if f.new_target == Value::UNDEFINED { 0 } else { CONSTRUCT };
+            (f.func as u64) << 32 | (f.ip as u64 & (NO_POS - 1)) | construct
+        };
+        // A single interpreted caller needs neither a frame walk nor
+        // a temporary ten-frame buffer.
+        if !compiled && self.frames.len() == 1 && skip == 0 {
+            let top = encode(&self.frames[0]) | if internal { NO_POS } else { 0 };
+            self.error_stacks.insert(idx, ErrorStack::Short { len: 1, frames: [top, 0, 0, 0] });
+            return;
+        }
         let mut kept = Kept { frames: [0; STACK_LIMIT], len: 0, skip };
         for (i, f) in self.frames.iter().enumerate().rev() {
-            let construct = if f.new_target == Value::UNDEFINED { 0 } else { CONSTRUCT };
-            let mut rec = (f.func as u64) << 32 | (f.ip as u64 & (NO_POS - 1)) | construct;
+            let mut rec = encode(f);
             if let Some((depth, func, at)) = site {
                 if i + 1 == depth {
                     if f.func == func {
-                        rec = at | construct;
+                        rec = at | (rec & CONSTRUCT);
                     } else {
                         kept.push(at);
                     }

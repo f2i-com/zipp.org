@@ -5219,6 +5219,18 @@ impl<'p> Vm<'p> {
                     .map_err(|message| Thrown(message.into()))?;
                 mk(self, mstart..mend)
             }
+            #[cfg(feature = "safe-sandbox")]
+            ExecOutput::Array if !has_indices && m.captures.is_empty() => {
+                // Without captures or /d, preflight and build just the
+                // one-element array and its match string. Keep the same
+                // reservation through publication as the grouped path.
+                let bytes = slice_bytes(mstart..mend).saturating_add(std::mem::size_of::<Value>());
+                let _reservation = self.instrument_reserve_regex_transient(bytes)
+                    .map_err(|message| Thrown(message.into()))?;
+                let whole = mk(self, mstart..mend);
+                let elems = self.heap.take_arr_from_slice(&[whole]);
+                self.regexp_compact_result(elems, mstart, input_val, Value::UNDEFINED)
+            }
             ExecOutput::Array => {
                 #[cfg(feature = "safe-sandbox")]
                 let bytes = regexp_result_materialization_bytes(
@@ -7355,6 +7367,7 @@ impl<'p> Vm<'p> {
         // One code point (a unit, or a surrogate pair) is the heap's cached
         // one-character string: `/./gu` over text slices one per match.
         match *units {
+            [] => return Value::heap(crate::heap::INTERN_EMPTY),
             [u] => return self.str_from_cp(u32::from(u)),
             [hi, lo] if (0xD800..0xDC00).contains(&hi) && (0xDC00..0xE000).contains(&lo) => {
                 let cp = 0x1_0000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(lo) - 0xDC00);

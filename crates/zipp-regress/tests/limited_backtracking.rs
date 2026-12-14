@@ -56,6 +56,29 @@ fn backtrack_storage_ceiling_is_distinct_from_no_match() {
 }
 
 #[test]
+fn capture_free_results_need_no_storage_but_still_charge_the_goal() {
+    let re = Regex::new(".").unwrap();
+    let limits = MatchLimits {
+        max_steps: 2,
+        max_backtrack_bytes: 0,
+        max_memory_bytes: 0,
+    };
+    let (found, usage) = re.find_first_ascii_with_limits("abc", 1, false, limits);
+    let m = found.expect("a single character needs no backtracking or capture storage");
+    assert_eq!(m.range(), 1..2);
+    assert!(m.captures.is_empty());
+    assert_eq!(m.named_groups().len(), 0);
+    assert_eq!(usage.exhaustion, None);
+    assert_eq!(usage.steps, 2);
+
+    let limited = MatchLimits { max_steps: 1, ..limits };
+    let (found, usage) = re.find_first_ascii_with_limits("abc", 1, false, limited);
+    assert!(found.is_none());
+    assert_eq!(usage.exhaustion, Some(MatchLimitError::Steps));
+    assert_eq!(usage.steps, 1);
+}
+
+#[test]
 fn captures_restore_across_assertions_and_successive_matches() {
     // Exercise both the inline capacity and its first spill. The failed
     // first arm must undo its lookahead capture; the next match must not
