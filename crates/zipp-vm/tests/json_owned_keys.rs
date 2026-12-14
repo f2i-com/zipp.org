@@ -101,6 +101,31 @@ fn parse_with_source_reports_the_last_duplicate() {
 }
 
 #[test]
+fn reviver_keeps_exact_primitive_sources_across_nested_parse() {
+    let out = run_ok(
+        r#"
+        const saved = [];
+        const values = JSON.parse(' ["\ud800","\\uD800",3, 1.20e+02 ] ', function (k, v, ctx) {
+          saved.push(ctx);
+          if (k === "0") {
+            this[2] = 9; // The changed value loses its original source.
+            JSON.parse("  -0 ", (key, value, inner) => { saved.push(inner); return value; });
+          }
+          return v;
+        });
+        console.log(values[0] === values[1], values[2]);
+        console.log(JSON.stringify(saved.map(c => "source" in c ? c.source : false)));
+        "#,
+    );
+    // Equal strings retain distinct spellings, even for a raw lone surrogate.
+    assert_eq!(out[0], "true 9");
+    assert_eq!(
+        out[1],
+        r#"["\"\ud800\"","-0","\"\\uD800\"",false,"1.20e+02",false]"#
+    );
+}
+
+#[test]
 fn nested_and_empty_objects_still_build() {
     let out = run_ok(
         r#"

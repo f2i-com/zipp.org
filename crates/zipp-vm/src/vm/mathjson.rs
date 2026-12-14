@@ -2789,7 +2789,7 @@ impl<'p> Vm<'p> {
         holder: Value,
         key: &str,
         reviver: Value,
-        src: Option<&JsonSrc>,
+        src: Option<&JsonSrc<'_>>,
     ) -> Result<Value, Thrown> {
         let mut active = Vec::new();
         #[cfg(feature = "safe-sandbox")]
@@ -2806,7 +2806,7 @@ impl<'p> Vm<'p> {
         holder: Value,
         key: &str,
         reviver: Value,
-        src: Option<&JsonSrc>,
+        src: Option<&JsonSrc<'_>>,
         depth: usize,
         active: &mut Vec<u32>,
     ) -> Result<Value, Thrown> {
@@ -2924,10 +2924,15 @@ impl<'p> Vm<'p> {
     /// The reviver `context`: a plain object that, for a primitive parse node,
     /// carries a `"source"` data property holding the value's raw JSON text.
     /// An array/object node yields an empty context.
-    fn make_json_context(&mut self, src: Option<&JsonSrc>) -> Value {
+    fn make_json_context(&mut self, src: Option<&JsonSrc<'_>>) -> Value {
         let ctx = self.alloc_object_current_realm(crate::heap::ObjMap::new());
-        if let Some(JsonSrc::Prim(s, _)) = src {
-            let sv = self.alloc_str(s.clone());
+        if let Some(JsonSrc::Prim(span, _)) = src {
+            // Materialize only surviving spans. Keep raw lone surrogates in
+            // string literals intact when the guest text requires WTF-8.
+            let sv = match std::str::from_utf8(span) {
+                Ok(s) => Value::heap(self.heap.alloc_str_copy(s)),
+                Err(_) => self.alloc_wtf8_str(span.to_vec()),
+            };
             let idx = ctx.heap_index();
             if let HeapObj::Object(m) = self.heap.get_mut(idx) {
                 m.set("source", sv);
@@ -2939,7 +2944,10 @@ impl<'p> Vm<'p> {
 
     /// Like [`json_parse`], but also returns a parallel source tree recording the
     /// raw JSON text of every value (for the parse-with-source reviver context).
-    pub(crate) fn json_parse_with_src(&mut self, src: &[u8]) -> Result<(Value, JsonSrc), Thrown> {
+    pub(crate) fn json_parse_with_src<'s>(
+        &mut self,
+        src: &'s [u8],
+    ) -> Result<(Value, JsonSrc<'s>), Thrown> {
         let _prof = crate::vm::prof::enter(crate::vm::prof::Phase::JsonParse);
         // W9 static pretenure — same scope as `json_parse`; the reviver runs
         // later, outside this call, so its results stay young.
@@ -2955,7 +2963,10 @@ impl<'p> Vm<'p> {
         r
     }
 
-    fn json_parse_with_src_scoped(&mut self, src: &[u8]) -> Result<(Value, JsonSrc), Thrown> {
+    fn json_parse_with_src_scoped<'s>(
+        &mut self,
+        src: &'s [u8],
+    ) -> Result<(Value, JsonSrc<'s>), Thrown> {
         let mut i = 0;
         json_skip_ws(src, &mut i);
         let r = self.json_parse_value_src(src, &mut i, 0)?;
@@ -2968,12 +2979,12 @@ impl<'p> Vm<'p> {
         Ok(r)
     }
 
-    fn json_parse_value_src(
+    fn json_parse_value_src<'s>(
         &mut self,
-        src: &[u8],
+        src: &'s [u8],
         i: &mut usize,
         depth: usize,
-    ) -> Result<(Value, JsonSrc), Thrown> {
+    ) -> Result<(Value, JsonSrc<'s>), Thrown> {
         let b = src;
         match b.get(*i).copied() {
             Some(b'{') => self.json_parse_object_src(src, i, depth),
@@ -2982,22 +2993,17 @@ impl<'p> Vm<'p> {
                 // A primitive (string/number/true/false/null): record its exact span.
                 let start = *i;
                 let v = self.json_parse_value(src, i, depth)?;
-                // `context.source` is a Rust String — LOSSY if the span holds
-                // a raw lone surrogate (documented limit; escapes round-trip).
-                Ok((
-                    v,
-                    JsonSrc::Prim(crate::heap::wtf8_to_lossy_string(&src[start..*i]), v),
-                ))
+                Ok((v, JsonSrc::Prim(&src[start..*i], v)))
             }
         }
     }
 
-    fn json_parse_array_src(
+    fn json_parse_array_src<'s>(
         &mut self,
-        src: &[u8],
+        src: &'s [u8],
         i: &mut usize,
         depth: usize,
-    ) -> Result<(Value, JsonSrc), Thrown> {
+    ) -> Result<(Value, JsonSrc<'s>), Thrown> {
         self.json_check_parse_depth(depth)?;
         let b = src;
         *i += 1; // '['
@@ -3027,12 +3033,12 @@ impl<'p> Vm<'p> {
         Ok((av, JsonSrc::Arr(srcs, av)))
     }
 
-    fn json_parse_object_src(
+    fn json_parse_object_src<'s>(
         &mut self,
-        src: &[u8],
+        src: &'s [u8],
         i: &mut usize,
         depth: usize,
-    ) -> Result<(Value, JsonSrc), Thrown> {
+    ) -> Result<(Value, JsonSrc<'s>), Thrown> {
         self.json_check_parse_depth(depth)?;
         let b = src;
         *i += 1; // '{'
@@ -3045,7 +3051,8 @@ impl<'p> Vm<'p> {
         // lookup linear, turning a flat object with unique attacker-chosen keys
         // into quadratic work inside JSON.parse. RandomState's keyed hash table
         // keeps those operations expected-linear without trusting guest keys.
-        let mut srcs: std::collections::HashMap<String, JsonSrc> = std::collections::HashMap::new();
+        let mut srcs: std::collections::HashMap<String, JsonSrc<'s>> =
+            std::collections::HashMap::new();
         json_skip_ws(b, i);
         if b.get(*i) != Some(&b'}') {
             loop {
@@ -3182,14 +3189,14 @@ impl JsonObjectPairs {
 /// no longer matches its parse node, so its `context` loses `source` and its
 /// children stop corresponding. Snapshot `Value`s are held across reviver
 /// callbacks — safe because the whole walk runs under a `gc_lock_guard`.
-pub(crate) enum JsonSrc {
-    /// A primitive leaf — the exact JSON text that produced it (e.g. `"1.1"`).
-    Prim(String, Value),
-    Arr(Vec<JsonSrc>, Value),
-    Obj(std::collections::HashMap<String, JsonSrc>, Value),
+pub(crate) enum JsonSrc<'s> {
+    /// The caller owns the original WTF-8 input throughout the reviver walk.
+    Prim(&'s [u8], Value),
+    Arr(Vec<JsonSrc<'s>>, Value),
+    Obj(std::collections::HashMap<String, JsonSrc<'s>>, Value),
 }
 
-impl JsonSrc {
+impl JsonSrc<'_> {
     /// The value this parse node produced at parse time.
     pub(crate) fn snapshot(&self) -> Value {
         match self {
