@@ -252,9 +252,13 @@ fn assert_sroa_region_survives(test: &str, fields: usize, splits: usize, extra: 
         "{test}: field promotion no longer promotes {fields} fields — a lower \
          count means part of the object stayed on the heap path:\n{log}"
     );
-    let split = format!("[jit] DOUBLE region [{s},{e}] B94 split receiver ");
+    // Field promotion can select any of the three numeric emitters.
+    let splits_for_region = ["DOUBLE", "INT", "INT-GPR"]
+        .map(|tier| format!("[jit] {tier} region [{s},{e}] B94 split receiver r"));
     assert_eq!(
-        log.lines().filter(|l| l.starts_with(&split)).count(),
+        log.lines()
+            .filter(|line| splits_for_region.iter().any(|prefix| line.starts_with(prefix)))
+            .count(),
         splits,
         "{test}: expected exactly {splits} B94 split receivers in the SROA \
          region {f} [{s},{e}] under {extra:?}. A count above {splits} means an \

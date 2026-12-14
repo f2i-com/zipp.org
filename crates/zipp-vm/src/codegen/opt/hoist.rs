@@ -10008,6 +10008,12 @@ pub(crate) fn elide_regexp_literals(f: &mut Func, proto: &crate::bytecode::FuncP
             let Some(s_call) = f.insts[v_call as usize].fs else {
                 continue;
             };
+            // A forced deopt runs before the call's slow path can materialize
+            // the literal. Keep it live if the interpreter would resume after
+            // NewRegExp with the elided argument still set to undefined.
+            if !use_re_fs && f.states[s_call as usize].ip > ip_re && super::stress_every() != 0 {
+                continue;
+            }
             if use_re_fs || arrow.is_some() {
                 if f.states[s_re as usize].ip != ip_re {
                     continue;

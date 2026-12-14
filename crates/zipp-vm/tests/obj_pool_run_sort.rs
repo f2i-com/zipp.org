@@ -73,6 +73,9 @@ fn run_child(env: &[(&str, &str)]) -> Output {
         .env("ZIPP_GCSTATS", "1")
         .env_remove("ZIPP_NO_OBJ_POOL_RUN_SORT")
         .env_remove("ZIPP_NO_OBJ_POOL_SORT")
+        .env_remove("ZIPP_NO_OBJ_POOL_SORT_THROTTLE")
+        .env_remove("ZIPP_NO_ARR_POOL_SORT")
+        .env_remove("ZIPP_NO_SKIP_ARR_POOL_SORT")
         .env_remove("ZIPP_NO_OBJ_POOL")
         .env_remove("ZIPP_NO_OBJ_POOL_MAJOR")
         .env_remove("ZIPP_NO_VAL_SLAB")
@@ -150,27 +153,37 @@ fn obj_pool_run_sort_child() {
 
 #[test]
 fn run_sort_matches_full_sort_and_proves_both_pool_routes() {
-    let (nursery_stdout, _) = assert_child("default nursery", &run_child(&[]));
-    // Pool address-sorting runs on major sweeps (minor sweeps skip sorting to
-    // keep minor GC fast), so consecutive major sweeps (`ZIPP_NO_NURSERY=1`)
-    // exercise the sorted-prefix linear run proof for both pools.
-    let (default_stdout, default_stderr) =
-        assert_child("run sort", &run_child(&[("ZIPP_NO_NURSERY", "1")]));
+    let (nursery_stdout, nursery_stderr) = assert_child("default nursery", &run_child(&[]));
+    let nursery = sort_stats(&nursery_stderr);
+    assert_eq!((nursery.arr_run, nursery.arr_full), (0, 0));
+
+    // The default skips array sorting and throttles object sorting. Enable
+    // both on every major sweep to exercise the sorted-prefix proof directly.
+    let both_pools = |extra: &[(&str, &str)]| {
+        let mut settings = vec![
+            ("ZIPP_NO_NURSERY", "1"),
+            ("ZIPP_NO_OBJ_POOL_SORT_THROTTLE", "1"),
+            ("ZIPP_NO_SKIP_ARR_POOL_SORT", "1"),
+        ];
+        settings.extend_from_slice(extra);
+        run_child(&settings)
+    };
+    let (run_stdout, run_stderr) = assert_child("run sort", &both_pools(&[]));
     let (fallback_stdout, fallback_stderr) = assert_child(
         "full-sort fallback",
-        &run_child(&[("ZIPP_NO_NURSERY", "1"), ("ZIPP_NO_OBJ_POOL_RUN_SORT", "1")]),
+        &both_pools(&[("ZIPP_NO_OBJ_POOL_RUN_SORT", "1")]),
     );
     let (unsorted_stdout, unsorted_stderr) = assert_child(
         "address-sort fallback",
-        &run_child(&[("ZIPP_NO_NURSERY", "1"), ("ZIPP_NO_OBJ_POOL_SORT", "1")]),
+        &both_pools(&[("ZIPP_NO_OBJ_POOL_SORT", "1")]),
     );
 
-    let expected = js_output(&default_stdout);
+    let expected = js_output(&run_stdout);
     assert_eq!(js_output(&nursery_stdout), expected);
     assert_eq!(js_output(&fallback_stdout), expected);
     assert_eq!(js_output(&unsorted_stdout), expected);
 
-    let enabled = sort_stats(&default_stderr);
+    let enabled = sort_stats(&run_stderr);
     assert!(
         enabled.obj_run > 0 && enabled.arr_run > 0,
         "the survival-shaped workload did not exercise both run proofs: {enabled:?}"
