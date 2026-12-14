@@ -406,11 +406,11 @@ const shortPairs = hoistConstants(pairs, true)
 assert(shortPairs.includes(Buffer.from([0x23, 1, 0x41, 3, 0x6a])))
 assert.equal(run(shortPairs), run(pairs))
 
-function i32Comparison(ops) {
+function integerComparison(ops, inputType = 127) {
   const body = [0, 0x20, 0, ...ops, 11]
   return Buffer.from([
     0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [1, 96, 1, 127, 1, 127]), // (i32) -> i32
+    ...section(1, [1, 96, 1, inputType, 1, 127]), // integer -> i32
     ...section(3, [1, 0]),
     ...section(6, [1, 127, 1, 65, 0, 11]),
     ...section(7, [1, 1, 102, 0, 0]),
@@ -425,13 +425,38 @@ const evaluateI32 = bytes => new WebAssembly.Instance(new WebAssembly.Module(byt
   const nonnegative = [0x41, 0, 0x4e]
   const even = [0x41, 1, 0x71, 0x45]
   const choose = [0x04, 0x7f, 0x41, 11, 0x05, 0x41, 17, 0x0b]
-  for (const [ops, saving, liteSaving = saving] of [
+  // Unlike i32.clz, i64.clz produces i64. A direct condition needs
+  // i32.wrap_i64, while the exact negative test must use i64.eqz.
+  for (const [ops, saving] of [
+    [[0x42, 0, 0x53], 1], // negative, returned as data
+    [[0x42, 0, 0x53, ...choose], 1],
+    [[0x42, 0, 0x59, ...choose], 1],
+    [[0x1a, 0x41, 11, 0x41, 17, 0x20, 0, 0x42, 0, 0x59, 0x1b], 1], // select
+    [[0x42, 0, 0x59, 0x41, 17, 0x41, 1, 0x1b], 0], // selected data
+    [[0x42, 0, 0x52], 1], // nonzero, returned as data
+    [[0x42, 0, 0x59], 0], // nonnegative, exact data
+    [[0x42, 0x80, 0, 0x53, ...choose], 0], // padded zero
+    [[0x42, 1, 0x53, ...choose], 0], // nonzero bound
+    [[0x42, 0, 0x5a, ...choose], 0], // unsigned
+  ]) {
+    const src = integerComparison(ops, 126)
+    const before = evaluateI32(src)
+    for (const lite of [false, true]) {
+      const dst = hoistConstants(src, lite)
+      assert.equal(src.length - dst.length, saving)
+      const after = evaluateI32(dst)
+      for (const x of [0n, 1n, -1n, 1n << 40n, -(1n << 63n), (1n << 63n) - 1n]) {
+        assert.equal(after(x), before(x))
+      }
+    }
+  }
+  for (const [ops, saving] of [
     [[...nonnegative, ...choose], 2],
     [[0x20, 0, ...nonnegative, 0x0d, 0, 0x1a, 0x41, 17], 2],
     [[0x41, 17, 0x20, 0, ...nonnegative, 0x1b], 2],
     [[0x41, 17, 0x20, 0, ...nonnegative, 0x1c, 1, 0x7f], 2],
     [nonnegative, 0], // exact boolean value
-    [[0x41, 0, 0x48, ...choose], 0, 1], // signed negative
+    [[0x41, 0, 0x48, ...choose], 1], // signed negative
     [[0x41, 0, 0x48], 0], // comparison as data
     [[0x41, 0, 0x49, ...choose], 0], // unsigned less than
     [[0x41, 0x80, 0, 0x48, ...choose], 0], // padded zero
@@ -440,23 +465,23 @@ const evaluateI32 = bytes => new WebAssembly.Instance(new WebAssembly.Module(byt
     [[0x41, 1, 0x4e, ...choose], 0], // nonzero bound
     [[0x41, 0x80, 0, 0x4e, ...choose], 0], // padded zero
     [[0x41, 0x80, 1, 0x4e, ...choose], 0], // bound 128
-    [[0xac, 0x42, 0, 0x59, ...choose], 0], // i64.ge_s
+    [[0xac, 0x42, 0, 0x59, ...choose], 1], // i64.ge_s
     [[...even, ...choose], 3],
     [[0x20, 0, ...even, 0x0d, 0, 0x1a, 0x41, 17], 3],
     [[0x41, 17, 0x20, 0, ...even, 0x1b], 3],
     [[0x41, 17, 0x20, 0, ...even, 0x1c, 1, 0x7f], 3],
-    [[0x41, 1, 0x71, ...choose], 0, 1], // odd
-    [even, 0, 1], // exact boolean value
-    [[0x41, 1, 0x71], 0, 1], // low bit as a number
+    [[0x41, 1, 0x71, ...choose], 1], // odd
+    [even, 1], // exact boolean value
+    [[0x41, 1, 0x71], 1], // low bit as a number
     [[0x41, 0x81, 0, 0x71, 0x45, ...choose], 0], // padded one
     [[0x41, 0x81, 1, 0x71, 0x45, ...choose], 0], // mask 129
     [[0xad, 0x42, 1, 0x83, 0x50, ...choose], 0], // i64
   ]) {
-    const src = i32Comparison(ops)
+    const src = integerComparison(ops)
     const before = evaluateI32(src)
     for (const lite of [false, true]) {
       const dst = hoistConstants(src, lite)
-      assert.equal(src.length - dst.length, lite ? liteSaving : saving)
+      assert.equal(src.length - dst.length, saving)
       const after = evaluateI32(dst)
       for (const x of [0, 1, 2, 3, 4, 8, 129, -1, -2, -4, 1 << 30, 1 << 31, 0x7fffffff]) {
         assert.equal(after(x), before(x))
@@ -472,7 +497,7 @@ for (let op = 0x46; op <= 0x4f; ++op) {
     const half = mask >>> 1
     for (const n of [-1, 0, 63, 64, half, half + 1, mask - 64, mask - 63, mask, mask + 1]) {
       const imm = n => [0x41, ...literal(BigInt(n)).slice(1)]
-      const src = i32Comparison([...imm(mask), 0x71, ...imm(n), op])
+      const src = integerComparison([...imm(mask), 0x71, ...imm(n), op])
       const before = evaluateI32(src)
       const compact = n >= 0 && n <= mask && (op <= 0x47 || op % 2 === 1)
       for (const lite of [false, true]) {
@@ -490,7 +515,7 @@ for (let op = 0x46; op <= 0x4f; ++op) {
 // Only the sign bit alone has 31 trailing zero bits. In particular zero
 // has 32, and other powers of two have fewer.
 for (const op of [0x46, 0x47, 0x48]) {
-  const src = i32Comparison([...i32, op])
+  const src = integerComparison([...i32, op])
   const dst = hoistConstants(src, true)
   assert.equal(dst.length < src.length, op !== 0x48)
   assert.deepEqual(hoistConstants(src), dst)
@@ -545,7 +570,8 @@ for (const src of [
 ]) {
   // The mask itself may shrink, but the comparison must retain its AND.
   const dst = hoistConstants(src)
-  assert(dst.includes(Buffer.from([0x83, 0x42])))
+  const signed = src.at(-2) === 0x53
+  assert(dst.includes(Buffer.from(signed ? [0x83, 0x79, 0x50] : [0x83, 0x42])))
   const evaluate = bytes => new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f
   const before = evaluate(src), after = evaluate(dst)
   for (const x of [0n, 1n, -1n, -1n << 48n, 1n << 48n]) assert.equal(after(x), before(x))
