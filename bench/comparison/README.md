@@ -1,4 +1,13 @@
-# Interpreter, QuickJS-NG and Boa comparisons
+# ZIPP benchmark comparisons
+
+## v0.0.49 against v0.0.48 and Node.js
+
+The [14 December 2026 report](0.0.49.md) covers the shipped Windows
+executables, [raw npm application measurements](0.0.49-apps.json) and
+download sizes. It also records the earlier local comparison in separate
+tables. The older engine comparisons below keep their original dates and builds.
+
+## Interpreter, QuickJS-NG and Boa comparisons
 
 This is a **diagnostic ecosystem comparison**, separate from Zipp's canonical
 Node/Bun/Deno publication series.

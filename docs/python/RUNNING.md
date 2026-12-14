@@ -2,16 +2,13 @@
 
 ## Run Python
 
-The CLI also runs Python: Zipp's own Python 3.13 implementation, parsed by its
-own front end ([`zipp-pyparse`](../../crates/zipp-vm/src/lang/python/parser)) and lowered
-straight to the engine's register bytecode (no transpilation to JavaScript and
-no second interpreter), so a `.py` file runs on the same VM. On the command
-line hot Python loops and functions are JIT-compiled (x86-64), and in v0.0.40
-over the 36 comparable programs of the Python benchmark suite Zipp runs at
-**0.62× CPython 3.13's time** (`micro 0.60×`, `macro 0.75×`, winning **26 of
-36** programs, with byte-identical output). WebAssembly and budgeted embedders
-run the same code interpreted. Compiled code is cached per user, so a
-hello-world starts in about 20 ms. Save this as `fib.py`:
+Install the [v0.0.49 native plugins](../LANGUAGES.md#try-the-native-plugins)
+and run `zipp --strict-plugins plugin info python` to check the version.
+ZIPP's [Python parser](../../crates/zipp-vm/src/lang/python/parser)
+reads Python 3.13 syntax and compiles the supported subset to register
+bytecode. WebAssembly runs this code in the interpreter.
+
+Save the following program as `fib.py`.
 
 ```python
 def fib(n):
@@ -46,22 +43,38 @@ and pure-Python `PyYAML` byte-for-byte against CPython. Semantics are checked
 differentially against CPython: `tests/python_corpus/*.py` must print exactly
 what CPython 3.13 prints, in the default, no-fast-path and no-JIT modes.
 
-A folder runs as a project: `zipp py examples/python/project` runs its
-`main.py`, and `zipp py lab/train.py --steps 20` runs one script of a
-folder with arguments. Every file of the folder (subfolders included, up to
-8 MiB each and 64 MiB in total) is loaded into the program's virtual
-filesystem, so `open()`, `os`, `os.path`, `pathlib` and `json.load` see the
-project's data; `.py` files are modules and packages by folder
-(`legacy/fast_memory.py` is `legacy.fast_memory`, with or without an
-`__init__.py`), and a package's own modules import each other relatively
-(`from .graph import Graph`) as CPython resolves them; `sys.argv` carries the
-arguments; and files the program
-writes are copied back under the folder when it finishes (never over a file
-it could not see, such as one in `dist/`, a dot-folder or over the limits).
-Any script name runs, extensionless shebang scripts included, and output
-appears as the program prints it. A `test_*.py`
-entry runs its tests through the bundled `pytest` subset. The bundled
-library also includes a `torch` subset (tensors over typed arrays with
+## Running a project
+
+Give the v0.0.49 Python plugin an entry **file**. For example, this command
+prints `balls ready: 1`. The sample imports `physics.py` from the same folder.
+
+```sh
+zipp py examples/python/project/main.py
+```
+
+The native plugin makes sibling `.py` modules available to the entry
+script. Additional arguments such as `zipp py lab/train.py --steps 20`
+reach `sys.argv`. Use the [playground](https://www.zipp.org/playground/)
+to open a whole folder with nested packages, data files and the interactive
+canvas. See the [project loading details](FRONTEND.md#the-clis-project-runs)
+for the different host interfaces.
+
+## Generators
+
+The v0.0.49 plugin can optimise integer range loops inside generators.
+Try saving this as `squares.py` and running `zipp py squares.py`.
+
+```python
+def squares(n):
+    for i in range(n):
+        yield i * i
+
+print(sum(squares(100)))  # 328350
+```
+
+## Torch and GPU support
+
+The bundled library also includes a `torch` subset (tensors over typed arrays with
 reverse-mode autograd, `nn`, `nn.functional`, `optim` and its schedulers,
 `torch.utils.data`, `linalg`, `fft`, `distributions`, half-precision, complex,
 sparse and quantized tensors, `save`/`load` in supported PyTorch checkpoint

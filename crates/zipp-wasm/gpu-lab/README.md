@@ -27,7 +27,7 @@ General Python is not compiled to shaders. See the [Torch compatibility guide](.
 
 Browser ES modules can import `createRuntime` from `src/runtime.mjs` and call
 `await runtime.execute(graph)`. No Python or Zipp VM is required for that path.
-See the [complete JavaScript and Python examples](../../../README.md#gpu-computing-from-javascript-and-python).
+See the [complete JavaScript and Python examples](../../../docs/GPU.md#gpu-computing-from-javascript-and-python).
 Guest JavaScript inside Zipp uses the separate explicit host queue adapter;
 it is not automatically granted browser APIs by the stock playground.
 

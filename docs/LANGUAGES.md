@@ -1,5 +1,29 @@
 # Languages
 
+## Try the native plugins
+
+Download the [v0.0.49 CLI and plugin archive](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49)
+for the **same platform and architecture**. Copy the inner `plugins/` directory
+beside the executable, keeping `plugins.sha256` inside it. Run
+`zipp --strict-plugins plugin list` to check discovery, then try these
+commands from the repository root.
+
+| Language | Command | What to look for |
+| --- | --- | --- |
+| JavaScript | `zipp js examples/hello.js` | Prints `hello, world` with the core engine |
+| TypeScript | `zipp ts examples/ts/demo.ts` | TypeScript enums, scores and a sum |
+| [Python](python/RUNNING.md) | `zipp py examples/python/fibonacci.py` | Prints `832040` |
+| [PHP](PHP.md) | `zipp php -r 'echo 6 * 7;'` | Prints `42` |
+| [Rust](RUST.md) | `zipp rs --test examples/rust/hello.rs` | Runs the Fibonacci test |
+| Lua | `zipp lua examples/lua/demo.lua` | Prints Fibonacci and table results |
+
+Use `zipp plugin dirs` to inspect search paths and `zipp plugin info python`
+to inspect one plugin. Global flags such as `--strict-plugins` precede the
+command. For browser embedding, choose a [Wasm engine](PROFILES.md#browser-downloads)
+that includes the language you need.
+
+## Shared bytecode
+
 Zipp is one modular engine for several languages. The core is language-neutral
 in structure and JavaScript's in meaning: one shared register bytecode
 (`crates/zipp-bytecode`), one VM, one heap and collector, one set of native
@@ -46,10 +70,8 @@ plugins/
   zipp-plugin-gpu/          Native WebGPU (`wgpu`) dynamic plugin (+ `zipp-plugin-gpu-core`)
 ```
 
-In native CLI builds (`zipp-cli`), core `zipp` links only the ES2025 VM, JIT,
-and `zipp-plugin-api` loader (paying 0.0 ms plugin overhead for `zipp js` and
-importing zero `wgpu` / OS graphics libraries), and discovers language/runtime
-plugins dynamically from `plugins/` beside the binary (with optional SHA-256
+In native CLI builds (`zipp-cli`), the executable includes the JavaScript VM
+and discovers language and runtime plugins from `plugins/` beside the binary (with optional SHA-256
 verification via `--strict-plugins` / `plugins.sha256`). In WebAssembly builds
 (`crates/zipp-wasm`), each variant selects its frontends via Cargo features.
 

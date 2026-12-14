@@ -13,12 +13,20 @@
   <a href="https://www.zipp.org/">Website</a> ·
   <a href="https://www.zipp.org/playground/">Playground</a> ·
   <a href="#get-zipp">Download</a> ·
+  <a href="#performance">Benchmarks</a> ·
   <a href="#embed-it-in-a-web-page-or-nodejs">Embed</a> ·
   <a href="docs/README.md">Docs</a> ·
   <a href="https://www.zipp.org/journal/">Journal</a>
 </p>
 
 ---
+
+**[ZIPP v0.0.49](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) · 14 December 2026**
+
+Warm calls in LinkeDOM, Defuddle and WebforAI take **8.80% to 14.77% less time** than in v0.0.48 on the published Windows binaries.
+The JavaScript Wasm downloads are **12.44% smaller for Full** and **10.17% smaller for Lite**.
+The release also fixes excessive memory use when building long strings and an exception when sorting a single Symbol.
+[Release notes](docs/releases/0.0.49.md) · [Measurements](bench/comparison/0.0.49.md) · [Run examples in your browser](https://www.zipp.org/playground/)
 
 **ZIPP compiles every language it supports into one shared register bytecode and runs it
 on one virtual machine, written in Rust.** JavaScript, TypeScript, Python, PHP 8.x,
@@ -46,9 +54,9 @@ Node.js, Deno and Bun.
   templates, CoW arrays, OOP/traits/enums/attributes/Reflection, Composer PSR-4
   autoloading (verified across Laravel 11, Slim 4 and CakePHP 5), pure-Rust GD
   image processing (PNG/JPEG/WebP/GIF) and OpenSSL AES (`AES-128/256-CBC/CTR/GCM`),
-  `glob`, selective x86-64 JIT + disk OPcache, built-in HTTP/1.1 SAPI & Worker
-  Mode, and a browser WebAssembly module (`PhpApp` + `PDO`/`mysqli` over host
-  SQL bridges) ([PHP on ZIPP](docs/PHP.md)).
+  `glob`, selective x86-64 JIT and disk OPcache. The native v0.0.49 plugin runs
+  scripts and templates. The browser WebAssembly module supports `PhpApp` and
+  `PDO`/`mysqli` over host SQL bridges ([PHP on ZIPP](docs/PHP.md)).
 - **Rust** runs scripts, multi-file Cargo projects, `#[test]` suites, and
   HTTP/1.1 Axum/SQLx backend servers directly on the ZIPP VM and native JIT
   with zero external `rustc`/`cargo` invocation, plus a browser WebAssembly
@@ -65,8 +73,8 @@ ZIPP bytecode and executes on the single host VM and JIT
 
 | | |
 | --- | --- |
-| **One VM, many languages** | JavaScript, TypeScript, Python, PHP 8.x and Rust share one runtime, one object model and one garbage collector. Write the part that suits each language in that language. |
-| **Fast** | A register VM with inline caches and, on x86-64, a native JIT. In its canonical **v0.0.40** capture (`0cd3eab8`, 24 November 2026) ZIPP runs all 30 benchmark rows in **0.583× Node's time** (**29/30** wins; Normal 13 **0.532×**, Hostile 17 **0.624×**), starts in **11.1 ms**, runs Python at **0.626× CPython 3.13** (26/36 wins), and as a pure interpreter takes **0.430×** Bellard's QuickJS (30/30). [Performance](docs/PERFORMANCE.md) |
+| **One VM, many languages** | JavaScript, TypeScript, Python, PHP 8.x, Rust and Lua share one runtime, one object model and one garbage collector. Write the part that suits each language in that language. |
+| **Performance** | A register VM with inline caches and a native JIT on x86-64 and Arm64. [Compare both Windows releases with Node.js](#performance) or [explore the wider suites](docs/PERFORMANCE.md). |
 | **Correct** | 99.999% of the pinned test262 corpus, unmodified; the one failure is a documented upstream expectation. [Correctness](docs/CORRECTNESS.md) |
 | **Sandboxed by default** | Embedded programs reach nothing you have not allowed: no storage, files, network or host functions until you grant each one, with step and time limits. Powers multi-VM browser app containers like [SoftN](https://softn.com) and [FormLogic](https://formlogic.com) ([live container demo](https://www.zipp.org/container-demo/)). |
 | **Portable** | Windows (x86-64), Linux (x86-64, arm64, armv7), and WebAssembly for every browser and server runtime. One `.wasm` file per engine. |
@@ -116,15 +124,20 @@ chmod +x zipp
 
 ## Run programs
 
+For TypeScript, Python, PHP, Rust, Lua or GPU support, extract the matching
+`plugins` archive beside the executable. Keep the `plugins/` directory and its
+`plugins.sha256` file together. The commands below assume `zipp` is on your
+`PATH` and the example files are available from a checkout.
+
 ```sh
 zipp js app.js                                     # a JavaScript script
 zipp mjs app.mjs                                   # a JavaScript module (import/export, top-level await)
 zipp app.ts                                        # TypeScript, or app.tsx / app.jsx
-zipp py main.py                                    # a Python 3.13 program, with the files beside it as its project
+zipp py examples/python/project/main.py           # pass the Python entry file
 zipp php app.php                                   # a PHP 8.x script or template
-zipp php --worker -S 127.0.0.1:8000 -t . index.php # built-in PHP HTTP/1.1 Worker Mode server
+zipp php -r 'echo 6 * 7;'                          # print 42
 zipp rs examples/rust/issue_tracker                # a Rust script or Cargo project directory
-zipp rs --serve 127.0.0.1:8080 ./app               # built-in Rust Axum/HTTP worker server (add --watch for live reload)
+zipp rs --test examples/rust/hello.rs              # run Rust tests
 zipp lua examples/lua/demo.lua                     # Lua 5.4 via zipp_lang_lua plugin
 zipp gpu probe                                     # probe native WebGPU hardware via zipp_plugin_gpu
 zipp --strict-plugins plugin list                  # verify plugins.sha256 and list installed plugins
@@ -248,6 +261,7 @@ threat model. The [embed kit guide](crates/zipp-wasm/embed-kit/README.md) has
 every option, the [WebAssembly engine reference](crates/zipp-wasm/README.md)
 the engine's full API, and [embedding](docs/REFERENCE.md#embedding) the Rust
 API.
+
 ## Python, torch and the GPU
 
 The Python frontend runs folders of modules, a bundled `torch` subset (eager
@@ -261,85 +275,40 @@ detail.
 
 ## Performance
 
-Ratios are ZIPP's time over the other engine's, so lower is faster. Every
-measurement below requires byte-identical output against the reference runtime.
+### Published Windows binaries
 
-### Canonical PGO capture (v0.0.40, `0cd3eab8`, 24 November 2026)
+We ran the [application suite](bench/apps/README.md) on Windows 11 x86-64
+with a Ryzen 9 9950X3D. Each engine ran six fresh processes per app. Each
+process imported all three packages, ran one first call and timed **100 warm
+calls**. All three engines produced matching output.
 
-From the provenance-stamped 15-repetition canonical PGO capture (`publishable:true`,
-`ALL_CORRECT=1`, every engine with its production JIT):
+| App | v0.0.48 warm | v0.0.49 warm | Node.js 24.19.0 warm | Change vs v0.0.48 | v0.0.49 whole process | Node whole process |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| LinkeDOM | 1.023 ms | 0.926 ms | 0.817 ms | −9.41% | 393.90 ms | 475.29 ms |
+| Defuddle | 31.389 ms | 26.753 ms | 21.041 ms | −14.77% | 3,192.99 ms | 2,624.69 ms |
+| WebforAI | 37.685 ms | 34.370 ms | 21.333 ms | −8.80% | 4,295.44 ms | 2,838.25 ms |
 
-| JIT against JIT | ZIPP / Node | ZIPP / Bun | ZIPP / Deno |
-| --- | ---: | ---: | ---: |
-| All 30 rows (equal-row weight) | **0.583×** | **0.461×** | **0.389×** |
-| 13 everyday rows (JSON, regex, maps, classes, promises, parsing...) | **0.532×** (13/13) | **0.457×** | **0.445×** |
-| 17 hostile stress rows | **0.624×** (16/17) | **0.464×** | **0.351×** |
+Warm time is the median of six per-process medians. Whole-process time includes
+startup, imports, all 101 calls and exit. ZIPP improved on v0.0.48 in every app
+for first call, warm call and whole-process time. Node led on warm calls.
+ZIPP finished the LinkeDOM process in 17.12% less time than Node.
 
-ZIPP wins **29 of 30** rows against Node: all 13 everyday rows and **16 of 17**
-hostile ones (only `allocation-survival` at `1.141×` remains above 1×). Median process launch:
-**11.1 ms** vs. Node 36.3 ms, Bun 55.6 ms, Deno 92.3 ms.
-Node v24.19.0 · Bun 1.3.14 · Deno 2.6.10 · ZIPP 0.0.40 canonical PGO.
+[First-call and full results](bench/comparison/0.0.49.md) ·
+[Raw measurements](bench/comparison/0.0.49-apps.json) ·
+[Run the comparison](bench/comparison/0.0.49.md#reproduce-the-comparison)
 
-Measured the same day on `0cd3eab8`:
+### Shipped WebAssembly modules
 
-| Comparison | Ratio |
-| --- | ---: |
-| Interpreter against interpreter: ZIPP with no native code (`ZIPP_NOJIT=1 ZIPP_NO_RX_JIT=1`) / Bellard's QuickJS (2026-06-04), 30 rows | **0.430×** (30/30) |
-| ZIPP's interpreter / QuickJS-NG (0.18.0), 30 rows | **0.330×** (30/30) |
-| ZIPP's interpreter / Bun no-JIT · Deno jitless · Node jitless, 30 rows | **0.500×** · **0.652×** · **0.706×** |
-| ZIPP Python / CPython 3.13.14, 36 programs, in-process work time (26/36 wins) | **0.626×** (0.601× micro, 0.456× wall) |
-| Published `zipp-0.0.40-windows-x86_64-portable.exe` / Node, 13 everyday rows (canonical PGO A/B: 0.997×) | **0.533×** |
+| JavaScript engine | v0.0.48 | v0.0.49 | Change | v0.0.49 with Brotli |
+| --- | ---: | ---: | ---: | ---: |
+| Full | 4,912,566 B | 4,301,317 B | −12.44% | 1,242,528 B |
+| Lite | 2,875,012 B | 2,582,607 B | −10.17% | 786,666 B |
 
-### Tier O/D3 JIT, RegExp parity & 30/30 suite wins (`v0.0.45`)
-
-Measured on Windows x86-64 (Ryzen 9 9950X3D, non-PGO fat-LTO release build vs.
-Node.js v24.19.0, 100% Node-identical output; full notes in
-[`docs/releases/0.0.45.md`](docs/releases/0.0.45.md)):
-
-- **`bench/real` (13 everyday rows)**: **0.548×** Node (**1.82×** faster, **13/13** wins).
-- **`bench/hostile` (17 stress rows)**: **0.596×** Node (**1.68×** faster, **17/17** wins — including `allocation-survival` at **0.984×** Node, completing a **30/30** sweep across `bench/real` + `bench/hostile`).
-- **`bench/regex` (16 patterns)**: **0.906×** Node geomean (down from `1.317×`), beating V8 on `literal-ascii` (**0.14×**), `compile` (**0.26×**), `captures` (**0.49×**), `unicode-props` (**0.58×**), and `literal-utf16` (**0.70×**).
-- **`bench/apps` (unmodified JS DOM/Markdown apps, 7 reps × 30 iters, non-PGO)**:
-  - `linkedom`: warm **1.76 ms** (**−30.7%** vs. `v0.0.44`'s 2.54 ms; **1.63×** Node warm / **1.06×** Node wall)
-  - `defuddle`: warm **38.58 ms** (**−10.5%** vs. `v0.0.44`'s 43.11 ms; **1.85×** Node warm / **1.57×** Node wall)
-  - `webforai`: warm **32.11 ms** (**−17.8%** vs. `v0.0.44`'s 39.07 ms; **2.15×** Node warm / **1.74×** Node wall)
-- **Test262**: **96,563 / 96,564 (99.999%)**, 0 unexpected failures, 0 skips.
-
-### Modular VM, real-world apps & 4-way Interpreter vs. V8 `--jitless` (`v0.0.44`, `90ea5961`)
-
-Measured on Windows x86-64 (Ryzen 9 9950X3D, Node v24.19.0, 100% Node-identical
-output; full JSON in [`bench/results/latest.json`](bench/results/latest.json) and
-[`docs/releases/0.0.44.md`](docs/releases/0.0.44.md)):
-
-- **Cold startup (`examples/hello.js`)**: **9.90 ms** vs. Node 35.69 ms (**3.61×** faster).
-- **`bench/real` (13 everyday rows)**: **0.494×** Node (**2.02×** faster, **13/13** wins; `release-s` PGO **0.552×**).
-- **Combined 30 rows (`bench/real` + `bench/hostile`)**: **0.549×** Node (**1.82×** faster, **29/30** wins; `release-s` PGO **0.594×**).
-- **4-way real-world JS app suite (`linkedom`, `defuddle`, `webforai`)** comparing
-  matched non-PGO pure interpreter (`ZIPP_NOJIT=1` vs. `node --jitless`) alongside
-  non-PGO JIT and O3 PGO+PGSO:
-
-| Real-world app | Interpreter $R_I$ (`ZIPP_NOJIT=1` / `node --jitless`, warm / wall) | Non-PGO JIT vs. `v0.0.43` (warm) | O3 PGO+PGSO $R_F$ (`ZIPP` / `Node`, wall) | O3 PGO+PGSO $R_F$ (warm) |
-| --- | :---: | ---: | ---: | ---: |
-| `linkedom` | 1.40× / **0.96×** | **−9.6%** (2.81 → 2.54 ms) | **1.045×** | 2.456× |
-| `defuddle` | 1.52× / 1.39× | **−19.2%** (53.37 → 43.11 ms) | **1.523×** | **1.967×** |
-| `webforai` | **0.58× / 0.61×** | **−21.0%** (49.45 → 39.07 ms) | **1.634×** | 2.416× |
-
-ZIPP's pure interpreter cuts `webforai` warm time by **59.6%** vs. `v0.0.43`
-(`228.35 → 92.30 ms`, **0.58×** V8 `--jitless`), beats V8 `--jitless` on 3-app
-wall geomean (**0.935×**), and O3 PGO+PGSO `linkedom` reaches **1.045×** Node
-wall time while `defuddle` breaks under `2×` Node warm (**1.967×**).
-
-### Real-world apps & extra suites in v0.0.40
-
-| Workload | Speedup vs. v0.0.39 | Honest vs. Reference |
-| --- | ---: | --- |
-| Unmodified JS DOM apps (`linkedom`, `defuddle`, `webforai`) | **1.05×–1.55×** | 8-run wall **1.38×–2.76×** Node (warm loops 4.7×–6.1× V8 TurboFan) |
-| Unmodified Python HTML apps (`html2text`, `bs4_css`, `markdownify`) | **1.71×–2.88×** | 8-run wall **1.37×–2.84×** CPython (warm loops 2.6×–7.2× CPython C parsers) |
-| JS `bench/regex` (16 patterns) | **1.28×** (`2.44× → 1.90×`) | `literal-utf16` `4.0× → 0.82×` Node |
-| PHP & Rust O(N²) fixes | **8.6×–180×** | PHP `array_pop` ~65×, PHP cursor loop ~180×, Rust collections 8.6× |
-
-The full tables, confidence intervals and the remaining gaps are in
-[Performance](docs/PERFORMANCE.md) and on [zipp.org](https://www.zipp.org/benchmarks/).
+The [release notes](docs/releases/0.0.49.md) list all eight modules.
+In a [separate local review](bench/comparison/0.0.49.md#local-comparison-before-release),
+534 of 558 cases recorded lower median times than the v0.0.48 source build and
+24 recorded higher times. See [performance methodology and historical results](docs/PERFORMANCE.md)
+for the JIT, interpreter, Python and cross-engine suites.
 
 ## How it is built
 
@@ -349,7 +318,7 @@ flowchart LR
     PY[Python 3.13] --> B
     PHP[PHP 8.x] --> B
     RS[Rust] --> B
-    MORE[More languages] -.-> B
+    LUA[Lua] --> B
     B --> VM[Interpreter]
     VM --> JIT[Native JIT: x86-64, arm64]
     VM <--> RT[One runtime: objects, GC, inline caches]
@@ -397,7 +366,7 @@ builds every WebAssembly release file locally.
 | --- | --- |
 | [Docs index](docs/README.md) | Everything, in one list |
 | [Reference](docs/REFERENCE.md) | Architecture, language support, embedding, the CLI |
-| [PHP on ZIPP](docs/PHP.md) | PHP 8.x frontend, Laravel/Slim/CakePHP parity, HTTP SAPI & Worker Mode |
+| [PHP on ZIPP](docs/PHP.md) | PHP 8.x plugin, templates, framework tests and browser hosting |
 | [Rust on ZIPP](docs/RUST.md) | Rust frontend, Cargo projects, `#[test]` runner, Axum/SQLx worker server |
 | [Execution profiles](docs/PROFILES.md) | Which build to use for trusted and untrusted code |
 | [Security](SECURITY.md) | The threat model and how to report a problem |

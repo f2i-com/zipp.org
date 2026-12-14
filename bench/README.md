@@ -1,12 +1,27 @@
-# Zipp benchmark guide
+# ZIPP benchmark guide
 
-Zipp uses several deliberately separate benchmark suites. They answer different
-questions, so their scores are never folded together silently.
+## Latest release
 
-The public cross-engine result is the clean PGO capture linked from the
-[root README](../README.md#performance-measured-honestly). Routine development
-runs are diagnostics and belong under ignored `target/bench-results/`; only a
-reviewed canonical artifact should be promoted into this directory.
+The [v0.0.49 report](comparison/0.0.49.md) compares the published Windows
+executables against v0.0.48 and Node.js v24.19.0. It includes exact Wasm
+download sizes and a separate local review of 558 execution cases.
+
+| App | v0.0.48 warm call | v0.0.49 warm call | Node.js warm call | Change vs v0.0.48 |
+| --- | ---: | ---: | ---: | ---: |
+| LinkeDOM | 1.023 ms | 0.926 ms | 0.817 ms | −9.41% |
+| Defuddle | 31.389 ms | 26.753 ms | 21.041 ms | −14.77% |
+| WebforAI | 37.685 ms | 34.370 ms | 21.333 ms | −8.80% |
+
+Warm times are the median of six process medians with 100 timed calls per
+process. Node.js had lower per-call times in each app. ZIPP finished the
+whole LinkeDOM process in 393.90 ms versus 475.29 ms for Node.js.
+The [capture](comparison/0.0.49-apps.json) contains every timed call.
+
+The [application suite](apps/README.md) measures work in npm packages.
+The separately published profile-guided (PGO) series compares smaller
+programs across Node, Bun and Deno. Each series retains its own test
+conditions and version. Keep development runs under
+`target/bench-results/` until they have been reviewed.
 
 ## Quick start
 
@@ -132,8 +147,8 @@ The benchmark runners stage reviewed inputs into private read-only trees and
 fail closed on drift. A diagnostic override can permit measurement; it can
 never turn a noncanonical run into publishable evidence.
 
-The current canonical public artifacts, the pair the root README tabulates, are
-the **0.0.40** engine's (24 November 2026):
+The most recent canonical four-engine PGO captures measured **v0.0.40** on
+24 November 2026. Their findings apply to that build.
 
 - [`real13_0cd3eab8_pgo_2026-11-24.json`](real13_0cd3eab8_pgo_2026-11-24.json)
 - [`hostile/head_clean_0cd3eab8_pgo_2026-11-24.json`](hostile/head_clean_0cd3eab8_pgo_2026-11-24.json)
@@ -242,6 +257,7 @@ results in the tracked tree.
 | Routine A/B or filtered diagnostic | `target/bench-results/*.json` | No |
 | Temporary frozen executable | `target/bench-binaries/` | No |
 | Reviewed canonical capture | `bench/*.json` or `bench/hostile/*.json` | Yes, deliberately promoted; the current one only |
+| Reviewed release comparisons | `bench/comparison/<version>.md` and its linked data | Yes |
 | Superseded capture | One row of `bench/history/*.csv` | Yes, condensed |
 | Manifest, input, provenance, or license | Beside its suite | Yes |
 | Historical narrative | `docs/archive/` | Yes |

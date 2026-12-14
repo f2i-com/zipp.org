@@ -1,9 +1,10 @@
-# Zipp reference
+# ZIPP reference
 
-This is the durable technical reference. The public overview and canonical
-scoreboard are in [`README.md`](README.md); current experiments are in
-[`docs/PERF_ROADMAP.md`](docs/PERF_ROADMAP.md); the previous long-form snapshot is
-preserved at [`docs/archive/DOC-through-B252.md`](docs/archive/DOC-through-B252.md).
+Start with the [installation guide](../README.md), the
+[v0.0.49 release notes](releases/0.0.49.md) or the
+[documentation index](README.md). The [performance roadmap](PERF_ROADMAP.md)
+tracks open work. The [earlier technical reference](archive/DOC-through-B252.md)
+is preserved for historical context.
 
 ## Contents
 
@@ -22,18 +23,19 @@ preserved at [`docs/archive/DOC-through-B252.md`](docs/archive/DOC-through-B252.
 
 ## Build and workspace
 
-The ordinary CLI requires stable Rust:
+Building the ordinary CLI requires stable Rust.
 
 ```sh
 git clone https://github.com/f2i-com/zipp.org.git zipp
 cd zipp
-cargo build --release
-./target/release/zipp js file.js
+cargo build --locked --release -p zipp-cli
+./target/release/zipp js examples/hello.js
 ```
 
-Release builds use optimization level 3, fat LTO, one codegen unit, and aborting
-panics. The final link is intentionally slower than a development build; the
-resulting executable has no runtime data-file dependency.
+The ordinary Cargo release profile and the published binaries can use
+different optimisation and training settings. Check the running binary
+with `zipp --version --json`. The [release build workflow](../.github/workflows/release-build.yml)
+records the toolchain and features for each platform.
 
 | Path | Role |
 |---|---|
@@ -51,8 +53,9 @@ purpose. Cargo unifies features within a workspace; including them would combine
 the ordinary CLI's JIT with their interpreter-only `safe-sandbox` profile and
 weaken the compile-time boundary.
 
-Native code generation is feature-gated. `--no-default-features` builds the
-pure interpreter on a native target. wasm32 uses the interpreter; x86-64 and
+Native code generation is feature-gated. Building the VM with
+`cargo build --locked -p zipp-vm --no-default-features` selects the native
+interpreter. wasm32 uses the interpreter; x86-64 and
 ARM64 enable their respective native backends where supported.
 
 ## Command-line goals
@@ -89,7 +92,7 @@ the step budget bounds it.
 
 The core Test262 corpus is pinned to
 `2e58f87d8350ad51224617a041c6e041d52f8444`, including staging and excluding the
-separate `intl402` suite. See the README for measured counts and build identity.
+separate `intl402` suite. See the [correctness report](CORRECTNESS.md) for measured counts.
 CI runs the unmodified corpus once against the
 [expected-failure manifest](../tools/test262-expected-failures.txt), whose single
 entry is an Annex B test carrying a superseded ES2017 expectation. Any other
@@ -251,7 +254,7 @@ promotion, recycled shells, write barriers, weak edges, finalizers, and external
 payload accounting share the same stable slot identity.
 
 The design basis and edge inventory remain in
-[`docs/archive/NURSERY_DESIGN.md`](docs/archive/NURSERY_DESIGN.md). That document began as a proposal but
+[`docs/archive/NURSERY_DESIGN.md`](archive/NURSERY_DESIGN.md). That document began as a proposal but
 its non-moving index-state nursery is now implemented; historical estimates in
 it are not current benchmark claims.
 
@@ -324,7 +327,7 @@ deadline. It still runs as the invoking OS user.
 The WASM profile additionally relies on WebAssembly memory isolation and a hard
 linear-memory maximum, but wall time remains a host responsibility. Full threat
 models, limits, import caveats, terminal sanitization, and deployment recipes
-are in [`SECURITY.md`](SECURITY.md) and the two runner READMEs.
+are in [`SECURITY.md`](../SECURITY.md) and the two runner READMEs.
 
 ## Source layout
 
@@ -388,26 +391,17 @@ All four must return the same expected identities. The forced-JIT pass matters:
 most test262 programs are short and do not naturally cross the ordinary hotness
 threshold, so default conformance alone cannot certify native helper paths.
 
-Benchmark changes follow [`bench/README.md`](bench/README.md). Routine outputs
+Benchmark changes follow [`bench/README.md`](../bench/README.md). Routine outputs
 belong under ignored `target/bench-results/`; public claims require a clean,
 complete, provenance-stamped capture.
 
 ## Performance evidence
 
-The canonical engine table lives in `docs/PERFORMANCE.md`, which the root
-README quotes. Its clean PGO inputs are
-`bench/real13_fcfb1934_pgo_2026-10-29.json` and
-`bench/hostile/head_clean_fcfb1934_pgo_2026-10-29.json`; both are complete
-four-engine captures with `publishable:true` and exact output throughout. The
-interpreter-versus-interpreter tables come from the diagnostics
-`bench/comparison/interp_real13_fcfb1934_2026-10-29.json` and
-`bench/comparison/interp_hostile17_fcfb1934_2026-10-29.json` (the same binary with
-no native code, `ZIPP_NOJIT=1 ZIPP_NO_RX_JIT=1`, against QuickJS, QuickJS-NG and
-the JIT-off modes of Node, Deno and Bun), the Python tables from `bench/python/cpython_fcfb1934_2026-10-29.json` and
-`bench/python/cpython_nojit_fcfb1934_2026-10-29.json`, and the release-build check from
-`bench/comparison/release_real13_fcfb1934_2026-10-29.json`. The previous canonical captures (`84012a2d`,
-2026-10-21, `f1739644`, 2026-10-18, and `fa8e3b86`, 2026-10-15) stay in `bench/` as prior series points;
-earlier ones are rows of `bench/history`.
+The [performance guide](PERFORMANCE.md) links to the published v0.0.49
+application measurements, the local development comparisons and the
+historical four-engine captures. Each uses its own executable hashes,
+workloads and sampling method. The [benchmark guide](../bench/README.md)
+explains when a new capture can replace an existing baseline.
 
 The optional all-30 view is an explicitly derived equal-row aggregate. It does
 not erase suite ownership: its point is

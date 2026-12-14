@@ -2,7 +2,9 @@
 
 ## Python and JavaScript inside one VM
 
-Build with `python-js-interop` for trusted mixed-language projects:
+Enable the `python-js-interop` feature on `zipp-vm` for trusted projects
+that need JavaScript evaluation from Python. The release plugin uses the
+standard Python feature set.
 
 ```python
 import javascript
@@ -18,13 +20,13 @@ See the [build instructions and contract](LANGUAGE_INTEROP.md).
 ## How it works
 
 Follow a program from source text to running code. Zipp's lexers and parsers
-(for JavaScript/TypeScript, Python 3.13, PHP 8.x, and Rust), bytecode compilers,
+(for JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4), bytecode compilers,
 NaN-boxed register VM, garbage collector, inline caches and native JITs are
 implemented here, so you can explore each stage in one codebase.
 
 ```mermaid
 flowchart LR
-    A[JS / TS / Python / PHP / Rust source] --> B[Language lexer & parser]
+    A[JS / TS / Python / PHP / Rust / Lua source] --> B[Language lexer & parser]
     B --> C[Shared register bytecode]
     C --> D[Interpreter]
     D --> E[Hot-loop OSR]
@@ -38,9 +40,9 @@ flowchart LR
 x86-64 has the mature function, OSR, helper, inline-cache, integer, double, and
 guarded reducer tiers (plus `ZIPP_PERF_MAP=1` Linux perf-map output with
 sanitized JS function labels as of v0.0.40). ARM64 has a smaller guarded
-whole-function integer baseline. wasm32 and unsupported native targets use the
-pure-safe interpreter (`safe-sandbox`, zero `unsafe`, metered ICs and
-superinstructions).
+whole-function integer baseline. Armv7 runs the interpreter. The Wasm
+engines and the separately built native sandbox use the `safe-sandbox`
+profile. See [execution profiles](PROFILES.md) for the differences.
 
 Workspace map:
 

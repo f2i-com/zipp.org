@@ -11,7 +11,7 @@ How to build, verify and measure a change. The technical reference is
 git status --short --branch
 git log -6 --oneline --decorate
 # Build core CLI (ES2025 + JIT + plugin loader)
-cargo build -p zipp-cli --release
+cargo build --locked -p zipp-cli --release
 & target\release\zipp.exe --version --json
 
 # Build core CLI + all 7 modular C-ABI v2 dynamic plugins + plugins.sha256
@@ -21,12 +21,23 @@ pwsh tools\build_all.ps1
 
 ## Local verification
 
-CI (`ci.yml`) is deliberately the minimum: the VM's unit tests plus the
-audit-day regression binaries, the advertised feature builds, the isolated
-host workspace and the Node boundary suite against the production wasm32
-artifact, plus the landing site and its synced playground copy. Everything else
-runs locally before a push (and on demand, or at release, in `security.yml`;
-there is no schedule while automatic CI is paused):
+The [release workflow](../.github/workflows/release.yml) validates a
+version tag, then runs [CI](../.github/workflows/ci.yml),
+[security and conformance tests](../.github/workflows/security.yml) and
+[release builds](../.github/workflows/release-build.yml) against that commit.
+The [v0.0.49 run](https://github.com/f2i-com/zipp.org/actions/runs/49224680726)
+shows the jobs for Windows, Linux, Arm and WebAssembly.
+
+Check the VM alone before running the workspace suite. A workspace build
+can enable features that hide errors in a standalone interpreter build.
+
+```sh
+RUSTFLAGS="-Dwarnings" cargo check --locked -p zipp-vm
+RUSTFLAGS="-Dwarnings" cargo check --locked -p zipp-vm --no-default-features
+RUSTFLAGS="-Dwarnings" cargo check --locked -p zipp-vm --no-default-features --features safe-sandbox
+```
+
+Start from the repository root for the VM and conformance checks.
 
 ```sh
 # the full engine suite (about 30 minutes; the quarantine manifest is exact)
@@ -36,14 +47,20 @@ cargo test --locked -p zipp-vm --no-default-features --features safe-sandbox --l
 cargo test --locked -p zipp-vm --features instrument --test audit_20260911_native
 # the close audit's deterministic proofs (forced GC; exact work counts; Unicode names)
 cargo test --locked -p zipp-vm --test audit_20260911_za_host_roots --test audit_20260911_za_host_work --test audit_20260911_za_names
-# the WASM boundary and the browser Workers (from crates/zipp-wasm)
-cargo build --locked --release --target wasm32-unknown-unknown   # RUSTFLAGS as in ci.yml
+# Use the pinned Test262 checkout at target/test262.
+python tools/run_test262.py --t262 target/test262 --expected-failures tools/test262-expected-failures.txt --dump-fails target/fails.txt --json target/test262-results.json
+```
+
+For Wasm checks, use the [toolchain and target setup](../crates/zipp-wasm/README.md).
+The browser smoke test also needs Playwright and its browsers.
+
+```sh
+cd crates/zipp-wasm
+RUSTFLAGS='-Dwarnings -C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=16777216' cargo +1.92.0 build --locked --release --target wasm32-unknown-unknown
 wasm-bindgen --target nodejs --out-dir tests/node/pkg target/wasm32-unknown-unknown/release/zipp_wasm.wasm
 node tests/node/run-boundary-suite.cjs
 wasm-bindgen --target web --out-dir tests/browser/pkg --remove-name-section --remove-producers-section target/wasm32-unknown-unknown/release/zipp_wasm.wasm
 node tests/browser/worker-smoke.mjs --browsers chromium,firefox,webkit
-# conformance (the failures must equal tools/test262-expected-failures.txt)
-python tools/run_test262.py --t262 <checkout> --expected-failures tools/test262-expected-failures.txt --dump-fails fails.txt --json test262-results.json
 # density (idle host)
 node tests/node/bench-density.cjs
 ```

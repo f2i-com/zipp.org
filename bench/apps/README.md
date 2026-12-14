@@ -12,6 +12,19 @@ can be ahead on every one of them and several times behind here.
 | `defuddle` | defuddle 0.19.6 (over linkedom) | finds the article in the page and writes it as Markdown |
 | `webforai` | webforai 5.1.0 | converts the page to Markdown through its own parser |
 
+## Windows release comparison
+
+On 14 December 2026, the published v0.0.49 binaries took less time than
+v0.0.48 for the first call, warm calls and the whole process on all three
+apps. Warm call time fell by 9.41% for LinkeDOM, 14.77% for Defuddle and
+8.80% for WebforAI. Node.js v24.19.0 was faster for each warm call.
+ZIPP took 17.12% less time than Node to complete the full LinkeDOM process.
+
+See the [report and reproduction steps](../comparison/0.0.49.md) and
+[all 54 observations](../comparison/0.0.49-apps.json). Each app ran in six
+fresh processes per engine, with 100 warm calls after the first call.
+Each engine’s full output matched Node’s in a separate check.
+
 ## Running it
 
 ```sh

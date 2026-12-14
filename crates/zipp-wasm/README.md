@@ -1,6 +1,15 @@
 # zipp-wasm
 
-A persistent zipp VM for browser hosts, over `wasm-bindgen`.
+A persistent ZIPP VM for browser hosts, over `wasm-bindgen`.
+
+For [ZIPP v0.0.49](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49),
+download the [embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-wasm-embed-kit.zip)
+and [choose a module](#release-downloads). Start with JavaScript Lite
+for a small script that needs neither `Intl` nor `Temporal`. The Full
+JavaScript engine includes both APIs. The kit's `modules.json` records
+the exact byte counts and SHA-256 digests of the published files.
+
+## Building from source
 
 `zipp js file.js` runs a script and exits. A UI runtime needs the opposite: compile
 once, then read and write the script's top-level bindings, call its functions, and
@@ -40,7 +49,9 @@ built into `all`, or added to `python` at run time from a second module,
 | `lite` | `--profile lite --features lite` | JavaScript core; no Intl, Temporal, Python or Torch |
 | `javascript` (default) | none | `initScript`, `initSource(src, "javascript")` |
 | `typescript` | `--features typescript` | the above plus `initSource(src, "typescript")` |
-| `python` | `--features python-base` | the above plus `initSource(src, "python")`; torch only after `addPythonPackage` (below) |
+| `php` | `--features php` | JavaScript and PHP, including `initPhpProject` |
+| `rust` | `--features rust` | JavaScript and Rust, including `initRustProject` |
+| `python` | `--features python-base` | JavaScript and `initSource(src, "python")` with optional torch via `addPythonPackage` |
 | `torch` | `torch/` crate | `zipp_torch.wasm` + its loader `zipp_torch.js`: the torch package for `python` |
 | `all` | `--features python` | `python` with torch built in: the same engine, one download |
 | `interop` | `--features python-js-interop` | `all` plus the trusted Python/JavaScript interop |
@@ -48,7 +59,8 @@ built into `all`, or added to `python` at run time from a second module,
 ```sh
 cd crates/zipp-wasm
 ./build-variants.sh                   # javascript and all, into dist/<variant>/
-./build-variants.sh python torch      # any of: javascript | typescript | python | torch | all | interop
+./build-variants.sh python torch      # Python and a separate torch package
+./build-variants.sh php rust          # separate PHP and Rust engines
 ./build-variants.sh lite              # separate ZIPP Lite package in dist/lite/
 ```
 
@@ -171,6 +183,8 @@ one way to load any of them:
 | `zipp-<version>-javascript.wasm` | JavaScript | 1 MiB |
 | `zipp-<version>-javascript-lite.wasm` | JavaScript, without `Intl` and `Temporal` | 1 MiB |
 | `zipp-<version>-javascript-typescript.wasm` | JavaScript + TypeScript | 1 MiB |
+| `zipp-<version>-javascript-php.wasm` | JavaScript + PHP | 16 MiB |
+| `zipp-<version>-javascript-rust.wasm` | JavaScript + Rust | 16 MiB |
 | `zipp-<version>-javascript-python.wasm` | JavaScript + experimental Python, torch built in | 16 MiB |
 | `zipp-<version>-javascript-python-base.wasm` | JavaScript + experimental Python, no torch | 16 MiB |
 | `zipp-<version>-torch-package.wasm` | the torch package for `-python-base` | |

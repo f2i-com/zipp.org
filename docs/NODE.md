@@ -1,17 +1,22 @@
 # Running Node programs
 
-`zipp app.js`, `zipp app.mjs`, `zipp app.ts` and `zipp app.tsx` run a
-program the way `node` runs it: with Node's globals, npm packages from `node_modules`,
-CommonJS and the core modules most packages reach for. The layer lives in
-`crates/zipp-vm/src/lang/js/node/`: JavaScript (as Python's runtime is) over
-a few host functions, each part compiled the first time a program uses it,
-so a program that uses none of it pays about half a millisecond at startup.
+The v0.0.49 CLI enables Node-compatible globals for JavaScript files.
+It supports npm packages in `node_modules`, CommonJS and the core modules
+listed below. TypeScript files also need the
+[TypeScript plugin](LANGUAGES.md#try-the-native-plugins).
 
-It is the command's. An embedder, the WebAssembly engines, the sandboxed
-runner and a run with a harness prelude (the test262 runner) get the plain
-ECMAScript global object. `ZIPP_NO_NODE=1` turns it off for a run.
+Save this as `paths.js` and run `zipp js paths.js`. It prints `file.txt`.
 
-The command's runs print as the program prints, as `node` does: each line
+```js
+const path = require("node:path");
+console.log(path.basename("docs/file.txt"));
+```
+
+Set `ZIPP_NO_NODE=1` for a run with plain ECMAScript globals. Embedders,
+WebAssembly engines, the sandboxed runner and the Test262 harness also use
+plain globals unless their host supplies extra bindings.
+
+The CLI streams output as the program runs. Each line
 of `console.log` and each `process.stdout.write`, partial line and all, is
 written when it happens (an embedder, which reads the run's output
 afterwards, still gets it collected). `fs.readFileSync(0)` (or

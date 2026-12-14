@@ -6,7 +6,8 @@
 |---|---|---|
 | Trusted programs and benchmarks | `zipp js` / `zipp mjs` (plus dynamic C-ABI v2 plugins for `ts`, `py`, `php`, `rs`, `lua`, `gpu`) | Maximum-throughput native CLI with JITs enabled. Pass `--strict-plugins` (or `ZIPP_PLUGIN_STRICT=1`) to enforce `plugins.sha256` digests, or `--no-plugins` to disable all dynamic plugins. |
 | Arbitrary browser-hosted code | [`zipp-wasm`](../crates/zipp-wasm/README.md) in a dedicated Worker | Interpreter-only `safe-sandbox` build; no dynamic plugins; terminate and replace the Worker at the wall deadline and between tenants. |
-| Hardened native execution | [`zipp-sandbox`](../crates/zipp-sandbox/README.md) (or `zipp sandbox`) | Separately resolved, no-JIT, no-plugin, unsafe-forbidden engine with instruction, heap, output, import, and wall-time limits. |
+| Supervised scripts in the ordinary CLI | `zipp sandbox` | Runs the script with resource supervision. The executable still includes the native JIT code. |
+| Hardened native execution | [`zipp-sandbox`](../crates/zipp-sandbox/README.md) | Separately resolved, no-JIT, no-plugin, unsafe-forbidden engine with instruction, heap, output, import, and wall-time limits. |
 
 Build the hardened native runner separately so Cargo cannot unify its safety
 features with the ordinary JIT workspace:
@@ -21,7 +22,53 @@ runner is language/process/resource containment, not a kernel sandbox; use a
 restricted account, container, or OS sandbox when the threat model requires
 one. See [`SECURITY.md`](../SECURITY.md) for the full deployment checklist.
 
-### Semantics switches
+## Browser downloads
+
+Download the [v0.0.49 embed kit](https://github.com/f2i-com/zipp.org/releases/download/v0.0.49/zipp-0.0.49-wasm-embed-kit.zip)
+and one [engine from the same release](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49).
+The archive contains the loader, host SDK, examples and `modules.json`.
+That manifest lists the exact size and SHA-256 digest for each file.
+
+| Use case | File | Bytes | Brotli bytes |
+| --- | --- | ---: | ---: |
+| JavaScript without `Intl` or `Temporal` | `zipp-0.0.49-javascript-lite.wasm` | 2,582,607 | 786,666 |
+| JavaScript including `Intl` and `Temporal` | `zipp-0.0.49-javascript.wasm` | 4,301,317 | 1,242,528 |
+| JavaScript and TypeScript | `zipp-0.0.49-javascript-typescript.wasm` | 4,652,000 | 1,324,316 |
+| JavaScript and Python with torch | `zipp-0.0.49-javascript-python.wasm` | 8,995,928 | 2,198,615 |
+| JavaScript and Python with optional torch | `zipp-0.0.49-javascript-python-base.wasm` | 6,973,844 | 1,822,993 |
+| [Torch package](../crates/zipp-wasm/README.md#adding-torch-to-python) for the Python base engine | `zipp-0.0.49-torch-package.wasm` | 2,163,109 | 403,265 |
+| JavaScript and PHP | `zipp-0.0.49-javascript-php.wasm` | 5,784,600 | 1,559,774 |
+| JavaScript and Rust | `zipp-0.0.49-javascript-rust.wasm` | 5,279,560 | 1,442,167 |
+
+### Try Lite
+
+Place `zipp.mjs` from the kit and the Lite module beside your page. Run
+this code from a module script over HTTP. The guest encodes just the three
+bytes in the view, even though its backing buffer contains five bytes.
+
+```js
+import { loadZipp } from "./zipp.mjs";
+
+const zipp = await loadZipp("./zipp-0.0.49-javascript-lite.wasm");
+const sandbox = await zipp.createSandbox();
+try {
+  const result = await sandbox.run(`
+    const data = new Uint8Array([0, 65, 66, 67, 255]);
+    console.log(data.subarray(1, 4).toBase64());
+  `);
+  console.log(result.output[0]); // QUJD
+} finally {
+  await sandbox.close();
+}
+```
+
+For compressed delivery, serve the corresponding `.wasm.br` bytes at the
+Wasm URL with `Content-Type: application/wasm` and `Content-Encoding: br`.
+The browser decompresses the response. The
+[embed kit guide](../crates/zipp-wasm/embed-kit/README.md) covers hosting,
+permissions and sandbox lifetime.
+
+## Semantics switches
 
 <details>
 <summary><strong>Call evaluation order and diagnostic switches</strong></summary>

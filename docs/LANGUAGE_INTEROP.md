@@ -1,14 +1,18 @@
 # Opt-in Python / JavaScript interoperability
 
-Enable `python-js-interop` when building a trusted mixed-language program:
+The `python-js-interop` feature belongs to the VM. The v0.0.49 Python
+plugin and the public playground omit it. Trusted embedders can enable
+it on `zipp-vm` and run the [interop tests](../crates/zipp-vm/tests/python_javascript.rs)
+from the repository root.
 
 ```sh
-cargo run --locked -p zipp-cli --features python-js-interop -- py examples/python/interop
+cargo test --locked -p zipp-vm --features python-js-interop --test python_javascript
 ```
 
-Expected output is `[2, 4, 6]`, `42`, and `zipp-same-vm`.
-For a browser artifact, use `./build-variants.sh interop` in `crates/zipp-wasm`.
-The ordinary `all` artifact and published playground omit this feature.
+The [Python example](../examples/python/interop/main.py) prints
+`[2, 4, 6]`, `42` and `zipp-same-vm` with interop enabled.
+For a browser artifact, run `./build-variants.sh interop` from
+`crates/zipp-wasm`.
 
 `import javascript; javascript.eval(source)` and `from js import eval` invoke
 Zipp's captured JavaScript eval intrinsic. The evaluator executes in the same

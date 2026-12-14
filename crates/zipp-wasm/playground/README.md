@@ -61,7 +61,7 @@ step is required. The independently maintained native research lab is at
 
 **JavaScript GPU access:** ordinary browser JavaScript can call the shared
 `createRuntime` API directly or create its own WebGL canvas. The
-[JavaScript and Python GPU examples](../../../README.md#gpu-computing-from-javascript-and-python)
+[JavaScript and Python GPU examples](../../../docs/GPU.md#gpu-computing-from-javascript-and-python)
 show both paths. JavaScript in this playground's editor executes inside Zipp's
 VM, where browser DOM/WebGL objects are not automatically available. Only the
 Python guest GPU bridge is currently wired here; the separate JavaScript host

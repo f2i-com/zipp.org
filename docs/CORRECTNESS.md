@@ -1,11 +1,11 @@
 # Correctness and language coverage
 
-The unmodified pinned core Test262 corpus passes
-**99.999% of test262**: 96,563 / 96,564 executions, with one documented expected
-failure and zero skips. The original DateTimeFormat ECMA-402 shard also passes
-**492 / 492**, without changes or skips. The corpus is pinned to
-`2e58f87d8350ad51224617a041c6e041d52f8444` (11 November 2026), including staging
-and excluding the separate ECMA-402 suite; hosted CI runs it once, unmodified.
+The [v0.0.49 release checks](https://github.com/f2i-com/zipp.org/actions/runs/49224680726)
+ran the unmodified core Test262 corpus at revision
+`2e58f87d8350ad51224617a041c6e041d52f8444` (11 November 2026).
+The core run includes staging tests. It passed **96,563 of 96,564**
+executions (99.999%), with one expected failure and no skips.
+The separate DateTimeFormat run passed all 492 ECMA-402 tests in that group.
 
 | Validation profile | Passed | Failed | Skipped |
 | --- | ---: | ---: | ---: |
@@ -24,6 +24,53 @@ inconsistencies four of them addressed, so that profile is retired. The German
 formatting failures are fixed in the VM without test changes. Passing the
 DateTimeFormat shard does not establish complete ECMA-402 coverage or universal
 ICU parity.
+
+## JavaScript checks for v0.0.49
+
+Save these checks as `check.js` and run `zipp js check.js`. They also run
+inside the [Full and Lite modules](PROFILES.md#browser-downloads).
+
+### Retaining strings
+
+Repeated appends can keep intermediate strings alive. ZIPP now compacts
+small fragments during construction. This check keeps all 440 strings
+alive and reads their lengths after construction. It needs no extra
+`charCodeAt(0)` call to flatten them before storage.
+
+```js
+const saved = [];
+for (let i = 0; i < 440; i++) {
+  let text = "";
+  for (let j = 0; j < 5000; j++) {
+    text += "A".charAt(0) + "A".charAt(0);
+  }
+  saved.push(text);
+}
+console.log(saved.length, saved[439].length); // 440 10000
+```
+
+### Sorting a single value
+
+With only one value, the default sort never needs to compare it. Both
+methods now preserve the Symbol without trying to convert it to a string.
+
+```js
+const key = Symbol("key");
+console.log([key].sort()[0] === key, [key].toSorted()[0] === key); // true true
+```
+
+### Encoding a byte range
+
+For binary data, use the [built-in Base64 methods](../crates/zipp-wasm/README.md#encoding-binary-data-in-javascript).
+A subarray lets the encoder skip padding bytes in the backing buffer.
+
+```js
+const data = new Uint8Array([0, 65, 66, 67, 255]);
+const encoded = data.subarray(1, 4).toBase64();
+console.log(encoded, Uint8Array.fromBase64(encoded).length); // QUJD 3
+```
+
+## Conformance history
 
 Moving the pin found 236 executions the engine failed: the new stage 4
 `Iterator.prototype.chunks`, `windows` and `includes`, the `take`/`drop` limit
@@ -60,6 +107,8 @@ temporary GC roots, live collection iteration, weak references/finalization,
 compiler metadata boundaries and hostile browser-host exceptions. Its focused
 regressions run in both the ordinary and safe-sandbox profiles, and its weak
 reference/finalization Test262 shards pass 603 of 603 executions.
+
+## Test strategy and language coverage
 
 The standing correctness strategy compares default JIT, interpreter-only,
 forced-JIT, and majors-only-GC modes. A tier-differential fuzzer also generates

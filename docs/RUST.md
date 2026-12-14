@@ -1,32 +1,30 @@
 # Rust on ZIPP
 
-ZIPP compiles Rust scripts, libraries, and multi-file Cargo backend applications directly into its shared register bytecode and runs them on the same virtual machine and native x86-64/ARM64 JIT as JavaScript, TypeScript, Python, and PHP — with zero external `rustc`/`cargo` invocation and instant startup.
+The v0.0.49 Rust plugin compiles scripts and supported Cargo projects
+to ZIPP register bytecode. Install the [matching native plugins](LANGUAGES.md#try-the-native-plugins)
+before running these commands from the repository root.
 
 ## Running Rust
 
 ```sh
-# Run a Rust script directly (with CLI args passed to std::env::args())
-zipp rs examples/rust/hello.rs [args...]
-zipp examples/rust/hello.rs [args...]
+zipp rs examples/rust/hello.rs
 zipp run --lang=rust examples/rust/hello.rs
-
-# Run a Cargo project directory directly (auto-resolves Cargo.toml, src/lib.rs, src/main.rs)
-zipp rs examples/rust/issue_tracker
-zipp examples/rust/issue_tracker
-
-# Run #[test] (sync and async) functions on a file or Cargo project directory
 zipp rs --test examples/rust/hello.rs
 zipp rs --test examples/rust/issue_tracker
-
-# Inspect compiled ZIPP register bytecode
 zipp rs --bc examples/rust/hello.rs
+```
 
-# Run a multi-threaded HTTP/1.1 backend worker server (boots router() once per worker VM)
-zipp rs --serve 127.0.0.1:8080 examples/rust/issue_tracker
-zipp rs --serve 127.0.0.1:8080 examples/rust/backend_api/server.rs
+Use a file or project directory as the entry point. The first two commands
+run the same program. The `--test` commands run the project's tests,
+including async tests, and `--bc` prints register bytecode.
 
-# Pipe Rust source via stdin
-echo 'fn main() { println!("hi from stdin"); }' | zipp --lang=rs -
+For HTTP applications, let `main()` call `Router::serve`. The native Rust
+plugin in v0.0.49 accepts `--test` and `--bc` before the path. It interprets
+`--serve` and `-` as filenames. The [backend example](../examples/rust/backend_api/server.rs)
+accepts the address as an argument after its filename.
+
+```sh
+zipp rs examples/rust/backend_api/server.rs 127.0.0.1:8080
 ```
 
 ## Full-Stack Example Application
@@ -51,7 +49,7 @@ echo 'fn main() { println!("hi from stdin"); }' | zipp --lang=rs -
 | [`crates/zipp-vm/src/lang/rust/frontend`](../crates/zipp-vm/src/lang/rust/frontend) | `Cargo.toml` + `src/lib.rs` discovery, multi-file `mod foo;` / `#[path = "..."]` loader, `use` & cross-module `pub use` (named & glob) resolver, `#[cfg(test)]` filtering, `macro_rules!` & built-in macro expander, static numeric & target-type hint inference, direct ZIPP register bytecode emitter, and persistent disk runtime cache. |
 | [`crates/zipp-vm/src/lang/rust/runtime`](../crates/zipp-vm/src/lang/rust/runtime) | Rust runtime (`__zipp_rs`), compiled once into a memoized & disk-cached `RuntimeSeed`: structs, enums, tuples, `String`/`&str` (UTF-8 byte lengths), `char`, `&mut` ref cells (`*self = ...`), boxed closures (`Box<dyn Fn>`), `From`/`TryFrom`/`Into`/`TryInto`, `Vec`/slices, lazy `Iterator` adapters/consumers (including custom `impl Iterator`), `HashMap`/`BTreeMap` (with `Entry` API), `HashSet`/`BTreeSet`, `VecDeque`, `BinaryHeap`, `Option`, `Result`, `Arc`/`Mutex`/`RwLock`/`RefCell`/`Cell`/`OnceLock`/`Atomic*`, `BufReader`/`Cursor`, `Utc::now()`, `html::escape`, `serde_json` (with `#[serde(...)]` attributes & nested generics), `regex`, `crypto`, `zipp::kv`, and `http::Router`/`Request`/`Response`/`StatusCode`/`Client`. |
 | [`crates/zipp-vm/src/lang/rust/vm`](../crates/zipp-vm/src/lang/rust/vm) | Private VM natives (`__zipp_rs_io`, `__zipp_rs_fs`, `__zipp_rs_env`, `__zipp_rs_time`, `__zipp_rs_net`, `__zipp_rs_crypto`, `__zipp_rs_proc`) bound by slot only in Rust programs and strictly gated under `safe-sandbox` / `wasm32`. |
-| [`crates/zipp-cli/src/rust_server.rs`](../crates/zipp-cli/src/rust_server.rs) | Multi-threaded native HTTP/1.1 worker pool for `zipp rs --serve`. |
+| [Rust plugin](../plugins/zipp-lang-rust/src/lib.rs) | Native command parsing, compilation and bytecode handoff to the VM. |
 
 ## What Runs
 
@@ -62,12 +60,12 @@ echo 'fn main() { println!("hi from stdin"); }' | zipp --lang=rs -
 
 ## Feature Flag & Sandbox Isolation
 
-Rust support is behind the optional `rust` Cargo feature on `zipp-vm`, `zipp-cli`, and `zipp-wasm` (excluded from `wasm-lite`). Under `safe-sandbox` and `wasm32`, native host filesystem, process execution, and TCP networking are compiled out; callers can supply an in-memory binary-safe VFS via `RustProgramConfig::vfs` and host SQL bridges via `addAppBridge("sql", ...)`. Try live single- and multi-file Rust examples directly in the [browser playground](https://www.zipp.org/playground/).
+The CLI loads `zipp-lang-rust` dynamically. Embedders select the `rust` feature on `zipp-vm` or `zipp-wasm`. Under `safe-sandbox` and `wasm32`, native host filesystem, process execution, and TCP networking are compiled out; callers can supply an in-memory binary-safe VFS via `RustProgramConfig::vfs` and host SQL bridges via `addAppBridge("sql", ...)`. Try live single- and multi-file Rust examples directly in the [browser playground](https://www.zipp.org/playground/).
 
 ## Validation
 
 ```sh
 cargo test -p zipp-rsparse
 cargo test -p zipp-vm --features rust --test rust_language --test rust_backend
-cargo test -p zipp-cli --test rust_cli_and_server
+cargo check --locked -p zipp-lang-rust
 ```

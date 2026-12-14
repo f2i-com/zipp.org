@@ -5,7 +5,7 @@
 
 This file is the current performance board. The append-only B001–B252 ledger,
 including the negative results and original line-level evidence, is archived at
-[`docs/archive/PERF_LEDGER-B001-B252.md`](docs/archive/PERF_LEDGER-B001-B252.md).
+[`docs/archive/PERF_LEDGER-B001-B252.md`](archive/PERF_LEDGER-B001-B252.md).
 Search that file before reopening an older idea.
 
 ## Evidence legend
@@ -23,7 +23,27 @@ Cold wall time is the headline. Startup-adjusted time is diagnostic, especially
 on short cases. Ratios are new/old for binary A/Bs and Zipp/competitor for engine
 tables; below `1.0×` is faster.
 
-## Current status — 2026-11-24
+## Current status · v0.0.49
+
+The [published CLI comparison](../bench/comparison/0.0.49.md) measured
+lower first-call, warm and whole-process medians than v0.0.48 on all three
+apps. An [earlier local review](../bench/comparison/0.0.49-local.csv)
+recorded 534 lower and 24 higher median execution times across 558 cases.
+The [performance guide](PERFORMANCE.md) explains the different protocols.
+
+### Active targets
+
+1. Profile warm WebforAI and Defuddle using 100 calls per process.
+   The v0.0.49 release medians were 61.11% and 27.15% above Node,
+   respectively. Separate parsing, property access and regular expression
+   costs before changing JIT decisions.
+2. Track LinkeDOM startup and steady-state time independently. The full
+   run took 17.12% less time than Node while the median warm call took
+   13.34% more. Keep output verification enabled.
+3. Track both raw and Brotli byte counts for Full and Lite. Check retained
+   strings and the host boundary after any change to string storage.
+
+## Prior measurements · 24 November 2026
 
 ### Public canonical capture (v0.0.40, `0cd3eab8`)
 
@@ -87,7 +107,7 @@ v0.0.5 WASM artifact is 5,595,833 bytes raw / 1,254,075 Brotli-11, versus
 1,528,293 / 417,087 for the QuickJS-NG reactor and 21,296,176 / 5,484,164 for
 Boa. The WASM interfaces and feature sets differ, so this is diagnostic
 attribution rather than a universal engine ranking. Exact commands and hashes
-are in [`bench/comparison/README.md`](bench/comparison/README.md).
+are in [`bench/comparison/README.md`](../bench/comparison/README.md).
 
 ### Current v0.0.6 native QuickJS-NG confirmation
 
@@ -805,9 +825,9 @@ retained-ten result to 0.918× Node, all-13 to 0.635×, and hostile ordinary to
 0.866×. It was the public baseline before B255's `21288c1` capture.
 
 Earlier entries, designs, hazards, and refutations remain searchable in the
-[historical ledger](docs/archive/PERF_LEDGER-B001-B252.md).
+[historical ledger](archive/PERF_LEDGER-B001-B252.md).
 
-## Active targets
+## Earlier targets and their original baselines
 
 Priorities are ordered by current measured gap and by whether the next question
 can be answered with a bounded experiment.
@@ -902,7 +922,7 @@ register-planning, deopt, or heap-layout changes.
 6. Freeze and hash the final clean binary; do not benchmark a moving target.
 
 Routine artifacts go under ignored `target/bench-results/`. See
-[`bench/README.md`](bench/README.md) for commands and publication policy.
+[`bench/README.md`](../bench/README.md) for commands and publication policy.
 
 ### Public capture
 
@@ -932,7 +952,7 @@ and no drift.
 The archived ledger retains B001–B252, old section numbers, detailed hazard
 proofs, and refuted experiments. Source comments that cite “`docs/PERF_ROADMAP.md`
 B59”, B9, B29, or another historical ID refer to that archive. The durable
-nursery design remains at [`docs/archive/NURSERY_DESIGN.md`](docs/archive/NURSERY_DESIGN.md) because code
+nursery design remains at [`docs/archive/NURSERY_DESIGN.md`](archive/NURSERY_DESIGN.md) because code
 comments cite its numbered sections directly.
 
 ## 2026-11-26/27 Real-App Parity & WASM Footprint Log (`perf/audit-1126`)

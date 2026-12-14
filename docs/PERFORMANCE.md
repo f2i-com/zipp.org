@@ -1,5 +1,52 @@
 # Performance
 
+## ZIPP v0.0.49 · 14 December 2026
+
+The [v0.0.49 benchmark report](../bench/comparison/0.0.49.md) compares
+the published Windows x64 CLIs with their matching plugin archives and
+Node.js v24.19.0. Each app produced identical output across all engines.
+The [raw observations](../bench/comparison/0.0.49-apps.json) record
+executable hashes, first calls, individual warm calls and total process time.
+
+### Applications
+
+For each app and engine, six fresh processes each ran one first call after
+imports followed by 100 warm calls. The warm result is the median of the six per-process
+medians. Wall time includes startup, imports, all 101 calls and exit.
+Percentage changes compare medians. Negative values mean less time.
+
+| Application | v0.0.48 warm | v0.0.49 warm | Node warm | Warm vs v0.0.48 | Warm vs Node | Wall vs v0.0.48 | Wall vs Node |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| LinkeDOM | 1.023 ms | 0.926 ms | 0.817 ms | −9.41% | +13.34% | −7.10% | −17.12% |
+| Defuddle | 31.389 ms | 26.753 ms | 21.041 ms | −14.77% | +27.15% | −14.18% | +21.65% |
+| WebforAI | 37.685 ms | 34.370 ms | 21.333 ms | −8.80% | +61.11% | −4.32% | +51.34% |
+
+All three apps took less time than v0.0.48 for first calls, warm calls
+and total process time. LinkeDOM finished the entire run in 394 ms
+against 475 ms for Node. Node had the lower first-call and warm medians
+for all three apps, and the lower wall time for Defuddle and WebforAI.
+
+The [earlier local review](../bench/comparison/0.0.49-local.csv) used
+development builds and paired samples. Its fresh-launch and 100-call batch
+timings answer different questions from the per-call medians above.
+
+### Published Wasm sizes
+
+These counts include the bindings packaged into each release engine.
+Brotli sizes reflect the `.wasm.br` downloads. They measure transfer size
+and do not estimate the memory a running module needs.
+
+| JavaScript download | [v0.0.48](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.48) bytes | [v0.0.49](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) bytes | Change |
+| --- | ---: | ---: | ---: |
+| Full | 4,912,566 | 4,301,317 | −12.44% |
+| Full, Brotli | 1,276,285 | 1,242,528 | −2.64% |
+| Lite | 2,875,012 | 2,582,607 | −10.17% |
+| Lite, Brotli | 800,443 | 786,666 | −1.72% |
+
+See [browser downloads](PROFILES.md#browser-downloads) for every engine.
+The historical captures below retain their original toolchains, workloads
+and iteration counts. Compare results within each capture.
+
 ## Release 0.0.44, as measured (30 November 2026)
 
 Release **0.0.44** ships the modular C-ABI v2 plugin VM alongside Waves 1–14 of interpreter and JIT work. All measurements below were captured on Windows x86-64 (AMD Ryzen 9 9950X3D, `rustc 1.92.0`) with **byte-identical output** against **Node.js v24.19.0** (raw machine-readable report: [`bench/results/latest.json`](../bench/results/latest.json); release notes: [`docs/releases/0.0.44.md`](releases/0.0.44.md)).
