@@ -65,7 +65,7 @@ if (require.main === module) {
     consider(17, c.BROTLI_MODE_GENERIC, 22, 13);
     if (adjacent === 23) {
       consider(17, c.BROTLI_MODE_GENERIC, adjacent, 8);
-      consider(17, c.BROTLI_MODE_GENERIC, adjacent, 15);
+      consider(17, c.BROTLI_MODE_GENERIC, adjacent, 10);
       consider(17, c.BROTLI_MODE_GENERIC, adjacent, 22, 1);
     } else {
       consider(16, c.BROTLI_MODE_GENERIC, adjacent, 12);
