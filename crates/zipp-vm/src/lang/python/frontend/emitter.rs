@@ -1724,7 +1724,10 @@ impl<'a> Emitter<'a> {
     /// `except spec:` test: an exception whose class is exactly `spec`
     /// matches inline; anything else asks `excmatch`.
     pub fn exc_match(&mut self, exc: Reg, spec: Reg) -> R<Reg> {
-        if !self.fast {
+        // `caught` has already normalized the exception. The identity check
+        // uses standard bytecode, so the plugin can use it too. Keep the
+        // embedded frontend's helper-only path for differential testing.
+        if !self.fast && cfg!(feature = "python") {
             return self.helper("excmatch", &[exc, spec]);
         }
         let dst = self.alloc()?;

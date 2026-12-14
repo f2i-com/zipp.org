@@ -433,6 +433,40 @@ print(loops(40))
     );
 }
 
+#[test]
+fn exception_handler_class_identity_and_fallbacks() {
+    let fixture = Fixture::new(r#"
+class Missing(KeyError):
+    pass
+
+def handle(error, spec):
+    try:
+        raise error
+    except spec as caught:
+        assert caught is error
+        raise
+    except LookupError:
+        return "miss"
+
+for spec in (Missing, KeyError, (ValueError, LookupError), IndexError, int):
+    for i in range(80):
+        error = Missing(i)
+        try:
+            result = handle(error, spec)
+        except Missing as e:
+            assert e is error
+            result = "hit"
+        except TypeError:
+            result = "invalid"
+    print(result)
+"#);
+    for env in [&[("ZIPP_NOJIT", "1")][..], &[], &[("ZIPP_JIT_THRESHOLD", "1")]] {
+        let (ok, stdout, stderr) = fixture.run(env);
+        assert!(ok, "{env:?}: {stderr}");
+        assert_eq!(stdout.replace('\r', ""), "hit\nhit\nhit\nmiss\ninvalid\n", "{env:?}");
+    }
+}
+
 /// `finally` and `with` left abruptly from hot loops: `continue`, `break`
 /// and `return` through a `finally`, a context manager swallowing an
 /// exception, and raises from inside a `finally`. Compiled code leaves every
