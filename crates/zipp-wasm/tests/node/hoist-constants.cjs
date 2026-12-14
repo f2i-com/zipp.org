@@ -165,10 +165,11 @@ function narrowComparison(body, at, end) {
   if (ops.length < rhs.at - at) return { bytes: body.subarray(at, rhs.at), get: Buffer.from(ops) }
 }
 
+// Record parameter counts by body so local slots can be renumbered.
 // Only functions with a last i32 parameter and no external entry points can
 // take a relative argument. The packager accepts only function imports.
 // Keep unusual table, global and element initializers entirely unchanged.
-function privateCalls(sections) {
+function privateCalls(sections, arities) {
   const read = id => new Reader(sections.get(id) || Buffer.from([0]))
   const types = read(1), params = []
   for (let n = types.u32(); n; --n) {
@@ -178,13 +179,15 @@ function privateCalls(sections) {
     for (let k = 0; k < arity; k++) types.valueType()
     const results = types.u32()
     for (let k = 0; k < results; k++) types.valueType()
-    params.push(!results && arity && types.bytes[at + arity - 1] === 0x7f ? arity - 1 : -1)
+    params.push({ arity, trap: !results && arity > 0 && types.bytes[at + arity - 1] === 0x7f })
   }
   const funcs = read(3), imported = read(2).u32()
   const candidates = new Map()
   for (let i = 0, count = funcs.u32(); i < count; ++i) {
-    const last = params[funcs.u32()]
-    if (last >= 0 && last < 128) candidates.set(imported + i, { i, last, calls: [], traps: 0 })
+    const { arity, trap } = params[funcs.u32()]
+    arities.push(arity)
+    const last = arity - 1
+    if (trap && last < 128) candidates.set(imported + i, { i, last, calls: [], traps: 0 })
   }
   const exports = read(7)
   for (let n = exports.u32(); n; --n) {
@@ -311,17 +314,43 @@ function condition(op) {
   return op === 0x04 || op === 0x0d || op === 0x1b || op === 0x1c
 }
 
+// Stack optimization can leave gaps in a function's locals. Drop a slot
+// only when no local.get, local.set or local.tee refers to it, even in
+// unreachable code. Preserve parameter indices and the remaining order.
+function compactLocals(body, arity, ids, refs, sites) {
+  const r = new Reader(body), groups = []
+  let old = arity, next = arity
+  for (let n = r.u32(); n; --n) {
+    const end = old + r.u32(), type = r.byte()
+    const first = next
+    for (; old < end; ++old) {
+      if (ids.has(old)) ids.set(old, next++)
+    }
+    if (next > first) groups.push(Buffer.from([...leb(next - first), type]))
+  }
+  for (const { index, at, end } of refs) {
+    const id = ids.get(index)
+    if (id !== index) sites.push({ at, entry: { bytes: body.subarray(at, end), get: leb(id) } })
+  }
+  sites.sort((a, b) => a.at - b.at)
+  return Buffer.concat([leb(groups.length), ...groups])
+}
+
 // Decode the instruction boundaries for the features in optimize-wasm.sh.
 // Never search for opcode bytes inside the immediates of other instructions.
-function scan(body, pool, lite, candidates) {
+function scan(body, pool, lite, candidates, arity) {
   // Keep masked comparisons available for folding in small Lite bodies.
   const narrowMasks = !lite || body.length >= 128
   const r = new Reader(body)
-  for (let n = r.u32(); n; --n) {
-    r.u32()
+  const groups = r.u32()
+  let count = 0
+  for (let n = groups; n; --n) {
+    count += r.u32()
     r.valueType()
   }
-  const sites = [], start = r.at
+  // Target removable type groups or local indices with multi-byte LEBs.
+  const ids = arity !== undefined && (groups > 1 || arity + count > 128) ? new Map() : null
+  const refs = [], sites = [], start = r.at
   while (r.at < body.length) {
     const at = r.at
     const op = r.byte()
@@ -472,7 +501,13 @@ function scan(body, pool, lite, candidates) {
         sites.push(site)
         callee.calls.push({ site })
       }
-    } else if (op === 12 || op === 13 || (op >= 0x20 && op <= 0x26) ||
+    } else if (op >= 0x20 && op <= 0x22) {
+      const index = r.u32()
+      if (ids && index >= arity) {
+        ids.set(index, 0)
+        refs.push({ index, at: at + 1, end: r.at })
+      }
+    } else if (op === 12 || op === 13 || (op >= 0x23 && op <= 0x26) ||
                op === 0x3f || op === 0x40 || op === 0xd0) {
       r.skipLeb()
     } else if (op === 14) {
@@ -494,12 +529,13 @@ function scan(body, pool, lite, candidates) {
       throw new Error('unsupported WebAssembly opcode 0x' + op.toString(16))
     }
   }
-  return { body, sites, start }
+  const header = ids && ids.size < count && compactLocals(body, arity, ids, refs, sites)
+  return { body, sites, start, header }
 }
 
-function rewrite({ body, sites }) {
-  const chunks = []
-  let start = 0
+function rewrite({ body, sites, start: code, header }) {
+  const chunks = header ? [header] : []
+  let start = header ? code : 0
   for (const { at, entry, canCompact } of sites) {
     const get = entry.base?.get || entry.offset?.get || entry.get || (canCompact && entry.compact)
     if (!get) continue
@@ -546,8 +582,9 @@ function hoistConstants(input, lite = false) {
   const count = globals.u32()
   if (count >= 128) return input
   const code = new Reader(sections.get(10))
-  const pool = new Map(), candidates = privateCalls(sections)
-  const bodies = Array.from({ length: code.u32() }, () => scan(code.take(code.u32()), pool, lite, candidates))
+  const arities = [], pool = new Map(), candidates = privateCalls(sections, arities)
+  const bodies = Array.from({ length: code.u32() }, (_, i) =>
+    scan(code.take(code.u32()), pool, lite, candidates, arities[i]))
   if (code.at !== code.bytes.length) throw new Error('unexpected code section length')
   const offsets = new Map()
   compactTrapCalls(candidates, bodies, offsets, lite)
@@ -599,7 +636,8 @@ function hoistConstants(input, lite = false) {
     // i32/i64/f32/f64.const (41..44) correspond to value types 7f..7c.
     defs.push(Buffer.from([0x7f - (entry.bytes[0] - 0x41), 0]), entry.bytes, Buffer.from([11]))
   })
-  if (!chosen.length && !bodies.some(b => b.sites.some(s => s.entry.get || (s.canCompact && s.entry.compact)))) return input
+  if (!chosen.length && !bodies.some(b =>
+    b.header || b.sites.some(s => s.entry.get || (s.canCompact && s.entry.compact)))) return input
   sections.set(6, Buffer.concat(defs))
   sections.set(10, Buffer.concat([leb(bodies.length), ...bodies.map(rewrite)]))
   const chunks = [input.subarray(0, 8)]

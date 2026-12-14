@@ -708,4 +708,35 @@ for (const lite of [false, true]) {
   const full = trapFixture('constant', true, 128).bytes
   assert.deepEqual(hoistConstants(full, lite), full)
 }
+// A parameter, gaps across type groups, a padded local index and a
+// reference after return. Even unreachable code must still type-check.
+function localFixture(body) {
+  return Buffer.from([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [1, 96, 1, 127, 1, 127]),
+    ...section(3, [1, 0]),
+    ...section(6, [0]),
+    ...section(7, [1, 1, 102, 0, 0]),
+    ...section(10, [1, ...leb(body.length), ...body]),
+  ])
+}
+const sparseLocals = localFixture([
+  3, ...leb(128), 0x7f, 1, 0x7c, 2, 0x7e,
+  0x20, 0, 0x21, 0x80, 0x81, 0, 0x20, ...leb(128), 0xac,
+  0x22, ...leb(130), 0x20, ...leb(130), 0x7c, 0xa7, 15,
+  0x20, ...leb(131), 26, 11,
+])
+const denseLocals = localFixture([
+  2, 1, 0x7f, 2, 0x7e,
+  0x20, 0, 0x21, 1, 0x20, 1, 0xac,
+  0x22, 2, 0x20, 2, 0x7c, 0xa7, 15,
+  0x20, 3, 26, 11,
+])
+for (const lite of [false, true]) {
+  const compact = hoistConstants(sparseLocals, lite)
+  assert.deepEqual(compact, denseLocals)
+  const instantiate = bytes => new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f
+  const before = instantiate(sparseLocals), after = instantiate(compact)
+  for (const x of [0, 1, -1, 0x7fffffff]) assert.equal(after(x), before(x))
+}
 console.log('constant optimization tests passed')

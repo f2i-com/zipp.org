@@ -102,7 +102,7 @@ async function main() {
     const [section, end, bodies] = codeSection(selected);
     // For large modules also try keeping the section header with the
     // metadata, so the next block starts directly at the first body.
-    const splits = adjacent === 23 ? [[section, 12], [bodies, 11]] : [[section, 13], [section, 14]];
+    const splits = adjacent === 23 ? [[section, 12], [bodies, 11]] : [[section, 12], [section, 13], [section, 14]];
     for (const [start, direct] of splits) {
       if (end === undefined || end === selected.length || start === end) continue;
       const encoder = zlib.createBrotliCompress(options(
@@ -133,7 +133,7 @@ async function main() {
     ', followed by block and local cleanup, folding, ' + (preferRawSize ? 'branch cleanup, ' : '') +
     'local merging and reordering and stack IR optimization at shrink level 2' +
     (preferRawSize ? '' : ', with a final branch, block and local cleanup on the emitted module') +
-    ', then shortening masked comparisons and unsigned power-of-two bounds, pooling numeric constants in private immutable globals' +
+    ', then pruning unreferenced locals, shortening masked comparisons and unsigned power-of-two bounds, pooling numeric constants in private immutable globals' +
     ' and compacting unpooled i64 literals with shifts or rotations and f64 literals with exact conversions' +
     ', including i32.ctz for sign-bit equality tests' +
     ', and encoding repeated arguments to private trap helpers as relative offsets';
