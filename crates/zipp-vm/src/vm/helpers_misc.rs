@@ -9861,6 +9861,34 @@ pub(crate) extern "win64" fn jit_materialize_regexp_lit(
     })
 }
 
+/// `Some((literal, span))` for a decisive scan, including a proven miss.
+/// A positive prefilter is inconclusive and must go through the matcher.
+#[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+#[inline(always)]
+fn replace_ascii_first(
+    dispatch: &crate::heap::RegExpAsciiDispatch,
+    subject: &[u8],
+) -> Option<(bool, Option<(usize, usize)>)> {
+    use crate::heap::{AsciiPlanMatch, RegExpAsciiDispatch};
+    match dispatch {
+        RegExpAsciiDispatch::PureLiteral(lit) => Some((
+            true,
+            lit.finder
+                .find(subject)
+                .map(|st| (st, st + lit.finder.needle().len())),
+        )),
+        RegExpAsciiDispatch::AsciiPlan(plan) => match plan.find_next_checked(subject, 0, false) {
+            AsciiPlanMatch::Found(st, en) => Some((false, Some((st, en)))),
+            AsciiPlanMatch::Miss => Some((false, None)),
+            AsciiPlanMatch::Fallback => None,
+        },
+        RegExpAsciiDispatch::Prefilter(pf) if !pf.may_match(subject, 0, false) => {
+            Some((false, None))
+        }
+        _ => None,
+    }
+}
+
 /// Shared body for `jit_str_replace_direct_reg` and `jit_str_replace_lit_reg`.
 /// When `is_vehicle` is true, `re` is a hidden main-realm `HeapObj::RegExp`
 /// with no own properties, default prototype, and `last_index == 0`.
@@ -9899,33 +9927,7 @@ fn str_replace_direct_reg_inner(
             let single_scan = crate::vm::replace_double_scan_enabled();
             let pre = match (vm.heap.get(s_idx), vm.heap.get(re)) {
                 (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
-                    let subj_b = sj.as_bytes();
-                    let first: Option<(bool, Option<(usize, usize)>)> =
-                        match r.core.ascii_dispatch_cached() {
-                            crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => Some((
-                                true,
-                                lit.finder
-                                    .find(subj_b)
-                                    .map(|st| (st, st + lit.finder.needle().len())),
-                            )),
-                            crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => {
-                                match plan.find_next_checked(subj_b, 0, false) {
-                                    crate::heap::AsciiPlanMatch::Found(st, en) => {
-                                        Some((false, Some((st, en))))
-                                    }
-                                    crate::heap::AsciiPlanMatch::Miss => Some((false, None)),
-                                    crate::heap::AsciiPlanMatch::Fallback => None,
-                                }
-                            }
-                            crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
-                                if !pf.may_match(subj_b, 0, false) {
-                                    Some((false, None))
-                                } else {
-                                    None
-                                }
-                            }
-                            crate::heap::RegExpAsciiDispatch::None => None,
-                        };
+                    let first = replace_ascii_first(r.core.ascii_dispatch_cached(), sj.as_bytes());
                     Some((first, !is_vehicle && global && r.last_index != Value::int(0)))
                 }
                 _ => None,
@@ -9961,28 +9963,15 @@ fn str_replace_direct_reg_inner(
         if matches!(vm.heap.get(s_idx), HeapObj::Cons { .. }) {
             vm.heap.flatten(s_idx);
         }
-        let (no_match, global, need_reset_li) = match (vm.heap.get(s_idx), vm.heap.get(re)) {
+        let (first, global, need_reset_li) = match (vm.heap.get(s_idx), vm.heap.get(re)) {
             (HeapObj::Str(sj), HeapObj::RegExp(r)) if sj.is_ascii() => {
                 let g = (r.core.flag_bits & super::proxy_regexp::ITFB_GLOBAL) != 0;
-                let subj_b = sj.as_bytes();
-                let miss = match r.core.ascii_dispatch_cached() {
-                    crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
-                        lit.finder.find(subj_b).is_none()
-                    }
-                    crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
-                        plan.find_next_checked(subj_b, 0, false),
-                        crate::heap::AsciiPlanMatch::Miss
-                    ),
-                    crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
-                        !pf.may_match(subj_b, 0, false)
-                    }
-                    crate::heap::RegExpAsciiDispatch::None => false,
-                };
-                (miss, g, !is_vehicle && g && r.last_index != Value::int(0))
+                let first = replace_ascii_first(r.core.ascii_dispatch_cached(), sj.as_bytes());
+                (first, g, !is_vehicle && g && r.last_index != Value::int(0))
             }
-            _ => (false, false, false),
+            _ => return SELF_CALL_DEOPT,
         };
-        if no_match {
+        if matches!(first, Some((_, None))) {
             if need_reset_li {
                 vm.heap.set_regexp_last_index(re, Value::int(0));
             }
@@ -9991,7 +9980,8 @@ fn str_replace_direct_reg_inner(
             return Value::heap(s_idx).bits();
         }
         if crate::vm::regex_replace_fast_enabled() {
-            if let Some(v) = vm.try_regex_replace_ascii_d3_pure(s_idx, re, repl, global) {
+            let span = first.and_then(|(_, span)| span);
+            if let Some(v) = vm.try_regex_replace_ascii_d3_pure(s_idx, re, repl, global, span) {
                 super::builtins::builtin_stats_count(vm, recv, "replace");
                 super::proxy_regexp::rxstats::count_string_call_direct_hit(true, true);
                 return v.bits();
@@ -10061,20 +10051,10 @@ pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
     let no_match = match (vm.heap.get(s_idx), vm.heap.get(re_idx)) {
         (HeapObj::Str(sj), HeapObj::RegExp(r)) => {
             // The replace guard has checked stickiness and lastIndex.
-            let subj_b = sj.as_bytes();
-            match r.core.ascii_dispatch_cached() {
-                crate::heap::RegExpAsciiDispatch::PureLiteral(lit) => {
-                    lit.finder.find(subj_b).is_none()
-                }
-                crate::heap::RegExpAsciiDispatch::AsciiPlan(plan) => matches!(
-                    plan.find_next_checked(subj_b, 0, false),
-                    crate::heap::AsciiPlanMatch::Miss
-                ),
-                crate::heap::RegExpAsciiDispatch::Prefilter(pf) => {
-                    !pf.may_match(subj_b, 0, false)
-                }
-                crate::heap::RegExpAsciiDispatch::None => false,
-            }
+            matches!(
+                replace_ascii_first(r.core.ascii_dispatch_cached(), sj.as_bytes()),
+                Some((_, None))
+            )
         }
         _ => false,
     };
@@ -10088,9 +10068,8 @@ pub(crate) extern "win64" fn jit_d3_str_replace_nomatch(
 }
 
 /// Register-arg zero-`write_state` fast path for `str.replace(re, repl)` (`argc == 2`):
-/// handles primitive string replacements (never runs JS, never polls GC) and
-/// callable replacers with proven 0-match on ASCII subjects; declines matching
-/// callable replacers or non-pristine objects to `SELF_CALL_DEOPT`.
+/// Handles primitive string replacements and ASCII subjects with a proven
+/// miss or a pure D3 callback. Other callables fall back to `SELF_CALL_DEOPT`.
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) extern "win64" fn jit_str_replace_direct_reg(
     vm: *mut core::ffi::c_void,

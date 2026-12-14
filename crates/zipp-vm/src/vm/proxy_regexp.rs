@@ -10119,6 +10119,7 @@ impl<'p> Vm<'p> {
         re: u32,
         repl: Value,
         global: bool,
+        first: Option<(usize, usize)>,
     ) -> Option<Value> {
         let (bridge, d3_entry, cb_idx) = self.d3_cb_target_pure(repl)?;
         let (subj_len, ngroups) = match (self.heap.get(s_idx), self.heap.get(re)) {
@@ -10143,12 +10144,23 @@ impl<'p> Vm<'p> {
                 (self.heap.get(s_idx), self.heap.get(re))
             {
                 let subj_b = js.as_bytes();
+                // The caller already scanned this immutable subject to reject misses.
+                // Seed only capture-free scans. A later plan fallback clears all spans.
+                let seed = |flat: &mut Vec<u32>| {
+                    if let Some((st, en)) = first {
+                        if st < en && crate::vm::replace_double_scan_enabled() {
+                            flat.extend_from_slice(&[st as u32, en as u32]);
+                            return if global { en } else { subj_b.len() };
+                        }
+                    }
+                    0
+                };
                 match r.core.ascii_dispatch_cached() {
                     RegExpAsciiDispatch::PureLiteral(lit) if ngroups == 0 => {
                         let nlen = lit.finder.needle().len();
                         if nlen > 0 {
                             collected_fast = true;
-                            let mut base = 0usize;
+                            let mut base = seed(&mut flat);
                             while base < subj_b.len() {
                                 let Some(rel) = lit.finder.find(&subj_b[base..]) else {
                                     break;
@@ -10166,7 +10178,7 @@ impl<'p> Vm<'p> {
                     }
                     RegExpAsciiDispatch::AsciiPlan(plan) if ngroups == 0 => {
                         collected_fast = true;
-                        let mut base = 0usize;
+                        let mut base = seed(&mut flat);
                         while base < subj_b.len() {
                             match plan.find_next_checked(subj_b, base, false) {
                                 crate::heap::AsciiPlanMatch::Found(st, en) => {

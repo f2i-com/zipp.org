@@ -267,6 +267,8 @@ const log = (...a) => console.log(a.map(String).join(" "));
     if (c === "z") return coldWhole(m);
     return c.toUpperCase();
   }
+  rPlanNg.lastIndex = 0;
+  let litResult, planResult, onceResult;
   for (let i = 0; i < 500; i++) {
     "a-b-c".replace(rCamel, cbNone);
     "a-b-c".replace(rCamel, cbM);
@@ -274,7 +276,11 @@ const log = (...a) => console.log(a.map(String).join(" "));
     "a-b-c".replace(rCamel, cbOff);
     "xabyab".replace(rWholeCap, cbSameCap);
     "a-b-c".replace(rCamel, cbPartial);
+    litResult = "abcfoofoo".replace(rLit, cbM);
+    planResult = "abc  d   e".replace(rPlan, cbNone);
+    onceResult = "12abc34def".replace(rPlanNg, cbM);
   }
+  log("20C.cb.first", litResult, planResult, onceResult, RegExp.lastMatch, rLit.lastIndex);
   log("20C.cb.none", "a-b-c".replace(rCamel, cbNone));
   log("20C.cb.m", "a-b-c".replace(rCamel, cbM));
   log("20C.cb.cap", "data-foo-bar-baz".replace(rCamel, cbCap), RegExp.lastMatch, RegExp.$1);
@@ -387,6 +393,7 @@ fn step20_answers_as_node() {
         "20C.str.named <hi> <yo> 12 34",
         "20C.str.dollar a (a |foo| b|$) b",
         "20C.str.uni a é b",
+        "20C.cb.first abc[foo][foo] abcXdXe 12[abc]34def abc 0",
         "20C.cb.none aXX",
         "20C.cb.m a[-b][-c]",
         "20C.cb.cap dataFooBarBaz -b b",
