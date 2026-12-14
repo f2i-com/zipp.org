@@ -329,6 +329,16 @@ function scan(body, pool, lite, candidates) {
       if (op <= 0x42) r.skipLeb()
       else if (!Number.isFinite(op === 0x43 ? r.take(4).readFloatLE() : r.take(8).readDoubleLE())) continue
       const next = body[r.at]
+      // Signed x >= 0 iff i32.clz(x) is nonzero, including clz(0) = 32.
+      // Only replace direct conditions. Lite also saves space compressing
+      // the inverse test (x < 0) as i32.clz followed by i32.eqz.
+      if (op === 0x41 && body[at + 1] === 0 &&
+          (next === 0x4e || (lite && next === 0x48)) && condition(body[r.at + 1])) {
+        const get = Buffer.from(next === 0x4e ? [0x67] : [0x67, 0x45])
+        r.at++
+        sites.push({ at, entry: { bytes: body.subarray(at, r.at), get } })
+        continue
+      }
       // ctz(x) is zero for odd x and ctz(0) is 32. An eqz after
       // ctz gives the exact low bit. Only use ctz alone when an
       // evenness test feeds a condition that just needs zero/nonzero.

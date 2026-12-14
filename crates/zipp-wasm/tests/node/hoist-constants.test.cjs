@@ -422,9 +422,25 @@ const evaluateI32 = bytes => new WebAssembly.Instance(new WebAssembly.Module(byt
 // The condition is the top operand for branches and both forms of select.
 // br_if also carries the original input to the function result.
 {
+  const nonnegative = [0x41, 0, 0x4e]
   const even = [0x41, 1, 0x71, 0x45]
   const choose = [0x04, 0x7f, 0x41, 11, 0x05, 0x41, 17, 0x0b]
   for (const [ops, saving, liteSaving = saving] of [
+    [[...nonnegative, ...choose], 2],
+    [[0x20, 0, ...nonnegative, 0x0d, 0, 0x1a, 0x41, 17], 2],
+    [[0x41, 17, 0x20, 0, ...nonnegative, 0x1b], 2],
+    [[0x41, 17, 0x20, 0, ...nonnegative, 0x1c, 1, 0x7f], 2],
+    [nonnegative, 0], // exact boolean value
+    [[0x41, 0, 0x48, ...choose], 0, 1], // signed negative
+    [[0x41, 0, 0x48], 0], // comparison as data
+    [[0x41, 0, 0x49, ...choose], 0], // unsigned less than
+    [[0x41, 0x80, 0, 0x48, ...choose], 0], // padded zero
+    [[...nonnegative, 0x41, 17, 0x41, 1, 0x1b], 0], // selected data
+    [[0x41, 0, 0x4f, ...choose], 0], // unsigned
+    [[0x41, 1, 0x4e, ...choose], 0], // nonzero bound
+    [[0x41, 0x80, 0, 0x4e, ...choose], 0], // padded zero
+    [[0x41, 0x80, 1, 0x4e, ...choose], 0], // bound 128
+    [[0xac, 0x42, 0, 0x59, ...choose], 0], // i64.ge_s
     [[...even, ...choose], 3],
     [[0x20, 0, ...even, 0x0d, 0, 0x1a, 0x41, 17], 3],
     [[0x41, 17, 0x20, 0, ...even, 0x1b], 3],
@@ -442,7 +458,7 @@ const evaluateI32 = bytes => new WebAssembly.Instance(new WebAssembly.Module(byt
       const dst = hoistConstants(src, lite)
       assert.equal(src.length - dst.length, lite ? liteSaving : saving)
       const after = evaluateI32(dst)
-      for (const x of [0, 1, 2, 3, 4, 8, 129, -1, -2, -4, 1 << 30, 1 << 31]) {
+      for (const x of [0, 1, 2, 3, 4, 8, 129, -1, -2, -4, 1 << 30, 1 << 31, 0x7fffffff]) {
         assert.equal(after(x), before(x))
       }
     }
