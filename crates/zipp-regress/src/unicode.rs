@@ -430,7 +430,7 @@ pub(crate) fn lookup_property_name(table: &[u8], name: &str) -> Option<usize> {
         if len == 0 {
             value += 1;
         } else {
-            if table.get(at..at + len) == Some(name) {
+            if len == name.len() && table.get(at..at + len) == Some(name) {
                 return Some(value);
             }
             at += len;
@@ -496,13 +496,11 @@ pub(crate) fn unicode_property_from_str(
         Some(UnicodePropertyName::Script) => script_from_str(s, false)?,
         Some(UnicodePropertyName::ScriptExtensions) => script_from_str(s, true)?,
         None => {
-            if let Some(class) = binary_property_from_str(s) {
-                class
-            } else if unicode_sets && let Some(strings) = string_property_from_str(s) {
+            // In v mode try the seven string names before scanning all binary aliases.
+            if unicode_sets && let Some(strings) = string_property_from_str(s) {
                 return Some(PropertyEscapeKind::StringSet(strings));
-            } else {
-                general_category_from_str(s)?
             }
+            binary_property_from_str(s).or_else(|| general_category_from_str(s))?
         }
     };
     Some(PropertyEscapeKind::CharacterClass(class))
@@ -572,6 +570,33 @@ mod tests {
         assert!(script_from_str("Zzzz", false).is_none());
         assert!(string_property_from_str("RGI_Emoji").is_some());
         assert!(string_property_from_str("Emoji").is_none());
+    }
+
+    #[test]
+    fn string_property_alternatives_have_exact_remaining_counts() {
+        for name in [
+            "Basic_Emoji",
+            "Emoji_Keycap_Sequence",
+            "RGI_Emoji_Flag_Sequence",
+            "RGI_Emoji_Modifier_Sequence",
+            "RGI_Emoji_Tag_Sequence",
+            "RGI_Emoji_ZWJ_Sequence",
+            "RGI_Emoji",
+        ] {
+            assert!(unicode_property_from_str(name, None, false).is_none());
+            let Some(PropertyEscapeKind::StringSet(set)) = unicode_property_from_str(name, None, true)
+            else {
+                panic!("missing property {name}");
+            };
+            let mut strings = set.iter();
+            for left in (1..=set.len()).rev() {
+                assert_eq!(strings.size_hint(), (left, Some(left)));
+                let s = strings.next().unwrap();
+                assert!(s.iter().eq(s.to_vec()));
+            }
+            assert!(strings.next().is_none());
+            assert_eq!(strings.size_hint(), (0, Some(0)));
+        }
     }
 
     // Map from folded char to the chars that folded to it.

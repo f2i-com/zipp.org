@@ -148,7 +148,6 @@ pub(crate) const fn set_starts<const N: usize>(sets: &[Generated]) -> [(usize, u
 #[derive(Clone, Copy)]
 pub(crate) struct StringSet {
     bytes: &'static [u8],
-    #[cfg(any(test, feature = "prohibit-unsafe"))]
     strings: usize,
     #[cfg(any(test, feature = "prohibit-unsafe"))]
     code_points: usize,
@@ -163,7 +162,6 @@ impl StringSet {
     ) -> StringSet {
         StringSet {
             bytes: bytes.get(first.2..last.2).unwrap_or_default(),
-            #[cfg(any(test, feature = "prohibit-unsafe"))]
             strings: last.0 - first.0,
             #[cfg(any(test, feature = "prohibit-unsafe"))]
             code_points: last.1 - first.1,
@@ -187,6 +185,7 @@ impl StringSet {
         Strings {
             bytes: self.bytes,
             at: 0,
+            remaining: self.strings,
             before: PackedString {
                 code_points: [0; 15],
                 len: 0,
@@ -199,11 +198,17 @@ impl StringSet {
 pub(crate) struct Strings {
     bytes: &'static [u8],
     at: usize,
+    remaining: usize,
     before: PackedString,
 }
 
 impl Iterator for Strings {
     type Item = PackedString;
+
+    // The generated counts let both parser paths reserve all alternatives once.
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
 
     fn next(&mut self) -> Option<PackedString> {
         let mut header = *self.bytes.get(self.at)?;
@@ -215,10 +220,9 @@ impl Iterator for Strings {
         }
         let k = usize::from(header >> 4);
         let len = k + usize::from(header & 15);
-        let before = self.before.code_points.get(..self.before.len)?;
-        let mut string = self.before;
-        string.len = len;
-        let mut last = if k > 0 { *before.get(k - 1)? } else { 0 };
+        let before = &mut self.before;
+        let prefix = before.code_points.get(..before.len)?.get(..k)?;
+        let mut last = prefix.last().copied().unwrap_or(0);
         for j in k..len {
             let (mut z, mut shift) = (0u32, 0u32);
             loop {
@@ -234,12 +238,15 @@ impl Iterator for Strings {
                 }
             }
             let d = (z >> 1) as i32 ^ -((z & 1) as i32);
-            let from = before.get(j).copied().unwrap_or(last);
+            // Each delta only needs the old value at this position.
+            let slot = before.code_points.get_mut(j)?;
+            let from = if j < before.len { *slot } else { last };
             last = from.wrapping_add_signed(d);
-            *string.code_points.get_mut(j)? = last;
+            *slot = last;
         }
-        self.before = string;
-        Some(string)
+        before.len = len;
+        self.remaining -= 1;
+        Some(*before)
     }
 }
 
@@ -254,8 +261,8 @@ pub(crate) struct PackedString {
 
 impl PackedString {
     /// Its code points.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + use<> {
-        self.code_points.into_iter().take(self.len)
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.code_points.get(..self.len).unwrap_or_default().iter().copied()
     }
 
     pub(crate) fn to_vec(self) -> Vec<u32> {

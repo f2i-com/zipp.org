@@ -168,12 +168,13 @@ pub(crate) fn lookup(id: &str) -> Option<TzId> {
     let (mut low, mut high) = (0, ID_LEN.len());
     while low < high {
         let mid = low + (high - low) / 2;
-        match cmp_ascii_ci(id_name(mid), id) {
+        let canonical = id_name(mid);
+        match cmp_ascii_ci(canonical, id) {
             core::cmp::Ordering::Less => low = mid + 1,
             core::cmp::Ordering::Greater => high = mid,
             core::cmp::Ordering::Equal => {
                 return Some(TzId {
-                    canonical: id_name(mid),
+                    canonical,
                     zone: ID_ZONE[mid],
                 })
             }
@@ -395,15 +396,30 @@ fn on_day(y: i64, r: &FinalRule) -> i64 {
     }
 }
 
+// Size the scratch space from the generated data (currently two rules).
+const MAX_RULES: usize = {
+    let (mut i, mut max) = (0, 0);
+    while i < ZONE_NFIN.len() {
+        if ZONE_NFIN[i] > max {
+            max = ZONE_NFIN[i];
+        }
+        i += 1;
+    }
+    max as usize
+};
+
 /// The transitions the annual rules produce in `year`, in order, as
-/// (instant, UTC offset after it). At most `nfin` of them (2 in practice).
-fn final_transitions(zone: u16, year: i64, out: &mut Vec<(i64, i32)>) {
-    let z = zone_at(zone);
-    out.clear();
+/// (instant, UTC offset after it). Reuse the decoded zone for every year.
+fn final_transitions<'a>(
+    z: &Zone,
+    year: i64,
+    out: &'a mut [(i64, i32); MAX_RULES],
+) -> &'a [(i64, i32)] {
     if z.nfin == 0 || year < z.fin_year as i64 {
-        return;
+        return &[];
     }
     let rules = &FINALS[z.fin as usize..z.fin as usize + z.nfin as usize];
+    let out = &mut out[..rules.len()];
     // The `save` in force entering `year`. In the first governed year that is
     // whatever the last explicit transition left; afterwards it is the save of
     // the last rule of the preceding year (which is why a southern-hemisphere
@@ -413,7 +429,7 @@ fn final_transitions(zone: u16, year: i64, out: &mut Vec<(i64, i32)>) {
     } else {
         rules[rules.len() - 1].save
     };
-    for r in rules {
+    for (slot, r) in out.iter_mut().zip(rules) {
         let local = on_day(year, r) * 86400 + r.at as i64;
         // The AT column is wall time unless suffixed: `s` is standard time (so
         // the current save must not be added) and `u` is UT (neither applies).
@@ -423,8 +439,9 @@ fn final_transitions(zone: u16, year: i64, out: &mut Vec<(i64, i32)>) {
             _ => z.std + save,
         };
         save = r.save;
-        out.push((local - off as i64, z.std + save));
+        *slot = (local - off as i64, z.std + save);
     }
+    out
 }
 
 /// GetNamedTimeZoneOffsetNanoseconds, in seconds: the UTC offset of `zone` at
@@ -447,10 +464,9 @@ pub(crate) fn offset_seconds(zone: u16, t: i64) -> i32 {
     if i == at.len() && z.nfin > 0 {
         let mut best = z.last_at;
         let y = civil_year(t);
-        let mut buf = Vec::with_capacity(4);
+        let mut buf = [(0, 0); MAX_RULES];
         for yy in (y - 1)..=(y + 1) {
-            final_transitions(zone, yy, &mut buf);
-            for &(tt, oo) in buf.iter() {
+            for &(tt, oo) in final_transitions(&z, yy, &mut buf) {
                 if tt <= t && tt >= best {
                     best = tt;
                     off = oo;
@@ -474,7 +490,7 @@ pub(crate) fn possible_instants(zone: u16, local: i64) -> Vec<i64> {
     let mut out: Vec<i64> = Vec::with_capacity(2);
     for off in [before, after] {
         let t = local - off;
-        if offset_seconds(zone, t) as i64 == off && !out.contains(&t) {
+        if !out.contains(&t) && offset_seconds(zone, t) as i64 == off {
             out.push(t);
         }
     }
@@ -508,10 +524,9 @@ pub(crate) fn next_transition(zone: u16, t: i64) -> Option<i64> {
     // `getTimeZoneTransition("next")` null from 2014 on. Start no earlier than
     // the year before the rules take over.
     let y = civil_year(t).max(z.fin_year as i64 - 1);
-    let mut buf = Vec::with_capacity(4);
+    let mut buf = [(0, 0); MAX_RULES];
     for yy in (y - 1)..=(y + 2) {
-        final_transitions(zone, yy, &mut buf);
-        for &(tt, _) in buf.iter() {
+        for &(tt, _) in final_transitions(&z, yy, &mut buf) {
             if tt > t && offset_seconds(zone, tt - 1) != offset_seconds(zone, tt) {
                 return Some(tt);
             }
@@ -526,11 +541,10 @@ pub(crate) fn previous_transition(zone: u16, t: i64) -> Option<i64> {
     let at = z.transitions();
     if z.nfin > 0 {
         let y = civil_year(t);
-        let mut buf = Vec::with_capacity(4);
+        let mut buf = [(0, 0); MAX_RULES];
         let mut best: Option<i64> = None;
         for yy in ((y - 2)..=(y + 1)).rev() {
-            final_transitions(zone, yy, &mut buf);
-            for &(tt, _) in buf.iter() {
+            for &(tt, _) in final_transitions(&z, yy, &mut buf) {
                 if tt < t
                     && best.map_or(true, |b| tt > b)
                     && tt > z.last_at
@@ -696,6 +710,20 @@ mod tests {
         // An ordinary wall clock has exactly one instant.
         let plain = epoch_day(2021, 6, 1) * 86400 + 12 * 3600;
         assert_eq!(possible_instants(ny, plain).len(), 1);
+    }
+
+    #[test]
+    fn annual_rules_resume_after_a_gap_in_dst() {
+        let cairo = lookup("Africa/Cairo").unwrap().zone;
+        // The first annual rule starts at midnight local on 28 April 2023,
+        // eight years after the last explicit transition.
+        let resumed = epoch_day(2023, 4, 28) * DAY - 7200;
+        assert_eq!(next_transition(cairo, epoch_day(2018, 1, 1) * DAY), Some(resumed));
+        assert_eq!(previous_transition(cairo, resumed + 1), Some(resumed));
+        assert_eq!(offset_seconds(cairo, resumed - 1), 7200);
+        assert_eq!(offset_seconds(cairo, resumed), 10800);
+        assert!(possible_instants(cairo, resumed + 9000).is_empty());
+        assert_eq!(possible_instants(cairo, resumed + 10800), [resumed]);
     }
 
     #[test]
