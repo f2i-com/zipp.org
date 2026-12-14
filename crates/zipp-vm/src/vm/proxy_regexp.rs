@@ -4604,7 +4604,7 @@ impl<'p> Vm<'p> {
         // compiled program the checked executor would run. A pending twin
         // still needs its normal compilation and memory accounting.
         #[cfg(feature = "safe-sandbox")]
-        let start = match pair {
+        let (start, twin_ready) = match pair {
             Some((re, js)) if is_ascii && start <= ascii_units => match re.ascii_twin.get() {
                 Some(twin) => {
                     let regex = twin.as_ref().unwrap_or(&re.regex);
@@ -4621,11 +4621,11 @@ impl<'p> Vm<'p> {
                         }
                         return Ok(Value::NULL);
                     };
-                    pos
+                    (pos, true)
                 }
-                None => start,
+                None => (start, false),
             },
-            _ => start,
+            _ => (start, false),
         };
         #[cfg(not(feature = "safe-sandbox"))]
         if b & ITFB_INDICES == 0 && (!stateful || is_ascii) {
@@ -4716,7 +4716,11 @@ impl<'p> Vm<'p> {
                 }
             }
         }
-        self.regexp_exec_general(re_idx, input_val, output, b, start, is_ascii, ascii_units)
+        self.regexp_exec_general(
+            re_idx, input_val, output, b, start, is_ascii, ascii_units,
+            #[cfg(feature = "safe-sandbox")]
+            twin_ready,
+        )
     }
 
     /// Perform the observable ToString and ToLength steps in specification
@@ -4866,6 +4870,7 @@ impl<'p> Vm<'p> {
         mut start: usize,
         is_ascii: bool,
         ascii_units: usize,
+        #[cfg(feature = "safe-sandbox")] twin_ready: bool,
     ) -> Result<Value, Thrown> {
         let _gc = self.gc_lock_guard();
         let s_idx = input_val.heap_index();
@@ -5034,7 +5039,13 @@ impl<'p> Vm<'p> {
         let found = if start > subj_units {
             None
         } else if is_ascii {
-            self.ensure_regexp_ascii_twin_deferred(re_idx, subj_units);
+            // The bounded start check already inspected the twin on flat
+            // input. Nothing can re-enter JS between that check and here.
+            #[cfg(not(feature = "safe-sandbox"))]
+            let twin_ready = false;
+            if !twin_ready {
+                self.ensure_regexp_ascii_twin_deferred(re_idx, subj_units);
+            }
             // Both the subject string and the regex/twin are shared borrows of
             // `self.heap` — they coexist. Prefer the byte-optimized twin; fall
             // back to the base program while it is deferred or when its
@@ -5139,6 +5150,10 @@ impl<'p> Vm<'p> {
             #[cfg(feature = "safe-sandbox")]
             if r.start == 0 && r.end == subj_units {
                 return input_val;
+            }
+            #[cfg(feature = "safe-sandbox")]
+            if r.is_empty() {
+                return Value::heap(crate::heap::INTERN_EMPTY);
             }
             if is_ascii {
                 vm.ascii_slice_value(s_idx, r)
