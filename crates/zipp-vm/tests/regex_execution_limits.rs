@@ -650,6 +650,24 @@ fn exec_result_and_intrinsic_replacement_capture_copies_are_bounded() {
 }
 
 #[test]
+fn repeated_named_exec_keeps_group_order_and_missing_values() {
+    let out = zipp_vm::run(r#"
+        const re = /(?<z>😀)?(?<a>[a-z]+)/u;
+        const first = re.exec('😀x');
+        first.groups.a = 'changed';
+        const m = re.exec('hello');
+        console.log(Object.keys(m.groups).join(','), Object.getPrototypeOf(m.groups) === null);
+        console.log(m.groups.z === undefined, m.groups.a, first[2], first.groups.z);
+        const mixed = /(?<a>a)(b)(?<c>c)?/;
+        console.log(mixed.exec('abc').groups.c, mixed.exec('ab').groups.c === undefined);
+        const dup = /(?<x>a)|(?<x>b)/;
+        console.log(dup.exec('a').groups.x, dup.exec('b').groups.x);
+    "#).expect("script compiles");
+    assert_eq!(out.error, None);
+    assert_eq!(out.output, ["z,a true", "true hello x 😀", "c true", "a b"]);
+}
+
+#[test]
 fn named_exec_result_maps_are_preflighted_before_allocation() {
     // Empty captures reuse the interned empty string, isolating the two named
     // ObjMaps (`groups` and `indices.groups`) and their key/index backing from

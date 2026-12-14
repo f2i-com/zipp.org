@@ -1451,6 +1451,8 @@ fn regexp_named_objmap_size(named_count: usize, name_bytes: usize) -> usize {
 
 #[cfg(feature = "safe-sandbox")]
 fn regexp_result_materialization_bytes(
+    vm: &Vm<'_>,
+    re_idx: u32,
     matched: &regress::Match,
     mstart: usize,
     mend: usize,
@@ -1478,11 +1480,24 @@ fn regexp_result_materialization_bytes(
     bytes = bytes.saturating_add(
         named_count.saturating_mul(std::mem::size_of::<(String, Option<std::ops::Range<usize>>)>()),
     );
-    let mut name_bytes = 0usize;
-    for (name, range) in named {
-        name_bytes = name_bytes.saturating_add(name.len());
-        participating = participating.saturating_add(usize::from(range.is_some()));
-    }
+    // Without /d we only need the unique names, not their participating
+    // ranges. The cached plan already resolved duplicates. Keep the same
+    // named_count and temporary charges as the uncached path.
+    let cached = match vm.heap.get(re_idx) {
+        // Never initialize a plan before the allocation preflight.
+        HeapObj::RegExp(re) if !has_indices => re.core.groups_plan.get().and_then(Option::as_ref),
+        _ => None,
+    };
+    let name_bytes = if let Some(gp) = cached {
+        gp.plan.keys().iter().fold(0usize, |n, name| n.saturating_add(name.len()))
+    } else {
+        let mut total = 0usize;
+        for (name, range) in named {
+            total = total.saturating_add(name.len());
+            participating = participating.saturating_add(usize::from(range.is_some()));
+        }
+        total
+    };
     let map = regexp_named_objmap_size(named_count, name_bytes);
     bytes = bytes.saturating_add(name_bytes).saturating_add(map);
 
@@ -5206,10 +5221,11 @@ impl<'p> Vm<'p> {
             }
             ExecOutput::Array => {
                 #[cfg(feature = "safe-sandbox")]
-                let _reservation = self
-                    .instrument_reserve_regex_transient(regexp_result_materialization_bytes(
-                        &m, mstart, mend, has_indices, slice_bytes,
-                    ))
+                let bytes = regexp_result_materialization_bytes(
+                    self, re_idx, &m, mstart, mend, has_indices, slice_bytes,
+                );
+                #[cfg(feature = "safe-sandbox")]
+                let _reservation = self.instrument_reserve_regex_transient(bytes)
                     .map_err(|message| Thrown(message.into()))?;
                 self.regexp_build_result(Some(re_idx), &m, input_val, mstart, mend, has_indices, &mk)
             }
@@ -5548,6 +5564,16 @@ impl<'p> Vm<'p> {
             _ => None,
         });
         let cached_gp = re_core.as_deref().and_then(|c| c.groups_plan_cached());
+        // The plan has one slot per distinct name in capture order. If it
+        // covers every capture, the indexed values (including undefined for
+        // a missing group) are already exactly the values the plan needs.
+        if let Some(gp) =
+            cached_gp.filter(|gp| !has_indices && gp.cap_indices.len() == m.captures.len())
+        {
+            let idx = self.heap.alloc_finalized(&gp.plan, &elems[1..], gp.shape);
+            self.proto_of.insert(idx, Value::NULL);
+            return self.regexp_compact_result(elems, mstart, input_val, Value::heap(idx));
+        }
         let mut named_fallback: Option<Vec<(String, Option<std::ops::Range<usize>>)>> = None;
         let groups = if let Some(gp) = cached_gp {
             let n = gp.cap_indices.len();

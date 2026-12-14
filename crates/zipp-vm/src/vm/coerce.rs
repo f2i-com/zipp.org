@@ -3014,6 +3014,14 @@ impl<'p> Vm<'p> {
     /// the String code-unit/code-point statics (`fromCharCode`/`fromCodePoint`) use
     /// this instead to reject BigInt/Symbol per spec.
     pub(crate) fn to_number_strict(&mut self, v: Value) -> Result<f64, Thrown> {
+        // The pinned strings "00" through "99" are immutable and stored in
+        // decimal order. Their slot gives the result without probing the heap.
+        if v.is_heap() {
+            let n = v.heap_index().wrapping_sub(crate::heap::INTERN_PAD2_START);
+            if n < crate::heap::INTERN_PAD2_COUNT {
+                return Ok(n as f64);
+            }
+        }
         // Objects (incl. boxed wrappers) ToPrimitive(number hint) first; an
         // already-primitive value passes through unchanged.
         let prim = if v.is_heap()
@@ -5001,6 +5009,7 @@ mod pad2_pinned_mutation_tests {
             let v = vm.pad2_concat(Value::int(n), n < 10).expect("pad2 hit");
             assert_eq!(v.heap_index(), crate::heap::INTERN_PAD2_START + n as u32);
             assert_eq!(vm.display(v), format!("{n:02}"));
+            assert_eq!(vm.to_number_strict(v).unwrap().to_bits(), (n as f64).to_bits());
         }
         let plain_nine = vm.pad2_concat(Value::int(9), false).unwrap();
         let zero_ten = vm.pad2_concat(Value::int(10), true).unwrap();
