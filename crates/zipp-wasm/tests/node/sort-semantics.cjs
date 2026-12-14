@@ -31,10 +31,10 @@ try {
                        Float32Array, Float64Array]) {
         check(Array.from(new C([12, 2, 0, 4])[method]()).join(',') === '0,2,4,12', method + ' ' + C.name);
       }
-      // Exercise both immediate and heap BigInts in the unchanged fallback.
+      // Check that 64-bit values retain their full precision.
       for (const C of [BigInt64Array, BigUint64Array]) {
         const big = new C([4611686018427387904n, 4n, 2305843009213693952n, 0n])[method]();
-        check(Array.from(big, String).join(',') === '0,4,2305843009213693952,4611686018427387904', method + ' BigInt fallback');
+        check(Array.from(big, String).join(',') === '0,4,2305843009213693952,4611686018427387904', method + ' BigInt order');
       }
     }
     const log = [];
@@ -55,14 +55,46 @@ try {
   assert.deepEqual(engine.takeOutput(), ['ordering contracts passed']);
 } finally { engine.dispose(); engine.free(); }
 
+// Fill through a byte view so setup does not box the 64-bit words. Every
+// element exceeds the immediate BigInt range. The subview leaves a guard
+// word at both ends. Charge only the new backing store for toSorted.
+for (const method of ['sort', 'toSorted']) {
+  for (const kind of ['BigInt64Array', 'BigUint64Array']) {
+    const vm = new Engine();
+    try {
+      const bytes = 4096 * 8;
+      vm.initScript(`
+        const raw = new Uint8Array(${bytes} + 16);
+        const input = new ${kind}(raw.buffer, 8, 4096);
+        raw.fill(0x61, 8, raw.length - 8);
+        for (let i = 15; i < raw.length - 8; i += 16) raw[i] = 0xe1;
+        let sorted;
+        function run() { sorted = input.${method}(); return sorted.length; }
+        function check() {
+          const view = new Uint8Array(sorted.buffer, sorted.byteOffset, sorted.byteLength);
+          return [raw[7], view[7], view[view.length - 1], raw[raw.length - 1]].join();
+        }
+      `);
+      const before = vm.resourceUsage().heapBytes;
+      assert.equal(vm.callFunction('run', []), 4096);
+      const extra = vm.resourceUsage().heapBytes - before;
+      const destination = method === 'sort' ? 0 : bytes;
+      assert.ok(extra <= destination + 8192, `${kind}.${method} allocated ${extra} guest bytes`);
+      assert.equal(vm.callFunction('check', []),
+        kind === 'BigInt64Array' ? '0,225,97,0' : '0,97,225,0');
+    } finally { vm.dispose(); vm.free(); }
+  }
+}
+
 // Each merge of two equal, sorted runs consumes the left run first.
 // That gives n / 2 comparisons per level and two ticks per comparison.
 // Measure the fixed cost on a singleton, which never calls the comparator.
-function numericSort(n, budget, exhausted = false) {
+function numericSort(n, budget, exhausted = false, interleave = false) {
   const vm = new Engine();
   try {
     vm.initScript(`
-      const a = Array.from({length: ${n}}, (_, i) => i);
+      const a = Array.from({length: ${n}}, (_, i) =>
+        ${interleave} ? (2 * i) % ${n} + (i >= ${n / 2} ? 1 : 0) : i);
       function sortNumbers() {
         a.sort((x, y) => x - y);
         return a[0] + a[a.length - 1];
@@ -85,6 +117,15 @@ for (const n of [2, 8, 8192]) {
   const exact = fixed + n * Math.log2(n);
   assert.equal(numericSort(n, exact), exact);
   numericSort(n, exact - 1, true);
+}
+// Two sorted halves containing the evens and odds require n - 1
+// comparisons in the final merge, instead of n / 2. Test with room
+// to batch all comparisons and with a stop in the very last pair.
+for (const n of [32, 128, 1024]) {
+  const exact = fixed + n * Math.log2(n) + n - 2;
+  assert.equal(numericSort(n, exact + 100, false, true), exact);
+  assert.equal(numericSort(n, exact, false, true), exact);
+  numericSort(n, exact - 1, true, true);
 }
 // Stop on both sides of a heap poll while inside the comparison loop.
 for (let budget = 65533; budget <= 65539; ++budget) numericSort(8192, budget, true);
