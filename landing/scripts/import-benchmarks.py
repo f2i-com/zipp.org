@@ -4,10 +4,11 @@
     python landing/scripts/import-benchmarks.py [--check]
 
 Reads the capture artifacts committed under bench/ (paths in CAPTURES below)
-and writes landing/src/benchmark-data.json, which BenchmarkSection.tsx and the
-home page's proof band render. Every median, ratio and interval is copied from
-a harness report; the only figures computed here are the equal-row all-30
-point estimates, exp((13 ln G13 + 17 ln G17) / 30), as docs/PERFORMANCE.md
+and writes landing/src/benchmark-data.json for the site. The latest release
+section computes app medians from the shipped binaries' timings and counts
+faster and slower cases in the separate local review. Historical captures
+retain their original version labels. For the equal-row all-30 point
+estimates we use exp((13 ln G13 + 17 ln G17) / 30), as docs/PERFORMANCE.md
 defines them. The Bun and Deno geomeans of the normal suite come from
 tools/bench.py's own functions replaying the saved observations, the report's
 own baseline being Node. With --check, nothing is written and the exit status says whether
@@ -15,11 +16,13 @@ the committed file is current.
 """
 from __future__ import annotations
 
+import csv
 import importlib.util
 import json
 import math
 import sys
 from pathlib import Path
+from statistics import median
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "landing/src/benchmark-data.json"
@@ -301,9 +304,82 @@ def interp_section() -> dict:
             "artifacts": {"normal": CAPTURES["interp_normal"], "hostile": CAPTURES["interp_hostile"]}}
 
 
+def latest_section() -> dict:
+    """Published Windows binaries and downloads, plus the separate local suite review."""
+    report = "bench/comparison/0.0.49.md"
+    suite_file = ROOT / "bench/comparison/0.0.49-local.csv"
+    capture = json.loads((ROOT / "bench/comparison/0.0.49-apps.json").read_text(encoding="utf-8"))
+    engines = ("previous", "current", "node")
+    reps, iters = capture["reps"], capture["iters"]
+    require(reps == 6 and iters == 100 and capture["mask"] == 0xff and capture["imports"] == "all"
+            and capture["verify_output"] is True, "release app capture settings changed")
+    require(capture["engine_sha256"] == {
+        "previous": "a91f823a526f5175b4ad401ff2dec09d110f44d0f376eaaa2e2de7c20c403fd5",
+        "current": "4c5c9e8d679ba38a10bb5efef473abe11c49e3880fe554b6ee6c511096058847",
+        "node": "3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237",
+    }, "release app executable hashes changed")
+    names = {"linkedom": "LinkeDOM", "defuddle": "Defuddle", "webforai": "WebforAI"}
+    observations = capture["observations"]
+    require(len(observations) == len(names) * len(engines) * reps, "incomplete release observations")
+    apps = []
+    for key, name in names.items():
+        rows = [row for row in observations if row["kind"] == key]
+        require(len({(row["outLen"], row["head"], row["tail"]) for row in rows}) == 1,
+                f"{key} output signatures disagree")
+        times = {metric: {} for metric in ("first", "warm", "wall")}
+        for engine in engines:
+            runs = [row for row in rows if row["engine"] == engine]
+            require(sorted(row["rep"] for row in runs) == list(range(reps)), f"{key}: bad {engine} rep set")
+            for row in runs:
+                require(len(row["warm"]) == iters and all(math.isfinite(t) and t > 0
+                        for t in [row["firstMs"], row["wall_ms"], *row["warm"]]), f"{key}: invalid times")
+            times["first"][engine] = median(row["firstMs"] for row in runs)
+            times["warm"][engine] = median(median(row["warm"]) for row in runs)
+            times["wall"][engine] = median(row["wall_ms"] for row in runs)
+        app = {"id": key, "name": name}
+        for metric, values in times.items():
+            app[metric] = {engine: round(ms, 4) for engine, ms in values.items()}
+            for baseline in ("previous", "node"):
+                app[metric]["vs" + baseline.title()] = round(100 * (values["current"] / values[baseline] - 1), 2)
+        apps.append(app)
+
+    groups = {
+        "Full Wasm": [], "Lite Wasm": [], "Native JS, TS and regex": [],
+        "Interpreter": [], "Python with and without JIT": [],
+    }
+    with suite_file.open(encoding="utf-8", newline="") as csvfile:
+        for row in csv.DictReader(csvfile):
+            suite = row["suite"]
+            if suite.startswith(("wasm-full", "regex-full", "wasmX-javascript-")):
+                name = "Full Wasm"
+            elif suite.startswith(("wasm-lite", "regex-lite", "wasmX-lite-")):
+                name = "Lite Wasm"
+            elif suite.startswith("interp-"):
+                name = "Interpreter"
+            elif suite.startswith("python-"):
+                name = "Python with and without JIT"
+            else:
+                name = "Native JS, TS and regex"
+            groups[name].append(float(row["time_change_pct"]))
+    suites = [{"name": name, "total": len(rows), "faster": sum(x < 0 for x in rows),
+               "slower": sum(x > 0 for x in rows)} for name, rows in groups.items()]
+    require(sum(s["total"] for s in suites) == 558, "incomplete v0.0.49 local review")
+    return {
+        "version": "0.0.49", "previous": "0.0.48", "measuredAt": "2026-12-14", "node": "v24.19.0",
+        "source": "46fb2881", "notes": "docs/releases/0.0.49.md", "report": report,
+        "reps": reps, "iters": iters, "apps": apps, "suites": suites,
+        # Exact byte sizes from the two GitHub release asset lists, including the served Brotli files.
+        "wasm": [
+            {"name": "Full", "previous": 4912566, "current": 4301317, "previousBr": 1276285, "currentBr": 1242528},
+            {"name": "Lite", "previous": 2875012, "current": 2582607, "previousBr": 800443, "currentBr": 786666},
+        ],
+    }
+
+
 def build() -> dict:
     return {
         "_comment": "Generated by landing/scripts/import-benchmarks.py from the captures under bench/; do not edit.",
+        "latest": latest_section(),
         "jit": jit_section(),
         "interp": interp_section(),
         "python": python_section(),

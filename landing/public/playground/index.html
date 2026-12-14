@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zipp Playground · Python, PHP, Rust, JavaScript &amp; GPU</title>
-<link rel="stylesheet" href="playground.css?v=d1f4286b0a6b2d87">
+<link rel="stylesheet" href="playground.css?v=f3c612a3fe5ce855">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com; style-src 'self'; img-src 'self' data:; worker-src 'self'; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'none'">
 </head>
 <body>
@@ -24,34 +24,52 @@
       <input id="files-input" type="file" multiple accept=".py,.js,.mjs,.php,.rs" hidden>
     </label>
     <div class="menu">
-      <button class="button" id="sample-button" type="button">Samples ▾</button>
-      <div class="menu-items" id="sample-menu" hidden>
-        <div class="menu-group">Python 3.13</div>
-        <button type="button" data-sample="python">Python: bouncing balls</button>
-        <button type="button" data-sample="ant">Python: Langton's ant (classes, dataclasses, enum)</button>
-        <button type="button" data-sample="py-html">Python: HTML to Markdown parser (html.parser)</button>
-        <button type="button" data-sample="py-async">Python: async task pipeline (asyncio)</button>
-        <button type="button" data-sample="py-fractal">Python: Mandelbrot fractal (Canvas UI)</button>
-        <button type="button" data-sample="py-analytics">Python: CSV sales analytics (VFS + JSON)</button>
-        <button type="button" data-sample="training">Python: Torch ML training (GPU)</button>
-        <button type="button" data-sample="torch">Python: Torch ML inference (GPU)</button>
-        <button type="button" data-sample="gpu">Python: Game of Life (Torch on the GPU)</button>
-        <button type="button" data-sample="python-hello">Python: hello, world</button>
-        <div class="menu-group">PHP 8.x</div>
-        <button type="button" data-sample="php-modern">PHP 8: enums, match, readonly &amp; multi-file</button>
-        <button type="button" data-sample="php-template">PHP 8: HTML/text invoice template</button>
-        <button type="button" data-sample="php-regex">PHP 8: PCRE word frequency analyzer</button>
-        <div class="menu-group">Rust</div>
-        <button type="button" data-sample="rust-enums">Rust: enums, pattern matching &amp; ledger</button>
-        <button type="button" data-sample="rust-multifile">Rust: multi-file mod + serde_json</button>
-        <button type="button" data-sample="rust-sieve">Rust: Iterator Fibonacci &amp; prime sieve</button>
-        <div class="menu-group">JavaScript</div>
-        <button type="button" data-sample="javascript">JavaScript: bouncing balls</button>
-        <button type="button" data-sample="javascript-hello">JavaScript: hello, world</button>
+      <button class="button" id="sample-button" type="button" aria-controls="sample-menu" aria-expanded="false">Samples ▾</button>
+      <div class="menu-items" id="sample-menu" role="group" aria-label="Project samples" hidden>
+        <input id="sample-filter" type="search" aria-label="Filter samples by name or language" autocomplete="off" spellcheck="false">
+        <div id="sample-list">
+          <section aria-labelledby="samples-python">
+            <h3 id="samples-python">Python 3.13</h3>
+            <button type="button" data-sample="py-maze">Maze solver · canvas &amp; generators</button>
+            <button type="button" data-sample="py-stream">Rolling average · write a JSON file</button>
+            <button type="button" data-sample="python">Bouncing balls · canvas</button>
+            <button type="button" data-sample="ant">Langton's ant (classes, dataclasses, enum)</button>
+            <button type="button" data-sample="py-html">HTML to Markdown parser (html.parser)</button>
+            <button type="button" data-sample="py-async">Async task pipeline (asyncio)</button>
+            <button type="button" data-sample="py-fractal">Mandelbrot fractal (Canvas UI)</button>
+            <button type="button" data-sample="py-analytics">CSV sales analytics (VFS + JSON)</button>
+            <button type="button" data-sample="training">Torch ML training (GPU)</button>
+            <button type="button" data-sample="torch">Torch ML inference (GPU)</button>
+            <button type="button" data-sample="gpu">Game of Life (Torch on the GPU)</button>
+            <button type="button" data-sample="python-hello">Hello, world</button>
+          </section>
+          <section aria-labelledby="samples-php">
+            <h3 id="samples-php">PHP 8.x</h3>
+            <button type="button" data-sample="php-restock">Restock planner · JSON &amp; sorting</button>
+            <button type="button" data-sample="php-modern">Enums, match, readonly &amp; multi-file</button>
+            <button type="button" data-sample="php-template">HTML/text invoice template</button>
+            <button type="button" data-sample="php-regex">PCRE word frequency analyzer</button>
+          </section>
+          <section aria-labelledby="samples-rust">
+            <h3 id="samples-rust">Rust</h3>
+            <button type="button" data-sample="rust-runs">Pixel compression · run-length encoding</button>
+            <button type="button" data-sample="rust-enums">Enums, pattern matching &amp; ledger</button>
+            <button type="button" data-sample="rust-multifile">Multi-file mod + serde_json</button>
+            <button type="button" data-sample="rust-sieve">Fibonacci iterator &amp; prime sieve</button>
+          </section>
+          <section aria-labelledby="samples-javascript">
+            <h3 id="samples-javascript">JavaScript</h3>
+            <button type="button" data-sample="js-rosette">Rosette · draw a polar curve on canvas</button>
+            <button type="button" data-sample="js-packet">Sensor packet · DataView &amp; Base64</button>
+            <button type="button" data-sample="javascript">Bouncing balls · canvas</button>
+            <button type="button" data-sample="javascript-hello">Hello, world</button>
+          </section>
+        </div>
+        <div id="sample-empty" role="status" hidden>No matches. Try a language or “canvas”.</div>
       </div>
     </div>
     <button class="button" id="new-file" type="button">New file</button>
-    <input id="program-args" class="args" type="text" placeholder="program arguments (sys.argv)" title="Arguments for the program, as on a command line: sys.argv[1:]" spellcheck="false">
+    <input id="program-args" class="args" type="text" placeholder="Arguments" aria-label="Python program arguments (sys.argv)" title="Arguments for the program, as on a command line: sys.argv[1:]" spellcheck="false">
     <label class="button" title="Where Python zipp_gpu graphs run: auto tries WebGPU, then WebGL2, then compiled WASM, then a JavaScript reference">
       GPU
       <select id="gpu-backend">
@@ -129,6 +147,6 @@
 <footer class="status" id="status">Loading the engine…</footer>
 <div class="drop-overlay" id="drop-overlay" hidden>Drop a folder or files to open them</div>
 
-<script type="module" src="playground.js?v=d1f4286b0a6b2d87"></script>
+<script type="module" src="playground.js?v=f3c612a3fe5ce855"></script>
 </body>
 </html>

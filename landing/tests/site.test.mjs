@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { renderSite, validateContent, siteRoutes, inline, escapeHtml, sortedEntries } from '../site/render.mjs'
 
 const content = JSON.parse(readFileSync(new URL('../site/content.json', import.meta.url), 'utf8'))
-const assets = { css: '/assets/site-test.css', journalJs: '/assets/journal-test.js' }
+const assets = { docsJs: '/assets/docs.js', css: '/assets/site-test.css', journalJs: '/assets/journal-test.js' }
 const files = renderSite(content, assets)
 const routes = siteRoutes(content)
 const html = path => files.get(path.endsWith('/') ? `${path.slice(1)}index.html` : path.slice(1))
@@ -252,11 +252,40 @@ test('repository links on the site point at files and headings that exist on mai
 
 test('the home page keeps the site identity and links to the documentation without JavaScript', () => {
   const home = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
-  assert.ok(home.includes('<title>ZIPP: Portable Polyglot Runtime for JS, Python, PHP and Rust</title>'))
+  const { zippEngineRelease } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.ok(home.includes(`<title>ZIPP v${zippEngineRelease} · Six languages on one portable runtime</title>`))
+  assert.ok(home.includes(`"softwareVersion": "${zippEngineRelease}"`))
   assert.ok(home.includes('Zippy Interpreter for Polyglot Programming'), 'home spells out the name')
   assert.ok(new RegExp(`<link rel="canonical" href="${content.site.origin}/" ?/?>`).test(home))
   assert.ok(home.includes('"SoftwareApplication"') && home.includes('"WebSite"'))
   for (const item of content.site.nav) assert.ok(home.includes(`href="${item.href}"`), `home links to ${item.href}`)
   assert.ok(home.includes('<link rel="alternate" type="application/rss+xml"'))
   assert.ok(!/<style[\s>]/.test(home), 'home has no inline style')
+})
+
+test('the current app comparison matches the release, the static guide and the download sizes', () => {
+  const { latest } = JSON.parse(readFileSync(new URL('../src/benchmark-data.json', import.meta.url), 'utf8'))
+  const { zippEngineRelease } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(latest.version, zippEngineRelease)
+  assert.deepEqual(latest.apps.map(row => row.id), ['linkedom', 'defuddle', 'webforai'])
+  const guide = content.pages.find(page => page.slug === 'benchmarks')
+  const rows = guide.sections[0].blocks.find(block => block.type === 'table').rows
+  assert.equal(rows.length, latest.apps.length * 3)
+  for (const app of latest.apps) {
+    for (const [metric, label] of [['first', 'First call'], ['warm', 'Warm call'], ['wall', 'Whole process']]) {
+      const row = rows.find(([name, test]) => name === app.name && test === label)
+      const timings = row.slice(2, 5).map(cell => Number(cell.replaceAll(',', '')))
+      for (const [k, engine] of ['previous', 'current', 'node'].entries()) {
+        assert.ok(Math.abs(timings[k] - app[metric][engine]) <= 0.00051, `${app.id} ${metric} ${engine}`)
+      }
+    }
+  }
+  const release = content.pages.find(page => page.slug === 'releases')
+  const assets = release.sections[0].blocks.find(block => block.type === 'table').rows
+  for (const wasm of latest.wasm) {
+    const name = `zipp-${latest.version}-javascript${wasm.name === 'Lite' ? '-lite' : ''}.wasm`
+    for (const [file, bytes] of [[name, wasm.current], [name + '.br', wasm.currentBr]]) {
+      assert.equal(assets.find(([key]) => key.includes(file) && key.length === file.length + 2)?.[1], bytes.toLocaleString('en-US'))
+    }
+  }
 })

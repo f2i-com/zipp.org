@@ -1098,7 +1098,7 @@ function __wbg_get_imports() {
             const ret = result;
             return ret;
         },
-        __wbg_isArray_3d7f1be41b3da382: function() { return handleError(function (arg0) {
+        __wbg_isArray_b64c881658afeac2: function() { return handleError(function (arg0) {
             const ret = Array.isArray(arg0);
             return ret;
         }, arguments); },
@@ -1106,7 +1106,7 @@ function __wbg_get_imports() {
             const ret = ArrayBuffer.isView(arg0);
             return ret;
         },
-        __wbg_keys_44e1f776ba471818: function() { return handleError(function (arg0) {
+        __wbg_keys_f1b3fe74dd8a3303: function() { return handleError(function (arg0) {
             const ret = Object.keys(arg0);
             return ret;
         }, arguments); },
@@ -1126,7 +1126,7 @@ function __wbg_get_imports() {
             const ret = new Array();
             return ret;
         },
-        __wbg_new_b1f96c878be2544a: function() { return handleError(function (arg0) {
+        __wbg_new_7999f6c20cafd52d: function() { return handleError(function (arg0) {
             const ret = new Float32Array(arg0);
             return ret;
         }, arguments); },

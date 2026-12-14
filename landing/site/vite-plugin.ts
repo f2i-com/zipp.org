@@ -15,7 +15,7 @@ import type { Plugin } from 'vite'
 import { renderSite, siteRoutes, type SiteContent } from './render.mjs'
 
 const CONTENT = 'site/content.json'
-const STATIC = { css: 'site/site.css', journalJs: 'site/journal-search.js' } as const
+const STATIC = { css: 'site/site.css', journalJs: 'site/journal-search.js', docsJs: 'site/docs.js' } as const
 
 const read = (path: string) => readFileSync(path, 'utf8')
 const loadContent = () => JSON.parse(read(CONTENT)) as SiteContent
@@ -38,7 +38,7 @@ export function staticSite(): Plugin {
     // Fail fast: an invalid content.json should break `vite build`, not deploy
     // half a site.
     buildStart() {
-      renderSite(loadContent(), { css: '', journalJs: '' })
+      renderSite(loadContent(), { css: '', journalJs: '', docsJs: '' })
     },
 
     generateBundle() {
@@ -47,23 +47,25 @@ export function staticSite(): Plugin {
       if (this.environment?.name !== 'client') return
       const css = read(STATIC.css)
       const js = read(STATIC.journalJs)
-      const assets = { css: `/assets/site-${fingerprint(css)}.css`, journalJs: `/assets/journal-${fingerprint(js)}.js` }
+      const docs = read(STATIC.docsJs)
+      const assets = { css: `/assets/site-${fingerprint(css)}.css`, journalJs: `/assets/journal-${fingerprint(js)}.js`, docsJs: `/assets/docs-${fingerprint(docs)}.js` }
       this.emitFile({ type: 'asset', fileName: assets.css.slice(1), source: css })
       this.emitFile({ type: 'asset', fileName: assets.journalJs.slice(1), source: js })
+      this.emitFile({ type: 'asset', fileName: assets.docsJs.slice(1), source: docs })
       for (const [fileName, source] of renderSite(loadContent(), assets)) {
         this.emitFile({ type: 'asset', fileName, source })
       }
     },
 
     configureServer(server) {
-      const assets = { css: '/site/site.css', journalJs: '/site/journal-search.js' }
+      const assets = { css: '/site/site.css', journalJs: '/site/journal-search.js', docsJs: '/site/docs.js' }
       server.middlewares.use((request, response, next) => {
         // No @types/node in this project (see vite-node-shims.d.ts); the URL is
         // the one request field the middleware reads.
         const url = (request as typeof request & { url?: string }).url ?? ''
         const [pathname, query] = url.split('?')
         const suffix = query ? `?${query}` : ''
-        if (pathname === assets.css || pathname === assets.journalJs) {
+        if (Object.values(assets).includes(pathname)) {
           response.writeHead(200, { 'content-type': contentType(pathname), 'cache-control': 'no-store' })
           response.end(read(pathname.slice(1)))
           return

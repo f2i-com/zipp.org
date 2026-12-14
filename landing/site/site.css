@@ -3,7 +3,7 @@
    the CSP allows no external stylesheets or font files. */
 :root {
   color-scheme: dark;
-  --bg: #101016;
+  --bg: #0d0d16;
   --bg-raised: #191921;
   --bg-card: #1b1924;
   --bg-code: #0b0e12;
@@ -266,4 +266,36 @@ td { color: #3d443f; }
   html { scroll-behavior: auto; }
   .card, .site-nav a::after { transition: none; }
   .card:hover { transform: none; }
+}
+
+/* Keep the guide index reachable without a wrapping header on small screens. */
+.site-header { gap: 12px; flex-wrap: nowrap; padding-block: 0; }
+.site-nav { position: relative; align-items: center; flex-wrap: nowrap; gap: clamp(15px, 2.6vw, 32px); }
+.site-topics summary { color: var(--lilac); cursor: pointer; font-size: .9rem; font-weight: 600; padding-block: 9px; }
+.site-topics div { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; padding: 16px; border: 1px solid #444158; border-radius: 12px; background: var(--bg-raised); position: absolute; top: calc(100% + 6px); left: 0; box-shadow: 0 24px 56px #08081280; max-height: 70vh; overflow-y: auto; }
+.site-topics div a { padding-inline: 8px; min-height: 40px; }
+.site-nav .try-link { background: var(--yellow); color: var(--dark-ink); border-radius: 8px; padding: 0 16px; min-height: 39px; }
+.site-nav .try-link:hover { background: white; color: var(--dark-ink); }
+.site-nav .try-link::after { display: none; }
+figure.code { border-color: #3a384e; box-shadow: none; background: #13131f; }
+figure.code figcaption { flex-wrap: wrap; gap: 5px 9px; padding-block: 6px; color: #bebace; background: #1d1d2b; }
+.copy-code { flex: none; margin-left: auto; color: var(--lilac); font: 600 .82rem var(--sans); background: #29273c; border: 1px solid #484460; padding: 7px 12px; border-radius: 6px; cursor: pointer; }
+.copy-code:hover { background: #383551; }
+.toc { max-height: calc(100vh - 115px); overflow-y: auto; }
+.toc a:focus-visible { outline-offset: 1px; }
+.toc a:hover { color: var(--lilac); }
+@media (max-width: 760px) {
+  .site-nav > a:not(.try-link) { display: none; }
+  .site-topics div { left: auto; right: 0; width: min(365px, calc(100vw - 36px)); gap: 0; padding: 9px; }
+  .site-topics div a { white-space: normal; }
+  .site-nav .try-link { padding-inline: 10px; }
+  .brand { font-size: 1.23rem; gap: 5px; }
+  .site-header { min-height: 62px; }
+  .toc { max-height: none; }
+  html { scroll-padding-top: 74px; }
+}
+@media (max-width: 400px) {
+  .site-header { width: calc(100% - 24px); }
+  .site-nav { gap: 10px; }
+  .site-nav .try-link { font-size: .76rem; }
 }

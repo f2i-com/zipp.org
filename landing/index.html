@@ -8,7 +8,7 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'; img-src 'self' data:; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com; worker-src 'self'; style-src 'self'; connect-src 'self' https://cloudflareinsights.com; upgrade-insecure-requests"
     />
-    <title>ZIPP: Portable Polyglot Runtime for JS, Python, PHP and Rust</title>
+    <title>ZIPP v0.0.49 · Six languages on one portable runtime</title>
     <meta
       name="description"
       content="ZIPP, the Zippy Interpreter for Polyglot Programming: a modular Rust register VM for JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4, run natively, embedded in Rust or in WebAssembly."
@@ -16,12 +16,12 @@
     <link rel="canonical" href="https://www.zipp.org/" />
     <link rel="alternate" type="application/rss+xml" title="Zipp engineering journal" href="https://www.zipp.org/journal/feed.xml" />
     <link rel="sitemap" type="application/xml" href="/sitemap.xml" />
-    <meta name="theme-color" content="#101016" />
+    <meta name="theme-color" content="#0d0d16" />
     <meta name="color-scheme" content="dark" />
     <meta property="og:site_name" content="Zipp" />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://www.zipp.org/" />
-    <meta property="og:title" content="ZIPP: Portable Polyglot Runtime for JS, Python, PHP and Rust" />
+    <meta property="og:title" content="ZIPP v0.0.49 · Six languages on one portable runtime" />
     <meta
       property="og:description"
       content="Modular Rust register VM for JavaScript (ES2025, 99.999% unmodified Test262), TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4 — native CLI with dynamic plugins, Rust library, or WebAssembly."
@@ -31,7 +31,7 @@
     <meta property="og:image:height" content="630" />
     <meta property="og:image:alt" content="A luminous purple-to-cyan lightning mark moving across a dark field" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="ZIPP: Portable Polyglot Runtime for JS, Python, PHP and Rust" />
+    <meta name="twitter:title" content="ZIPP v0.0.49 · Six languages on one portable runtime" />
     <meta name="twitter:description" content="JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4 on one modular Rust VM: native CLI, Rust library, or WebAssembly." />
     <meta name="twitter:image" content="https://www.zipp.org/zipp-og-card.png" />
     <meta name="twitter:image:alt" content="A luminous purple-to-cyan lightning mark moving across a dark field" />
@@ -69,9 +69,9 @@
             "applicationSubCategory": "Language runtime",
             "operatingSystem": "Windows, Linux, WebAssembly",
             "programmingLanguage": "Rust",
-            "softwareVersion": "0.0.44",
+            "softwareVersion": "0.0.49",
             "datePublished": "2026-08-30",
-            "dateModified": "2026-11-30",
+            "dateModified": "2026-12-14",
             "license": "https://www.apache.org/licenses/LICENSE-2.0",
             "isAccessibleForFree": true,
             "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
@@ -104,7 +104,8 @@
       off, and main.tsx removes it once the app mounts.
     -->
     <section id="static-intro" aria-label="About Zipp" hidden>
-      <h1>ZIPP is a portable polyglot runtime.</h1>
+      <h1>Six languages. One runtime.</h1>
+      <p><a href="/releases/">ZIPP v0.0.49</a> brings smaller WebAssembly engines and faster application benchmarks.</p>
       <p>
         ZIPP, the Zippy Interpreter for Polyglot Programming, is one modular Rust register-bytecode VM that
         several languages compile to, so programs in different languages share one runtime, one sandbox
@@ -125,6 +126,7 @@
         <a href="/benchmarks/">Benchmarks</a>
         <a href="/architecture/">Engine architecture</a>
         <a href="/embedding/">Embedding guide</a>
+        <a href="/releases/">Releases</a>
         <a href="/journal/">Engineering journal</a>
         <a href="/playground/">Playground</a>
         <a href="/sandbox/playground/">Sandbox playground</a>

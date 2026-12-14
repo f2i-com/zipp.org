@@ -12,6 +12,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
 
 const realFetch = globalThis.fetch
 globalThis.fetch = async (input, init) => {
@@ -78,4 +79,36 @@ test('a backend chosen while another is still being created is the one used', as
   const backends = posted.filter(m => m.gpu).map(m => m.gpu.backend)
   assert.deepEqual(backends, ['cpu-js'], 'the stale wasm runtime is discarded, never installed')
   await send({ id: 7, type: 'stop' })
+})
+
+test('the sample picker lists every project and the new examples run in their respective engines', async () => {
+  // Exercise the same files that the synced editor loads, including the maze data.
+  const readPage = name => readFile(new URL(`../public/playground/${name}`, import.meta.url), 'utf8')
+  const source = await readPage('playground.js')
+  const samples = runInNewContext(source.slice(source.indexOf('const SAMPLES ='), source.indexOf('const $ =')) + '\nSAMPLES', {}, { timeout: 1000 })
+  const keys = [...(await readPage('index.html')).matchAll(/data-sample="([^"]+)"/g)].map(m => m[1])
+  assert.deepEqual(keys.sort(), Object.keys(samples).sort())
+
+  for (const [id, expected] of [
+    ['js-rosette', '9 petals in 5 layers'],
+    ['js-packet', 'Temperature -3.5 °C'],
+    ['py-maze', 'Shortest path 22 steps'],
+    ['py-stream', 'Saved 6 averages'],
+    ['php-restock', 'Total units 14'],
+    ['rust-runs', '12 bytes to 6 bytes'],
+  ]) {
+    const { entry, inline: files } = samples[id]
+    const language = { js: 'javascript', py: 'python', php: 'php', rs: 'rust' }[entry.split('.').at(-1)]
+    const result = await send({ ...run(id), language, files, entry, order: [entry] })
+    assert.equal(result.type, 'ran', `${id} failed with ${result.error}`)
+    assert.equal(result.console.at(-1).text, expected)
+    if (id === 'js-rosette' || id === 'py-maze') {
+      assert.ok(result.ui.some(command => command[0] === 'line'), `${id} should draw on the canvas`)
+    }
+    if (id === 'py-stream') {
+      const file = result.files.find(f => f.path === 'averages.json')
+      assert.deepEqual(JSON.parse(Buffer.from(file.base64, 'base64').toString()), [14, 20, 22, 23, 19, 17.7])
+    }
+  }
+  await send({ id: 8, type: 'stop' })
 })

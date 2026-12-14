@@ -1,10 +1,14 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { formatCount, relativeTime, useRepoStats, type RepoStats, type RepoStatus } from './repoStats'
-import { SandboxStack, ProjectShowcase } from './Experience'
+import { LiveExamples } from './LiveExamples'
+import { useScratchpad } from './useScratchpad'
+import { introSamples } from './introSamples'
+import { EMBED_RELEASE, ENGINES, RELEASE_TAG_URL, formatMegabytes } from './embed-data.mjs'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { formatCount, useRepoStats, type RepoStats } from './repoStats'
+import { ProjectShowcase } from './Experience'
 import { RepositoryActivity } from './RepositoryActivity'
 import { ProjectPlayground } from './ProjectPlayground'
 import { EmbedSection } from './EmbedSection'
-import { BenchmarkSection, benchmarkFacts } from './BenchmarkSection'
+import { BenchmarkSection, latestResults } from './BenchmarkSection'
 import { test262Summary } from './repoData'
 
 const GITHUB_URL = 'https://github.com/f2i-com/zipp.org'
@@ -15,14 +19,12 @@ const SANDBOX_PLAYGROUND_URL = '/sandbox/playground/'
 const LANGUAGES_URL = `${GITHUB_URL}/blob/main/docs/LANGUAGES.md`
 const RELEASE_URL = `${GITHUB_URL}/releases/latest`
 const RELEASES_URL = `${GITHUB_URL}/releases`
-const COMMITS_URL = `${GITHUB_URL}/commits/main`
-
 /** The static documentation pages (rendered from site/content.json), with anchor text that names the destination. */
 const DOC_LINKS = [
   { href: '/javascript-engine/', title: 'JavaScript engine', text: 'What Zipp is, the language it implements, and how to run it.' },
   { href: '/architecture/', title: 'JavaScript engine architecture', text: 'Modular C-ABI v2 plugin VM, NaN-boxed values, Tier O optimizing JIT and nursery GC.' },
   { href: '/test262/', title: 'Test262 conformance', text: '96,564 executions of the pinned corpus, the one expected failure, and the CI gate.' },
-  { href: '/benchmarks/', title: 'Zipp benchmarks', text: 'v0.0.44 real-world apps, 4-way interpreter vs V8 --jitless, PGO+PGSO, and raw data.' },
+  { href: '/benchmarks/', title: 'Zipp benchmarks', text: 'Compare released Windows binaries with Node.js and explore earlier interpreter and JIT tests.' },
   { href: '/python/', title: 'Python frontend', text: 'Python 3.13 compiled to the same register bytecode, natively or in the browser.' },
   { href: '/php/', title: 'PHP 8.x frontend', text: 'PHP 8.x with pure-Rust GD/AES, Laravel/Slim/CakePHP parity, Worker Mode and WASM.' },
   { href: '/rust/', title: 'Rust frontend', text: 'Rust scripts, multi-file Cargo projects, #[test], Axum/SQLx backends and browser WASM.' },
@@ -31,7 +33,7 @@ const DOC_LINKS = [
   { href: '/embedding/', title: 'Embedding guide', text: 'The Rust embed API, the browser Engine class, and the CLI as a host.' },
   { href: '/sandbox/', title: 'Sandboxing untrusted code', text: 'Three execution profiles, their guarantees, and their non-guarantees.' },
   { href: SANDBOX_PLAYGROUND_URL, title: 'Sandbox playground', text: 'Run JavaScript in a default-deny sandbox, with a switch for every permission and limit.' },
-  { href: '/container-demo/', title: 'Live FormLogic container', text: 'Run real FormLogic SoftN PHP 8 + SQLite apps inside isolated ZIPP v0.0.44 WASM Workers.' },
+  { href: '/container-demo/', title: 'Live FormLogic container', text: 'Run real FormLogic SoftN PHP 8 + SQLite apps inside isolated ZIPP WASM Workers.' },
   { href: '/comparisons/', title: 'Compared with QuickJS, Boa and V8', text: 'Where each engine is the better choice, stated fairly.' },
   // A dated snapshot: the figures the /journey/ page itself states (tests/site.test.mjs checks they agree).
   { href: '/journey/', title: 'The Zipp story', text: '3,346 commits in 180 days, to 24 November 2026, told in ten acts with the mistakes left in.' },
@@ -40,7 +42,6 @@ const DOC_LINKS = [
 
 /** Selectors whose matches fade and rise into view as the reader scrolls. */
 const REVEAL_SELECTORS = [
-  '.proof-grid > div',
   '.playground-heading > *',
   '.section-heading > *',
   '.use-case-card',
@@ -132,48 +133,6 @@ function useInitialHashNavigation() {
   }, [])
 }
 
-/** Count from 0 to `value` the first time the element scrolls into view. */
-function CountUp({ value, format, duration = 1100 }: { value: number; format: (v: number) => string; duration?: number }) {
-  const ref = useRef<HTMLElement | null>(null)
-  const [shown, setShown] = useState(() => value)
-  const [armed, setArmed] = useState(false)
-
-  useEffect(() => {
-    const el = ref.current
-    if (!el) return
-    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    if (reduce || typeof IntersectionObserver === 'undefined') {
-      setShown(value)
-      return
-    }
-    setShown(0)
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        setArmed(true)
-        observer.disconnect()
-      }
-    }, { threshold: 0.4 })
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [])
-
-  useEffect(() => {
-    if (!armed) return
-    let frame = 0
-    const start = performance.now()
-    const tick = (now: number) => {
-      const t = Math.min(1, (now - start) / duration)
-      const eased = 1 - Math.pow(1 - t, 3)
-      setShown(value * eased)
-      if (t < 1) frame = requestAnimationFrame(tick)
-    }
-    frame = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(frame)
-  }, [armed, value, duration])
-
-  return <strong ref={ref}>{format(armed || shown === value ? shown : shown)}</strong>
-}
-
 /**
  * Cursor spotlight: cards expose `--mx`/`--my` so a radial highlight follows
  * the pointer across their surface (see `.spot` in styles.css). Touch and
@@ -183,7 +142,7 @@ function useSpotlight() {
   useEffect(() => {
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
     if (window.matchMedia?.('(hover: none)').matches) return
-    const selector = '.use-case-card, .container-pillars > article, .runtime-grid > article, .reading-guide article, .release-strip li, .sandbox-card, .code-window, .benchmark-summary > article, .control-list article'
+    const selector = '.use-case-card, .container-pillars > article, .runtime-grid > article, .reading-guide article, .sandbox-card, .code-window, .benchmark-summary > article, .control-list article'
     const cards = Array.from(document.querySelectorAll<HTMLElement>(selector))
     for (const card of cards) card.classList.add('spot')
     const onMove = (event: PointerEvent) => {
@@ -211,26 +170,7 @@ function StarIcon() {
 // correctness section moved there).
 function ConformanceLink({ stats }: { stats: RepoStats }) {
   const result = test262Summary(stats)
-  return <a href={`${GITHUB_URL}/blob/${stats.sourceCommit ?? 'main'}/docs/CORRECTNESS.md`} target="_blank" rel="noreferrer" title={result?.detail}>{result?.label ?? 'ECMAScript compatibility'}</a>
-}
-
-function LiveRepoStrip({ stats, status }: { stats: RepoStats; status: RepoStatus }) {
-  const version = stats.releaseTag ?? 'View releases'
-  const pushed = relativeTime(stats?.pushedAt ?? stats?.latestCommitDate)
-  return (
-    <div className={`live-repo ${status === 'synced' ? 'live-repo-loaded' : ''}`} aria-label="Repository status">
-      <a className="live-repo-label" href="#updates">{status === 'synced' ? 'Synced with GitHub' : 'Saved GitHub data'}</a>
-      <a href={stats?.releaseUrl ?? RELEASE_URL} target="_blank" rel="noreferrer"><b>{version}</b> latest release</a>
-      {stats.latestCommitSha && (
-        <a href={stats.latestCommitUrl ?? COMMITS_URL} target="_blank" rel="noreferrer"><b>{stats.latestCommitSha.slice(0, 8)}</b> on {stats.branch}</a>
-      )}
-      {stats?.stars ? (
-        <a href={GITHUB_URL} target="_blank" rel="noreferrer"><b>{formatCount(stats.stars)}</b> stars</a>
-      ) : null}
-      {pushed && <span><b>updated</b> {pushed}</span>}
-      {test262Summary(stats) && <ConformanceLink stats={stats} />}
-    </div>
-  )
+  return <a href={`${GITHUB_URL}/blob/${stats.sourceCommit ?? 'main'}/docs/CORRECTNESS.md`} target="_blank" rel="noreferrer" title={result?.detail}>{result?.label.split(' ')[0] ?? 'Test262'}</a>
 }
 
 const playgroundExample = `const orders = [
@@ -246,9 +186,6 @@ const summary = orders
 
 console.log("priority orders", summary);
 console.log("total", orders.reduce((sum, order) => sum + order.total, 0));`
-
-const PLAYGROUND_BOOT_TIMEOUT_MS = 15_000
-const PLAYGROUND_RUN_TIMEOUT_MS = 6_000
 
 type PlaygroundExample = { id: string; title: string; blurb: string; source: string }
 
@@ -331,6 +268,7 @@ console.log("\\nSAVE GAME " + JSON.stringify({
   luckyEncounters: journal.filter(entry => entry.success).length,
   chapters: journal.length
 }));` },
+  ...introSamples,
   { id: 'orders', title: 'Orders summary', blurb: 'Array pipeline over a few records', source: playgroundExample },
   { id: 'sieve', title: 'Prime sieve', blurb: '1,000,000 numbers, a Uint8Array and two nested loops', source: `// Sieve of Eratosthenes: count the primes below one million.
 const limit = 1_000_000;
@@ -529,194 +467,25 @@ function ExternalLink({ className, href, children }: { className?: string; href:
   )
 }
 
-type PlaygroundStatus = 'idle' | 'loading' | 'running' | 'success' | 'error' | 'timeout'
-
-type PlaygroundWorkerMessage =
-  | { type: 'started'; runId: number }
-  | { type: 'result'; runId: number; output: string[]; elapsedMs: number }
-  | { type: 'error'; runId: number; message: string }
-
 function Playground() {
   const [exampleId, setExampleId] = useState(playgroundExamples[0].id)
   const [source, setSource] = useState(playgroundExamples[0].source)
-  const [output, setOutput] = useState('Run the sample to see console output from Zipp WASM.')
-  const [status, setStatus] = useState<PlaygroundStatus>('idle')
-  const [elapsedMs, setElapsedMs] = useState<number | null>(null)
-  const workerRef = useRef<Worker | null>(null)
-  const timerRef = useRef<number | undefined>(undefined)
-  const runIdRef = useRef(0)
-  // A Worker that has already loaded the module and executed some JavaScript, so
-  // the WebAssembly functions a run needs are compiled before the click rather
-  // than during it. It is handed to the next run and immediately replaced — a run
-  // still gets a Worker of its own, so terminating one on a deadline still
-  // discards everything that run touched.
-  const spareRef = useRef<Worker | null>(null)
-  const spareReadyRef = useRef(false)
-
-  const packageBase = () => new URL(`${import.meta.env.BASE_URL}wasm/`, document.baseURI)
-
-  // This scratchpad loads the engine's internal packaging: the wasm-bindgen glue
-  // and the module as two files in public/wasm, extracted from the release's
-  // zipp-0.0.44-javascript.wasm (`package.mjs extract`) and driven by
-  // playground.worker.ts. Pages that embed ZIPP use the public path instead,
-  // zipp.mjs plus that one .wasm, which the Embed section (EmbedSection.tsx)
-  // shows and /sandbox/playground/ runs. tests/adventure.test.mjs exercises this
-  // pair, tests/embed.test.mjs the public one.
-  //
-  // The glue and the .wasm are hash-matched halves of one artifact; a cache that
-  // serves a new .wasm beside an older glue fails instantiation with "function
-  // import requires a callable". Neither filename is fingerprinted (they are
-  // copied verbatim out of public/), so the build id is what keeps the pair
-  // together — it changes whenever either file does.
-  const wasmUrls = () => {
-    const base = packageBase()
-    const v = `?v=${__ZIPP_WASM_BUILD__}`
-    return {
-      moduleUrl: new URL(`zipp_wasm.js${v}`, base).href,
-      wasmUrl: new URL(`zipp_wasm_bg.wasm${v}`, base).href,
-    }
-  }
-
-  const stopWorker = () => {
-    window.clearTimeout(timerRef.current)
-    timerRef.current = undefined
-    workerRef.current?.terminate()
-    workerRef.current = null
-  }
-
-  const discardSpare = () => {
-    spareRef.current?.terminate()
-    spareRef.current = null
-    spareReadyRef.current = false
-  }
-
-  // V8 compiles this module's WebAssembly lazily, on first call of each function,
-  // which measured ~40 ms against ~1.2 ms for the sample's actual work. Paying it
-  // on an idle Worker ahead of time is the whole difference.
-  const prewarm = () => {
-    if (spareRef.current) return
-    const worker = new Worker(new URL('./playground.worker.ts', import.meta.url), { type: 'module' })
-    spareRef.current = worker
-    spareReadyRef.current = false
-    worker.onmessage = (event: MessageEvent<{ type?: string }>) => {
-      if (event.data?.type === 'warmed') spareReadyRef.current = true
-      // A warm-up that fails is not an error the reader should see: the run path
-      // loads the module itself and will surface anything real.
-      else if (event.data?.type === 'warm-failed') discardSpare()
-    }
-    worker.onerror = () => discardSpare()
-    worker.postMessage({ type: 'warm', ...wasmUrls() })
-  }
-
-  // Warm on intent, not on mount: the spare Worker (a 4.6 MB download and
-  // compile) starts on the first pointer, touch or keyboard focus inside the
-  // scratchpad, or with the first Run. This component only mounts once its
-  // "More JavaScript examples" disclosure is opened, and even then a reader who
-  // only looks at the samples downloads nothing.
-  const warmOnIntent = () => prewarm()
-
-  useEffect(() => () => {
-    stopWorker()
-    discardSpare()
-  }, [])
-
-  const armTimeout = (runId: number, delay: number, phase: 'boot' | 'run') => {
-    window.clearTimeout(timerRef.current)
-    timerRef.current = window.setTimeout(() => {
-      if (runId !== runIdRef.current) return
-      stopWorker()
-      setStatus(phase === 'boot' ? 'error' : 'timeout')
-      setElapsedMs(null)
-      setOutput(phase === 'boot'
-        ? 'Zipp WASM did not finish loading. Check the connection and try again.'
-        : `Execution stopped after ${(PLAYGROUND_RUN_TIMEOUT_MS / 1000).toFixed(1)} seconds. The Worker was discarded.`)
-    }, delay)
-  }
-
-  const runSource = () => {
-    stopWorker()
-    const runId = ++runIdRef.current
-
-    // Take the pre-warmed Worker if there is one, then start warming its
-    // replacement straight away so a second Run is as quick as the first.
-    const warmed = spareReadyRef.current
-    const worker = spareRef.current ?? new Worker(new URL('./playground.worker.ts', import.meta.url), { type: 'module' })
-    spareRef.current = null
-    spareReadyRef.current = false
-
-    workerRef.current = worker
-    setStatus('loading')
-    setElapsedMs(null)
-    setOutput(warmed ? 'Running in an isolated Worker…' : 'Loading the browser-safe Zipp runtime…')
-    armTimeout(runId, warmed ? PLAYGROUND_RUN_TIMEOUT_MS : PLAYGROUND_BOOT_TIMEOUT_MS, warmed ? 'run' : 'boot')
-
-    worker.onmessage = (event: MessageEvent<PlaygroundWorkerMessage>) => {
-      const message = event.data
-      if (message.runId !== runIdRef.current) return
-
-      if (message.type === 'started') {
-        setStatus('running')
-        setOutput('Running in an isolated Worker…')
-        armTimeout(runId, PLAYGROUND_RUN_TIMEOUT_MS, 'run')
-        return
-      }
-
-      stopWorker()
-      if (message.type === 'result') {
-        setStatus('success')
-        setElapsedMs(message.elapsedMs)
-        setOutput(message.output.length > 0 ? message.output.join('\n') : '(script completed with no console output)')
-      } else {
-        setStatus('error')
-        setElapsedMs(null)
-        setOutput(message.message)
-      }
-    }
-
-    worker.onerror = (event) => {
-      if (runId !== runIdRef.current) return
-      stopWorker()
-      setStatus('error')
-      setElapsedMs(null)
-      setOutput(event.message || 'The Zipp Worker could not start.')
-    }
-
-    const storySeed = exampleId === 'adventure' ? crypto.getRandomValues(new Uint32Array(1))[0] : undefined
-    worker.postMessage({ type: 'run', runId, source, storySeed, ...wasmUrls() })
-
-    prewarm()
-  }
-
-  const currentExample = playgroundExamples.find((example) => example.id === exampleId) ?? playgroundExamples[0]
+  const { output, status, statusLabel, runSource, reset, warmOnIntent } = useScratchpad(source, exampleId)
 
   const selectExample = (id: string) => {
-    const example = playgroundExamples.find((candidate) => candidate.id === id)
+    const example = playgroundExamples.find(candidate => candidate.id === id)
     if (!example) return
-    ++runIdRef.current
-    stopWorker()
+    reset()
     setExampleId(id)
     setSource(example.source)
-    setStatus('idle')
-    setElapsedMs(null)
-    setOutput(`Run "${example.title}" to see console output from Zipp WASM.`)
   }
-
   const resetSource = () => selectExample(exampleId)
-
-  const statusLabel = {
-    idle: 'ready',
-    loading: 'loading WASM',
-    running: 'running',
-    success: elapsedMs === null ? 'complete' : `complete · ${elapsedMs.toFixed(1)} ms`,
-    error: 'error',
-    timeout: 'stopped',
-  }[status]
 
   return (
     <section className="playground-section" id="javascript-scratchpad" onPointerEnter={warmOnIntent} onTouchStart={warmOnIntent} onFocus={warmOnIntent}>
       <div className="playground-heading">
         <div>
-          <p className="section-kicker">LESS TALK. MORE TINKERING.</p>
+          <p className="section-kicker">JavaScript scratchpad</p>
           <h2>Your code.<br />ZIPP’s sandbox.</h2>
         </div>
         <p>
@@ -746,7 +515,7 @@ function Playground() {
           <div className="playground-toolbar">
             <div>
               <span className="terminal-dots" aria-hidden="true"><i /><i /><i /></span>
-              <span>{currentExample.id}.js</span>
+              <span>{exampleId}.js</span>
             </div>
             <span className={`playground-status status-${status}`}><i />{statusLabel}</span>
           </div>
@@ -785,7 +554,7 @@ function Playground() {
           </div>
         </div>
       </div>
-      <p className="playground-build-note">Bundled engine: <a href={`${GITHUB_URL}/releases/tag/v0.0.44`} target="_blank" rel="noreferrer">ZIPP WASM v0.0.44</a>. Each run uses a disposable Worker with a host-enforced deadline. Repository updates do not swap the engine underneath your code.</p>
+      <p className="playground-build-note">Bundled engine: <a href={RELEASE_TAG_URL} target="_blank" rel="noreferrer">ZIPP WASM v{EMBED_RELEASE}</a>. Each run uses a disposable Worker with a host-enforced deadline. Repository updates do not swap the engine underneath your code.</p>
       <p className="playground-build-note">This scratchpad loads the engine’s internal two-file packaging. To put ZIPP in your own page, use <code>zipp.mjs</code> and one <code>.wasm</code>: see <a href="#embed">Embed ZIPP on your site</a>.</p>
     </section>
   )
@@ -808,11 +577,6 @@ function App() {
     window.addEventListener('scroll', onScroll, { passive: true })
     return () => window.removeEventListener('scroll', onScroll)
   }, [])
-
-  // The canonical capture's headline facts (src/benchmark-data.json).
-  const liveWins = benchmarkFacts.nodeWins
-  const liveAll30 = benchmarkFacts.all30
-  const liveStartup = benchmarkFacts.startupMs
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -838,6 +602,9 @@ function App() {
   }
 
   const closeMenu = () => setMenuOpen(false)
+  const improved = latestResults.apps.filter(app =>
+    [app.first, app.warm, app.wall].every(metric => metric.vsPrevious < 0)
+  ).length
 
   return (
     <div className="site-shell">
@@ -861,15 +628,11 @@ function App() {
         </button>
 
         <nav className={`nav-links ${menuOpen ? 'nav-open' : ''}`} id="primary-navigation" aria-label="Primary navigation">
-          <a href="/javascript-engine/">Docs</a>
           <a href="#playground" onClick={closeMenu}>Playground</a>
           <a href="#embed" onClick={closeMenu}>Embed</a>
-          <a href="#use-cases" onClick={closeMenu}>Containers</a>
-          <a href="/webgpu/">GPU</a>
-          <a href="#updates" onClick={closeMenu}>What’s new</a>
-          <a href="#controls" onClick={closeMenu}>Controls</a>
           <a href="#benchmarks" onClick={closeMenu}>Benchmarks</a>
-          <a href="#architecture" onClick={closeMenu}>Engine</a>
+          <a href="#docs" onClick={closeMenu}>Docs</a>
+          <a href="/journal/">Journal</a>
           <a className="nav-star" href={GITHUB_URL} target="_blank" rel="noreferrer" onClick={closeMenu}>
             <StarIcon /> Star on GitHub{stats?.stars ? ` · ${formatCount(stats.stars)}` : ''}
           </a>
@@ -884,73 +647,43 @@ function App() {
 
       <main id="main-content">
         <section className="hero section-wrap" id="top">
+          <svg className="wave-grid" aria-hidden="true" viewBox="0 0 1000 520" preserveAspectRatio="none">
+            {Array.from({ length: 30 }, (_, i) => (
+              <path key={i} d={`M0 ${345 + i * 5} C330 ${550 - i * 12}, 390 ${-40 + i * 17}, 640 ${207 + i * 6} S930 ${420 - i * 14}, 1050 ${100 + i * 5}`} />
+            ))}
+          </svg>
           <div className="hero-copy">
-            <a className="result-pill" href="#playground">
-              <span>ZIPPY INTERPRETER FOR POLYGLOT PROGRAMMING</span>
-              <strong>Run Python, PHP, Rust or JS here</strong>
-              <span aria-hidden="true">↗</span>
-            </a>
-
-            <h1>
-              One runtime.<br /><em>Polyglot by design.</em>
-            </h1>
-
+            <a className="version-link" href="/releases/"><span>v{EMBED_RELEASE}</span> What’s new in ZIPP <ArrowIcon /></a>
+            <h1>Six languages.<br /><em>One runtime.</em></h1>
             <p className="hero-intro">
-              ZIPP is a portable polyglot runtime: one modular Rust register-bytecode VM that languages compile to,
-              so programs share one runtime, one sandbox and one set of embeddings, from the native CLI
-              (with C-ABI v2 dynamic plugins) and Rust to WebAssembly in browsers, Node, Deno and Bun.
-              <strong> JavaScript (ES2025, 99.999% of Test262), TypeScript, Python 3.13 (with torch), PHP 8.x, Rust and Lua 5.4 run on it today.</strong>
-              {' '}The VM is built for more: <a href={LANGUAGES_URL} target="_blank" rel="noreferrer">how a language plugs in</a>.
+              Run JavaScript, TypeScript, Python, PHP, Rust and Lua on a single virtual machine.
+              Use the native CLI or embed a sandbox in your app with WebAssembly.
             </p>
-
             <div className="hero-actions">
-              <a className="button button-primary" href="#playground">Try the playground <span aria-hidden="true">↗</span></a>
-              <ExternalLink className="button button-secondary" href={GITHUB_URL}>Explore on GitHub</ExternalLink>
+              <a className="button button-primary" href="#playground">Try the playground <span aria-hidden="true">↓</span></a>
+              <ExternalLink className="button button-secondary" href={RELEASE_TAG_URL}>Download ZIPP</ExternalLink>
             </div>
-            <p className="hero-embed">
-              <a href="#embed">Embed it in your page</a>: one <code>.wasm</code> engine and <code>zipp.mjs</code> from
-              the <a href={`${GITHUB_URL}/releases/tag/v0.0.44`} target="_blank" rel="noreferrer">v0.0.44 release</a>, nothing to build.
-            </p>
-
-            <div className="hero-trust" aria-label="Zipp highlights">
-              <ConformanceLink stats={stats} />
-              <span><i />Native + WASM</span>
-              <a href={`${GITHUB_URL}/blob/main/LICENSE-APACHE`} target="_blank" rel="noreferrer">Open source · {stats.license ?? 'Apache-2.0'}</a>
+            <div className="hero-trust">
+              <a href={LANGUAGES_URL}>Language support</a>
+              <a href="#embed">Embed guide</a>
+              <a href={`${GITHUB_URL}/blob/main/LICENSE-APACHE`}>{stats.license ?? 'Apache-2.0'}</a>
             </div>
-
-            <LiveRepoStrip stats={stats} status={repoStatus} />
           </div>
-
-          <SandboxStack />
+          <LiveExamples />
         </section>
 
-        <section className="proof-band" aria-label="Measured native Zipp results">
-          <div className="proof-caption section-wrap"><span>NATIVE BENCHMARK SNAPSHOT</span><a href="#benchmarks">ZIPP {benchmarkFacts.version} · measured {benchmarkFacts.capturedAt} · native Windows x86-64 CLI vs Node {benchmarkFacts.engines.node} · Bun {benchmarkFacts.engines.bun} · JIT vs JIT, interpreter vs interpreter and Python vs CPython · see the evidence ↗</a></div>
-          <div className="section-wrap proof-grid">
-            <div className="proof-lead">
-              <span className="metric-index">01</span>
-              <CountUp value={liveWins} format={(v) => `${Math.round(v)} / 30`} />
-              <p>native rows faster than Node</p>
-            </div>
-            <div>
-              <span className="metric-index">02</span>
-              <CountUp value={liveAll30} format={(v) => `${v.toFixed(3)}×`} />
-              <p>native Zipp / Node · equal-row all 30</p>
-            </div>
-            <div>
-              <span className="metric-index">03</span>
-              <CountUp value={liveStartup} format={(v) => `${v.toFixed(1)} ms`} />
-              <p>median native process launch</p>
-            </div>
-            <div>
-              <span className="metric-index">04</span>
-              <CountUp value={30} format={(v) => `${Math.round(v)} / 30`} />
-              <p>byte-identical output</p>
-            </div>
+        <section className="release-strip" aria-label="Release highlights">
+          <div className="section-wrap">
+            <a href="#benchmarks"><strong>{improved} of {latestResults.apps.length}</strong><span>Apps faster than v{latestResults.previous}</span></a>
+            <a href="#embed"><strong>{formatMegabytes(ENGINES[0].bytes)}</strong><span>JavaScript Wasm</span></a>
+            <a href="#embed"><strong>{formatMegabytes(ENGINES[1].bytes)}</strong><span>JavaScript Lite Wasm</span></a>
+            <div><ConformanceLink stats={stats} /><span>Test262 conformance</span></div>
           </div>
         </section>
 
         <ProjectPlayground />
+
+        <BenchmarkSection />
 
         <EmbedSection />
 
@@ -958,7 +691,7 @@ function App() {
 
         <RepositoryActivity stats={stats} status={repoStatus} refreshing={refreshing} refresh={refresh} />
 
-        <details className="classic-examples section-wrap" onToggle={event => setClassicOpen(event.currentTarget.open)}><summary>More JavaScript examples · story generator &amp; CPU benchmarks</summary>{classicOpen && <Playground />}</details>
+        <details className="classic-examples section-wrap" onToggle={event => setClassicOpen(event.currentTarget.open)}><summary>More JavaScript examples · stories, charts and algorithms</summary>{classicOpen && <Playground />}</details>
 
         <section className="use-case-section section-wrap" id="possibilities">
           <div className="section-heading split-heading">
@@ -1035,7 +768,6 @@ function App() {
           </div>
         </section>
 
-        <BenchmarkSection />
 
         <section className="architecture-section" id="architecture">
           <div className="section-wrap">

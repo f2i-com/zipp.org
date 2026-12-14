@@ -3,6 +3,7 @@
 export interface SiteAssets {
   css: string
   journalJs: string
+  docsJs: string
 }
 export interface SiteContent {
   site: { origin: string; name: string; [key: string]: unknown }

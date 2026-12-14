@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { randomInt } from 'node:crypto'
+import { EMBED_RELEASE } from '../src/embed-data.mjs'
+import { introSamples } from '../src/introSamples.ts'
 import { injectStorySeed } from '../src/storySeed.ts'
 import { createHash } from 'node:crypto'
 import init, { Engine, zippProfile } from '../public/wasm/zipp_wasm.js'
@@ -73,10 +75,15 @@ test('the scratchpad copy and landing README describe the bundled engine', () =>
   const mib = profile.limits.approxHeapBytes / (1024 * 1024)
   assert.ok(sourceFile.includes(`${profile.limits.lifetimeSteps / 1e6}m instruction lifetime cap`))
   assert.ok(sourceFile.includes(`${mib} MiB VM heap ceiling`), `App.tsx states the ${mib} MiB heap`)
-  assert.ok(sourceFile.includes(`releases/tag/v${profile.version}\``) && sourceFile.includes(`ZIPP WASM v${profile.version}<`),
-    `App.tsx names engine v${profile.version}`)
+  assert.equal(EMBED_RELEASE, profile.version)
+  assert.ok(sourceFile.includes('href={RELEASE_TAG_URL}') && sourceFile.includes('ZIPP WASM v{EMBED_RELEASE}'),
+    'App.tsx identifies and links to the bundled release')
   const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
   const sha = createHash('sha256').update(wasmBytes).digest('hex')
   assert.ok(readme.includes(`engine is v${profile.version}, ${wasmBytes.length.toLocaleString('en-US')} raw bytes, SHA-256\n\`${sha}\``),
     'landing/README.md records the engine version, size and SHA-256')
+})
+
+test('the home page previews match the bundled JavaScript engine', () => {
+  for (const sample of introSamples) assert.equal(execute(sample.source), sample.preview, sample.id)
 })

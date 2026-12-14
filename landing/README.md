@@ -2,7 +2,7 @@
 
 React + TypeScript, with Vite and a Cloudflare Worker. The landing page introduces
 ZIPP, the Zippy Interpreter for Polyglot Programming: a portable polyglot runtime
-that runs JavaScript, TypeScript, Python 3.13, PHP 8.x and Rust today. It embeds the full folder playground and
+that runs JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4. It embeds the full folder playground and
 provides a dedicated `/playground/` route and a `/sandbox/playground/` route.
 Existing SoftN/FormLogic container showcases, repository activity, dated native benchmarks
 and the optional JavaScript story scratchpad remain available.
@@ -20,13 +20,13 @@ content (unique titles, description lengths, dates, internal links, feed shape).
 See `site/README.md` for the block types and editing rules. The canonical origin
 is `https://www.zipp.org`; the apex domain should redirect to it at the edge.
 
-## Full Python / JavaScript project playground
+## Project playground
 
 `/playground` opens the same folder-based UI as `crates/zipp-wasm/playground`:
 local folder/file loading, samples, source editor, entry selection, arguments,
 canvas, console, autosave, run/stop, and WebGL2/WebGPU selection for Python graphs.
 Files are read into a browser virtual filesystem, not sent to a server to execute.
-The page runs a Python-enabled Zipp WASM engine. Eager `torch` runs on the CPU;
+The picker includes 24 projects and supports search and keyboard navigation. JavaScript and Python share one engine. PHP and Rust load their own modules on demand. Eager `torch` runs on the CPU;
 experimental `torch.compile` runs GPU inference and dense training steps (SGD with
 momentum, Adam or AdamW; relu, gelu, sigmoid, tanh, softmax and cross-entropy), and
 browser GPU graphs use `zipp_gpu`. JavaScript guest GPU requests are not yet wired
@@ -36,22 +36,27 @@ into the stock playground, as described in the main README.
 and selected examples into `public/` before dev/build. The paired engine files
 under `public/playground-runtime/` are committed and SHA-256 checked against their
 manifest, so a clean checkout can build without Rust or downloading WASM.
-To update that pair after rebuilding `crates/zipp-wasm/dist/all/`, run:
+Use an unpacked release directory with the single-file engines, the extracted
+embed kit folder and `SHA256SUMS`. Verify each download first. Set
+`zippEngineRelease` in `package.json` and `EMBED_RELEASE` in `src/embed-data.mjs`
+to the same version, then refresh the Python pair and the sandbox from `landing/`.
 
 ```sh
-node scripts/sync-playground.mjs --refresh-engine
+release=../target/release-files
+node ../crates/zipp-wasm/embed-kit/package.mjs extract "$release/zipp-0.0.49-javascript-python.wasm" ../target/python-pair
+node scripts/sync-playground.mjs --refresh-engine --engine-dir ../target/python-pair --require-release
+node scripts/sync-sandbox.mjs "$release"
 ```
 
-The pair must be a LABELLED build of the release the site announces. The sync
-script warns whenever `manifest.profile.version` differs from
-`landing/package.json`, or `profile.source.sha` is null (an unlabelled local
-build), and `--require-release` turns that warning into an error; `ci.yml`'s
-landing job runs it that way. An unlabelled pair once served the public
-`/playground` for a day with a class-method closure bug that the release it
-claimed had already fixed. The simplest correct refresh is to unpack the
-`zipp-wasm-<version>-web-python` release asset (verify its `SHA256SUMS`), copy
-its `zipp_wasm.js` and `zipp_wasm_bg.wasm` into `crates/zipp-wasm/dist/all/`,
-then run the command above.
+The sync script validates the Python module’s recorded version and source
+commit. Without `--engine-dir` it reads `crates/zipp-wasm/dist/all/`.
+Extract the full JavaScript and Rust modules into `public/wasm/` and
+`public/playground-runtime/rust/` respectively, copying only `zipp_wasm.js` and
+`zipp_wasm_bg.wasm`. The container demo uses the **complete** Lite and PHP
+modules alongside their extracted glue in `public/container-demo/runtime/engines/`.
+Update the container URLs, the byte counts in `src/embed-data.mjs` and the
+release table in `site/content.json`. Finish with `npm run compress:engines`,
+`node scripts/build-embed-starter.mjs` and `npm run build`.
 
 The landing's iframe and dedicated route load the same public files. The old
 JavaScript-only story scratchpad loads only when expanded. The native NCA research
@@ -63,8 +68,8 @@ project is maintained separately at https://github.com/f2i-com/neuralautomata.co
 `/playground/`) edits JavaScript and runs it in a sandbox made by the embed kit's
 loader, `zipp.mjs`, with a switch for each permission (storage, files, network,
 host functions) and each limit (steps, time), and shows the output and any
-refusal or timeout. It needs a release that publishes single-file engines
-(0.0.26 or later). Copy one in from the release files, then build:
+refusal or timeout. The checked-in sandbox uses the v0.0.49 single-file
+JavaScript engine. To refresh it, point the sync script at the release files.
 
 ```sh
 node scripts/sync-sandbox.mjs <dir>   # zipp-<v>-javascript.wasm and zipp.mjs or the unpacked embed kit
@@ -74,9 +79,8 @@ node scripts/sync-sandbox.mjs --check # the files match public/sandbox/manifest.
 The script checks the module's own `zipp.meta` record and the kit's
 `modules.json` and `SHA256SUMS`, copies `zipp.mjs` and the module into
 `public/sandbox/`, and writes `manifest.json` (`version`, `file`, `sha256`, the
-commit and the loader's hash); the page reads it to find the module. Without a
-manifest the page says the sandbox is available once 0.0.26 is published. The
-landing tests check that `public/sandbox/` holds a complete engine or none.
+commit and the loader's hash). The page reads the manifest to find the module.
+The landing tests check that `public/sandbox/` holds a complete engine or none.
 
 ## Embed section and starter project
 
@@ -171,35 +175,19 @@ cannot fetch live repository facts. Normal builds work without network access.
 
 ## Evidence and engine provenance
 
-The benchmark section's figures come from `src/benchmark-data.json`, which
-`python scripts/import-benchmarks.py` (run from the repository root as
-`python landing/scripts/import-benchmarks.py`) writes from the 29 October 2026
-captures and nothing else:
+The home page starts with the [published Windows benchmark](../bench/comparison/0.0.49.md).
+The interactive charts show first calls, warm calls and whole processes for
+LinkeDOM, Defuddle and WebforAI. Historical JIT, interpreter, Python and
+bundle comparisons retain their original versions and dates.
 
-- JIT against JIT, the canonical PGO build of the 0.0.31 engine (`zipp 0.0.31`,
-  clean source `fcfb1934`, the release tag): `../bench/real13_fcfb1934_pgo_2026-10-29.json` and
-  `../bench/hostile/head_clean_fcfb1934_pgo_2026-10-29.json`
-- interpreter against interpreter, the same binary with no native code
-  (`ZIPP_NOJIT=1 ZIPP_NO_RX_JIT=1`): `../bench/comparison/interp_real13_fcfb1934_2026-10-29.json` and
-  `../bench/comparison/interp_hostile17_fcfb1934_2026-10-29.json`
-- Python against CPython, the published release binary: `../bench/python/cpython_fcfb1934_2026-10-29.json`
-  and `../bench/python/cpython_nojit_fcfb1934_2026-10-29.json`
-- the release build as downloaded: `../bench/comparison/release_real13_fcfb1934_2026-10-29.json` and
-  `../bench/comparison/pgo_ab_real13_fcfb1934_fcfb1934_2026-10-29.json`
+Run `python landing/scripts/import-benchmarks.py` from the repository root to
+regenerate `src/benchmark-data.json`. Add `--check` to verify the checked-in data
+without modifying it. See [the benchmark guide](../bench/README.md) for the
+underlying evidence and reproduction steps.
 
-The importer checks that the canonical pair is publishable and exact, and that
-replaying the saved observations through `tools/bench.py` reproduces the
-capture's own geomeans before it derives the Bun and Deno ones;
-`--check` reports whether the committed data is current. The page states only
-what the data says (counts and directions are computed), so a new capture
-needs no hand edits there; the `/benchmarks/` page in `site/content.json`,
-`docs/PERFORMANCE.md` and the root README quote the same figures. The previous
-canonical pairs (`84012a2d`, 21 October 2026, recorded as v0.0.28, `f1739644`, 18 October
-2026, v0.0.26, and `fa8e3b86`, 15 October 2026, v0.0.24) stay in
-`../bench/` as prior series points.
-
-The optional JavaScript story scratchpad's browser engine is v0.0.44, 4,854,269 raw bytes, SHA-256
-`c37fe12531c101063cda412364a0ea99f4979d644aed9eef708f98cfe7b7a03d`.
+The JavaScript editor at the top of the page and the story scratchpad share
+the same Worker implementation. The browser engine is v0.0.49, 4,244,321 raw bytes, SHA-256
+`d0d49a338ecb727673262d478e4fa6c010632c48344c302edbb85f106f03a781`.
 Its file pair is fingerprinted together in Vite configuration to avoid loading
 mismatched glue and WASM files. Each run uses a disposable Worker, a 6-second
 host deadline, and the module's instruction and heap limits.

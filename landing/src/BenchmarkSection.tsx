@@ -175,7 +175,80 @@ const READING: Record<Mode, { title: string; copy: string }[]> = {
   ],
 }
 
+type Metric = 'first' | 'warm' | 'wall'
+const latest = data.latest
+export { latest as latestResults }
+const engineLabels = [`ZIPP ${latest.version}`, `ZIPP ${latest.previous}`, `Node.js ${latest.node}`]
+const metricDescriptions = {
+  first: 'Time for the first call after all packages have loaded.',
+  warm: `Median time for a single call across ${latest.iters} warm calls per process.`,
+  wall: `Time to start a process, import the packages, run ${latest.iters + 1} calls and exit.`,
+}
+
+function ReleaseChart() {
+  const [metric, setMetric] = useState<Metric>('warm')
+  const [baseline, setBaseline] = useState<'previous' | 'node'>('previous')
+  const comparedWith = engineLabels[baseline === 'previous' ? 1 : 2]
+  return (
+    <div className="release-bench">
+      <div className="chart-settings">
+        <Tabs<Metric> label="Measurement" options={[[ 'first', 'First call' ], ['warm', 'Warm call'], ['wall', 'Whole process']]} value={metric} onChange={setMetric} />
+        <label>Compare with
+          <select value={baseline} onChange={e => setBaseline(e.target.value === 'previous' ? 'previous' : 'node')}>
+            <option value="previous">{engineLabels[1]}</option>
+            <option value="node">{engineLabels[2]}</option>
+          </select>
+        </label>
+      </div>
+      <p className="chart-note">{metricDescriptions[metric]} Each app has its own scale. Shorter bars mean less time.</p>
+      <div className="release-plots" aria-live="polite">
+        {latest.apps.map(app => {
+          const result = app[metric]
+          const change = baseline === 'previous' ? result.vsPrevious : result.vsNode
+          const max = Math.max(result.current, result[baseline])
+          return (
+            <article key={app.id}>
+              <h3>{app.name}</h3>
+              {(['current', baseline] as const).map(key =>
+                <div key={key} className={`timing timing-${key}`}>
+                  <div><span>{key === 'current' ? engineLabels[0] : comparedWith}</span>
+                    <strong>{Number(result[key].toFixed(metric === 'wall' ? 2 : 3)).toLocaleString('en-US')} ms</strong></div>
+                  <div aria-hidden="true"><i style={{ width: `${100 * result[key] / max}%` }} /></div>
+                </div>
+              )}
+              <p className={change < 0 ? 'less-time' : 'more-time'}>{Math.abs(change).toFixed(2)}% {change < 0 ? 'less' : 'more'} time than {comparedWith}</p>
+            </article>
+          )
+        })}
+      </div>
+      <div className="bench-method">
+        <p>Published Windows x86-64 binaries · {longDate(latest.measuredAt)} · Ryzen 9 9950X3D. Medians from {latest.reps} runs per app and engine, with output verified.</p>
+        <a href="/benchmarks/">All results &amp; methodology <Arrow /></a>
+      </div>
+    </div>
+  )
+}
+
 export function BenchmarkSection() {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <section className="benchmark-section section-wrap" id="benchmarks">
+      <div className="benchmark-heading">
+        <div>
+          <p className="section-kicker">Performance · v{latest.version}</p>
+          <h2>How fast are real apps?</h2>
+        </div>
+      </div>
+      <ReleaseChart />
+      <details className="bench-archive" onToggle={event => setExpanded(event.currentTarget.open)}>
+        <summary>Historical comparisons · JIT, interpreters, Python and bundles</summary>
+        {expanded && <HistoricalBenchmarks />}
+      </details>
+    </section>
+  )
+}
+
+function HistoricalBenchmarks() {
   const [mode, setMode] = useState<Mode>('jit')
   const [v040View, setV040View] = useState<V040View>('apps')
   const [suite, setSuite] = useState<Suite>('normal')
@@ -204,18 +277,7 @@ export function BenchmarkSection() {
   const releaseGaps = releaseRows.filter((row) => row.t.quickjs !== null && row.t.current >= row.t.quickjs)
 
   return (
-    <section className="benchmark-section section-wrap" id="benchmarks">
-      <div className="benchmark-heading">
-        <div>
-          <p className="section-kicker">Measured native performance</p>
-          <h2>Fast where it counts. Honest where work remains.</h2>
-        </div>
-        <div className="benchmark-statement">
-          <strong>{jit.nodeWins}<span>/30</span></strong>
-          <p>rows faster than Node · every gap visible</p>
-        </div>
-      </div>
-
+    <>
       {mode === 'v040' ? (
         <p className="benchmark-capture-note">
           Measured November 2026 on native Windows x86-64 · ZIPP 0.0.40 (non-PGO fat-LTO) vs published PGO ZIPP 0.0.39 · Node.js v24.19.0 · Bun · Deno · CPython 3.13 · byte-identical output across all runs. From{' '}
@@ -697,6 +759,6 @@ export function BenchmarkSection() {
           <Link href={ROADMAP_URL}>What is next</Link>
         </div>
       </div>
-    </section>
+    </>
   )
 }

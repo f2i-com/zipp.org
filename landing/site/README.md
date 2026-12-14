@@ -20,6 +20,7 @@ feed (`/journal/feed.xml`) and its search index (`/journal/index.json`).
 | `render.mjs` | JSON → HTML/XML. Pure; used by the Vite plugin and by `tests/site.test.mjs` |
 | `vite-plugin.ts` | Emits the pages into the client bundle on build; serves them on request in dev |
 | `site.css` | The stylesheet, fingerprinted on build. System fonts only (the CSP allows no external assets) |
+| `docs.js` | Optional copy buttons and keyboard handling for the guides menu |
 | `journal-search.js` | Client-side search and tag filtering for `/journal/`; the page works without it |
 
 ## Editing content

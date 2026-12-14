@@ -209,6 +209,7 @@ ${robots ? `<meta name="robots" content="${escapeAttr(robots)}">
 ` : ''}${keywords?.length ? `<meta name="keywords" content="${escapeAttr(keywords.join(', '))}">\n` : ''}<link rel="canonical" href="${linkHrefAttr(canonical)}">
 <link rel="icon" href="/zipp-bolt.svg" type="image/svg+xml">
 <link rel="stylesheet" href="${assetPathAttr(assets.css)}">
+<script src="${assetPathAttr(assets.docsJs)}" defer></script>
 <link rel="alternate" type="application/rss+xml" title="${escapeAttr(site.name)} engineering journal" href="${linkHrefAttr(site.origin + '/journal/feed.xml')}">
 <meta name="theme-color" content="#101016">
 <meta name="color-scheme" content="dark">
@@ -231,9 +232,18 @@ ${dateModified ? `<meta property="article:modified_time" content="${escapeAttr(d
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
   <a class="brand" href="/"><img src="/zipp-bolt.svg" alt="" width="28" height="28"><span>${escapeHtml(site.name)}</span></a>
-  <nav class="site-nav" aria-label="Documentation">${site.nav
-    .map(item => `<a href="${linkHrefAttr(item.href)}"${item.href === canonicalPath ? ' aria-current="page"' : ''}>${escapeHtml(item.label)}</a>`)
-    .join('')}</nav>
+  <nav class="site-nav" aria-label="Documentation">
+    <details class="site-topics">
+      <summary>Guides</summary>
+      <div>${site.nav.map(item => `<a href="${linkHrefAttr(item.href)}"${item.href === canonicalPath ? ' aria-current="page"' : ''}>${escapeHtml(item.label)}</a>`).join('')}
+        <a href="/embedding/">Embedding</a><a href="/sandbox/">Sandbox</a>
+      </div>
+    </details>
+    <a href="/benchmarks/">Benchmarks</a>
+    <a href="/releases/">Releases</a>
+    <a href="/journal/">Journal</a>
+    <a class="try-link" href="/playground/">Playground ↗</a>
+  </nav>
 </header>
 ${body}
 <footer class="site-footer">

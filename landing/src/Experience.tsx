@@ -1,33 +1,5 @@
+import { EMBED_RELEASE } from './embed-data.mjs'
 import { useState } from 'react'
-
-const layers = [
-  { name: 'JS, TS, Python, PHP & Rust', label: '01 / YOUR SOURCE', symbol: '{ }', copy: 'Write JavaScript, TypeScript/TSX, Python 3.13, PHP 8.x, or Rust. Every frontend compiles directly into ZIPP’s own register VM bytecode — no external interpreter or transpiler.' },
-  { name: 'ZIPP VM + WASM', label: '02 / THE ENGINE', symbol: 'ϟ', copy: 'Native CLI runs an x86-64/ARM64 tiered JIT; browsers run the pure-safe-Rust WebAssembly engine inside isolated Workers with step, heap, and timeout ceilings.' },
-  { name: 'Host Bridges & Containers', label: '03 / GPU, SQL & SANDBOX', symbol: '</>', copy: 'Composable addAppBridge plugins expose WebGPU/WebGL2 compute, XDB SQLite 3, and closed Shadow DOM containers (like SoftN and FormLogic) while keeping the audited 51-function WASM surface closed.' },
-]
-
-export function SandboxStack() {
-  const [active, setActive] = useState(1)
-
-  return (
-    <aside className="stack-lab" aria-label="Explore how ZIPP runs five languages on one VM">
-      <div className="lab-heading"><span className="lab-label">ONE ENGINE. FIVE LANGUAGES.</span><span aria-hidden="true">✳</span></div>
-      <div className="stack-caption"><span>JS, Py, PHP, Rust.</span><span>One ZIPP VM.</span></div>
-      <p className="stack-hint">Choose a layer to see where the work happens.</p>
-      <div className="stack-layers" aria-label="Choose a runtime layer">
-        {layers.map((layer, index) => (
-          <button type="button" key={layer.name} className={`stack-layer stack-layer-${index}`} aria-pressed={active === index} aria-controls="stack-explanation" onClick={() => setActive(index)}>
-            <span className="layer-symbol" aria-hidden="true">{layer.symbol}</span>
-            <span><small>{layer.label}</small><strong>{layer.name}</strong></span>
-            <span className="layer-select" aria-hidden="true">{active === index ? '−' : '+'}</span>
-          </button>
-        ))}
-      </div>
-      <div className="stack-explanation" id="stack-explanation" aria-live="polite"><span className="lab-label">PEEK INSIDE / 0{active + 1}</span><p>{layers[active].copy}</p></div>
-      <a className="lab-link" href="#playground">Give the real engine a spin <span aria-hidden="true">↗</span></a>
-    </aside>
-  )
-}
 
 const projects = [
   {
@@ -64,7 +36,7 @@ const containerStack = [
   {
     name: 'ZIPP WASM VMs',
     role: 'Frontend + Backend Workers',
-    detail: 'Two isolated ZIPP v0.0.44 Workers separate UI from backend: frontend JS/TS runs in zipp-javascript-lite (or full JS/TS), while PHP 8, Rust, JS/TS, or Python API routes run in a dedicated Backend Worker under strict instruction, heap, and timeout ceilings.',
+    detail: 'Two isolated ZIPP Workers separate UI from backend: frontend JS/TS runs in zipp-javascript-lite (or full JS/TS), while PHP 8, Rust, JS/TS, or Python API routes run in a dedicated Backend Worker under strict instruction, heap, and timeout ceilings.',
   },
   {
     name: 'XDB SQLite 3',
@@ -160,11 +132,11 @@ export function ProjectShowcase() {
             <p>
               Launch <strong>Kiln &amp; Wheel Pottery Studio</strong> (9.9 KB: HTML/JS frontend + PHP 8 PDO backend + SQLite 3) or{' '}
               <strong>BrewDesk Café Ops</strong> (242 KB: Slim 4 + PHP 8 + SQLite 3 FormLogic Marketplace pack).
-              Every booking, ticket, and SQL query runs completely in your browser inside isolated ZIPP v0.0.44 WebAssembly Workers — no external server.
+              Every booking, ticket, and SQL query runs completely in your browser inside isolated ZIPP v{EMBED_RELEASE} WebAssembly Workers — no external server.
             </p>
           </div>
           <div className="container-demo-actions">
-            <a className="button button-secondary" href={`/container-demo/?app=${demoApp}&v=0.0.44`} target="_blank" rel="noreferrer">
+            <a className="button button-secondary" href={`/container-demo/?app=${demoApp}&v=${EMBED_RELEASE}`} target="_blank" rel="noreferrer">
               Open full screen ↗
             </a>
             <a className="text-link" href="https://formlogic.com/#live-demo" target="_blank" rel="noreferrer">
@@ -176,8 +148,8 @@ export function ProjectShowcase() {
         {demoOpen ? (
           <iframe
             className="container-demo-frame"
-            src={`/container-demo/?app=${demoApp}&v=0.0.44`}
-            title="Live FormLogic SoftN container running on ZIPP v0.0.44 WebAssembly"
+            src={`/container-demo/?app=${demoApp}&v=${EMBED_RELEASE}`}
+            title={`Live FormLogic SoftN container running on ZIPP v${EMBED_RELEASE} WebAssembly`}
           />
         ) : (
           <div className="container-demo-standby">
@@ -185,13 +157,13 @@ export function ProjectShowcase() {
               <div>
                 <small>FRONTEND WORKER</small>
                 <strong>HTML / JS UI → Closed Shadow DOM</strong>
-                <span>ZIPP v0.0.44 JS-Lite · no host window</span>
+                <span>ZIPP v{EMBED_RELEASE} JS-Lite · no host window</span>
               </div>
               <span aria-hidden="true">→</span>
               <div>
                 <small>BACKEND WORKER</small>
                 <strong>fetch("/api/*") → PHP 8 SAPI</strong>
-                <span>ZIPP v0.0.44 PHP · virtual VFS &amp; cookies</span>
+                <span>ZIPP v{EMBED_RELEASE} PHP · virtual VFS &amp; cookies</span>
               </div>
               <span aria-hidden="true">→</span>
               <div>

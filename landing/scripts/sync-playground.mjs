@@ -41,7 +41,10 @@ const runtime = path.join(output, 'playground-runtime')
 const names = ['zipp_wasm.js', 'zipp_wasm_bg.wasm']
 if (process.argv.includes('--refresh-engine')) {
   await mkdir(runtime, { recursive: true })
-  for (const name of names) await copyFile(path.join(root, 'crates/zipp-wasm/dist/all', name), path.join(runtime, name))
+  const dir = process.argv.indexOf('--engine-dir')
+  if (dir !== -1 && !process.argv[dir + 1]) throw Error('--engine-dir requires a directory')
+  const input = dir === -1 ? path.join(root, 'crates/zipp-wasm/dist/all') : path.resolve(process.argv[dir + 1])
+  for (const name of names) await copyFile(path.join(input, name), path.join(runtime, name))
   const wasm = await import(pathToFileURL(path.join(runtime, names[0])))
   await wasm.default({ module_or_path: await readFile(path.join(runtime, names[1])) })
   const files = Object.fromEntries(await Promise.all(names.map(async name => [name, hash(await readFile(path.join(runtime, name)))])))

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
+import { EMBED_RELEASE } from './embed-data.mjs'
 
 const PLAYGROUND_URL = '/playground/'
 
 /**
  * The folder playground, framed from /playground/. That page starts its engine
  * Worker as soon as it loads, and the Worker fetches the JavaScript + Python
- * engine (8.4 MB, about 2 MB compressed), so the frame is created on intent
+ * engine, so the frame is created on intent
  * rather than on page load: when the reader points at, touches or tabs into
  * this section, keeps it in view for a moment, follows a #playground link, or
  * presses the button. `loading="lazy"` was not enough: Chromium's lazy-frame
@@ -55,28 +56,27 @@ export function ProjectPlayground() {
         want()
       }}>
       <div className="project-playground-heading">
-        <div><p className="section-kicker">YOUR FILES. FIVE LANGUAGES.</p><h2 id="project-playground-title">Python, PHP, Rust or JS.<br />Bring the whole folder.</h2></div>
-        <p>Load a local project or pick a built-in Python 3.13, PHP 8.x, Rust, or JavaScript sample and run it on ZIPP v0.0.44 WASM.
-          Edit code, browse data, watch the canvas, and select WebGL2 or WebGPU
-          for supported Torch inference, SGD training and Python compute graphs. Files stay in your browser.</p>
+        <div><p className="section-kicker">Playground · ZIPP v{EMBED_RELEASE}</p><h2 id="project-playground-title">Try a sample.<br />Bring a whole folder.</h2></div>
+        <p>Run Python, JavaScript, PHP or Rust in your browser. Open <strong>Samples</strong> and search for
+          <strong>maze</strong> to solve a puzzle in Python. Edit <code>maze.txt</code>, move a wall and press
+          <strong>Run</strong> to see the route change. Your files stay on this device.</p>
       </div>
       <div className="project-playground-links">
         <a className="button button-primary" href={PLAYGROUND_URL} target="_blank" rel="noreferrer">Open full playground ↗</a>
         <a href="https://github.com/f2i-com/zipp.org/blob/main/crates/zipp-wasm/playground/README.md" target="_blank" rel="noreferrer">Examples &amp; API guide ↗</a>
-        <span>Try Samples → Python, PHP 8, Rust, or GPU → Run</span>
+        <span>Try “rosette”, “Base64”, “restock” or “compression” in Samples.</span>
       </div>
       {wanted ? (
-        <iframe ref={frameRef} className="project-playground-frame" src={PLAYGROUND_URL} title="Zipp folder playground: Python, PHP 8, Rust, JavaScript and browser GPU" />
+        <iframe ref={frameRef} className="project-playground-frame" src={PLAYGROUND_URL} title="ZIPP folder playground for Python, PHP 8, Rust, JavaScript and browser GPU" />
       ) : (
         <div ref={holderRef} className="project-playground-frame project-playground-standby">
-          <p><strong>The playground loads when you get here.</strong> It boots the JavaScript + Python v0.0.44 engine
-            (9.6 MB raw, 2.2 MB Brotli; PHP 8 and Rust engines load lazily only when you run a <code>.php</code> or <code>.rs</code> sample), so it waits until you scroll to it, point at it or ask.</p>
+          <p><strong>The playground loads on demand.</strong> Scroll here to start the JavaScript and Python engine.
+            The PHP and Rust engines download on their first run.</p>
           <button type="button" className="button button-secondary" onClick={() => { setFocusFrame(true); want() }}>Load the playground here</button>
         </div>
       )}
-      <p className="project-playground-note">Every language runs inside isolated ZIPP v0.0.44 WebAssembly Workers with execution deadlines.
-        Browser GPU support depends on your hardware and browser; the console reports the actual backend.
-        Eager Torch supports CPU training. Experimental <code>torch.compile</code> supports GPU inference and dense training steps with SGD, momentum, Adam or AdamW; results arrive through a callback. Try Samples → Python: Torch ML training (GPU), PHP 8: enums &amp; multi-file, or Rust: multi-file mod + serde_json.</p>
+      <p className="project-playground-note">Programs run in isolated WebAssembly Workers with time limits.
+        Search for <strong>Torch</strong> to train a small model or run inference. The console shows which GPU or CPU backend your browser uses.</p>
     </section>
   )
 }

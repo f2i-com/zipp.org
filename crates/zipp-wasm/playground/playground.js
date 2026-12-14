@@ -1,4 +1,4 @@
-// The Zipp playground page: a project of .py or .js files in the sidebar, an
+// The ZIPP playground page: a Python, JavaScript, PHP or Rust project, an
 // editor, and a canvas + console fed by the engine running in
 // engine.worker.js. See README.md for the program contract (`ui`, `draw`,
 // `update`, `on_click`, `on_key`).
@@ -29,6 +29,213 @@ const SAMPLES = {
   javascript: { name: "js-balls", entry: "main.js", base: "../../../examples/js/project/", files: ["physics.js", "main.js"] },
   ant: { name: "langtons-ant", entry: "main.py", base: "../../../examples/python/langtons_ant/", files: ["main.py", "rules.py"] },
   gpu: { name: "gpu-compute", entry: "main.py", base: "../../../examples/python/gpu/", files: ["main.py", "life.py"] },
+  "js-rosette": {
+    name: "js-rosette",
+    entry: "main.js",
+    inline: {
+      "main.js": `// Change petals to 5 or 13 and run again to redraw the pattern.
+const petals = 9;
+const inks = ["#4585ff", "#41d7ec", "#ab93ff", "#ff8eac", "#ffd589"];
+ui.canvas(480, 320);
+ui.clear("#101326");
+
+// Trace a closed polar curve, rotating each smaller copy.
+for (let layer = 0; layer < inks.length; layer++) {
+  let x, y;
+  for (let step = 0; step <= 540; step++) {
+    const t = 2 * Math.PI * step / 540;
+    const r = (112 - layer * 13) * (1 + 0.33 * Math.cos(petals * t));
+    const angle = t + layer * 0.12;
+    const nx = 240 + r * Math.cos(angle);
+    const ny = 160 + r * Math.sin(angle);
+    if (step > 0) ui.line(x, y, nx, ny, inks[layer]);
+    x = nx;
+    y = ny;
+  }
+}
+console.log(petals, "petals in", inks.length, "layers");
+`,
+    },
+  },
+  "js-packet": {
+    name: "js-sensor-packet",
+    entry: "main.js",
+    inline: {
+      "main.js": `// A sensor sends a station ID and a signed temperature in tenths.
+// Try a negative reading or change the station ID.
+const station = 42;
+const celsius = -3.5;
+const packet = new Uint8Array(4);
+const view = new DataView(packet.buffer);
+view.setUint16(0, station, true); // little endian
+view.setInt16(2, Math.round(celsius * 10), true);
+
+// Encode the bytes directly, without building a string byte by byte.
+const message = packet.toBase64();
+console.log("Hex", packet.toHex());
+console.log("Base64", message);
+const received = Uint8Array.fromBase64(message);
+const decoded = new DataView(received.buffer);
+console.log("Station", decoded.getUint16(0, true));
+console.log("Temperature", decoded.getInt16(2, true) / 10, "°C");
+`,
+    },
+  },
+  "py-maze": {
+    name: "py-maze",
+    entry: "main.py",
+    inline: {
+      "maze.txt": `###############
+#S....#.......#
+#.###.#.#####.#
+#...#...#...#.#
+###.#####.#.#.#
+#...#.....#...#
+#.###.#######.#
+#.....#......E#
+###############
+`,
+      "main.py": `# Edit maze.txt to add walls (#) or open shortcuts (.).
+import ui
+
+with open("maze.txt") as f:
+    grid = f.read().splitlines()
+
+def find(marker):
+    for y, row in enumerate(grid):
+        if marker in row:
+            return (row.index(marker), y)
+    raise ValueError("Missing " + marker)
+
+def neighbours(x, y):
+    for a, b in [(x + 1, y), (x, y + 1), (x - 1, y), (x, y - 1)]:
+        if 0 <= b < len(grid) and 0 <= a < len(grid[b]) and grid[b][a] != "#":
+            yield (a, b)
+
+# Breadth-first search visits every distance in order.
+start, end = find("S"), find("E")
+queue = [start]
+parent = {start: None}
+for cell in queue:
+    if cell == end:
+        break
+    for near in neighbours(*cell):
+        if near not in parent:
+            parent[near] = cell
+            queue.append(near)
+
+ui.canvas(32 * len(grid[0]), 32 * len(grid))
+ui.clear("#101326")
+for y, row in enumerate(grid):
+    for x, tile in enumerate(row):
+        if tile == "#":
+            ui.rect(32*x + 1, 32*y + 1, 30, 30, "#354775")
+
+if end in parent:
+    steps = 0
+    cell = end
+    while cell != start:
+        x, y = cell
+        cell = parent[cell]
+        a, b = cell
+        ui.line(32*x + 16, 32*y + 16, 32*a + 16, 32*b + 16, "#44dcf3")
+        steps += 1
+    print("Shortest path", steps, "steps")
+else:
+    print("No path found")
+for (x, y), colour in [(start, "#61efb8"), (end, "#ff9c6c")]:
+    ui.circle(32*x + 16, 32*y + 16, 9, colour)
+`,
+    },
+  },
+  "py-stream": {
+    name: "py-rolling-average",
+    entry: "main.py",
+    inline: {
+      "main.py": `# Adjust the smoothing window, then inspect averages.json in Files.
+import json
+
+def moving_average(readings, window):
+    if window < 1:
+        raise ValueError("Use a positive window")
+    recent = []
+    total = 0
+    for n in readings:
+        recent.append(n)
+        total += n
+        if len(recent) > window:
+            total -= recent.pop(0)
+        if len(recent) == window:
+            yield round(total / window, 1)
+
+samples = [12, 14, 16, 30, 20, 19, 18, 16]
+averages = list(moving_average(samples, 3))
+for value in averages:
+    print(value, "#" * int(value))
+with open("averages.json", "w") as f:
+    f.write(json.dumps(averages))
+print("Saved", len(averages), "averages")
+`,
+    },
+  },
+  "php-restock": {
+    name: "php-restock",
+    entry: "index.php",
+    inline: {
+      "index.php": `<?php
+// Change the stock targets to recalculate the order.
+$inventory = '[
+    {"name":"Coffee", "stock":3, "target":12},
+    {"name":"Tea",    "stock":9, "target":8},
+    {"name":"Cocoa",  "stock":2, "target":7}
+]';
+$order = [];
+foreach (json_decode($inventory, true) as $item) {
+    $need = $item['target'] - $item['stock'];
+    if ($need > 0) {
+        $order[$item['name']] = $need;
+    }
+}
+arsort($order);
+foreach ($order as $name => $units) {
+    echo "$name x $units\\n";
+}
+echo "Total units " . array_sum($order) . "\\n";
+`,
+    },
+  },
+  "rust-runs": {
+    name: "rust-run-length",
+    entry: "main.rs",
+    inline: {
+      "main.rs": `// Store each run as one colour index and a repetition count.
+// Try alternating indices to see when this takes more space.
+fn encode(pixels: &[u8]) -> Vec<(u8, u8)> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < pixels.len() {
+        let colour = pixels[start];
+        let mut end = start + 1;
+        while end < pixels.len() && pixels[end] == colour && end - start < 255 {
+            end += 1;
+        }
+        runs.push((colour, (end - start) as u8));
+        start = end;
+    }
+    runs
+}
+
+fn main() {
+    let pixels = vec![2, 2, 2, 2, 7, 7, 7, 3, 3, 3, 3, 3];
+    let runs = encode(&pixels);
+    for (colour, count) in &runs {
+        println!("Colour {} x {}", colour, count);
+    }
+    println!("{} bytes to {} bytes", pixels.len(), runs.len() * 2);
+}
+`,
+    },
+  },
   "py-html": {
     name: "py-html-markdown",
     entry: "main.py",
@@ -38,12 +245,12 @@ import re, textwrap
 
 HTML = """
 <article>
-  <h1>ZIPP v0.0.44 Release Notes</h1>
+  <h1>ZIPP v0.0.49 Release Notes</h1>
   <p>One <strong>Rust register VM</strong> running <em>JavaScript, TypeScript, Python 3.13, PHP 8.x,</em> and <em>Rust</em>.</p>
   <ul>
-    <li>23 new Python stdlib modules including <code>html.parser</code> and <code>textwrap</code></li>
-    <li>Native x86-64 JIT &amp; pure-safe-Rust WebAssembly sandbox</li>
-    <li>Composable <code>addAppBridge</code> plugins for GPU &amp; SQLite 3</li>
+    <li>Lower memory use when building long JavaScript strings</li>
+    <li>Smaller Full and Lite JavaScript WebAssembly modules</li>
+    <li>Faster integer range loops in Python generators</li>
   </ul>
   <p>Read more at <a href="https://www.zipp.org/benchmarks/">zipp.org/benchmarks</a>.</p>
 </article>
@@ -459,7 +666,7 @@ fn main() {
         Task::new(1, "Compile Rust to ZIPP bytecode", "vm", true),
         Task::new(2, "Add PHP & Rust playground samples", "web", true),
         Task::new(3, "Embed FormLogic SoftN container", "web", true),
-        Task::new(4, "Ship v0.0.44 release binaries", "ci", true),
+        Task::new(4, "Ship v0.0.49 release binaries", "ci", true),
         Task::new(5, "Explore next JIT optimizations", "vm", false),
     ];
 
@@ -1002,13 +1209,73 @@ async function loadSample(key) {
   setProject(sample.name, entries, sample.entry, sample.entry);
   log(`Loaded sample ${sample.name}. Press Run.`, "note");
 }
-$("#sample-button").addEventListener("click", (event) => {
-  event.stopPropagation();
-  el.sampleMenu.hidden = !el.sampleMenu.hidden;
+const sampleButton = $("#sample-button");
+const sampleFilter = $("#sample-filter");
+const sampleList = $("#sample-list");
+sampleFilter.placeholder = `Search all ${Object.keys(SAMPLES).length} samples`;
+function filterSamples() {
+  const terms = sampleFilter.value.trim().toLowerCase().split(/\s+/);
+  let matches = 0;
+  for (const group of sampleList.children) {
+    const language = group.querySelector("h3").textContent;
+    const before = matches;
+    for (const button of group.querySelectorAll("button")) {
+      const project = SAMPLES[button.dataset.sample];
+      const words = [language, project.name, project.entry, button.textContent].join(" ").toLowerCase();
+      button.hidden = !terms.every(term => words.includes(term));
+      if (!button.hidden) matches++;
+    }
+    group.hidden = matches === before;
+  }
+  $("#sample-empty").hidden = matches > 0;
+  sampleList.scrollTop = 0;
+}
+function setSamplesOpen(open) {
+  sampleButton.setAttribute("aria-expanded", String(open));
+  el.sampleMenu.hidden = !open;
+  if (open) {
+    sampleFilter.value = "";
+    filterSamples();
+  }
+}
+sampleButton.addEventListener("click", (event) => {
+  setSamplesOpen(el.sampleMenu.hidden);
+  // Keep the software keyboard out of the way until a touch user taps search.
+  if (!el.sampleMenu.hidden && (!event.detail || matchMedia("(pointer: fine)").matches)) {
+    sampleFilter.focus();
+  }
 });
-document.addEventListener("click", () => { el.sampleMenu.hidden = true; });
-for (const button of el.sampleMenu.querySelectorAll("button")) {
-  button.addEventListener("click", () => { el.sampleMenu.hidden = true; loadSample(button.dataset.sample); });
+sampleFilter.addEventListener("input", filterSamples);
+const samplePicker = sampleButton.parentElement;
+function closeOutside(event) {
+  if (!el.sampleMenu.hidden && !samplePicker.contains(event.target)) setSamplesOpen(false);
+}
+document.addEventListener("click", closeOutside);
+document.addEventListener("focusin", closeOutside);
+samplePicker.addEventListener("keydown", (event) => {
+  if (el.sampleMenu.hidden || event.isComposing) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    setSamplesOpen(false);
+    sampleButton.focus();
+    return;
+  }
+  const choices = [...sampleList.querySelectorAll("button:not([hidden])")];
+  if (event.key === "Enter" && event.target === sampleFilter) {
+    event.preventDefault();
+    choices[0]?.click();
+  } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const next = choices.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1);
+    (choices[next] || sampleFilter).focus();
+  }
+});
+for (const button of sampleList.querySelectorAll("button")) {
+  button.addEventListener("click", () => {
+    setSamplesOpen(false);
+    sampleButton.focus();
+    loadSample(button.dataset.sample);
+  });
 }
 
 // ---- console + status --------------------------------------------------------
