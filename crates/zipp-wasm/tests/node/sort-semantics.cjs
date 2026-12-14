@@ -17,6 +17,22 @@ try {
     check(keys.sort().map(show).join() === order, 'sort integer prefixes');
     function key(x) { return Number.isNaN(x) ? 'nan' : Object.is(x, -0) ? '-0' : String(x); }
     for (const method of ['sort', 'toSorted']) {
+      const symbol = Symbol('only');
+      const poison = { toString() { throw new Error('unexpected conversion'); } };
+      for (const value of [symbol, poison]) {
+        check([value][method]()[0] === value, method + ' singleton');
+        const sparse = [, undefined, value, undefined];
+        const sorted = sparse[method](undefined);
+        check(sorted.length === 4 && sorted[0] === value && sorted[1] === undefined &&
+          sorted[2] === undefined && (2 in sorted), method + ' single defined value');
+        check(method === 'sort' ? sorted === sparse && !(3 in sorted)
+          : sorted !== sparse && (3 in sorted) && !(0 in sparse) && sparse[2] === value,
+          method + ' preserves hole semantics');
+      }
+      let threw = false;
+      try { [symbol, undefined, 1][method](); } catch (e) { threw = e instanceof TypeError; }
+      check(threw, method + ' compared Symbol throws');
+      check([undefined, symbol, 1][method](() => 0)[0] === symbol, method + ' custom comparator');
       const input = new Float64Array([NaN, 2, -0, 0, -3, NaN]);
       const result = input[method]();
       check(Array.from(result, key).join(',') === '-3,-0,0,2,nan,nan', method + ' numeric');

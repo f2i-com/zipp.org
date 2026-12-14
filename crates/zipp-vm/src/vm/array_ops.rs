@@ -5808,41 +5808,32 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// SortIndexedProperties' compare step over the gathered present values: the user
-    /// comparator if callable (a throwing compare propagates), else the default sort
-    /// (SortCompare): ToString each element by code units, `undefined` last. Default
-    /// keys are precomputed because ToString runs JS (which can't happen inside the
-    /// comparator).
+    /// SortIndexedProperties over the gathered values. Both callers have
+    /// validated the comparator. Undefined sorts last without a comparison.
     fn sort_values(&mut self, items: &mut Vec<Value>, cmp: Value) -> Result<(), Thrown> {
-        if self.is_callable(cmp) {
-            // SortCompare always orders `undefined` elements AFTER every defined
-            // value and NEVER passes them to the comparator. Partition them out,
-            // sort the rest, then re-append (the default-comparator branch below
-            // does the equivalent via its None-is-Greater key ordering).
-            let undef = items.iter().filter(|&&v| v == Value::UNDEFINED).count();
-            if undef > 0 {
-                items.retain(|&v| v != Value::UNDEFINED);
+        let len = items.len();
+        items.retain(|&v| v != Value::UNDEFINED);
+        // A lone defined value is never compared. Even ToString would be
+        // observable for objects and would incorrectly throw for a Symbol.
+        if items.len() > 1 {
+            if cmp == Value::UNDEFINED {
+                self.default_sort(items)?;
+            } else {
+                self.comparator_sort(items, cmp)?;
             }
-            self.comparator_sort(items, cmp)?;
-            for _ in 0..undef {
-                items.push(Value::UNDEFINED);
-            }
-        } else {
-            let values = std::mem::take(items);
-            *items = self.default_sort(values)?;
         }
+        items.resize(len, Value::UNDEFINED);
         Ok(())
     }
 
-    /// The default SortCompare over `values` (`sort()` / `toSorted()` with no
-    /// comparator): ToString each element once, order the strings by UTF-16
-    /// code units — the order `<` uses — and put `undefined` last, stably.
+    /// Default SortCompare over defined values. Precompute the keys because
+    /// ToString can run JS, then sort stably by UTF-16 code units.
     ///
     /// The keys are WTF-8. A Rust `String` key compared in UTF-8 byte order,
     /// which is code-point order: an astral character (a surrogate pair,
     /// 0xD800..) sorted after U+E000..U+FFFF instead of before it, and every
     /// lone surrogate became U+FFFD and compared equal to the others.
-    fn default_sort(&mut self, values: Vec<Value>) -> Result<Vec<Value>, Thrown> {
+    fn default_sort(&mut self, values: &mut [Value]) -> Result<(), Thrown> {
         // Integer keys fit in the sort record. Keep their decimal bytes
         // inline, using the same lexicographic ordering as ordinary strings.
         enum Key {
@@ -5861,7 +5852,7 @@ impl<'p> Vm<'p> {
             }
         }
         let mut keyed = Vec::with_capacity(values.len());
-        for v in values {
+        for &v in values.iter() {
             let key = if v.is_int() {
                 let (buf, bound) = super::coerce::fmt_i32_buf(v.as_int());
                 // Lite compares two integer keys as fixed-width words.
@@ -5873,34 +5864,30 @@ impl<'p> Vm<'p> {
                     key[..12 - bound].copy_from_slice(&buf[bound..]);
                     (key, 12 - bound)
                 };
-                Some(Key::Int(buf, bound as u8))
-            } else if v == Value::UNDEFINED {
-                None
+                Key::Int(buf, bound as u8)
             } else {
                 let bytes = self.to_wtf8_string(v)?;
                 // Byte order is code-unit order below the surrogate range.
                 let plain = !bytes.iter().any(|&b| b >= 0xED);
-                Some(Key::Text(bytes, plain))
+                Key::Text(bytes, plain)
             };
             keyed.push((key, v));
         }
-        keyed.sort_by(|(ka, _), (kb, _)| match (ka, kb) {
+        keyed.sort_by(|(a, _), (b, _)| {
             #[cfg(feature = "wasm-lite")]
-            (Some(Key::Int(a, _)), Some(Key::Int(b, _))) => {
+            if let (Key::Int(a, _), Key::Int(b, _)) = (a, b) {
                 let prefix = |x: &[u8; 12]| u64::from_be_bytes(x[..8].try_into().unwrap());
                 let suffix = |x: &[u8; 12]| u32::from_be_bytes(x[8..].try_into().unwrap());
-                prefix(a).cmp(&prefix(b)).then_with(|| suffix(a).cmp(&suffix(b)))
+                return prefix(a).cmp(&prefix(b)).then_with(|| suffix(a).cmp(&suffix(b)));
             }
-            (Some(a), Some(b)) => {
-                let (a, pa) = a.bytes();
-                let (b, pb) = b.bytes();
-                if pa && pb { a.cmp(b) } else { wtf8_code_unit_cmp(a, b) }
-            }
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(_), None) => std::cmp::Ordering::Less,
+            let (a, pa) = a.bytes();
+            let (b, pb) = b.bytes();
+            if pa && pb { a.cmp(b) } else { wtf8_code_unit_cmp(a, b) }
         });
-        Ok(keyed.into_iter().map(|(_, v)| v).collect())
+        for (dst, (_, value)) in values.iter_mut().zip(keyed) {
+            *dst = value;
+        }
+        Ok(())
     }
 
     /// Stable bottom-up merge sort driven by a JS comparator (`cmp(a,b) < 0` ⇒

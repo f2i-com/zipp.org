@@ -180,6 +180,15 @@ check('sort-lone', function () { return cps(['\uDC00', '\uD800'].sort()) + '|' +
 check('toSorted-mixed', function () { return cps(['｡', '\u{1F600}', '\uD800', undefined, 'b'].toSorted()); }, '62,d800,d83d de00,ff61,u');
 check('sort-matches-less-than', function () { var a = ['￿', 'a\u{1F600}', '퟿', '', 'a￿', '\u{10000}', 'ab']; var b = a.slice().sort(function (x, y) { return x < y ? -1 : x > y ? 1 : 0; }); return cps(a.sort()) === cps(b); }, true);
 check('sort-plain', function () { return [10, 9, 1, 'b', 'a', undefined, 'B'].sort(); }, [1, 10, 9, 'B', 'a', 'b', undefined]);
+check('sort-unpaired', function () {
+  var s = Symbol('s'), obj = { toString: function () { throw Error('unexpected conversion'); } };
+  var a = [undefined, , s], b = a.toSorted();
+  return [a.sort()[0] === s, !(2 in a), b[0] === s, 2 in b, [obj].sort()[0] === obj];
+}, [true, true, true, true, true]);
+check('sort-compared-symbol', function () {
+  try { [Symbol(), undefined, 0].toSorted(); } catch (e) { return e instanceof TypeError; }
+  return false;
+}, true);
 check('sort-objects', function () { return cps([{ toString: function () { return '\uDC00'; } }, { toString: function () { return '\uD800'; } }].sort().map(String)); }, 'd800,dc00');
 
 // ---- Object.prototype.toString reads [[ErrorData]] ----
