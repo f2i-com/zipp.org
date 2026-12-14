@@ -1214,11 +1214,11 @@ impl<'p> Vm<'p> {
                 }
                 let needed = new_base + reg_count;
                 let cap_ok = needed <= self.regs.capacity() && {
-                    #[cfg(feature = "jit")]
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                     {
                         self.reg_capacity == 0 || needed <= self.reg_capacity
                     }
-                    #[cfg(not(feature = "jit"))]
+                    #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
                     {
                         true
                     }

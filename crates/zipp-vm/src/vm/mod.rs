@@ -217,7 +217,7 @@ env_off_switch! {
 env_off_switch! {
     /// `ZIPP_NO_REGEX_REPLACE_FAST=1` disables direct JIT no-match probes
     /// and pure-D3 callable replacements. The VM still scans for matches.
-    #[cfg(not(feature = "safe-sandbox"))]
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
     fn regex_replace_fast_enabled() = "ZIPP_NO_REGEX_REPLACE_FAST"
 }
 

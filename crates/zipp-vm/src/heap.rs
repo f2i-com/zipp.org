@@ -12030,7 +12030,11 @@ pub enum RegExpAsciiPrefilter {
     /// Every match at/after `pos` MUST begin with a byte in this 128-bit ASCII LUT.
     MustContainLut([u64; 2]),
     /// Two plain classes, with the second captured. The first is also a filter.
-    ClassCapture([u64; 2], [u64; 2]),
+    ClassCapture(
+        [u64; 2],
+        // Only the x86-64 JIT replacement path consumes the captured class.
+        #[cfg(all(feature = "jit", target_arch = "x86_64"))] [u64; 2],
+    ),
     /// Non-multiline `^`: every match MUST start at `pos == 0` with `bytes`.
     MustStartPrefix { bytes: Box<[u8]>, ci: bool },
 }
@@ -12065,7 +12069,7 @@ impl RegExpAsciiPrefilter {
             RegExpAsciiPrefilter::MustContainLiteral(finder) => {
                 pos < hay.len() && finder.find(&hay[pos..]).is_some()
             }
-            Self::MustContainLut(lut) | Self::ClassCapture(lut, _) => {
+            Self::MustContainLut(lut) | Self::ClassCapture(lut, ..) => {
                 if pos >= hay.len() {
                     false
                 } else if sticky {
@@ -12373,8 +12377,12 @@ impl RegExpAsciiPrefilter {
         if !bytes[i..].starts_with(b"([") {
             return None;
         }
-        let (second, end) = RegExpAsciiPlan::parse_class(source, i + 1, false, false)?;
-        (end + 1 == bytes.len()).then_some(Self::ClassCapture(first, second))
+        let (_second, end) = RegExpAsciiPlan::parse_class(source, i + 1, false, false)?;
+        (end + 1 == bytes.len()).then_some(Self::ClassCapture(
+            first,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            _second,
+        ))
     }
 
     pub fn compile(source: &str, flags: &str) -> Self {
