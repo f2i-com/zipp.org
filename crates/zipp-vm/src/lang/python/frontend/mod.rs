@@ -30,11 +30,11 @@ use emitter::{Emitter, Unit, MAX_FUNCTIONS};
 
 type R<T> = Result<T, String>;
 
-// The plugin emits only standard bytecode. Count ranges in BigInt registers
-// to avoid a helper call per interpreted step. The JIT does better with
-// the compact iterator loop. Embedded builds use their own fast-path switch.
-fn plugin_counted_ranges() -> bool {
-    !cfg!(feature = "python") && crate::env_var_os("ZIPP_NOJIT").is_some()
+// Count ranges in BigInt registers to avoid a helper call per interpreted
+// step, including in suspended generator frames. Ordinary JIT functions do
+// better with the compact iterator loop. Embedded builds use their own switch.
+fn plugin_counted_ranges(generator: bool) -> bool {
+    !cfg!(feature = "python") && (generator || crate::env_var_os("ZIPP_NOJIT").is_some())
 }
 
 /// A frontend source file as embedded: the comment-stripped copy `build.rs`
@@ -799,7 +799,8 @@ fn compile_lazy(lazy: &PyLazy, k: usize, base: u32) -> R<std::sync::Arc<[crate::
             crate::front::pure_script_goal()
         );
         // Both the in-memory and on-disk module cache use this key.
-        if plugin_counted_ranges() {
+        // Only ordinary functions vary with the process JIT setting.
+        if plugin_counted_ranges(false) {
             key.push_str("counted-ranges|");
         }
         for name in &lazy.names[..lazy.modules.len()] {

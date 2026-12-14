@@ -610,7 +610,7 @@ impl<'a> Emitter<'a> {
             return None;
         };
         if n.id.as_str() != "range"
-            || (!self.fast && !super::plugin_counted_ranges())
+            || (!self.fast && !super::plugin_counted_ranges(self.proto.is_generator))
             || c.args.is_empty()
             || c.args.len() > 3
             || !c.keywords.is_empty()

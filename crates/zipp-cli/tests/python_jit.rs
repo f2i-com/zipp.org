@@ -200,6 +200,45 @@ shadow 73
 }
 
 #[test]
+fn generator_range_preserves_state_and_fallbacks() {
+    let fixture = Fixture::new(r#"
+def walk(start, stop, step):
+    for i in range(start, stop, step):
+        sent = yield i
+        if sent is not None:
+            yield sent
+
+g = walk(7, 0, -2)
+print(next(g), g.send(90), next(g), list(g))
+try:
+    next(walk(0, 2, 0))
+except ValueError:
+    print("zero")
+
+class Index:
+    def __index__(self):
+        return 4
+
+print(list(walk(1, Index(), 2)))
+
+def suspended():
+    for i in range((yield "limit")):
+        yield i
+
+g = suspended()
+print(next(g))
+range = lambda *args: [42]
+print(g.send(3), list(g), list(walk(0, 3, 1)))
+"#);
+    let expected = "7 90 5 [3, 1]\nzero\n[1, 3]\nlimit\n0 [1, 2] [42]\n";
+    for env in [&[("ZIPP_NOJIT", "1")][..], &[], &[("ZIPP_JIT_THRESHOLD", "1")]] {
+        let (ok, stdout, stderr) = fixture.run(env);
+        assert!(ok, "{env:?}: {stderr}");
+        assert_eq!(stdout.replace('\r', ""), expected, "{env:?}");
+    }
+}
+
+#[test]
 fn int_and_float_arithmetic() {
     same_everywhere(
         r#"
