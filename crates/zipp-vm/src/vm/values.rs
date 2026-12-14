@@ -2810,18 +2810,30 @@ impl<'p> Vm<'p> {
         if !self.is_object_value(options) {
             return Ok(());
         }
-        self.with_host_roots(&[err, options], |vm| {
-            let kc = vm.alloc_str("cause".to_string());
-            if vm.has_property_dyn(options, kc)? {
-                let cause = vm.get_prop(options, "cause")?;
-                // The trap/getter reached safe points: `err` may be old now.
-                vm.heap.write_barrier_val(err.heap_index(), cause);
-                if let HeapObj::Object(m) = vm.heap.get_mut(err.heap_index()) {
-                    m.define("cause", cause, PropAttr::ERROR_DATA);
-                }
+        // For ordinary data properties one lookup answers both HasProperty
+        // and Get, including a present property whose value is undefined.
+        let cause = match self.plain_chain_get_str(options, "cause") {
+            Some(PlainGet::Absent) => return Ok(()),
+            Some(PlainGet::Data(v)) => v,
+            _ => {
+                let found = self.with_host_roots(&[err, options], |vm| {
+                    let key = vm.alloc_str("cause".to_string());
+                    if vm.has_property_dyn(options, key)? {
+                        vm.get_prop(options, "cause").map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                })?;
+                let Some(v) = found else { return Ok(()) };
+                v
             }
-            Ok(())
-        })
+        };
+        // A trap or getter may have promoted the error.
+        self.heap.write_barrier_val(err.heap_index(), cause);
+        if let HeapObj::Object(m) = self.heap.get_mut(err.heap_index()) {
+            m.define("cause", cause, PropAttr::ERROR_DATA);
+        }
+        Ok(())
     }
 
     /// AggregateError(errors, …): install the `errors` data property — a

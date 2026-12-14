@@ -34,6 +34,34 @@ const source=String.raw`
   class Custom extends Error{}
   const custom=new Custom('custom',{cause:9});
   print(custom instanceof Custom,Object.getPrototypeOf(custom)===Custom.prototype,custom.message,custom.cause);
+
+  // A present undefined cause still creates a data property. Inherited
+  // values keep their identity, regardless of the option's own attributes.
+  const marker={};
+  const inherited=Object.create(Object.defineProperty({},'cause',{value:marker}));
+  for(const make of [o=>new Error('x',o),o=>new Custom('x',o)]){
+    for(const opts of [inherited,{cause:undefined},Object.create({cause:undefined}),{}]){
+      const err=make(opts);
+      const d=Object.getOwnPropertyDescriptor(err,'cause');
+      print(err instanceof Custom,Object.hasOwn(err,'cause'));
+      if(d)print(d.value===marker,d.value===undefined,d.writable,d.enumerable,d.configurable);
+    }
+    const log=[];
+    const receiver=Object.create({get cause(){log.push(this===receiver);throw marker;}});
+    try{make(receiver);}catch(ex){log.push(ex===marker);}
+    for(const present of [false,true]){
+      const proxy=new Proxy({cause:0},{
+        has(target,key){log.push('has '+key);return present;},
+        get(target,key){log.push('get '+key);return marker;}
+      });
+      const err=make(proxy);
+      log.push(Object.hasOwn(err,'cause'),err.cause===marker);
+    }
+    print(log.join(','));
+  }
+  const changed={};
+  const converted=new Error({toString(){changed.cause=marker;return 'x';}},changed);
+  print(converted.cause===marker);
 `;
 const expected=[];
 vm.runInNewContext(source,{print:(...args)=>expected.push(args.join(' '))});
