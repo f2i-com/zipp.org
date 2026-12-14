@@ -14749,8 +14749,7 @@ pub(crate) fn footprint_bytes() -> usize {
 ///
 /// Without a ceiling a step in few objects asks for a MINOR: what such a loop
 /// drops is young, a minor frees it and costs what is young. A major costs
-/// what the heap holds whatever it frees (at 32 MiB a tokenizer filling its
-/// live integer arrays paid one of 2.6 ms for nothing), so one is asked for
+/// what the heap holds whatever it frees, so one is asked for
 /// only from what a minor could not free: when the level a minor leaves,
 /// whichever schedule asked for that minor, is `FOOTPRINT_MAJOR_STEP` over
 /// the level the last major left, or a quarter of that level if that is
@@ -14761,7 +14760,10 @@ const FOOTPRINT_STEP: usize = BIG_PAYLOAD_GC_AT;
 #[cfg(not(feature = "safe-sandbox"))]
 const FOOTPRINT_STEP: usize = 16 * 1024 * 1024;
 #[cfg(not(feature = "safe-sandbox"))]
-const FOOTPRINT_MAJOR_STEP: usize = 64 * 1024 * 1024;
+// Two footprint steps can promote several generations of large, short-lived
+// arrays. A minor cannot free those backing buffers after their owners die.
+// Keep the proportional floor for heaps with a large retained working set.
+const FOOTPRINT_MAJOR_STEP: usize = 2 * FOOTPRINT_STEP;
 
 /// Growth a collection is asked for: at least this many bytes for each
 /// object allocated meanwhile. Below it the heap is growing by its objects,
