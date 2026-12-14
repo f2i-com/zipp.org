@@ -1778,22 +1778,6 @@ impl<'p> Vm<'p> {
                 return Ok(true);
             }
         }
-        if pidx != 0 && pidx == self.regexp_proto {
-            let tv = self.construct(cval, args)?;
-            let cloned = clone_builtin_instance(self.heap.get(tv.heap_index()));
-            self.heap.replace(oidx, cloned);
-            self.regexp_custom_state |= 3;
-            // Carry any named own props the build recorded (e.g. a RegExp's
-            // side-table entries) from the temp object to the instance.
-            if let Some(m) = self.arr_props.remove(&tv.heap_index()) {
-                self.arr_props.insert(oidx, m);
-                self.heap.bump_version(oidx);
-            }
-            if sub_proto.is_heap() {
-                self.proto_of.insert(oidx, sub_proto);
-            }
-            return Ok(true);
-        }
         // `class D extends DisposableStack/AsyncDisposableStack`: the brand is
         // purely the dispose_stacks (+ async_stacks) side-table entry — the
         // instance stays a plain Object and the subclass prototype is already
@@ -1951,7 +1935,6 @@ impl<'p> Vm<'p> {
 fn clone_builtin_instance(obj: &HeapObj) -> HeapObj {
     match obj {
         HeapObj::TextCodec(c) => HeapObj::TextCodec(*c),
-        HeapObj::RegExp(re) => HeapObj::RegExp(re.clone()),
         HeapObj::TypedArray { buffer, kind, byte_offset, length } => HeapObj::TypedArray {
             buffer: *buffer, kind: *kind, byte_offset: *byte_offset, length: *length,
         },

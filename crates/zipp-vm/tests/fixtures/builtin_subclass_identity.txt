@@ -10,3 +10,6 @@ user:Promise:true:1:true:42
 proxy:Number:7:42
 proxy:RegExp:7:42
 proxy:Map:7:42
+source:55296,55296,true,true,true,1,0
+source:55296,55296,true,true,true,1,0
+snapshot:match/prototype/flags,old,true,true

@@ -1303,7 +1303,10 @@ impl<'p> Vm<'p> {
                     // newTarget.prototype read.
                     let index = cval.heap_index();
                     let main = self.realm_ctor_main.get(&index).copied().unwrap_or(index);
-                    if (main == self.proxy_ctor && main != 0)
+                    // RegExp must snapshot its pattern before reading
+                    // newTarget.prototype. Keep the object it creates so
+                    // its exact (possibly ill-formed) source stays attached.
+                    if (main != 0 && (main == self.proxy_ctor || main == self.regexp_ctor))
                         || self.realm_main_ctor_is_fn_like(main)
                         // A derived DataView normally reuses the placeholder.
                         // An observable length conversion or prototype read
