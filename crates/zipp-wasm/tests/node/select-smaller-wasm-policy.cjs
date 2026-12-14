@@ -31,7 +31,13 @@ try {
   // A custom section with an empty name and a 4 MiB payload exercises
   // the window above the default as well as the smaller Lite window.
   const wide = Buffer.concat([empty, Buffer.from([0, 0x81, 0x80, 0x80, 2, 0]), Buffer.alloc(1 << 22)]);
+  // 128 empty functions put a two-byte function count at the start of
+  // the code payload. Include trailing data to exercise both split points.
+  const many = Buffer.concat([wide, Buffer.from([1, 4, 1, 0x60, 0, 0, 3, 130, 1, 128, 1]),
+    Buffer.alloc(128), Buffer.from([10, 130, 3, 128, 1]),
+    ...Array(128).fill(Buffer.from([2, 0, 11])), Buffer.from([11, 1, 0])]);
   for (const [original, trialBytes, accepted, window] of [
+    [many, many, false, 23],
     [wide, split, true, 21], [split, split, false, 21], [padded, empty, true, 21], [empty, padded, false, 21], [wide, wide, false, 23],
   ]) {
     const expected = accepted ? trialBytes : original;

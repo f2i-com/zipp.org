@@ -25,8 +25,13 @@ function codeSection(bytes) {
       len += (bytes[at] & 127) * 2 ** shift;
       shift += 7;
     } while (bytes[at++] >= 128);
+    if (id === 10) {
+      const end = at + len;
+      // The function count is another unsigned LEB, before any bodies.
+      while (bytes[at++] & 128) {}
+      return [start, end, at];
+    }
     at += len;
-    if (id === 10) return [start, at];
   }
   return [];
 }
@@ -94,10 +99,14 @@ async function main() {
     }
     // Give code and data their own Brotli blocks. Preserve the
     // compression history and keep the ordinary stream if it was smaller.
-    const [start, end] = codeSection(selected);
-    if (end !== undefined && end < selected.length) {
+    const [section, end, bodies] = codeSection(selected);
+    // For large modules also try keeping the section header with the
+    // metadata, so the next block starts directly at the first body.
+    const splits = adjacent === 23 ? [[section, 12], [bodies, 11]] : [[section, 13], [section, 14]];
+    for (const [start, direct] of splits) {
+      if (end === undefined || end === selected.length || start === end) continue;
       const encoder = zlib.createBrotliCompress(options(
-        17, c.BROTLI_MODE_GENERIC, Math.max(22, adjacent), adjacent === 23 ? 12 : 13));
+        17, c.BROTLI_MODE_GENERIC, Math.max(22, adjacent), direct));
       const chunks = [];
       encoder.on('data', chunk => chunks.push(chunk));
       const finished = require('node:events').once(encoder, 'end');
