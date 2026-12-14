@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-const {chooseCandidate} = require('./select-smaller-wasm.cjs');
+const {chooseCandidate, codeSplits} = require('./select-smaller-wasm.cjs');
 const before = {raw:2931051, brotli11:753271};
 const wideTag = {raw:2827053, brotli11:753477};
 assert.equal(chooseCandidate(before, wideTag), false, 'full builds retain the strict download rule');
@@ -36,6 +36,18 @@ try {
   const many = Buffer.concat([wide, Buffer.from([1, 4, 1, 0x60, 0, 0, 3, 130, 1, 128, 1]),
     Buffer.alloc(128), Buffer.from([10, 130, 3, 128, 1]),
     ...Array(128).fill(Buffer.from([2, 0, 11])), Buffer.from([11, 1, 0])]);
+  assert.deepEqual(codeSplits(empty), []);
+  assert.deepEqual(codeSplits(split.subarray(0, -3)), []); // no trailing data
+  const start = split.length - 6, end = split.length - 3;
+  assert.deepEqual(codeSplits(split), [
+    [start, end, 12, 0], [start, end, 13, 0], [start, end, 14, 0], [start, end, 24, 1],
+  ]);
+  const section = wide.length + 6 + 5 + 128, data = many.length - 3;
+  assert.equal(many[section], 10);
+  assert.deepEqual(codeSplits(many), [
+    [section, data, 12, 0], [section, data, 13, 0],
+    [section + 5, data, 11, 0], [section + 5, data, 12, 0],
+  ]);
   for (const [original, trialBytes, accepted, window] of [
     [many, many, false, 23],
     [wide, split, true, 21], [split, split, false, 21], [padded, empty, true, 21], [empty, padded, false, 21], [wide, wide, false, 23],

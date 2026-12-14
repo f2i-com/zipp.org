@@ -13,11 +13,11 @@ function chooseCandidate(before, after, preferRawSize = false) {
   return growth <= 0 || (preferRawSize && saved >= 65536 &&
     growth <= Math.min(1024, Math.floor(before.brotli11 / 1000)));
 }
-module.exports = {chooseCandidate};
+module.exports = {chooseCandidate, codeSplits};
 
 // The caller validated the module. Skip each section by its unsigned
 // LEB length, so a 0x0a byte inside an instruction is never a section id.
-function codeSection(bytes) {
+function codeSplits(bytes) {
   for (let at = 8; at < bytes.length;) {
     const start = at, id = bytes[at++];
     let len = 0, shift = 0;
@@ -29,7 +29,15 @@ function codeSection(bytes) {
       const end = at + len;
       // The function count is another unsigned LEB, before any bodies.
       while (bytes[at++] & 128) {}
-      return [start, end, at];
+      if (end === bytes.length) return [];
+      // Large modules benefit from starting at the first function body
+      // as well. For smaller modules try one postfix bit, which allows
+      // 24 direct distances instead of the 15 available with no postfix.
+      const choices = bytes.length > (1 << 22)
+        ? [[start, 12], [start, 13], [at, 11], [at, 12]]
+        : [[start, 12], [start, 13], [start, 14], [start, 24, 1]];
+      return choices.filter(([cut]) => cut < end)
+        .map(([cut, direct, postfix = 0]) => [cut, end, direct, postfix]);
     }
     at += len;
   }
@@ -99,16 +107,9 @@ async function main() {
     }
     // Give code and data their own Brotli blocks. Preserve the
     // compression history and keep the ordinary stream if it was smaller.
-    const [section, end, bodies] = codeSection(selected);
-    // For large modules also try keeping the section header with the
-    // metadata, so the next block starts directly at the first body.
-    const splits = adjacent === 23
-      ? [[section, 12], [bodies, 11], [bodies, 12]]
-      : [[section, 12], [section, 13], [section, 14]];
-    for (const [start, direct] of splits) {
-      if (end === undefined || end === selected.length || start === end) continue;
+    for (const [start, end, direct, postfix] of codeSplits(selected)) {
       const encoder = zlib.createBrotliCompress(options(
-        17, c.BROTLI_MODE_GENERIC, Math.max(22, adjacent), direct));
+        17, c.BROTLI_MODE_GENERIC, Math.max(22, adjacent), direct, postfix));
       const chunks = [];
       encoder.on('data', chunk => chunks.push(chunk));
       const finished = require('node:events').once(encoder, 'end');
