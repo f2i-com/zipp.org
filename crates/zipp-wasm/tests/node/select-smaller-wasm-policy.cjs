@@ -21,13 +21,18 @@ const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'zipp-br-'));
 try {
   const empty = Buffer.from('0061736d01000000', 'hex');
   const padded = Buffer.concat([empty, Buffer.from([0, 65, 0]), Buffer.alloc(64)]);
+  // An empty code section followed by an empty data section exercises
+  // the extra Brotli boundaries. A custom section before them contains the
+  // code id in its payload and has a multibyte length.
+  const split = Buffer.concat([empty, Buffer.from([0, 128, 1, 0]), Buffer.alloc(127, 10),
+    Buffer.from([10, 1, 0, 11, 1, 0])]);
   const input = path.join(dir, 'in.wasm');
   const candidate = path.join(dir, 'candidate.wasm');
   // A custom section with an empty name and a 4 MiB payload exercises
   // the window above the default as well as the smaller Lite window.
   const wide = Buffer.concat([empty, Buffer.from([0, 0x81, 0x80, 0x80, 2, 0]), Buffer.alloc(1 << 22)]);
   for (const [original, trialBytes, accepted, window] of [
-    [padded, empty, true, 21], [empty, padded, false, 21], [wide, wide, false, 23],
+    [wide, split, true, 21], [split, split, false, 21], [padded, empty, true, 21], [empty, padded, false, 21], [wide, wide, false, 23],
   ]) {
     const expected = accepted ? trialBytes : original;
     fs.writeFileSync(input, original);

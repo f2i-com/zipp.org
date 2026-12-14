@@ -15,7 +15,28 @@ function chooseCandidate(before, after, preferRawSize = false) {
 }
 module.exports = {chooseCandidate};
 
-if (require.main === module) {
+// The caller validated the module. Skip each section by its unsigned
+// LEB length, so a 0x0a byte inside an instruction is never a section id.
+function codeSection(bytes) {
+  for (let at = 8; at < bytes.length;) {
+    const start = at, id = bytes[at++];
+    let len = 0, shift = 0;
+    do {
+      len += (bytes[at] & 127) * 2 ** shift;
+      shift += 7;
+    } while (bytes[at++] >= 128);
+    at += len;
+    if (id === 10) return [start, at];
+  }
+  return [];
+}
+
+if (require.main === module) main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
+async function main() {
   const [originalPath, candidatePath, ...extra] = process.argv.slice(2);
   if (!originalPath || !candidatePath || extra.length > 1 ||
       (extra.length && extra[0] !== '--prefer-raw-size') ||
@@ -31,11 +52,12 @@ if (require.main === module) {
     assert.deepEqual(describe(modules[1]), describe(modules[0]), `optimizer changed ${surface}`);
   }
   const c = zlib.constants;
-  const compress = (bytes, block = 0, mode = c.BROTLI_MODE_GENERIC, window = 22, direct = 0, postfix = 0) => zlib.brotliCompressSync(bytes, {
+  const options = (block = 0, mode = c.BROTLI_MODE_GENERIC, window = 22, direct = 0, postfix = 0) => ({
     params: { [c.BROTLI_PARAM_QUALITY]: 11, [c.BROTLI_PARAM_LGBLOCK]: block,
       [c.BROTLI_PARAM_MODE]: mode, [c.BROTLI_PARAM_LGWIN]: window,
       [c.BROTLI_PARAM_NDIRECT]: direct, [c.BROTLI_PARAM_NPOSTFIX]: postfix },
   });
+  const compress = (bytes, ...params) => zlib.brotliCompressSync(bytes, options(...params));
   const originalBr = compress(original);
   const candidateBr = compress(candidate);
   const before = { raw: original.length, brotli11: originalBr.length };
@@ -69,6 +91,24 @@ if (require.main === module) {
       consider(17, c.BROTLI_MODE_GENERIC, adjacent, 22, 1);
     } else {
       consider(16, c.BROTLI_MODE_GENERIC, adjacent, 12);
+    }
+    // Give code and data their own Brotli blocks. Preserve the
+    // compression history and keep the ordinary stream if it was smaller.
+    const [start, end] = codeSection(selected);
+    if (end !== undefined && end < selected.length) {
+      const encoder = zlib.createBrotliCompress(options(
+        17, c.BROTLI_MODE_GENERIC, Math.max(22, adjacent), adjacent === 23 ? 12 : 13));
+      const chunks = [];
+      encoder.on('data', chunk => chunks.push(chunk));
+      const finished = require('node:events').once(encoder, 'end');
+      encoder.write(selected.subarray(0, start));
+      encoder.flush(c.BROTLI_OPERATION_FLUSH);
+      encoder.write(selected.subarray(start, end));
+      encoder.flush(c.BROTLI_OPERATION_FLUSH);
+      encoder.end(selected.subarray(end));
+      await finished;
+      const split = Buffer.concat(chunks);
+      if (split.length < download.length) download = split;
     }
     assert.ok(zlib.brotliDecompressSync(download).equals(selected));
     fs.writeFileSync(originalPath + '.br', download);
