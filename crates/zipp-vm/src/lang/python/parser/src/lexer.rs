@@ -873,12 +873,24 @@ impl<'s> Lexer<'s> {
                     }
                     return Err(self.err("f-string: single '}' is not allowed", self.pos));
                 }
-                b'\n' | b'\r' => {
-                    if !q.triple {
-                        return Err(self.err("f-string: unterminated string", self.pos));
+                b'\n' | b'\r' if q.triple => self.skip_newline(),
+                b'\n' | b'\r' if spec => {
+                    // CPython 3.12 ends the literal part of a single-quoted
+                    // format spec here. Field whitespace and comments do
+                    // not become part of the spec, even before a nested field.
+                    self.middle(text);
+                    while matches!(
+                        self.peek(0),
+                        b'\n' | b'\r' | b' ' | b'\t' | b'\x0c' | b'#' | b'\\'
+                    ) {
+                        self.token()?;
                     }
-                    self.skip_newline();
+                    if !matches!(self.peek(0), b'{' | b'}') {
+                        return Err(self.err("f-string: expecting '}'", self.pos));
+                    }
+                    text = self.pos;
                 }
+                b'\n' | b'\r' => return Err(self.err("f-string: unterminated string", self.pos)),
                 _ => self.pos += 1,
             }
         }

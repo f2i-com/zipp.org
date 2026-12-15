@@ -422,9 +422,12 @@ fn mutated_sources() {
     let mut rng = Rng(seed.wrapping_mul(2).wrapping_add(1));
     let mut cases = Vec::new();
     for (label, source) in &repository_python() {
+        // Match Git's LF blobs on CRLF checkouts. Source length controls
+        // how many draws this file consumes from the shared seeded RNG.
+        let source = source.replace("\r\n", "\n");
         let rounds = (20_000 / source.len().max(1) * 4).clamp(2, 40) * scale;
         for round in 0..rounds {
-            let mut mutated = mutate(source, &mut rng);
+            let mut mutated = mutate(&source, &mut rng);
             for _ in 0..rng.below(3) {
                 mutated = mutate(&mutated, &mut rng);
             }

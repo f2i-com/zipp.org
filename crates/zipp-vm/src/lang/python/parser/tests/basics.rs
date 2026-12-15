@@ -126,6 +126,48 @@ fn fstring_debug_text_leaves_out_comments() {
 }
 
 #[test]
+fn fstring_format_spec_newlines() {
+    // The repository mutation of py_numbers_float_format.py seen on 3.12.
+    // An empty spec is a JoinedStr with no values, not a missing spec.
+    for (source, expected) in [
+        ("f\"{0.1:\n}\"", ""),
+        ("f'{x:.2f\r\n  # comment }\r\n  }'", ".2f"),
+        ("f'{x: \r}'", " "),
+        ("f'''{x:.2f\n  }'''", ".2f\n  "),
+    ] {
+        let m = module(source);
+        let ExprKind::JoinedStr { values } = expr(&m).kind else {
+            panic!("{source:?}")
+        };
+        let ExprKind::FormattedValue {
+            format_spec: Some(spec),
+            ..
+        } = m.expr(m.list(values)[0]).kind
+        else {
+            panic!("{source:?}")
+        };
+        let ExprKind::JoinedStr { values } = m.expr(spec).kind else {
+            panic!("{source:?}")
+        };
+        let parts = m.list(values);
+        if expected.is_empty() {
+            assert!(parts.is_empty());
+        } else {
+            assert_eq!(parts.len(), 1);
+            let ExprKind::Constant(Constant::Str { value, .. }) = m.expr(parts[0]).kind else {
+                panic!("{source:?}")
+            };
+            assert_eq!(m.str(value), expected);
+        }
+    }
+    module("f'{x:>\n  {width}}'");
+    error("f'{x:\n 2}'");
+    error("f'{x:\n");
+    error("f'abc\nxyz'");
+    error("'abc\nxyz'");
+}
+
+#[test]
 fn errors_have_messages_and_offsets() {
     assert_eq!(error("x = = 1\n").1, 4);
     let (message, offset) = error("def f(a=1, b): pass\n");
