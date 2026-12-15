@@ -330,7 +330,7 @@ impl<'a> Sources<'a> {
     }
 }
 
-fn encode_func(w: &mut Writer, f: &FuncProto, sources: &mut Sources) {
+fn encode_func(w: &mut Writer, f: &FuncProto, sources: &mut Sources) -> std::ops::Range<usize> {
     // Every field, so a new one is a compile error here.
     let FuncProto {
         name,
@@ -450,13 +450,16 @@ fn encode_func(w: &mut Writer, f: &FuncProto, sources: &mut Sources) {
         }
         w.strs(lexical);
     }
+    let start = w.out.len();
     sources.encode(w, source);
+    let span = start..w.out.len();
     w.len(call_sites.len());
     for s in call_sites.iter() {
         for v in [s.start, s.end, s.line, s.col] {
             w.u32(v);
         }
     }
+    span
 }
 
 fn decode_func(r: &mut Reader, sources: &Sources) -> R<FuncProto> {
@@ -769,6 +772,89 @@ pub fn decode_functions(bytes: &[u8]) -> R<Vec<FuncProto>> {
 /// functions' source texts are then stored as ranges of it.
 #[cold]
 pub fn encode(program: &Program, source: Option<&str>) -> Option<Vec<u8>> {
+    encode_program(program, source, None)
+}
+
+/// A language plugin replaces the bootstrap entry and appends its own
+/// functions. The remaining JavaScript prototypes are immutable. Save their
+/// exact wire bytes once at build time, so the plugin need never construct or
+/// re-encode them. The host still receives and validates ordinary ZBC.
+pub struct RuntimeFunctions<'a> {
+    pub source: &'a str,
+    pub entry: usize,
+    pub count: usize,
+    pub before: &'a [u8],
+    pub after: &'a [u8],
+}
+
+/// Build-time counterpart to [`encode_with_runtime`]. Leave the function
+/// slots in place for the frontend's function IDs and entry lookup.
+pub fn split_runtime(program: &mut Program, entry: usize, source: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut before = Writer { out: Vec::new() };
+    let mut after = Writer { out: Vec::new() };
+    let mut sources = Sources::new(Some(source));
+    let mut body = Writer { out: Vec::new() };
+    for (index, f) in program.functions.iter_mut().enumerate() {
+        if index == entry {
+            continue;
+        }
+        let w = if index < entry { &mut before } else { &mut after };
+        // Store each source as a span in the already bundled script. Only the
+        // two surrounding byte ranges need to be copied to restore a function.
+        body.out.clear();
+        let span = encode_func(&mut body, f, &mut sources);
+        w.len(span.start);
+        w.len(body.out.len() - span.end);
+        w.out.extend_from_slice(&body.out);
+        *f = placeholder("");
+    }
+    (before.out, after.out)
+}
+
+fn append_runtime(w: &mut Writer, data: &[u8], source: &str) -> Option<()> {
+    let mut r = Reader { data, at: 0 };
+    while r.at < data.len() {
+        let head = r.len().ok()?;
+        let tail = r.len().ok()?;
+        w.out.extend_from_slice(data.get(r.at..r.at.checked_add(head)?)?);
+        r.at += head;
+        // The host receives normal inline source text, including when it
+        // predates the plugin. The span format stays private to this build.
+        let text = match r.u8().ok()? {
+            0 => {
+                let n = r.len().ok()?;
+                let bytes = data.get(r.at..r.at + n)?;
+                r.at += n;
+                bytes
+            }
+            1 => {
+                let at = usize::try_from(r.u64().ok()?).ok()?;
+                let len = usize::try_from(r.u64().ok()?).ok()?;
+                source.get(at..at.checked_add(len)?)?.as_bytes()
+            }
+            _ => return None,
+        };
+        w.u8(0);
+        w.len(text.len());
+        w.out.extend_from_slice(text);
+        w.out.extend_from_slice(data.get(r.at..r.at.checked_add(tail)?)?);
+        r.at += tail;
+    }
+    Some(())
+}
+
+pub fn encode_with_runtime(program: &Program, runtime: RuntimeFunctions<'_>) -> Option<Vec<u8>> {
+    if runtime.entry >= runtime.count || runtime.count > program.functions.len() {
+        return None;
+    }
+    encode_program(program, None, Some(runtime))
+}
+
+fn encode_program(
+    program: &Program,
+    source: Option<&str>,
+    runtime: Option<RuntimeFunctions<'_>>,
+) -> Option<Vec<u8>> {
     let Program {
         functions,
         global_count,
@@ -795,14 +881,20 @@ pub fn encode(program: &Program, source: Option<&str>) -> Option<Vec<u8>> {
     if python_lazy.is_some() || php_ctx.is_some() || rust_ctx.is_some() {
         return None;
     }
-    let mut w = Writer {
-        out: Vec::with_capacity(1 << 20),
-    };
+    let capacity = runtime.as_ref().map_or(1 << 20, |r| r.before.len() + r.after.len() + r.source.len() * 2 + 4096);
+    let mut w = Writer { out: Vec::with_capacity(capacity) };
     w.u32(FORMAT);
     w.u32(INSTR_VARIANTS as u32);
     let mut sources = Sources::new(source);
     w.len(functions.len());
-    for f in functions {
+    let mut first = 0;
+    if let Some(runtime) = runtime {
+        append_runtime(&mut w, runtime.before, runtime.source)?;
+        encode_func(&mut w, &functions[runtime.entry], &mut sources);
+        append_runtime(&mut w, runtime.after, runtime.source)?;
+        first = runtime.count;
+    }
+    for f in functions.iter().skip(first) {
         encode_func(&mut w, f, &mut sources);
     }
     w.u32(*global_count);

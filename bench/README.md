@@ -23,6 +23,13 @@ programs across Node, Bun and Deno. Each series retains its own test
 conditions and version. Keep development runs under
 `target/bench-results/` until they have been reviewed.
 
+## Rust scripts
+
+The [Rust comparison](rust/README.md) uses the same eight programs with
+`zipp rs` and optimized native `rustc` binaries. It separates function
+time, end-to-end time, a startup check and native compilation. The Windows
+capture includes v0.0.49 and three Rust plugin builds on the same development CLI.
+
 ## Quick start
 
 Build the release CLI, create an ignored result directory, inspect the frozen

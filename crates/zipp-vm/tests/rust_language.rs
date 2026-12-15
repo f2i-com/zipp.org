@@ -25,6 +25,83 @@ fn run_rs_cfg(src: &str, cfg: RustProgramConfig) -> (Result<(), String>, String,
 }
 
 #[test]
+fn numeric_functions_preserve_control_flow_and_runtime_access() {
+    let out = run_rs(
+        r#"
+        fn recursive(n: i32) -> i32 {
+            if n <= 1 { n } else { recursive(n - 1) + recursive(n - 2) }
+        }
+        fn branch(n: i32) -> i32 {
+            let mut result = 0;
+            for i in 0..n {
+                if i == 1 { continue; }
+                if i > 6 { break; }
+                result += if i < 4 { i } else { i * 2 };
+            }
+            result
+        }
+        fn maybe(n: i32) -> Option<i32> {
+            if n < 0 { None } else { Some(branch(n)) }
+        }
+        fn main() {
+            println!("{} {} {}", recursive(20), maybe(12).unwrap(), maybe(-1).is_none());
+        }
+        "#,
+    );
+    assert_eq!(out, "6765 35 true\n");
+}
+
+#[test]
+fn loop_indexing_preserves_side_effects_bounds_and_clones() {
+    let out = run_rs(
+        r#"
+        use std::panic::catch_unwind;
+        fn next(i: &mut usize) -> usize { *i += 1; *i - 1 }
+        fn main() {
+            let mut v = vec![3; 4];
+            let mut rows = vec![vec![0; 2]; 4];
+            let mut i = 0;
+            let mut total = 0;
+            for j in 0..4 {
+                v[next(&mut i)] += j;
+                rows[j][1] = v[j] * 2;
+                total += rows[j][1] - v[j];
+            }
+            println!("{i} {total} {} {}", rows[0][1], rows[3][1]);
+            let bad_read = catch_unwind(|| {
+                for j in 0..5 { let _v = v[j]; }
+            });
+            let bad_write = catch_unwind(|| {
+                let mut tmp = vec![1; 2];
+                for j in 0..3 { tmp[j] = j; }
+            });
+            println!("{} {}", bad_read.is_err(), bad_write.is_err());
+        }
+        "#,
+    );
+    assert_eq!(out, "4 18 6 12\ntrue true\n");
+}
+
+#[test]
+fn loop_dynamic_math_keeps_string_and_wide_integer_fallbacks() {
+    let out = run_rs(
+        r#"
+        fn main() {
+            let mut text = String::from("a");
+            let mut total = 0.0;
+            let big = vec![9007199254740993u128; 2];
+            for i in 0..2 {
+                text = text + "b";
+                total += (big[i] - 9007199254740991u128) as f64 + i as f64;
+            }
+            println!("{} {}", text, total as i32);
+        }
+        "#,
+    );
+    assert_eq!(out, "abb 5\n");
+}
+
+#[test]
 fn arithmetic_division_casts_and_shadowing() {
     let out = run_rs(
         r#"

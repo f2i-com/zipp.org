@@ -354,8 +354,14 @@ var __zipp_rs = (function () {
         const n = Number(deref(count)) | 0;
         if (n < 0) rsPanic("negative array repeat length");
         const arr = new Array(n);
-        for (let i = 0; i < n; i++) arr[i] = cloneVal(elem);
+        // Primitive copies have no identity or per-element Clone behaviour.
+        // Objects, including references, still go through cloneVal individually.
+        if (elem === null || typeof elem !== "object") arr.fill(elem);
+        else for (let i = 0; i < n; i++) arr[i] = cloneVal(elem);
         return { __rs: 7, items: arr };
+    };
+    R.rangeStart = function (start, end) {
+        return typeof end === "bigint" ? BigInt(start) : start;
     };
     R.mkRange = function (start, end, inclusive) {
         return {
@@ -524,6 +530,11 @@ var __zipp_rs = (function () {
         return undefined;
     };
     R.index = function (recv, idx) {
+        // A direct Vec and numeric index need neither auto-deref nor conversion.
+        // Leave ranges, references and invalid indices to the checked path.
+        if (typeof idx === "number" && recv && recv.__rs === 7 && idx >= 0 && idx < recv.items.length) {
+            return recv.items[idx];
+        }
         const v = deref(recv);
         const k = deref(idx);
         if (k && typeof k === "object" && k.__rs === 9) {
@@ -556,9 +567,10 @@ var __zipp_rs = (function () {
             return v.buf[(v.head + i) & (v.buf.length - 1)];
         }
         if (v && v.__rs === 10) {
-            const got = rt.mapGetOpt(v, k);
-            if (got.__var === "None") rsPanic("no entry found for key: " + fmtDebug(k));
-            return got.__data[0];
+            // Test the pair, since the stored value itself may be unit.
+            const entry = v.map.get(mapKeyOf(k));
+            if (!entry) rsPanic("no entry found for key: " + fmtDebug(k));
+            return entry[1];
         }
         if (v && v.__rs === 15 && v.kind === "json") {
             const raw = v.v;
@@ -581,6 +593,10 @@ var __zipp_rs = (function () {
         return v[k];
     };
     R.setIndex = function (recv, idx, val) {
+        if (typeof idx === "number" && recv && recv.__rs === 7 && idx >= 0 && idx < recv.items.length) {
+            recv.items[idx] = val;
+            return undefined;
+        }
         const v = deref(recv);
         const k = deref(idx);
         if (v && v.__rs === 7) {
@@ -848,7 +864,9 @@ var __zipp_rs = (function () {
         if (a === null || b === null || a === undefined || b === undefined) return a === b;
         const ta = typeof a, tb = typeof b;
         if ((ta === "number" && tb === "bigint") || (ta === "bigint" && tb === "number")) {
-            return BigInt(Math.trunc(Number(a))) === BigInt(Math.trunc(Number(b))) && Number(a) == Number(b);
+            // JS compares Number and BigInt exactly here. Coercing both to
+            // Number would merge adjacent integers beyond 2^53.
+            return a == b;
         }
         if ((ta === "string" || (a && (a.__rs === 4 || (a.__rs === 2 && a.__enum === "Method") || (a.__rs === 15 && (a.kind === "uri" || a.kind === "header_value" || a.kind === "header_name" || a.kind === "uuid")))))
             && (tb === "string" || (b && (b.__rs === 4 || (b.__rs === 2 && b.__enum === "Method") || (b.__rs === 15 && (b.kind === "uri" || b.kind === "header_value" || b.kind === "header_name" || b.kind === "uuid")))))) {
@@ -911,9 +929,9 @@ var __zipp_rs = (function () {
             case 9: return eq(a.start, b.start) && eq(a.end, b.end) && a.inclusive === b.inclusive;
             case 10: {
                 if (a.map.size !== b.map.size) return false;
-                for (const [, entry] of a.map) {
-                    const got = rt.mapGetOpt(b, entry[0]);
-                    if (got.__var === "None" || !eq(entry[1], got.__data[0])) return false;
+                for (const [mk, entry] of a.map) {
+                    const other = b.map.get(mk);
+                    if (!other || !eq(entry[1], other[1])) return false;
                 }
                 return true;
             }
@@ -947,11 +965,8 @@ var __zipp_rs = (function () {
         b = deref(b);
         if (a === b) return 0;
         const ta = typeof a, tb = typeof b;
-        if (ta === "number" && tb === "number") return a < b ? -1 : a > b ? 1 : 0;
-        if (ta === "bigint" && tb === "bigint") return a < b ? -1 : a > b ? 1 : 0;
-        if ((ta === "number" && tb === "bigint") || (ta === "bigint" && tb === "number")) {
-            const fa = Number(a), fb = Number(b);
-            return fa < fb ? -1 : fa > fb ? 1 : 0;
+        if ((ta === "number" || ta === "bigint") && (tb === "number" || tb === "bigint")) {
+            return a < b ? -1 : a > b ? 1 : 0;
         }
         if (ta === "boolean" && tb === "boolean") return a === b ? 0 : (a ? 1 : -1);
         if ((ta === "string" || (a && a.__rs === 4)) && (tb === "string" || (b && b.__rs === 4))) {
@@ -1025,28 +1040,61 @@ var __zipp_rs = (function () {
     }
     rt.mkOrdering = mkOrdering;
 
+    // Primitive keys dominate map updates. Use their existing value as a
+    // Map key, leaving serialization of compound keys out of the hot path.
+    // Encoded keys start with NUL; double it on input strings to escape it.
     function mapKeyOf(v) {
-        v = deref(v);
+        if (v !== null && typeof v === "object") {
+            v = deref(v);
+            if (v && v.__rs === 4) v = v.s;
+        }
+        if (typeof v === "number" && Number.isSafeInteger(v)) return v;
+        if (typeof v === "string") return v.charCodeAt(0) === 0 ? "\0" + v : v;
+        if (typeof v === "bigint") {
+            const n = Number(v);
+            if (Number.isSafeInteger(n)) return n;
+        }
+        return "\0" + encodeMapKey(v);
+    }
+
+    // Prefix each nested component with its length. Strings can contain
+    // delimiters and even type markers, e.g. ("a,s:b", "c") vs ("a", "b,s:c").
+    function mapKeyText(v) {
+        const key = encodeMapKey(deref(v));
+        return key.length + ":" + key;
+    }
+    function encodeMapKey(v) {
         if (v === null || v === undefined) return "u:";
         const t = typeof v;
-        if (t === "number") return "n:" + v;
-        if (t === "bigint") return "n:" + v.toString();
+        // Number's shortest decimal can round even an exact power of two.
+        // Match the full integer text used by an equal BigInt.
+        if (t === "number" && !Number.isSafeInteger(v) && Number.isInteger(v)) return "n:" + BigInt(v);
+        if (t === "number" || t === "bigint") return "n:" + v;
         if (t === "boolean") return "b:" + (v ? "1" : "0");
         if (t === "string") return "s:" + v;
         if (v.__rs === 4) return "s:" + v.s;
         if (v.__rs === 5) return "c:" + v.cp;
-        if (v.__rs === 3) return "t:[" + v.__items.map(mapKeyOf).join(",") + "]";
+        if (v.__rs === 3) return "t:[" + v.__items.map(mapKeyText).join(",") + "]";
         if (v.__rs === 2) {
             if (v.__kind === 0) return "e:" + v.__enum + "::" + v.__var;
-            if (v.__kind === 1) return "e:" + v.__enum + "::" + v.__var + "(" + v.__data.map(mapKeyOf).join(",") + ")";
-            return "e:" + v.__enum + "::" + v.__var + "{" + Object.keys(v.__data).sort().map(function (k) { return k + ":" + mapKeyOf(v.__data[k]); }).join(",") + "}";
+            if (v.__kind === 1) return "e:" + v.__enum + "::" + v.__var + "(" + v.__data.map(mapKeyText).join(",") + ")";
+            return "e:" + v.__enum + "::" + v.__var + "{" + Object.keys(v.__data).sort().map(function (k) { return k + ":" + mapKeyText(v.__data[k]); }).join(",") + "}";
         }
         if (v.__rs === 1) {
-            const ks = Object.keys(v).filter(function (k) { return k[0] !== "_"; }).sort();
-            return "S:" + v.__type + "{" + ks.map(function (k) { return k + ":" + mapKeyOf(v[k]); }).join(",") + "}";
+            const ks = Object.keys(v).filter(function (k) {
+                return k !== "__rs" && k !== "__type" && k !== "__tuple" && k !== "__len";
+            }).sort();
+            return "S:" + v.__type + "{" + ks.map(function (k) { return k + ":" + mapKeyText(v[k]); }).join(",") + "}";
         }
-        if (v.__rs === 7) return "v:[" + v.items.map(mapKeyOf).join(",") + "]";
-        if (v.__rs === 15 && v.kind === "path") return "p:" + v.p;
+        if (v.__rs === 7) return "v:[" + v.items.map(mapKeyText).join(",") + "]";
+        if (v.__rs === 12) return "d:[" + dequeToArray(v).map(mapKeyText).join(",") + "]";
+        if (v.__rs === 15) {
+            // Debug output rounds durations and omits address and UUID values.
+            if (v.ns !== undefined) return v.kind + ":" + v.ns;
+            if (v.kind === "path" || v.kind === "ip_addr" || v.kind === "socket_addr"
+                || v.kind === "uuid" || v.kind === "uri" || v.kind === "header_name"
+                || v.kind === "header_value") return v.kind + ":" + strVal(v);
+        }
         return "o:" + fmtDebug(v);
     }
     rt.mapKeyOf = mapKeyOf;
@@ -1196,7 +1244,7 @@ var __zipp_rs = (function () {
             const m = lookupTraitMethod("Add", a.__type, "add");
             if (m) return m(a, b);
         }
-        if (typeof a === "bigint" || typeof b === "bigint") return BigInt(Math.trunc(Number(a))) + BigInt(Math.trunc(Number(b)));
+        if (typeof a === "bigint" || typeof b === "bigint") return BigInt(a) + BigInt(b);
         return a + b;
     };
     R.sub = function (a, b) {
@@ -1222,7 +1270,7 @@ var __zipp_rs = (function () {
             const m = lookupTraitMethod("Sub", a.__type, "sub");
             if (m) return m(a, b);
         }
-        if (typeof a === "bigint" || typeof b === "bigint") return BigInt(Math.trunc(Number(a))) - BigInt(Math.trunc(Number(b)));
+        if (typeof a === "bigint" || typeof b === "bigint") return BigInt(a) - BigInt(b);
         return a - b;
     };
     R.mul = function (a, b) {
@@ -1233,7 +1281,7 @@ var __zipp_rs = (function () {
             const m = lookupTraitMethod("Mul", a.__type, "mul");
             if (m) return m(a, b);
         }
-        if (typeof a === "bigint" || typeof b === "bigint") return BigInt(Math.trunc(Number(a))) * BigInt(Math.trunc(Number(b)));
+        if (typeof a === "bigint" || typeof b === "bigint") return BigInt(a) * BigInt(b);
         return a * b;
     };
     R.div = function (a, b, isInt) {
@@ -1276,6 +1324,9 @@ var __zipp_rs = (function () {
         if (typeof a === "boolean") return !a;
         if (typeof a === "bigint") return ~a;
         return ~a;
+    };
+    R.wideBits = function (ty, op, a, b) {
+        return R.cast(R[op](BigInt(deref(a)), b), ty);
     };
     R.bitAnd = function (a, b) {
         a = deref(a); b = deref(b);

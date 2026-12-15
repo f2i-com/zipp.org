@@ -321,6 +321,37 @@ impl<'p> Vm<'p> {
         Value::heap(self.heap.alloc_js(JsStr::from_wtf8(bytes)))
     }
 
+    /// Use the same weak, by-value string caches as the JS substring and
+    /// concatenation paths. Repeated labels and split fields can be used
+    /// straight from their live heap slot without creating another buffer.
+    #[inline]
+    fn py_short_ascii(&mut self, bytes: &[u8]) -> Value {
+        debug_assert!(bytes.is_ascii() && bytes.len() <= crate::heap::STR_INLINE_CAP);
+        if bytes.is_empty() {
+            return Value::heap(crate::heap::INTERN_EMPTY);
+        }
+        if bytes.len() == 1 {
+            return Value::heap(bytes[0] as u32);
+        }
+        #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+        {
+            if bytes.len() <= 8 {
+                let i = match self.heap.packed_ascii_probe(bytes) {
+                    Ok(idx) => idx,
+                    Err((word, slot)) => self.heap.alloc_packed_ascii_word(word, bytes.len(), slot),
+                };
+                return Value::heap(i);
+            }
+            if self.heap.is_pretenuring() {
+                // A split list can be born old with no write barrier.
+                return Value::heap(self.heap.alloc_str_settled(JsStr::from_ascii_slice(bytes)));
+            }
+            Value::heap(self.heap.alloc_short_ascii_result(bytes))
+        }
+        #[cfg(not(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox"))))]
+        Value::heap(self.heap.alloc_str_settled(JsStr::from_ascii_slice(bytes)))
+    }
+
     /// `s_idx`'s bytes `a..b` in a buffer from the heap's byte pool.
     fn py_strm_copy(&mut self, s_idx: u32, a: usize, b: usize) -> Vec<u8> {
         let mut buf = self.heap.take_byte_buf(b - a);
@@ -339,6 +370,21 @@ impl<'p> Vm<'p> {
             }
             if len == 1 {
                 return Value::heap(self.py_strm_bytes(s_idx)[a] as u32);
+            }
+            #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+            {
+                if len <= 8 {
+                    let idx = match self.heap.packed_ascii_probe(&self.py_strm_bytes(s_idx)[a..b]) {
+                        Ok(i) => i,
+                        Err((word, slot)) => self.heap.alloc_packed_ascii_word(word, len, slot),
+                    };
+                    return Value::heap(idx);
+                }
+                if !self.heap.is_pretenuring() {
+                    if let Some(idx) = self.heap.memo_ascii_piece(s_idx, a..b) {
+                        return Value::heap(idx);
+                    }
+                }
             }
             if len <= crate::heap::STR_INLINE_CAP {
                 let js = JsStr::from_ascii_slice(&self.py_strm_bytes(s_idx)[a..b]);
@@ -422,12 +468,150 @@ impl<'p> Vm<'p> {
         })
     }
 
+    // Splitting the same text still produces a fresh, mutable list. Cache
+    // only exact strings and check every weak handle before allocating.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    fn py_split_delimited(&mut self, this: Value, args: &[Value], at: usize) -> Option<Value> {
+        let p = self.py_rt.as_deref()?;
+        let entry = &p.split;
+        let inputs = [args[0], args[1]].map(|v| (v.heap_index(), self.heap.version_of(v.heap_index())));
+        if entry.len != 0 && entry.inputs == inputs {
+            let fields = &entry.fields[..entry.len];
+            if fields.iter().all(|&(i, ver)| (i as usize) < self.heap.len() && self.heap.version_of(i) == ver) {
+                let list = p.t_list;
+                let mut values = self.heap.take_arr_buf(fields.len());
+                values.extend(fields.iter().map(|&(i, _)| Value::heap(i)));
+                let arr = self.heap.alloc_array_settled(values);
+                if self.heap.nursery_on() && !self.heap.is_young(arr) {
+                    for &(i, _) in fields {
+                        self.heap.write_barrier_val(arr, Value::heap(i));
+                    }
+                }
+                return self.py_alloc_seq_fast(list, Value::heap(arr));
+            }
+        }
+        let result = self.py_strm_fast_op(this, args, at, 4)?;
+        let Some((cls, backing)) = self.py_seq_parts(result) else { return Some(result) };
+        let p = self.py_rt.as_deref_mut()?;
+        if cls != p.t_list || !backing.is_heap() {
+            return Some(result);
+        }
+        let HeapObj::Array(items) = self.heap.get(backing.heap_index()) else { return Some(result) };
+        let mut entry = super::py_rt::SplitEntry::default();
+        if items.is_empty() || items.len() > entry.fields.len() {
+            return Some(result);
+        }
+        entry.inputs = inputs;
+        entry.len = items.len();
+        for (slot, &v) in entry.fields.iter_mut().zip(items) {
+            if !v.is_heap() || !matches!(self.heap.get(v.heap_index()), HeapObj::Str(_)) {
+                return Some(result);
+            }
+            *slot = (v.heap_index(), self.heap.version_of(v.heap_index()));
+        }
+        for &(i, _) in inputs.iter().chain(&entry.fields[..entry.len]) {
+            self.heap.freeze_shared_str(i);
+        }
+        p.split = entry;
+        Some(result)
+    }
+
+    /// Cut a set of ASCII characters from a flat ASCII string.
+    #[inline]
+    fn py_strip_ascii(&mut self, idx: u32, op: i32, bits: [u64; 2]) -> Value {
+        let s = self.py_strm_bytes(idx);
+        let has = |b: u8| (bits[(b >> 6) as usize] & (1u64 << (b & 63))) != 0;
+        let (mut i, mut j) = (0, s.len());
+        if op != 3 {
+            while i < j && has(s[i]) {
+                i += 1;
+            }
+        }
+        if op != 2 {
+            while j > i && has(s[j - 1]) {
+                j -= 1;
+            }
+        }
+        if j - i == s.len() {
+            return Value::heap(idx);
+        }
+        let len = s.len();
+        let out = self.py_strm_slice_as(idx, i, j, true);
+        if self.instr_rec.is_some() {
+            self.charge_steps(i64::try_from(len).unwrap_or(i64::MAX));
+        }
+        out
+    }
+
     /// `__zipp_py_strm` fast path only (never runs guest code): returns `None`
     /// when `py_str_method_fallback` must handle the call.
     #[cfg(all(feature = "jit", target_arch = "x86_64"))]
     #[inline]
     pub(crate) fn py_strm_try_fast_op(&mut self, this: Value, args: &[Value], at: usize, op: i32) -> Option<Value> {
-        self.py_strm_fast_op(this, args, at, op)
+        // At a hot call site a delimiter, mask or case conversion often
+        // repeats. Only exact string inputs are side-effect free. Never reuse
+        // mutable lists (split) or bypass metering in an instrumented VM.
+        if op == 4 && args.len() == 2 && self.instr_rec.is_none() && self.py_rt.is_some()
+            && args[0].is_heap() && args[1].is_heap()
+        {
+            return self.py_split_delimited(this, args, at);
+        }
+        // Streams of distinct, short tokens often use the same punctuation
+        // set. Reuse just that set, avoiding a result cache probe per token.
+        if matches!(op, 1..=3) && args.len() == 2 && args[0].is_heap() && args[1].is_heap()
+            && self.instr_rec.is_none()
+        {
+            if let Some(((mask, ver), bits)) = self.py_rt.as_deref().and_then(|p| p.strip_mask) {
+                let idx = args[0].heap_index();
+                if mask == args[1].heap_index() && self.heap.version_of(mask) == ver
+                    && matches!(self.heap.get(idx), HeapObj::Str(s) if s.is_ascii() && s.as_bytes().len() <= crate::heap::STR_INLINE_CAP)
+                {
+                    return Some(self.py_strip_ascii(idx, op, bits));
+                }
+            }
+        }
+        let slot = match (op, args.len()) {
+            // Repeated tokens from split() share interned strings, but
+            // identical tokens seldom arrive consecutively. Use separate
+            // slots for strip, still checking the full input and mask.
+            (1, 1 | 2) if args[0].is_heap() => 5 + (args[0].heap_index() as usize & (super::py_rt::STRIP_CACHE_LEN - 1)),
+            (21, 1) => 0,    // capitalize
+            (5, 3) => 1,     // replace
+            (8, 1) => 2,     // lower
+            (9, 1) => 3,     // upper
+            (36, 2 | 3) => 4, // direct join
+            _ => return self.py_strm_fast_op(this, args, at, op),
+        };
+        if self.instr_rec.is_some() || self.py_rt.is_none() || !args.iter().all(|v| v.is_heap()) {
+            return self.py_strm_fast_op(this, args, at, op);
+        }
+        let cache = self.py_rt.as_deref()?.string_ops[slot].get();
+        if cache.argc == args.len()
+            && args.iter().zip(&cache.inputs).all(|(v, &(idx, ver))| {
+                v.heap_index() == idx && self.heap.version_of(idx) == ver
+            })
+            && (cache.result.0 as usize) < self.heap.len()
+            && self.heap.version_of(cache.result.0) == cache.result.1
+        {
+            return Some(Value::heap(cache.result.0));
+        }
+        let value = self.py_strm_fast_op(this, args, at, op)?;
+        if value.is_heap() && matches!(self.heap.get(value.heap_index()), HeapObj::Str(_)) {
+            let idx = value.heap_index();
+            self.heap.freeze_shared_str(idx);
+            let mut entry = super::py_rt::StringOpEntry {
+                argc: args.len(),
+                inputs: [(0, 0); 3],
+                result: (idx, self.heap.version_of(idx)),
+            };
+            for (v, pair) in args.iter().zip(&mut entry.inputs) {
+                let idx = v.heap_index();
+                self.heap.freeze_shared_str(idx);
+                *pair = (idx, self.heap.version_of(idx));
+            }
+            self.py_rt.as_deref()?.string_ops[slot].set(entry);
+        }
+        Some(value)
     }
 
     /// `__zipp_py_strm` fallback when [`Vm::py_strm_try_fast_op`] declined.
@@ -519,10 +703,7 @@ impl<'p> Vm<'p> {
             let bb = self.py_strm_bytes(b_idx);
             stack[..a_len].copy_from_slice(ab);
             stack[a_len..total].copy_from_slice(bb);
-            Value::heap(
-                self.heap
-                    .alloc_str_settled(JsStr::from_ascii_slice(&stack[..total])),
-            )
+            self.py_short_ascii(&stack[..total])
         } else {
             let mut out = self.heap.take_byte_buf(total);
             out.extend_from_slice(self.py_strm_bytes(a_idx));
@@ -743,6 +924,44 @@ impl<'p> Vm<'p> {
         Some(Value::bool(found))
     }
 
+    /// For short joins, validate and copy flat strings while the array is
+    /// borrowed. A miss leaves the input untouched for the flattening path.
+    fn py_join_ascii(&mut self, arr: u32, sep: u32) -> Option<Value> {
+        let HeapObj::Array(parts) = self.heap.get(arr) else { return None };
+        let sep = match self.py_strm_bytes(sep) {
+            [] => None,
+            [c] if c.is_ascii() => Some(*c),
+            _ => return None,
+        };
+        let mut buf = [0u8; 128];
+        let mut used = 0;
+        for (i, part) in parts.iter().enumerate() {
+            if !part.is_heap() {
+                return None;
+            }
+            let HeapObj::Str(s) = self.heap.get(part.heap_index()) else { return None };
+            if !s.is_ascii() {
+                return None;
+            }
+            if i != 0 {
+                if let Some(c) = sep {
+                    *buf.get_mut(used)? = c;
+                    used += 1;
+                }
+            }
+            let bytes = s.as_bytes();
+            buf.get_mut(used..used + bytes.len())?.copy_from_slice(bytes);
+            used += bytes.len();
+        }
+        Some(if used <= crate::heap::STR_INLINE_CAP {
+            self.py_short_ascii(&buf[..used])
+        } else {
+            let mut out = self.heap.take_byte_buf(used);
+            out.extend_from_slice(&buf[..used]);
+            self.py_strm_new_as(out, true)
+        })
+    }
+
     fn py_strm_fast_op(&mut self, this: Value, args: &[Value], at: usize, op: i32) -> Option<Value> {
         match (op, args.len()) {
             (12, 2) => return self.py_heap_op(this, args, true, at),
@@ -888,31 +1107,26 @@ impl<'p> Vm<'p> {
             }
             (1..=3, 2) => {
                 let (chars_idx, chars_ascii) = self.py_strm_flat(args[1])?;
+                if n == 0 {
+                    return Some(args[0]);
+                }
+                if ascii && chars_ascii {
+                    let mut bits = [0u64; 2];
+                    for &b in self.py_strm_bytes(chars_idx) {
+                        bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    }
+                    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+                    if let Some(p) = self.py_rt.as_deref_mut() {
+                        self.heap.freeze_shared_str(chars_idx);
+                        p.strip_mask = Some(((chars_idx, self.heap.version_of(chars_idx)), bits));
+                    }
+                    return Some(self.py_strip_ascii(s_idx, op, bits));
+                }
                 let trimmed = {
                     let s = self.py_strm_bytes(s_idx);
                     let cb = self.py_strm_bytes(chars_idx);
                     if cb.is_empty() || s.is_empty() {
                         None
-                    } else if ascii && chars_ascii {
-                        // 128-bit ASCII byte set on the stack: zero UTF-8
-                        // validation and zero char decoding.
-                        let mut bits = [0u64; 2];
-                        for &b in cb {
-                            bits[(b >> 6) as usize] |= 1u64 << (b & 63);
-                        }
-                        let has = |b: u8| (bits[(b >> 6) as usize] & (1u64 << (b & 63))) != 0;
-                        let (mut i, mut j) = (0usize, s.len());
-                        if op != 3 {
-                            while i < j && has(s[i]) {
-                                i += 1;
-                            }
-                        }
-                        if op != 2 {
-                            while j > i && has(s[j - 1]) {
-                                j -= 1;
-                            }
-                        }
-                        (j - i != s.len()).then_some((i, j))
                     } else {
                         let set = std::str::from_utf8(cb).ok()?;
                         let text = std::str::from_utf8(s).ok()?;
@@ -1024,14 +1238,9 @@ impl<'p> Vm<'p> {
                         if limit > 0 {
                             if sep.len() == 1 {
                                 let needle = sep[0];
-                                while splits < limit {
-                                    let Some(rel) = memchr::memchr(needle, &s[start..]) else {
-                                        break;
-                                    };
-                                    let at = start + rel;
+                                for at in memchr::memchr_iter(needle, s).take(limit) {
                                     push_part(start, at);
                                     start = at + 1;
-                                    splits += 1;
                                 }
                             } else {
                                 let finder = memchr::memmem::Finder::new(sep);
@@ -1204,6 +1413,22 @@ impl<'p> Vm<'p> {
                 } else {
                     usize::MAX
                 };
+                // A one-byte substitution preserves ASCII length. Small
+                // results need neither a heap buffer nor repeated searches.
+                if ascii && n as usize <= crate::heap::STR_INLINE_CAP {
+                    if let ([old], [new]) = (self.py_strm_bytes(old_idx), self.py_strm_bytes(new_idx)) {
+                        let mut stack = [0; 24];
+                        let out = &mut stack[..n as usize];
+                        out.copy_from_slice(self.py_strm_bytes(s_idx));
+                        for byte in out.iter_mut().filter(|c| **c == *old).take(limit) {
+                            *byte = *new;
+                        }
+                        if self.instr_rec.is_some() {
+                            self.charge_steps(n as i64);
+                        }
+                        return Some(self.py_short_ascii(out));
+                    }
+                }
                 let mut out = self.heap.take_byte_buf(n as usize);
                 let replaced = {
                     let s = self.py_strm_bytes(s_idx);
@@ -1471,8 +1696,22 @@ impl<'p> Vm<'p> {
                         return None;
                     }
                 }
-                let mut out = self.heap.take_byte_buf(total);
-                {
+                if all_ascii && total <= crate::heap::STR_INLINE_CAP {
+                    let mut stack = [0; 24];
+                    let sep = self.py_strm_bytes(s_idx);
+                    let mut used = 0;
+                    for (i, &pidx) in part_idxs[..count].iter().enumerate() {
+                        if i != 0 {
+                            stack[used..used + sep_len].copy_from_slice(sep);
+                            used += sep_len;
+                        }
+                        let part = self.py_strm_bytes(pidx);
+                        stack[used..used + part.len()].copy_from_slice(part);
+                        used += part.len();
+                    }
+                    self.py_short_ascii(&stack[..used])
+                } else {
+                    let mut out = self.heap.take_byte_buf(total);
                     let sep = self.py_strm_bytes(s_idx);
                     for (i, &pidx) in part_idxs[..count].iter().enumerate() {
                         if i > 0 {
@@ -1480,8 +1719,8 @@ impl<'p> Vm<'p> {
                         }
                         out.extend_from_slice(self.py_strm_bytes(pidx));
                     }
+                    self.py_strm_new_as(out, all_ascii)
                 }
-                self.py_strm_new_as(out, all_ascii)
             }
             (7, 2) => {
                 let items = args[1];
@@ -1508,23 +1747,47 @@ impl<'p> Vm<'p> {
                     HeapObj::Array(parts) => parts.len(),
                     _ => return None,
                 };
-                // First every part is proved a str and flattened where it
-                // lives, and the joined size is known; then one buffer takes
-                // them all. (A flatten rewrites only that part's own slot.)
-                let sep_len = self.py_strm_bytes(s_idx).len();
-                let mut total = 0usize;
-                let mut all_ascii = ascii;
-                for i in 0..count {
-                    let part = match self.heap.get(arr_idx) {
-                        HeapObj::Array(parts) => *parts.get(i)?,
-                        _ => return None,
-                    };
-                    let (part_idx, part_ascii) = self.py_strm_flat(part)?;
-                    all_ascii &= part_ascii;
-                    total += self.py_strm_bytes(part_idx).len() + if i > 0 { sep_len } else { 0 };
-                    if total > STRM_MAX_TEXT * 3 {
-                        return None;
+                if count <= 32 {
+                    if let Some(result) = self.py_join_ascii(arr_idx, s_idx) {
+                        // The bounded result is below STRM_MAX_TEXT. Keep the
+                        // same separator charge as the general join below.
+                        if self.instr_rec.is_some() {
+                            self.charge_steps(n as i64);
+                        }
+                        return Some(result);
                     }
+                }
+                // Scan flat strings with one borrow of the array. Only a
+                // rope needs to release it for in-place flattening. Resume
+                // at that part, without rechecking the preceding strings.
+                let sep_len = self.py_strm_bytes(s_idx).len();
+                let mut total = sep_len.checked_mul(count.saturating_sub(1))?;
+                if total > STRM_MAX_TEXT * 3 {
+                    return None;
+                }
+                let mut all_ascii = ascii;
+                let mut start = 0;
+                'scan: loop {
+                    let HeapObj::Array(parts) = self.heap.get(arr_idx) else { return None };
+                    for (offset, &part) in parts[start..].iter().enumerate() {
+                        if !part.is_heap() {
+                            return None;
+                        }
+                        let HeapObj::Str(s) = self.heap.get(part.heap_index()) else {
+                            start += offset;
+                            self.py_strm_flat(part)?;
+                            continue 'scan;
+                        };
+                        if !s.is_wellformed() {
+                            return None;
+                        }
+                        all_ascii &= s.is_ascii();
+                        total += s.as_bytes().len();
+                        if total > STRM_MAX_TEXT * 3 {
+                            return None;
+                        }
+                    }
+                    break;
                 }
                 let mut out = self.heap.take_byte_buf(total);
                 {
@@ -1532,76 +1795,54 @@ impl<'p> Vm<'p> {
                     let HeapObj::Array(parts) = self.heap.get(arr_idx) else {
                         return None;
                     };
-                    for (i, part) in parts.iter().enumerate() {
-                        if i > 0 {
-                            out.extend_from_slice(sep);
+                    if sep.is_empty() {
+                        for part in parts {
+                            out.extend_from_slice(self.py_strm_bytes(part.heap_index()));
                         }
-                        out.extend_from_slice(self.py_strm_bytes(part.heap_index()));
+                    } else if let Some((first, rest)) = parts.split_first() {
+                        out.extend_from_slice(self.py_strm_bytes(first.heap_index()));
+                        for part in rest {
+                            out.extend_from_slice(sep);
+                            out.extend_from_slice(self.py_strm_bytes(part.heap_index()));
+                        }
                     }
                 }
                 self.py_strm_new_as(out, all_ascii)
             }
-            (8, 1) | (9, 1) => {
+            (8, 1) | (9, 1) | (21, 1) => {
                 if !ascii {
                     return None;
                 }
-                let lower = op == 8;
                 let changes = {
                     let s = self.py_strm_bytes(s_idx);
-                    if lower {
-                        s.iter().any(u8::is_ascii_uppercase)
-                    } else {
-                        s.iter().any(u8::is_ascii_lowercase)
+                    match op {
+                        8 => s.iter().any(u8::is_ascii_uppercase),
+                        9 => s.iter().any(u8::is_ascii_lowercase),
+                        _ => !s.is_empty() && (s[0].is_ascii_lowercase() || s[1..].iter().any(u8::is_ascii_uppercase)),
                     }
                 };
                 if !changes {
                     return Some(args[0]);
                 }
+                let convert = |bytes: &mut [u8]| match op {
+                    8 => bytes.make_ascii_lowercase(),
+                    9 => bytes.make_ascii_uppercase(),
+                    _ => {
+                        bytes[0].make_ascii_uppercase();
+                        bytes[1..].make_ascii_lowercase();
+                    }
+                };
                 let len = n as usize;
                 if len <= crate::heap::STR_INLINE_CAP {
                     let mut stack = [0u8; 24];
                     stack[..len].copy_from_slice(self.py_strm_bytes(s_idx));
-                    if lower {
-                        stack[..len].make_ascii_lowercase();
-                    } else {
-                        stack[..len].make_ascii_uppercase();
-                    }
-                    if len == 1 {
-                        Value::heap(stack[0] as u32)
-                    } else {
-                        Value::heap(
-                            self.heap
-                                .alloc_str_settled(JsStr::from_ascii_slice(&stack[..len])),
-                        )
-                    }
+                    convert(&mut stack[..len]);
+                    self.py_short_ascii(&stack[..len])
                 } else {
                     let mut bytes = self.py_strm_copy(s_idx, 0, len);
-                    if lower {
-                        bytes.make_ascii_lowercase();
-                    } else {
-                        bytes.make_ascii_uppercase();
-                    }
+                    convert(&mut bytes);
                     self.py_strm_new_as(bytes, true)
                 }
-            }
-            (21, 1) => {
-                if !ascii {
-                    return None;
-                }
-                if n == 0 {
-                    return Some(args[0]);
-                }
-                let changes = {
-                    let s = self.py_strm_bytes(s_idx);
-                    s[0].is_ascii_lowercase() || s[1..].iter().any(u8::is_ascii_uppercase)
-                };
-                if !changes {
-                    return Some(args[0]);
-                }
-                let mut bytes = self.py_strm_copy(s_idx, 0, n as usize);
-                bytes[0].make_ascii_uppercase();
-                bytes[1..].make_ascii_lowercase();
-                self.py_strm_new_as(bytes, true)
             }
             // ASCII character-classification predicates (non-ASCII falls back
             // to the full Unicode regexes in `builtins.js`).
@@ -1716,19 +1957,7 @@ impl<'p> Vm<'p> {
         let mut items = self.heap.take_arr_buf(parts.len());
         for &(a32, b32) in parts {
             let (a, b) = (a32 as usize, b32 as usize);
-            let len = b - a;
-            let v = if len == 0 {
-                Value::heap(crate::heap::INTERN_EMPTY)
-            } else if ascii && len == 1 {
-                Value::heap(self.py_strm_bytes(s_idx)[a] as u32)
-            } else {
-                let bytes = self.py_strm_copy(s_idx, a, b);
-                if ascii {
-                    Value::heap(self.heap.alloc_str_settled(JsStr::from_ascii(bytes)))
-                } else {
-                    self.py_strm_new(bytes)
-                }
-            };
+            let v = self.py_strm_slice_as(s_idx, a, b, ascii);
             items.push(v);
         }
         let arr_idx = self.heap.alloc_array_settled(items);
@@ -1755,28 +1984,50 @@ impl<'p> Vm<'p> {
         Some(list)
     }
 
-    /// Ultra-fast 2-part f-string join (`f"prefix{int}"`) called directly from
-    /// `jit_py_strm_alloc` without entering the full `py_strm_fast_op` match.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    /// For a prefix followed by an integer, borrow the flat prefix until
+    /// the inline result is ready. Only a rope needs flattening first.
     #[inline]
-    pub(crate) fn py_fstr_join2(&mut self, a0: Value, a1: Value) -> Option<Value> {
-        if let Some(n) = a1.small_bigint_val() {
-            let (idx, a_ascii) = self.py_strm_flat(a0)?;
-            let slen = self.py_strm_bytes(idx).len();
-            let total = slen + 20;
-            if a_ascii && total <= STRM_MAX_TEXT {
-                let mut out = self.heap.take_byte_buf(total);
-                out.extend_from_slice(self.py_strm_bytes(idx));
-                push_decimal_i64(&mut out, n);
-                let len = out.len();
-                let v = self.py_strm_new_as(out, true);
-                if self.instr_rec.is_some() {
-                    self.charge_steps(i64::try_from(len).unwrap_or(i64::MAX));
-                }
-                return Some(v);
+    pub(crate) fn py_fstr_join2(&mut self, prefix: Value, number: Value) -> Option<Value> {
+        let Some(n) = number.small_bigint_val().filter(|_| prefix.is_heap()) else {
+            return self.py_fstr_join_parts(&[prefix, number]);
+        };
+        let idx = prefix.heap_index();
+        let st = match self.heap.get(idx) {
+            HeapObj::Str(st) => st,
+            HeapObj::Cons { .. } => {
+                self.heap.flatten(idx);
+                let HeapObj::Str(st) = self.heap.get(idx) else { return None };
+                st
             }
+            _ => return self.py_fstr_join_parts(&[prefix, number]),
+        };
+        if !st.is_wellformed() {
+            return None;
         }
-        self.py_fstr_join(&[a0, a1])
+        let ascii = st.is_ascii();
+        // Format backwards so an inline prefix can go immediately before
+        // the digits, without a second buffer and a copy of the suffix.
+        let mut buf = [0; 24];
+        let digits = decimal_i64(&mut buf, n);
+        let s = st.as_bytes();
+        let len = s.len() + digits.len();
+        let out = if ascii && len <= crate::heap::STR_INLINE_CAP {
+            let start = buf.len() - len;
+            buf[start..start + s.len()].copy_from_slice(s);
+            self.py_short_ascii(&buf[start..])
+        } else {
+            if st.units() + digits.len() > STRM_MAX_TEXT {
+                return None;
+            }
+            let mut out = self.heap.take_byte_buf(len);
+            out.extend_from_slice(self.py_strm_bytes(idx));
+            out.extend_from_slice(digits);
+            self.py_strm_new_as(out, ascii)
+        };
+        if self.instr_rec.is_some() {
+            self.charge_steps(len as i64);
+        }
+        Some(out)
     }
 
     /// `R.FJOIN.c<n>(...parts)` (op 20): what its `j<n>` answers (`out +=
@@ -1788,25 +2039,13 @@ impl<'p> Vm<'p> {
     /// then each joined text. `None` (the `j<n>` path) for anything else,
     /// and for a result past the runtime's text limit, which `j<n>` raises.
     fn py_fstr_join(&mut self, args: &[Value]) -> Option<Value> {
-        // Fast single-pass path for 2-part f-strings like `f"item{i}"`.
-        if let [a0, a1] = *args {
-            if let Some(n) = a1.small_bigint_val() {
-                let (idx, a_ascii) = self.py_strm_flat(a0)?;
-                let slen = self.py_strm_bytes(idx).len();
-                let total = slen + 20;
-                if a_ascii && total <= STRM_MAX_TEXT {
-                    let mut out = self.heap.take_byte_buf(total);
-                    out.extend_from_slice(self.py_strm_bytes(idx));
-                    push_decimal_i64(&mut out, n);
-                    let len = out.len();
-                    let v = self.py_strm_new_as(out, true);
-                    if self.instr_rec.is_some() {
-                        self.charge_steps(i64::try_from(len).unwrap_or(i64::MAX));
-                    }
-                    return Some(v);
-                }
-            }
+        if let [prefix, number] = *args {
+            return self.py_fstr_join2(prefix, number);
         }
+        self.py_fstr_join_parts(args)
+    }
+
+    fn py_fstr_join_parts(&mut self, args: &[Value]) -> Option<Value> {
         // One str: the str itself (`"" + s`).
         if let [one] = *args {
             if one.is_heap() && self.heap.is_str_like(one.heap_index()) {
@@ -1882,21 +2121,8 @@ const DEC_PAIRS: &[u8; 200] = b"00010203040506070809\
 /// Fast decimal formatting for 64-bit signed ints (covers every immediate
 /// small BigInt without `u128` division).
 #[inline]
-fn push_decimal_i64(out: &mut Vec<u8>, n: i64) {
+fn decimal_i64(buf: &mut [u8; 24], n: i64) -> &[u8] {
     let mut m = n.unsigned_abs();
-    if m < 10 {
-        if n < 0 {
-            out.push(b'-');
-        }
-        out.push(b'0' + m as u8);
-        return;
-    }
-    if m < 100 && n >= 0 {
-        let p = (m as usize) * 2;
-        out.extend_from_slice(&DEC_PAIRS[p..p + 2]);
-        return;
-    }
-    let mut buf = [0u8; 24];
     let mut i = buf.len();
     while m >= 100 {
         let rem = (m % 100) as usize * 2;
@@ -1918,13 +2144,13 @@ fn push_decimal_i64(out: &mut Vec<u8>, n: i64) {
         i -= 1;
         buf[i] = b'-';
     }
-    out.extend_from_slice(&buf[i..]);
+    &buf[i..]
 }
 
 /// The decimal digits of `n` (a `-` first when negative), appended.
 fn push_decimal(out: &mut Vec<u8>, n: i128) {
     if let Ok(n64) = i64::try_from(n) {
-        push_decimal_i64(out, n64);
+        out.extend_from_slice(decimal_i64(&mut [0; 24], n64));
         return;
     }
     let mut buf = [0u8; 40];
@@ -2173,11 +2399,25 @@ impl<'p> Vm<'p> {
         let right = op == 15 || op == 17;
         let (arr, tuple) = self.py_seq_array(this, args[0], !insort, at)?;
         let x = args[1];
-        let n = match self.heap.get(arr) {
-            HeapObj::Array(a) => a.len(),
-            _ => return None,
-        };
+        let HeapObj::Array(items) = self.heap.get(arr) else { return None };
+        let n = items.len();
         let (mut lo, mut hi) = (0usize, n);
+        // Borrow the slice once for immediate integers. At a different
+        // element type resume at the same midpoint with Python's comparator.
+        // Metered searches retain the per-comparison charge in py_heap_lt.
+        if self.instr_rec.is_none() {
+            if let Some(needle) = x.small_bigint_val() {
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let Some(value) = items[mid].small_bigint_val() else { break };
+                    if value < needle || (right && value == needle) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+        }
         while lo < hi {
             let mid = (lo + hi) / 2;
             let go_left = if right {

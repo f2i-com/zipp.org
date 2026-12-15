@@ -191,6 +191,7 @@ pub(crate) struct PyLeafInline {
     pub entry_bits: u64,
     pub fid: u32,
     pub main_end: u16,
+    pub kernel: u8,
     pub reg_slots: u8,
     pub params: u8,
 }
@@ -592,7 +593,7 @@ fn layout_shape(l: u32) -> u32 {
 /// Heap-tag and bounds-check the value in `rax`, leaving its heap index in
 /// r10 and `&mirror[idx]` addressable as `[r9 + r10 * 8]` (the 16-byte
 /// record: r9 = base + idx * 8); jump to `miss` otherwise. Clobbers r10, r9.
-fn mirror_of_rax(ops: &mut crate::codegen::X64Asm, miss: dynasmrt::DynamicLabel) {
+pub(super) fn mirror_of_rax(ops: &mut crate::codegen::X64Asm, miss: dynasmrt::DynamicLabel) {
     use crate::vm::host_api::{JIT_HOT_MIRROR_LEN_OFFSET, JIT_HOT_MIRROR_RAW_OFFSET};
     dynasm!(ops
         ; mov r10, rax
@@ -1488,6 +1489,7 @@ pub(super) fn emit_py_leaf_inline(
     let entry_off = (p.entry_slot as i32) * 8;
     let packed = (p.fid as u64)
         | ((p.main_end as u64) << 32)
+        | ((p.kernel as u64) << 40)
         | ((p.reg_slots as u64) << 48)
         | (((argc as u64) & 0xF) << 56)
         | (((p.params as u64) & 0xF) << 60);

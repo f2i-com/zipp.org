@@ -23,3 +23,25 @@ for i in range(-3, 1200):
     parts.append(f"{i}{i}")
 print(len("".join(parts)), parts[0], parts[1], parts[2], parts[-3], parts[-2], parts[-1])
 print(all(type(p) is str for p in parts))
+
+
+# Total lengths just below, at and above the inline string limit.
+for prefix in ("x" * 20, "y" * 21, "z" * 22, "é" * 20):
+    print(f"{prefix}{neg}")
+
+# Two integer fields must still format when the first is heap-backed.
+print(f"{huge}{neg}", f"{big}{zero}")
+
+# Long joins with changing separators, empty fields and non-ASCII parts.
+labels = [f"n{i}" for i in range(64)]
+labels[5] = ""
+labels[24] = "é" * 40 + labels[24]
+labels[58] = "漢" * 30 + labels[58]
+for sep in ("", ":", "→→"):
+    text = sep.join(labels)
+    print(len(text), text[:8], text[-8:], text == sep.join(tuple(labels)))
+labels[-1] = 3
+try:
+    "".join(labels)
+except TypeError:
+    print("bad last item")

@@ -1,10 +1,9 @@
 //! Zero-VM-duplication Python 3.13 language plugin (`zipp_lang_python.dll` / `.so`).
 //!
 //! Links ZERO `zipp-vm` code! Compiles Python 3.13 (async/await, classes,
-//! generators, 78 bundled stdlib + torch modules) directly into 100% standard
-//! ZIPP register bytecode (`ZBC`) by lowering the 32 optional `Instr::Py*`
-//! fast-path prefixes to their emitted standard-bytecode `slow` edges, and
-//! executes natively on core `zipp.exe`'s shared PGO VM + x86-64 JIT!
+//! generators, bundled stdlib and Torch modules) to shared ZIPP bytecode.
+//! Hosts with Python instruction support run guarded fast paths in the core
+//! VM and JIT. Older and minimal hosts get standard instructions only.
 
 #![allow(dead_code, unused_imports, unused_variables, unexpected_cfgs)]
 
@@ -15,11 +14,16 @@ use std::sync::atomic::AtomicU8;
 use std::sync::OnceLock;
 
 use zipp_plugin_api::abi::{
-    ZippHostVtable, ZippOwnedBuf, ZippPluginKind, ZippPluginV1, ZippSlice, ZippStatus,
+    ZippHostVtable, ZippHostWithFeatures, ZippOwnedBuf, ZippPluginKind, ZippPluginV1, ZippSlice, ZippStatus,
     ZIPP_PLUGIN_ABI_VERSION,
 };
 
 mod natives;
+mod project;
+
+#[cfg(feature = "precompile-runtime")]
+#[path = "../../precompiled.rs"]
+mod precompiled;
 
 // ---- Shims so `crates/zipp-vm/src/lang/python/frontend/` compiles unchanged with ZERO `zipp-vm` ----
 
@@ -28,26 +32,25 @@ pub(crate) use zipp_bytecode::value;
 
 pub(crate) type EnvSwitchCell = AtomicU8;
 
-/// In the shared-VM Python plugin, `py_fast_paths()`, `py_lazy_globals()`, and
-/// `py_super_lean()` return `false` so the emitter produces pure, compact
-/// standard ZIPP bytecode directly (zero `Instr::Py*` opcodes, smaller DLL!).
+fn python_ops(host: *const ZippHostVtable) -> bool {
+    // ACTIVE_HOST is scoped to a call from the plugin host (including lazy imports).
+    unsafe { ZippHostWithFeatures::supports(host, ZippHostWithFeatures::PYTHON_OPS) }
+}
+
 #[macro_export]
 macro_rules! env_off_switch {
     ($(#[$meta:meta])* fn $name:ident() = $env:literal) => {
         $(#[$meta])*
-        #[inline(always)]
+        #[inline]
         pub(super) fn $name() -> bool {
-            false
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            crate::ACTIVE_HOST.with(|host| crate::python_ops(host.get()))
+                && *ENABLED.get_or_init(|| std::env::var_os($env).is_none())
         }
     };
 }
 
-pub(crate) fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
-    if name == "ZIPP_PY_CALL" {
-        return Some(std::ffi::OsString::from("0"));
-    }
-    std::env::var_os(name)
-}
+pub(crate) use std::env::var_os as env_var_os;
 
 pub(crate) mod vm {
     pub const STRING_CONST_BIT: u32 = zipp_bytecode::STRING_CONST_BIT;
@@ -96,45 +99,44 @@ pub(crate) mod python_packages {
         pub imports: &'static str,
     }
 
+    struct PackedModule {
+        name: &'static str,
+        imports: &'static str,
+        block: usize,
+        start: usize,
+        end: usize,
+    }
+    struct Block {
+        start: usize,
+        end: usize,
+        text: OnceLock<String>,
+    }
+
     static STDLIB_ZLZ1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/py_stdlib.zlz1"));
+    include!(concat!(env!("OUT_DIR"), "/stdlib_index.rs"));
     static STDLIB_PKG: OnceLock<Installed> = OnceLock::new();
 
+    pub fn module_source(name: &str, fallback: &'static str) -> &'static str {
+        let Some(m) = MODULES.iter().find(|m| m.name == name) else {
+            return fallback;
+        };
+        let block = &BLOCKS[m.block];
+        let text = block.text.get_or_init(|| {
+            zipp_plugin_api::lz::decompress_str(&STDLIB_ZLZ1[block.start..block.end])
+                .expect("invalid bundled Python module")
+        });
+        &text[m.start..m.end]
+    }
+
     fn load_stdlib() -> &'static Installed {
-        STDLIB_PKG.get_or_init(|| {
-            let raw: &'static [u8] = Box::leak(
-                zipp_plugin_api::lz::decompress(STDLIB_ZLZ1)
-                    .expect("decompress py_stdlib.zlz1")
-                    .into_boxed_slice(),
-            );
-            let mut pos = 0usize;
-            let read_u32 = |pos: &mut usize| -> usize {
-                let v = u32::from_le_bytes(raw[*pos..*pos + 4].try_into().unwrap()) as usize;
-                *pos += 4;
-                v
-            };
-            let read_str = |pos: &mut usize| -> &'static str {
-                let len = read_u32(pos);
-                let s = std::str::from_utf8(&raw[*pos..*pos + len]).expect("py_stdlib UTF-8");
-                *pos += len;
-                s
-            };
-            let count = read_u32(&mut pos);
-            let mut modules = Vec::with_capacity(count);
-            for _ in 0..count {
-                let name = read_str(&mut pos);
-                let imports = read_str(&mut pos);
-                let source = read_str(&mut pos);
-                modules.push(InstalledModule {
-                    name,
-                    source,
-                    imports,
-                });
-            }
-            Installed {
-                name: "stdlib",
-                runtime: Vec::new(),
-                modules,
-            }
+        STDLIB_PKG.get_or_init(|| Installed {
+            name: "stdlib",
+            runtime: Vec::new(),
+            modules: MODULES.iter().map(|m| InstalledModule {
+                name: m.name,
+                source: "", // Filled on demand by module_source.
+                imports: m.imports,
+            }).collect(),
         })
     }
 
@@ -238,6 +240,10 @@ pub(crate) fn compile_only(source: &str, is_module: bool) -> Result<bytecode::Pr
     if source.is_empty() {
         return Ok(empty_program());
     }
+    #[cfg(feature = "precompile-runtime")]
+    if !is_module && source.contains("/*ZIPP_PY_TORCH*/") {
+        return precompiled::load();
+    }
     let real_src = expand_runtime_marker(source);
     let host_ptr = ACTIVE_HOST.with(|c| c.get());
     if host_ptr.is_null() {
@@ -256,8 +262,8 @@ pub(crate) fn compile_only(source: &str, is_module: bool) -> Result<bytecode::Pr
     if rc != ZippStatus::Ok as i32 {
         return Err(err.to_string_and_free());
     }
-    let bytes = zbc.to_vec_and_free();
-    zipp_bytecode::codec::decode(&bytes, Some(real_src))
+    // The decoded program owns its data. Drop returns the buffer to the host.
+    zipp_bytecode::codec::decode(zbc.as_bytes(), Some(real_src))
 }
 
 pub(crate) mod bytecode_codec {
@@ -301,6 +307,12 @@ pub(crate) mod code_cache {
                 b
             }
         };
+        // The runtime is already embedded. Keep the disk cache for modules.
+        #[cfg(feature = "precompile-runtime")]
+        if parts.first().copied() == Some(b"runtime") {
+            touch(leaked);
+            return None;
+        }
         let mut h = zipp_plugin_api::sha256::Sha256::new();
         h.update(b"zipp-plugin-py-zbc-v2:");
         h.update(&zipp_bytecode::codec::FORMAT.to_le_bytes());
@@ -423,55 +435,14 @@ fn compile_python_zbc_and_lazy(
     src: &str,
     file: &str,
     argv: &[String],
+    project: Option<&mut project::Project>,
 ) -> Result<(Vec<u8>, bytecode::PyLazy), String> {
     lang::set_runtime_memo(true);
     lang::set_runtime_cache(cache_dir());
 
-    let entry_path = Path::new(file);
-    let mut modules_owned: Vec<(String, String)> = vec![("__main__".to_owned(), src.to_owned())];
-    let mut files: Vec<(String, bytecode::PyFile)> = Vec::new();
-
-    let dir_opt = if file == "<stdin>" || file == "<string>" {
-        None
-    } else {
-        entry_path
-            .parent()
-            .map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
-            .filter(|p| p.is_dir())
-    };
-    if let Some(dir) = dir_opt {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py") {
-                    if let (Some(stem), Ok(text)) = (
-                        p.file_stem().and_then(|s| s.to_str()),
-                        std::fs::read_to_string(&p),
-                    ) {
-                        if stem != "__main__" {
-                            modules_owned.push((stem.to_owned(), text));
-                        }
-                    }
-                    if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                        let size = p.metadata().map(|m| m.len() as usize).unwrap_or(0);
-                        let p_clone = p.clone();
-                        files.push((
-                            fname.to_owned(),
-                            bytecode::PyFile::Deferred {
-                                size,
-                                read: std::sync::Arc::new(move || std::fs::read(&p_clone).ok()),
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    let mod_refs: Vec<(String, &str)> = modules_owned
-        .iter()
-        .map(|(k, v)| (k.clone(), v.as_str()))
-        .collect();
+    let mut modules = vec![("__main__".to_owned(), src.to_owned())];
+    let mut files = Vec::new();
+    project::load(file, &mut modules, &mut files, project)?;
     let mut full_argv: Vec<String> = vec![file.to_owned()];
     full_argv.extend_from_slice(argv);
 
@@ -479,26 +450,30 @@ fn compile_python_zbc_and_lazy(
         lang::compile_project(
             "__main__",
             Some(file),
-            &mod_refs,
+            &modules,
             files,
             &full_argv,
             false,
         )
     })?;
 
-    // Lower all 32 optional Instr::Py* opcodes to standard Jump -> slow fallback!
-    let mut funcs: Vec<bytecode::FuncProto> = prog.functions.into_iter().collect();
-    natives::lower_py_fast_ops_to_slow(&mut funcs);
-    prog.functions = funcs.into();
+    if !python_ops(host) {
+        let mut funcs: Vec<bytecode::FuncProto> = prog.functions.into_iter().collect();
+        natives::lower_py_fast_ops_to_slow(&mut funcs);
+        prog.functions = funcs.into();
+        prog.python_natives = false;
+    }
 
     let lazy = prog
         .python_lazy
         .take()
         .map(|b| *b)
         .ok_or_else(|| "zipp-lang-python: missing PyLazy".to_owned())?;
-    prog.python_natives = false;
-
-    let zbc = zipp_bytecode::codec::encode(&prog, None)
+    #[cfg(feature = "precompile-runtime")]
+    let zbc = precompiled::encode(&prog, expand_runtime_marker("/*ZIPP_PY_TORCH*/"));
+    #[cfg(not(feature = "precompile-runtime"))]
+    let zbc = zipp_bytecode::codec::encode(&prog, None);
+    let zbc = zbc
         .ok_or_else(|| "zipp-lang-python: failed to encode ZBC".to_owned())?;
     Ok((zbc, lazy))
 }
@@ -530,7 +505,7 @@ extern "C" fn python_compile_to_zbc(
                 .unwrap_or("<python>")
         }
     };
-    match compile_python_zbc_and_lazy(host, src, file, &[]) {
+    match compile_python_zbc_and_lazy(host, src, file, &[], None) {
         Ok((zbc, _)) => {
             if !out_zbc.is_null() {
                 unsafe { *out_zbc = ZippOwnedBuf::from_vec(zbc) };
@@ -583,7 +558,7 @@ extern "C" fn python_run_source(
             args_vec.push(unsafe { s.as_str() }.to_owned());
         }
     }
-    let (zbc, mut lazy) = match compile_python_zbc_and_lazy(host, src, file, &args_vec) {
+    let (zbc, mut lazy) = match compile_python_zbc_and_lazy(host, src, file, &args_vec, None) {
         Ok(v) => v,
         Err(e) => {
             if !out_err.is_null() {
@@ -673,7 +648,7 @@ extern "C" fn python_run_cli(
         }
     };
     if print_bc {
-        match compile_python_zbc_and_lazy(host, &src, &file, &[]) {
+        match compile_python_zbc_and_lazy(host, &src, &file, &[], None) {
             Ok((zbc, _)) => {
                 if let Ok(prog) = zipp_bytecode::codec::decode(&zbc, None) {
                     println!("{prog:#?}");
@@ -686,14 +661,19 @@ extern "C" fn python_run_cli(
             }
         }
     }
-    let (zbc, mut lazy) = match compile_python_zbc_and_lazy(host, &src, &file, prog_args) {
+    let mut project = project::Project::default();
+    let compiled = compile_python_zbc_and_lazy(host, &src, &file, prog_args, Some(&mut project));
+    let (zbc, mut lazy) = match compiled {
         Ok(v) => v,
         Err(e) => {
             eprintln!("zipp py: {e}");
             return 1;
         }
     };
-    let decls = natives::native_decls(&mut lazy as *mut bytecode::PyLazy as *mut c_void);
+    let mut decls = Vec::from(natives::native_decls(&mut lazy as *mut bytecode::PyLazy as *mut c_void));
+    if project.root.is_some() {
+        decls.push(natives::project_decl(&mut project));
+    }
     let host_ref = unsafe { &*host };
     let mut out = ZippOwnedBuf::empty();
     let mut err = ZippOwnedBuf::empty();
@@ -707,6 +687,7 @@ extern "C" fn python_run_cli(
         &mut err,
     );
     let _ = out.to_vec_and_free();
+    let saved = project.finish();
     if rc != ZippStatus::Ok as i32 {
         let msg = err.to_string_and_free();
         if let Some(code_str) = msg.strip_prefix("__ZIPP_EXIT_CODE__:") {
@@ -726,5 +707,5 @@ extern "C" fn python_run_cli(
         return 1;
     }
     let _ = err.to_vec_and_free();
-    0
+    i32::from(!saved)
 }

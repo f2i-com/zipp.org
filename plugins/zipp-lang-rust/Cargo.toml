@@ -15,3 +15,9 @@ zipp-rsparse = { path = "../../crates/zipp-vm/src/lang/rust/parser" }
 
 [build-dependencies]
 zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
+# Build scripts run on the build host. The plugin still links only the frontend.
+zipp-vm = { path = "../../crates/zipp-vm", default-features = false, optional = true }
+
+[features]
+default = ["precompile-runtime"]
+precompile-runtime = ["dep:zipp-vm"]

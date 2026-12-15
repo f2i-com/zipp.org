@@ -329,6 +329,31 @@ pub(crate) const SMFIND_CACHE_LEN: usize = 64;
 /// Direct-mapped `isinstance` / `issubclass` MRO cache size (power of two).
 pub(crate) const ISINST_CACHE_LEN: usize = 64;
 
+/// The first five slots cache one result per operation. The remaining
+/// power-of-two number of slots cache strip() across token streams.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub(super) const STRIP_CACHE_LEN: usize = 128;
+
+/// Weak entries for pure operations on primitive strings. Each slot must
+/// still have the same occupant, including the result. No GC roots are added.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[derive(Clone, Copy, Default)]
+pub(super) struct StringOpEntry {
+    pub argc: usize,
+    pub inputs: [(u32, u32); 3],
+    pub result: (u32, u32),
+}
+
+/// One recently split string. Only immutable field handles are remembered;
+/// the list and its backing array are private to each call.
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[derive(Default)]
+pub(super) struct SplitEntry {
+    pub inputs: [(u32, u32); 2],
+    pub fields: [(u32, u32); 8],
+    pub len: usize,
+}
+
 /// Cached Python `hash(s)` for a flat string `(heap_idx, heap_version)`.
 #[derive(Clone, Copy)]
 pub(crate) struct StrHashEntry {
@@ -396,10 +421,10 @@ pub(crate) struct NewFusedPlan {
     pub inst_tmpl: Value,
     pub inst_tmpl_hver: u32,
     pub inst_shape: u32,
-    pub plan_idx: u16,
     pub final_layout: u32,
     pub count: u8,
-    pub arg_idx: [u8; 8],
+    /// Validated, zero-based offsets into the constructor's argument window.
+    pub arg_offsets: [u8; 8],
 }
 
 /// The registry.
@@ -528,6 +553,13 @@ pub(crate) struct PyRt {
     pub(super) skip_leaf_once: Cell<bool>,
     /// Direct-mapped cache of Python `hash(s)` keyed by `(heap_idx, version)`.
     pub(crate) str_hashes: Box<[Cell<StrHashEntry>]>,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(super) string_ops: Box<[Cell<StringOpEntry>]>,
+    /// Weak (slot, version) and the ASCII character set of the last strip mask.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(super) strip_mask: Option<((u32, u32), [u64; 2])>,
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(super) split: SplitEntry,
     /// Direct-mapped cache of `super().method()` lookups (`Vm::py_smfind`).
     pub(super) smfind_cache: Box<[Cell<SmfindEntry>]>,
     /// Direct-mapped cache of MRO membership checks (`py_isinstance`, `py_exc_record`).
@@ -923,6 +955,12 @@ impl PyRt {
             #[cfg(not(feature = "safe-sandbox"))]
             plans: Vec::new(),
             skip_leaf_once: Cell::new(false),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            string_ops: (0..5 + STRIP_CACHE_LEN).map(|_| Cell::default()).collect(),
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            strip_mask: None,
+            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            split: SplitEntry::default(),
             str_hashes: (0..STR_HASH_CACHE_LEN).map(|_| Cell::new(StrHashEntry::default())).collect(),
             smfind_cache: (0..SMFIND_CACHE_LEN).map(|_| Cell::new(SmfindEntry::default())).collect(),
             isinstance_cache: (0..ISINST_CACHE_LEN).map(|_| Cell::new(IsInstEntry::default())).collect(),
@@ -1408,6 +1446,15 @@ impl<'p> Vm<'p> {
                     a.push(v);
                 }
             }
+        }
+        #[cfg(not(feature = "safe-sandbox"))]
+        if self.py_rt.is_none()
+            && !self.gc_stress
+            && self.gc_can_run_now()
+            && rt.ty.is_some()
+            && rt.inst_shape != crate::shape::DICT
+        {
+            self.heap.promote_py_bootstrap();
         }
         // Names interned before binding stay interned.
         if let Some(old) = self.py_rt.take() {

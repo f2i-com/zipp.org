@@ -474,13 +474,12 @@ impl<'p> Vm<'p> {
                                                                         _ => None,
                                                                     }
                                                                 };
-                                                                if let Some(plan_idx) = plan_idx {
-                                                                    if let (Ok(ip_u32), Ok(ctor_slot), Ok(init_slot), Ok(ver_slot16), Ok(plan_idx16)) = (
+                                                                if plan_idx.is_some() {
+                                                                    if let (Ok(ip_u32), Ok(ctor_slot), Ok(init_slot), Ok(ver_slot16)) = (
                                                                         u32::try_from(ip),
                                                                         u16::try_from(pos),
                                                                         u16::try_from(islot),
                                                                         u16::try_from(ver_s),
-                                                                        u16::try_from(plan_idx),
                                                                     ) {
                                                                         let mut plans = rt.new_fused_plans.borrow_mut();
                                                                         if let Ok(pid) = u32::try_from(plans.len()) {
@@ -499,10 +498,9 @@ impl<'p> Vm<'p> {
                                                                                 inst_tmpl: rt.inst_tmpl,
                                                                                 inst_tmpl_hver: rt.inst_tmpl_hver,
                                                                                 inst_shape: rt.inst_shape,
-                                                                                plan_idx: plan_idx16,
                                                                                 final_layout: sp.final_layout,
                                                                                 count: sp.count,
-                                                                                arg_idx: sp.arg_idx,
+                                                                                arg_offsets: sp.arg_idx.map(|a| a.saturating_sub(1)),
                                                                             });
                                                                             extras.new_fused_sites.insert(ip_u32, pid);
                                                                         }
@@ -577,6 +575,7 @@ impl<'p> Vm<'p> {
                                                         entry_bits: e.b,
                                                         fid,
                                                         main_end: info.main_end,
+                                                        kernel: info.kernel,
                                                         reg_slots: info.reg_slots,
                                                         params: info.params,
                                                     },

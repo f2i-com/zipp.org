@@ -2016,9 +2016,9 @@ impl<'p> Vm<'p> {
             }
             staged[i] = self.regs[arg_start + a];
         }
-        let mut vals = self.heap.take_arr_buf(stores);
-        vals.extend_from_slice(&staged[..stores]);
-        let dict = Value::heap(self.heap.alloc_py_attrs(plan.final_layout, vals));
+        let dict = Value::heap(self.heap.alloc_py_attrs(plan.final_layout, stores, |vals| {
+            vals.extend_from_slice(&staged[..stores]);
+        }));
         self.py_alloc_inst_fast(cls, dict)
     }
 

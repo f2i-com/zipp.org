@@ -30,6 +30,7 @@
 //! | `FILL` 21 | `t, keys, values` | [`SET`](ops::SET) each pair (`values` `undefined` for a set): as `UPDATE` |
 //! | `SIZE` 22 | `t` | the length |
 //! | `ATTRS` 23 | | new, empty instance attribute storage (`vm::py_table::layout`) |
+//! | `ITEMS` 24 | `t` | a dict's entries as Python tuples, or `undefined` |
 //!
 //! An op that needs guest code, whether for the key (a `__hash__` or
 //! `__eq__` of the program's) or for a stored key it meets, answers the
@@ -78,6 +79,7 @@ pub(crate) mod ops {
     pub(crate) const FILL: i32 = 21;
     pub(crate) const SIZE: i32 = 22;
     pub(crate) const ATTRS: i32 = 23;
+    pub(crate) const ITEMS: i32 = 24;
 }
 
 /// A count as a JS number.
@@ -129,6 +131,9 @@ impl<'p> Vm<'p> {
         let op = op.as_int();
         if op == ops::ATTRS {
             return Ok(self.py_attrs_new(0));
+        }
+        if op == ops::ITEMS {
+            return Ok(self.pt_items(t).unwrap_or(Value::UNDEFINED));
         }
         if let Some(v) = self.pt_attrs_op(op, t, arg(2), arg(3)) {
             return Ok(v);
@@ -286,14 +291,24 @@ impl<'p> Vm<'p> {
     /// needed (nothing changed).
     #[inline(never)]
     pub(crate) fn py_table_set_ex(&mut self, storage: Value, key: Value, val: Value) -> Option<Result<(usize, bool), ()>> {
+        self.py_table_write(storage, key, |_, _| Some(val))
+    }
+
+    // Compute a replacement from the probe while the table is still in
+    // place. No guest code, allocation or mutation is allowed in `value`.
+    #[inline]
+    pub(crate) fn py_table_write(
+        &mut self, storage: Value, key: Value,
+        value: impl FnOnce(&PyTable, Option<usize>) -> Option<Value>,
+    ) -> Option<Result<(usize, bool), ()>> {
         let mut steps = 0;
         // Probe while the table stays in place on the heap: existing-key
         // replacement (the dominant dict workload) writes the value directly
         // without detaching/re-attaching the table or running key barriers.
-        let (is_set, kinds, len, probe) = {
+        let (is_set, kinds, len, version, probe, val) = {
             let t = table_at(&self.heap, storage)?;
             let p = native_lookup_cached(&self.heap, self.py_rt.as_deref(), &t.kinds, t, key, &mut steps)?;
-            (t.is_set(), t.kinds, t.len(), p)
+            (t.is_set(), t.kinds, t.len(), t.version, p, value(t, p.0)?)
         };
         let idx = storage.heap_index();
         match probe {
@@ -311,14 +326,26 @@ impl<'p> Vm<'p> {
             }
             (None, h) => {
                 self.pt_flat_key(key);
-                let mut t = self.pt_take(idx);
-                let r = if is_set {
-                    add_hashed_rt(&self.heap, self.py_rt.as_deref(), &kinds, &mut t, h, key, Value::UNDEFINED, &mut steps)
+                let (r, new_len) = if is_set {
+                    // Set insertion still needs to locate same-bucket entries.
+                    let mut t = self.pt_take(idx);
+                    let r = add_hashed_rt(&self.heap, self.py_rt.as_deref(), &kinds, &mut t,
+                        h, key, Value::UNDEFINED, &mut steps);
+                    let n = t.len();
+                    self.pt_put(idx, t);
+                    (r, n)
                 } else {
-                    add_hashed_rt(&self.heap, self.py_rt.as_deref(), &kinds, &mut t, h, key, val, &mut steps)
+                    // The native lookup just proved absence. Flattening a
+                    // string cannot run guest code, so insert into the same
+                    // table with the version observed at that probe.
+                    let HeapObj::PyTable(t) = self.heap.get_mut(idx) else { return None };
+                    let r = match t.insert(Hint::at(version), h, key, val, None, &mut steps) {
+                        Ok(at) => Ok((at, true)),
+                        Err(InsertError::Full) => Err(Stop::Full),
+                        Err(InsertError::Stale) => return None,
+                    };
+                    (r, t.len())
                 };
-                let new_len = t.len();
-                self.pt_put(idx, t);
                 self.charge_steps(steps as i64);
                 match r {
                     Ok((_, inserted)) => {
@@ -388,6 +415,32 @@ impl<'p> Vm<'p> {
         };
         self.charge_steps(steps as i64);
         Value::heap(self.heap.alloc(HeapObj::PyTable(Box::new(copy))))
+    }
+
+    /// Snapshot a dict view directly as tuple records. A dict's entry
+    /// slots are already in iteration order, including after deletion and
+    /// reinsertion. Leave attribute storage and Maps to the runtime.
+    fn pt_items(&mut self, t: Value) -> Option<Value> {
+        let tuple = self.py_rt.as_deref()?.t_tuple;
+        let table = table_at(&self.heap, t)?;
+        if table.is_set() || !tuple.is_heap() {
+            return None;
+        }
+        let n = table.len();
+        let cost = bulk_cost(n);
+        if !self.native_kernel_admits(cost, n.saturating_mul(160)) {
+            return None;
+        }
+        let mut pairs = Vec::with_capacity(n);
+        pairs.extend(table.entries().map(|(_, k, v)| (k, v)));
+        self.charge_steps(cost as i64);
+        let mut items = self.heap.take_arr_buf(n);
+        for (k, v) in pairs {
+            let pair = self.heap.take_arr_from_slice(&[k, v]);
+            let idx = self.heap.alloc_array_settled(pair);
+            items.push(self.py_alloc_seq_fast(tuple, Value::heap(idx))?);
+        }
+        Some(Value::heap(self.heap.alloc_array_settled(items)))
     }
 
     /// `KEYS`, `VALUES` or `ENTRIES`: an Array snapshot.

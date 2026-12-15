@@ -15,3 +15,9 @@ zipp-phpparse = { path = "../../crates/zipp-vm/src/lang/php/parser" }
 
 [build-dependencies]
 zipp-plugin-api = { path = "../../crates/zipp-plugin-api" }
+# Used only by build.rs. No VM code is linked into the plugin.
+zipp-vm = { path = "../../crates/zipp-vm", default-features = false, optional = true }
+
+[features]
+default = ["precompile-runtime"]
+precompile-runtime = ["dep:zipp-vm"]

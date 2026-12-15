@@ -833,6 +833,7 @@ var __zipp_php = (function () {
     R.gt = function (a, b) { const c = phpCmp(a, b); return c === 1n; };
     R.gte = function (a, b) { const c = phpCmp(a, b); return c === 1n || c === 0n; };
 
+    R.intNumber = function (v) { return Number(toInt(v)); };
     R.cast = function (kind, v) {
         v = deref(v);
         switch (kind) {

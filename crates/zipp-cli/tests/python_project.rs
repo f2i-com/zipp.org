@@ -96,6 +96,80 @@ fn nested_entry_keeps_its_sibling_imports() {
 }
 
 #[test]
+fn rename_and_move_to_the_same_normalized_path_keep_the_original() {
+    let f = Fixture::new();
+    fs::write(f.0.join("note.txt"), "original").unwrap();
+    fs::write(
+        f.0.join("main.py"),
+        "import os, shutil\nos.rename('note.txt', './note.txt')\nshutil.move('./note.txt', 'note.txt')\n",
+    )
+    .unwrap();
+    let output = f.run("main.py");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read(f.0.join("note.txt")).unwrap(), b"original");
+}
+
+#[test]
+fn non_file_runs_keep_their_changes_virtual() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let f = Fixture::new();
+    fs::write(f.0.join("note.txt"), "on disk").unwrap();
+    let code = "with open('note.txt', 'w') as fh: fh.write('virtual')\nprint(open('note.txt').read())\n";
+    for stdin in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zipp"));
+        cmd.current_dir(&f.0).arg("py").stdout(Stdio::piped()).stderr(Stdio::piped());
+        if stdin {
+            cmd.arg("-").stdin(Stdio::piped());
+        } else {
+            cmd.args(["-c", code]);
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(code.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "virtual");
+        assert_eq!(fs::read(f.0.join("note.txt")).unwrap(), b"on disk");
+    }
+}
+
+#[test]
+fn project_files_preserve_binary_data_and_flush_on_exit() {
+    let f = Fixture::new();
+    fs::write(f.0.join("input.bin"), [0, 255, 1, 128]).unwrap();
+    fs::write(
+        f.0.join("main.py"),
+        "import sys\nfh = open('copy.bin', 'wb')\nfh.write(open('input.bin', 'rb').read())\nsys.exit(3)\n",
+    )
+    .unwrap();
+    let output = f.run("main.py");
+    assert_eq!(output.status.code(), Some(3), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read(f.0.join("copy.bin")).unwrap(), [0, 255, 1, 128]);
+}
+
+#[test]
+fn a_refused_rename_keeps_the_source_and_unloaded_destination() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("dist")).unwrap();
+    fs::write(f.0.join("source.txt"), "original").unwrap();
+    fs::write(f.0.join("dist/dest.txt"), "untouched").unwrap();
+    fs::write(
+        f.0.join("main.py"),
+        "import os\nos.rename('source.txt', 'dist/dest.txt')\nopen('ok.txt', 'w').close()\n",
+    )
+    .unwrap();
+    let output = f.run("main.py");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not written back: dist/dest.txt:"));
+    assert_eq!(fs::read(f.0.join("source.txt")).unwrap(), b"original");
+    assert_eq!(fs::read(f.0.join("dist/dest.txt")).unwrap(), b"untouched");
+    assert_eq!(fs::read(f.0.join("ok.txt")).unwrap(), b"");
+}
+
+#[test]
 fn stdout_and_stderr_preserve_exact_bytes_without_appended_newline() {
     let cases: &[(&str, &str, &[u8], &[u8])] = &[
         ("print_no_end", "print('hello', end='')\n", b"hello", b""),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn the published benchmark captures into the landing page's data.
+"""Turn the release and development benchmark captures into the landing page's data.
 
     python landing/scripts/import-benchmarks.py [--check]
 
@@ -17,9 +17,11 @@ the committed file is current.
 from __future__ import annotations
 
 import csv
+import hashlib
 import importlib.util
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from statistics import median
@@ -304,23 +306,89 @@ def interp_section() -> dict:
             "artifacts": {"normal": CAPTURES["interp_normal"], "hostile": CAPTURES["interp_hostile"]}}
 
 
-def latest_section() -> dict:
-    """Published Windows binaries and downloads, plus the separate local suite review."""
-    report = "bench/comparison/0.0.49.md"
-    suite_file = ROOT / "bench/comparison/0.0.49-local.csv"
-    capture = json.loads((ROOT / "bench/comparison/0.0.49-apps.json").read_text(encoding="utf-8"))
-    engines = ("previous", "current", "node")
+PREVIEW = "preview-2026-12-15"
+PREVIEW_EXE = "43189fdc4524f856b3279a6aa1653c4bcb4043883a401ddeecc974c4b2739ffa"
+RELEASE_EXE = "4c5c9e8d679ba38a10bb5efef473abe11c49e3880fe554b6ee6c511096058847"
+
+
+def homepage_capture(name: str) -> dict:
+    return json.loads((ROOT / f"bench/homepage/{name}.json").read_text(encoding="utf-8"))
+
+
+def runtime_comparisons(version: str, executable: str, *, preview=False) -> dict:
+    """Keep raw repetitions downloadable, send only per-script medians to the chart."""
+    engines = {"zipp": "ZIPP", "node": "Node.js", "bun": "Bun", "deno": "Deno",
+               "quickjs": "Bellard’s QuickJS", "php": "PHP", "cpython": "CPython"}
+    labels = {
+        **NORMAL_NAMES, "parse-large-js": "Tokenise source in JS",
+        "loop": "Sum 50 million integers", "fib": "Recursive Fibonacci (30)",
+        "inventory": "Group 300,000 orders", "words": "Scan 30,000 lines",
+        "fib_recursive": "Recursive Fibonacci (28)", "json_roundtrip": "JSON round trip",
+        "nbody": "N-body simulation", "oo_simulation": "Account simulation",
+        "sort_heapq": "Sorting and heaps", "word_count": "Word count",
+    }
+    comparisons = {}
+    diagnostics = set(load("jit_normal")["diagnostic_benches"])
+    for suite, ids, count in [
+        ("javascript", ["zipp", "node", "bun", "deno", "quickjs"], 13),
+        ("php", ["zipp", "php"], 4), ("python", ["zipp", "cpython"], 36),
+    ]:
+        raw = homepage_capture(f"{PREVIEW}/{suite}" if preview else f"{version}-{suite}")
+        builds = raw["engines"]
+        reps = raw["reps"]
+        # The 12-run captures also include a prior development build. Never
+        # identify it as the release, even though the CLI versions match.
+        paired = preview and suite != "javascript"
+        sources = ["local", "native"] if paired else ids
+        expected = set(sources) | ({"previous"} if paired else set())
+        require(raw["suite"] == suite and expected == set(builds), f"{suite}: unexpected engines")
+        require(raw["mask"] == "0xff" and reps == (12 if paired else 5 if suite == "javascript" else 6),
+                f"{suite}: check repetition count and CPU mask")
+        require(builds[sources[0]]["sha256"] == executable, f"{suite}: wrong ZIPP executable")
+        if preview:
+            release = homepage_capture(f"{version}-{suite}")
+            require(raw["started"][:10] == PREVIEW.removeprefix("preview-"), f"{suite}: wrong date")
+            for engine, source in zip(ids[1:], sources[1:]):
+                require(builds[source] == release["engines"][engine], f"{suite}: changed {engine}")
+            for field in ("path", "sha256", "stdoutSha256"):
+                require([r[field] for r in raw["rows"]] == [r[field] for r in release["rows"]],
+                        f"{suite}: changed script or output ({field})")
+        names = []
+        for engine, source in zip(ids, sources):
+            stamp = re.search(r"\d+[.-]\d+[.-]\d+", builds[source]["version"])
+            require(stamp is not None, f"{engine}: missing version")
+            label = "Preview" if preview and engine == "zipp" else stamp.group()
+            names.append({"id": engine, "name": engines[engine], "version": label})
+        rows = []
+        for row in raw["rows"]:
+            path = Path(row["path"])
+            key = path.stem
+            require(re.fullmatch("[a-f0-9]{64}", row["stdoutSha256"]), f"{key}: missing output hash")
+            group = path.parent.name
+            if suite == "javascript":
+                group = "diagnostic" if key in diagnostics else "main"
+            entry = {"id": key, "name": labels.get(key, key.replace("_", " ").capitalize()),
+                     "group": group, "work": []}
+            for metric in (["wall"] if suite == "javascript" else ["wall", "work"]):
+                times = row[metric + "Ms"]
+                require(set(times) == expected and all(len(samples) == reps and all(
+                    math.isfinite(t) and t > 0 for t in samples) for samples in times.values()),
+                    f"{key}: invalid {metric} samples")
+                entry[metric] = [round(median(times[engine]), 6) for engine in sources]
+            rows.append(entry)
+        require(len(rows) == len({row["id"] for row in rows}) == count, f"{suite}: incomplete capture")
+        comparisons[suite] = {"engines": names, "rows": rows, "reps": reps, "date": raw["started"][:10]}
+    return comparisons
+
+
+def app_medians(capture: dict, candidate: str) -> list:
+    engines = ("previous", candidate, "node")
     reps, iters = capture["reps"], capture["iters"]
     require(reps == 6 and iters == 100 and capture["mask"] == 0xff and capture["imports"] == "all"
-            and capture["verify_output"] is True, "release app capture settings changed")
-    require(capture["engine_sha256"] == {
-        "previous": "a91f823a526f5175b4ad401ff2dec09d110f44d0f376eaaa2e2de7c20c403fd5",
-        "current": "4c5c9e8d679ba38a10bb5efef473abe11c49e3880fe554b6ee6c511096058847",
-        "node": "3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237",
-    }, "release app executable hashes changed")
+            and capture["verify_output"] is True, "app capture settings changed")
     names = {"linkedom": "LinkeDOM", "defuddle": "Defuddle", "webforai": "WebforAI"}
     observations = capture["observations"]
-    require(len(observations) == len(names) * len(engines) * reps, "incomplete release observations")
+    require(len(observations) == len(names) * len(engines) * reps, "incomplete app observations")
     apps = []
     for key, name in names.items():
         rows = [row for row in observations if row["kind"] == key]
@@ -338,10 +406,120 @@ def latest_section() -> dict:
             times["wall"][engine] = median(row["wall_ms"] for row in runs)
         app = {"id": key, "name": name}
         for metric, values in times.items():
+            if candidate != "current":
+                values["current"] = values.pop(candidate)
+                del values["previous"]
             app[metric] = {engine: round(ms, 4) for engine, ms in values.items()}
             for baseline in ("previous", "node"):
-                app[metric]["vs" + baseline.title()] = round(100 * (values["current"] / values[baseline] - 1), 2)
+                if baseline in values:
+                    app[metric]["vs" + baseline.title()] = round(100 * (values["current"] / values[baseline] - 1), 2)
         apps.append(app)
+    return apps
+
+
+def rust_comparison() -> dict:
+    """Compare the release, native Rust and three plugin builds on a shared development CLI."""
+    date = PREVIEW.removeprefix("preview-")
+    raw = json.loads((ROOT / f"bench/rust/{date}-windows.json").read_text(encoding="utf-8"))
+    engines, reps = raw["engines"], raw["reps"]
+    require(raw["started"][:10] == date and raw["os"] == "Windows" and raw["arch"] == "AMD64"
+            and raw["mask"] == "0xff" and raw["priority"] == "above-normal" and reps == 20,
+            "Rust: unexpected capture settings")
+    require(set(engines) == {"native", "before", "prior", "preview", "release"}
+            and all(engines[name]["sha256"] == PREVIEW_EXE for name in ("before", "prior", "preview"))
+            and engines["release"]["sha256"] == RELEASE_EXE, "Rust: wrong executable")
+    plugins = {name: engines[name]["pluginSha256"] for name in ("before", "prior", "preview", "release")}
+    require(plugins["before"] == "4f0c5f2aa0d4e434eb953183679b05f1e97496ecd677188444ba3966daeb0ef8"
+            and plugins["prior"] == "5c1c50b304794c75815235253f976923c15daccbc9cc3aa533273539fd2b9e4c"
+            and plugins["release"] == "86b629f9342fa1abbd9adc62dfe5b7d649c892dbaa4dffece8f5a9e0d7b934b1"
+            and len(set(plugins.values())) == len(plugins)
+            and all(re.fullmatch(r"[a-f0-9]{64}", sha) for sha in plugins.values()), "Rust: wrong plugin")
+    native = engines["native"]
+    compiler = re.match(r"rustc \d+\.\d+\.\d+", native["version"])
+    require(compiler and raw["rustc"].splitlines()[0] == native["version"]
+            and native["flags"] == ["--edition=2021", "-C", "opt-level=3"], "Rust: check native build")
+
+    # The runner checks every engine and repetition against one common stdout per input.
+    cases = {
+        "startup": ("Startup", None, "ok"),
+        "recurrence": ("Integer recurrence", 1_000_000, "3337506"),
+        "fibonacci": ("Fibonacci (30)", 30, "832040"),
+        "mandelbrot": ("Mandelbrot", 120, "241886"),
+        "vectors": ("Vector indexing", 100_000, "499727873"),
+        "sieve": ("Prime sieve", 50_000, "5133"),
+        "histogram": ("Histogram", 30_000, "14966679"),
+        "words": ("Word count", 1_500, "39000"),
+        "queue": ("Rolling sum", 30_000, "95901454"),
+    }
+    require([row["id"] for row in raw["rows"]] == list(cases), "Rust: unexpected program list")
+
+    def positive(value):
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+    rows = []
+    for row in raw["rows"]:
+        key = row["id"]
+        name, size, output = cases[key]
+        require(row["size"] == size and row["output"] == output + "\n", f"Rust: {key} input or output changed")
+        require(row["path"] == f"bench/rust/{key}.rs"
+                and hashlib.sha256((ROOT / row["path"]).read_bytes()).hexdigest() == row["sha256"],
+                f"Rust: {key} source changed")
+        require(positive(row["compileMs"]) and re.fullmatch(r"[a-f0-9]{64}", row["nativeSha256"]),
+                f"Rust: invalid {key} build")
+        entry = {"id": key, "name": name, "compileMs": row["compileMs"]}
+        for field in (["wall"] if key == "startup" else ["wall", "work"]):
+            times = row[field + "Ms"]
+            require(times.keys() == engines.keys() and all(len(samples) == reps and all(map(positive, samples))
+                    for samples in times.values()), f"Rust: invalid {key} {field} samples")
+            entry[field] = {engine: round(median(samples), 6) for engine, samples in times.items()}
+        if key == "startup":
+            require(row["workMs"] is None, "Rust: startup must use whole-process time")
+            startup = entry["wall"]
+        else:
+            require(all(work <= wall for engine in engines
+                        for work, wall in zip(row["workMs"][engine], row["wallMs"][engine])),
+                    f"Rust: {key} work exceeds process time")
+            rows.append(entry)
+    return {"date": date, "compiler": compiler.group(), "reps": reps, "startup": startup, "rows": rows}
+
+
+def preview_section(release: dict) -> dict:
+    """The local build reports the release version, so pin the executable instead."""
+    capture = homepage_capture(f"{PREVIEW}/apps")
+    startup = homepage_capture(f"{PREVIEW}/startup")
+    hashes = capture["engine_sha256"]
+    require(hashes["node"] == homepage_capture(f"{PREVIEW}/javascript")["engines"]["node"]["sha256"]
+            and hashes["local"] == PREVIEW_EXE, "preview app executable mismatch")
+    checks = {}
+    for language in ("php", "python"):
+        check = startup[language]
+        engines = homepage_capture(f"{PREVIEW}/{language}")["engines"]
+        require(check["engines"] == engines and engines["previous"]["sha256"] == hashes["previous"],
+                f"{language}: mismatched startup or previous build")
+        samples = check["wallMs"]
+        require(set(samples) == set(engines) and all(len(run) == 36 and all(
+                math.isfinite(t) and t > 0 for t in run) for run in samples.values()), "invalid startup sample")
+        checks[language] = {"reps": len(samples["local"]), "zipp": median(samples["local"]),
+                            "reference": median(samples["native"])}
+    return {
+        "measuredAt": PREVIEW.removeprefix("preview-"), "node": release["node"],
+        "reps": capture["reps"], "iters": capture["iters"], "apps": app_medians(capture, "local"),
+        "runtimes": runtime_comparisons(release["version"], PREVIEW_EXE, preview=True),
+        "rust": rust_comparison(),
+        "startup": checks,
+    }
+
+
+def latest_section() -> dict:
+    """Published Windows binaries and downloads, plus the separate local suite review."""
+    report = "bench/comparison/0.0.49.md"
+    suite_file = ROOT / "bench/comparison/0.0.49-local.csv"
+    capture = json.loads((ROOT / "bench/comparison/0.0.49-apps.json").read_text(encoding="utf-8"))
+    require(capture["engine_sha256"] == {
+        "previous": "a91f823a526f5175b4ad401ff2dec09d110f44d0f376eaaa2e2de7c20c403fd5",
+        "current": RELEASE_EXE,
+        "node": "3602f2bb1a10f2cbab4c36886218a33c1ab3db87290e73b033c46c77147d0237",
+    }, "release app executable hashes changed")
 
     groups = {
         "Full Wasm": [], "Lite Wasm": [], "Native JS, TS and regex": [],
@@ -367,7 +545,8 @@ def latest_section() -> dict:
     return {
         "version": "0.0.49", "previous": "0.0.48", "measuredAt": "2026-12-14", "node": "v24.19.0",
         "source": "46fb2881", "notes": "docs/releases/0.0.49.md", "report": report,
-        "reps": reps, "iters": iters, "apps": apps, "suites": suites,
+        "reps": capture["reps"], "iters": capture["iters"], "apps": app_medians(capture, "current"), "suites": suites,
+        "runtimes": runtime_comparisons("0.0.49", capture["engine_sha256"]["current"]),
         # Exact byte sizes from the two GitHub release asset lists, including the served Brotli files.
         "wasm": [
             {"name": "Full", "previous": 4912566, "current": 4301317, "previousBr": 1276285, "currentBr": 1242528},
@@ -377,9 +556,11 @@ def latest_section() -> dict:
 
 
 def build() -> dict:
+    latest = latest_section()
     return {
         "_comment": "Generated by landing/scripts/import-benchmarks.py from the captures under bench/; do not edit.",
-        "latest": latest_section(),
+        "latest": latest,
+        "preview": preview_section(latest),
         "jit": jit_section(),
         "interp": interp_section(),
         "python": python_section(),

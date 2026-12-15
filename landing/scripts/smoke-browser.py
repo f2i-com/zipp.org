@@ -7,6 +7,7 @@ Set REQUIRE_GPU=1 to require both hardware WebGL2 and WebGPU on a GPU test host.
 import os
 import re
 from pathlib import Path
+from statistics import geometric_mean, median
 import sys
 from playwright.sync_api import sync_playwright, expect
 
@@ -66,9 +67,75 @@ def main():
         console.get_by_role('button', name='Reset').click()
         expect(console.locator('.console-result pre')).to_have_text(preview)
         console.get_by_role('button', name='wave.js').click()
+        suites = page.get_by_role('group', name='Benchmark suite')
+        builds = page.get_by_role('group', name='ZIPP build')
+        development = builds.get_by_role('button', name='Development preview')
+        release = builds.get_by_role('button', name='Release v0.0.49')
+        expect(development).to_have_attribute('aria-pressed', 'true')
+        panel = page.locator('.runtime-panel')
+        expect(panel.locator('.speed-row')).to_have_count(5)
+        panel.get_by_label('Compare ZIPP with').select_option(label='Bellard’s QuickJS')
+        expect(panel.locator('.runtime-summary')).to_contain_text('Bellard’s QuickJS = 1×')
+        panel.get_by_label('Workload').select_option('json-large')
+        expect(panel.locator('.runtime-summary')).to_contain_text('ms for ZIPP')
+        for language, other, count in [('PHP', 'PHP', 4), ('Python', 'CPython', 36)]:
+            suites.get_by_role('button', name=language, exact=True).click()
+            expect(panel.locator('.runtime-summary')).to_contain_text(f'ZIPP vs {other}')
+            expect(panel.locator('.runtime-summary')).to_contain_text(f'{count} of {count}')
+            expect(panel.locator('.startup-check')).to_contain_text('36 launches')
+            panel.get_by_label('Measure').select_option('wall')
+            expect(panel.locator('.runtime-notes')).to_contain_text('startup')
+            if not panel.locator('.runtime-details').evaluate('details => details.open'):
+                panel.locator('summary').click()
+            expect(panel.locator('tbody tr')).to_have_count(count)
+            response = page.request.get(panel.locator('.runtime-source a[download]').evaluate('a => a.href'))
+            assert response.ok and len(response.json()['rows']) == count and response.json()['reps'] == 12
+            release.click()
+            expect(panel.get_by_label('Measure')).to_have_value('wall')
+            expect(panel.locator('.startup-check')).to_have_count(0)
+            expect(panel.locator('.runtime-source')).to_contain_text('6 runs')
+            development.click()
+        panel.get_by_label('Workload').select_option('macro')
+        expect(panel.locator('tbody tr')).to_have_count(6)
+        assert 'build=preview' in page.url and 'workload=macro' in page.url and 'measure=wall' in page.url
+        page.reload()
+        expect(panel.get_by_label('Measure')).to_have_value('wall')
+        expect(panel.get_by_label('Workload')).to_have_value('macro')
+        suites.get_by_role('button', name='Rust', exact=True).click()
+        rust = page.locator('.rust-chart')
+        expect(rust.get_by_label('Measure')).to_have_value('work')
+        expect(rust.locator('tbody tr')).to_have_count(8)
+        expect(rust.locator('.startup-check')).to_contain_text('20 launches')
+        expect(rust.locator('thead')).to_contain_text('rustc build')
+        expect(rust.locator('.runtime-source a').first).to_have_attribute('href', '/benchmarks/#rust-native')
+        response = page.request.get(rust.locator('a[download]').evaluate('a => a.href'))
+        assert response.ok
+        programs = [row for row in response.json()['rows'] if row['id'] != 'startup']
+        assert len(programs) == 8
+        ratios = rust.locator('.rust-overview strong')
+        for build, measure in [('preview', 'work'), ('preview', 'wall'), ('release', 'wall')]:
+            if build == 'release':
+                release.click()
+                expect(rust.locator('thead')).to_contain_text('ZIPP v0.0.49')
+            elif measure == 'wall':
+                rust.get_by_label('Measure').select_option(measure)
+            expect(rust.get_by_label('Measure')).to_have_value(measure)
+            assert 'bench=rust' in page.url and f'build={build}' in page.url
+            assert ('measure=wall' in page.url) == (measure == 'wall')
+            pairs = [(build, 'native')]
+            if build == 'preview':
+                pairs.append(('before', 'preview'))
+            expect(ratios).to_have_count(len(pairs))
+            times = [row[measure + 'Ms'] for row in programs]
+            for i, (a, b) in enumerate(pairs):
+                expected = geometric_mean(median(t[a]) / median(t[b]) for t in times)
+                assert abs(float(ratios.nth(i).inner_text().removesuffix('×')) - expected) < 0.0051
+        development.click()
+        suites.get_by_role('button', name='Web apps').click()
         plots = page.locator('.release-bench')
         plots.get_by_role('button', name='Whole process').click()
-        plots.get_by_label('Compare with').select_option('node')
+        expect(plots.locator('.release-plots article').first).to_contain_text('6.61% less time')
+        release.click()
         expect(plots.locator('.release-plots article').first).to_contain_text('17.12% less time')
         plots.get_by_role('button', name='Warm call').click()
         expect(plots.locator('.more-time')).to_have_count(3)
@@ -92,6 +159,29 @@ def main():
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'mobile landing overflow'
         page.locator('#playground').screenshot(path=str(OUT / 'embedded-mobile.png'))
         print('Landing page, embedded Python, desktop/mobile layout passed.', flush=True)
+
+        page.goto(BASE + '/benchmarks/#preview')
+        for width in (375, 1024, 1440):
+            page.set_viewport_size(dict(width=width, height=844))
+            assert page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), (
+                f'benchmark guide overflow at {width}px')
+            for table in ('preview', 'runtimes', 'preview-apps'):
+                assert page.locator(f'#{table} .table-scroll').evaluate('el => el.scrollWidth <= el.clientWidth'), (
+                    f'{table} table overflow at {width}px')
+        page.set_viewport_size(dict(width=390, height=844))
+        page.locator('#preview tr').filter(has_text='CPython').get_by_role('link', name='Whole process').click()
+        expect(development).to_have_attribute('aria-pressed', 'true')
+        expect(panel.get_by_label('Measure')).to_have_value('wall')
+        expect(panel.locator('.runtime-summary')).to_contain_text('36 of 36')
+        assert page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), 'mobile chart overflow'
+        suites.get_by_role('button', name='Rust', exact=True).click()
+        expect(rust.locator('tbody tr')).to_have_count(8)
+        for width in (320, 390):
+            page.set_viewport_size(dict(width=width, height=844))
+            assert suites.evaluate('el => el.scrollWidth <= el.clientWidth'), f'suite tabs overflow at {width}px'
+            assert page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), (
+                f'Rust chart overflow at {width}px')
+        print('Benchmark tables, mobile guide links and chart selection passed.', flush=True)
 
         page.goto(BASE + '/playground')
         expect(page.locator('#status')).to_contain_text('languages:', timeout=60000)

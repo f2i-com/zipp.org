@@ -29,7 +29,7 @@
         return e ? e[1] : undefined;
     }
     function typedNone(valType) {
-        return valType ? { __rs: 2, __enum: "Option", __var: "None", __data: [], __defaultType: valType } : None;
+        return valType ? { __rs: 2, __enum: "Option", __var: "None", __kind: 0, __disc: null, __defaultType: valType } : None;
     }
     function mapGetOpt(m, k) {
         const e = m.map.get(mapKeyOf(k));
@@ -41,6 +41,26 @@
         m.map.set(mk, [k, v]);
         return prev ? Some(prev[1]) : None;
     }
+    // All mutable map references resolve their key at use time. Sharing
+    // accessors avoids creating two capturing closures for each update.
+    function mapRefGet() { return this.map.get(this.mk)[1]; }
+    function mapRefSet(val) { this.map.get(this.mk)[1] = val; }
+    function mapRef(m, mk) {
+        return { __rs: 6, map: m.map, mk: mk, get: mapRefGet, set: mapRefSet };
+    }
+    rt.mapRef = mapRef;
+    // The RHS has already run. For numeric updates no user code can run
+    // between reading and writing, so resolve the map entry just once.
+    R.addAssignRef = function (ref, rhs) {
+        if (typeof rhs === "number" && ref && ref.__rs === 6 && ref.get === mapRefGet) {
+            const pair = ref.map.get(ref.mk);
+            if (typeof pair[1] === "number") {
+                pair[1] += rhs;
+                return;
+            }
+        }
+        R.rset(ref, R.add(R.rget(ref), rhs));
+    };
     function mapEntries(m) {
         const out = Array.from(m.map.values());
         if (m.ordered) out.sort(function (a, b) { return cmpVal(a[0], b[0]); });
@@ -69,18 +89,21 @@
     }
     rt.mkIter = mkIter;
 
+    // The frontend can advance these iterators directly. Both paths use
+    // the same cursor, including when a partially consumed iterator enters
+    // a for loop or returns to an adapter after a break.
+    function nextArrayItem() {
+        return this.cursor < this.items.length ? this.items[this.cursor++] : ITER_DONE;
+    }
+    function arrayIter(items) {
+        return { __rs: 8, next: nextArrayItem, items: items, cursor: 0 };
+    }
+
     function intoIter(v) {
         const raw = v;
         v = deref(v);
         if (v && v.__rs === 8) return v;
-        if (v && v.__rs === 7) {
-            let i = 0;
-            const items = v.items;
-            return mkIter(function () {
-                if (i >= items.length) return ITER_DONE;
-                return items[i++];
-            });
-        }
+        if (v && v.__rs === 7) return arrayIter(v.items);
         if (v && v.__rs === 12) {
             let i = 0;
             const n = v.len, b = v.buf, m = b.length - 1, h = v.head;
@@ -750,6 +773,9 @@
         return s.split(strVal(dp));
     }
 
+    // Rust splits on Unicode White_Space. JavaScript's \s includes U+FEFF
+    // and omits U+0085. Matching words avoids trim and empty edge fields.
+    const whitespaceWords = /\P{White_Space}+/gu;
     function callStrMethod(obj, name, args, typeArgs) {
         const isOwned = obj && typeof obj === "object" && obj.__rs === 4;
         const s = isOwned ? obj.s : obj;
@@ -960,17 +986,11 @@
                 if (idx < 0) return None;
                 return Some(R.mkTuple([s.slice(0, idx), s.slice(idx + sep.length)]));
             }
-            case "split_whitespace": {
-                const parts = s.trim() === "" ? [] : s.trim().split(/\s+/);
-                let i = 0;
-                return mkIter(function () { return i >= parts.length ? ITER_DONE : parts[i++]; });
-            }
+            case "split_whitespace": return arrayIter(s.match(whitespaceWords) || []);
             case "lines": {
-                if (s.length === 0) return mkIter(function () { return ITER_DONE; });
+                if (s.length === 0) return arrayIter([]);
                 const trimmed = s.endsWith("\r\n") ? s.slice(0, -2) : (s.endsWith("\n") ? s.slice(0, -1) : s);
-                const parts = trimmed.split(/\r?\n/);
-                let i = 0;
-                return mkIter(function () { return i >= parts.length ? ITER_DONE : parts[i++]; });
+                return arrayIter(trimmed.split(/\r?\n/));
             }
             case "chars": {
                 const arr = Array.from(s);
@@ -1566,11 +1586,7 @@
             case "get_mut": {
                 const mk = mapKeyOf(args[0]);
                 if (!m.map.has(mk)) return typedNone(m.valType);
-                return Some({
-                    __rs: 6,
-                    get: function () { return m.map.get(mk)[1]; },
-                    set: function (val) { m.map.get(mk)[1] = val; }
-                });
+                return Some(mapRef(m, mk));
             }
             case "remove": {
                 const mk = mapKeyOf(args[0]);
@@ -1633,12 +1649,7 @@
                 return mkIter(function () {
                     if (i >= entries.length) return ITER_DONE;
                     const e = entries[i++];
-                    const mk = mapKeyOf(e[0]);
-                    return R.mkTuple([e[0], {
-                        __rs: 6,
-                        get: function () { return m.map.get(mk)[1]; },
-                        set: function (val) { m.map.get(mk)[1] = val; }
-                    }]);
+                    return R.mkTuple([e[0], mapRef(m, mapKeyOf(e[0]))]);
                 });
             }
             case "extend": {
@@ -1658,11 +1669,7 @@
                 }
                 return undefined;
             }
-            case "entry": {
-                const key = args[0];
-                const mk = mapKeyOf(key);
-                return { __rs: 15, kind: "entry", map: m, key: key, mk: mk };
-            }
+            case "entry": return R.entry(m, args[0]);
             case "clone": return cloneVal(m);
         }
         R.panic("unknown HashMap/BTreeMap method `" + name + "`");
@@ -1740,11 +1747,7 @@
             case "len": return d.len;
             case "is_empty": return d.len === 0;
             case "clear": d.buf = new Array(8); d.head = 0; d.len = 0; return undefined;
-            case "push_back":
-                if (d.len === d.buf.length) dequeGrow(d);
-                d.buf[(d.head + d.len) & (d.buf.length - 1)] = args[0];
-                d.len++;
-                return undefined;
+            case "push_back": return R.push_back(d, args[0]);
             case "push_front":
                 if (d.len === d.buf.length) dequeGrow(d);
                 d.head = (d.head - 1) & (d.buf.length - 1);
@@ -1759,14 +1762,7 @@
                 d.buf[idx] = undefined;
                 return Some(v);
             }
-            case "pop_front": {
-                if (d.len === 0) return None;
-                const v = d.buf[d.head];
-                d.buf[d.head] = undefined;
-                d.head = (d.head + 1) & (d.buf.length - 1);
-                d.len--;
-                return Some(v);
-            }
+            case "pop_front": return R.pop_front(d);
             case "front": return d.len === 0 ? None : Some(d.buf[d.head]);
             case "back": return d.len === 0 ? None : Some(d.buf[(d.head + d.len - 1) & (d.buf.length - 1)]);
             case "get": {
@@ -1914,12 +1910,98 @@
         R.panic("unknown " + sp.kind + " method `" + name + "`");
     }
 
+    // Scalar call sites emitted by emit_method_call. Only direct receivers
+    // with the matching tag can bypass the general method and trait lookup.
+    R.len = function (v) {
+        if (v) {
+            switch (v.__rs) {
+                case 7: case 13: return v.items.length;
+                case 10: return v.map.size;
+                case 11: return v.set.size;
+                case 12: return v.len;
+            }
+        }
+        return R.callMethod(v, "len", []);
+    };
+    R.push = function (v, item) {
+        if (!v || v.__rs !== 7) return R.callMethod(v, "push", [item]);
+        v.items.push(item);
+    };
+    R.get = function (v, k) {
+        if (v && v.__rs === 10) return mapGetOpt(v, k);
+        if (v && v.__rs === 7 && typeof k === "number") {
+            return k >= 0 && k < v.items.length ? Some(v.items[k]) : None;
+        }
+        return R.callMethod(v, "get", [k]);
+    };
+    R.insert = function (m, key, value) {
+        if (m && m.__rs === 10) return mapSetRaw(m, key, value);
+        return R.callMethod(m, "insert", [key, value]);
+    };
+    R.entry = function (m, key) {
+        if (!m || m.__rs !== 10) return R.callMethod(m, "entry", [key]);
+        return { __rs: 15, kind: "entry", map: m, key: key, mk: mapKeyOf(key) };
+    };
+    R.or_insert = function (e, value) {
+        if (!e || e.__rs !== 15 || e.kind !== "entry") return R.callMethod(e, "or_insert", [value]);
+        if (!e.map.map.has(e.mk)) e.map.map.set(e.mk, [e.key, value]);
+        return mapRef(e.map, e.mk);
+    };
+    R.entryOrInsert = function (m, key, value) {
+        if (!m || m.__rs !== 10) return R.or_insert(R.entry(m, key), value);
+        const mk = mapKeyOf(key);
+        if (!m.map.has(mk)) m.map.set(mk, [key, value]);
+        return mapRef(m, mk);
+    };
+    // The temporary &mut returned by or_insert cannot escape this expression.
+    // Numeric counters need a single lookup, no Entry or reference objects.
+    R.addEntryOrInsert = function (m, key, value, rhs) {
+        if (!m || m.__rs !== 10 || typeof rhs !== "number") {
+            return R.addAssignRef(R.entryOrInsert(m, key, value), rhs);
+        }
+        const mk = mapKeyOf(key);
+        const pair = m.map.get(mk);
+        const current = pair ? pair[1] : value;
+        if (typeof current === "number") {
+            if (pair) pair[1] = current + rhs;
+            else m.map.set(mk, [key, current + rhs]);
+            return;
+        }
+        if (!pair) m.map.set(mk, [key, value]);
+        R.addAssignRef(mapRef(m, mk), rhs);
+    };
+    R.push_back = function (d, value) {
+        if (!d || d.__rs !== 12) return R.callMethod(d, "push_back", [value]);
+        if (d.len === d.buf.length) dequeGrow(d);
+        d.buf[(d.head + d.len) & (d.buf.length - 1)] = value;
+        d.len++;
+    };
+    R.pop_front = function (d, unwrap) {
+        if (!d || d.__rs !== 12) {
+            const result = R.callMethod(d, "pop_front", []);
+            return unwrap ? R.unwrap(result) : result;
+        }
+        if (d.len === 0) return unwrap ? R.unwrap(None) : None;
+        const v = d.buf[d.head];
+        d.buf[d.head] = undefined;
+        d.head = (d.head + 1) & (d.buf.length - 1);
+        d.len--;
+        return unwrap ? v : Some(v);
+    };
+    R.unwrap = function (v) {
+        if (v && v.__rs === 2 && ((v.__enum === "Option" && v.__var === "Some")
+            || (v.__enum === "Result" && v.__var === "Ok"))) return v.__data[0];
+        return R.callMethod(v, "unwrap", []);
+    };
+
     // ---- Unified Method Dispatch ----
+    const noTypeArgs = [];
     R.callMethod = function (rawRecv, name, args, typeArgs) {
         args = args || [];
-        typeArgs = typeArgs || [];
+        typeArgs = typeArgs || noTypeArgs;
         // Keep `rawRecv` before full deref when smart pointers or mut refs own the method directly
-        if (rawRecv && typeof rawRecv === "object" && rawRecv.__rs === 14) {
+        const tag = rawRecv && typeof rawRecv === "object" ? rawRecv.__rs : 0;
+        if (tag === 14) {
             if (rawRecv.kind !== "box" && rawRecv.kind !== "rc" && rawRecv.kind !== "arc" && rawRecv.kind !== "guard") {
                 return callSmartMethod(rawRecv, name, args);
             }
@@ -1928,7 +2010,7 @@
             }
         }
         // Check `Option::take` / `Option::replace` which mutate the binding through `rawRecv`
-        const v = deref(rawRecv);
+        const v = tag === 6 || tag === 14 ? deref(rawRecv) : rawRecv;
         if (v === undefined || v === null) {
             if (name === "clone") return undefined;
             R.panic("method `" + name + "` called on unit `()`");

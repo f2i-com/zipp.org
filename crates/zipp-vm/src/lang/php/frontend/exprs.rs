@@ -644,6 +644,22 @@ impl<'a> PhpEmitter<'a> {
                     let r_int = matches!(right.kind, ExprKind::Int(_));
                     self.emit_fast_int_arith(*op, lv, l_int, rv, r_int)
                 }
+                // For bigint operands PHP and JS agree on signed remainder. Keep the
+                // PHP helper for coercion and its DivisionByZeroError.
+                BinOp::Mod if matches!(right.kind, ExprKind::Int(v) if v != 0) => {
+                    let a = self.emit_expr(left, depth + 1)?;
+                    let b = self.emit_expr(right, depth + 1)?;
+                    let dst = self.alloc()?;
+                    let integer = self.type_of_is(a, TY_BIGINT, false)?;
+                    let slow = self.jump_if_false(integer)?;
+                    self.emit(Instr::Mod { dst, a, b })?;
+                    let done = self.jump()?;
+                    self.patch(slow, self.here())?;
+                    let fallback = self.helper("mod", &[a, b])?;
+                    self.emit(Instr::Move { dst, src: fallback })?;
+                    self.patch(done, self.here())?;
+                    Ok(dst)
+                }
                 BinOp::Concat => {
                     // Flatten left-nested `a . b . c . ...` chains iteratively to avoid deep
                     // recursion and reuse temp registers on huge generated concatenations!
@@ -1041,6 +1057,24 @@ impl<'a> PhpEmitter<'a> {
                     }
                     // Direct bytecode intrinsics for hot global builtins (only when statically guaranteed global!).
                     if let CallArgs::Normal(list) = args {
+                        if (1..=2).contains(&list.len()) && list.iter().all(|a| !a.unpack && a.name.is_none()) {
+                            let (fqn, fb) = self.ns.resolve_function(n);
+                            if fb.is_none() && fqn.eq_ignore_ascii_case("trim") {
+                                // PHP's trim opcode reads a plain variable when the opcode
+                                // executes, after evaluating the character mask.
+                                if list.len() == 2 && matches!(list[0].value.kind, ExprKind::Var(_)) {
+                                    let chars = self.emit_expr(&list[1].value, depth + 1)?;
+                                    let s = self.emit_expr(&list[0].value, depth + 1)?;
+                                    return self.helper("trim", &[s, chars]);
+                                }
+                                let s = self.emit_expr(&list[0].value, depth + 1)?;
+                                if list.len() == 1 {
+                                    return self.helper("trim", &[s]);
+                                }
+                                let chars = self.emit_expr(&list[1].value, depth + 1)?;
+                                return self.helper("trim", &[s, chars]);
+                            }
+                        }
                         if list.len() == 1 && !list[0].unpack && list[0].name.is_none() {
                             let (fqn, fb) = self.ns.resolve_function(n);
                             if fb.is_none() && !fqn.contains('\\') {

@@ -40,6 +40,8 @@ const LEAF_MED_REGS: usize = 28;
 const LEAF_MAX_PARAMS: usize = 12;
 /// Maximum main-body instruction count scanned for a leaf body.
 const LEAF_MAX_CODE: usize = 160;
+// JIT leaf descriptors reserve one byte for main_end.
+const _: () = assert!(LEAF_MAX_CODE <= u8::MAX as usize);
 /// Maximum buffered attribute writes per leaf call (shared across nested leaves;
 /// 6 covers e.g. `Bank.transfer` -> `withdraw` (2) + `deposit` (2) + 2 counters).
 const LEAF_MAX_WRITES: usize = 6;
@@ -70,11 +72,90 @@ pub(crate) enum LeafSlot {
 pub(crate) struct LeafInfo {
     pub main_end: u16,
     pub params: u8,
+    /// Straight-line sequences whose dispatch can be collapsed. The JIT
+    /// carries this byte beside the main body length in its call descriptor.
+    pub kernel: u8,
     /// Number of register slots needed (`1 + highest_reg_used`), `<= LEAF_MAX_REGS`.
     pub reg_slots: u8,
     /// True when the function has no unsupported calls outside raise-only
     /// branches, making call sites targeting it eligible for `py_call_site_native`.
     pub native_eligible: bool,
+}
+
+const FIELD_UPDATE: u8 = 1;
+const SUPER_LOOKUP: u8 = 2;
+const ARITH_CONST: u8 = 3;
+const SUPER_FORWARD: u8 = 4;
+const ARITH_CHAIN: u8 = 5;
+// A single terminal handler can share the dispatch byte with the other
+// kernels. Store its verified continuation, not a per-throw bytecode scan.
+const CATCH_BODY: u8 = 16;
+const _: () = assert!(CATCH_BODY as usize + LEAF_MAX_CODE <= 256);
+
+/// True when the lookup is followed by a call forwarding all arguments
+/// unchanged. The return path can move or offset the result. All other
+/// expressions still benefit from the lookup shortcut alone.
+fn forwards_super(code: &[Instr], rt: u16, argc: u16) -> bool {
+    use Instr::*;
+    let Some([JumpIfTrue { cond, .. }, PyCall { dst, f, arg_base: 1, argc: n, .. }, ret @ ..]) = code.get(11..) else {
+        return false;
+    };
+    if *cond != rt + 11 || *f != rt + 9 || *n != argc {
+        return false;
+    }
+    let mut result = *dst;
+    for op in ret {
+        match *op {
+            Move { dst, src } if src == result => result = dst,
+            PyAddImm { dst, a, .. } if a == result => result = dst,
+            Return { src } => return src == result,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Recognize data flow, independent of the method, class or field names.
+/// No slow edge is removed. A failed guard leaves the ordinary leaf intact.
+fn leaf_kernel(p: &crate::bytecode::FuncProto, code: &[Instr]) -> u8 {
+    use Instr::*;
+    let [LoadGlobal { dst: rt, .. }, body @ ..] = code else { return 0 };
+    if *rt <= p.param_count {
+        return 0;
+    }
+    match body {
+        [PyGetAttr { obj: 1, key, dst: x, .. }, PyArith { dst: y, a, b, .. },
+         PySetAttr { obj: 1, key: store, val, .. }, PyGetAttr { obj: 1, key: read, dst: z, .. },
+         Return { src }, ..]
+            if *x > p.param_count && *y > p.param_count && x == a && *b > 0 && *b <= p.param_count
+                && y == val && key == store && key == read && src == z => FIELD_UPDATE,
+        [LoadBigInt { dst: k, .. }, PyArith { dst, a, b, .. }, Return { src }, ..]
+            if *k > p.param_count && *a > 0 && *a <= p.param_count && k == b && src == dst => ARITH_CONST,
+        [LoadBigInt { dst: k, .. }, PyArith { a, b, .. }, PyAddImm { .. } | LoadBigInt { .. }, ..]
+            if *k > p.param_count && *a > 0 && *a <= p.param_count && k == b => ARITH_CHAIN,
+        // The compiler's zero-argument super() expands to a closure-cell
+        // read, a native lookup and a branch to smfind on a miss. Check
+        // the full register flow, including the contiguous call window.
+        [GetProp { dst: cells, obj: 0, name: cn },
+         LoadInt { dst: index, val }, GetIndex { dst: cell, obj, key },
+         GetProp { dst: cls, obj: c, name: vn }, Move { dst: recv, src: 1 },
+         LoadConst { dst: name, idx }, GetProp { dst: native, obj: r, name: sn },
+         CallWithThis { dst: f, callee, this_v, arg_base, argc: 3, .. },
+         TypeOfIs { dst: test, a, code: 3, neg: false }, JumpIfTrue { cond, .. }, ..]
+            if p.param_count > 0 && *val >= 0 && cells == obj && index == key && cell == c
+                && r == rt && native == callee && this_v == rt && cls == arg_base
+                && f == a && test == cond
+                && [*cells, *index, *cell, *cls, *recv, *name, *f, *native, *test]
+                    .iter().zip([2, 3, 4, 6, 7, 8, 9, 10, 11]).all(|(reg, offset)| *reg == *rt + offset)
+                && p.constants.get(*idx as usize).is_some_and(|v| v.is_heap()
+                    && v.heap_index() & crate::vm::helpers_misc::STRING_CONST_BIT != 0)
+                && p.string_constants.get(*cn as usize).is_some_and(|s| s == "cells")
+                && p.string_constants.get(*vn as usize).is_some_and(|s| s == "v")
+                && p.string_constants.get(*sn as usize).is_some_and(|s| s == "SMFNATIVE") => {
+                    if forwards_super(code, *rt, p.param_count) { SUPER_FORWARD } else { SUPER_LOOKUP }
+                }
+        _ => 0,
+    }
 }
 
 /// Compact 16-byte buffered attribute write (`is_append` packed in bit 31 of `layout_flags`).
@@ -105,11 +186,6 @@ impl PendingAttr {
     }
 }
 
-enum LeafAttrGet {
-    Slot { dict_idx: u32, pos: u32, val: Value },
-    ClassVal { dict_idx: u32, val: Value },
-}
-
 enum LeafSetKind {
     Layout { dict_idx: u32, pos: u32, next_layout: u32, is_append: bool },
     PropSetter { fid: u32, fv: Value },
@@ -119,7 +195,11 @@ enum LeafSetKind {
 struct LeafState {
     pending: [PendingAttr; LEAF_MAX_WRITES],
     n_pending: usize,
+    has_append: bool,
     pending_mself: Option<(u32, usize)>,
+    // Only populated on a failing edge. A direct, exact outer catch can
+    // consume the class without materialising an unobservable exception.
+    raised: Value,
     steps: i64,
     /// Single-entry `(obj_bits, cls, dict, dict_layout, dict_len)` cache valid
     /// for the entire leaf call (leaf execution never mutates `cls`/`dict` slots
@@ -141,7 +221,9 @@ impl LeafState {
         Self {
             pending: [PendingAttr::EMPTY; LEAF_MAX_WRITES],
             n_pending: 0,
+            has_append: false,
             pending_mself: None,
+            raised: Value::UNDEFINED,
             steps: 0,
             last_obj: 0,
             last_cls: Value::UNDEFINED,
@@ -153,6 +235,91 @@ impl LeafState {
             stamp_ver: 0,
         }
     }
+
+    /// Ordinary replacements preserve the layout. Only an append risks
+    /// invalidating a class or method lookup elsewhere in this leaf.
+    #[inline]
+    fn class_value(&self, dict: u32, value: Value) -> Option<Value> {
+        if value.is_undefined() || value == Value::HOLE
+            || self.has_append && self.pending[..self.n_pending].iter().any(|w| w.dict_idx == dict && w.is_append())
+        {
+            return None;
+        }
+        Some(value)
+    }
+
+    #[inline]
+    fn stage(&mut self, dict_idx: u32, pos: u32, layout: u32, append: bool, val: Value) -> Option<()> {
+        if self.n_pending == LEAF_MAX_WRITES
+            || (self.has_append || append) && self.pending[..self.n_pending]
+                .iter()
+                .any(|w| w.dict_idx == dict_idx && (w.is_append() || append))
+        {
+            return None;
+        }
+        self.pending[self.n_pending] = PendingAttr {
+            dict_idx,
+            pos,
+            layout_flags: layout | if append { PENDING_APPEND_BIT } else { 0 },
+            val,
+        };
+        self.n_pending += 1;
+        self.has_append |= append;
+        Some(())
+    }
+}
+
+/// A first, exact `except Class:` with no binding, ending in a direct
+/// return. Only enter the body if its values come from parameters, literals
+/// or its own operations. The skipped exception-stack push and cleanup
+/// cannot be observed: a miss, a nested throw or any guest call replays the
+/// entire leaf with normal frames before buffered stores become visible.
+fn leaf_catch_body(p: &crate::bytecode::FuncProto, target: usize, reg: u16) -> Option<usize> {
+    let code = &p.code;
+    let [
+        Instr::PyCaught { e, dst: exc, rt, .. },
+        Instr::PyGlobal { dst: spec, .. },
+        Instr::GetProp { obj, name, dst: cls },
+        Instr::Eq { dst: matched, a, b },
+        Instr::JumpIfTrue { cond, target: hit }, ..
+    ] = code.get(target..)? else { return None };
+    if *e != reg || exc != obj || p.string_constants.get(*name as usize)? != "cls"
+        || a != cls || b != spec || cond != matched || (*hit as usize) <= target + 4
+    {
+        return None;
+    }
+    let [Instr::JumpIfFalse { cond, .. }, tail @ ..] = code.get(*hit as usize..)? else { return None };
+    if cond != matched {
+        return None;
+    }
+    let body = match tail {
+        [Instr::GetProp { obj, name, dst }, Instr::ArrayAppend { arr, val, spread: false },
+         Instr::PushFinally { target: fin, kind_reg, val_reg }, ..]
+            if obj == rt && dst == arr && val == exc && p.string_constants.get(*name as usize)? == "EXCSTACK" => {
+            let [Instr::PyExcPop { rt: pop, .. }, Instr::EndFinally { kind_reg: k, val_reg: v }, ..]
+                = code.get(*fin as usize..)? else { return None };
+            if pop != rt || k != kind_reg || v != val_reg {
+                return None;
+            }
+            *hit as usize + 4
+        }
+        _ => *hit as usize + 1,
+    };
+    let mut defined = (1u64 << (p.param_count + 1)) - 2;
+    for op in code.get(body..)? {
+        let has = |r: u16| (r as usize) < LEAF_MAX_REGS && defined & (1u64 << r) != 0;
+        let dst = match *op {
+            Instr::LoadBool { dst, .. } | Instr::LoadNull { dst } => dst,
+            Instr::LoadBigInt { dst, value } if Value::small_bigint(value.get()).is_some() => dst,
+            Instr::PyGetAttr { obj, dst, .. } if has(obj) => dst,
+            Instr::PyAddImm { a, dst, .. } if has(a) => dst,
+            Instr::PySetAttr { obj, val, .. } if has(obj) && has(val) => continue,
+            Instr::Return { src } if has(src) => return Some(body),
+            _ => return None,
+        };
+        defined |= 1u64.checked_shl(dst as u32)?;
+    }
+    None
 }
 
 /// Scan a `FuncProto` once to see if its main body (before frame guard / cold
@@ -207,6 +374,8 @@ fn py_leaf_scan(p: &crate::bytecode::FuncProto) -> Option<LeafInfo> {
     reach[0] = true;
     let mut has_return = false;
     let mut has_js_call = false;
+    let mut handlers = 0;
+    let mut kernel = leaf_kernel(p, &code[..main_end]);
     let mut reg_oob = false;
     let mut max_reg = p.param_count as usize;
     let mut chk = |r: u16| {
@@ -286,7 +455,28 @@ fn py_leaf_scan(p: &crate::bytecode::FuncProto) -> Option<LeafInfo> {
                 chk(rt);
                 mark(ip + 1);
             }
-            Instr::PushHandler { .. } | Instr::PopHandler => {
+            Instr::PyGlobal { dst, globals, rt, .. } => {
+                chk(dst);
+                chk(globals);
+                chk(rt);
+                mark(ip + 1);
+            }
+            Instr::PushHandler { catch_target, catch_reg } => {
+                // Include handler temporaries in the leaf register bound.
+                handlers += 1;
+                if handlers == 1 && kernel == 0 {
+                    if let Some(body) = leaf_catch_body(p, catch_target as usize, catch_reg) {
+                        if body < main_end && catch_target as usize > ip {
+                            kernel = CATCH_BODY + body as u8;
+                            mark(body);
+                        }
+                    }
+                } else if kernel >= CATCH_BODY {
+                    kernel = 0;
+                }
+                mark(ip + 1);
+            }
+            Instr::PopHandler => {
                 mark(ip + 1);
             }
             Instr::PySetAttr { obj, val, .. } => {
@@ -325,7 +515,9 @@ fn py_leaf_scan(p: &crate::bytecode::FuncProto) -> Option<LeafInfo> {
                 }
                 mark(ip + 1);
             }
-            Instr::LoadBigInt { dst, value } if Value::small_bigint(value.get()).is_some() => {
+            // A literal too large for the immediate representation can
+            // continue in py_leaf_run_wide using the same register array.
+            Instr::LoadBigInt { dst, .. } => {
                 chk(dst);
                 mark(ip + 1);
             }
@@ -421,6 +613,7 @@ fn py_leaf_scan(p: &crate::bytecode::FuncProto) -> Option<LeafInfo> {
 
     Some(LeafInfo {
         main_end: main_end as u16,
+        kernel,
         params: p.param_count as u8,
         reg_slots: (max_reg + 1) as u8,
         native_eligible,
@@ -444,6 +637,9 @@ fn py_i128_arith(op: PyArithOp, x: i128, y: i128) -> Option<i128> {
         PyArithOp::Mod => {
             if y == 0 {
                 return None;
+            }
+            if y > 0 && (y as u128).is_power_of_two() {
+                return Some(x & (y - 1));
             }
             let r = x.checked_rem(y)?;
             Some(if r != 0 && (r ^ y) < 0 { r.checked_add(y)? } else { r })
@@ -512,9 +708,8 @@ pub(crate) struct TupleKeyInfo {
     pub reg_slots: u8,
 }
 
-/// Scan a 1-argument `FuncProto` to see if it is a pure side-effect-free key
-/// lambda ending in `[NewArray(1..=4), PySeq(tuple=true), Return]`.
-pub(crate) fn py_leaf_tuple_key_scan(p: &crate::bytecode::FuncProto) -> Option<TupleKeyInfo> {
+/// Common preconditions for projecting a pure one-argument sort key.
+fn py_key_body(p: &crate::bytecode::FuncProto) -> Option<&[Instr]> {
     if !py_leaf_calls_enabled()
         || p.is_generator
         || p.is_async
@@ -533,6 +728,14 @@ pub(crate) fn py_leaf_tuple_key_scan(p: &crate::bytecode::FuncProto) -> Option<T
     if main_end < 3 || main_end > LEAF_MAX_CODE {
         return None;
     }
+    Some(&code[..main_end])
+}
+
+/// Scan a 1-argument `FuncProto` to see if it is a pure side-effect-free key
+/// lambda ending in `[NewArray(1..=4), PySeq(tuple=true), Return]`.
+pub(crate) fn py_leaf_tuple_key_scan(p: &crate::bytecode::FuncProto) -> Option<TupleKeyInfo> {
+    let code = py_key_body(p)?;
+    let main_end = code.len();
     // Find trailing `[NewArray, PySeq(tuple=true), Return]` inside `code[..main_end]`.
     let mut found = None;
     for k in (0..=main_end - 3).rev() {
@@ -713,6 +916,99 @@ pub(crate) fn py_leaf_is_pure_1arg(p: &crate::bytecode::FuncProto, info: LeafInf
 }
 
 impl<'p> Vm<'p> {
+    /// A scalar key such as `lambda row: row[i]` has the same projection
+    /// prefix as a tuple key, but returns the selected register directly.
+    /// Verify just this prefix. The item's slow path can jump back to
+    /// Return, which would disqualify the entire function as a leaf.
+    pub(crate) fn py_scalar_projection(&self, fid: u32) -> Option<(usize, bool)> {
+        let code = py_key_body(self.func(fid as usize))?;
+        let (end, src) = code.iter().enumerate().find_map(|(i, op)| match *op {
+            Instr::Return { src } => Some((i, src)),
+            _ => None,
+        })?;
+        Some(self.py_projection_fields(fid, end, src, 1)?[0])
+    }
+
+    /// Recognize a key made entirely of constant tuple indices, optionally
+    /// negated for descending integer fields. Every read must feed the
+    /// final key so that no IndexError or unary operation can be elided.
+    pub(crate) fn py_tuple_projection(&self, fid: u32, tk: TupleKeyInfo) -> Option<[(usize, bool); 4]> {
+        self.py_projection_fields(fid, tk.new_arr_ip as usize, tk.arg_base, tk.argc as usize)
+    }
+
+    fn py_projection_fields(
+        &self, fid: u32, end: usize, base: u16, argc: usize,
+    ) -> Option<[(usize, bool); 4]> {
+        use Instr::*;
+        let p = self.func(fid as usize);
+        let code = p.code.get(..end)?;
+        let LoadGlobal { dst: rt, idx } = *code.first()? else { return None };
+        self.py_rt_for(*self.globals.get(idx as usize)?)?;
+        let mut fields = [(0usize, false); 4];
+        let mut regs = [None; LEAF_MAX_REGS];
+        let mut count = 0;
+        let mut ip = 1;
+        while ip < code.len() {
+            match &code[ip..] {
+                [LoadBigInt { dst, value },
+                 GetProp { dst: l, obj: a, name: ln }, GetProp { dst: d, obj: b, name: dn },
+                 PyGetItem { dst: res, o: 1, k, seq, dict, .. }, ..]
+                    if *a == rt && *b == rt && k == dst && seq == l && dict == d
+                        && p.string_constants.get(*ln as usize)? == "TLIST"
+                        && p.string_constants.get(*dn as usize)? == "TDICT" => {
+                    if [*dst, *l, *d, *res].iter().any(|&r| r <= rt || regs.get(r as usize).is_none_or(Option::is_some))
+                        || dst == l || dst == d || l == d || rt < 2
+                    {
+                        return None;
+                    }
+                    regs[*res as usize] = Some((usize::try_from(value.get()).ok()?, false));
+                    count += 1;
+                    ip += 4;
+                }
+                [TypeOfIs { dst, a, code, neg: false }, JumpIfFalse { cond, .. },
+                 Neg { dst: out, a: src }, Jump { target }, ..]
+                    if crate::bytecode::TYPEOF_NAMES.get(*code as usize) == Some(&"bigint")
+                        && *target as usize > ip + 3
+                        && dst == cond && a == src && *dst > rt && *out > rt
+                        && regs.get(*dst as usize)?.is_none() && regs.get(*out as usize)?.is_none() => {
+                    let (index, false) = regs.get_mut(*a as usize)?.take()? else { return None };
+                    regs[*out as usize] = Some((index, true));
+                    ip = *target as usize;
+                }
+                [Move { dst, src }, ..] if *dst > rt && regs.get(*dst as usize)?.is_none() => {
+                    regs[*dst as usize] = Some(regs.get_mut(*src as usize)?.take()?);
+                    ip += 1;
+                }
+                _ => return None,
+            }
+        }
+        if count != argc || ip != code.len() {
+            return None;
+        }
+        for (j, field) in fields[..count].iter_mut().enumerate() {
+            *field = (*regs.get(base as usize + j)?)?;
+        }
+        Some(fields)
+    }
+
+    pub(crate) fn py_project_tuple(
+        &self, item: Value, tuple: Value, fields: &[(usize, bool)], out: &mut [Value; 4],
+    ) -> Option<usize> {
+        let (cls, arr) = self.py_seq_parts(item)?;
+        if cls != tuple || !arr.is_heap() || self.array_js_len.contains_key(&arr.heap_index()) {
+            return None;
+        }
+        let HeapObj::Array(items) = self.heap.get(arr.heap_index()) else { return None };
+        for (slot, &(i, negate)) in out.iter_mut().zip(fields) {
+            let v = *items.get(i)?;
+            if v.is_hole() || v.is_undefined() {
+                return None;
+            }
+            *slot = if negate { Value::small_bigint(-i128::from(v.small_bigint_val()?))? } else { v };
+        }
+        Some(fields.len())
+    }
+
     /// Execute a scanned pure 1-arg tuple-key lambda (`TupleKeyInfo`) on `item`
     /// without allocating an `Array` or `tuple` Object, writing the `argc`
     /// element values into `out[..argc]`.
@@ -995,18 +1291,12 @@ impl<'p> Vm<'p> {
                 }
                 Instr::PyGetAttr { dst, obj, .. } => {
                     let mut tmp = LeafState::new();
-                    let v = match self.py_leaf_attr_get(fid, ip, regs[obj as usize], &mut tmp)? {
-                        LeafAttrGet::Slot { val, .. } | LeafAttrGet::ClassVal { val, .. } => val,
-                    };
-                    regs[dst as usize] = v;
+                    regs[dst as usize] = self.py_leaf_attr_get(fid, ip, regs[obj as usize], &mut tmp)?;
                     ip += 1;
                 }
                 Instr::PyClassAttr { dst, obj, .. } => {
                     let mut tmp = LeafState::new();
-                    let LeafAttrGet::ClassVal { val, .. } = self.py_leaf_class_attr_get(fid, ip, regs[obj as usize], &mut tmp)? else {
-                        return None;
-                    };
-                    regs[dst as usize] = val;
+                    regs[dst as usize] = self.py_leaf_class_attr_get(fid, ip, regs[obj as usize], &mut tmp)?;
                     ip += 1;
                 }
                 Instr::PyGetItem { dst, o, k, seq, dict, .. } => {
@@ -1037,7 +1327,7 @@ impl<'p> Vm<'p> {
         }
         let n = tk.argc as usize;
         let ab = tk.arg_base as usize;
-        out[..n].copy_from_slice(&regs[ab..ab + n]);
+        out[..n].copy_from_slice(regs.get(ab..ab + n)?);
         Some(n)
     }
 
@@ -1190,136 +1480,85 @@ impl<'p> Vm<'p> {
     /// allocating or pushing a frame: supports `ATTR_GET_L`, `GET_CLASS_L`,
     /// and trivial `@property` getters (`ATTR_PROP` -> `py_prop_inline_plan`).
     #[inline]
-    fn py_leaf_attr_get(&self, fid: u32, ip: usize, obj: Value, st: &mut LeafState) -> Option<LeafAttrGet> {
+    fn py_leaf_attr_get(&self, fid: u32, ip: usize, obj: Value, st: &mut LeafState) -> Option<Value> {
         let k = self.py_hit_keys()?;
         let (cls, dict) = self.py_leaf_parts(k, obj, st)?;
         let e = self.py_ic_for_class(fid, ip, cls.bits());
-        if cls.bits() != e.a {
+        if cls.bits() != e.a || !self.py_leaf_stamp(k, cls, e.hver, e.c, st) {
             return None;
         }
-        match e.kind {
-            ic::ATTR_GET_L => {
-                if !self.py_leaf_stamp(k, cls, e.hver, e.c, st) {
+        let dict_idx = dict.heap_index();
+        let (layout, slot) = match e.kind {
+            ic::ATTR_GET_L => (e.d, e.pos),
+            ic::ATTR_PROP => self.py_prop_inline_plan(cls, false, &e)?,
+            ic::GET_CLASS_L => {
+                if self.py_leaf_attrs_of(dict, st)?.0 != e.d {
                     return None;
                 }
-                let dict_idx = dict.heap_index();
-                // Fast hit when layout is already cached and the slot was just written
-                // in this leaf call (e.g. `self.value += d; return self.value`): skips
-                // re-reading `HeapObj::PyAttrs` completely.
-                if st.n_pending > 0 && dict.bits() == st.last_dict.bits() && st.last_dict_layout == e.d {
-                    if (e.pos as u32) < st.last_dict_len {
-                        for w in st.pending[..st.n_pending].iter().rev() {
-                            if w.dict_idx == dict_idx {
-                                if w.pos == e.pos {
-                                    return Some(LeafAttrGet::Slot {
-                                        dict_idx,
-                                        pos: e.pos,
-                                        val: w.val,
-                                    });
-                                }
-                                if w.is_append() {
-                                    return None;
-                                }
-                            }
-                        }
+                let ty = self.py_rt.as_deref()?.ty?;
+                return st.class_value(dict_idx, self.py_table_at(cls, ty.gv, e.b, e.pos)?);
+            }
+            _ => return None,
+        };
+        // Forward the most recent write once, here, for both normal and
+        // wide-integer execution. An append may change lookup semantics.
+        if st.n_pending != 0 {
+            for w in st.pending[..st.n_pending].iter().rev() {
+                if w.dict_idx == dict_idx {
+                    if w.is_append() {
+                        return None;
+                    }
+                    if w.pos == slot {
+                        let value = w.val;
+                        let (current, len) = self.py_leaf_attrs_of(dict, st)?;
+                        return (current == layout && (slot as usize) < len).then_some(value);
                     }
                 }
-                let HeapObj::PyAttrs { layout, vals } = self.heap.get(dict_idx) else {
-                    return None;
-                };
-                if dict.bits() == st.last_dict.bits() {
-                    st.last_dict_layout = *layout;
-                    st.last_dict_len = vals.len() as u32;
-                }
-                if *layout != e.d {
-                    return None;
-                }
-                let v = *vals.get(e.pos as usize)?;
-                Some(LeafAttrGet::Slot {
-                    dict_idx,
-                    pos: e.pos,
-                    val: v,
-                })
             }
-            ic::GET_CLASS_L => {
-                if self.py_leaf_attrs_of(dict, st).is_some_and(|(l, _)| l == e.d)
-                    && self.py_leaf_stamp(k, cls, e.hver, e.c, st)
-                {
-                    let ty = self.py_rt.as_deref()?.ty?;
-                    let v = self.py_table_at(cls, ty.gv, e.b, e.pos)?;
-                    (!v.is_undefined() && v != Value::HOLE).then_some(LeafAttrGet::ClassVal {
-                        dict_idx: dict.heap_index(),
-                        val: v,
-                    })
-                } else {
-                    None
-                }
-            }
-            ic::ATTR_PROP => {
-                if !self.py_leaf_stamp(k, cls, e.hver, e.c, st) {
-                    return None;
-                }
-                let (layout, slot) = self.py_prop_inline_plan(cls, false, &e)?;
-                let dict_idx = dict.heap_index();
-                let HeapObj::PyAttrs { layout: cur_l, vals } = self.heap.get(dict_idx) else {
-                    return None;
-                };
-                if dict.bits() == st.last_dict.bits() {
-                    st.last_dict_layout = *cur_l;
-                    st.last_dict_len = vals.len() as u32;
-                }
-                if *cur_l != layout {
-                    return None;
-                }
-                let v = *vals.get(slot as usize)?;
-                Some(LeafAttrGet::Slot {
-                    dict_idx,
-                    pos: slot,
-                    val: v,
-                })
-            }
-            _ => None,
         }
+        let HeapObj::PyAttrs { layout: current, vals } = self.heap.get(dict_idx) else {
+            return None;
+        };
+        if *current != layout {
+            return None;
+        }
+        st.last_dict_layout = layout;
+        st.last_dict_len = vals.len() as u32;
+        vals.get(slot as usize).copied()
     }
 
     /// Read `PyClassAttr` at `(fid, ip)` on `obj` in a leaf body.
     #[inline]
-    fn py_leaf_class_attr_get(&self, fid: u32, ip: usize, obj: Value, st: &mut LeafState) -> Option<LeafAttrGet> {
+    fn py_leaf_class_attr_get(&self, fid: u32, ip: usize, obj: Value, st: &mut LeafState) -> Option<Value> {
         let k = self.py_hit_keys()?;
         let (cls, dict) = self.py_leaf_parts(k, obj, st)?;
         let e = self.py_ic_for_class(fid, ip, cls.bits());
         if e.kind != ic::CLASS_ATTR || cls.bits() != e.a || e.d == 0 {
             return None;
         }
-        if !self.py_attrs_of(dict).is_some_and(|(l, _)| l == e.d) || !self.py_leaf_stamp(k, cls, e.hver, e.c, st) {
+        if self.py_leaf_attrs_of(dict, st)?.0 != e.d || !self.py_leaf_stamp(k, cls, e.hver, e.c, st) {
             return None;
         }
         let ty = self.py_rt.as_deref()?.ty?;
         let v = self.py_table_at(cls, ty.gv, e.b, e.pos)?;
-        (!v.is_undefined() && v != Value::HOLE).then_some(LeafAttrGet::ClassVal {
-            dict_idx: dict.heap_index(),
-            val: v,
-        })
+        st.class_value(dict.heap_index(), v)
     }
 
     /// Read `PyMethod` at `(fid, ip)` on user-class instance `obj` in a leaf body.
     #[inline]
-    fn py_leaf_method_get(&self, fid: u32, ip: usize, obj: Value, st: &mut LeafState) -> Option<LeafAttrGet> {
+    fn py_leaf_method_get(&self, fid: u32, ip: usize, obj: Value, st: &mut LeafState) -> Option<Value> {
         let k = self.py_hit_keys()?;
         let (cls, dict) = self.py_leaf_parts(k, obj, st)?;
         let e = self.py_ic_for_class(fid, ip, cls.bits());
         if e.kind != ic::METHOD || cls.bits() != e.a || e.d == 0 {
             return None;
         }
-        if !self.py_attrs_of(dict).is_some_and(|(l, _)| l == e.d) || !self.py_leaf_stamp(k, cls, e.hver, e.c, st) {
+        if self.py_leaf_attrs_of(dict, st)?.0 != e.d || !self.py_leaf_stamp(k, cls, e.hver, e.c, st) {
             return None;
         }
         // `ic::METHOD` stores the method record directly in `e.b` (not a table).
         let v = Value::from_bits(e.b);
-        (!v.is_undefined() && v != Value::HOLE).then_some(LeafAttrGet::ClassVal {
-            dict_idx: dict.heap_index(),
-            val: v,
-        })
+        st.class_value(dict.heap_index(), v)
     }
 
     /// Resolve a nested `PyCall` callee inside a leaf body: tries the site's
@@ -1363,6 +1602,77 @@ impl<'p> Vm<'p> {
         (argc as u8 <= cinfo.params).then_some((cfid, cinfo))
     }
 
+    /// A single layout-backed read/modify/write followed by a read of the
+    /// same key. Validate both caches before the store. No speculative
+    /// writes, callbacks, property accessors or extra register file.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn py_leaf_update(&mut self, fid: u32, args: &[u64]) -> Option<Value> {
+        let code = &self.func(fid as usize).code;
+        let Instr::LoadGlobal { idx, .. } = code[0] else { return None };
+        let Instr::PyArith { op, b, .. } = code[2] else { return None };
+        let obj = Value::from_bits(args[0]);
+        if !obj.is_heap() || *self.globals.get(idx as usize)? == Value::UNINITIALIZED {
+            return None;
+        }
+        let k = self.py_hit_keys()?;
+        let (cls, dict) = self.py_hit_parts(k, obj)?;
+        let get = self.py_ic(fid, 1);
+        let put = self.py_ic(fid, 3);
+        if get.kind != ic::ATTR_GET_L || put.kind != ic::ATTR_SET_L
+            || !cls.is_heap() || !dict.is_heap() || cls.bits() != get.a || get.a != put.a
+            || get.hver != put.hver || get.c != put.c || get.d != put.d || get.pos != put.pos
+            || !self.py_hit_stamp(k, cls, get.hver, get.c)
+        {
+            return None;
+        }
+        let HeapObj::PyAttrs { layout, vals } = self.heap.get(dict.heap_index()) else { return None };
+        if *layout != get.d {
+            return None;
+        }
+        let lhs = *vals.get(get.pos as usize)?;
+        let rhs = Value::from_bits(args[b as usize - 1]);
+        let v = super::super::py_ops::py_small_int_arith(op, lhs, rhs)?;
+        self.py_attrs_put(dict.heap_index(), get.pos as usize, v);
+        if self.instr_rec.is_some() {
+            self.charge_steps(6);
+        }
+        Some(v)
+    }
+
+    /// Execute a forwarded call without building either register file. Only
+    /// a currently guarded, pure arithmetic callee qualifies. Commit the
+    /// pending mself flag after all overflow checks.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[inline]
+    fn py_leaf_forward(&mut self, fid: u32, fv: Value, args: &[u64]) -> Option<Value> {
+        let call = 12;
+        let mut st = LeafState::new();
+        let method = self.py_leaf_super(fid, fv, Value::from_bits(args[0]), None, &mut st)?;
+        let (cfid, info) = self.py_leaf_resolve_call(fid, call, method, args.len() as u16)?;
+        if info.kernel != ARITH_CONST || info.params as usize != args.len() {
+            return None;
+        }
+        let mut v = self.py_leaf_arith_const(cfid, |i| Value::from_bits(args[i]))?;
+        st.steps = call as i64 + 1 + 4;
+        for &op in &self.func(fid as usize).code[call + 1..] {
+            st.steps += 1;
+            if st.steps > LEAF_MAX_STEPS {
+                return None;
+            }
+            match op {
+                Instr::Move { .. } => {}
+                Instr::PyAddImm { imm, .. } => v = super::super::py_ops::py_small_int_add_imm(v, imm)?,
+                Instr::Return { .. } => {
+                    self.py_leaf_commit(&st);
+                    return Some(v);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Direct entry for JIT inline-guarded leaf calls (`jit_py_leaf_noalloc`):
     /// skips `py_leaf_info` lookup and copies raw `u64` argument bits ONCE
     /// directly into the leaf register file (no intermediate `[Value; 12]`).
@@ -1374,6 +1684,24 @@ impl<'p> Vm<'p> {
             || n > info.params as usize
         {
             return None;
+        }
+        if info.kernel == FIELD_UPDATE && n == info.params as usize {
+            if let Some(v) = self.py_leaf_update(fid, args) {
+                return Some(v);
+            }
+        }
+        if info.kernel == ARITH_CHAIN && n == info.params as usize {
+            if let Some((v, steps)) = self.py_leaf_arith_chain(fid, info, |i| Value::from_bits(args[i])) {
+                if self.instr_rec.is_some() {
+                    self.charge_steps(steps);
+                }
+                return Some(v);
+            }
+        }
+        if info.kernel == SUPER_FORWARD && n == info.params as usize {
+            if let Some(v) = self.py_leaf_forward(fid, fv, args) {
+                return Some(v);
+            }
         }
         let mut st = LeafState::new();
         let slots = info.reg_slots as usize;
@@ -1493,6 +1821,59 @@ impl<'p> Vm<'p> {
         }
     }
 
+    #[inline]
+    fn py_leaf_arith_const(&self, fid: u32, arg: impl FnOnce(usize) -> Value) -> Option<Value> {
+        let code = &self.func(fid as usize).code;
+        let [Instr::LoadGlobal { idx, .. }, Instr::LoadBigInt { value, .. }, Instr::PyArith { op, a, .. }, ..] = code.as_slice() else {
+            return None;
+        };
+        if *self.globals.get(*idx as usize)? == Value::UNINITIALIZED {
+            return None;
+        }
+        super::super::py_ops::py_small_int_arith(*op, arg(*a as usize - 1), Value::small_bigint(value.get())?)
+    }
+
+    /// Keep the accumulator unboxed even when intermediate results exceed
+    /// the immediate integer range. Only a straight chain of operations on
+    /// one argument and constants is pure here. Any other register flow,
+    /// overflow or unsupported operation leaves the ordinary leaf intact.
+    #[inline]
+    fn py_leaf_arith_chain(&self, fid: u32, info: LeafInfo, arg: impl FnOnce(usize) -> Value) -> Option<(Value, i64)> {
+        use Instr::*;
+        let code = &self.func(fid as usize).code[..info.main_end as usize];
+        let [LoadGlobal { idx, .. }, LoadBigInt { value, .. }, PyArith { op, a, dst, .. }, mut_tail @ ..] = code else {
+            return None;
+        };
+        if *self.globals.get(*idx as usize)? == Value::UNINITIALIZED {
+            return None;
+        }
+        // leaf_kernel verified the first argument and constant registers.
+        let x = arg(*a as usize - 1).small_bigint_val()?;
+        let mut acc = py_i128_arith(*op, i128::from(x), value.get())?;
+        let mut reg = *dst;
+        let mut tail = mut_tail;
+        loop {
+            match tail {
+                [PyAddImm { a, imm, dst, .. }, rest @ ..] if *a == reg => {
+                    acc = acc.checked_add(i128::from(*imm))?;
+                    reg = *dst;
+                    tail = rest;
+                }
+                [LoadBigInt { dst: k, value }, PyArith { op, a, b, dst, .. }, rest @ ..]
+                    if *a == reg && *k != reg && k == b => {
+                    acc = py_i128_arith(*op, acc, value.get())?;
+                    reg = *dst;
+                    tail = rest;
+                }
+                [Return { src }, ..] if *src == reg => {
+                    let steps = (code.len() - tail.len() + 1) as i64;
+                    return (steps <= LEAF_MAX_STEPS).then_some((Value::small_bigint(acc)?, steps));
+                }
+                _ => return None,
+            }
+        }
+    }
+
     #[inline(always)]
     fn py_leaf_dispatch(
         &mut self,
@@ -1504,6 +1885,18 @@ impl<'p> Vm<'p> {
         depth: u8,
     ) -> Option<Value> {
         let n = args.len();
+        if info.kernel == ARITH_CONST && n == info.params as usize {
+            if let Some(v) = self.py_leaf_arith_const(fid, |i| args[i]) {
+                st.steps += 4;
+                return (st.steps <= LEAF_MAX_STEPS).then_some(v);
+            }
+        }
+        if info.kernel == ARITH_CHAIN && n == info.params as usize {
+            if let Some((v, steps)) = self.py_leaf_arith_chain(fid, info, |i| args[i]) {
+                st.steps += steps;
+                return (st.steps <= LEAF_MAX_STEPS).then_some(v);
+            }
+        }
         let slots = info.reg_slots as usize;
         if slots <= LEAF_SMALL_REGS {
             let mut regs = [Value::UNDEFINED; LEAF_SMALL_REGS];
@@ -1565,6 +1958,81 @@ impl<'p> Vm<'p> {
         self.py_own_data(idx, key)
     }
 
+    /// Execute the super() lookup prologue as one step. Resolve both the
+    /// class cell and the method afresh, preserving late binding and the
+    /// original cache's version checks. Reconstruct the same register state
+    /// for any argument expressions that follow.
+    #[inline]
+    fn py_leaf_super(&mut self, fid: u32, fv: Value, recv: Value, regs: Option<&mut [Value]>, st: &mut LeafState) -> Option<Value> {
+        if !fv.is_heap() || !self.realm_global_objs.is_empty() || !self.realm_fns.is_empty() {
+            return None;
+        }
+        let code = &self.func(fid as usize).code;
+        let Instr::LoadGlobal { idx, dst } = code[0] else { return None };
+        let Instr::LoadInt { val, .. } = code[2] else { return None };
+        let Instr::LoadConst { idx: key, .. } = code[6] else { return None };
+        let rt = *self.globals.get(idx as usize)?;
+        if !rt.is_heap() {
+            return None;
+        }
+        let cells = self.py_leaf_get_prop(fv, "cells", false)?;
+        if !cells.is_heap() || (!self.array_js_len.is_empty() && self.array_js_len.contains_key(&cells.heap_index())) {
+            return None;
+        }
+        let HeapObj::Array(items) = self.heap.get(cells.heap_index()) else { return None };
+        let cell = *items.get(val as usize)?;
+        if !cell.is_heap() {
+            return None;
+        }
+        let cls = self.py_leaf_get_prop(cell, "v", false)?;
+        let name = *self.const_string_dense.get(fid as usize)?.get(key as usize)?;
+        let native = self.py_leaf_get_prop(rt, "SMFNATIVE", false)?;
+        if !native.is_heap() || !matches!(self.heap.get(native.heap_index()), HeapObj::Native(id) if *id == super::super::native::PY_SMFIND) {
+            return None;
+        }
+        let (method, slot) = self.py_smfind_hit(cls, recv, name, rt)?;
+        if method.is_undefined() {
+            return None;
+        }
+        if let Some(slot) = slot {
+            st.pending_mself = Some((rt.heap_index(), slot));
+        }
+        if let Some(regs) = regs {
+            let r = &mut regs[dst as usize..];
+            r[0] = rt;
+            r[2] = cells;
+            r[3] = Value::int(val);
+            r[4] = cell;
+            r[6..12].copy_from_slice(&[cls, recv, name, method, native, Value::FALSE]);
+        }
+        st.steps += 11;
+        Some(method)
+    }
+
+    // A cached CALL_EXC is the runtime's own allocation-only positional
+    // entry. Both the entry and the argument expressions have to be safe:
+    // the expressions have already run under the normal leaf guards.
+    fn py_leaf_raise(
+        &self, p: &crate::bytecode::FuncProto, fid: u32, site: usize,
+        next: usize, cls: u16, regs: &[Value],
+    ) -> Option<Value> {
+        let Instr::PyCall { dst, f, .. } = *p.code.get(site)? else { return None };
+        let [Instr::LoadUndefined { dst: cause }, Instr::PyRaise { e, rt, .. }, ..] = p.code.get(next..)? else {
+            return None;
+        };
+        if f != cls || dst != *e || cause == e || cause == rt {
+            return None;
+        }
+        let class = *regs.get(f as usize)?;
+        let entry = self.py_ic(fid, site);
+        if entry.kind != ic::CALL_EXC || entry.c == 0 || entry.a != class.bits() {
+            return None;
+        }
+        self.py_lean_hit(&entry, class)?;
+        self.py_rt_for(*regs.get(*rt as usize)?)?;
+        Some(class)
+    }
+
     fn py_leaf_run_inner(
         &mut self,
         fid: u32,
@@ -1607,7 +2075,12 @@ impl<'p> Vm<'p> {
             ((fid as usize) < self.main_func_count).then(|| &self.program.functions[fid as usize]);
         let main_code: Option<&'p [Instr]> = main_proto.map(|p| &p.code[..main_end]);
         let mut ip = 0usize;
+        if matches!(info.kernel, SUPER_LOOKUP | SUPER_FORWARD) {
+            self.py_leaf_super(fid, fv, regs[1], Some(regs), st)?;
+            ip = 11;
+        }
         let mut handler_depth: u32 = 0;
+        let mut catch_target = 0;
 
         while ip < main_end {
             st.steps += 1;
@@ -1926,51 +2399,12 @@ impl<'p> Vm<'p> {
                 }
                 Instr::PyGetAttr { dst, obj, .. } => {
                     let ov = regs[obj as usize];
-                    let v = match self.py_leaf_attr_get(fid, ip, ov, st)? {
-                        LeafAttrGet::Slot { dict_idx, pos, val } => {
-                            let mut out = val;
-                            if st.n_pending > 0 {
-                                for w in st.pending[..st.n_pending].iter().rev() {
-                                    if w.dict_idx == dict_idx {
-                                        if w.pos == pos {
-                                            out = w.val;
-                                            break;
-                                        }
-                                        if w.is_append() {
-                                            return None;
-                                        }
-                                    }
-                                }
-                            }
-                            out
-                        }
-                        LeafAttrGet::ClassVal { dict_idx, val } => {
-                            if st.n_pending > 0
-                                && st.pending[..st.n_pending]
-                                    .iter()
-                                    .any(|w| w.dict_idx == dict_idx && w.is_append())
-                            {
-                                return None;
-                            }
-                            val
-                        }
-                    };
-                    regs[dst as usize] = v;
+                    regs[dst as usize] = self.py_leaf_attr_get(fid, ip, ov, st)?;
                     ip += 1;
                 }
                 Instr::PyClassAttr { dst, obj, .. } => {
                     let ov = regs[obj as usize];
-                    let LeafAttrGet::ClassVal { dict_idx, val } = self.py_leaf_class_attr_get(fid, ip, ov, st)? else {
-                        return None;
-                    };
-                    if st.n_pending > 0
-                        && st.pending[..st.n_pending]
-                            .iter()
-                            .any(|w| w.dict_idx == dict_idx && w.is_append())
-                    {
-                        return None;
-                    }
-                    regs[dst as usize] = val;
+                    regs[dst as usize] = self.py_leaf_class_attr_get(fid, ip, ov, st)?;
                     ip += 1;
                 }
                 Instr::PySetAttr { obj, val, .. } => {
@@ -1978,23 +2412,7 @@ impl<'p> Vm<'p> {
                     let vv = regs[val as usize];
                     match self.py_leaf_set_check(fid, ip, ov, depth + 1 < LEAF_MAX_DEPTH, st)? {
                         LeafSetKind::Layout { dict_idx, pos, next_layout, is_append } => {
-                            if st.n_pending >= LEAF_MAX_WRITES {
-                                return None;
-                            }
-                            if st.n_pending > 0
-                                && st.pending[..st.n_pending]
-                                    .iter()
-                                    .any(|w| w.dict_idx == dict_idx && (w.is_append() || is_append))
-                            {
-                                return None;
-                            }
-                            st.pending[st.n_pending] = PendingAttr {
-                                dict_idx,
-                                pos,
-                                layout_flags: next_layout | if is_append { PENDING_APPEND_BIT } else { 0 },
-                                val: vv,
-                            };
-                            st.n_pending += 1;
+                            st.stage(dict_idx, pos, next_layout, is_append, vv)?;
                         }
                         LeafSetKind::PropSetter { fid: sfid, fv: sfv } => {
                             let sinfo = self.py_leaf_info(sfid)?;
@@ -2027,20 +2445,27 @@ impl<'p> Vm<'p> {
                 }
                 Instr::PyMethod { dst, obj, .. } => {
                     let ov = regs[obj as usize];
-                    let LeafAttrGet::ClassVal { dict_idx, val } = self.py_leaf_method_get(fid, ip, ov, st)? else {
-                        return None;
-                    };
-                    if st.n_pending > 0
-                        && st.pending[..st.n_pending]
-                            .iter()
-                            .any(|w| w.dict_idx == dict_idx && w.is_append())
-                    {
-                        return None;
-                    }
-                    regs[dst as usize] = val;
+                    regs[dst as usize] = self.py_leaf_method_get(fid, ip, ov, st)?;
                     ip += 1;
                 }
-                Instr::PushHandler { .. } => {
+                Instr::PyGlobal { dst, globals, rt, .. } => {
+                    regs[dst as usize] = self.py_global_hit(fid, ip, regs[globals as usize], regs[rt as usize])?;
+                    ip += 1;
+                }
+                Instr::PyNew { cls, slow, .. } => {
+                    // Exception constructors use PyNew's out-of-line PyCall.
+                    let p = main_proto?;
+                    let site = slow as usize;
+                    let Instr::Jump { target } = *p.code.get(site + 1)? else { return None };
+                    st.raised = self.py_leaf_raise(p, fid, site, target as usize, cls, regs)?;
+                    return None;
+                }
+                Instr::PushHandler { catch_target: target, .. } => {
+                    // Never propagate across an unexamined inner handler.
+                    if depth != 0 || handler_depth != 0 {
+                        return None;
+                    }
+                    catch_target = target as usize;
                     handler_depth += 1;
                     ip += 1;
                 }
@@ -2059,9 +2484,26 @@ impl<'p> Vm<'p> {
                     let (cfid, cinfo) = self.py_leaf_resolve_call(fid, ip, cfv, argc)?;
                     let n = argc as usize;
                     let ab = arg_base as usize;
-                    let res = self.py_leaf_dispatch(cfid, cfv, cinfo, &regs[ab..ab + n], st, depth + 1)?;
-                    regs[dst as usize] = res;
-                    ip += 1;
+                    if let Some(res) = self.py_leaf_dispatch(cfid, cfv, cinfo, regs.get(ab..ab + n)?, st, depth + 1) {
+                        regs[dst as usize] = res;
+                        ip += 1;
+                    } else {
+                        if handler_depth != 1 || info.kernel < CATCH_BODY || !st.raised.is_heap() {
+                            return None;
+                        }
+                        let site = catch_target + 1;
+                        let Instr::PyGlobal { globals, rt, .. } = *main_code?.get(site)? else { return None };
+                        let class = self.py_global_hit(fid, site, *regs.get(globals as usize)?, *regs.get(rt as usize)?)?;
+                        if class.bits() != st.raised.bits() {
+                            return None;
+                        }
+                        st.raised = Value::UNDEFINED;
+                        handler_depth = 0;
+                        ip = (info.kernel - CATCH_BODY) as usize;
+                        // Account for the skipped constructor call, throw,
+                        // handler test and exception-stack cleanup.
+                        st.steps += 6 + ip.saturating_sub(catch_target) as i64;
+                    }
                 }
                 Instr::PyGetItem { dst, o, k, seq, dict, .. } => {
                     let Some(Some(v)) = self
@@ -2571,36 +3013,7 @@ impl<'p> Vm<'p> {
                         return None;
                     }
                     let ov = regs[obj as usize];
-                    let v = match self.py_leaf_attr_get(fid, ip, ov, st)? {
-                        LeafAttrGet::Slot { dict_idx, pos, val } => {
-                            let mut out = val;
-                            if st.n_pending > 0 {
-                                for w in st.pending[..st.n_pending].iter().rev() {
-                                    if w.dict_idx == dict_idx {
-                                        if w.pos == pos {
-                                            out = w.val;
-                                            break;
-                                        }
-                                        if w.is_append() {
-                                            return None;
-                                        }
-                                    }
-                                }
-                            }
-                            out
-                        }
-                        LeafAttrGet::ClassVal { dict_idx, val } => {
-                            if st.n_pending > 0
-                                && st.pending[..st.n_pending]
-                                    .iter()
-                                    .any(|w| w.dict_idx == dict_idx && w.is_append())
-                            {
-                                return None;
-                            }
-                            val
-                        }
-                    };
-                    regs[dst as usize] = v;
+                    regs[dst as usize] = self.py_leaf_attr_get(fid, ip, ov, st)?;
                     clear_wide(&mut wide_mask, dst);
                     ip += 1;
                 }
@@ -2609,17 +3022,7 @@ impl<'p> Vm<'p> {
                         return None;
                     }
                     let ov = regs[obj as usize];
-                    let LeafAttrGet::ClassVal { dict_idx, val } = self.py_leaf_class_attr_get(fid, ip, ov, st)? else {
-                        return None;
-                    };
-                    if st.n_pending > 0
-                        && st.pending[..st.n_pending]
-                            .iter()
-                            .any(|w| w.dict_idx == dict_idx && w.is_append())
-                    {
-                        return None;
-                    }
-                    regs[dst as usize] = val;
+                    regs[dst as usize] = self.py_leaf_class_attr_get(fid, ip, ov, st)?;
                     clear_wide(&mut wide_mask, dst);
                     ip += 1;
                 }
@@ -2631,23 +3034,7 @@ impl<'p> Vm<'p> {
                     let vv = regs[val as usize];
                     match self.py_leaf_set_check(fid, ip, ov, depth + 1 < LEAF_MAX_DEPTH, st)? {
                         LeafSetKind::Layout { dict_idx, pos, next_layout, is_append } => {
-                            if st.n_pending >= LEAF_MAX_WRITES {
-                                return None;
-                            }
-                            if st.n_pending > 0
-                                && st.pending[..st.n_pending]
-                                    .iter()
-                                    .any(|w| w.dict_idx == dict_idx && (w.is_append() || is_append))
-                            {
-                                return None;
-                            }
-                            st.pending[st.n_pending] = PendingAttr {
-                                dict_idx,
-                                pos,
-                                layout_flags: next_layout | if is_append { PENDING_APPEND_BIT } else { 0 },
-                                val: vv,
-                            };
-                            st.n_pending += 1;
+                            st.stage(dict_idx, pos, next_layout, is_append, vv)?;
                         }
                         LeafSetKind::PropSetter { fid: sfid, fv: sfv } => {
                             let sinfo = self.py_leaf_info(sfid)?;
@@ -2692,21 +3079,14 @@ impl<'p> Vm<'p> {
                         return None;
                     }
                     let ov = regs[obj as usize];
-                    let LeafAttrGet::ClassVal { dict_idx, val } = self.py_leaf_method_get(fid, ip, ov, st)? else {
-                        return None;
-                    };
-                    if st.n_pending > 0
-                        && st.pending[..st.n_pending]
-                            .iter()
-                            .any(|w| w.dict_idx == dict_idx && w.is_append())
-                    {
-                        return None;
-                    }
-                    regs[dst as usize] = val;
+                    regs[dst as usize] = self.py_leaf_method_get(fid, ip, ov, st)?;
                     clear_wide(&mut wide_mask, dst);
                     ip += 1;
                 }
                 Instr::PushHandler { .. } => {
+                    if depth != 0 {
+                        return None;
+                    }
                     handler_depth += 1;
                     ip += 1;
                 }
@@ -2732,7 +3112,7 @@ impl<'p> Vm<'p> {
                     }
                     let cfv = regs[f as usize];
                     let (cfid, cinfo) = self.py_leaf_resolve_call(fid, ip, cfv, argc)?;
-                    let res = self.py_leaf_dispatch(cfid, cfv, cinfo, &regs[ab..ab + n], st, depth + 1)?;
+                    let res = self.py_leaf_dispatch(cfid, cfv, cinfo, regs.get(ab..ab + n)?, st, depth + 1)?;
                     regs[dst as usize] = res;
                     clear_wide(&mut wide_mask, dst);
                     ip += 1;

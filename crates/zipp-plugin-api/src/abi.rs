@@ -492,6 +492,30 @@ pub struct ZippHostVtable {
     ) -> i32,
 }
 
+/// Optional ABI v2 tail. Hosts advertising this size keep the original
+/// `ZippHostVtable` prefix and append the features of the running VM.
+#[repr(C)]
+pub struct ZippHostWithFeatures {
+    pub base: ZippHostVtable,
+    pub features: u32,
+}
+
+impl ZippHostWithFeatures {
+    pub const STRUCT_SIZE: u32 = std::mem::size_of::<Self>() as u32;
+    /// The host can execute the Python bytecode instructions and supplies
+    /// the Python runtime helpers when `Program::python_natives` is set.
+    pub const PYTHON_OPS: u32 = 1;
+
+    /// # Safety
+    /// `host` must be null or a host table valid for its advertised size.
+    pub unsafe fn supports(host: *const ZippHostVtable, feature: u32) -> bool {
+        !host.is_null()
+            && (*host).abi_version == ZIPP_PLUGIN_ABI_VERSION
+            && (*host).struct_size >= Self::STRUCT_SIZE
+            && (*host.cast::<Self>()).features & feature != 0
+    }
+}
+
 /// Static plugin descriptor returned by `zipp_plugin_entry(abi_version)`.
 #[repr(C)]
 pub struct ZippPluginV1 {
@@ -626,5 +650,22 @@ mod tests {
         let b = ZippOwnedBuf::from_string("hello-abi".into());
         assert_eq!(b.as_bytes(), b"hello-abi");
         assert_eq!(b.to_string_and_free(), "hello-abi");
+    }
+
+    #[test]
+    fn borrowed_host_buffer_is_released_at_scope_exit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FREES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn release(ptr: *mut u8, len: usize, cap: usize) {
+            FREES.fetch_add(1, Ordering::Relaxed);
+            rust_vec_free(ptr, len, cap);
+        }
+        {
+            let mut b = ZippOwnedBuf::from_vec(vec![1, 2, 3]);
+            b.free_fn = Some(release);
+            assert_eq!(b.as_bytes(), &[1, 2, 3]);
+            assert_eq!(FREES.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(FREES.load(Ordering::Relaxed), 1);
     }
 }

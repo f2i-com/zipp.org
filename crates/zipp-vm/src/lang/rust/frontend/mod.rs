@@ -6,6 +6,7 @@ mod code_cache;
 mod emitter;
 mod exprs;
 mod macros;
+mod ops;
 mod pat;
 mod scope;
 

@@ -284,7 +284,7 @@ impl PyTable {
     /// Walk `h`'s entries: `eq(position)` for each live entry with hash
     /// `h` (in index-probe order), until it answers `Some(true)` (found) or
     /// `None` (undecidable here). A miss yields the version hint.
-    fn walk(&self, h: i64, eq: &mut dyn FnMut(usize) -> Option<bool>, steps: &mut u64) -> Option<Lookup> {
+    fn walk(&self, h: i64, eq: &mut impl FnMut(usize) -> Option<bool>, steps: &mut u64) -> Option<Lookup> {
         let absent = Lookup::Absent(Hint {
             version: self.version,
         });
@@ -896,29 +896,35 @@ pub(crate) fn str_hash_value_cached(
     cache: Option<&[std::cell::Cell<super::py_rt::StrHashEntry>]>,
     idx: u32,
 ) -> Option<i64> {
-    if let HeapObj::Str(s) = heap.get(idx) {
-        if let Some(c) = cache {
-            let ver = heap.version_of(idx);
-            let slot = (idx as usize).wrapping_mul(0x9E37_79B1) & (c.len() - 1);
-            let e = c[slot].get();
-            if e.idx == idx && e.ver == ver {
-                return Some(e.hash);
-            }
-            let h = if s.is_ascii() {
-                hash_str_units(s.as_bytes().iter().map(|&b| u16::from(b)))
-            } else {
-                hash_str_units(units_of(s.as_bytes()))
-            };
-            c[slot].set(super::py_rt::StrHashEntry { idx, ver, hash: h });
-            return Some(h);
-        }
-        return if s.is_ascii() {
-            Some(hash_str_units(s.as_bytes().iter().map(|&b| u16::from(b))))
-        } else {
-            Some(hash_str_units(units_of(s.as_bytes())))
-        };
+    let HeapObj::Str(s) = heap.get(idx) else { return None };
+    Some(flat_hash(heap, cache, idx, s))
+}
+
+#[inline]
+fn flat_hash(
+    heap: &Heap,
+    cache: Option<&[std::cell::Cell<super::py_rt::StrHashEntry>]>,
+    idx: u32,
+    s: &crate::heap::JsStr,
+) -> i64 {
+    let Some(c) = cache else { return hash_text(s) };
+    let ver = heap.version_of(idx);
+    let cell = &c[(idx as usize).wrapping_mul(0x9E37_79B1) & (c.len() - 1)];
+    let e = cell.get();
+    if e.idx == idx && e.ver == ver {
+        return e.hash;
     }
-    None
+    let hash = hash_text(s);
+    cell.set(super::py_rt::StrHashEntry { idx, ver, hash });
+    hash
+}
+
+fn hash_text(s: &crate::heap::JsStr) -> i64 {
+    if s.is_ascii() {
+        hash_str_units(s.as_bytes().iter().map(|&b| u16::from(b)))
+    } else {
+        hash_str_units(units_of(s.as_bytes()))
+    }
 }
 
 /// `strHash` of the flattened str at `idx`, without cache.
@@ -935,27 +941,8 @@ fn hash_str(
     steps: &mut u64,
 ) -> Option<i64> {
     if let HeapObj::Str(s) = heap.get(idx) {
-        let b = s.as_bytes();
-        *steps += 1 + b.len() as u64 / 16;
-        if let Some(c) = cache {
-            let ver = heap.version_of(idx);
-            let slot = (idx as usize).wrapping_mul(0x9E37_79B1) & (c.len() - 1);
-            let e = c[slot].get();
-            if e.idx == idx && e.ver == ver {
-                return Some(e.hash);
-            }
-            let h = if s.is_ascii() {
-                hash_str_units(b.iter().map(|&ch| u16::from(ch)))
-            } else {
-                hash_str_units(units_of(b))
-            };
-            c[slot].set(super::py_rt::StrHashEntry { idx, ver, hash: h });
-            return Some(h);
-        }
-        if s.is_ascii() {
-            return Some(hash_str_units(b.iter().map(|&c| u16::from(c))));
-        }
-        return Some(hash_str_units(units_of(b)));
+        *steps += 1 + s.as_bytes().len() as u64 / 16;
+        return Some(flat_hash(heap, cache, idx, s));
     }
     let bytes = heap.str_wtf8_cow(idx)?;
     *steps += 1 + bytes.len() as u64 / 16;
@@ -980,6 +967,41 @@ pub(crate) fn native_hash_cached(
     hash_in(heap, py_rt, kinds, v, 0, steps)
 }
 
+/// Immediate ints and flat strings need no classification. Keep their
+/// charges here so a first-bucket collision can reuse the computed hash.
+#[inline(always)]
+fn simple_hash(
+    heap: &Heap,
+    py_rt: Option<&super::py_rt::PyRt>,
+    v: Value,
+    steps: &mut u64,
+) -> Option<i64> {
+    if let Some(n) = v.small_bigint_val() {
+        *steps += 1;
+        // The signed 47-bit payload is always smaller than the modulus.
+        return Some(fix(n));
+    }
+    flat_key_hash(heap, py_rt, v, steps)
+}
+
+// Keep the hash cache and text walk out of immediate integer probes.
+#[inline(never)]
+fn flat_key_hash(
+    heap: &Heap,
+    py_rt: Option<&super::py_rt::PyRt>,
+    v: Value,
+    steps: &mut u64,
+) -> Option<i64> {
+    if v.is_heap() {
+        if let HeapObj::Str(s) = heap.get(v.heap_index()) {
+            *steps += 2 + s.as_bytes().len() as u64 / 16;
+            return Some(flat_hash(heap, py_rt.map(|p| &*p.str_hashes), v.heap_index(), s));
+        }
+    }
+    None
+}
+
+#[inline]
 fn hash_in(
     heap: &Heap,
     py_rt: Option<&super::py_rt::PyRt>,
@@ -988,7 +1010,37 @@ fn hash_in(
     depth: u32,
     steps: &mut u64,
 ) -> Option<i64> {
+    if let Some(h) = simple_hash(heap, py_rt, v, steps) {
+        return Some(h);
+    }
     *steps += 1;
+    hash_other(heap, py_rt, kinds, v, depth, steps)
+}
+
+#[inline]
+fn tuple_hash(items: &[Value], mut hash: impl FnMut(Value) -> Option<i64>) -> Option<i64> {
+    const P1: u64 = 11_400_714_785_074_694_791;
+    const P2: u64 = 14_029_467_366_897_019_727;
+    const P5: u64 = 2_870_177_450_012_600_261;
+    let mut acc = P5;
+    for &x in items {
+        let lane = hash(x)?;
+        acc = acc.wrapping_add((lane as u64).wrapping_mul(P2));
+        acc = acc.rotate_left(31);
+        acc = acc.wrapping_mul(P1);
+    }
+    acc = acc.wrapping_add(items.len() as u64 ^ (P5 ^ 3_527_539));
+    Some(if acc == u64::MAX { 1_546_275_796 } else { acc as i64 })
+}
+
+fn hash_other(
+    heap: &Heap,
+    py_rt: Option<&super::py_rt::PyRt>,
+    kinds: &PyKinds,
+    v: Value,
+    depth: u32,
+    steps: &mut u64,
+) -> Option<i64> {
     let cache = py_rt.map(|p| &*p.str_hashes);
     Some(match classify(heap, py_rt, kinds, v)? {
         Kind::Float(x) => hash_f64(x),
@@ -1000,22 +1052,7 @@ fn hash_in(
             if depth >= MAX_DEPTH {
                 return None;
             }
-            const P1: u64 = 11_400_714_785_074_694_791;
-            const P2: u64 = 14_029_467_366_897_019_727;
-            const P5: u64 = 2_870_177_450_012_600_261;
-            let mut acc = P5;
-            for &x in items {
-                let lane = hash_in(heap, py_rt, kinds, x, depth + 1, steps)?;
-                acc = acc.wrapping_add((lane as u64).wrapping_mul(P2));
-                acc = acc.rotate_left(31);
-                acc = acc.wrapping_mul(P1);
-            }
-            acc = acc.wrapping_add(items.len() as u64 ^ (P5 ^ 3_527_539));
-            if acc == u64::MAX {
-                1_546_275_796
-            } else {
-                acc as i64
-            }
+            tuple_hash(items, |x| hash_in(heap, py_rt, kinds, x, depth + 1, steps))?
         }
         Kind::Frozen(_) => {
             let mut text = Vec::new();
@@ -1149,6 +1186,7 @@ pub(crate) fn native_eq(heap: &Heap, kinds: &PyKinds, a: Value, b: Value, steps:
     eq_in(heap, None, kinds, a, b, 0, steps)
 }
 
+#[inline]
 fn eq_in(
     heap: &Heap,
     py_rt: Option<&super::py_rt::PyRt>,
@@ -1165,6 +1203,23 @@ fn eq_in(
     if depth > MAX_DEPTH {
         return None;
     }
+    if a.is_heap() && b.is_heap() {
+        if let (HeapObj::Str(x), HeapObj::Str(y)) = (heap.get(a.heap_index()), heap.get(b.heap_index())) {
+            return Some(x.as_bytes() == y.as_bytes());
+        }
+    }
+    eq_other(heap, py_rt, kinds, a, b, depth, steps)
+}
+
+fn eq_other(
+    heap: &Heap,
+    py_rt: Option<&super::py_rt::PyRt>,
+    kinds: &PyKinds,
+    a: Value,
+    b: Value,
+    depth: u32,
+    steps: &mut u64,
+) -> Option<bool> {
     let (x, y) = (classify(heap, py_rt, kinds, a)?, classify(heap, py_rt, kinds, b)?);
     Some(match (x, y) {
         (Kind::Float(p), Kind::Float(q)) => p == q,
@@ -1211,8 +1266,51 @@ fn eq_in(
     })
 }
 
+/// Two fields of a plain tuple with the sequence template's layout.
+/// A caller must still validate the fields before bypassing classification.
+#[inline]
+fn plain_pair(heap: &Heap, kinds: &PyKinds, key: Value) -> Option<[Value; 2]> {
+    if !key.is_heap() || kinds.seq_shape == crate::shape::DICT {
+        return None;
+    }
+    let HeapObj::Object(m) = heap.get(key.heap_index()) else { return None };
+    if m.is_ctor || m.shape() != kinds.seq_shape || m.val_at(0) != kinds.tuple {
+        return None;
+    }
+    let arr = m.val_at(1);
+    if !arr.is_heap() {
+        return None;
+    }
+    let HeapObj::Array(items) = heap.get(arr.heap_index()) else { return None };
+    items.as_slice().try_into().ok()
+}
+
+/// Hold the two fields across the probe. Equal string identities can
+/// decide a hit without classifying both tuples and walking them again.
+#[inline]
+fn string_pair_hash(
+    heap: &Heap, py_rt: Option<&super::py_rt::PyRt>, kinds: &PyKinds, key: Value, steps: &mut u64,
+) -> Option<(i64, [Value; 2])> {
+    let pair = plain_pair(heap, kinds, key)?;
+    let cache = py_rt.map(|p| &*p.str_hashes);
+    // Charge the tuple and both fields as hash_in does. Commit the charge
+    // only when both fields pass, since a fallback starts from the root.
+    let mut cost = 1;
+    let h = tuple_hash(&pair, |v| {
+        if !v.is_heap() {
+            return None;
+        }
+        let HeapObj::Str(s) = heap.get(v.heap_index()) else { return None };
+        cost += 2 + s.as_bytes().len() as u64 / 16;
+        Some(flat_hash(heap, cache, v.heap_index(), s))
+    })?;
+    *steps += cost;
+    Some((h, pair))
+}
+
 /// Look up a native key: (its position if present, its hash); `None`
 /// when the key or a same-hash stored key needs guest code.
+#[inline(always)]
 pub(crate) fn native_lookup_cached(
     heap: &Heap,
     py_rt: Option<&super::py_rt::PyRt>,
@@ -1221,9 +1319,57 @@ pub(crate) fn native_lookup_cached(
     key: Value,
     steps: &mut u64,
 ) -> Option<(Option<usize>, i64)> {
-    let h = native_hash_cached(heap, py_rt, kinds, key, steps)?;
+    // Identity in the first bucket skips the general walk and tuple checks.
+    // Equal strings with different handles, numeric aliases, collisions
+    // and tombstones still need the full walk, starting at that bucket.
+    let simple = simple_hash(heap, py_rt, key, steps);
+    if let Some(h) = simple {
+        if !t.indices.is_empty() {
+            let pos = t.indices[(h as usize) & (t.indices.len() - 1)];
+            if pos == EMPTY {
+                *steps += 1;
+                return Some((None, h));
+            }
+            if pos < DUMMY && t.keys[pos as usize] == key && t.hashes[pos as usize] == h {
+                *steps += 2;
+                return Some((Some(pos as usize), h));
+            }
+        }
+    }
+    lookup_remaining(heap, py_rt, kinds, t, key, simple, steps)
+}
+
+// Keep tuple classification and collision handling off the stack of
+// first-bucket hits, especially small integer reads.
+#[inline(never)]
+fn lookup_remaining(
+    heap: &Heap,
+    py_rt: Option<&super::py_rt::PyRt>,
+    kinds: &PyKinds,
+    t: &PyTable,
+    key: Value,
+    simple: Option<i64>,
+    steps: &mut u64,
+) -> Option<(Option<usize>, i64)> {
+    let (h, pair) = if let Some(h) = simple {
+        (h, None)
+    } else if let Some((h, pair)) = string_pair_hash(heap, py_rt, kinds, key, steps) {
+        (h, Some(pair))
+    } else {
+        *steps += 1;
+        (hash_other(heap, py_rt, kinds, key, 0, steps)?, None)
+    };
     let mut work = 0;
-    let found = t.lookup(h, &mut |k| eq_in(heap, py_rt, kinds, k, key, 0, &mut work), steps);
+    let found = t.walk(h, &mut |i| {
+        let stored = t.keys[i];
+        if let Some(pair) = pair {
+            if stored != key && plain_pair(heap, kinds, stored) == Some(pair) {
+                work += 3;
+                return Some(true);
+            }
+        }
+        eq_in(heap, py_rt, kinds, stored, key, 0, &mut work)
+    }, steps);
     *steps += work;
     match found? {
         Lookup::Found(i) => Some((Some(i), h)),

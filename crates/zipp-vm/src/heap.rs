@@ -14006,6 +14006,9 @@ pub struct Heap {
     /// Pre-allocated dense `HeapObj::Array` slots for inline `NewArray`.
     #[cfg(not(feature = "safe-sandbox"))]
     pub(crate) ready_arrays: ReadyArrays,
+    /// Small layout-mode attribute dictionaries recycled in place by minor GC.
+    #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+    ready_py_attrs: ReadyWindow<u32>,
     #[cfg(not(feature = "safe-sandbox"))]
     ready_on: bool,
     /// Ready objects the last abandon found untaken: in the young log, but
@@ -15047,6 +15050,10 @@ impl Heap {
             ready_funcs: ReadyFuncs::new(),
             #[cfg(not(feature = "safe-sandbox"))]
             ready_arrays: ReadyArrays::new(),
+            #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+            // Attribute windows refill by collection. Their batch counts
+            // fresh allocations before the first optional collection.
+            ready_py_attrs: ReadyWindow { batch: young_budget / 16, ..ReadyWindow::new() },
             #[cfg(not(feature = "safe-sandbox"))]
             ready_untaken: 0,
             #[cfg(not(feature = "safe-sandbox"))]
@@ -17077,6 +17084,53 @@ impl Heap {
         self.alloc_finalized(plan, vals, shape)
     }
 
+    /// Fill a just-taken ready cell. The caller must take the slab class for
+    /// `vals.len()` and supply a borrowable, unindexed plan matching the values.
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline(always)]
+    unsafe fn install_ready(
+        &mut self,
+        ready: ReadyObj,
+        plan: &StaticKeyPlan,
+        vals: &[Value],
+        shape: u32,
+    ) -> u32 {
+        // SAFETY: the cell is unaliased (the object was unreachable), and
+        // the source values, possibly in the register window, are disjoint.
+        unsafe {
+            copy_vals_by_word(
+                vals.as_ptr(),
+                std::ptr::with_exposed_provenance_mut::<Value>(ready.vals),
+                vals.len(),
+            );
+            (*std::ptr::with_exposed_provenance_mut::<ObjMap>(ready.map)).ready_fill(plan, vals.len(), shape);
+        }
+        #[cfg(feature = "jit")]
+        {
+            self.hot_mirror[ready.idx as usize].shape = shape;
+        }
+        ready.idx
+    }
+
+    /// A Python instance record always has the same two keys and slab class.
+    /// Keep the large generic allocation fallback out of the constructor loop.
+    #[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[inline(always)]
+    pub(crate) fn alloc_py_instance_record(&mut self, cls: Value, dict: Value, shape: u32) -> u32 {
+        let plan = crate::vm::py_inst_static_plan();
+        let vals = [cls, dict];
+        if self.thin_alloc && crate::bytecode::plan_borrow_enabled() {
+            let class = val_slab_class(vals.len()).unwrap() as usize;
+            if let Some(ready) = self.ready_take(class) {
+                // SAFETY: the static {cls, dict} plan has no indexed keys and
+                // the cell was taken for exactly these two values.
+                debug_assert!(!plan.has_element_key() && vals.len() < PLANNED_INDEX_THRESHOLD);
+                return unsafe { self.install_ready(ready, plan, &vals, shape) };
+            }
+        }
+        self.alloc_finalized_static(plan, &vals, shape)
+    }
+
     /// B257: the thin twin of [`Heap::alloc_finalized`] — the same slab
     /// cell, pool pop and in-place refit, with the allocation-mode latches
     /// already folded into `thin_alloc` and the occupant installed by
@@ -17102,23 +17156,9 @@ impl Heap {
         let class = val_slab_class(vals.len());
         if borrow && !plan.has_element_key() && vals.len() < PLANNED_INDEX_THRESHOLD {
             if let Some(ready) = class.and_then(|c| self.ready_take(c as usize)) {
-                // SAFETY: the cell has room for this class, and is unaliased
-                // (its object is unreachable); `vals` may be the register
-                // window, which is not the cell. The plan: this function's
-                // contract.
-                unsafe {
-                    copy_vals_by_word(
-                        vals.as_ptr(),
-                        std::ptr::with_exposed_provenance_mut::<Value>(ready.vals),
-                        vals.len(),
-                    );
-                    (*std::ptr::with_exposed_provenance_mut::<ObjMap>(ready.map)).ready_fill(plan, vals.len(), shape);
-                }
-                #[cfg(feature = "jit")]
-                {
-                    self.hot_mirror[ready.idx as usize].shape = shape;
-                }
-                return ready.idx;
+                // SAFETY: the matching class and key checks are above, and
+                // the caller guarantees the plan can be borrowed.
+                return unsafe { self.install_ready(ready, plan, vals, shape) };
             }
         }
         // B258: the pooled shell is popped FIRST so the slab cell it may
@@ -17454,11 +17494,17 @@ impl Heap {
         true
     }
 
+    #[cfg(not(feature = "safe-sandbox"))]
+    #[inline]
+    fn can_recycle_ready(&self) -> bool {
+        self.ready_on && !self.oracle && self.pretenure == 0 && !self.payload_accounting_enabled()
+    }
+
     /// Before a minor's sweep: whether it may make ready objects, the
     /// classes' buffers emptied for it if so.
     #[cfg(not(feature = "safe-sandbox"))]
     fn ready_recycle_begin(&mut self) -> bool {
-        if !self.ready_on || self.oracle || self.pretenure != 0 || self.payload_accounting_enabled() {
+        if !self.can_recycle_ready() {
             return false;
         }
         // A window longer than the young budget would put the next collection
@@ -17471,6 +17517,8 @@ impl Heap {
         self.ready_closures.prepare(budget);
         self.ready_funcs.prepare(budget);
         self.ready_arrays.prepare(budget);
+        #[cfg(feature = "python")]
+        self.ready_py_attrs.prepare(budget);
         true
     }
 
@@ -17484,6 +17532,8 @@ impl Heap {
         self.ready_closures.recycled();
         self.ready_funcs.recycled();
         self.ready_arrays.recycled();
+        #[cfg(feature = "python")]
+        self.ready_py_attrs.recycled();
     }
 
     /// Forget the ready objects not taken: a collection is about to run, and
@@ -17496,6 +17546,10 @@ impl Heap {
             + self.ready_closures.abandon()
             + self.ready_funcs.abandon()
             + self.ready_arrays.abandon();
+        #[cfg(feature = "python")]
+        {
+            self.ready_untaken += self.ready_py_attrs.abandon();
+        }
     }
 
     /// No more ready objects: a second realm exists, whose objects need more
@@ -18436,7 +18490,75 @@ impl Heap {
     /// the slot just written; a recycled slot is written as B257's thin
     /// paths write one (no drop glue on the tombstone).
     #[cfg(feature = "python")]
-    pub(crate) fn alloc_py_attrs(&mut self, layout: u32, vals: Vec<Value>) -> u32 {
+    #[inline(always)]
+    pub(crate) fn alloc_py_attrs(&mut self, layout: u32, cap: usize, init: impl FnOnce(&mut Vec<Value>)) -> u32 {
+        #[cfg(not(feature = "safe-sandbox"))]
+        if cap <= ARR_POOL_CAPS[0] {
+            let r = &mut self.ready_py_attrs;
+            if r.next != r.end {
+                let cursor = (r.next - r.start) / size_of::<u32>();
+                let idx = r.buf[cursor];
+                if let Some(&upcoming) = r.buf.get(cursor + 8) {
+                    prefetch_line(self.objs.as_ptr().wrapping_add(upcoming as usize));
+                    #[cfg(feature = "jit")]
+                    prefetch_line(self.hot_mirror.as_ptr().wrapping_add(upcoming as usize));
+                }
+                r.next += size_of::<u32>();
+                // Like the object window, count these already-young slots
+                // together when the window runs out. Never prefetch the free
+                // list here, as the whole slot is already installed.
+                if r.next == r.end {
+                    self.live += r.buf.len();
+                    r.uncounted = false;
+                    if self.live >= self.gc_threshold {
+                        self.set_gc_requested(true);
+                    }
+                }
+                if footprint_bytes() >= self.footprint_gc_at {
+                    self.note_footprint_growth();
+                }
+                let HeapObj::PyAttrs { layout: old, vals } = &mut self.objs[idx as usize] else {
+                    unreachable!("ready attribute slot changed kind");
+                };
+                debug_assert!(vals.is_empty() && vals.capacity() >= cap);
+                *old = layout;
+                init(vals);
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[idx as usize] = HotMirror {
+                        shape: crate::vm::py_table::layout::LAYOUT_BASE | layout,
+                        fid: FID_MIRROR_NONE,
+                        vals: vals.as_ptr() as u64,
+                    };
+                }
+                return idx;
+            }
+            // No bulk refill. Count ordinary allocations as demand too.
+            r.taken += 1;
+            // Seed a small window, then let it double when the previous
+            // batch was mostly garbage. Only fresh allocations count here:
+            // a full pass over the recycled slots precedes each refill.
+            // Demand includes 25% headroom, so 3/5 means 75% reclaimed.
+            if r.taken == r.batch.max(r.buf.len())
+                && self.minors_since_major < 3
+                && self.majors_done == 0
+                && (self.minors_since_major == 0
+                    || (!r.buf.is_empty() && r.buf.len() * 5 >= r.demand * 3))
+                && self.nursery
+                && !self.budget_pinned
+                && self.minor_due(false)
+                && self.can_recycle_ready()
+            {
+                self.set_gc_requested(true);
+            }
+        }
+        let mut vals = self.take_arr_buf(cap);
+        init(&mut vals);
+        self.alloc_py_attrs_fresh(layout, vals)
+    }
+
+    #[cfg(feature = "python")]
+    fn alloc_py_attrs_fresh(&mut self, layout: u32, vals: Vec<Value>) -> u32 {
         #[cfg(feature = "jit")]
         let hot = Some(HotMirror {
             shape: crate::vm::py_table::layout::LAYOUT_BASE | layout,
@@ -18459,6 +18581,22 @@ impl Heap {
             }
         }
         self.alloc_settled(HeapObj::PyAttrs { layout, vals }, hot)
+    }
+
+    /// A short allocation run cannot reuse a whole window. Let it finish
+    /// before collecting just to seed the pool. The estimate can be wrong
+    /// (early exit, branch, nested loop), so only defer this optional request
+    /// by at most one batch. Normal slot, byte and footprint limits still win.
+    #[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn hint_py_attr_run(&mut self, remaining: usize) {
+        if self.minors_since_major != 0 || self.majors_done != 0 || self.budget_pinned {
+            return;
+        }
+        let r = &mut self.ready_py_attrs;
+        let expected = r.taken.saturating_add(remaining);
+        if expected < self.young_budget / 8 {
+            r.batch = r.batch.max(expected + 1);
+        }
     }
 
     pub fn alloc_object_settled(&mut self, boxed: Box<ObjMap>, shape: u32) -> u32 {
@@ -19673,9 +19811,6 @@ impl Heap {
         self.young = young;
     }
 
-    /// Promote everything logged so far and drop the log (called from
-    /// `set_gc_floor`: the boot allocations are pinned forever, so they are
-    /// OLD from the floor on and the first minor never walks them).
     /// Whether `idx` may have been inserted as a key in any `WeakMap` or
     /// `WeakSet`. Conservatively returns `true` when the nursery `gen` table
     /// is disabled.
@@ -19693,6 +19828,28 @@ impl Heap {
         }
     }
 
+    /// The Python runtime has just published its persistent classes, functions
+    /// and module registry. Promote this bounded bootstrap epoch together so
+    /// the first small batch of instances need not trace the entire runtime.
+    /// This does not pin anything: the next major still reclaims dead objects.
+    #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+    pub(crate) fn promote_py_bootstrap(&mut self) {
+        if !self.nursery || !self.pretenure_on || self.budget_pinned
+            || !self.can_recycle_ready() || self.gc_requested()
+            || self.majors_done != 0 || self.minors_since_major != 0
+            || self.young.len() > self.young_budget || !self.scan_roots.is_empty()
+        {
+            return;
+        }
+        // Every reference now points into the old generation. Abandon
+        // unused ready slots as well: their first stores omit barriers.
+        self.remset_reset();
+        self.vremset_reset();
+        self.young_reset();
+        self.ready_untaken = 0;
+    }
+
+    /// Promote everything logged so far and drop the log at a boot boundary.
     pub fn young_reset(&mut self) {
         // The ready objects not yet taken are in the log too. Promoted here,
         // and pinned under the floor, one handed out after it is an OLD
@@ -19808,6 +19965,8 @@ impl Heap {
         } else {
             0
         };
+        #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+        let mut ready_attrs_want = if recycle.is_some() { self.ready_py_attrs.demand } else { 0 };
         #[cfg(not(feature = "safe-sandbox"))]
         let ready_cap = self.young_budget;
         #[cfg(not(feature = "safe-sandbox"))]
@@ -19991,6 +20150,10 @@ impl Heap {
                         ready_clo_want = 0;
                         ready_func_want = 0;
                         ready_arr_want = 0;
+                        #[cfg(feature = "python")]
+                        {
+                            ready_attrs_want = 0;
+                        }
                     }
                     let res = self.sweep_dead_young_slot(
                         idx,
@@ -20005,6 +20168,8 @@ impl Heap {
                         &mut ready_clo_want,
                         &mut ready_func_want,
                         &mut ready_arr_want,
+                        #[cfg(feature = "python")]
+                        &mut ready_attrs_want,
                         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
                         &mut swept_any_array,
                     );
@@ -20607,6 +20772,12 @@ impl Heap {
                         + vec_capacity_bytes(&self.ready_closures.buf)
                         + vec_capacity_bytes(&self.ready_funcs.buf)
                         + vec_capacity_bytes(&self.ready_arrays.buf)
+                        + {
+                            #[cfg(feature = "python")]
+                            { vec_capacity_bytes(&self.ready_py_attrs.buf) }
+                            #[cfg(not(feature = "python"))]
+                            { 0 }
+                        }
                         + self.concat_memo.len() * std::mem::size_of::<ConcatMemoEntry>()
                         + {
                             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -20786,6 +20957,7 @@ impl Heap {
         ready_clo_want: &mut usize,
         ready_func_want: &mut usize,
         ready_arr_want: &mut usize,
+        #[cfg(feature = "python")] ready_attrs_want: &mut usize,
         #[cfg(all(feature = "jit", target_arch = "x86_64"))] swept_any_array: &mut bool,
     ) -> u8 {
         #[inline(always)]
@@ -20973,6 +21145,22 @@ impl Heap {
                 }
                 self.free_slot_tail_reserved(idx, nursery);
                 0
+            }
+            #[cfg(feature = "python")]
+            HeapObj::PyAttrs { layout, vals }
+                if *ready_attrs_want > 0 && (ARR_POOL_CAPS[0]..=ARR_POOL_CAPS[1]).contains(&vals.capacity()) =>
+            {
+                vals.clear();
+                *layout = crate::vm::py_table::layout::ROOT;
+                #[cfg(feature = "jit")]
+                {
+                    self.hot_mirror[i] = HotMirror::CLEAR;
+                }
+                self.ready_py_attrs.buf.push(idx);
+                self.version_retire(idx);
+                self.gen[i] = GEN_YOUNG;
+                *ready_attrs_want -= 1;
+                2
             }
             HeapObj::Array(items) => {
                 #[cfg(feature = "jit")]
@@ -24948,6 +25136,169 @@ mod tests {
             );
             assert_eq!(before, after, "slot {idx}");
         }
+    }
+
+    #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+    #[test]
+    fn py_bootstrap_promotion_preserves_later_write_barriers() {
+        let mut heap = Heap::new();
+        if !heap.can_recycle_ready() {
+            return;
+        }
+        heap.set_nursery(true);
+        heap.pretenure_on = true;
+        let holder = heap.alloc_py_attrs(1, 1, |v| v.push(Value::int(1)));
+        heap.budget_pinned = true;
+        heap.promote_py_bootstrap();
+        assert!(heap.young_log().contains(&holder));
+        heap.budget_pinned = false;
+        heap.promote_py_bootstrap();
+        assert_eq!(heap.young_allocated(), 0);
+        assert_eq!(heap.gen[holder as usize] & GEN_STATE, GEN_OLD);
+
+        let child = heap.alloc_py_attrs(2, 1, |v| v.push(Value::int(2)));
+        heap.write_barrier_val(holder, Value::heap(child));
+        assert!(heap.remset().contains(&holder) || heap.value_remset().contains(&child));
+        heap.register_scan_root(child);
+        heap.promote_py_bootstrap();
+        assert_eq!(heap.young_log(), &[child]);
+        assert_ne!(heap.gen[child as usize] & GEN_SCAN, 0);
+    }
+
+    #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+    #[test]
+    fn py_attrs_seed_only_the_first_three_high_churn_windows() {
+        let mut heap = Heap::new();
+        if !heap.can_recycle_ready() {
+            return;
+        }
+        heap.set_nursery(true);
+        heap.budget_pinned = false;
+        heap.nursery_max_minors = NURSERY_MAX_MINORS_DEFAULT;
+        heap.young_budget = 64;
+        heap.ready_py_attrs.batch = 4;
+        let baseline = heap.live;
+        for count in [4, 8, 16, 32] {
+            for _ in 0..count {
+                assert!(!heap.gc_requested());
+                heap.alloc_py_attrs(1, 1, |v| v.push(Value::int(1)));
+            }
+            assert_eq!(heap.live, baseline + count);
+            // After three batches the normal nursery budget takes over.
+            assert_eq!(heap.gc_requested(), count < 32);
+            heap.ready_abandon();
+            assert_eq!(heap.sweep_young(&vec![false; heap.len()]), count);
+            assert_eq!(heap.ready_py_attrs.buf.len(), count);
+            heap.note_minor_done(baseline);
+        }
+    }
+
+    #[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    #[test]
+    fn py_constructor_hint_defers_only_the_optional_seed() {
+        let mut heap = Heap::new();
+        if !heap.can_recycle_ready() {
+            return;
+        }
+        heap.set_nursery(true);
+        heap.nursery_max_minors = NURSERY_MAX_MINORS_DEFAULT;
+        heap.young_budget = 64;
+        heap.ready_py_attrs.batch = 4;
+        heap.alloc_py_attrs(1, 1, |_| {});
+        heap.budget_pinned = true;
+        heap.hint_py_attr_run(5);
+        assert_eq!(heap.ready_py_attrs.batch, 4);
+        heap.budget_pinned = false;
+        heap.hint_py_attr_run(usize::MAX);
+        assert_eq!(heap.ready_py_attrs.batch, 4);
+        heap.hint_py_attr_run(5);
+        for _ in 0..5 {
+            heap.alloc_py_attrs(1, 1, |_| {});
+        }
+        assert!(!heap.gc_requested());
+        heap.alloc_py_attrs(1, 1, |_| {});
+        assert!(heap.gc_requested());
+
+        // Even a correctly predicted short run must honour the slot limit.
+        let mut limited = Heap::new();
+        limited.set_nursery(true);
+        limited.budget_pinned = false;
+        limited.gc_threshold = limited.live + 2;
+        limited.hint_py_attr_run(limited.young_budget / 16);
+        limited.alloc_py_attrs(1, 1, |_| {});
+        limited.alloc_py_attrs(1, 1, |_| {});
+        assert!(limited.gc_requested());
+    }
+
+    #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+    #[test]
+    fn py_attrs_respect_pinned_budgets_and_stop_seeding_on_high_survival() {
+        let mut heap = Heap::new();
+        if !heap.can_recycle_ready() {
+            return;
+        }
+        heap.set_nursery(true);
+        heap.young_budget = 64;
+        heap.ready_py_attrs.batch = 4;
+        heap.budget_pinned = true;
+        for _ in 0..4 {
+            heap.alloc_py_attrs(1, 1, |v| v.push(Value::int(1)));
+        }
+        assert!(!heap.gc_requested());
+        heap.ready_abandon();
+        heap.budget_pinned = false;
+        for _ in 0..3 {
+            heap.alloc_py_attrs(1, 1, |v| v.push(Value::int(2)));
+        }
+        assert!(!heap.gc_requested());
+        heap.alloc_py_attrs(1, 1, |v| v.push(Value::int(2)));
+        assert!(heap.gc_requested() && heap.minor_due(false));
+
+        // Promote all survivors so later allocations are fresh again.
+        heap.ready_abandon();
+        assert_eq!(heap.sweep_young(&vec![true; heap.len()]), 0);
+        heap.note_minor_done(heap.live);
+        for _ in 0..4 {
+            heap.alloc_py_attrs(1, 1, |v| v.push(Value::int(3)));
+        }
+        assert!(!heap.gc_requested());
+    }
+
+    #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+    #[test]
+    fn recycled_py_attrs_retire_the_layout_and_retain_only_live_values() {
+        let mut heap = Heap::new();
+        if !heap.ready_on || heap.oracle || heap.payload_accounting_enabled() {
+            return;
+        }
+        heap.set_nursery(true);
+        let kept = heap.alloc_py_attrs(3, 1, |v| v.push(Value::int(20)));
+        let dead = heap.alloc_py_attrs(4, 2, |v| v.extend([Value::int(1), Value::int(2)]));
+        let version = heap.version_of(dead);
+        let mut marks = vec![false; heap.len()];
+        marks[kept as usize] = true;
+        heap.ready_abandon();
+        assert_eq!(heap.sweep_young(&marks), 1);
+        heap.note_minor_done(1);
+        assert_ne!(heap.version_of(dead), version);
+        assert_eq!(heap.ready_py_attrs.buf, [dead]);
+        let fresh = heap.alloc_py_attrs(5, 1, |v| v.push(Value::heap(kept)));
+        assert_eq!(fresh, dead);
+        assert_eq!(heap.live, 2);
+        assert!(matches!(heap.get(fresh), HeapObj::PyAttrs { layout: 5, vals } if vals == &[Value::heap(kept)]));
+        assert!(matches!(heap.get(kept), HeapObj::PyAttrs { layout: 3, vals } if vals == &[Value::int(20)]));
+        #[cfg(feature = "jit")]
+        {
+            let mirror = heap.hot_mirror[fresh as usize];
+            heap.refresh_mirror(fresh);
+            assert_eq!(heap.hot_mirror[fresh as usize], mirror);
+        }
+        heap.ready_abandon();
+        assert_eq!(heap.sweep_young(&marks), 1);
+        heap.ready_abandon();
+        assert_eq!(heap.ready_untaken, 1);
+        assert_eq!(heap.sweep_young(&marks), 1);
+        assert!(heap.ready_py_attrs.buf.is_empty());
     }
 
     #[cfg(not(feature = "safe-sandbox"))]

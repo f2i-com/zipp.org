@@ -7,7 +7,7 @@
     "image": "/zipp-og-card.png",
     "imageAlt": "A luminous purple-to-cyan lightning mark moving across a dark field",
     "repo": "https://github.com/f2i-com/zipp.org",
-    "homeDateModified": "2026-12-14",
+    "homeDateModified": "2026-12-15",
     "organization": {
       "name": "f2i",
       "url": "https://f2i.com"
@@ -45,24 +45,43 @@
         "href": "/test262/"
       },
       {
-        "label": "Benchmarks",
-        "href": "/benchmarks/"
-      },
-      {
         "label": "Architecture",
         "href": "/architecture/"
       },
       {
+        "label": "Embedding",
+        "href": "/embedding/"
+      },
+      {
+        "label": "Sandbox",
+        "href": "/sandbox/"
+      },
+      {
+        "label": "Comparisons",
+        "href": "/comparisons/"
+      },
+      {
+        "label": "Articles",
+        "href": "/articles/"
+      },
+      {
+        "label": "Benchmarks",
+        "href": "/benchmarks/",
+        "shortcut": true
+      },
+      {
         "label": "Releases",
-        "href": "/releases/"
+        "href": "/releases/",
+        "shortcut": true
       },
       {
         "label": "Journal",
-        "href": "/journal/"
+        "href": "/journal/",
+        "shortcut": true
       }
     ],
     "footer": {
-      "text": "ZIPP, the Zippy Interpreter for Polyglot Programming, is a modular polyglot runtime written in Rust: one VM for JavaScript, TypeScript, Python 3.13, PHP 8.x, Rust and Lua 5.4, released under Apache-2.0 and built in the open by [f2i](https://f2i.com). Documentation last updated 30 November 2026.",
+      "text": "ZIPP runs JavaScript, TypeScript, Python, PHP, Rust and Lua on one virtual machine. Built by [f2i](https://f2i.com) and released under Apache-2.0.",
       "links": [
         {
           "label": "Home",
@@ -711,7 +730,7 @@
         "Rust Python runtime"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "How Python reaches the VM",
@@ -764,19 +783,19 @@
           ]
         },
         {
-          "heading": "Performance, honestly",
+          "heading": "Python performance on Windows",
           "blocks": [
             {
               "type": "p",
-              "text": "On the command line Zipp compiles hot Python loops and functions to x86-64 code. Over the 36 comparable programs of `tools/python_bench.py` (15-rep published v0.0.40 capture against CPython 3.13.14, byte-identical output), Zipp dropped from ~22× when the September speed work began, to `1.004×` in v0.0.31, and **`0.626×` CPython in v0.0.40** (`micro 0.601×`, `macro 0.767×`, winning **26 of 36** programs; whole-process wall time `0.456×`). Real-world pure-Python HTML/DOM apps also sped up by **1.71×–2.88×** in v0.0.40 (`html2text` `2.67×–2.88×`, `bs4_css` `1.71×–1.82×`, `markdownify` `1.85×–1.94×`), though steady-state warm loops on heavy pure-Python packages still trail CPython's C-backed modules — see the honest app comparison on the [benchmarks page](/benchmarks/#v0-0-40-highlights)."
+              "text": "The [development preview](/?bench=python&build=preview#benchmarks) ran at 2.28× the speed of CPython 3.13.14 for the timed work and 1.62× [including startup](/?bench=python&build=preview&measure=wall#benchmarks). It had a lower median on all 36 scripts in both measures. These Windows results cover 30 microbenchmarks and six larger programs, with 12 runs per engine and script. Torch workloads are excluded."
             },
             {
               "type": "p",
-              "text": "What moved it: direct calls with fixed-arity entries and per-class inline caches; fused Python-only VM instructions for globals, attributes, subscripts, exceptions, truthiness (`PyTruth`) and generators; native `json`, `re`, string and sort helpers; integers within ±2^46 stored unboxed in the value word; compact native hash tables (`PyTable`) modelled on CPython 3.13; hidden-class `PyAttrs` layouts widened to depth 128 in v0.0.40 (keeping stateful classes like `html2text.HTML2Text` out of dictionary spill); `OnceLock<StaticKeyPlan>` ready-object pools; O(1) `STR_HAS_SURROGATE` memoization; native `str`/`tuple` subclass hooks (`NavigableString`, `NamedTuple`); frame-less acyclic leaf calls (`py_leaf`); and a self-recursive x86-64 micro-JIT (`py_rec`). Every fused instruction and compiled loop falls back to the interpreter's own step whenever a type changes."
+              "text": "The [v0.0.49 download](/?bench=python&build=release#benchmarks) uses an earlier plugin. CPython led on all 36 scripts in that six-run comparison. The [published plugin](https://github.com/f2i-com/zipp.org/blob/v0.0.49/plugins/zipp-lang-python/src/lib.rs) disables several Python-specific optimisations while keeping the core JIT enabled. The preview results apply only to the unreleased native build."
             },
             {
               "type": "p",
-              "text": "The v0.0.49 plugin optimises integer range loops inside generators. Try a loop that suspends on every iteration. Each call to the generator resumes where the previous one yielded."
+              "text": "This example tests a loop that suspends on every iteration. Each call to the generator resumes where the previous one yielded."
             },
             {
               "type": "code",
@@ -801,7 +820,7 @@
             },
             {
               "type": "p",
-              "text": "The [playground](/playground/) runs exactly this: load a folder of `.py` files from disk into the browser's virtual filesystem, pick an entry, run, and watch a canvas. Files never leave the browser."
+              "text": "In the [playground](/playground/), open a project folder, choose the entry file and press **Run**. Your files stay in the browser’s virtual filesystem. The playground saves the current project in this browser, so keep a separate copy of your edits before switching samples."
             },
             {
               "type": "figure",
@@ -811,7 +830,7 @@
             },
             {
               "type": "p",
-              "text": "The interactive [browser playground](/playground/) runs ten Python 3.13 samples directly on `javascript-python` WASM, including Conway's Game of Life, a Mandelbrot Canvas fractal, `html.parser` HTML-to-Markdown conversion, `asyncio.gather` concurrency, CSV-to-JSON VFS analytics, and GPU-accelerated Torch neural network training."
+              "text": "Open **Samples** and search for **Maze solver**. Change a wall in `maze.txt`, then run the program again to see the shortest path redraw. For a file output example, try **Rolling average** and open `averages.json` in the file list. Other Python samples cover `html.parser`, `asyncio`, Mandelbrot fractals and Torch training."
             }
           ]
         },
@@ -897,11 +916,11 @@
         "PHP in WebAssembly",
         "PHP runtime in Rust",
         "Laravel Slim CakePHP Rust VM",
-        "PHP Worker Mode HTTP server",
+        "PhpApp request handling",
         "Zipp PHP frontend"
       ],
       "datePublished": "2026-11-21",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "priority": "0.8",
       "sections": [
         {
@@ -943,6 +962,19 @@
                 "Modern PHP 8.1–8.4 features: namespaces and group `use`, closures (`use ($a, &$b)`, `Closure::bind`), arrow functions, named and variadic arguments, first-class callables, `match`, destructuring, `goto` with `try`/`finally` unwind, generators (`yield`, `yield from`), classes/interfaces/traits, constructor property promotion, `readonly` and anonymous classes, typed class constants, PHP 8.4 parenthesis-less `new Foo()->bar()`, asymmetric visibility, property hooks, Unit and Backed `enum`s, late static binding, magic methods, attributes (`#[...]`) and full Reflection.",
                 "Backend standard library: `$_SERVER`, `$_GET`, `$_POST`, `$_COOKIE`, `$_FILES`, `$_REQUEST`, `$_ENV`, `$_SESSION`, `php://input`, `php://temp`, `header()`, `http_response_code()`, `setcookie()`, `session_*()`, JSON, PCRE (possessive quantifiers, recursion, `(*SKIP)(*F)`, branch reset groups and Unicode classes), `mb_*`, `ctype_*`, SPL iterators and containers, lightweight `intl`, crypto (`hash`, `hash_hmac`, OS-seeded `random_bytes`/`random_int`, `password_hash`/`password_verify`), `DateTime`/`DateTimeImmutable`, `PDO`/`mysqli` SQL bridges, streams and `spl_autoload_register`."
               ]
+            }
+          ]
+        },
+        {
+          "heading": "PHP performance on Windows",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "The [development preview](/?bench=php&build=preview#benchmarks) ran at 5.26× the speed of PHP 8.4.15 for the timed work and 2.95× [including startup](/?bench=php&build=preview&measure=wall#benchmarks). It had a lower median across 12 runs on each of the four scripts. The integer sum had the largest effect on the average. For [text scanning](/?bench=php&build=preview&workload=words#benchmarks), the preview took 9.59 ms and PHP took 19.12 ms."
+            },
+            {
+              "type": "p",
+              "text": "The [v0.0.49 download](/?bench=php&build=release#benchmarks) led only on the integer sum in the six-run release test. PHP finished recursive Fibonacci, order aggregation and text scanning sooner. Both comparisons ran PHP CLI with `php -n` to exclude Xdebug. OPcache and the PHP JIT were off."
             }
           ]
         },
@@ -1033,7 +1065,7 @@
             },
             {
               "type": "p",
-              "text": "Try live PHP 8.x samples (backed enums, `match`, `readonly class`, HTML templates, and PCRE regex) in the [playground](/playground/), or launch real full-stack **FormLogic** PHP 8 + SQLite 3 apps running inside isolated **SoftN** browser containers in the [container demo](/container-demo/)."
+              "text": "Open **Samples** in the [playground](/playground/) and search for **Restock planner**. Change a stock target and press **Run** to see the revised order. Other PHP samples cover enums, `match`, HTML templates and regular expressions. The [container demo](/container-demo/) runs two FormLogic apps with PHP and SQLite in the browser."
             }
           ]
         }
@@ -1072,7 +1104,7 @@
         "polyglot Rust VM"
       ],
       "datePublished": "2026-11-21",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "priority": "0.8",
       "sections": [
         {
@@ -1091,6 +1123,20 @@
             {
               "type": "p",
               "text": "The [v0.0.49 plugin](https://github.com/f2i-com/zipp.org/blob/v0.0.49/plugins/zipp-lang-rust/src/lib.rs) takes `--test` or `--bc` before the entry path. Application arguments go after it. In the [backend example](https://github.com/f2i-com/zipp.org/blob/v0.0.49/examples/rust/backend_api/server.rs), the application reads the network address from its arguments."
+            }
+          ]
+        },
+        {
+          "id": "rust-native",
+          "heading": "Compare with native Rust",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Explore [eight Rust programs](/benchmarks/#rust-native) running on ZIPP and as optimized native executables. Switch between [work time](/?bench=rust&build=preview&measure=work#benchmarks) and [whole-process time](/?bench=rust&build=preview&measure=wall#benchmarks) to see how much startup costs for short scripts."
+            },
+            {
+              "type": "p",
+              "text": "The unreleased native plugin precompiles the bundled runtime when you build ZIPP. Your script still compiles to bytecode at launch. To build the smaller plugin with runtime compilation at first use, run `cargo build --locked --release -p zipp-lang-rust --no-default-features`."
             }
           ]
         },
@@ -1985,11 +2031,11 @@
     },
     {
       "slug": "benchmarks",
-      "title": "ZIPP v0.0.49 benchmarks · Node.js, Bun, Deno, QuickJS and CPython",
-      "description": "Compare ZIPP v0.0.49, v0.0.48 and Node.js on three real applications. Explore first calls, warm performance, process time and WebAssembly download sizes.",
+      "title": "ZIPP benchmarks · Node.js, Bun, Deno, QuickJS, PHP and CPython",
+      "description": "Compare ZIPP with Node.js, Bun, Deno, QuickJS, PHP, CPython and optimized native Rust on Windows. Explore the preview and v0.0.49 release.",
       "h1": "ZIPP benchmarks",
       "breadcrumb": "Benchmarks",
-      "lede": "The latest comparison uses the published Windows binaries. Older captures below cover other runtimes, the interpreter and Python. Each series names its own versions and workload. Lower times and smaller size ratios are better.",
+      "lede": "Compare the native Windows development build with other runtimes, then check the published v0.0.49 results. Downloads and the browser playground still use v0.0.49. All timings below are specific to their workloads and machines.",
       "keywords": [
         "JavaScript engine benchmarks",
         "Rust JavaScript engine performance",
@@ -2002,7 +2048,7 @@
         "Python vs CPython benchmark"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "priority": "0.9",
       "extraStructuredData": [
         {
@@ -2064,36 +2110,373 @@
       ],
       "sections": [
         {
-          "heading": "Applications · 14 December 2026",
-          "id": "v0-0-49",
+          "id": "preview",
+          "heading": "Development preview · 15 December 2026",
           "blocks": [
             {
-              "type": "stats",
-              "items": [
-                {
-                  "value": "9.41%",
-                  "label": "LinkeDOM",
-                  "note": "less warm time than v0.0.48"
-                },
-                {
-                  "value": "14.77%",
-                  "label": "Defuddle",
-                  "note": "less warm time than v0.0.48"
-                },
-                {
-                  "value": "8.80%",
-                  "label": "WebforAI",
-                  "note": "less warm time than v0.0.48"
-                }
+              "type": "p",
+              "text": "This unreleased Windows CLI has different executable and plugin hashes from the [v0.0.49 download](#runtimes). Choose a measurement to see the individual scripts, switch builds or download the raw timings."
+            },
+            {
+              "type": "p",
+              "text": "**Higher is faster.** A speed of 2× means ZIPP took half the time. Each score is the geometric mean of the per-script median speed ratios, with equal weight for each script. A win means ZIPP had the lower median. Individual runs can vary."
+            },
+            {
+              "type": "table",
+              "caption": "Windows 11 x86-64 · Ryzen 9 9950X3D · 15 December 2026",
+              "head": [
+                "Language",
+                "Reference",
+                "Measure",
+                "ZIPP speed",
+                "ZIPP wins"
+              ],
+              "rows": [
+                [
+                  "JavaScript",
+                  "Node.js 24.19.0",
+                  "[Whole process](/?bench=javascript&build=preview&vs=node#benchmarks)",
+                  "1.82×",
+                  "13 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Bun 1.3.14",
+                  "[Whole process](/?bench=javascript&build=preview&vs=bun#benchmarks)",
+                  "2.02×",
+                  "11 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Deno 2.6.10",
+                  "[Whole process](/?bench=javascript&build=preview&vs=deno#benchmarks)",
+                  "1.81×",
+                  "12 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Bellard’s QuickJS 2026-06-04",
+                  "[Whole process](/?bench=javascript&build=preview&vs=quickjs#benchmarks)",
+                  "12.66×",
+                  "13 of 13"
+                ],
+                [
+                  "PHP",
+                  "PHP 8.4.15",
+                  "[Work time](/?bench=php&build=preview&measure=work#benchmarks)",
+                  "5.26×",
+                  "4 of 4"
+                ],
+                [
+                  "PHP",
+                  "PHP 8.4.15",
+                  "[Whole process](/?bench=php&build=preview&measure=wall#benchmarks)",
+                  "2.95×",
+                  "4 of 4"
+                ],
+                [
+                  "Python",
+                  "CPython 3.13.14",
+                  "[Work time](/?bench=python&build=preview&measure=work#benchmarks)",
+                  "2.28×",
+                  "36 of 36"
+                ],
+                [
+                  "Python",
+                  "CPython 3.13.14",
+                  "[Whole process](/?bench=python&build=preview&measure=wall#benchmarks)",
+                  "1.62×",
+                  "36 of 36"
+                ]
               ]
             },
+            {
+              "type": "p",
+              "text": "Across [ten main JavaScript workloads](/?bench=javascript&build=preview&workload=main#benchmarks), ZIPP ran at 1.33× Node’s speed. The 13-script suite also includes three diagnostics. The [property access test](/?bench=javascript&build=preview&workload=property-ic-shapes#benchmarks) has a large effect on the average. Each engine ran each script in five fresh processes. QuickJS used its interpreter."
+            },
+            {
+              "type": "p",
+              "text": "For PHP and Python, each script ran 12 times per engine. Work time includes any JIT compilation inside the timed function. Whole process also covers startup, imports, output and exit. PHP ran with `php -n`, with Xdebug, OPcache and JIT off. Python includes 30 microbenchmarks and six larger programs. The eight Torch-specific scripts are excluded."
+            },
+            {
+              "type": "p",
+              "text": "A separate check timed a script that prints `ok` and exits. Across 36 launches, the median was 18.87 ms for ZIPP PHP and 22.46 ms for PHP CLI. ZIPP Python took 29.89 ms and CPython took 45.36 ms. These launch checks are excluded from the scores."
+            },
+            {
+              "type": "p",
+              "text": "Both the preview and release script comparisons used the same eight logical processors and rotated engine order with ZIPP’s disk cache disabled. Script outputs matched after normalising line endings. The two builds were measured in separate sessions, so small differences between them may reflect background activity."
+            }
+          ]
+        },
+        {
+          "id": "preview-apps",
+          "heading": "Web applications · development preview",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Each process imports all three packages before the first call, then runs the same app 100 more times. We took the median of each process’s warm calls, then the median across six processes. Whole process includes startup, imports and all 101 calls. Full output matched Node.js for each application."
+            },
+            {
+              "type": "table",
+              "caption": "Median milliseconds · Windows 11 x86-64 · 15 December 2026 · lower is faster",
+              "head": [
+                "Application",
+                "Measure",
+                "ZIPP preview",
+                "Node.js 24.19.0"
+              ],
+              "rows": [
+                [
+                  "LinkeDOM",
+                  "[First call](/?bench=apps&build=preview&measure=first#benchmarks)",
+                  "9.637",
+                  "5.783"
+                ],
+                [
+                  "LinkeDOM",
+                  "[Warm call](/?bench=apps&build=preview&measure=warm#benchmarks)",
+                  "0.935",
+                  "0.795"
+                ],
+                [
+                  "LinkeDOM",
+                  "[Whole process](/?bench=apps&build=preview&measure=wall#benchmarks)",
+                  "379.922",
+                  "406.795"
+                ],
+                [
+                  "Defuddle",
+                  "[First call](/?bench=apps&build=preview&measure=first#benchmarks)",
+                  "95.066",
+                  "67.589"
+                ],
+                [
+                  "Defuddle",
+                  "[Warm call](/?bench=apps&build=preview&measure=warm#benchmarks)",
+                  "24.447",
+                  "19.416"
+                ],
+                [
+                  "Defuddle",
+                  "[Whole process](/?bench=apps&build=preview&measure=wall#benchmarks)",
+                  "2,908.729",
+                  "2,373.571"
+                ],
+                [
+                  "WebforAI",
+                  "[First call](/?bench=apps&build=preview&measure=first#benchmarks)",
+                  "92.767",
+                  "56.871"
+                ],
+                [
+                  "WebforAI",
+                  "[Warm call](/?bench=apps&build=preview&measure=warm#benchmarks)",
+                  "18.040",
+                  "13.857"
+                ],
+                [
+                  "WebforAI",
+                  "[Whole process](/?bench=apps&build=preview&measure=wall#benchmarks)",
+                  "2,267.897",
+                  "1,765.299"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "Node.js led on first and warm calls for all three applications. The preview finished the entire LinkeDOM process in 6.61% less time than Node. Node finished Defuddle and WebforAI sooner. The preview run used an updated npm dependency lockfile, so compare each build with Node in its own session."
+            }
+          ]
+        },
+        {
+          "id": "rust-native",
+          "heading": "Rust scripts and native Rust",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "Across eight Rust programs, the development plugin ran the timed work 4.71× as fast as the earlier plugin on the same CLI. Optimized native Rust ran the work 13.54× as fast as the preview. These are geometric means of per-program median speed ratios."
+            },
+            {
+              "type": "table",
+              "caption": "Work time in milliseconds · Windows 11 x64 · Ryzen 9 9950X3D · 15 December 2026",
+              "head": [
+                "Program",
+                "v0.0.49",
+                "Earlier plugin",
+                "Preview",
+                "Native Rust"
+              ],
+              "rows": [
+                [
+                  "Integer recurrence",
+                  "29.584",
+                  "29.397",
+                  "5.595",
+                  "2.422"
+                ],
+                [
+                  "Fibonacci (30)",
+                  "9.421",
+                  "9.833",
+                  "5.843",
+                  "1.509"
+                ],
+                [
+                  "Mandelbrot",
+                  "8.406",
+                  "8.666",
+                  "4.473",
+                  "0.402"
+                ],
+                [
+                  "Vector indexing",
+                  "35.772",
+                  "34.685",
+                  "4.917",
+                  "0.508"
+                ],
+                [
+                  "Prime sieve",
+                  "11.170",
+                  "11.401",
+                  "3.164",
+                  "0.107"
+                ],
+                [
+                  "Histogram",
+                  "47.253",
+                  "51.071",
+                  "6.409",
+                  "0.216"
+                ],
+                [
+                  "Word count",
+                  "35.508",
+                  "38.114",
+                  "5.529",
+                  "0.283"
+                ],
+                [
+                  "Rolling sum",
+                  "29.064",
+                  "29.046",
+                  "2.864",
+                  "0.042"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "All five configurations ran the same source with identical arguments and matching output. The table shows medians of 20 fresh processes per program after one untimed check with a smaller input. Launch order rotated each round. ZIPP’s disk cache was disabled. All five configurations used the same eight logical processors and Windows Above Normal priority to reduce interference from other work. Background load varied during this run, so small differences may be noise."
+            },
+            {
+              "type": "p",
+              "text": "[Work time](/?bench=rust&build=preview&measure=work#benchmarks) starts after argument parsing and includes any JIT compilation inside the function. [Whole process](/?bench=rust&build=preview&measure=wall#benchmarks) includes startup, output and exit. ZIPP reads source on each launch. Native Rust runs an executable built once with `rustc 1.92.0 --edition=2021 -C opt-level=3`. The chart lists that separate build time alongside each program."
+            },
+            {
+              "type": "p",
+              "text": "A separate program that prints `ok` and exits took 58.49 ms with the earlier plugin, 29.96 ms in the preview and 11.81 ms as a native executable. This check is excluded from the averages."
+            },
+            {
+              "type": "p",
+              "text": "The raw data also includes an intermediate plugin build labelled `prior`. Use the [v0.0.49 view](/?bench=rust&build=release#benchmarks) to compare the published CLI and plugin with native Rust. The preview precompiles the bundled runtime, which increases the native plugin size. The browser playground still runs v0.0.49."
+            }
+          ]
+        },
+        {
+          "id": "runtimes",
+          "heading": "ZIPP v0.0.49 against other runtimes",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "These results use the [published Windows CLI and plugins](/releases/). Each JavaScript engine ran each script in five fresh processes. PHP and Python used six. The table uses the same speed scale as the [development preview](#preview)."
+            },
+            {
+              "type": "table",
+              "caption": "Windows 11 x86-64 · Ryzen 9 9950X3D · 14 December 2026",
+              "head": [
+                "Language",
+                "Reference",
+                "Measure",
+                "ZIPP speed",
+                "ZIPP wins"
+              ],
+              "rows": [
+                [
+                  "JavaScript",
+                  "Node.js 24.19.0",
+                  "[Whole process](/?bench=javascript&build=release&vs=node#benchmarks)",
+                  "1.96×",
+                  "13 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Bun 1.3.14",
+                  "[Whole process](/?bench=javascript&build=release&vs=bun#benchmarks)",
+                  "2.17×",
+                  "11 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Deno 2.6.10",
+                  "[Whole process](/?bench=javascript&build=release&vs=deno#benchmarks)",
+                  "1.98×",
+                  "12 of 13"
+                ],
+                [
+                  "JavaScript",
+                  "Bellard’s QuickJS 2026-06-04",
+                  "[Whole process](/?bench=javascript&build=release&vs=quickjs#benchmarks)",
+                  "13.44×",
+                  "13 of 13"
+                ],
+                [
+                  "PHP",
+                  "PHP 8.4.15",
+                  "[Work time](/?bench=php&build=release&measure=work#benchmarks)",
+                  "0.45×",
+                  "1 of 4"
+                ],
+                [
+                  "PHP",
+                  "PHP 8.4.15",
+                  "[Whole process](/?bench=php&build=release&measure=wall#benchmarks)",
+                  "0.50×",
+                  "1 of 4"
+                ],
+                [
+                  "Python",
+                  "CPython 3.13.14",
+                  "[Work time](/?bench=python&build=release&measure=work#benchmarks)",
+                  "0.13×",
+                  "0 of 36"
+                ],
+                [
+                  "Python",
+                  "CPython 3.13.14",
+                  "[Whole process](/?bench=python&build=release&measure=wall#benchmarks)",
+                  "0.22×",
+                  "0 of 36"
+                ]
+              ]
+            },
+            {
+              "type": "p",
+              "text": "In the [release JavaScript chart](/?bench=javascript&build=release#benchmarks), the three diagnostics bring the speed relative to Node.js up to 1.96× from 1.39× on the [ten main workloads](/?bench=javascript&build=release&workload=main#benchmarks). The [PHP](/?bench=php&build=release#benchmarks) and [Python](/?bench=python&build=release#benchmarks) results reflect the plugins shipped in v0.0.49."
+            }
+          ]
+        },
+        {
+          "heading": "Applications · v0.0.49 release",
+          "id": "v0-0-49",
+          "blocks": [
             {
               "type": "p",
               "text": "The [application suite](https://github.com/f2i-com/zipp.org/tree/v0.0.49/bench/apps) parses the same article with LinkeDOM, extracts it with Defuddle and converts it with WebforAI. All three apps produced matching output."
             },
             {
               "type": "table",
-              "caption": "Windows x86-64 · median elapsed time in milliseconds",
+              "caption": "Windows x86-64 · median elapsed time in milliseconds · 14 December 2026",
               "head": [
                 "Application",
                 "Measurement",
@@ -2183,7 +2566,7 @@
             },
             {
               "type": "p",
-              "text": "Node.js led on first and warm calls. ZIPP finished the LinkeDOM process in 17.12% less time than Node. Node finished Defuddle and WebforAI sooner. [Switch between measurements](/#benchmarks) or [inspect the raw timings](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49-apps.json)."
+              "text": "Node.js led on first and warm calls. ZIPP finished the LinkeDOM process in 17.12% less time than Node. Node finished Defuddle and WebforAI sooner. [Switch between measurements](/?bench=apps&build=release#benchmarks) or [inspect the raw timings](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49-apps.json)."
             }
           ]
         },
@@ -4216,7 +4599,7 @@
       "description": "A fair comparison of Zipp with QuickJS, Boa, Hermes, V8 and JavaScriptCore: architecture, size, JIT, Test262, WebAssembly, Python, and where each is the better choice.",
       "h1": "Zipp compared with other JavaScript engines",
       "breadcrumb": "Comparisons",
-      "lede": "Compare the v0.0.49 download sizes and application timings with earlier measurements. Consider the workload, host environment and interfaces each application needs.",
+      "lede": "Compare native script timings, repeated web application calls and the size of the v0.0.49 WebAssembly downloads. The native development preview is measured separately from the released CLI.",
       "keywords": [
         "Rust JavaScript engines",
         "Zipp vs QuickJS",
@@ -4226,7 +4609,7 @@
         "JavaScript engine written in Rust"
       ],
       "datePublished": "2026-09-14",
-      "dateModified": "2026-12-14",
+      "dateModified": "2026-12-15",
       "sections": [
         {
           "heading": "At a glance",
@@ -4355,15 +4738,15 @@
           "blocks": [
             {
               "type": "p",
-              "text": "On the [v0.0.49 Windows application tests](https://github.com/f2i-com/zipp.org/blob/main/bench/comparison/0.0.49.md), Node.js v24.19.0 recorded lower warm medians for LinkeDOM, Defuddle and WebforAI. ZIPP took 17.12% less wall time for the full LinkeDOM process. The [benchmark results](/benchmarks/) distinguish first calls, warm calls and whole-process timing."
+              "text": "In the [15 December Windows preview](/benchmarks/#preview), the native ZIPP CLI finished all 13 JavaScript scripts sooner than Node.js and 11 sooner than Bun. These tests include startup. Across the [ten main workloads](/?bench=javascript&build=preview&workload=main#benchmarks), ZIPP ran at 1.33× the speed of Node.js. Three additional diagnostics raised the combined score to 1.82×."
             },
             {
               "type": "p",
-              "text": "V8 and JavaScriptCore are the fastest general-purpose engines that exist, with decades of optimizing-compiler work. In the 29 October 2026 capture Zipp's geometric mean across thirty rows is 0.629× Node and 0.483× Bun, and it launches in 9.1 ms against 32.3 and 53.0, but it still loses to Node on five hostile rows, most clearly on allocation survival (1.34×), the React-shaped reconcile (1.22×) and the warm router (1.13×), and Bun is the outright fastest engine on JSON."
+              "text": "For [repeated web application calls](/benchmarks/#preview-apps), Node.js led on LinkeDOM, Defuddle and WebforAI. The ZIPP preview finished the entire LinkeDOM process in 6.61% less time. Node.js finished the other two sooner. See the separate [v0.0.49 tests](/benchmarks/#v0-0-49) for the released CLI."
             },
             {
               "type": "p",
-              "text": "The honest framing is this: Zipp is competitive with V8 on cold, short-lived workloads and on startup, and V8 is still ahead when a program runs long enough for its top tier and its moving collector to pay off. Since v0.0.31 `zipp app.js` runs Node programs, with npm packages, CommonJS and the core modules most packages use, `fs` among them, but it is not a full Node replacement: there is no `http`, and [docs/NODE.md](https://github.com/f2i-com/zipp.org/blob/main/docs/NODE.md) lists what else is missing. Embedders and the sandbox supply capabilities explicitly."
+              "text": "Check [Node.js API coverage](https://github.com/f2i-com/zipp.org/blob/main/docs/NODE.md) before moving an application. ZIPP supports npm packages, CommonJS and selected core modules. Browser hosts grant access to files and other services explicitly."
             }
           ]
         },

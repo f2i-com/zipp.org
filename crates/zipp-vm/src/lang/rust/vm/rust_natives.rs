@@ -1387,25 +1387,39 @@ impl<'p> Vm<'p> {
     not(any(feature = "safe-sandbox", target_arch = "wasm32"))
 ))]
 fn format_sqlite_error(err: &rusqlite::Error) -> String {
-    let mut unique = false;
-    let mut code = 0i32;
-    if let rusqlite::Error::SqliteFailure(ffi_err, _) = err {
-        code = ffi_err.extended_code;
-        if matches!(
-            ffi_err.extended_code,
-            1555 | 2067 // SQLITE_CONSTRAINT_PRIMARYKEY | SQLITE_CONSTRAINT_UNIQUE
-        ) {
-            unique = true;
-        }
-    }
+    use rusqlite::ffi::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE};
+    use std::fmt::Write;
+
+    let code = err.sqlite_extended_error_code().unwrap_or_default();
     let msg = err.to_string();
-    if msg.contains("UNIQUE constraint failed") || msg.contains("PRIMARY KEY constraint failed") {
-        unique = true;
-    }
+    let unique = matches!(code, SQLITE_CONSTRAINT_PRIMARYKEY | SQLITE_CONSTRAINT_UNIQUE)
+        || msg.contains("UNIQUE constraint failed")
+        || msg.contains("PRIMARY KEY constraint failed");
     let mut out = String::from("{\"error\":");
     push_json_str(&mut out, &msg);
-    out.push_str(&format!(",\"code\":{code},\"unique\":{unique}}}"));
+    let _ = write!(out, ",\"code\":{code},\"unique\":{unique}}}");
     out
+}
+
+#[cfg(all(test, feature = "rust-sqlite", not(any(feature = "safe-sandbox", target_arch = "wasm32"))))]
+#[test]
+fn sqlite_errors_preserve_extended_codes_and_uniqueness() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+         INSERT INTO t VALUES (1, 'first');",
+    ).unwrap();
+    for (sql, suffix) in [
+        ("INSERT INTO t VALUES (1, 'second')", r#","code":1555,"unique":true}"#),
+        ("INSERT INTO t VALUES (2, 'first')", r#","code":2067,"unique":true}"#),
+        ("INSERT INTO t VALUES (3, NULL)", r#","code":1299,"unique":false}"#),
+    ] {
+        let err = sqlite_exec_conn(&mut db, sql, &[]).unwrap_err();
+        let json = format_sqlite_error(&err);
+        assert!(json.ends_with(suffix), "{json}");
+    }
+    let json = format_sqlite_error(&rusqlite::Error::QueryReturnedNoRows);
+    assert!(json.ends_with(r#","code":0,"unique":false}"#), "{json}");
 }
 
 #[cfg(all(

@@ -8,6 +8,7 @@
 // with an already-parsed content object.
 
 const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+const HTML_UNESCAPES = Object.fromEntries(Object.entries(HTML_ESCAPES).map(([char, entity]) => [entity, char]))
 export const escapeHtml = value => String(value).replace(/[&<>"']/g, char => HTML_ESCAPES[char])
 const escapeAttr = escapeHtml
 
@@ -49,7 +50,10 @@ export function inline(text) {
   html = html.replace(/`([^`]+)`/g, (_, code) => `<code>${code}</code>`)
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   html = html.replace(/(^|[\s(])_([^_\n]+)_(?=[\s.,;:!?)]|$)/g, '$1<em>$2</em>')
-  html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
+  html = html.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, escapedHref) => {
+    // Undo the text escape once for the URL. linkHrefAttr escapes the attribute
+    // itself, so a query separator stays "&" when the browser follows the link.
+    const href = escapedHref.replace(/&(?:amp|lt|gt|quot|#39);/g, entity => HTML_UNESCAPES[entity])
     // Escaping an attribute does not make a URL safe to navigate. Content
     // currently uses only page fragments, root-relative paths and HTTPS URLs.
     if (!safeLinkTarget(href)) return label
@@ -196,6 +200,8 @@ function breadcrumbs(site, trail) {
 function shell({ site, assets, route, title, description, canonicalPath, body, structuredData, ogType = 'website', keywords, dateModified, robots }) {
   const canonical = site.origin + canonicalPath
   const image = site.origin + site.image
+  const navLink = ({ href, label, shortcut }) =>
+    `<a href="${linkHrefAttr(href)}"${shortcut ? ' class="shortcut"' : ''}${href === canonicalPath ? ' aria-current="page"' : ''}>${escapeHtml(label)}</a>`
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -235,13 +241,9 @@ ${dateModified ? `<meta property="article:modified_time" content="${escapeAttr(d
   <nav class="site-nav" aria-label="Documentation">
     <details class="site-topics">
       <summary>Guides</summary>
-      <div>${site.nav.map(item => `<a href="${linkHrefAttr(item.href)}"${item.href === canonicalPath ? ' aria-current="page"' : ''}>${escapeHtml(item.label)}</a>`).join('')}
-        <a href="/embedding/">Embedding</a><a href="/sandbox/">Sandbox</a>
-      </div>
+      <div>${site.nav.map(navLink).join('')}</div>
     </details>
-    <a href="/benchmarks/">Benchmarks</a>
-    <a href="/releases/">Releases</a>
-    <a href="/journal/">Journal</a>
+    ${site.nav.filter(item => item.shortcut).map(navLink).join('')}
     <a class="try-link" href="/playground/">Playground ↗</a>
   </nav>
 </header>

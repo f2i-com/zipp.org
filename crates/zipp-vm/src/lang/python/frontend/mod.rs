@@ -664,6 +664,8 @@ pub(in crate::lang) fn compile_project<S: AsRef<str>>(
     program.functions.replace(entry_fn, proto);
     program.python_lazy = Some(Box::new(PyLazy {
         compile: compile_lazy,
+        compile_dynamic: compile_dynamic_module,
+        bundled_source: bundled_source_of,
         names: project.module_names.iter().map(|n| (*n).to_owned()).collect(),
         entry: entry.to_owned(),
         rt_slot,
@@ -764,6 +766,7 @@ fn compile_lazy(lazy: &PyLazy, k: usize, base: u32) -> R<std::sync::Arc<[crate::
     static CACHE: Mutex<Option<HashMap<String, (u32, Arc<[FuncProto]>)>>> = Mutex::new(None);
     const CACHE_MAX: usize = 1024;
     let module = lazy.modules.get(k).ok_or("Python: no such library module")?;
+    let module_source = crate::python_packages::module_source(&module.name, module.source);
     let module_index = k;
     let memo = SEED_MEMO.load(std::sync::atomic::Ordering::Relaxed);
     // The module's code depends on the program only through its module
@@ -798,7 +801,20 @@ fn compile_lazy(lazy: &PyLazy, k: usize, base: u32) -> R<std::sync::Arc<[crate::
             lazy.line_slot,
             crate::front::pure_script_goal()
         );
-        // Both the in-memory and on-disk module cache use this key.
+        // A plugin can run against hosts with or without Python instructions.
+        // Separate both memory and disk entries, including from older plugins
+        // that did not encode the emitter mode. Browser builds have one mode.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = write!(
+                key,
+                "pyops:{}{}{}{}|",
+                emitter::py_fast_paths() as u8,
+                emitter::py_call_op() as u8,
+                emitter::py_lazy_globals() as u8,
+                emitter::py_super_lean() as u8,
+            );
+        }
         // Only ordinary functions vary with the process JIT setting.
         if plugin_counted_ranges(false) {
             key.push_str("counted-ranges|");
@@ -822,7 +838,7 @@ fn compile_lazy(lazy: &PyLazy, k: usize, base: u32) -> R<std::sync::Arc<[crate::
     #[cfg(not(target_arch = "wasm32"))]
     let cached = cached.or_else(|| {
         let key = key.as_deref().filter(|_| disk)?;
-        code_cache::load_module(key, module.source).map(|functions| (0, Arc::from(functions)))
+        code_cache::load_module(key, module_source).map(|functions| (0, Arc::from(functions)))
     });
     let (first, mut functions) = match cached {
         Some(cached) => cached,
@@ -831,8 +847,8 @@ fn compile_lazy(lazy: &PyLazy, k: usize, base: u32) -> R<std::sync::Arc<[crate::
             let name = module.name.as_str();
             let file = module.file.as_str();
             let bump = ast::Bump::new();
-            let suite = parse_module(file, module.source, &bump)?;
-            let source: &str = module.source.strip_prefix('\u{feff}').unwrap_or(module.source);
+            let suite = parse_module(file, module_source, &bump)?;
+            let source: &str = module_source.strip_prefix('\u{feff}').unwrap_or(module_source);
             let suite = nesting::check(suite, file, source)?;
             let table = symtable::analyse(&suite, name).map_err(|e| format!("{file}: {e}"))?;
             let lines = emitter::line_starts(source);
@@ -857,7 +873,7 @@ fn compile_lazy(lazy: &PyLazy, k: usize, base: u32) -> R<std::sync::Arc<[crate::
             // On disk with ids from 0, as `load_module` reads them back.
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(key) = key.as_deref().filter(|_| disk) {
-                code_cache::store_module(key, module.source, &functions);
+                code_cache::store_module(key, module_source, &functions);
             }
             (0, Arc::from(functions))
         }
@@ -907,7 +923,7 @@ pub(crate) fn bundled_source_of(name: &str) -> Option<(String, String)> {
     let lib = library();
     let m = lib.into_iter().find(|m| m.name == name)?;
     let file = format!("{}.py", m.name.replace('.', "/"));
-    Some((file, m.source.to_owned()))
+    Some((file, crate::python_packages::module_source(m.name, m.source).to_owned()))
 }
 
 /// Compile an arbitrary Python module source on demand (used for dynamic

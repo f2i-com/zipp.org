@@ -40,8 +40,7 @@ impl<'p> Vm<'p> {
                 format!("{}.py", name.replace('.', "/"))
             };
             let functions =
-                crate::lang::python::compile_dynamic_module(lazy, &name, &file, &source, base)
-                    .map_err(Thrown)?;
+                (lazy.compile_dynamic)(lazy, &name, &file, &source, base).map_err(Thrown)?;
             if functions.is_empty() {
                 return Err(Thrown(format!("ImportError: {name}: no code")));
             }
@@ -98,12 +97,11 @@ impl<'p> Vm<'p> {
 
         // Dynamic fallback: allow `importlib.import_module(...)` to load any
         // bundled library module even if it was not statically imported.
-        let Some((file, source)) = crate::lang::python::bundled_source_of(&name) else {
+        let Some((file, source)) = (lazy.bundled_source)(&name) else {
             return Ok(Value::UNDEFINED);
         };
         let functions =
-            crate::lang::python::compile_dynamic_module(lazy, &name, &file, &source, base)
-                .map_err(Thrown)?;
+            (lazy.compile_dynamic)(lazy, &name, &file, &source, base).map_err(Thrown)?;
         if functions.is_empty() {
             return Ok(Value::UNDEFINED);
         }

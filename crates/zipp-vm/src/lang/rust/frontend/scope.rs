@@ -9,6 +9,11 @@ use zipp_rsparse::token::{FloatSuffix, IntSuffix};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NumKind {
     Int,
+    // Dynamic pointer-sized bounds can also exceed the exact Number range.
+    Size,
+    // 64/128-bit values can be represented by either a Number or a BigInt.
+    // Retain the declared width for bitwise operations.
+    Wide(IntSuffix),
     Float,
     Unknown,
 }
@@ -17,8 +22,12 @@ impl NumKind {
     pub fn from_type(ty: &Type) -> Self {
         match &ty.kind {
             TypeKind::Path(p) => match p.last_ident() {
-                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
-                | "u128" | "usize" => NumKind::Int,
+                "i8" | "i16" | "i32" | "u8" | "u16" | "u32" => NumKind::Int,
+                "isize" | "usize" => NumKind::Size,
+                "i64" => NumKind::Wide(IntSuffix::I64),
+                "u64" => NumKind::Wide(IntSuffix::U64),
+                "i128" => NumKind::Wide(IntSuffix::I128),
+                "u128" => NumKind::Wide(IntSuffix::U128),
                 "f32" | "f64" => NumKind::Float,
                 _ => NumKind::Unknown,
             },
@@ -28,7 +37,11 @@ impl NumKind {
     }
 
     pub fn is_numeric(self) -> bool {
-        matches!(self, NumKind::Int | NumKind::Float)
+        self != NumKind::Unknown
+    }
+
+    pub fn is_integer(self) -> bool {
+        matches!(self, NumKind::Int | NumKind::Size | NumKind::Wide(_))
     }
 }
 
@@ -1353,7 +1366,7 @@ pub(super) fn extract_format_captures(s: &str) -> Vec<String> {
 
 pub(super) fn literal_num_kind(lit: &Literal) -> NumKind {
     match lit {
-        Literal::Int(_, IntSuffix::I128 | IntSuffix::U128) => NumKind::Unknown,
+        Literal::Int(_, width @ (IntSuffix::I64 | IntSuffix::U64 | IntSuffix::I128 | IntSuffix::U128)) => NumKind::Wide(*width),
         Literal::Int(v, _) if *v <= 9_007_199_254_740_991 => NumKind::Int,
         Literal::Int(_, _) => NumKind::Unknown,
         Literal::Float(_, FloatSuffix::None | FloatSuffix::F32 | FloatSuffix::F64) => NumKind::Float,

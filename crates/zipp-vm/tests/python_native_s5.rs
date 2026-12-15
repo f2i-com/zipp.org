@@ -127,3 +127,99 @@ fn caught_exceptions_record_their_line() {
         assert_eq!(run(src, jit).expect("runs"), ["caught"], "jit {jit}");
     }
 }
+
+// A handler that only tests the class can finish in the leaf VM. A class
+// change, a factory call, a bound exception, finally or a rethrow must still
+// preserve arguments and apply the writes before a failed store exactly once.
+#[test]
+fn leaf_exception_guard_and_fallback() {
+    let source = r#"
+class Failure(Exception):
+    pass
+
+class Different(Failure):
+    pass
+
+class Box:
+    def __init__(self):
+        self._v = 0
+        self.tried = 0
+        self.failed = 0
+
+    @property
+    def value(self):
+        return self._v
+
+    @value.setter
+    def value(self, x):
+        if x < 0:
+            raise Problem(self._v)
+        self._v = x
+
+    def change(self, x):
+        self.tried += 1
+        self.value = x
+
+    def apply(self, x):
+        try:
+            self.change(x)
+        except Failure:
+            self.failed += 1
+            return False
+        return True
+
+    def inspect(self, x):
+        try:
+            self.change(x)
+        except Failure as e:
+            return (type(e).__name__, e.args)
+        finally:
+            self.failed += 2
+
+    def wrapped(self, x):
+        try:
+            self.change(x)
+        except Failure:
+            self.failed += 5
+            raise
+
+    def recover(self, x):
+        try:
+            self.wrapped(x)
+        except Failure:
+            self.failed += 1
+            return False
+        return True
+
+b = Box()
+Problem = Failure
+for i in range(2000):
+    b.apply(i if i % 2 else -i - 1)
+print(b.tried, b.failed, b.value)
+Problem = Different
+print(b.apply(-2), b.inspect(-3), b.recover(-4))
+print(b.tried, b.failed, b.value)
+Problem = TypeError
+try:
+    b.apply(-5)
+except TypeError as e:
+    print(e.args)
+def factory(before):
+    print("factory", before)
+    return Failure(before)
+Problem = factory
+print(b.apply(-1))
+print(b.tried, b.failed, b.value)
+"#;
+    for jit in [false, true] {
+        assert_eq!(run(source, jit).unwrap(), [
+            "2000 1000 1999",
+            "False ('Different', (1999,)) False",
+            "2003 1009 1999",
+            "(1999,)",
+            "factory 1999",
+            "False",
+            "2005 1010 1999",
+        ]);
+    }
+}

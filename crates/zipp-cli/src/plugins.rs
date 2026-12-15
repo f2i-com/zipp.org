@@ -295,7 +295,7 @@ pub fn run_file_with_plugin(
 }
 
 fn invoke_plugin_cli_or_file(plugin: &LoadedPlugin, args: &[String]) -> Result<(), String> {
-    let host = zipp_vm::plugin_host::host_vtable();
+    let host = zipp_vm::plugin_host::host_vtable_ptr();
     let desc = plugin.descriptor();
 
     // Prefer plugin's full CLI entrypoint if provided (supports language-specific flags).
@@ -326,7 +326,7 @@ fn run_plugin_file(
     file: &Path,
     extra_args: &[String],
 ) -> Result<(), String> {
-    let host = zipp_vm::plugin_host::host_vtable();
+    let host = zipp_vm::plugin_host::host_vtable_ptr();
     let desc = plugin.descriptor();
     let file_str = file.to_string_lossy();
     let src = std::fs::read_to_string(file)
@@ -393,7 +393,7 @@ fn run_plugin_file(
         let zbc = out_zbc.to_vec_and_free();
         let mut run_out = ZippOwnedBuf::empty();
         let mut run_err = ZippOwnedBuf::empty();
-        let r = (host.run_zbc_program)(
+        let r = (zipp_vm::plugin_host::host_vtable().run_zbc_program)(
             zbc.as_ptr(),
             zbc.len(),
             std::ptr::null(),

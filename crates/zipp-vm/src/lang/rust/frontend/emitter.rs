@@ -13,6 +13,7 @@ use super::scope::{
 use crate::bytecode::{FuncProto, Instr, Program, Reg};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use zipp_rsparse::ast::*;
 
 pub(super) type R<T> = Result<T, String>;
@@ -62,6 +63,12 @@ pub(super) struct LocalVar {
     pub num_kind: NumKind,
 }
 
+enum FnBinding {
+    Global(u32),
+    Block,
+    Method(Option<String>),
+}
+
 pub(super) struct LoopCtx {
     pub label: Option<String>,
     pub result_reg: Option<Reg>,
@@ -94,6 +101,9 @@ pub(super) struct RsEmitter<'a> {
     pub loops: Vec<LoopCtx>,
     /// Local `use` aliases declared inside blocks.
     pub local_uses: HashMap<String, Vec<String>>,
+    /// Lexically visible function items. Nested functions can refer to these
+    /// definitions without capturing the enclosing function's registers.
+    pub block_fns: Rc<HashMap<String, u32>>,
 
     string_ids: HashMap<String, u32>,
     string_consts: HashMap<u32, u32>,
@@ -139,6 +149,7 @@ impl<'a> RsEmitter<'a> {
             boxed_vars,
             loops: Vec::new(),
             local_uses: HashMap::new(),
+            block_fns: Rc::default(),
             string_ids: HashMap::new(),
             string_consts: HashMap::new(),
             float_consts: HashMap::new(),
@@ -154,6 +165,20 @@ impl<'a> RsEmitter<'a> {
     }
 
     pub fn finish(mut self) -> FuncProto {
+        // Pure functions need no runtime object. Keeping its global load would
+        // also disqualify integer-only bodies from the native function JIT.
+        let code = &mut self.proto.code;
+        if !code
+            .iter()
+            .any(|i| matches!(i, Instr::GetProp { obj, .. } if *obj == self.r_rt))
+        {
+            code.remove(0);
+            for instr in code {
+                if let Some(target) = Self::jump_target(instr) {
+                    *target -= 1;
+                }
+            }
+        }
         self.proto.reg_count = self.high.max(self.next) as u16;
         self.proto.code.shrink_to_fit();
         self.proto.constants.shrink_to_fit();
@@ -212,18 +237,26 @@ impl<'a> RsEmitter<'a> {
         self.proto.code.len() as u32
     }
 
-    pub fn patch(&mut self, at: usize, target: u32) -> R<()> {
-        match self.proto.code.get_mut(at) {
-            Some(Instr::Jump { target: dst })
-            | Some(Instr::JumpIfFalse { target: dst, .. })
-            | Some(Instr::JumpIfTrue { target: dst, .. })
-            | Some(Instr::JumpIfNotLt { target: dst, .. })
-            | Some(Instr::JumpIfNotLe { target: dst, .. }) => {
-                *dst = target;
-                Ok(())
-            }
-            _ => Err("Rust emitter: invalid jump patch".into()),
+    fn jump_target(instr: &mut Instr) -> Option<&mut u32> {
+        match instr {
+            Instr::Jump { target }
+            | Instr::JumpIfFalse { target, .. }
+            | Instr::JumpIfTrue { target, .. }
+            | Instr::JumpIfNotLt { target, .. }
+            | Instr::JumpIfNotLe { target, .. } => Some(target),
+            _ => None,
         }
+    }
+
+    pub fn patch(&mut self, at: usize, target: u32) -> R<()> {
+        let dst = self
+            .proto
+            .code
+            .get_mut(at)
+            .and_then(Self::jump_target)
+            .ok_or("Rust emitter: invalid jump patch")?;
+        *dst = target;
+        Ok(())
     }
 
     pub fn jump(&mut self) -> R<usize> {
@@ -344,16 +377,15 @@ impl<'a> RsEmitter<'a> {
         Ok(dst)
     }
 
-    pub fn js_array(&mut self, values: &[Reg]) -> R<Reg> {
-        let dst = self.alloc()?;
-        let argc = u16::try_from(values.len()).map_err(|_| "Rust: too many array elements")?;
-        if argc == 0 {
-            self.emit(Instr::NewArray {
-                dst,
-                arg_base: 0,
-                argc: 0,
-            })?;
-            return Ok(dst);
+    // Call and NewArray read a consecutive register range without modifying it.
+    // Reuse evaluated operands when they already form such a range. In
+    // particular, a one-argument recursive call never needs another copy.
+    fn argument_base(&mut self, values: &[Reg]) -> R<Reg> {
+        let Some(&first) = values.first() else {
+            return Ok(0);
+        };
+        if values.windows(2).all(|pair| pair[0] + 1 == pair[1]) {
+            return Ok(first);
         }
         let base = self.block(values.len())?;
         for (i, &src) in values.iter().enumerate() {
@@ -362,6 +394,13 @@ impl<'a> RsEmitter<'a> {
                 src,
             })?;
         }
+        Ok(base)
+    }
+
+    pub fn js_array(&mut self, values: &[Reg]) -> R<Reg> {
+        let dst = self.alloc()?;
+        let argc = u16::try_from(values.len()).map_err(|_| "Rust: too many array elements")?;
+        let base = self.argument_base(values)?;
         self.emit(Instr::NewArray {
             dst,
             arg_base: base,
@@ -377,18 +416,7 @@ impl<'a> RsEmitter<'a> {
 
     pub fn call_raw(&mut self, callee: Reg, args: &[Reg]) -> R<Reg> {
         let argc = u16::try_from(args.len()).map_err(|_| "Rust: too many call arguments")?;
-        let base = if argc == 0 {
-            0
-        } else {
-            let b = self.block(args.len())?;
-            for (i, &src) in args.iter().enumerate() {
-                self.emit(Instr::Move {
-                    dst: b + i as u16,
-                    src,
-                })?;
-            }
-            b
-        };
+        let base = self.argument_base(args)?;
         let dst = self.alloc()?;
         self.emit(Instr::Call {
             dst,
@@ -495,6 +523,38 @@ impl<'a> RsEmitter<'a> {
     }
 
     // ---- Top-level / module item compilation ----
+
+    pub fn emit_block_fns(&mut self, block: &Block) -> R<()> {
+        // Reserve every ID before compiling any body so sibling calls can
+        // point forward, including mutually recursive functions.
+        let mut functions = Vec::new();
+        let mut declared = HashSet::new();
+        for stmt in &block.stmts {
+            let StmtKind::Item(item) = &stmt.kind else {
+                continue;
+            };
+            let ItemKind::Fn(f) = &item.kind else {
+                continue;
+            };
+            if f.body.is_none()
+                || !item_cfg_enabled(&stmt.attrs, self.file.is_test_mode)
+                || !item_cfg_enabled(&item.attrs, self.file.is_test_mode)
+            {
+                continue;
+            }
+            if !declared.insert(&f.name) {
+                return Err(format!("Rust: duplicate block function `{}`", f.name));
+            }
+            let name = qualify(&self.mod_prefix, &f.name);
+            let id = self.push_func(crate::compile::placeholder(""))?;
+            Rc::make_mut(&mut self.block_fns).insert(name, id);
+            functions.push(item.as_ref());
+        }
+        for item in functions {
+            self.emit_items(std::slice::from_ref(item))?;
+        }
+        Ok(())
+    }
 
     pub fn emit_items(&mut self, items: &[Item]) -> R<()> {
         // Deferred `#[serde(default = "fn_name")]` bindings wired in Pass 2 after functions exist.
@@ -656,7 +716,7 @@ impl<'a> RsEmitter<'a> {
                                 let func_id = self.compile_fn_item(
                                     f,
                                     &format!("__rs_fn_{}_{}", tr.name, f.name),
-                                    None,
+                                    FnBinding::Method(None),
                                 )?;
                                 let fn_reg = self.alloc()?;
                                 self.emit(Instr::MakeFunc {
@@ -679,7 +739,15 @@ impl<'a> RsEmitter<'a> {
                     }
                     let qname = qualify(&self.mod_prefix, &f.name);
                     let proto_name = format!("__rs_fn_{}", mangle(&qname));
-                    let func_id = self.compile_fn_item(f, &proto_name, None)?;
+                    // Only module items occupy global slots. An inner fn can
+                    // shadow one without replacing its binding or JIT target.
+                    let slot = if self.scopes.len() == 1 {
+                        self.syms.fn_globals.get(&qname).copied()
+                    } else {
+                        None
+                    };
+                    let binding = slot.map_or(FnBinding::Block, FnBinding::Global);
+                    let func_id = self.compile_fn_item(f, &proto_name, binding)?;
                     let fn_reg = self.alloc()?;
                     self.emit(Instr::MakeFunc {
                         dst: fn_reg,
@@ -695,14 +763,14 @@ impl<'a> RsEmitter<'a> {
                         let parr = self.js_array(&p_regs)?;
                         self.set_prop(fn_reg, "__rs_params", parr)?;
                     }
-                    if let Some(&slot) = self.syms.fn_globals.get(&qname) {
+                    if let Some(slot) = slot {
                         self.emit(Instr::StoreGlobal {
                             idx: slot,
                             src: fn_reg,
                         })?;
                     } else {
-                        // Local `fn` declared inside a block: bind in local scope!
                         self.bind_local(&f.name, fn_reg, NumKind::Unknown)?;
+                        continue;
                     }
                     // Register `main`, `router`, and `#[test]` / `#[tokio::test]` functions
                     if self.mod_prefix.is_empty() && f.name == "main" {
@@ -739,7 +807,7 @@ impl<'a> RsEmitter<'a> {
                                 let func_id = self.compile_fn_item(
                                     f,
                                     &proto_name,
-                                    Some(self_ty_name.clone()),
+                                    FnBinding::Method(Some(self_ty_name.clone())),
                                 )?;
                                 let fn_reg = self.alloc()?;
                                 self.emit(Instr::MakeFunc {
@@ -889,15 +957,18 @@ impl<'a> RsEmitter<'a> {
         }
     }
 
-    pub fn compile_fn_item(
+    fn compile_fn_item(
         &mut self,
         f: &FnItem,
         proto_name: &str,
-        self_type: Option<String>,
+        binding: FnBinding,
     ) -> R<u32> {
         let body = f.body.as_ref().ok_or("function has no body")?;
         let pats: Vec<Pat> = f.params.iter().map(|p| p.pat.clone()).collect();
-        let FnAnalysis { boxed_vars, .. } = analyze_fn(&pats, body, &self.syms.mut_self_methods);
+        let FnAnalysis {
+            boxed_vars,
+            free_vars,
+        } = analyze_fn(&pats, body, &self.syms.mut_self_methods);
         let param_count =
             u16::try_from(f.params.len()).map_err(|_| "Rust: too many parameters")?;
         let mut sub = RsEmitter::new(
@@ -909,9 +980,35 @@ impl<'a> RsEmitter<'a> {
             self.syms,
             self.file,
             self.mod_prefix.clone(),
-            self_type,
+            None,
             boxed_vars,
         )?;
+        sub.block_fns = self.block_fns.clone();
+        let mut reserved = None;
+        match binding {
+            FnBinding::Global(slot) => sub.proto.name_global = Some(slot),
+            FnBinding::Method(ty) => sub.self_type = ty,
+            FnBinding::Block => {
+                reserved = self
+                    .block_fns
+                    .get(&qualify(&self.mod_prefix, &f.name))
+                    .copied();
+            }
+        }
+        if !self.block_fns.is_empty() {
+            for name in free_vars {
+                let Some(&func_id) = self.block_fns.get(&qualify(&self.mod_prefix, &name)) else {
+                    continue;
+                };
+                let dst = sub.alloc()?;
+                if Some(func_id) == reserved {
+                    sub.emit(Instr::LoadCallee { dst })?;
+                } else {
+                    sub.emit(Instr::MakeFunc { dst, func_id })?;
+                }
+                sub.bind_local(&name, dst, NumKind::Unknown)?;
+            }
+        }
         sub.ret_err_type = extract_result_err_type(f.ret_type.as_ref());
         // Bind positional parameters (`reg 1..=N`)
         for (i, param) in f.params.iter().enumerate() {
@@ -957,6 +1054,11 @@ impl<'a> RsEmitter<'a> {
         let ret = sub.emit_block_with_hint(body, ret_ok_hint.as_deref())?;
         sub.emit(Instr::Return { src: ret })?;
         let proto = sub.finish();
-        self.push_func(proto)
+        if let Some(id) = reserved {
+            self.program.borrow_mut().functions.replace(id as usize, proto);
+            Ok(id)
+        } else {
+            self.push_func(proto)
+        }
     }
 }

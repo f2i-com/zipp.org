@@ -117,6 +117,8 @@ performance measurements or claims that full PyTorch runs in browser WASM.
 
 ## Develop and check
 
+Use Node 22.19 or later. CI uses Node 24.
+
 ```sh
 npm ci
 npm run dev
@@ -131,10 +133,19 @@ Python/JavaScript execution, nested folder loading, media controls and mobile
 layout. Set `REQUIRE_GPU=1` to also require hardware WebGL2 and WebGPU; the default
 checks the portable WASM compute backend.
 
-The dependency-free tests use Node's TypeScript stripping (Node 22.18+ or 24
-recommended). They cover GitHub response validation, caching, concurrent
-refreshes, stale/offline behavior, and execution of the actual story sample in
-the checked-in WASM engine. Build output is `dist/client` and `dist/server`.
+The tests use Node's TypeScript stripping. They cover GitHub response
+validation, caching, concurrent refreshes, stale/offline behavior, and
+execution of the actual story sample in the checked-in WASM engine.
+
+The Cloudflare Vite plugin v2 reads `cloudflare.config.ts`, which shares the
+Worker entry point and routes with `wrangler.json`. Both the standalone
+Wrangler CLI and the plugin use the same Miniflare and workerd versions.
+The build writes the Worker bundle and client assets to
+`.cloudflare/output/v1/workers/default/`. Check the standalone Worker with
+`npx wrangler deploy --config wrangler.json --dry-run`. Specifying the config
+avoids stale Wrangler redirects from a previous v1 build. For a PHP host, run
+`node scripts/package-site.mjs <out.zip>` after the build to package just
+the client assets, including `.htaccess` and `api/stats.php`.
 
 ## Automatic repository updates
 
@@ -175,10 +186,22 @@ cannot fetch live repository facts. Normal builds work without network access.
 
 ## Evidence and engine provenance
 
-The home page starts with the [published Windows benchmark](../bench/comparison/0.0.49.md).
-The interactive charts show first calls, warm calls and whole processes for
-LinkeDOM, Defuddle and WebforAI. Historical JIT, interpreter, Python and
-bundle comparisons retain their original versions and dates.
+The homepage uses [Windows runtime comparisons](../bench/homepage/README.md).
+The default view is the unreleased development preview. Select **Release
+v0.0.49** for the downloadable CLI and matching plugins. The address bar
+keeps the selected suite, build, measurement, reference and workload. For
+example, `/?bench=python&build=preview&measure=wall#benchmarks` opens the
+whole-process Python comparison. The separate preview startup check times
+a script that prints one line and exits.
+The JavaScript chart measures full process time. The PHP and Python charts
+start with work time and can also show the entire process. The
+[Rust tab](../bench/rust/README.md) compares the same programs with optimized
+`rustc` executables. It reports the native build time separately. Open
+`/?bench=rust&build=preview#benchmarks` to compare the development plugin
+with the previous plugin on the same CLI. Each chart links to its raw capture.
+The [Web apps tab](../bench/comparison/0.0.49.md) shows
+first calls, warm calls and whole processes for LinkeDOM, Defuddle and WebforAI
+against Node.js. Older measurements remain in the historical comparisons.
 
 Run `python landing/scripts/import-benchmarks.py` from the repository root to
 regenerate `src/benchmark-data.json`. Add `--check` to verify the checked-in data

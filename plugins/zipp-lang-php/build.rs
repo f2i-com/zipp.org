@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 #[path = "../../crates/zipp-vm/build/minify.rs"]
 mod minify;
 
+#[cfg(feature = "precompile-runtime")]
+#[path = "../runtime_seed.rs"]
+mod runtime_seed;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
@@ -36,6 +40,8 @@ fn main() {
             std::fs::write(&stub, b"").expect("write stub");
         }
     }
+    #[cfg(feature = "precompile-runtime")]
+    runtime_seed::write(&out, &combined, "__zipp_php_entry");
     let compressed = zipp_plugin_api::lz::compress(combined.as_bytes());
     let dst = out.join("php_runtime.zlz1");
     if std::fs::read(&dst).ok().as_deref() != Some(compressed.as_slice()) {

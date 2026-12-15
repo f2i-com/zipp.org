@@ -42,3 +42,19 @@ for i in range(3000):
     last = probe(t)
 print("loop", total, last)
 print("seen", len(seen), sorted(seen.items())[:6], rows)
+
+# Whitespace sits on both sides of empty fields. Also exercise an exact
+# 128-byte result, a separator that spills it and a late Unicode fallback.
+def joins():
+    rows = [[], ("",), ["a", "", "b"], ["a" * 127, ""], ["a" * 128, ""],
+            ["x"] * 32, ["x"] * 33, ("\0", "Z"), ("p" * 125, "é")]
+    for i in range(300):
+        sep = ("", " ", "\0", "::")[i % 4]
+        results = [sep.join(row) for row in rows]
+        if i >= 296:
+            print([(len(v), ascii(v[-3:])) for v in results])
+    print([s.capitalize() for s in ("", "a", "a" * 21 + "B", "a" * 22 + "B",
+                                    "a" * 23 + "B", "1ABC", "éCOLE")])
+
+
+joins()

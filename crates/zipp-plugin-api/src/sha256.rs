@@ -1,6 +1,5 @@
-//! Zero-dependency pure-Rust SHA-256 (FIPS 180-4) and `plugins.sha256` manifest
-//! parser used to verify native plugin shared libraries before `LoadLibraryW` /
-//! `dlopen`.
+//! SHA-256 (FIPS 180-4) and `plugins.sha256` manifest verification before
+//! `LoadLibraryW` / `dlopen`. The CLI opts into CPU acceleration for files.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -153,6 +152,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut f = std::fs::File::open(path)
         .map_err(|e| format!("failed to open {} for SHA-256 verification: {e}", path.display()))?;
+    #[cfg(feature = "accelerated-sha256")]
+    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
     loop {
@@ -164,7 +165,11 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(to_hex(&hasher.finalize()))
+    #[cfg(feature = "accelerated-sha256")]
+    let hash: [u8; 32] = hasher.finalize().into();
+    #[cfg(not(feature = "accelerated-sha256"))]
+    let hash = hasher.finalize();
+    Ok(to_hex(&hash))
 }
 
 fn to_hex(bytes: &[u8; 32]) -> String {
@@ -249,6 +254,18 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn file_digest_matches_portable_verifier_across_chunks() {
+        let path = std::env::temp_dir().join(format!("zipp-plugin-sha-{}", std::process::id()));
+        let bytes = (0..131_077).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        drop(file);
+        let digest = sha256_file_hex(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(digest.unwrap(), sha256_hex(&bytes));
     }
 
     #[test]

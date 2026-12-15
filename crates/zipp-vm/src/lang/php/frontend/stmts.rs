@@ -288,6 +288,51 @@ impl<'a> PhpEmitter<'a> {
                 value,
                 body,
             } => {
+                // explode() produces fresh strings. A by-value, keyless loop can
+                // consume the split result directly without building a PhpArray,
+                // filling a Map and copying it back into a foreach snapshot.
+                if !*by_ref && key.is_none() {
+                    if let ExprKind::Call {
+                        callee: Callee::Name(name),
+                        args: CallArgs::Normal(args),
+                    } = &expr.kind
+                    {
+                        let (fqn, fallback) = self.ns.resolve_function(name);
+                        if fallback.is_none()
+                            && fqn.eq_ignore_ascii_case("explode")
+                            && args.len() == 2
+                            && args.iter().all(|arg| !arg.unpack && arg.name.is_none())
+                        {
+                            let sep = self.emit_expr(&args[0].value, depth + 1)?;
+                            let text = self.emit_expr(&args[1].value, depth + 1)?;
+                            let values = self.helper("explodeValues", &[sep, text])?;
+                            let len = self.prop(values, "length")?;
+                            let idx = self.small_int(0)?;
+                            let head = self.here();
+                            let exit = self.emit(Instr::JumpIfNotLt { a: idx, b: len, target: 0 })?;
+                            let v = self.alloc()?;
+                            self.emit(Instr::GetIndex { dst: v, obj: values, key: idx })?;
+                            self.emit(Instr::AddInt { dst: idx, a: idx, imm: 1, upd: true })?;
+                            self.emit_assign_target_owned(value, v, depth)?;
+                            self.loops.push(LoopCtx {
+                                breaks: vec![exit],
+                                continues: Vec::new(),
+                                handler_depth: self.handler_depth,
+                            });
+                            self.emit_stmts(body, depth)?;
+                            let ctx = self.loops.pop().unwrap();
+                            for jump in ctx.continues {
+                                self.patch(jump, head)?;
+                            }
+                            let back = self.jump()?;
+                            self.patch(back, head)?;
+                            for jump in ctx.breaks {
+                                self.patch(jump, self.here())?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
                 let iter_target = if *by_ref {
                     self.emit_lvalue_ref(expr, depth)?
                 } else {

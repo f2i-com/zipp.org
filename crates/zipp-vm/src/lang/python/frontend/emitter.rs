@@ -1052,6 +1052,16 @@ impl<'a> Emitter<'a> {
         }
         Ok((base, argc))
     }
+    /// A direct call consumes an already evaluated, read-only argument
+    /// window. Contiguous locals or temporaries need no staging copies.
+    pub(super) fn call_window(&mut self, args: &[Reg]) -> R<(Reg, u16)> {
+        if let Some(&first) = args.first() {
+            if args.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+                return Ok((first, u16::try_from(args.len()).map_err(|_| "too many call arguments")?));
+            }
+        }
+        self.arguments(args)
+    }
     pub fn array(&mut self, values: &[Reg]) -> R<Reg> {
         let dst = self.alloc()?;
         self.array_into(dst, values)?;
@@ -1179,30 +1189,37 @@ impl<'a> Emitter<'a> {
         if !self.fast {
             return self.call_with_entry(f, regs, false);
         }
-        if ctor_site && py_call_op() {
-            return self.construct(f, regs);
-        }
-        // One `PyCall`; the entry path below, out of line, when it declines
-        // (not at a construction site, whose out-of-line `PyNew` path the
-        // entry path keeps).
-        if !ctor_site && py_call_op() {
+        if py_call_op() {
+            if ctor_site {
+                return self.construct(f, regs);
+            }
             let dst = self.alloc()?;
-            let (arg_base, argc) = self.arguments(regs)?;
-            let at = self.emit(Instr::PyCall { dst, f, arg_base, argc, slow: 0 })?;
-            // `PyCall` declines only when `f` has no callable entry `c<argc>`
-            // (it calls every entry the entry path would), which is when that
-            // path takes its own positional-array fallback: go there directly,
-            // over the argument window `PyCall` left untouched.
-            self.defer_cold(Vec::new(), vec![at], move |e| {
-                let args = e.alloc()?;
-                e.emit(Instr::NewArray { dst: args, arg_base, argc })?;
-                let r = e.call_positional(f, args)?;
-                e.emit(Instr::Move { dst, src: r })?;
-                Ok(())
-            });
+            self.direct_call_into(f, regs, dst)?;
             return Ok(dst);
         }
         self.call_with_entry(f, regs, ctor_site)
+    }
+    /// Positional call with a destination shared by the possible method
+    /// resolutions. A declined PyCall leaves the argument window untouched.
+    pub(super) fn call_into(&mut self, f: Reg, regs: &[Reg], dst: Reg) -> R<()> {
+        if self.fast && py_call_op() && regs.len() <= MAX_DIRECT {
+            return self.direct_call_into(f, regs, dst);
+        }
+        let src = self.call_with(f, regs)?;
+        self.emit(Instr::Move { dst, src })?;
+        Ok(())
+    }
+    fn direct_call_into(&mut self, f: Reg, regs: &[Reg], dst: Reg) -> R<()> {
+        let (arg_base, argc) = self.call_window(regs)?;
+        let at = self.emit(Instr::PyCall { dst, f, arg_base, argc, slow: 0 })?;
+        self.defer_cold(Vec::new(), vec![at], move |e| {
+            let args = e.alloc()?;
+            e.emit(Instr::NewArray { dst: args, arg_base, argc })?;
+            let r = e.call_positional(f, args)?;
+            e.emit(Instr::Move { dst, src: r })?;
+            Ok(())
+        });
+        Ok(())
     }
     /// [`Emitter::call_with`] at a site that likely constructs
     /// (`ctor_site`): a class whose entry for the count is the runtime's
@@ -1215,7 +1232,6 @@ impl<'a> Emitter<'a> {
     fn construct(&mut self, f: Reg, regs: &[Reg]) -> R<Reg> {
         let n = regs.len();
         let count = u16::try_from(n).map_err(|_| "too many call arguments")?;
-        let dst = self.alloc()?;
         let win = self.block(n + 1)?;
         for (i, &src) in regs.iter().enumerate() {
             self.emit(Instr::Move { dst: win + 1 + i as Reg, src })?;
@@ -1242,13 +1258,16 @@ impl<'a> Emitter<'a> {
         let none = self.none()?;
         let is_none = self.alloc()?;
         self.emit(Instr::Eq { dst: is_none, a: r, b: none })?;
-        built.push(self.jump_if_true(is_none)?);
-        self.helper("initret", &[r])?;
+        let bad_return = self.jump_if_false(is_none)?;
+        self.defer_cold(vec![bad_return], Vec::new(), move |e| {
+            e.helper("initret", &[r])?;
+            Ok(())
+        });
         let here = self.here();
         for j in built {
             self.patch(j, here)?;
         }
-        self.emit(Instr::Move { dst, src: win })?;
+        let dst = win;
         // Any other callee: the call every other site makes, over the
         // arguments in the window.
         self.defer_cold(Vec::new(), vec![at_new], move |e| {

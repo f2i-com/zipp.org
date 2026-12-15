@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { renderSite, validateContent, siteRoutes, inline, escapeHtml, sortedEntries } from '../site/render.mjs'
 
@@ -33,15 +34,21 @@ test('content.json passes validation and every page has unique SEO metadata', ()
 // Interactive pages served from public/ rather than rendered from content.json.
 const publicPages = ['/playground/', '/sandbox/playground/', '/container-demo/']
 
-test('internal links resolve to a route or a known public file', () => {
+test('internal links resolve to a route or public file and document fragments have targets', () => {
   const known = new Set([...routes, '/', ...publicPages, '/journal/feed.xml', '/journal/index.json', '/sitemap.xml', '/robots.txt', '/zipp-bolt.svg', '/zipp-og-card.png'])
   const publicFiles = ['/demos/python-wasm-flow.svg', '/demos/python-life.png', '/demos/python-life.gif']
   for (const file of publicFiles) known.add(file)
   const broken = []
   for (const route of routes) {
-    for (const match of html(route).matchAll(/<a [^>]*href="(\/[^"#?]*)/g)) {
-      const target = match[1]
+    for (const [, href] of html(route).matchAll(/<a [^>]*href="([/#][^"]*)"/g)) {
+      const { pathname: target, hash } = new URL(href, content.site.origin + route)
       if (!known.has(target) && !known.has(`${target}/`)) broken.push(`${route} -> ${target}`)
+      if (hash && routes.includes(target)) {
+        // The journal interprets #tag-… as a filter instead of an element ID.
+        const id = decodeURIComponent(hash.slice(1))
+        const anchor = target === '/journal/' && id.startsWith('tag-') ? `data-tag="${id.slice(4)}"` : `id="${id}"`
+        if (!html(target).includes(anchor)) broken.push(`${route} -> ${href}`)
+      }
     }
   }
   assert.deepEqual(broken, [])
@@ -52,10 +59,22 @@ test('inline markup escapes HTML and renders bold, code and links', () => {
   assert.equal(inline('**bold** and `code` and [link](/x/) and <b>'), '<strong>bold</strong> and <code>code</code> and <a href="/x/">link</a> and &lt;b&gt;')
   assert.equal(inline('[out](https://example.com/)'), '<a href="https://example.com/" rel="noopener">out</a>')
   assert.equal(inline('[jump](#section)'), '<a href="#section">jump</a>')
+  assert.equal(inline('[PHP & CLI](/?bench=php&build=release#benchmarks)'), '<a href="/?bench=php&amp;build=release#benchmarks">PHP &amp; CLI</a>')
+  assert.equal(inline('[safe](/?q="&x=&quot;)'), '<a href="/?q=&quot;&amp;x=&amp;quot;">safe</a>')
   assert.equal(inline('[same](https://www.zipp.org/path)'), '<a href="https://www.zipp.org/path">same</a>')
   assert.equal(inline('[lookalike](https://www.zipp.org.evil/path)'), '<a href="https://www.zipp.org.evil/path" rel="noopener">lookalike</a>')
   for (const href of ['javascript:alert%281%29', 'data:text/html,hello', '//example.com/', '/\\example.com/']) {
     assert.equal(inline(`[blocked](${href})`), 'blocked')
+  }
+})
+
+test('documentation navigation marks the current guide and keeps header shortcuts in the mobile menu', () => {
+  for (const { href, shortcut } of content.site.nav) {
+    const nav = html(href).match(/<nav class="site-nav"[^>]*>([\s\S]*?)<\/nav>/)[1]
+    const [menu, header] = nav.split('</details>')
+    const current = `href="${href}"${shortcut ? ' class="shortcut"' : ''} aria-current="page"`
+    assert.ok(menu.includes(current), `${href} in the guides menu`)
+    if (shortcut) assert.ok(header.includes(current), `${href} in the desktop header`)
   }
 })
 
@@ -269,7 +288,7 @@ test('the current app comparison matches the release, the static guide and the d
   assert.equal(latest.version, zippEngineRelease)
   assert.deepEqual(latest.apps.map(row => row.id), ['linkedom', 'defuddle', 'webforai'])
   const guide = content.pages.find(page => page.slug === 'benchmarks')
-  const rows = guide.sections[0].blocks.find(block => block.type === 'table').rows
+  const rows = guide.sections.find(section => section.id === 'v0-0-49').blocks.find(block => block.type === 'table').rows
   assert.equal(rows.length, latest.apps.length * 3)
   for (const app of latest.apps) {
     for (const [metric, label] of [['first', 'First call'], ['warm', 'Warm call'], ['wall', 'Whole process']]) {
@@ -286,6 +305,158 @@ test('the current app comparison matches the release, the static guide and the d
     const name = `zipp-${latest.version}-javascript${wasm.name === 'Lite' ? '-lite' : ''}.wasm`
     for (const [file, bytes] of [[name, wasm.current], [name + '.br', wasm.currentBr]]) {
       assert.equal(assets.find(([key]) => key.includes(file) && key.length === file.length + 2)?.[1], bytes.toLocaleString('en-US'))
+    }
+  }
+})
+
+const json = path => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'))
+const { latest, preview } = json('../src/benchmark-data.json')
+const previewPath = `../../bench/homepage/preview-${preview.measuredAt}`
+const median = samples => {
+  const sorted = [...samples].sort((a, b) => a - b)
+  return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2
+}
+const guideTable = id => content.pages.find(page => page.slug === 'benchmarks')
+  .sections.find(section => section.id === id).blocks.find(block => block.type === 'table')
+
+for (const build of ['release', 'preview']) test(`homepage and guide match every verified ${build} median`, () => {
+  const dev = build === 'preview'
+  const pinned = json(dev ? `${previewPath}/apps.json` : `../../bench/comparison/${latest.version}-apps.json`).engine_sha256
+  const table = guideTable(dev ? 'preview' : 'runtimes')
+  assert.equal(table.rows.length, 8)
+  for (const [key, names, groups] of [
+    ['javascript', ['zipp', 'node', 'bun', 'deno', 'quickjs'], { main: 10, diagnostic: 3 }],
+    ['php', ['zipp', 'php'], { php: 4 }],
+    ['python', ['zipp', 'cpython'], { macro: 6, micro: 30 }],
+  ]) {
+    const published = json(`../../bench/homepage/${latest.version}-${key}.json`)
+    const capture = dev ? json(`${previewPath}/${key}.json`) : published
+    const sources = dev && key !== 'javascript' ? ['local', 'native'] : names
+    const suite = (dev ? preview : latest).runtimes[key]
+    assert.equal(capture.engines[sources[0]].sha256, dev ? pinned.local : pinned.current)
+    if (dev) assert.notEqual(pinned.local, published.engines.zipp.sha256)
+    assert.equal(suite.date, capture.started.slice(0, 10))
+    assert.equal(suite.reps, capture.reps)
+    if (key === 'javascript') {
+      assert.equal(capture.engines.node.sha256, pinned.node)
+      assert.match(capture.engines.quickjs.version, /^QuickJS version /)
+    }
+    if (key === 'php') assert.deepEqual(capture.engines[sources[1]].args, ['-n'])
+    assert.deepEqual(suite.engines.map(e => e.id), names)
+    assert.equal(suite.rows.length, capture.rows.length)
+    for (const [group, count] of Object.entries(groups)) {
+      assert.equal(suite.rows.filter(row => row.group === group).length, count)
+    }
+    const metrics = key === 'javascript' ? ['wall'] : ['wall', 'work']
+    for (let i = 1; i < names.length; i++) for (const column of metrics) {
+      const engine = suite.engines[i]
+      const ratios = suite.rows.map(row => row[column][i] / row[column][0])
+      const mean = Math.exp(ratios.reduce((sum, ratio) => sum + Math.log(ratio), 0) / ratios.length)
+      const filter = key === 'javascript' ? 'vs=' + engine.id : 'measure=' + column
+      const link = `/?bench=${key}&build=${build}&${filter}#benchmarks`
+      const entry = table.rows.find(row => row[2].includes(link))
+      assert.equal(entry[1], `${engine.name} ${engine.version}`)
+      assert.equal(entry[3], `${mean.toFixed(2)}×`)
+      assert.equal(entry[4], `${ratios.filter(ratio => ratio > 1).length} of ${ratios.length}`)
+      assert.ok(html('/benchmarks/').includes(`href="${escapeHtml(link)}"`))
+    }
+    for (const [index, row] of suite.rows.entries()) {
+      const script = capture.rows[index]
+      assert.equal(row.id, script.path.split('/').pop().split('.')[0])
+      assert.match(script.stdoutSha256, /^[a-f0-9]{64}$/)
+      for (const field of ['path', 'sha256', 'stdoutSha256']) assert.equal(script[field], published.rows[index][field])
+      assert.ok(existsSync(new URL(`../../${script.path}`, import.meta.url)))
+      for (const metric of metrics) {
+        for (const [n, id] of sources.entries()) {
+          const samples = script[metric + 'Ms'][id]
+          assert.equal(samples.length, suite.reps)
+          assert.ok(samples.every(t => t > 0 && Number.isFinite(t)))
+          assert.ok(Math.abs(row[metric][n] - median(samples)) < 0.000001)
+        }
+      }
+    }
+  }
+})
+
+test('Rust charts compare matching programs and keep startup and build times separate', () => {
+  const { rust } = preview
+  const capture = json(`../../bench/rust/${rust.date}-windows.json`)
+  const { engines } = capture
+  const keys = ['before', 'native', 'preview', 'prior', 'release']
+  assert.deepEqual(Object.keys(engines).sort(), keys)
+  assert.equal(engines.preview.sha256, json(`${previewPath}/apps.json`).engine_sha256.local)
+  assert.equal(engines.before.sha256, engines.preview.sha256)
+  assert.equal(engines.prior.sha256, engines.preview.sha256)
+  assert.notEqual(engines.prior.pluginSha256, engines.preview.pluginSha256)
+  assert.notEqual(engines.before.pluginSha256, engines.preview.pluginSha256)
+  assert.equal(engines.release.sha256, json(`../../bench/comparison/${latest.version}-apps.json`).engine_sha256.current)
+  assert.equal(rust.compiler, engines.native.version.split(' ').slice(0, 2).join(' '))
+  assert.deepEqual(engines.native.flags, ['--edition=2021', '-C', 'opt-level=3'])
+  assert.equal(rust.date, capture.started.slice(0, 10))
+  assert.equal(rust.reps, capture.reps)
+  assert.equal(rust.reps, 20)
+  assert.equal(rust.rows.length, 8)
+  assert.deepEqual(capture.rows.map(row => row.id), ['startup', ...rust.rows.map(row => row.id)])
+  assert.ok(html('/benchmarks/').includes('id="rust-native"'))
+  const guide = guideTable('rust-native')
+  assert.equal(guide.rows.length, rust.rows.length)
+  for (const script of capture.rows) {
+    const file = readFileSync(new URL(`../../bench/rust/${script.id}.rs`, import.meta.url))
+    assert.equal(createHash('sha256').update(file).digest('hex'), script.sha256)
+    const isStartup = script.id === 'startup'
+    const row = rust.rows.find(row => row.id === script.id)
+    if (isStartup) {
+      assert.equal(script.output, 'ok\n')
+      assert.equal(script.workMs, null)
+    } else {
+      assert.match(script.output, /^\d+\n$/)
+      assert.equal(row.compileMs, script.compileMs)
+      assert.ok(row.compileMs > 0)
+      const guideRow = guide.rows.find(([name]) => name === row.name)
+      assert.ok(guideRow, row.name)
+      for (const [i, engine] of ['release', 'before', 'preview', 'native'].entries()) {
+        assert.ok(Math.abs(Number(guideRow[i + 1]) - row.work[engine]) <= .000501, row.name)
+      }
+    }
+    for (const metric of isStartup ? ['wall'] : ['work', 'wall']) {
+      const values = isStartup ? rust.startup : row[metric]
+      assert.deepEqual(Object.keys(values).sort(), keys)
+      for (const engine of keys) {
+        const samples = script[metric + 'Ms'][engine]
+        assert.equal(samples.length, rust.reps)
+        assert.ok(samples.every(ms => Number.isFinite(ms) && ms > 0))
+        assert.ok(Math.abs(values[engine] - median(samples)) < 0.000001, `${script.id} ${metric} ${engine}`)
+      }
+    }
+  }
+})
+
+test('preview startup checks and web apps use separate samples from the release', () => {
+  const raw = json(`${previewPath}/apps.json`)
+  assert.equal(raw.verify_output, true)
+  assert.equal(raw.iters, 100)
+  const startup = json(`${previewPath}/startup.json`)
+  for (const lang of ['php', 'python']) {
+    const { engines, wallMs } = startup[lang]
+    assert.deepEqual(engines, json(`${previewPath}/${lang}.json`).engines)
+    assert.equal(engines.local.sha256, raw.engine_sha256.local)
+    assert.equal(wallMs.local.length, 36)
+    assert.equal(wallMs.native.length, 36)
+    assert.deepEqual(preview.startup[lang], { reps: 36, zipp: median(wallMs.local), reference: median(wallMs.native) })
+  }
+  const table = guideTable('preview-apps')
+  assert.equal(table.rows.length, 9)
+  for (const app of preview.apps) {
+    for (const [source, key, col] of [['local', 'current', 2], ['node', 'node', 3]]) {
+      const runs = raw.observations.filter(r => r.kind === app.id && r.engine === source)
+      assert.equal(runs.length, 6)
+      assert.ok(runs.every(r => r.warm.length === 100))
+      for (const [metric, field] of [['first', 'firstMs'], ['warm', 'warm'], ['wall', 'wall_ms']]) {
+        const value = median(runs.map(r => metric === 'warm' ? median(r.warm) : r[field]))
+        assert.ok(Math.abs(app[metric][key] - value) < 0.000051)
+        const row = table.rows.find(r => r[0] === app.name && r[1].includes(`bench=apps&build=preview&measure=${metric}#`))
+        assert.ok(Math.abs(Number(row[col].replaceAll(',', '')) - value) < 0.00056)
+      }
     }
   }
 })

@@ -1476,7 +1476,17 @@
         fnkw(g, "mkdir", (a) => { const p = needStr(a[0]); if (rt.vfs.has(p) || (rt.vfs.isDir(p) && rt.vfs.norm(p) !== "")) fail(E.FileExistsError, "[Errno 17] File exists: '" + p + "'"); rt.vfs.mkdir(p); return null; });
         fnkw(g, "makedirs", (a) => { const kw = kwOf(a, ["exist_ok"]); const p = needStr(a[0]); if (rt.vfs.has(p)) fail(E.FileExistsError, "[Errno 17] File exists: '" + p + "'"); if (rt.vfs.isDir(p) && rt.vfs.norm(p) !== "" && !truth(kwget(kw, "exist_ok", false)) && a[1] === undefined) fail(E.FileExistsError, "[Errno 17] File exists: '" + p + "'"); rt.vfs.mkdir(p); return null; });
         for (const n of ["remove", "unlink"]) fn(g, n, 1, (a) => { if (!rt.vfs.remove(needStr(a[0]))) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + a[0] + "'"); return null; });
-        fn(g, "rename", 2, (a) => { const f = rt.vfs.get(needStr(a[0])); if (f === undefined) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + a[0] + "'"); rt.vfs.set(needStr(a[1]), f); rt.vfs.remove(needStr(a[0])); return null; });
+        fn(g, "rename", 2, (a) => {
+            const src = rt.vfs.norm(needStr(a[0]));
+            const f = rt.vfs.get(src);
+            if (f === undefined) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + a[0] + "'");
+            const dst = rt.vfs.norm(needStr(a[1]));
+            if (src !== dst) {
+                rt.vfs.set(dst, f);
+                rt.vfs.remove(src);
+            }
+            return null;
+        });
         fn(g, "rmdir", 1, (a) => {
             const p = needStr(a[0]), r = rt.vfs.rmdir(p);
             if (r === "missing") fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + p + "'");
@@ -5163,6 +5173,7 @@
             const finalDst = rt.vfs.norm(dst);
             const data = rt.vfs.get(sNorm);
             if (data === undefined) fail(E.FileNotFoundError, "[Errno 2] No such file or directory: '" + src + "'");
+            if (sNorm === finalDst) return dst;
             rt.vfs.set(finalDst, data);
             rt.vfs.remove(sNorm);
             return dst;

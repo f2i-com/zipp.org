@@ -1,10 +1,8 @@
 //! Zero-VM-duplication PHP 8.x language plugin (`zipp_lang_php.dll` / `.so`).
 //!
-//! Links ZERO `zipp-vm` code! Compiles PHP 8.x scripts (dual-mode HTML/PHP,
-//! OOP, SPL, traits, closures, `include`/`require`/`eval`, OpenSSL AES, OPcache)
-//! directly into standard ZIPP register bytecode (`ZBC`) via shared `zipp-bytecode`,
-//! compiles the ZLZ1-compressed PHP runtime once through `host.compile_js_to_zbc`,
-//! and runs natively on core `zipp.exe`'s shared PGO VM + x86-64 JIT!
+//! Compiles PHP scripts into register bytecode for the host VM and JIT.
+//! The bundled PHP runtime is precompiled at build time by default. Smaller
+//! builds can use the host's `compile_js_to_zbc` callback at startup.
 
 #![allow(dead_code, unused_imports, unused_variables, unexpected_cfgs)]
 
@@ -19,6 +17,10 @@ use zipp_plugin_api::abi::{
 };
 
 mod natives;
+
+#[cfg(feature = "precompile-runtime")]
+#[path = "../../precompiled.rs"]
+mod precompiled;
 
 // ---- Shims so `crates/zipp-vm/src/lang/php/frontend/` compiles unchanged with ZERO `zipp-vm` ----
 
@@ -60,6 +62,10 @@ fn with_host<R>(host: *const ZippHostVtable, f: impl FnOnce() -> R) -> R {
 }
 
 pub(crate) fn compile_only(source: &str, is_module: bool) -> Result<bytecode::Program, String> {
+    #[cfg(feature = "precompile-runtime")]
+    if !is_module && source.trim().is_empty() {
+        return precompiled::load();
+    }
     let real_src = if source.trim().is_empty() {
         runtime_js_text()
     } else {
@@ -82,8 +88,8 @@ pub(crate) fn compile_only(source: &str, is_module: bool) -> Result<bytecode::Pr
     if rc != ZippStatus::Ok as i32 {
         return Err(err.to_string_and_free());
     }
-    let bytes = zbc.to_vec_and_free();
-    zipp_bytecode::codec::decode(&bytes, Some(real_src))
+    // The decoded program owns its data. Drop returns the buffer to the host.
+    zipp_bytecode::codec::decode(zbc.as_bytes(), Some(real_src))
 }
 
 pub(crate) mod bytecode_codec {
@@ -135,6 +141,12 @@ pub(crate) mod code_cache {
                 b
             }
         };
+        // The runtime is already embedded. Keep the disk cache for modules.
+        #[cfg(feature = "precompile-runtime")]
+        if parts.first().copied() == Some(b"php-runtime") {
+            touch(leaked);
+            return None;
+        }
         let mut h = zipp_plugin_api::sha256::Sha256::new();
         h.update(b"zipp-plugin-php-zbc-v2:");
         h.update(&zipp_bytecode::codec::FORMAT.to_le_bytes());
@@ -280,7 +292,11 @@ fn compile_php_zbc_and_ctx(
         .map(|b| *b)
         .ok_or_else(|| "zipp-lang-php: missing PhpCtx".to_owned())?;
     prog.php_natives = false;
-    let zbc = zipp_bytecode::codec::encode(&prog, None)
+    #[cfg(feature = "precompile-runtime")]
+    let zbc = precompiled::encode(&prog, runtime_js_text());
+    #[cfg(not(feature = "precompile-runtime"))]
+    let zbc = zipp_bytecode::codec::encode(&prog, None);
+    let zbc = zbc
         .ok_or_else(|| "zipp-lang-php: failed to encode ZBC".to_owned())?;
     Ok((zbc, ctx))
 }

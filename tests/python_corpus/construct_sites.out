@@ -11,3 +11,4 @@
 [0, 1, 2, ('TypeError', "__init__() should return None, not 'int'"), 4]
 ('TypeError', 'Base.__init__() takes 2 positional arguments but 3 were given')
 50 [48, 49, 50]
+(78, 19789, 771771, True)

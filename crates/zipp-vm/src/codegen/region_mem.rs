@@ -5857,6 +5857,13 @@ pub(crate) fn compile_region_mem(
                 let mut did_fused_new = false;
                 #[cfg(feature = "python")]
                 if meter.is_none() && !crate::vm::prof_py::on() {
+                    if matches!(instr, Instr::PyDictLookup { .. } | Instr::PyGetItem { .. }) {
+                        if let Some((after, regs, imm)) = py_dict_add_plan(proto, ip) {
+                            if after <= e && emitted(after) {
+                                emit_py_dict_add(&mut ops, regs, imm, in_region[after - s]);
+                            }
+                        }
+                    }
                     if let Instr::PyNew { dst, entry, this_f, cls, rt, n, .. } = *instr {
                         if n > 0 && ip + 2 <= e && emitted(ip + 1) && emitted(ip + 2) {
                             if let Some(&Instr::PyCall {

@@ -821,30 +821,20 @@
         switch (obj.kind) {
             case "entry": {
                 const m = obj.map, k = obj.key, mk = obj.mk;
-                const refOf = function () {
-                    return {
-                        __rs: 6,
-                        get: function () { return m.map.get(mk)[1]; },
-                        set: function (val) { m.map.get(mk)[1] = val; }
-                    };
-                };
-                if (name === "or_insert") {
-                    if (!m.map.has(mk)) m.map.set(mk, [k, args[0]]);
-                    return refOf();
-                }
+                if (name === "or_insert") return R.or_insert(obj, args[0]);
                 if (name === "or_insert_with") {
                     if (!m.map.has(mk)) m.map.set(mk, [k, args[0]()]);
-                    return refOf();
+                    return rt.mapRef(m, mk);
                 }
                 if (name === "or_default") {
                     if (!m.map.has(mk)) {
                         const defVal = m.valType ? rt.defaultOf(m.valType) : 0;
                         m.map.set(mk, [k, defVal === undefined ? 0 : defVal]);
                     }
-                    return refOf();
+                    return rt.mapRef(m, mk);
                 }
                 if (name === "and_modify") {
-                    if (m.map.has(mk)) args[0](refOf());
+                    if (m.map.has(mk)) args[0](rt.mapRef(m, mk));
                     return obj;
                 }
                 if (name === "key") return k;

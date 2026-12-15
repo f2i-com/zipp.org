@@ -618,6 +618,79 @@ fn float_cond_jump(ops: &mut crate::codegen::X64Asm, op: crate::bytecode::PyCmpO
     dynasm!(ops ; => skip);
 }
 
+pub(crate) struct DictAddRegs {
+    packed: u64,
+    subscript: bool,
+}
+
+/// Match either `d[k]` or a guarded `d.get(k, default)` feeding an
+/// immediate addition and assignment to the same dictionary and key.
+/// Keep all original instructions as fallback and independent jump targets.
+pub(crate) fn py_dict_add_plan(p: &crate::bytecode::FuncProto, ip: usize) -> Option<(usize, DictAddRegs, i32)> {
+    use Instr::*;
+    // For a subscript the third input guards the type used by PyGetItem.
+    // For get it supplies the default on the absent edge.
+    let (dst, d, k, input, lookup_rt, add) = match p.code.get(ip..)? {
+        [PyGetItem { dst, o, k, dict, .. }, ..] => (dst, o, k, dict, None, ip + 1),
+        [PyDictLookup { dst, d, k, rt, absent, .. }, Jump { target }, ..] => {
+            let [Move { dst: out, src: default }, Jump { target: join }, ..] =
+                p.code.get(*absent as usize..)? else { return None };
+            if target != join || dst != out || *target as usize <= ip {
+                return None;
+            }
+            (dst, d, k, default, Some(rt), *target as usize)
+        }
+        _ => return None,
+    };
+    let [PyAddImm { dst: sum, a, imm, .. },
+         GetProp { dst: l, obj: r1, name: n1 }, GetProp { dst: t, obj: r2, name: n2 },
+         PySetItem { o, k: key, v, seq, dict, .. }, ..] = p.code.get(add..)? else { return None };
+    if a != dst || r1 != r2 || lookup_rt.is_some_and(|rt| rt != r1)
+        || o != d || key != k || sum != v || l != seq || t != dict
+        || p.string_constants.get(*n1 as usize)? != "TLIST" || p.string_constants.get(*n2 as usize)? != "TDICT"
+    {
+        return None;
+    }
+    let mut bytes = [0; 8];
+    let regs = [*d, *k, *input, *r1, *dst, *sum, *l, *t];
+    for (i, r) in regs.iter().copied().enumerate() {
+        if i >= 4 && regs[..i].contains(&r) {
+            return None;
+        }
+        bytes[i] = u8::try_from(r).ok()?;
+    }
+    let plan = DictAddRegs { packed: u64::from_le_bytes(bytes), subscript: lookup_rt.is_none() };
+    Some((add + 4, plan, *imm))
+}
+
+pub(crate) fn emit_py_dict_add(
+    ops: &mut crate::codegen::X64Asm, plan: DictAddRegs, imm: i32, done: dynasmrt::DynamicLabel,
+) {
+    let miss = ops.new_dynamic_label();
+    let helper = if plan.subscript {
+        // Leave list indexing on the existing inline path without an FFI call.
+        let Some((shape, ..)) = dict_plan() else { return };
+        let d = u16::from(plan.packed.to_le_bytes()[0]);
+        dynasm!(ops ; mov rax, [rbx + dreg(d)]);
+        attr_inline::mirror_of_rax(ops, miss);
+        dynasm!(ops ; cmp DWORD [r9 + r10 * 8], shape as i32 ; jne => miss);
+        crate::vm::Vm::jit_py_dict_add::<true> as *const ()
+    } else {
+        crate::vm::Vm::jit_py_dict_add::<false> as *const ()
+    };
+    dynasm!(ops
+        ; mov rcx, rdi
+        ; mov rdx, rbx
+        ; mov r8, QWORD plan.packed as i64
+        ; mov r9d, imm
+        ; mov rax, QWORD helper as usize as i64
+        ; call rax
+        ; test eax, eax
+        ; jnz => done
+        ; => miss
+    );
+}
+
 /// Emit a fused `PyNew` + immediate `PyCall` (`Vm::jit_py_new_init`) when the
 /// caller proved `code[ip + 1]` is `PyCall { dst: init_dst, f: this_f,
 /// arg_base: dst, argc: n + 1 }`. On `1` (fused `StorePlan` hit) it jumps to

@@ -1248,6 +1248,17 @@
         const m = d.map, r = TB(6, m);
         return r !== m ? r : Array.from(m.keys());
     }
+    // Draining a builtin view starts with a private snapshot, just like
+    // iteration. Materialise the projected items directly for native tables.
+    function dictViewList(d, entries) {
+        const m = d.map, r = TB(entries ? 24 : 7, m);
+        if (r !== undefined && r !== m) return r;
+        const pairs = dictEntryList(d);
+        for (let i = 0; i < pairs.length; i++) {
+            pairs[i] = entries ? tuple(pairs[i]) : pairs[i][1];
+        }
+        return pairs;
+    }
     // The iterator keeps its state in its own fields (`a` the keys snapshot,
     // `i` the position, `b` the dict, `size` its size then), so its step is
     // one shared function (`keyNext`, as `jnext`) or the engine's native
@@ -1314,7 +1325,7 @@
         const entries = dictEntryList(src);
         for (let i = -2 - r; i < entries.length; i++) dictSet(d, entries[i][0], entries[i][1]);
     }
-    Object.assign(rt, { dict, dictGet, dictSet, dictDel, dictPop, dictPopItem, dictClear, dictHas, dictEntries, dictEntryList, dictKeyList, dictKeyIter, dictEq, dictCopy, dictFromMap, mapFromDict, dictUpdate, asDict });
+    Object.assign(rt, { dict, dictGet, dictSet, dictDel, dictPop, dictPopItem, dictClear, dictHas, dictEntries, dictEntryList, dictKeyList, dictViewList, dictKeyIter, dictEq, dictCopy, dictFromMap, mapFromDict, dictUpdate, asDict });
     R.dict = function () { return dict(); };
     R.dictfill = function (d, keys, values) {
         const r = TB(21, d.map, keys, values);

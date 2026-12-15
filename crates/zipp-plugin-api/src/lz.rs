@@ -152,10 +152,16 @@ pub fn decompress(src: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err("invalid ZLZ1 header");
     }
     let expected_len = u32::from_le_bytes([src[4], src[5], src[6], src[7]]) as usize;
-    let mut out = Vec::with_capacity(expected_len);
-    if expected_len == 0 {
-        return Ok(out);
+    // Even a length extension byte can add at most 255 output bytes.
+    // Reject impossible sizes before allocating, including on 32-bit hosts.
+    if expected_len > isize::MAX as usize || expected_len > (src.len() - 8).saturating_mul(255) {
+        return Err("ZLZ1 output length mismatch");
     }
+    // Only the prefix up to `written` is decoded. Fixed-width copies can
+    // write ahead into the initialized tail, which no later token can use
+    // as history until the corresponding bytes have actually been decoded.
+    let mut out = vec![0; expected_len];
+    let mut written = 0usize;
 
     let mut sp = 8usize;
     let slen = src.len();
@@ -172,27 +178,35 @@ pub fn decompress(src: &[u8]) -> Result<Vec<u8>, &'static str> {
                 }
                 let b = src[sp] as usize;
                 sp += 1;
-                lit_len += b;
+                lit_len = lit_len.checked_add(b).ok_or("invalid ZLZ1 literal length")?;
                 if b != 255 {
                     break;
                 }
             }
         }
-        if sp + lit_len > slen {
-            return Err("truncated ZLZ1 literals");
+        if lit_len <= 16 && slen - sp >= 16 && expected_len - written >= 16 {
+            out[written..written + 16].copy_from_slice(&src[sp..sp + 16]);
+        } else {
+            if lit_len > slen - sp {
+                return Err("truncated ZLZ1 literals");
+            }
+            if lit_len > expected_len - written {
+                return Err("ZLZ1 output length mismatch");
+            }
+            out[written..written + lit_len].copy_from_slice(&src[sp..sp + lit_len]);
         }
-        out.extend_from_slice(&src[sp..sp + lit_len]);
+        written += lit_len;
         sp += lit_len;
 
         if sp >= slen {
             break;
         }
-        if sp + 2 > slen {
+        if slen - sp < 2 {
             return Err("truncated ZLZ1 offset");
         }
         let offset = u16::from_le_bytes([src[sp], src[sp + 1]]) as usize;
         sp += 2;
-        if offset == 0 || offset > out.len() {
+        if offset == 0 || offset > written {
             return Err("invalid ZLZ1 match offset");
         }
 
@@ -204,26 +218,35 @@ pub fn decompress(src: &[u8]) -> Result<Vec<u8>, &'static str> {
                 }
                 let b = src[sp] as usize;
                 sp += 1;
-                match_len += b;
+                match_len = match_len.checked_add(b).ok_or("invalid ZLZ1 match length")?;
                 if b != 255 {
                     break;
                 }
             }
         }
 
-        let start = out.len() - offset;
-        if offset >= match_len {
-            out.extend_from_within(start..start + match_len);
+        let start = written - offset;
+        // The common short match fits in 18 bytes. copy_within handles
+        // overlap in the extra bytes. Repeating patterns need forward
+        // expansion because each new byte can feed the rest of the match.
+        if match_len <= 18 && offset >= match_len && expected_len - written >= 18 {
+            out.copy_within(start..start + 18, written);
+        } else if match_len > expected_len - written {
+            return Err("ZLZ1 output length mismatch");
+        } else if offset >= match_len {
+            out.copy_within(start..start + match_len, written);
+        } else if offset == 1 {
+            let byte = out[start];
+            out[written..written + match_len].fill(byte);
         } else {
-            out.reserve(match_len);
             for i in 0..match_len {
-                let b = out[start + i];
-                out.push(b);
+                out[written + i] = out[start + i];
             }
         }
+        written += match_len;
     }
 
-    if out.len() != expected_len {
+    if written != expected_len {
         return Err("ZLZ1 output length mismatch");
     }
     Ok(out)
@@ -238,6 +261,37 @@ pub fn decompress_str(src: &[u8]) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_copies_and_overlapping_matches() {
+        // Exercise both sides of the literal and match length extensions,
+        // overlapping history, and short final copies at the block boundary.
+        for period in 1..=24 {
+            let pattern: Vec<u8> = (0..period).map(|i| b'a' + i as u8).collect();
+            for len in [4, 15, 16, 17, 18, 19, 20, 254, 255, 256, 534] {
+                let mut bytes: Vec<u8> = pattern.iter().copied().cycle().take(period + len).collect();
+                bytes.extend_from_slice(b"_tail");
+                assert_eq!(decompress(&compress(&bytes)).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_obeys_declared_size_and_written_history() {
+        let mut data = compress(b"abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd");
+        let size = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        for len in [0, 1, size - 1, size + 1, u32::MAX] {
+            data[4..8].copy_from_slice(&len.to_le_bytes());
+            assert!(decompress(&data).is_err());
+        }
+        // A wide literal copy can leave data in the tail, but the offset
+        // must still reference the single decoded byte.
+        let mut bad = b"ZLZ1\x20\0\0\0\x10a\x02\0".to_vec();
+        bad.extend_from_slice(&[0; 20]);
+        assert_eq!(decompress(&bad), Err("invalid ZLZ1 match offset"));
+        assert!(decompress(b"ZLZ1\x01\0\0\0\xf0").is_err());
+        assert!(decompress(b"ZLZ1\x15\0\0\0\x1fa\x01\0\xff").is_err());
+    }
 
     #[test]
     fn roundtrip_varied_inputs() {

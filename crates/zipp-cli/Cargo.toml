@@ -19,10 +19,13 @@ libmimalloc-sys = { version = "0.1.49", default-features = false }
 # and native WebGPU (`wgpu`) stay out of the core binary and load dynamically
 # on demand from `plugins/`.
 zipp-vm = { path = "../zipp-vm", features = ["instrument"] }
-zipp-plugin-api = { path = "../zipp-plugin-api" }
+zipp-plugin-api = { path = "../zipp-plugin-api", features = ["accelerated-sha256"] }
 
 [features]
-default = []
+# Enable Python instruction handlers and JIT lowering in the shared VM.
+# The Python plugin still supplies parsing, module loading and source compilation.
+default = ["python-ops"]
+python-ops = ["zipp-vm/python"]
 # WebAssembly runtime features (used by release CLIs; off by default for minimal core size).
 webassembly = ["zipp-vm/webassembly"]
 wasm-jit = ["zipp-vm/wasm-jit"]

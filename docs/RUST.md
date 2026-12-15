@@ -27,6 +27,27 @@ accepts the address as an argument after its filename.
 zipp rs examples/rust/backend_api/server.rs 127.0.0.1:8080
 ```
 
+### Choosing startup speed or a smaller native plugin
+
+The [Rust benchmarks](../bench/rust/README.md) compare the development
+plugin and v0.0.49 with optimized native Rust. Each program uses the
+same source and runtime input on all engines.
+
+The development build of `zipp-lang-rust` precompiles the bundled runtime
+during the Cargo build. At startup the plugin compiles the user's Rust code,
+inserts the entry point and sends ordinary ZBC to the host. This works even
+with `ZIPP_CACHE_DIR` set to an empty string. The compiler used at build time
+stays on the build host. The native plugin still shares the CLI's VM and JIT.
+
+For a smaller plugin, disable the default
+`precompile-runtime` feature. This keeps the v0.0.49 approach of compiling
+the bundled runtime at first use and using its disk cache when enabled.
+The feature applies only to the native plugin and leaves Wasm builds unchanged.
+
+```sh
+cargo build --locked --release -p zipp-lang-rust --no-default-features
+```
+
 ## Full-Stack Example Application
 
 [`examples/rust/issue_tracker`](../examples/rust/issue_tracker) is a complete multi-file Cargo Rust web application that runs directly on the ZIPP VM:
@@ -67,5 +88,6 @@ The CLI loads `zipp-lang-rust` dynamically. Embedders select the `rust` feature 
 ```sh
 cargo test -p zipp-rsparse
 cargo test -p zipp-vm --features rust --test rust_language --test rust_backend
-cargo check --locked -p zipp-lang-rust
+cargo test --locked -p zipp-lang-rust
+cargo check --locked -p zipp-lang-rust --no-default-features
 ```

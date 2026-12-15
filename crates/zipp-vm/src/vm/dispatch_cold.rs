@@ -4834,6 +4834,10 @@ impl<'p> Vm<'p> {
             self.jit.region_defer(func_id, t as u32);
             return None;
         }
+        #[cfg(all(feature = "python", not(feature = "safe-sandbox")))]
+        if self.jit.python_program() {
+            self.py_hint_constructor_loop(func_id, base, t, ip);
+        }
         let ta_plan = self.build_ta_pin_plan(func_id, t as u32, region_end as u32, base);
         let mut leaf_plan = self.build_leaf_inline_plan(func_id, t as u32, region_end as u32);
         let computed_leaf_plan =

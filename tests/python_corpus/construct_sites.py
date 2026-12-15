@@ -126,3 +126,26 @@ class Counted:
 for i in range(50):
     Counted()
 print(Counted.count, seen[-3:])
+
+
+# Keep some instances reachable through an older object while the rest
+# of their allocation cohort becomes available for reuse.
+class Pair:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+
+def keep_some(count):
+    holder = Pair([], None)
+    for i in range(count):
+        item = Pair(i, holder)
+        if i % 257 == 0:
+            item.z = -i
+            holder.x.append(item)
+            holder.y = item
+    return (len(holder.x), holder.y.x, sum(p.x for p in holder.x),
+            all(p.y is holder and p.z == -p.x for p in holder.x))
+
+
+print(keep_some(20000))

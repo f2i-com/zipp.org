@@ -1,5 +1,5 @@
 //! Expression lowering for the Python emitter.
-use super::emitter::{py_super_lean, Emitter, LoopCtx, MAX_DIRECT, R};
+use super::emitter::{py_call_op, py_super_lean, Emitter, LoopCtx, MAX_DIRECT, R};
 use super::stmts::{binop_name, inplace_binop_name, Display, Steps};
 use super::symtable::{ScopeKind, SymKind};
 use crate::bytecode::{Instr, PyArithOp, PyCmpOp, Reg};
@@ -14,6 +14,18 @@ const CHUNK: usize = 256;
 /// The most parts of an f-string joined by the runtime's `R.FJOIN.c<n>`
 /// (its entries go to `c12`); a longer one joins with `Add`s.
 const FJOIN_MAX: usize = 12;
+
+/// A join can consume a small sequence display as positional arguments.
+/// Starred elements still use the regular iterable expansion path.
+fn join_display<'a, 'tree>(arg: &'a ast::Expr<'tree>) -> Option<(bool, &'a [ast::Expr<'tree>])> {
+    let (tuple, parts) = match arg {
+        ast::Expr::List(l) => (false, l.elts.as_slice()),
+        ast::Expr::Tuple(t) => (true, t.elts.as_slice()),
+        _ => return None,
+    };
+    ((1..=7).contains(&parts.len()) && !parts.iter().any(|e| matches!(e, ast::Expr::Starred(_))))
+        .then_some((tuple, parts))
+}
 
 /// What an operand is known to be from its syntax alone, so a fast path the
 /// operand can never take is not emitted (and a guard it always passes is
@@ -1741,6 +1753,22 @@ impl<'a> Emitter<'a> {
                 _ => false,
             };
             let obj = self.expr(&a.value, depth)?;
+            // A literal separator always has str's builtin join. Resolve
+            // the direct entry before the elements, preserving left-to-right
+            // evaluation. Dynamic receivers still need the method guards.
+            if self.fast && a.attr.as_str() == "join" && known(&a.value) == Known::Str
+                && c.keywords.is_empty() && c.args.len() == 1
+            {
+                if let Some((_, parts)) = join_display(&c.args[0]) {
+                    let sj = self.prop(self.r_rt, "SJOIN_DIRECT")?;
+                    let mut regs = Vec::with_capacity(parts.len() + 1);
+                    regs.push(obj);
+                    for part in parts {
+                        regs.push(self.expr(part, depth)?);
+                    }
+                    return self.call_with(sj, &regs);
+                }
+            }
             return self.method_call(obj, a.attr.as_str(), c, depth, module);
         }
         let f = self.expr(&c.func, depth)?;
@@ -1842,11 +1870,25 @@ impl<'a> Emitter<'a> {
         let entry = self.alloc()?;
         let key = self.string_index(&format!("k{}:{}", c.args.len(), names.join(",")));
         let at = self.emit(Instr::PyCallEntry { dst: entry, f, name: key, slow: 0 })?;
-        let (arg_base, argc) = self.arguments(&regs)?;
-        // `f["k<n>:<names>"]` holds `f.code` (in-order), a compact reorder/
-        // skip-default wrapper (from `bindArgs`), or a class keyword ctor
-        // (from `constructDefault`): call it directly with `this = f`.
-        self.emit(Instr::CallWithThis { dst, callee: entry, this_v: f, arg_base, argc, name: key })?;
+        let (arg_base, argc) = self.call_window(&regs)?;
+        // In-order keywords often select the same entry as a positional
+        // call. Check the current entries after evaluating all arguments:
+        // defaults or the callee itself may have changed since binding.
+        // Reordering wrappers and keyword constructors keep their own entry.
+        let call_entry = move |e: &mut Self| {
+            e.emit(Instr::CallWithThis { dst, callee: entry, this_v: f, arg_base, argc, name: key })?;
+            Ok(())
+        };
+        if py_call_op() {
+            let positional = self.prop(f, &format!("c{argc}"))?;
+            let same = self.alloc()?;
+            self.emit(Instr::Eq { dst: same, a: entry, b: positional })?;
+            let different = self.jump_if_false(same)?;
+            let call = self.emit(Instr::PyCall { dst, f, arg_base, argc, slow: 0 })?;
+            self.defer_cold(vec![different], vec![call], call_entry);
+        } else {
+            call_entry(self)?;
+        }
         let npos = c.args.len();
         let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
         self.defer_cold(Vec::new(), vec![at], move |e| {
@@ -1962,7 +2004,7 @@ impl<'a> Emitter<'a> {
         {
             return Ok(None);
         }
-        let (cls, first, shadowed_guard) = if inner.args.is_empty() {
+        let (cls, first, shadowed_guard, direct_self) = if inner.args.is_empty() {
             let Some(cell) = self.cells.get("__class__").copied() else {
                 return Ok(None);
             };
@@ -1973,7 +2015,11 @@ impl<'a> Emitter<'a> {
             // `super()` reads the first parameter now, before the arguments.
             let receiver = self.alloc()?;
             self.emit(Instr::Move { dst: receiver, src: first })?;
-            (cls, receiver, None)
+            // A transparent argument cannot rebind the first local. Keep
+            // its original register for a contiguous call such as
+            // super().update(a, b) inside update(self, a, b).
+            let direct = c.args.iter().all(|arg| self.order_transparent(arg)).then_some(first);
+            (cls, receiver, None, direct)
         } else if inner.args.len() == 2
             && self.sym_kind("super") == SymKind::Global
             && !inner.args.iter().any(|e| matches!(e, ast::Expr::Starred(_)))
@@ -1987,7 +2033,7 @@ impl<'a> Emitter<'a> {
             let is_sup = self.alloc()?;
             self.emit(Instr::Eq { dst: is_sup, a: sup_fn, b: expected })?;
             let not_sup = self.jump_if_false(is_sup)?;
-            (cls, receiver, Some((sup_fn, not_sup)))
+            (cls, receiver, Some((sup_fn, not_sup)), None)
         } else {
             return Ok(None);
         };
@@ -1996,7 +2042,7 @@ impl<'a> Emitter<'a> {
         // with the runtime as `this`), `smfind` itself when it declines.
         let f = self.alloc()?;
         let native = self.prop(self.r_rt, "SMFNATIVE")?;
-        let (arg_base, argc) = self.arguments(&[cls, first, key])?;
+        let (arg_base, argc) = self.call_window(&[cls, first, key])?;
         let rt = self.r_rt;
         self.emit(Instr::CallWithThis { dst: f, callee: native, this_v: rt, arg_base, argc, name: crate::bytecode::NO_NAME })?;
         // Whether the function is called with the receiver first is
@@ -2028,8 +2074,11 @@ impl<'a> Emitter<'a> {
             Ok(())
         });
         if let Some((sup_fn, not_sup)) = shadowed_guard {
+            let attr = a.attr.as_str().to_owned();
             self.defer_cold(vec![not_sup], Vec::new(), move |e| {
                 let sup_obj = e.call_with(sup_fn, &[cls, first])?;
+                // The guard runs before the cached lookup loads its key.
+                let key = e.string(&attr)?;
                 let r = e.helper("getattr", &[sup_obj, key])?;
                 e.emit(Instr::Move { dst: f, src: r })?;
                 if lean {
@@ -2061,15 +2110,10 @@ impl<'a> Emitter<'a> {
             None => self.jump_if_true(missed)?,
         };
         let mut with_self = Vec::with_capacity(regs.len() + 1);
-        with_self.push(first);
+        with_self.push(direct_self.unwrap_or(first));
         with_self.extend_from_slice(&regs);
-        let r = self.call_with(f, &with_self)?;
-        self.emit(Instr::Move { dst, src: r })?;
-        self.defer_cold(vec![to_unbound], Vec::new(), move |e| {
-            let r = e.call_with(f, &regs)?;
-            e.emit(Instr::Move { dst, src: r })?;
-            Ok(())
-        });
+        self.call_into(f, &with_self, dst)?;
+        self.defer_cold(vec![to_unbound], Vec::new(), move |e| e.call_into(f, &regs, dst));
         Ok(Some(dst))
     }
 
@@ -2153,6 +2197,42 @@ impl<'a> Emitter<'a> {
         self.method_call_slow(obj, name, c, depth)
     }
 
+    /// Resolve an attribute before evaluating the arguments. A module import
+    /// usually supplies a plain function, other receivers a bound method.
+    /// The second result says to use the opposite calling convention when
+    /// the runtime found a descriptor, shadowing attribute or rebound module.
+    fn method_lookup(&mut self, obj: Reg, name: &str, module: bool, argc: Option<usize>) -> R<(Reg, Reg)> {
+        let f = self.alloc()?;
+        let alt = self.boolean(false)?;
+        let rt = self.r_rt;
+        let key = self.string_const(name);
+        let at = if module {
+            self.emit(Instr::PyModGet { dst: f, obj, rt, key, slow: 0 })?
+        } else {
+            let gb = self.string_index(&match argc {
+                Some(n) => format!("{name}#{n}"),
+                None => format!("{name}#kw"),
+            });
+            self.emit_py_method(f, obj, rt, key, gb)?
+        };
+        let name = name.to_owned();
+        self.defer_cold(Vec::new(), vec![at], move |e| {
+            let key = e.string(&name)?;
+            let count = e.small_int(argc.map_or(-1, |n| n as i32))?;
+            let r = e.helper("mfind", &[obj, key, count])?;
+            e.emit(Instr::Move { dst: f, src: r })?;
+            // mfind sets mself. Capture it before another lookup can run.
+            let bound = e.prop(e.r_rt, "mself")?;
+            if module {
+                e.emit(Instr::Move { dst: alt, src: bound })?;
+            } else {
+                e.emit(Instr::Not { dst: alt, a: bound })?;
+            }
+            Ok(())
+        });
+        Ok((f, alt))
+    }
+
     /// `obj.name(a0..an, **kw)` when `kw` is an exact empty `dict` (e.g.
     /// `self._find_all(..., **kwargs)`, `self.find_all(..., **kwargs)`):
     /// resolves the callable before evaluating arguments (via `PyMethod` with
@@ -2160,31 +2240,7 @@ impl<'a> Emitter<'a> {
     /// to `R.mfind(obj, name, -1)`), then checks `kw` is an exact empty `dict`
     /// and invokes `call_with` directly with zero `Map`/`Array`/`kwmerge`.
     fn method_call_varkw_fast(&mut self, obj: Reg, name: &str, c: &ast::ExprCall, depth: usize, module: bool) -> R<Reg> {
-        let f = self.alloc()?;
-        let alt = self.alloc()?;
-        self.emit(Instr::LoadBool { dst: alt, val: false })?;
-        let rt = self.r_rt;
-        let key_c = self.string_const(name);
-        let at_lookup = if module {
-            self.emit(Instr::PyModGet { dst: f, obj, rt, key: key_c, slow: 0 })?
-        } else {
-            let gb = self.string_index(&format!("{name}#kw"));
-            self.emit_py_method(f, obj, rt, key_c, gb)?
-        };
-        let name_owned = name.to_owned();
-        self.defer_cold(Vec::new(), vec![at_lookup], move |e| {
-            let name_r = e.string(&name_owned)?;
-            let neg1 = e.small_int(-1)?;
-            let r = e.helper("mfind", &[obj, name_r, neg1])?;
-            e.emit(Instr::Move { dst: f, src: r })?;
-            let p = e.prop(e.r_rt, "mself")?;
-            if module {
-                e.emit(Instr::Move { dst: alt, src: p })?;
-            } else {
-                e.emit(Instr::Not { dst: alt, a: p })?;
-            }
-            Ok(())
-        });
+        let (f, alt) = self.method_lookup(obj, name, module, None)?;
         let mut raw_args = Vec::with_capacity(c.args.len());
         for a in &c.args {
             raw_args.push(self.expr(a, depth)?);
@@ -2209,7 +2265,7 @@ impl<'a> Emitter<'a> {
         self.emit(Instr::Eq { dst: is_dict, a: cls, b: tdict })?;
         let not_dict = self.jump_if_false(is_dict)?;
         let non_empty_v = self.alloc()?;
-        let at_truth = self.emit(Instr::PyTruth { dst: non_empty_v, v: kw, rt, slow: 0 })?;
+        let at_truth = self.emit(Instr::PyTruth { dst: non_empty_v, v: kw, rt: self.r_rt, slow: 0 })?;
         let non_empty = self.jump_if_true(non_empty_v)?;
         let r = self.call_with(f, &regs)?;
         self.emit(Instr::Move { dst, src: r })?;
@@ -2253,31 +2309,7 @@ impl<'a> Emitter<'a> {
         {
             return Ok(None);
         }
-        let f = self.alloc()?;
-        let alt = self.alloc()?;
-        self.emit(Instr::LoadBool { dst: alt, val: false })?;
-        let rt = self.r_rt;
-        let key_c = self.string_const(name);
-        let at_lookup = if module {
-            self.emit(Instr::PyModGet { dst: f, obj, rt, key: key_c, slow: 0 })?
-        } else {
-            let gb = self.string_index(&format!("{name}#kw"));
-            self.emit_py_method(f, obj, rt, key_c, gb)?
-        };
-        let name_owned = name.to_owned();
-        self.defer_cold(Vec::new(), vec![at_lookup], move |e| {
-            let name_r = e.string(&name_owned)?;
-            let neg1 = e.small_int(-1)?;
-            let r = e.helper("mfind", &[obj, name_r, neg1])?;
-            e.emit(Instr::Move { dst: f, src: r })?;
-            let p = e.prop(e.r_rt, "mself")?;
-            if module {
-                e.emit(Instr::Move { dst: alt, src: p })?;
-            } else {
-                e.emit(Instr::Not { dst: alt, a: p })?;
-            }
-            Ok(())
-        });
+        let (f, alt) = self.method_lookup(obj, name, module, None)?;
         let mut regs = Vec::with_capacity(c.args.len() + kw_names.len() + extra);
         if !module {
             regs.push(obj);
@@ -2447,127 +2479,22 @@ impl<'a> Emitter<'a> {
             return self.method_call_transparent(obj, name, args, depth, module);
         }
         let n = args.len();
-        let f = self.alloc()?;
-        let prepend = self.alloc()?;
-        let mut slow = Vec::new();
-        let mut found = Vec::new();
-        let gb_key = format!("{name}#{n}");
-        // A user class's method or a builtin type's, found natively, or a
-        // module's function (every other case resolves below). A receiver
-        // an `import` binds (`module`) is asked as a module first.
-        let rt = self.r_rt;
-        let key = self.string_const(name);
-        let gb = self.string_index(&gb_key);
-        let mut fused = Vec::new();
-        for as_module in if module { [true, false] } else { [false, true] } {
-            let at = if as_module {
-                self.emit(Instr::PyModGet { dst: f, obj, rt, key, slow: 0 })?
-            } else {
-                self.emit_py_method(f, obj, rt, key, gb)?
-            };
-            self.emit(Instr::LoadBool { dst: prepend, val: !as_module })?;
-            fused.push(self.jump()?);
-            let here = self.here();
-            self.patch_slow(at, here)?;
-        }
-        // An object receiver: a user class's method, or a builtin's.
-        let cls = self.alloc()?;
-        let not_obj = self.emit(Instr::PyClassOf { dst: cls, obj, slow: 0 })?;
-        let gm = self.prop(cls, "gm")?;
-        let name_idx = self.string_index(name);
-        let gb_idx = self.string_index(&gb_key);
-        self.emit(Instr::GetProp { dst: f, obj: gm, name: name_idx })?;
-        let is_fn = self.typeof_is(f, "object")?;
-        let try_builtin = self.jump_if_false(is_fn)?;
-        // The instance's own dict must not shadow the method.
-        let own = self.alloc()?;
-        let key = self.string_const(name);
-        slow.push(self.emit(Instr::PyDictGet { dst: own, obj, key, absent: true, slow: 0 })?);
-        found.push(self.jump()?);
-        let get = self.string_index("get");
-        let here = self.here();
-        self.patch(try_builtin, here)?;
-        // A module: its global, called as it is (`math.sqrt(x)`).
-        let tmodule = self.prop(self.r_rt, "TMODULE")?;
-        let is_module = self.alloc()?;
-        self.emit(Instr::Eq { dst: is_module, a: cls, b: tmodule })?;
-        let not_module = self.jump_if_false(is_module)?;
-        let globals = self.prop(obj, "globals")?;
-        let key = self.block(1)?;
-        self.string_into(key, name)?;
-        self.emit(Instr::CallMethod { dst: f, obj: globals, name: get, arg_base: key, argc: 1 })?;
-        let missing = self.typeof_is(f, "undefined")?;
-        slow.push(self.jump_if_true(missing)?);
-        self.emit(Instr::LoadBool { dst: prepend, val: false })?;
-        let module_found = self.jump()?;
-        let here = self.here();
-        self.patch(not_module, here)?;
-        let gb = self.prop(cls, "gb")?;
-        self.emit(Instr::GetProp { dst: f, obj: gb, name: gb_idx })?;
-        let is_fn = self.typeof_is(f, "object")?;
-        slow.push(self.jump_if_false(is_fn)?);
-        found.push(self.jump()?);
-        // A str receiver: a builtin str method.
-        let here = self.here();
-        self.patch(not_obj, here)?;
-        let is_str = self.typeof_is(obj, "string")?;
-        slow.push(self.jump_if_false(is_str)?);
-        let tstr = self.prop(self.r_rt, "TSTR")?;
-        let gb = self.prop(tstr, "gb")?;
-        self.emit(Instr::GetProp { dst: f, obj: gb, name: gb_idx })?;
-        let is_fn = self.typeof_is(f, "object")?;
-        slow.push(self.jump_if_false(is_fn)?);
-        let here = self.here();
-        for j in found {
-            self.patch(j, here)?;
-        }
-        self.emit(Instr::LoadBool { dst: prepend, val: true })?;
-        let resolved = self.jump()?;
-        let here = self.here();
-        for j in slow {
-            self.patch(j, here)?;
-        }
-        let key = self.string(name)?;
-        let count = self.small_int(n as i32)?;
-        let r = self.helper("mfind", &[obj, key, count])?;
-        self.emit(Instr::Move { dst: f, src: r })?;
-        let flag = self.string_index("mself");
-        // Read before anything else can run.
-        self.emit(Instr::GetProp { dst: prepend, obj: self.r_rt, name: flag })?;
-        let here = self.here();
-        self.patch(resolved, here)?;
-        self.patch(module_found, here)?;
-        for j in fused {
-            self.patch(j, here)?;
-        }
+        let (f, alt) = self.method_lookup(obj, name, module, Some(n))?;
+        let unbound = |em: &mut Self| {
+            if module { em.jump_if_false(alt) } else { em.jump_if_true(alt) }
+        };
         // Direct `sep.join([e1, ..., ek])` / `sep.join((e1, ..., ek))` fast path:
         // when `f === R.SJOIN`, pass `[obj, e1..ek]` straight to `R.SJOIN_DIRECT`
         // (`strop = 36`), avoiding temporary `NewArray` + `PySeq` allocations.
         if self.fast && name == "join" && n == 1 {
-            let direct_seq = match &args[0] {
-                ast::Expr::List(l)
-                    if !l.elts.is_empty()
-                        && l.elts.len() <= 7
-                        && l.elts.iter().all(|e| !matches!(e, ast::Expr::Starred(_))) =>
-                {
-                    Some((false, l.elts.as_slice()))
-                }
-                ast::Expr::Tuple(t)
-                    if !t.elts.is_empty()
-                        && t.elts.len() <= 7
-                        && t.elts.iter().all(|e| !matches!(e, ast::Expr::Starred(_))) =>
-                {
-                    Some((true, t.elts.as_slice()))
-                }
-                _ => None,
-            };
+            let direct_seq = join_display(&args[0]);
             if let Some((is_tuple, elts)) = direct_seq {
                 let mut elem_regs = Vec::with_capacity(elts.len());
                 for e in elts {
                     elem_regs.push(self.expr(e, depth)?);
                 }
                 let dst = self.alloc()?;
-                let unbound = self.jump_if_false(prepend)?;
+                let unbound = unbound(self)?;
                 let expected = self.prop(self.r_rt, "SJOIN")?;
                 let same = self.alloc()?;
                 self.emit(Instr::Eq { dst: same, a: f, b: expected })?;
@@ -2603,7 +2530,7 @@ impl<'a> Emitter<'a> {
             regs.push(self.expr(a, depth)?);
         }
         let dst = self.alloc()?;
-        let unbound = self.jump_if_false(prepend)?;
+        let unbound = unbound(self)?;
         let mut done = Vec::new();
         match (name, n) {
             ("append", 1) => self.list_append_intrinsic(obj, f, regs[0], dst, &mut done)?,
@@ -2613,13 +2540,11 @@ impl<'a> Emitter<'a> {
         let mut with_self = Vec::with_capacity(n + 1);
         with_self.push(obj);
         with_self.extend_from_slice(&regs);
-        let r = self.call_with(f, &with_self)?;
-        self.emit(Instr::Move { dst, src: r })?;
+        self.call_into(f, &with_self, dst)?;
         done.push(self.jump()?);
         let here = self.here();
         self.patch(unbound, here)?;
-        let r = self.call_with(f, &regs)?;
-        self.emit(Instr::Move { dst, src: r })?;
+        self.call_into(f, &regs, dst)?;
         let here = self.here();
         for j in done {
             self.patch(j, here)?;
@@ -2649,8 +2574,7 @@ impl<'a> Emitter<'a> {
             let rt = self.r_rt;
             let key = self.string_const(name);
             let at_mod = self.emit(Instr::PyModGet { dst: g, obj, rt, key, slow: 0 })?;
-            let r = self.call_with(g, &regs)?;
-            self.emit(Instr::Move { dst, src: r })?;
+            self.call_into(g, &regs, dst)?;
             let name = name.to_owned();
             self.defer_cold(Vec::new(), vec![at_mod], move |e| e.method_call_found(obj, &name, &regs, dst));
             return Ok(dst);
@@ -2681,8 +2605,7 @@ impl<'a> Emitter<'a> {
         let mut with_self = Vec::with_capacity(n + 1);
         with_self.push(obj);
         with_self.extend_from_slice(&regs);
-        let r = self.call_with(f, &with_self)?;
-        self.emit(Instr::Move { dst, src: r })?;
+        self.call_into(f, &with_self, dst)?;
         let here = self.here();
         for j in done {
             self.patch(j, here)?;
@@ -2701,8 +2624,7 @@ impl<'a> Emitter<'a> {
         let rt = self.r_rt;
         let key = self.string_const(name);
         let at_mod = self.emit(Instr::PyModGet { dst: g, obj, rt, key, slow: 0 })?;
-        let r = self.call_with(g, &regs)?;
-        self.emit(Instr::Move { dst, src: r })?;
+        self.call_into(g, &regs, dst)?;
         let mod_done = self.jump()?;
         let here = self.here();
         self.patch_slow(at_mod, here)?;
@@ -2729,8 +2651,7 @@ impl<'a> Emitter<'a> {
         let mut with_self = Vec::with_capacity(n + 1);
         with_self.push(obj);
         with_self.extend_from_slice(&regs);
-        let r = self.call_with(f, &with_self)?;
-        self.emit(Instr::Move { dst, src: r })?;
+        self.call_into(f, &with_self, dst)?;
         let name = name.to_owned();
         // Not a user-class method: a module's function, or a builtin method.
         let (name_b, regs_b, with_self_b) = (name.clone(), regs.clone(), with_self.clone());
@@ -2748,8 +2669,7 @@ impl<'a> Emitter<'a> {
             e.emit(Instr::CallMethod { dst: g, obj: globals, name: get, arg_base: key, argc: 1 })?;
             let missing = e.typeof_is(g, "undefined")?;
             let generic_a = e.jump_if_true(missing)?;
-            let r = e.call_with(g, &regs_b)?;
-            e.emit(Instr::Move { dst, src: r })?;
+            e.call_into(g, &regs_b, dst)?;
             done.push(e.jump()?);
             let here = e.here();
             e.patch(not_module, here)?;
@@ -2815,13 +2735,11 @@ impl<'a> Emitter<'a> {
         let mut with_self = Vec::with_capacity(regs.len() + 1);
         with_self.push(obj);
         with_self.extend_from_slice(regs);
-        let r = self.call_with(f, &with_self)?;
-        self.emit(Instr::Move { dst, src: r })?;
+        self.call_into(f, &with_self, dst)?;
         let done = self.jump()?;
         let here = self.here();
         self.patch(unbound, here)?;
-        let r = self.call_with(f, regs)?;
-        self.emit(Instr::Move { dst, src: r })?;
+        self.call_into(f, regs, dst)?;
         let here = self.here();
         self.patch(done, here)?;
         Ok(())

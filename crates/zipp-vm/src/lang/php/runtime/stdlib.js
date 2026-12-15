@@ -535,11 +535,18 @@
     }, 8);
     reg("str_ireplace", function (s, r, subj, cnt) { return strReplaceImpl(s, r, subj, true, cnt); }, 8);
 
+    // An immediately consumed, by-value foreach only needs the packed values.
+    function splitValues(sep, str) {
+        if (sep.length === 0) rt.throwError("ValueError", "explode(): Argument #1 ($separator) cannot be empty");
+        return str.split(sep);
+    }
+    R.explodeValues = function (sep, str) {
+        return splitValues(rt.toStr(sep), rt.toStr(str));
+    };
     reg("explode", function (sep, str, limit) {
         sep = rt.toStr(sep); str = rt.toStr(str);
-        if (sep.length === 0) rt.throwError("ValueError", "explode(): Argument #1 ($separator) cannot be empty");
+        const parts = splitValues(sep, str);
         const out = rt.makeArr();
-        const parts = str.split(sep);
         if (limit === undefined) {
             for (const p of parts) rt.arrPushInPlace(out, p);
             return out;
@@ -584,21 +591,36 @@
         return set;
     }
     const DEFAULT_TRIM = expandTrimChars(" \t\n\r\0\x0B");
+    let lastMask, lastTrim;
     function doTrim(s, chars, left, right) {
         s = rt.toStr(s);
-        const set = chars === undefined ? DEFAULT_TRIM : expandTrimChars(rt.toStr(chars));
+        let set = DEFAULT_TRIM;
+        if (chars !== undefined) {
+            const mask = rt.toStr(chars);
+            if (mask.length > 256) set = expandTrimChars(mask);
+            else {
+                if (mask !== lastMask) {
+                    lastTrim = expandTrimChars(mask);
+                    lastMask = mask;
+                }
+                set = lastTrim;
+            }
+        }
         let i = 0, j = s.length;
         if (left) while (i < j && set.has(s.charCodeAt(i))) i++;
         if (right) while (j > i && set.has(s.charCodeAt(j - 1))) j--;
-        return s.slice(i, j);
+        return i === 0 && j === s.length ? s : s.slice(i, j);
     }
-    reg("trim", function (s, c) { return doTrim(s, c, true, true); });
+    R.trim = function (s, c) { return doTrim(s, c, true, true); };
+    reg("trim", R.trim);
     reg("ltrim", function (s, c) { return doTrim(s, c, true, false); });
     reg("rtrim", function (s, c) { return doTrim(s, c, false, true); });
     reg("chop", function (s, c) { return doTrim(s, c, false, true); });
 
     reg("strtolower", function (s) {
         s = rt.toStr(s);
+        // PHP folds ASCII bytes only. Keep the byte-wise path for other inputs.
+        if (!/[^\x00-\x7f]/.test(s)) return s.toLowerCase();
         let out = "";
         for (let i = 0; i < s.length; i++) {
             const c = s.charCodeAt(i);
@@ -608,6 +630,8 @@
     });
     reg("strtoupper", function (s) {
         s = rt.toStr(s);
+        // PHP folds ASCII bytes only. Keep the byte-wise path for other inputs.
+        if (!/[^\x00-\x7f]/.test(s)) return s.toUpperCase();
         let out = "";
         for (let i = 0; i < s.length; i++) {
             const c = s.charCodeAt(i);

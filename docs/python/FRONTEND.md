@@ -12,8 +12,9 @@ type parameters, `except*`; see its README), which lays each module out as a
 tree in a bump arena. No RustPython code remains: the tree keeps the shape of
 the RustPython 0.4 AST the compiler was written against, and syntax errors
 keep that parser's messages. The tree is lowered by Zipp's own compiler straight to Zipp
-register bytecode; Python's object model lives in a fixed JavaScript runtime
-that Zipp compiles once per program. Guest Python is never translated to
+register bytecode. Python's object model lives in a fixed JavaScript runtime
+that the [native plugin can precompile](../ARCHITECTURE.md#native-php-and-python-plugins).
+Guest Python is never translated to
 JavaScript source and never sees the host's JavaScript globals.
 
 Validation is differential: `tests/python_corpus/*.py` are run through the
@@ -36,7 +37,7 @@ integration date every corpus program matched.
 | Modules | one module per `.py` file, packages by folder (`pkg/__init__.py` or a namespace folder; `import a.b.c`, `from pkg import submodule`), `__name__ == "__main__"`, cycles resolved like CPython, `import x as y`, `from x import *`, `__all__`; only the modules reachable from the entry through imports are compiled. A module that does not exist raises `ModuleNotFoundError` when the import runs, so `try: import numpy` / `except ImportError:` guards work |
 | Builtins | `print` (sep/end/file), `len`, `range`, `enumerate`, `zip` (strict), `map`, `filter`, `reversed`, `sorted`/`list.sort` (stable, key, reverse), `min`/`max` (key, default), `sum`, `any`/`all`, `abs`, `round`, `divmod`, `pow`, `isinstance`/`issubclass`, `hasattr`/`getattr`/`setattr`/`delattr`, `id`, `hash`, `callable`, `chr`/`ord`, `bin`/`oct`/`hex`, `format`, `repr`/`ascii`, `iter`/`next`, `aiter`/`anext`, `type`, `object`, `dir`, `vars`, `globals`, `exit` |
 | Built-in modules | `math`, `cmath` (every function, with CPython's special-value tables, branch cuts and errors; `isclose`; the constants), `random` (CPython's Mersenne Twister with CPython's seeding, so seeded streams match; `Random`/`SystemRandom` instances, `getstate`/`setstate`), `time`, `sys`, `os`/`os.path` (a virtual empty filesystem), `io` (`StringIO`, `BytesIO`), `json`, `string`, `textwrap`, `copy` (including dict/list/set subclasses and the `__copy__`/`__deepcopy__`/`__reduce_ex__`/`__getstate__` hooks), `operator`, `itertools` (including Python 3.13 `batched(..., strict=)`), `functools` (`reduce`, `partial`, `lru_cache`/`cache`, `wraps`, `total_ordering`, `cmp_to_key`, `singledispatch`, `cached_property`), `collections` (`Counter`, `defaultdict`, `deque`, `namedtuple`, `OrderedDict`, `ChainMap`), `heapq`, `bisect`, `statistics`, `re` (JavaScript-backed: groups, named groups and backreferences, inline and scoped flags, Unicode classes, `pos`/`endpos`, `sub` with templates or callables, `split`), `dataclasses` (`dataclass`, `field`, `asdict`, `astuple`, `replace`, `fields`; `order`, `frozen`), `enum` (`Enum`, `IntEnum`, `StrEnum`, `Flag`, `IntFlag`, `auto`, plus `int`/`str`/`float` data-type mixins), `typing` (`TypeVar`, `ParamSpec`, `TypeVarTuple`, `TypeAliasType`, `Generic`, `NoDefault`, `Unpack`, generic aliases, `NamedTuple`, `TypedDict`), `types` (`SimpleNamespace`, `MappingProxyType`, `GenericAlias`, `UnionType`, `new_class`, `prepare_class`, core type aliases), `abc` (`ABC`, `ABCMeta` with `.register()`, `__subclasscheck__`/`__instancecheck__`, `__subclasshook__`, and abstract-method enforcement), `weakref` (`ref`, `proxy`, `WeakKeyDictionary`, `WeakValueDictionary`, `WeakSet`, `finalize`), `contextlib` (`contextmanager`, `suppress`, `closing`, `nullcontext`, `ExitStack`), `struct` (`pack`/`unpack`/`calcsize`/`iter_unpack`/`Struct` for the standard codes and byte orders), `hashlib` (`md5`, `sha1`, `sha256`, `sha512`), `platform`, `importlib` (`import_module` over the project), `__future__` (`annotations`: PEP 563 string annotations, plus `X | None` union types) |
-| Files | The host supplies the virtual filesystem. The native plugin loads sibling Python sources. The playground accepts project files and data. Supported operations include `open()` in text and binary modes with `read`/`readline`/`readlines`/`write`/`seek`/`tell`/`truncate`, iteration and context managers; `os.listdir`/`makedirs`/`remove`/`rename`/`rmdir`/`getcwd`, `os.path`, `pathlib.Path` (`read_text`, `write_bytes`, `glob`, `rglob`, `mkdir`, ...); `sys.argv` from the host. Written files are reported back to the host (`__zipp_py_vfs_changed`), which the playground shows in its tree |
+| Files | The host supplies the virtual filesystem. The native CLI loads sibling Python modules and reads sibling data files on demand. The playground accepts project files and data. Supported operations include `open()` in text and binary modes with `read`/`readline`/`readlines`/`write`/`seek`/`tell`/`truncate`, iteration and context managers; `os.listdir`/`makedirs`/`remove`/`rename`/`rmdir`/`getcwd`, `os.path`, `pathlib.Path` (`read_text`, `write_bytes`, `glob`, `rglob`, `mkdir`, ...); `sys.argv` from the host. Written files are reported back to the host (`__zipp_py_vfs_changed`), which the playground shows in its tree |
 | Bundled Python-source modules | `asyncio` (cooperative `EventLoop`, `Future`, `Task`, `TaskGroup`, `run`, `sleep`, `gather`, `create_task`, `ensure_future`, `wait_for`, `wait`, `as_completed`, `shield`, `timeout`/`timeout_at`, `Event`, `Lock`, `Semaphore`, `BoundedSemaphore`, `Condition`, `Barrier`, `Queue`/`LifoQueue`/`PriorityQueue`), `numbers` (PEP 3141 `Number`/`Complex`/`Real`/`Rational`/`Integral` tower), `fractions` (`Fraction` with exact arithmetic and CPython rational hashing), `zipp_gpu` (`crates/zipp-vm/src/lang/python/lib/shared/zipp_gpu.py`): float32 compute graphs (`Graph`, `Tensor`, `submit`, `program`, `to_json`, `execute_locally`) and prepared sessions (`Graph.prepare` -> `Session` with `run`, `run_steps`, `download`, `dispose`: the step validated once, weights and optimizer state carried on the device, several steps per request); `pickle` (reads protocols 0-5, writes protocol 2, with `persistent_load`/`find_class`), `zlib` (zero-dependency RFC 1950/1951 deflate/inflate across levels 0–9), `shutil`, `zipfile` (stored & `ZIP_DEFLATED` with `compresslevel`, zip64 reads, modes `a` and `x`), `pathlib`, `argparse`, `inspect`, `pytest`, 23 Apache-2.0 stdlib modules added in v0.0.38 (`_markupbase`, `html`, `html.entities`, `html.parser`, `urllib`, `urllib.parse`, `urllib.error`, `urllib.response`, `urllib.request`, `warnings`, `codecs`, `logging`, `copyreg`, `threading`, `binascii`, `base64`, `tempfile`, `datetime`, `shlex`, `tomllib`, `importlib.util`, `unittest`, `unittest.mock`), and a `torch` subset (below). Each is registered by name and compiled the first time it is imported (once per process; `crates/zipp-vm/src/lang/python/lib/modules.txt` lists them), so a program pays nothing for the modules it never imports and `importlib.import_module` reaches any of them. `zipp_gpu.py` also runs under CPython, which is how the corpus checks it |
 | `torch` subset | `crates/zipp-vm/src/lang/python/lib/torch*.py` over the runtime's `_zipp_tensor` kernels (contiguous tensors on typed-array storages): dtypes, creation (`tensor`, `zeros`, `ones`, `full`, `arange`, `eye`, `randn`, `rand`, `randint`, `multinomial`, `randperm`), indexing and slicing (basic, advanced, boolean), shape ops (`view`, `reshape`, `permute`, `transpose`, `cat`, `stack`, `roll`, `unsqueeze`, `expand`, ...), elementwise and reduction ops with broadcasting (including `sin`, `cos` and `rsqrt`, and `repeat_interleave`, which together with `outer`/`cat`/`narrow` are what a rotary, grouped-query, RMSNorm decoder needs), `matmul`/`@`/`einsum`, `softmax`/`log_softmax`, comparisons, in-place ops, reverse-mode autograd (`backward`, `autograd.grad`, `no_grad`, `requires_grad`), `nn` (`Module`, `Parameter`, `Sequential`, `ModuleList`, `Linear`, `Embedding`, `Conv1d` with stride 1, `GRUCell`, `LSTMCell`, `LayerNorm`, `Dropout`, activations, the common losses), `nn.functional`, `nn.init`, `nn.utils.clip_grad_norm_`, `optim` (`SGD`, `Adam`, `AdamW`, `RMSprop`, `lr_scheduler.StepLR`), `manual_seed`/`Generator` (seeded and deterministic; sample streams are not guaranteed to match PyTorch's), `save`/`load` of state dicts and tensors in PyTorch's zip checkpoint format (checkpoints written by PyTorch load, and the ones written here load in PyTorch). Everything runs on CPU kernels inside the engine: eager execution is CPU-only; experimental `torch.compile` records supported GPU inference and dense training steps (relu/gelu/sigmoid/tanh, softmax, MSE or fused cross-entropy, SGD with momentum, Adam, AdamW) with asynchronous completion, and `compiled.prepare(x, target)` records a step once as a device-resident session (`step`/`steps` feed only the batch, weights and optimizer state carry on the device, `sync` writes them back into the model and `optimizer.state`, `dispose` frees them; at most 15 parameter tensors with Adam under the protocol's 64 outputs) (see [Torch compatibility](TORCH_COMPATIBILITY.md)) |
 | Host requests | a program can hand its embedder plain-data work (`kind`, `payload`, a callback); the wasm engine exposes them through `takeHostRequests()` and answers through `pythonCall("__zipp_py_deliver", [id, reply])`. `zipp_gpu.Graph.submit` raises `gpu.execute`; `Graph.prepare` and its `Session` raise `gpu.session.create` / `run` / `download` / `dispose`, and the runtime's `_zipp_gpu.request` admits exactly those kinds. Compiled without a host (`zipp py`), `submit` and sessions evaluate with the library's own float32 reference implementation (under Zipp on the tensor kernels, carried tensors staying as storage between steps), so CPython and Zipp agree (`tests/python_corpus/ml_gpu_session.py`, `ml_gpu_prepared.py`) |
@@ -122,6 +123,17 @@ integration date every corpus program matched.
   the value word (larger ones are heap BigInts), and dicts, sets and instance
   attributes live in native tables (`lang/python/vm/py_table.rs`, with
   hidden-class layouts in `lang/python/vm/py_table_layout.rs`).
+  A flat string that matches the first dictionary bucket by identity can
+  skip the rest of the search. For ordinary dictionaries the x86-64 JIT
+  can use one lookup for `d[k] = d[k] + 1` when both values fit the small
+  integer representation. Missing keys, overflow and user-defined methods
+  keep their usual Python behaviour.
+  The native collector can promote the initial Python runtime as a group.
+  This saves tracing it during early instance allocation, although temporary
+  startup objects can then survive until the next major collection. Small
+  attribute buffers are recycled in batches. A counted loop's estimated
+  remaining work can delay the first optional batch without overriding
+  normal collection limits or an explicitly configured nursery budget.
   `ZIPP_PY_PROF=1` prints fused-op hit and slow-path counts, runtime helper
   call counts and the allocation mix at exit.
 - Errors: uncaught exceptions print CPython's traceback (file paths relative
@@ -193,15 +205,36 @@ contents), `pythonCall`, `pythonHas`, `takeUi`, `setPythonInput`,
 `pythonCall("__zipp_py_vfs_changed", [])`; the JavaScript global-slot,
 `callFunction` and `evalInContext` methods reject Python states.
 
+### Native plugin execution
+
+In source builds after v0.0.49, the CLI enables `python-ops` by default.
+The [Python plugin](../../plugins/zipp-lang-python/src/lib.rs) handles
+parsing and imports. When the host advertises [`PYTHON_OPS`](../PLUGIN_ABI_STABILITY.md),
+the shared VM runs guarded Python instructions and supplies native helpers,
+including the dictionary implementation. On older ABI v2 hosts such as
+v0.0.49, or hosts without that feature, the plugin uses standard bytecode
+and JavaScript helpers. The same check applies to lazy imports. In-memory
+and disk caches distinguish modules compiled with different instruction sets.
+
+The plugin reads the standard library’s import graph from a generated
+index. It decompresses source text in groups on the first import of a
+module in each group. Subsequent imports reuse the same text, including
+dynamic imports through `importlib`.
+
 ### The CLI's project runs
 
-The [v0.0.49 Python plugin](../../plugins/zipp-lang-python/src/lib.rs)
+The [Python plugin](../../plugins/zipp-lang-python/src/lib.rs)
 accepts `zipp py FILE [ARGS...]`. For a folder with `main.py`, pass its
 path explicitly, for example `zipp py examples/python/project/main.py`.
-The plugin reads the entry and scans the same directory for sibling
-`.py` modules. It passes the entry path and remaining arguments to
-`sys.argv`. Use `zipp py -` to read Python source from standard input
-without a project folder.
+The CLI uses the script's directory as the project root and passes the
+entry path and remaining arguments to `sys.argv`. It recognises sibling
+`.py` and `.pyw` modules regardless of extension case. It reads data files
+in that directory on demand. The file index allows up to 8 MiB per file
+and 64 MiB in total, with Python sources taking priority.
+
+**File-backed runs can change files on disk.** Run trusted scripts in
+their own project directory. Use `zipp py -` for standard input or
+`zipp py -c CODE` for inline code. Both use an in-memory filesystem.
 
 For a project with nested modules and arbitrary data files, the Wasm
 host can pass a complete file map to `initPythonProject`. The playground
@@ -265,9 +298,18 @@ Rename reports deletion of the old path and a write to the new one. Reading the
 hook drains the change set. Hosts must update their parser with the engine;
 the old tab-separated protocol is no longer supported.
 
-The native plugin in v0.0.49 runs compiled bytecode and consumes its
-output. It does not synchronise the virtual filesystem back to the
-project directory. An embedder that chooses to persist changes owns
-path validation, overwrite policy and deletion handling. The
+In this checkout, `zipp py FILE` flushes project file changes at the end
+of execution, including when the script raises an exception. It checks
+relative paths and refuses links, existing files omitted from the project
+index, and files whose size or modification time changed since indexing.
+The checks assume other processes do not replace paths during writeback.
+The CLI applies writes first and skips deletions if any write was refused
+or failed. It discards incomplete change lists. Multiple file changes
+are not atomic. The virtual filesystem carries contents only. On Unix,
+new files (including new rename destinations) start with owner-only
+permissions and do not preserve the source file's executable bit.
+
+The published v0.0.49 plugin keeps changes in memory. Embedders still
+control how to persist virtual files. The
 [browser playground](../../crates/zipp-wasm/playground/README.md)
 displays changed files in its virtual project tree.

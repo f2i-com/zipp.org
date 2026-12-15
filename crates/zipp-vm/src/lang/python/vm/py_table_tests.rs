@@ -99,6 +99,111 @@ impl Env {
     }
 }
 
+/// Check the shortcut against classification and a full table walk,
+/// including every hash, comparison and probe charged to the script.
+fn check_first_bucket(e: &Env, t: &PyTable, key: Value) {
+    let mut steps = 1;
+    let h = hash_other(&e.heap, None, &e.kinds, key, 0, &mut steps).unwrap();
+    let mut equality = 0;
+    let found = t.walk(h, &mut |i| {
+        native_eq(&e.heap, &e.kinds, t.keys[i], key, &mut equality)
+    }, &mut steps).unwrap();
+    let expected = match found {
+        Lookup::Found(i) => Some(i),
+        Lookup::Absent(_) => None,
+    };
+    let mut actual = 0;
+    let result = native_lookup(&e.heap, &e.kinds, t, key, &mut actual);
+    assert_eq!(result, Some((expected, h)), "key {key:?}");
+    assert_eq!(actual, steps + equality, "key {key:?}");
+}
+
+#[test]
+fn first_integer_bucket_matches_the_full_walk_and_its_charges() {
+    let e = Env::new();
+    let mut t = PyTable::new_dict();
+    let int = |n| Value::small_bigint(n).unwrap();
+    for key in [Value::TRUE, Value::num(2.0), int(-1), int(-2)] {
+        native_set_item(&e.heap, &e.kinds, &mut t, key, key, &mut 0).unwrap();
+    }
+    for n in 3..70 {
+        native_set_item(&e.heap, &e.kinds, &mut t, int(n), int(n), &mut 0).unwrap();
+    }
+    assert!(!t.indices.is_empty());
+    t.remove_at(2); // -2 must still resolve past the tombstone for -1.
+    for n in -3..100 {
+        check_first_bucket(&e, &t, int(n));
+    }
+}
+
+#[test]
+fn first_string_bucket_matches_the_full_walk_and_its_charges() {
+    let mut e = Env::new();
+    let mut t = PyTable::new_dict();
+    let units = [0xe9; 19];
+    let key = e.str_units(&units);
+    let copy = e.str_units(&units);
+    assert_ne!(key, copy);
+    let other = e.str_units(&[0xd800]);
+    // Force a same-hash comparison before key, then delete it and
+    // leave a tombstone in the first bucket.
+    let h = e.hash(key).unwrap();
+    add_hashed(&e.heap, &e.kinds, &mut t, h, other, key, &mut 0).unwrap();
+    native_set_item(&e.heap, &e.kinds, &mut t, key, key, &mut 0).unwrap();
+    check_first_bucket(&e, &t, key);
+    let mut probes = vec![key, copy];
+    for n in 0..80 {
+        let k = e.str_units(&[n]);
+        if n < 48 {
+            native_set_item(&e.heap, &e.kinds, &mut t, k, k, &mut 0).unwrap();
+        }
+        probes.push(k);
+    }
+    assert!(!t.indices.is_empty());
+    check_first_bucket(&e, &t, key);
+    t.remove_at(0);
+    for probe in probes {
+        check_first_bucket(&e, &t, probe);
+    }
+}
+
+#[test]
+fn string_pair_probes_preserve_hash_equality_and_charges() {
+    let mut e = Env::new();
+    let ordinary = e.kinds;
+    let shaped = PyKinds { seq_shape: 9, ..ordinary };
+    let pair = |heap: &mut Heap, a, b| {
+        let items = Value::heap(heap.alloc(HeapObj::Array(vec![a, b])));
+        Value::heap(heap.alloc_finalized_static(
+            crate::vm::py_rt::py_seq_static_plan(), &[shaped.tuple, items], shaped.seq_shape,
+        ))
+    };
+    let units = [0xe9; 19];
+    let a = e.str_units(&units);
+    let copy = e.str_units(&units);
+    let b = e.str_units(&[0xd800, 0x20]);
+    let n = e.int("17");
+    let key = pair(&mut e.heap, a, b);
+    let same = pair(&mut e.heap, a, b);
+    let equal = pair(&mut e.heap, copy, b);
+    let reversed = pair(&mut e.heap, b, a);
+    let mixed = pair(&mut e.heap, a, n);
+    let mut dict = PyTable::new_dict();
+    let h = e.hash(key).unwrap();
+    // An unrelated key in the same hash bucket must not hide a later match.
+    add_hashed(&e.heap, &ordinary, &mut dict, h, reversed, n, &mut 0).unwrap();
+    native_set_item(&e.heap, &ordinary, &mut dict, key, n, &mut 0).unwrap();
+    assert!(string_pair_hash(&e.heap, None, &shaped, key, &mut 0).is_some());
+    for probe in [key, same, equal, reversed, mixed] {
+        let check = |kinds| {
+            let mut steps = 0;
+            let found = native_lookup(&e.heap, kinds, &dict, probe, &mut steps);
+            (found, steps)
+        };
+        assert_eq!(check(&shaped), check(&ordinary));
+    }
+}
+
 /// A Python value, rendered both as Python source and as engine values.
 #[derive(Clone, Debug)]
 enum Spec {

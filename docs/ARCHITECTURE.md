@@ -44,7 +44,25 @@ whole-function integer baseline. Armv7 runs the interpreter. The Wasm
 engines and the separately built native sandbox use the `safe-sandbox`
 profile. See [execution profiles](PROFILES.md) for the differences.
 
-Workspace map:
+## Native PHP and Python plugins
+
+In source builds after v0.0.49, both plugins enable `precompile-runtime`
+by default. Their [build helper](../plugins/runtime_seed.rs) compiles the
+fixed JavaScript runtime into compressed bytecode. At startup the plugin
+loads the global metadata and the entry point, then compiles the user's
+program. It copies the remaining runtime functions directly into the
+output and restores their source text from the bundled JavaScript. Each
+build checks that this produces the same bytes as the ordinary compiler.
+The host validates the complete ZBC before execution.
+
+This trades a larger plugin for less startup work. Only the build script
+depends on `zipp-vm`. The CLI's VM executes the program.
+
+Building either plugin with `--no-default-features` leaves runtime
+compilation to the host. This choice is independent of the CLI's
+[`python-ops` feature](python/FRONTEND.md#native-plugin-execution).
+
+## Workspace map
 
 | Path | Purpose |
 |---|---|

@@ -24,6 +24,9 @@ This document is the normative specification for native dynamic plugins (`.dll`,
          && host->struct_size >= sizeof(ZippHostVtable)
      ```
    - Minor additive extensions within the same major ABI version may ONLY append fields to the end of `ZippHostVtable` and increase `struct_size`. Existing field offsets, calling conventions (`extern "C"`), and `#[repr(C)]` enum discriminants are frozen for the lifetime of an ABI major version.
+   - The optional [`ZippHostWithFeatures`](../crates/zipp-plugin-api/src/abi.rs) extension appends a `uint32_t features` mask after the complete v2 table. Hosts pass `host_vtable_ptr()` to plugin hooks and callbacks. The separate `host_vtable()` accessor exposes only the original prefix.
+   - Plugins MUST check `struct_size >= sizeof(ZippHostWithFeatures)` before reading the mask. Use `ZippHostWithFeatures::supports` in Rust. Treat an absent mask as zero and ignore unknown bits.
+   - Bit 0 (`PYTHON_OPS`) indicates that the host can execute Python instructions and supply native Python helpers when `Program::python_natives` is set. Without that bit, the Python plugin must emit standard bytecode and clear the flag.
 3. **Static descriptor lifetime**:
    - The pointer returned by `zipp_plugin_entry` and every `ZippSlice` inside it (`id`, `display_name`, `version`, `description`, `names_csv`, `extensions_csv`) MUST point to immutable `'static` memory valid for as long as the shared library remains mapped.
    - `zipp_plugin_entry` MUST be pure metadata lookup: it must NOT spawn threads, mutate global host state, or assume any `Vm` exists yet.

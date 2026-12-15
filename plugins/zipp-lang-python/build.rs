@@ -7,6 +7,10 @@ mod pyimports;
 
 use pyimports::ImportStmt;
 
+#[cfg(feature = "precompile-runtime")]
+#[path = "../runtime_seed.rs"]
+mod runtime_seed;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
@@ -51,6 +55,11 @@ fn main() {
     let tensor_js = minify::strip_javascript(&tensor_raw.replace("\r\n", "\n"));
     write_if_changed(&out_rt.join("tensor.js"), "/*ZIPP_PY_TORCH*/");
 
+    // The plugin registers the entire library for lazy imports, including
+    // torch. Its seed must match expand_runtime_marker even for short scripts.
+    #[cfg(feature = "precompile-runtime")]
+    runtime_seed::write(&out, &format!("{base_js}\n{tensor_js}\n\n\n{entry_js}"), "__zipp_py_entry");
+
     write_bytes_if_changed(
         &out.join("py_runtime_base.zlz1"),
         &zipp_plugin_api::lz::compress(base_js.as_bytes()),
@@ -64,11 +73,14 @@ fn main() {
         &zipp_plugin_api::lz::compress(tensor_js.as_bytes()),
     );
 
-    // 2. Pack all 78 comment-stripped stdlib + torch modules into ONE ZLZ1-compressed bundle!
-    //    Binary format: u32 count, then per module: (u32 name_len, name, u32 imp_len, imp, u32 src_len, src).
+    // The frontend needs the import graph up front. Keep bodies compressed
+    // in bounded groups so adjacent files can share compression history.
     println!("cargo:rerun-if-changed={}", lib_dir.display());
     let manifest = std::fs::read_to_string(lib_dir.join("modules.txt")).expect("read lib/modules.txt");
-    let mut entries: Vec<(String, String, String)> = Vec::new();
+    let mut entries = Vec::new();
+    let mut blocks = Vec::new();
+    let mut block = String::new();
+    let mut blob = Vec::new();
     for line in manifest.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -91,23 +103,33 @@ fn main() {
                 }
             });
         }
-        entries.push(((*name).to_owned(), imports.join(";"), stripped));
-    }
-    let mut blob = Vec::with_capacity(2 * 1024 * 1024);
-    blob.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (name, imp, src) in &entries {
-        for s in [name.as_str(), imp.as_str(), src.as_str()] {
-            blob.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            blob.extend_from_slice(s.as_bytes());
+        if !block.is_empty() && block.len() + stripped.len() > 128 * 1024 {
+            blocks.push(pack_block(&mut blob, &mut block));
         }
+        let start = block.len();
+        block.push_str(&stripped);
+        entries.push(format!(
+            "    PackedModule {{ name: {name:?}, imports: {:?}, block: {}, start: {start}, end: {} }},\n",
+            imports.join(";"), blocks.len(), block.len()
+        ));
     }
-    write_bytes_if_changed(
-        &out.join("py_stdlib.zlz1"),
-        &zipp_plugin_api::lz::compress(&blob),
+    blocks.push(pack_block(&mut blob, &mut block));
+    let entries = format!(
+        "static BLOCKS: [Block; {}] = [\n{}];\nstatic MODULES: &[PackedModule] = &[\n{}];\n",
+        blocks.len(), blocks.concat(), entries.concat()
     );
-    // Empty static tables — all 78 modules are supplied lazily via `python_packages::installed()`!
+    write_if_changed(&out.join("stdlib_index.rs"), &entries);
+    write_bytes_if_changed(&out.join("py_stdlib.zlz1"), &blob);
+    // The plugin supplies the import graph via python_packages::installed().
     write_if_changed(&out.join("bundled.rs"), "&[]");
     write_if_changed(&out.join("bundled_torch.rs"), "&[]");
+}
+
+fn pack_block(blob: &mut Vec<u8>, block: &mut String) -> String {
+    let start = blob.len();
+    blob.extend(zipp_plugin_api::lz::compress(block.as_bytes()));
+    block.clear();
+    format!("    Block {{ start: {start}, end: {}, text: OnceLock::new() }},\n", blob.len())
 }
 
 fn write_if_changed(path: &Path, text: &str) {
@@ -124,7 +146,10 @@ fn write_bytes_if_changed(path: &Path, bytes: &[u8]) {
 
 /// Pure-JS implementation of `__zipp_py_table` (CPython-3.13 ordered hash table
 /// split protocol) compiled onto core `zipp.exe`'s shared PGO VM + JIT.
-const PY_TABLE_POLYFILL_JS: &str = r#"function __zipp_py_table(op, a, b, c, d, e) {
+/// Declare the slot without a hoisted function. A declaration would overwrite
+/// the host's native table and give the opcode handlers incompatible objects.
+const PY_TABLE_POLYFILL_JS: &str = r#"var __zipp_py_table;
+if (typeof __zipp_py_table !== "function") __zipp_py_table = function(op, a, b, c, d, e) {
   switch (op) {
     case 23: return new Map();
     case 0: return { __pt: 1, set: !!a, e: [], byH: new Map(), live: 0, ver: 0, get size() { return this.live; } };
@@ -229,6 +254,6 @@ const PY_TABLE_POLYFILL_JS: &str = r#"function __zipp_py_table(op, a, b, c, d, e
     case 22: return a instanceof Map ? a.size : (a && a.__pt ? a.live : 0);
     default: return undefined;
   }
-}
+};
 "#;
 

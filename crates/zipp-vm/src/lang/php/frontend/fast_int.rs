@@ -10,11 +10,11 @@
 //! JS-`Number` companion `FuncProto` named `__php_fi_*`:
 //!
 //! * Self-recursive pure-int functions (e.g. `fib`) use `i32` bounds
-//!   (`±(2^30 - 1024)`) and a dedicated `name_global` slot so ZIPP's Tier-A
+//!   (`Â±(2^30 - 1024)`) and a dedicated `name_global` slot so ZIPP's Tier-A
 //!   native x86-64/AArch64 self-call JIT (`codegen/fn_int.rs`) compiles them
 //!   directly to machine code.
 //! * Loop / local-array / local-object functions and pure-int methods use
-//!   `±(2^52 - 1)` exact IEEE-754 bounds so ZIPP's Tier-C JIT compiles them
+//!   `Â±(2^52 - 1)` exact IEEE-754 bounds so ZIPP's Tier-C JIT compiles them
 //!   to native machine code while staying mathematically bit-exact with PHP
 //!   64-bit integers.
 //!
@@ -22,7 +22,7 @@
 //! * Every argument is guarded at entry to `[-bound, +bound]`.
 //! * Every `+`, `-`, `*`, unary `-`, `++`, `--`, map-get, and method-call result
 //!   `r` is guarded via `JumpIfNotLe(-bound, r, bail)` and
-//!   `JumpIfNotLe(r, +bound, bail)` — which also catches `NaN` / `undefined`
+//!   `JumpIfNotLe(r, +bound, bail)` â€” which also catches `NaN` / `undefined`
 //!   from any bailed callee or missing key.
 //! * Local arrays only accept uniformly typed keys: either `Int` or statically
 //!   proven non-integer ASCII strings (never coerced to integer keys in PHP,
@@ -43,12 +43,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use zipp_phpparse::ast::*;
 
 /// Tier-A self-call exactness bound (`2^30 - 1024`): fits in `LoadInt` (`i32`) so
-/// `codegen/fn_int.rs` admits the whole function, and small `±16` steps plus `a ± b`
+/// `codegen/fn_int.rs` admits the whole function, and small `Â±16` steps plus `a Â± b`
 /// never overflow `i32`.
 pub(super) const TIER_A_BOUND: i64 = (1i64 << 30) - 1024;
 
-/// Tier-C loop exactness bound (`2^52 - 1024`): `a ± b` is `< 2^53` (bit-exact in
-/// IEEE-754 `f64`), small `±16` offsets stay strictly `< 2^52`, and any `a * b`
+/// Tier-C loop exactness bound (`2^52 - 1024`): `a Â± b` is `< 2^53` (bit-exact in
+/// IEEE-754 `f64`), small `Â±16` offsets stay strictly `< 2^52`, and any `a * b`
 /// whose true magnitude is `>= 2^52` rounds to `>= 2^52` and is caught before
 /// precision can ever be lost.
 pub(super) const TIER_C_BOUND: i64 = (1i64 << 52) - 1024;
@@ -138,6 +138,16 @@ struct FastLoop {
     continues: Vec<usize>,
 }
 
+/// A read-only explode() field represented by a range in the original string.
+#[derive(Clone, Copy)]
+struct SplitField {
+    slot: Reg,
+    text: Reg,
+    start: Reg,
+    end: Reg,
+    observes_case: bool,
+}
+
 struct FastIntBuilder {
     name: String,
     fqn_lo: String,
@@ -165,6 +175,7 @@ struct FastIntBuilder {
     local_obj_uses: HashMap<String, LocalObjUsage>,
     /// Map variables currently being iterated by an enclosing `foreach`.
     iterated_maps: HashSet<String>,
+    split_field: Option<SplitField>,
     /// Persistent hoisted `(set_fn_reg, get_fn_reg)` allocated BEFORE `emit_stmts`
     /// so `StmtKind::Expr`'s `next_reg` save/restore never recycles them, while
     /// keeping Tier-C's native `captured method lane` active with zero in-loop `GetProp`!
@@ -461,15 +472,53 @@ impl FastIntBuilder {
 
     fn is_global_builtin(&self, name: &Name, expected: &str) -> bool {
         let (fqn, fb) = self.ns.resolve_function(name);
-        if fqn.trim_start_matches('\\').eq_ignore_ascii_case(expected) {
-            return true;
+        // A namespace fallback can bind a user function before the global builtin.
+        fb.is_none() && fqn.trim_start_matches('\\').eq_ignore_ascii_case(expected)
+    }
+
+    // Snapshot each argument before the next one can reassign the same
+    // local, e.g. f($x, $x = 0). Only temporaries can be reused here.
+    fn emit_int_args(&mut self, args: &[Arg]) -> R<Option<Reg>> {
+        let base = self.alloc_block(args.len() as u16)?;
+        for (i, arg) in args.iter().enumerate() {
+            let saved = self.next_reg;
+            let Some((src, ValKind::Int)) = self.emit_expr(&arg.value)? else {
+                return Ok(None);
+            };
+            self.emit(Instr::Move { dst: base + i as u16, src })?;
+            self.next_reg = saved;
         }
-        if let Some(g) = fb {
-            if g.trim_start_matches('\\').eq_ignore_ascii_case(expected) {
-                return true;
-            }
+        Ok(Some(base))
+    }
+
+    fn call_method(&mut self, obj: Reg, method: &str, args: &[Reg]) -> R<Reg> {
+        let dst = self.alloc()?;
+        let name = self.string_index(method);
+        let argc = args.len() as u16;
+        let saved = self.next_reg;
+        let arg_base = if argc == 0 { obj } else { self.alloc_block(argc)? };
+        for (i, &src) in args.iter().enumerate() {
+            self.emit(Instr::Move { dst: arg_base + i as u16, src })?;
         }
-        false
+        self.emit(Instr::CallMethod { dst, obj, name, arg_base, argc })?;
+        self.next_reg = saved;
+        Ok(dst)
+    }
+
+    fn runtime_method(&mut self, method: &str, args: &[Reg]) -> R<Reg> {
+        let rt = self.alloc()?;
+        self.emit(Instr::LoadGlobal { dst: rt, idx: self.rt_slot })?;
+        self.call_method(rt, method, args)
+    }
+
+    /// JS loose equality against null is true precisely for an absent
+    /// (undefined) or null-valued map entry, matching PHP isset and ??.
+    fn map_entry_missing(&mut self, value: Reg) -> R<Reg> {
+        let null = self.alloc()?;
+        let missing = self.alloc()?;
+        self.emit(Instr::LoadNull { dst: null })?;
+        self.emit(Instr::LooseEq { dst: missing, a: value, b: null })?;
+        Ok(missing)
     }
 
     fn emit_stmts(&mut self, stmts: &[Stmt]) -> R<bool> {
@@ -481,13 +530,45 @@ impl FastIntBuilder {
         Ok(true)
     }
 
+    fn emit_int_return(&mut self, expr: &Expr) -> R<bool> {
+        let saved = self.next_reg;
+        // A conditional return can end both arms directly. Keep the self-call
+        // tier in integer registers and avoid merging branch-local assignments.
+        if self.use_i32_bound {
+            if let ExprKind::Ternary {
+                cond,
+                then_expr: Some(then_expr),
+                else_expr,
+            } = &expr.kind
+            {
+                let Some(j_else) = self.emit_jump_if_false(cond)? else {
+                    return Ok(false);
+                };
+                self.next_reg = saved;
+                let assigned = self.assigned.clone();
+                if !self.emit_int_return(then_expr)? {
+                    return Ok(false);
+                }
+                self.assigned = assigned;
+                self.patch(j_else, self.here());
+                return self.emit_int_return(else_expr);
+            }
+        }
+        let Some((src, ValKind::Int)) = self.emit_expr(expr)? else {
+            return Ok(false);
+        };
+        self.emit(Instr::Return { src })?;
+        self.next_reg = saved;
+        Ok(true)
+    }
+
     fn emit_stmt(&mut self, stmt: &Stmt) -> R<bool> {
         match &stmt.kind {
             StmtKind::Nop => Ok(true),
             StmtKind::Block(body) => self.emit_stmts(body),
             StmtKind::Expr(e) => {
                 let saved = self.next_reg;
-                let ok = self.emit_expr(e)?.is_some();
+                let ok = self.emit_expr_raw(e)?.is_some();
                 self.next_reg = saved;
                 Ok(ok)
             }
@@ -502,18 +583,7 @@ impl FastIntBuilder {
                 self.next_reg = saved;
                 Ok(true)
             }
-            StmtKind::Return(Some(e)) => {
-                let saved = self.next_reg;
-                let Some((r, kind)) = self.emit_expr(e)? else {
-                    return Ok(false);
-                };
-                if kind != ValKind::Int {
-                    return Ok(false);
-                }
-                self.emit(Instr::Return { src: r })?;
-                self.next_reg = saved;
-                Ok(true)
-            }
+            StmtKind::Return(Some(e)) => self.emit_int_return(e),
             StmtKind::If {
                 cond,
                 then_body,
@@ -610,7 +680,8 @@ impl FastIntBuilder {
                     self.patch(c, cond_ip);
                 }
                 let saved = self.next_reg;
-                let Some((cr, _)) = self.emit_expr(cond)? else {
+                // PHP treats the string "0" as false, unlike JS.
+                let Some((cr, ValKind::Int | ValKind::Bool | ValKind::Null)) = self.emit_expr(cond)? else {
                     return Ok(false);
                 };
                 self.emit(Instr::JumpIfTrue {
@@ -633,7 +704,7 @@ impl FastIntBuilder {
             } => {
                 for e in init {
                     let saved = self.next_reg;
-                    if self.emit_expr(e)?.is_none() {
+                    if self.emit_expr_raw(e)?.is_none() {
                         return Ok(false);
                     }
                     self.next_reg = saved;
@@ -644,7 +715,7 @@ impl FastIntBuilder {
                 if !cond.is_empty() {
                     for e in &cond[..cond.len() - 1] {
                         let saved = self.next_reg;
-                        if self.emit_expr(e)?.is_none() {
+                        if self.emit_expr_raw(e)?.is_none() {
                             return Ok(false);
                         }
                         self.next_reg = saved;
@@ -670,7 +741,7 @@ impl FastIntBuilder {
                 }
                 for e in step {
                     let saved = self.next_reg;
-                    if self.emit_expr(e)?.is_none() {
+                    if self.emit_expr_raw(e)?.is_none() {
                         return Ok(false);
                     }
                     self.next_reg = saved;
@@ -697,6 +768,53 @@ impl FastIntBuilder {
             } => {
                 if *by_ref || self.use_i32_bound {
                     return Ok(false);
+                }
+                if let ExprKind::Call {
+                    callee: Callee::Name(name),
+                    args: CallArgs::Normal(args),
+                } = &expr.kind
+                {
+                    if key.is_some()
+                        || !self.is_global_builtin(name, "explode")
+                        || args.len() != 2
+                        || args.iter().any(|arg| arg.unpack || arg.name.is_some())
+                        || !matches!(&args[0].value.kind, ExprKind::String(sep) if sep.is_ascii() && !sep.is_empty())
+                    {
+                        return Ok(false);
+                    }
+                    let ExprKind::Var(vname) = &value.kind else { return Ok(false) };
+                    let Some(&vreg) = self.locals.get(vname) else { return Ok(false) };
+                    let saved = self.next_reg;
+                    let saved_assigned = self.assigned.clone();
+                    let ExprKind::String(sep) = &args[0].value.kind else { return Ok(false) };
+                    let source = &args[1].value;
+                    let stream = sep.len() == 1
+                        && self.split_field.is_none()
+                        && !self.assigned.contains(vname)
+                        && !expr_mutates_var(source, vname)
+                        && !stmts_mutate_var(body, vname);
+                    let (source, fold) = if stream && !sep.as_bytes()[0].is_ascii_alphabetic() {
+                        self.ascii_case_source(source)
+                    } else {
+                        (source, None)
+                    };
+                    let Some((text, ValKind::AsciiStr { .. })) = self.emit_expr(source)? else {
+                        return Ok(false);
+                    };
+                    let part = ValKind::AsciiStr { non_int_key: false, non_empty: false };
+                    if !self.record_var_kind(vname, part) {
+                        return Ok(false);
+                    }
+                    let ok = if stream {
+                        self.emit_split_loop(text, fold, sep.as_bytes()[0], vname, vreg, body)?
+                    } else {
+                        let sep = self.load_str(sep)?;
+                        let vals = self.call_method(text, "split", &[sep])?;
+                        self.emit_values_loop(vals, None, vname, vreg, body)?
+                    };
+                    self.assigned = saved_assigned;
+                    self.next_reg = saved;
+                    return Ok(ok);
                 }
                 let ExprKind::Var(mname) = &expr.kind else {
                     return Ok(false);
@@ -777,8 +895,6 @@ impl FastIntBuilder {
                 })?;
                 let ks = self.alloc()?;
                 let vs = self.alloc()?;
-                let len = self.alloc()?;
-                let idx = self.alloc()?;
                 {
                     let t_saved = self.next_reg;
                     let z0 = self.alloc()?;
@@ -795,70 +911,16 @@ impl FastIntBuilder {
                         obj: kv,
                         key: z1,
                     })?;
-                    let len_atom = self.string_index("length");
-                    self.emit(Instr::GetProp {
-                        dst: len,
-                        obj: vs,
-                        name: len_atom,
-                    })?;
-                    self.emit(Instr::LoadInt { dst: idx, val: 0 })?;
                     self.next_reg = t_saved;
                 }
 
-                let head = self.here();
-                let exit = self.emit(Instr::JumpIfNotLt {
-                    a: idx,
-                    b: len,
-                    target: 0,
-                })?;
-                if let Some((ref kname, kreg)) = key_binding {
-                    self.emit(Instr::GetIndex {
-                        dst: kreg,
-                        obj: ks,
-                        key: idx,
-                    })?;
-                    self.assigned.insert(kname.clone());
-                }
-                self.emit(Instr::GetIndex {
-                    dst: vreg,
-                    obj: vs,
-                    key: idx,
-                })?;
-                self.assigned.insert(vname.clone());
-
-                self.loops.push(FastLoop {
-                    breaks: Vec::new(),
-                    continues: Vec::new(),
-                });
                 self.iterated_maps.insert(mname.clone());
-                let body_ok = self.emit_stmts(body)?;
+                let binding = key_binding.as_ref().map(|(k, r)| (k.as_str(), *r, ks));
+                let ok = self.emit_values_loop(vs, binding, vname, vreg, body)?;
                 self.iterated_maps.remove(mname);
-                if !body_ok {
-                    return Ok(false);
-                }
-
-                let step_ip = self.here();
-                let lp = self.loops.pop().unwrap();
-                for c in lp.continues {
-                    self.patch(c, step_ip);
-                }
-                self.emit(Instr::AddInt {
-                    dst: idx,
-                    a: idx,
-                    imm: 1,
-                    upd: true,
-                })?;
-                self.emit(Instr::Jump {
-                    target: head as u32,
-                })?;
-                let end = self.here();
-                self.patch(exit, end);
-                for b in lp.breaks {
-                    self.patch(b, end);
-                }
                 self.assigned = saved_assigned;
                 self.next_reg = saved_outer;
-                Ok(true)
+                Ok(ok)
             }
             StmtKind::Break(lvl_expr) => {
                 let lvl = match lvl_expr {
@@ -896,6 +958,229 @@ impl FastIntBuilder {
             }
             _ => Ok(false),
         }
+    }
+
+    /// A case conversion preserves ASCII length and non-letter delimiters.
+    /// Keep its argument evaluation and omit the conversion only if the
+    /// loop never reads the actual text or trims letters.
+    fn ascii_case_source<'a>(&self, expr: &'a Expr) -> (&'a Expr, Option<&'static str>) {
+        if let ExprKind::Call {
+            callee: Callee::Name(n),
+            args: CallArgs::Normal(args),
+        } = &expr.kind
+        {
+            if args.len() == 1 && !args[0].unpack && args[0].name.is_none() {
+                if self.is_global_builtin(n, "strtolower") {
+                    return (&args[0].value, Some("toLowerCase"));
+                }
+                if self.is_global_builtin(n, "strtoupper") {
+                    return (&args[0].value, Some("toUpperCase"));
+                }
+            }
+        }
+        (expr, None)
+    }
+
+    /// Stream a by-value foreach over an ASCII explode() with a single-byte
+    /// delimiter. Snapshot the source in case the body reassigns it. The
+    /// binding is new, read-only and cannot escape the loop in this lane.
+    fn emit_split_loop(
+        &mut self,
+        source: Reg,
+        fold: Option<&str>,
+        separator: u8,
+        vname: &str,
+        slot: Reg,
+        body: &[Stmt],
+    ) -> R<bool> {
+        let text = self.alloc()?;
+        let len = self.alloc()?;
+        let start = self.alloc()?;
+        let end = self.alloc()?;
+        let sep = self.alloc()?;
+        let snapshot = self.emit(Instr::Move { dst: text, src: source })?;
+        let name = self.string_index("length");
+        self.emit(Instr::GetProp { dst: len, obj: text, name })?;
+        self.emit(Instr::LoadInt { dst: sep, val: i32::from(separator) })?;
+        self.emit(Instr::LoadInt { dst: start, val: 0 })?;
+        self.emit(Instr::LoadInt { dst: end, val: 0 })?;
+        let scan = self.here();
+        let final_field = self.emit(Instr::JumpIfNotLt { a: end, b: len, target: 0 })?;
+        let code = self.call_method(text, "charCodeAt", &[end])?;
+        let eq = self.alloc()?;
+        self.emit(Instr::Eq { dst: eq, a: code, b: sep })?;
+        let found = self.emit(Instr::JumpIfTrue { cond: eq, target: 0 })?;
+        self.emit(Instr::AddInt { dst: end, a: end, imm: 1, upd: true })?;
+        self.emit(Instr::Jump { target: scan as u32 })?;
+        self.patch(found, self.here());
+        self.patch(final_field, self.here());
+
+        self.assigned.insert(vname.to_owned());
+        self.split_field = Some(SplitField { slot, text, start, end, observes_case: false });
+        self.loops.push(FastLoop { breaks: Vec::new(), continues: Vec::new() });
+        let ok = self.emit_stmts(body)?;
+        let field = self.split_field.take().unwrap();
+        if let Some(method) = fold.filter(|_| field.observes_case) {
+            let name = self.string_index(method);
+            self.code[snapshot] = Instr::CallMethod {
+                dst: text,
+                obj: source,
+                name,
+                arg_base: source,
+                argc: 0,
+            };
+        }
+        let lp = self.loops.pop().unwrap();
+        if !ok {
+            return Ok(false);
+        }
+        for c in lp.continues {
+            self.patch(c, self.here());
+        }
+        // Empty input and a trailing delimiter both yield a final empty field.
+        let exit = self.emit(Instr::JumpIfNotLt { a: end, b: len, target: 0 })?;
+        self.emit(Instr::AddInt { dst: end, a: end, imm: 1, upd: true })?;
+        self.emit(Instr::Move { dst: start, src: end })?;
+        self.emit(Instr::Jump { target: scan as u32 })?;
+        self.patch(exit, self.here());
+        for b in lp.breaks {
+            self.patch(b, self.here());
+        }
+        Ok(true)
+    }
+
+    fn split_field_for(&mut self, expr: &Expr, observes_case: bool) -> Option<SplitField> {
+        let field = self.split_field.as_mut()?;
+        let ExprKind::Var(name) = &expr.kind else { return None };
+        if self.locals.get(name) != Some(&field.slot) {
+            return None;
+        }
+        field.observes_case |= observes_case;
+        Some(*field)
+    }
+
+    /// For strlen(trim($s, $literal)), scan the two ends in place. PHP
+    /// strings here are proven ASCII, so the code-unit distance is exact.
+    /// Long character lists and range syntax stay on the runtime path.
+    fn trimmed_len(&mut self, expr: &Expr, mask: &[u8]) -> R<Option<(Reg, ValKind)>> {
+        let lo = self.alloc()?;
+        let hi = self.alloc()?;
+        let text = if let Some(field) = self.split_field_for(expr, mask.iter().any(u8::is_ascii_alphabetic)) {
+            self.emit(Instr::Move { dst: lo, src: field.start })?;
+            self.emit(Instr::Move { dst: hi, src: field.end })?;
+            field.text
+        } else {
+            let Some((text, ValKind::AsciiStr { .. })) = self.emit_expr(expr)? else {
+                return Ok(None);
+            };
+            self.emit(Instr::LoadInt { dst: lo, val: 0 })?;
+            let name = self.string_index("length");
+            self.emit(Instr::GetProp { dst: hi, obj: text, name })?;
+            text
+        };
+        for left in [true, false] {
+            let saved = self.next_reg;
+            let head = self.here();
+            let empty = self.emit(Instr::JumpIfNotLt { a: lo, b: hi, target: 0 })?;
+            let pos = if left {
+                lo
+            } else {
+                let last = self.alloc()?;
+                self.emit(Instr::AddInt { dst: last, a: hi, imm: -1, upd: true })?;
+                last
+            };
+            let code = self.call_method(text, "charCodeAt", &[pos])?;
+            let ch = self.alloc()?;
+            let eq = self.alloc()?;
+            let mut matches = Vec::new();
+            for &byte in mask {
+                self.emit(Instr::LoadInt { dst: ch, val: i32::from(byte) })?;
+                self.emit(Instr::Eq { dst: eq, a: code, b: ch })?;
+                matches.push(self.emit(Instr::JumpIfTrue { cond: eq, target: 0 })?);
+            }
+            let stop = self.emit(Instr::Jump { target: 0 })?;
+            for jump in matches {
+                self.patch(jump, self.here());
+            }
+            if left {
+                self.emit(Instr::AddInt { dst: lo, a: lo, imm: 1, upd: true })?;
+            } else {
+                self.emit(Instr::Move { dst: hi, src: pos })?;
+            }
+            self.emit(Instr::Jump { target: head as u32 })?;
+            self.patch(stop, self.here());
+            self.patch(empty, self.here());
+            self.next_reg = saved;
+        }
+        let dst = self.alloc()?;
+        self.emit(Instr::Sub { dst, a: hi, b: lo })?;
+        Ok(Some((dst, ValKind::Int)))
+    }
+
+    /// Iterate packed string values or an immutable snapshot of a local map.
+    fn emit_values_loop(
+        &mut self,
+        vs: Reg,
+        key_binding: Option<(&str, Reg, Reg)>,
+        vname: &str,
+        vreg: Reg,
+        body: &[Stmt],
+    ) -> R<bool> {
+        let len = self.alloc()?;
+        let idx = self.alloc()?;
+        let name = self.string_index("length");
+        self.emit(Instr::GetProp { dst: len, obj: vs, name })?;
+        self.emit(Instr::LoadInt { dst: idx, val: 0 })?;
+        let head = self.here();
+        let exit = self.emit(Instr::JumpIfNotLt {
+            a: idx,
+            b: len,
+            target: 0,
+        })?;
+        if let Some((kname, kreg, ks)) = key_binding {
+            self.emit(Instr::GetIndex {
+                dst: kreg,
+                obj: ks,
+                key: idx,
+            })?;
+            self.assigned.insert(kname.to_owned());
+        }
+        self.emit(Instr::GetIndex {
+            dst: vreg,
+            obj: vs,
+            key: idx,
+        })?;
+        self.assigned.insert(vname.to_owned());
+
+        self.loops.push(FastLoop {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        let body_ok = self.emit_stmts(body)?;
+        if !body_ok {
+            return Ok(false);
+        }
+
+        let step_ip = self.here();
+        let lp = self.loops.pop().unwrap();
+        for c in lp.continues {
+            self.patch(c, step_ip);
+        }
+        self.emit(Instr::AddInt {
+            dst: idx,
+            a: idx,
+            imm: 1,
+            upd: true,
+        })?;
+        self.emit(Instr::Jump {
+            target: head as u32,
+        })?;
+        let end = self.here();
+        self.patch(exit, end);
+        for b in lp.breaks {
+            self.patch(b, end);
+        }
+        Ok(true)
     }
 
     /// Emit a fused conditional branch (`JumpIfNotLt` / `JumpIfNotLe` / `JumpIfFalse`)
@@ -970,7 +1255,23 @@ impl FastIntBuilder {
         Some((vreg, atom))
     }
 
+    /// An assignment, cast or interpolated string can reuse a local register.
+    /// Its result must survive evaluation of a later operand that changes the
+    /// same local. Only a bare variable has PHP's deferred read semantics.
     fn emit_expr(&mut self, expr: &Expr) -> R<Option<(Reg, ValKind)>> {
+        let saved = self.next_reg;
+        let Some((reg, kind)) = self.emit_expr_raw(expr)? else {
+            return Ok(None);
+        };
+        if reg < saved && !matches!(expr.kind, ExprKind::Var(_)) {
+            let dst = self.alloc()?;
+            self.emit(Instr::Move { dst, src: reg })?;
+            return Ok(Some((dst, kind)));
+        }
+        Ok(Some((reg, kind)))
+    }
+
+    fn emit_expr_raw(&mut self, expr: &Expr) -> R<Option<(Reg, ValKind)>> {
         match &expr.kind {
             ExprKind::Null => {
                 if self.use_i32_bound {
@@ -987,6 +1288,20 @@ impl FastIntBuilder {
                 let dst = self.alloc()?;
                 self.emit(Instr::LoadBool { dst, val: *b })?;
                 Ok(Some((dst, ValKind::Bool)))
+            }
+            ExprKind::Cast { kind: CastKind::Int, expr } if !self.use_i32_bound => {
+                let Some((v, kind)) = self.emit_expr(expr)? else { return Ok(None) };
+                match kind {
+                    ValKind::Int => Ok(Some((v, ValKind::Int))),
+                    ValKind::AsciiStr { .. } => {
+                        // Keep PHP's leading-numeric and overflow rules. A result
+                        // outside the exact-number envelope replays in the full VM.
+                        let dst = self.runtime_method("intNumber", &[v])?;
+                        self.emit_range_guard(dst)?;
+                        Ok(Some((dst, ValKind::Int)))
+                    }
+                    _ => Ok(None),
+                }
             }
             ExprKind::Int(v) => {
                 let bound = if self.use_i32_bound {
@@ -1170,6 +1485,10 @@ impl FastIntBuilder {
                 if matches!(kind, ValKind::LocalMap(_, _) | ValKind::LocalObj) {
                     return Ok(None);
                 }
+                if let Some(field) = self.split_field_for(expr, true) {
+                    let slice = self.call_method(field.text, "slice", &[field.start, field.end])?;
+                    return Ok(Some((slice, kind)));
+                }
                 Ok(Some((reg, kind)))
             }
             ExprKind::Prop {
@@ -1284,7 +1603,8 @@ impl FastIntBuilder {
                     Ok(Some((dst, ValKind::Int)))
                 }
                 UnaryOp::Not => {
-                    let Some((r, _)) = self.emit_expr(inner)? else {
+                    // Strict equality to the integer zero only negates integers.
+                    let Some((r, ValKind::Int)) = self.emit_expr(inner)? else {
                         return Ok(None);
                     };
                     let z = self.alloc()?;
@@ -1399,6 +1719,14 @@ impl FastIntBuilder {
                         (MapKeyKind::Unknown | MapKeyKind::Int, ValKind::Int) => MapKeyKind::Int,
                         _ => return Ok(None),
                     };
+                    // A first write can read the same empty map through ??.
+                    // Nested writes can change its shape or rebind it altogether.
+                    if expr_mutates_var(kexpr, mname) || expr_mutates_var(value, mname) {
+                        return Ok(None);
+                    }
+                    if mkk == MapKeyKind::Unknown {
+                        self.var_kinds.insert(mname.clone(), ValKind::LocalMap(new_mkk, mvk));
+                    }
                     let Some((vr, vk)) = self.emit_expr(value)? else {
                         return Ok(None);
                     };
@@ -1529,25 +1857,32 @@ impl FastIntBuilder {
                                 dst: r_rt,
                                 idx: self.rt_slot,
                             })?;
+                            // Evaluate all items against the old binding before
+                            // publishing a replacement array to the local.
+                            let map = if self.assigned.contains(name) && !items.is_empty() {
+                                self.alloc()?
+                            } else {
+                                vreg
+                            };
                             let nm_atom = self.string_index("__newMap");
                             self.emit(Instr::CallMethod {
-                                dst: vreg,
+                                dst: map,
                                 obj: r_rt,
                                 name: nm_atom,
-                                arg_base: vreg,
+                                arg_base: map,
                                 argc: 0,
                             })?;
                             let set_atom = self.string_index("set");
                             let set_callee = if let Some((set_reg, get_reg)) = self.map_method_regs {
                                 self.emit(Instr::GetProp {
                                     dst: set_reg,
-                                    obj: vreg,
+                                    obj: map,
                                     name: set_atom,
                                 })?;
                                 let get_atom = self.string_index("get");
                                 self.emit(Instr::GetProp {
                                     dst: get_reg,
-                                    obj: vreg,
+                                    obj: map,
                                     name: get_atom,
                                 })?;
                                 set_reg
@@ -1555,7 +1890,7 @@ impl FastIntBuilder {
                                 let c = self.alloc()?;
                                 self.emit(Instr::GetProp {
                                     dst: c,
-                                    obj: vreg,
+                                    obj: map,
                                     name: set_atom,
                                 })?;
                                 c
@@ -1610,12 +1945,15 @@ impl FastIntBuilder {
                                 self.emit(Instr::CallWithThis {
                                     dst: tmp,
                                     callee: set_callee,
-                                    this_v: vreg,
+                                    this_v: map,
                                     arg_base,
                                     argc: 2,
                                     name: set_atom,
                                 })?;
                                 self.next_reg = item_saved;
+                            }
+                            if map != vreg {
+                                self.emit(Instr::Move { dst: vreg, src: map })?;
                             }
                             if !self.record_var_kind(name, ValKind::LocalMap(mkk, mvk)) {
                                 return Ok(None);
@@ -2300,21 +2638,11 @@ impl FastIntBuilder {
                             argc: 1,
                             name: get_atom,
                         })?;
-                        let u = self.alloc()?;
-                        self.emit(Instr::LoadUndefined { dst: u })?;
-                        let is_u = self.alloc()?;
-                        self.emit(Instr::Eq { dst: is_u, a: raw, b: u })?;
-                        let j_rhs1 = self.emit(Instr::JumpIfTrue { cond: is_u, target: 0 })?;
-                        let n = self.alloc()?;
-                        self.emit(Instr::LoadNull { dst: n })?;
-                        let is_n = self.alloc()?;
-                        self.emit(Instr::Eq { dst: is_n, a: raw, b: n })?;
-                        let j_rhs2 = self.emit(Instr::JumpIfTrue { cond: is_n, target: 0 })?;
-                        let j_hit = self.emit(Instr::Jump { target: 0 })?;
+                        let missing = self.map_entry_missing(raw)?;
+                        let j_hit = self.emit(Instr::JumpIfFalse { cond: missing, target: 0 })?;
 
-                        let rhs_ip = self.here();
-                        self.patch(j_rhs1, rhs_ip);
-                        self.patch(j_rhs2, rhs_ip);
+                        // A present key skips all side effects of the default.
+                        let assigned = self.assigned.clone();
                         let saved_rhs = self.next_reg;
                         let Some((rv, rkind)) = self.emit_expr(right)? else {
                             return Ok(None);
@@ -2324,6 +2652,7 @@ impl FastIntBuilder {
                         }
                         self.emit(Instr::Move { dst, src: rv })?;
                         self.next_reg = saved_rhs;
+                        self.assigned = assigned;
                         let j_done = self.emit(Instr::Jump { target: 0 })?;
 
                         let hit_ip = self.here();
@@ -2348,6 +2677,8 @@ impl FastIntBuilder {
                 }
                 let dst = self.alloc()?;
                 self.emit(Instr::LoadBool { dst, val: false })?;
+                // A missing item short-circuits all remaining index expressions.
+                let assigned = self.assigned.clone();
                 let mut false_jumps = Vec::new();
                 for item in list {
                     match &item.kind {
@@ -2402,16 +2733,8 @@ impl FastIntBuilder {
                                 argc: 1,
                                 name: get_atom,
                             })?;
-                            let u = self.alloc()?;
-                            self.emit(Instr::LoadUndefined { dst: u })?;
-                            let is_u = self.alloc()?;
-                            self.emit(Instr::Eq { dst: is_u, a: raw, b: u })?;
-                            false_jumps.push(self.emit(Instr::JumpIfTrue { cond: is_u, target: 0 })?);
-                            let n = self.alloc()?;
-                            self.emit(Instr::LoadNull { dst: n })?;
-                            let is_n = self.alloc()?;
-                            self.emit(Instr::Eq { dst: is_n, a: raw, b: n })?;
-                            false_jumps.push(self.emit(Instr::JumpIfTrue { cond: is_n, target: 0 })?);
+                            let missing = self.map_entry_missing(raw)?;
+                            false_jumps.push(self.emit(Instr::JumpIfTrue { cond: missing, target: 0 })?);
                         }
                         ExprKind::Var(vname) => {
                             if !self.assigned.contains(vname) {
@@ -2433,6 +2756,7 @@ impl FastIntBuilder {
                 for j in false_jumps {
                     self.patch(j, end);
                 }
+                self.assigned = assigned;
                 Ok(Some((dst, ValKind::Bool)))
             }
             ExprKind::Ternary {
@@ -2448,6 +2772,7 @@ impl FastIntBuilder {
                     return Ok(None);
                 };
                 let saved = self.next_reg;
+                let assigned = self.assigned.clone();
                 let Some((tr, tk)) = self.emit_expr(te)? else {
                     return Ok(None);
                 };
@@ -2459,9 +2784,11 @@ impl FastIntBuilder {
                 let j_done = self.emit(Instr::Jump { target: 0 })?;
                 let else_ip = self.here();
                 self.patch(j_else, else_ip);
+                let then_assigned = std::mem::replace(&mut self.assigned, assigned);
                 let Some((er, ek)) = self.emit_expr(else_expr)? else {
                     return Ok(None);
                 };
+                self.assigned.retain(|name| then_assigned.contains(name));
                 let Some(merged) = tk.compatible_with(ek) else {
                     return Ok(None);
                 };
@@ -2506,20 +2833,9 @@ impl FastIntBuilder {
                     };
                     r
                 } else {
-                    let mut evaluated = Vec::with_capacity(list.len());
-                    for a in list {
-                        let Some((r, ValKind::Int)) = self.emit_expr(&a.value)? else {
-                            return Ok(None);
-                        };
-                        evaluated.push(r);
-                    }
-                    let base = self.alloc_block(argc)?;
-                    for (i, r) in evaluated.into_iter().enumerate() {
-                        self.emit(Instr::Move {
-                            dst: base + i as u16,
-                            src: r,
-                        })?;
-                    }
+                    let Some(base) = self.emit_int_args(list)? else {
+                        return Ok(None);
+                    };
                     base
                 };
                 let dst = self.alloc()?;
@@ -2543,8 +2859,63 @@ impl FastIntBuilder {
                 if list.iter().any(|a| a.unpack || a.name.is_some()) {
                     return Ok(None);
                 }
+                if !self.use_i32_bound && (1..=2).contains(&list.len()) {
+                    let trim = self.is_global_builtin(n, "trim");
+                    let lower = list.len() == 1 && self.is_global_builtin(n, "strtolower");
+                    let upper = list.len() == 1 && self.is_global_builtin(n, "strtoupper");
+                    let substr = list.len() == 2 && self.is_global_builtin(n, "substr");
+                    if trim || lower || upper || substr {
+                        let Some((sr, ValKind::AsciiStr { .. })) = self.emit_expr(&list[0].value)?
+                        else { return Ok(None) };
+                        let dst = if lower || upper {
+                            self.call_method(sr, if lower { "toLowerCase" } else { "toUpperCase" }, &[])?
+                        } else if list.len() == 1 {
+                            self.runtime_method("trim", &[sr])?
+                        } else {
+                            let Some((arg, kind)) = self.emit_expr(&list[1].value)? else {
+                                return Ok(None);
+                            };
+                            if substr && kind == ValKind::Int {
+                                self.call_method(sr, "slice", &[arg])?
+                            } else if trim && matches!(kind, ValKind::AsciiStr { .. }) {
+                                self.runtime_method("trim", &[sr, arg])?
+                            } else {
+                                return Ok(None);
+                            }
+                        };
+                        return Ok(Some((dst, ValKind::AsciiStr { non_empty: false, non_int_key: false })));
+                    }
+                }
                 // `strlen($asciiStr)` -> direct `s.length`!
                 if !self.use_i32_bound && list.len() == 1 && self.is_global_builtin(n, "strlen") {
+                    if let Some(field) = self.split_field_for(&list[0].value, false) {
+                        let dst = self.alloc()?;
+                        self.emit(Instr::Sub { dst, a: field.end, b: field.start })?;
+                        return Ok(Some((dst, ValKind::Int)));
+                    }
+                    if let ExprKind::Call {
+                        callee: Callee::Name(trim),
+                        args: CallArgs::Normal(args),
+                    } = &list[0].value.kind
+                    {
+                        if self.is_global_builtin(trim, "trim")
+                            && args.iter().all(|a| !a.unpack && a.name.is_none())
+                        {
+                            let mask = match args.as_slice() {
+                                [_] => Some(&b" \t\n\r\0\x0b"[..]),
+                                [_, arg] => match &arg.value.kind {
+                                    ExprKind::String(s) if s.len() <= 6 && s.is_ascii() && !s.contains("..") => {
+                                        Some(s.as_bytes())
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(mask) = mask {
+                                return self.trimmed_len(&args[0].value, mask);
+                            }
+                        }
+                    }
                     let Some((sr, ValKind::AsciiStr { .. })) = self.emit_expr(&list[0].value)?
                     else {
                         return Ok(None);
@@ -2596,20 +2967,9 @@ impl FastIntBuilder {
                     };
                     r
                 } else {
-                    let mut evaluated = Vec::with_capacity(list.len());
-                    for a in list {
-                        let Some((r, ValKind::Int)) = self.emit_expr(&a.value)? else {
-                            return Ok(None);
-                        };
-                        evaluated.push(r);
-                    }
-                    let base = self.alloc_block(argc)?;
-                    for (i, r) in evaluated.into_iter().enumerate() {
-                        self.emit(Instr::Move {
-                            dst: base + i as u16,
-                            src: r,
-                        })?;
-                    }
+                    let Some(base) = self.emit_int_args(list)? else {
+                        return Ok(None);
+                    };
                     base
                 };
                 let dst = self.alloc()?;
@@ -2625,6 +2985,9 @@ impl FastIntBuilder {
                     arg_base,
                     argc,
                 })?;
+                // A child can bail with undefined on overflow. Propagate it
+                // before a comparison or truth test can turn it into false.
+                self.emit_range_guard(dst)?;
                 Ok(Some((dst, ValKind::Int)))
             }
             _ => Ok(None),
@@ -2721,10 +3084,16 @@ fn target_root_var(e: &Expr) -> Option<&str> {
 fn expr_mutates_var(expr: &Expr, name: &str) -> bool {
     match &expr.kind {
         ExprKind::Assign { target, value, .. } => {
-            target_root_var(target) == Some(name) || expr_mutates_var(value, name)
+            target_root_var(target) == Some(name)
+                || expr_mutates_var(target, name)
+                || expr_mutates_var(value, name)
         }
         ExprKind::Binary { left, right, .. } => {
             expr_mutates_var(left, name) || expr_mutates_var(right, name)
+        }
+        ExprKind::Cast { expr, .. } => expr_mutates_var(expr, name),
+        ExprKind::Index { target, index } => {
+            expr_mutates_var(target, name) || index.as_deref().is_some_and(|i| expr_mutates_var(i, name))
         }
         ExprKind::Unary { op, expr: inner } => {
             if matches!(
@@ -2943,7 +3312,7 @@ fn collect_local_obj_uses(
                 scan_expr(left, true, new_counts, disqualified, uses);
                 scan_expr(right, true, new_counts, disqualified, uses);
             }
-            ExprKind::Unary { expr: inner, .. } => {
+            ExprKind::Unary { expr: inner, .. } | ExprKind::Cast { expr: inner, .. } => {
                 scan_expr(inner, true, new_counts, disqualified, uses);
             }
             ExprKind::Index { target, index } => {
@@ -3081,6 +3450,11 @@ fn expr_has_self_call(expr: &Expr, fqn_lo: &str, ns: &NsResolver) -> bool {
         ExprKind::Binary { left, right, .. } => {
             expr_has_self_call(left, fqn_lo, ns) || expr_has_self_call(right, fqn_lo, ns)
         }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_has_self_call(cond, fqn_lo, ns)
+                || then_expr.as_deref().is_some_and(|e| expr_has_self_call(e, fqn_lo, ns))
+                || expr_has_self_call(else_expr, fqn_lo, ns)
+        }
         ExprKind::Unary { expr: e, .. } => expr_has_self_call(e, fqn_lo, ns),
         ExprKind::Assign { value, .. } => expr_has_self_call(value, fqn_lo, ns),
         _ => false,
@@ -3216,6 +3590,7 @@ pub(super) fn try_compile_fast_int(
         assigned,
         local_obj_uses,
         iterated_maps: HashSet::new(),
+        split_field: None,
         map_method_regs: None,
         loops: Vec::new(),
         bails: Vec::new(),
@@ -3349,6 +3724,7 @@ pub(super) fn try_compile_fast_method(
         assigned,
         local_obj_uses: HashMap::new(),
         iterated_maps: HashSet::new(),
+        split_field: None,
         map_method_regs: None,
         loops: Vec::new(),
         bails: Vec::new(),
@@ -3395,4 +3771,32 @@ pub(super) fn try_compile_fast_method(
         arity: builder.param_count,
         returns_int: !is_void,
     }))
+}
+
+#[cfg(all(test, feature = "php"))]
+#[test]
+fn recursive_ternary_and_array_cache_have_valid_global_slots() {
+    let program = super::compile(
+        r#"<?php
+        function steps(int $n): int { return $n < 1 ? 0 : 1 + steps($n - 1); }
+        $a = ['n' => 8];
+        echo steps($a['n']);
+        "#,
+    )
+    .unwrap();
+    zipp_bytecode::validate::validate_program(&program).unwrap();
+    let slot = program
+        .functions
+        .iter()
+        .find(|f| f.name == "__php_fi_steps")
+        .expect("recursive integer companion")
+        .name_global
+        .unwrap();
+    assert!(program.global_names[slot as usize].starts_with("__php_fi_steps_"));
+    let cache = program
+        .global_names
+        .iter()
+        .position(|name| name.starts_with("__php_ca_"))
+        .expect("hoisted constant array") as u32;
+    assert!(program.hoisted_globals.contains(&cache));
 }

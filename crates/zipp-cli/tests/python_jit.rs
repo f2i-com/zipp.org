@@ -1,6 +1,6 @@
 //! The command line runs Python on the VM JIT (the embedding API's Python
 //! states do not). Every program here must print exactly what the
-//! interpreter prints (`ZIPP_PY_JIT=0`), with the JIT at its default
+//! interpreter prints (`ZIPP_NOJIT=1`), with the JIT at its default
 //! thresholds and with every body compiling at its first chance
 //! (`ZIPP_JIT_THRESHOLD=1`), which drives the fused Python instructions'
 //! inline paths, their out-of-line steps, the slow paths and the bails.
@@ -24,7 +24,7 @@ impl Fixture {
     fn run(&self, env: &[(&str, &str)]) -> (bool, String, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zipp"));
         cmd.current_dir(&self.0).args(["py", "main.py"]);
-        cmd.env_remove("ZIPP_NOJIT");
+        cmd.env_remove("ZIPP_NOJIT").env_remove("ZIPP_PY_NOFAST");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -47,7 +47,7 @@ impl Drop for Fixture {
 /// the interpreter's run exactly (status, stdout and stderr).
 fn same_everywhere(source: &str, expected: &str) {
     let f = Fixture::new(source);
-    let interp = f.run(&[("ZIPP_PY_JIT", "0")]);
+    let interp = f.run(&[("ZIPP_NOJIT", "1"), ("ZIPP_PY_JIT", "0")]);
     assert!(interp.0, "interpreter run failed: {}", interp.2);
     assert_eq!(interp.1.replace('\r', ""), expected, "the interpreter's output differs from CPython's");
     for env in [
@@ -58,6 +58,557 @@ fn same_everywhere(source: &str, expected: &str) {
         let jit = f.run(env);
         assert_eq!(jit, interp, "JIT run under {env:?} differs from the interpreter");
     }
+}
+
+
+#[test]
+fn dict_integer_updates_preserve_overflow_and_guest_callbacks() {
+    same_everywhere(
+        r#"
+def bump(d, keys, default):
+    for k in keys:
+        d[k] = d.get(k, default) + 3
+
+d = {"x": 2**47-2, "f": 0.25, "b": True}
+keys = ["s", ("ab", "ba"), "s", "x", "f", "b"] * 250
+bump(d, keys, -2)
+print(len(d), d["s"], d[("ab", "ba")], d["x"], d["f"], d["b"])
+
+class Logged(dict):
+    def get(self, key, default):
+        print("get", key)
+        return 8
+    def __setitem__(self, key, value):
+        print("set", key, value)
+logged = Logged()
+bump(logged, ["k"], 0)
+
+class Hash:
+    def __hash__(self):
+        print("hash")
+        return 5
+k = Hash()
+bump(d, [k], 3)
+print(d[k])
+
+class Stop:
+    def __add__(self, n):
+        raise ValueError(n)
+try:
+    bump(d, ["missing"], Stop())
+except ValueError as e:
+    print(e.args, "missing" in d)
+"#,
+        "5 1498 748 140737488356076 750.25 751\nget k\nset k 11\nhash\nhash\nhash\n6\n(3,) False\n",
+    );
+}
+
+#[test]
+fn subscript_updates_preserve_key_errors_and_guest_callbacks() {
+    same_everywhere(
+        r#"
+def bump(d, keys):
+    for k in keys:
+        d[k] = d[k] + 1
+
+d = {"x": 2**46 - 1, "y": 0.5, "z": False, ("a", "b"): 1}
+bump(d, ["x", "y", "z", ("a", "b")] * 200)
+print(d["x"], d["y"], d["z"], d[("a", "b")])
+try:
+    bump(d, ["missing"])
+except KeyError as e:
+    print(e.args, len(d), "missing" in d)
+
+seq = [1, 2]
+bump(seq, [0, -1] * 200)
+print(seq)
+
+class Logged(dict):
+    def __getitem__(self, key):
+        print("read", key)
+        return 7
+    def __setitem__(self, key, value):
+        print("write", key, value)
+bump(Logged(), ["custom"])
+
+class Key:
+    def __hash__(self):
+        print("hash")
+        return 42
+k = Key()
+counts = {k: 9}
+bump(counts, [k])
+print(counts[k])
+
+def separate(d, k, j):
+    for i in range(200):
+        d[j] = d[k] + 1
+separate(d, "z", "other")
+print(d["z"], d["other"])
+"#,
+        "70368744177863 200.5 200 201\n('missing',) 4 False\n[201, 202]\nread custom\nwrite custom 8\n\
+         hash\nhash\nhash\nhash\n10\n200 201\n",
+    );
+}
+
+#[test]
+fn projected_tuple_keys_preserve_stability_prefixes_and_overrides() {
+    same_everywhere(
+        r#"
+def check(rows):
+    for desc in (False, True):
+        ordered = sorted(rows, key=lambda x: (-x[1], x[0]), reverse=desc)
+        print([r[2] for r in ordered])
+
+for names in (["", "a", "a\0b", "a", "abcdefgh", "é"],
+              ["ab", "a\0", "a", "ab", "abcdefghij", "ê"],
+              [("a","b"), ("ab","b"), ("a",""), ("a","b"), ("ç","c"), ("a","aa")]):
+    rows = [(name, (i + 1) % 3, i) for i, name in enumerate(names)]
+    check(rows)
+    print([r[2] for r in sorted(rows, key=lambda x: (x[1], -x[2], x[0]))])
+check([("a", 3, 0), ("b", 2.5, 1), ("z", 1 << 80, 2)])
+try:
+    check([("a", 9, 1), ("b",)])
+except IndexError:
+    print("short")
+class Entry(tuple):
+    def __getitem__(self, k):
+        print(k)
+        return tuple.__getitem__(self, k)
+check([("a",2,0), Entry(("z", 3, 1))])
+"#,
+        r#"[1, 4, 0, 3, 2, 5]
+[5, 2, 3, 0, 4, 1]
+[5, 2, 3, 0, 4, 1]
+[1, 4, 0, 3, 2, 5]
+[5, 2, 0, 3, 4, 1]
+[5, 2, 3, 0, 4, 1]
+[1, 4, 0, 3, 2, 5]
+[5, 2, 0, 3, 4, 1]
+[5, 2, 3, 0, 4, 1]
+[2, 0, 1]
+[1, 0, 2]
+short
+1
+0
+2
+[1, 0]
+1
+0
+2
+[0, 1]
+"#,
+    );
+}
+
+#[test]
+fn recycled_attribute_storage_keeps_live_instances_and_argument_order() {
+    same_everywhere(
+        r#"
+class Pair:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+class Triple:
+    def __init__(self, a, b):
+        self.x = b
+        self.y = a
+        self.z = b
+
+class Many:
+    def __init__(self, a, b):
+        self.c = a
+        self.d = b
+        self.e = b
+        self.f = a
+        self.g = b
+
+def exercise(n):
+    keep = []
+    total = 0
+    for i in range(n):
+        a = Pair(i, 2)
+        b = Triple(i, 3)
+        c = Many(4, i)
+        if i % 257 == 0:
+            keep.append((a, b, c))
+            a.extra = i + 1
+        total += a.a + a.b + b.x + b.y + b.z + c.d + c.g
+    for a, b, c in keep:
+        total += a.a + a.extra + b.x + b.y + c.c + c.g
+    return total
+
+print(exercise(800))
+"#,
+        "1291000\n",
+    );
+}
+
+#[test]
+fn wide_branch_keeps_temporaries_inside_the_leaf_window() {
+    same_everywhere(
+        r#"
+def branch(x):
+    if x:
+        return (281474976710656 + (x + (x + (x + (x + (x + (x + (x + x)))))))) % 101
+    return 0
+
+print(sum(branch(i % 7) for i in range(1600)))
+"#,
+        "72627\n",
+    );
+}
+
+#[test]
+fn split_reuses_only_immutable_fields() {
+    same_everywhere(
+        r#"
+def exercise():
+    kept = []
+    for text, sep in (("alpha,,omega,", ","), ("alpha,,omega,", ",,"),
+                      ("a☀b☀☀c", "☀"), ("", "|"), ("0123456789", "9"),
+                      ("a/b/c/d/e/f/g/h/i", "/")):
+        original = text.split(sep, -1)
+        for i in range(250):
+            fields = text.split(sep)
+            assert fields == original
+            fields[0] += "!"
+            fields.append(str(i))
+            if not i:
+                kept.append(fields)
+        assert text.split(sep) == original
+    for fields in kept:
+        print(len(fields), fields[0], fields[-1])
+exercise()
+"#,
+        "5 alpha! 0\n3 alpha! 0\n5 a! 0\n2 ! 0\n3 012345678! 0\n10 a! 0\n",
+    );
+}
+
+#[test]
+fn short_string_results_keep_lengths_and_fresh_lists() {
+    same_everywhere(
+        r#"
+def exercise():
+    labels = [f"p{i}" for i in (-100, 0, 9, 10, 99, 100, 1234567, -9223372036854775808)]
+    print("|".join(labels), len(f"π{10**25}"))
+    parts = ["zero", "one", "two", "three"]
+    for i in range(150):
+        text = "  alpha|BETA|gamma  "
+        result = text.strip().split("|", 2)
+        assert result == ["alpha", "BETA", "gamma"]
+        result[0] = "changed"
+        assert text.strip().split("|")[0] == "alpha"
+        assert "|".join(["ab", "", "cd"]) == "ab||cd"
+        assert "".join(["a", "bc", "d", "ef", "gh"]) == "abcdefgh"
+        assert "".join(("a", "b", *parts)) == "abzeroonetwothree"
+        assert "a\0ab".replace("a", "c", 1) == "c\0ab"
+        assert "aaa".replace("a", "b", 0) == "aaa"
+        assert "aé".replace("a", "b") == "bé"
+        assert "long string of text here".upper().lower() == "long string of text here"
+    calls = []
+    def note(x):
+        calls.append(x)
+        return x
+    try:
+        "-".join([note("first"), note(2), note("last")])
+    except TypeError:
+        print(calls)
+    print(" ".join(("x", "y")), "🔑".join(["a", "b"]))
+exercise()
+"#,
+        "p-100|p0|p9|p10|p99|p100|p1234567|p-9223372036854775808 27\n['first', 2, 'last']\nx y a🔑b\n",
+    );
+}
+
+#[test]
+fn dict_insert_after_native_miss_handles_collisions_and_resize() {
+    same_everywhere(
+        r#"
+def fill():
+    counts = {}
+    for i in range(384):
+        pair = (f"p{i % 31}", f"k{i % 7}")
+        counts[pair] = counts.get(pair, 0) + 1
+    for i in range(50):
+        del counts[(f"p{i % 31}", f"k{i % 7}")]
+    for i in range(512):
+        counts[f"q{i}"] = i
+    print(len(counts), sum(counts.values()), next(iter(counts)))
+    d = {-1: "negative one", -2: "negative two"}
+    d[True] = "yes"
+    d[1.0] = "changed"
+    print(len(d), d[-1], d[-2], d[1])
+    class Key:
+        def __init__(self, n):
+            self.n = n
+        def __hash__(self):
+            return 7
+        def __eq__(self, other):
+            return isinstance(other, Key) and self.n == other.n
+    d[Key(1)] = "one"
+    d[7] = "seven"
+    d[Key(2)] = "two"
+    d[Key(1)] = "updated"
+    print(len(d), d[7], d[Key(1)], d[Key(2)])
+fill()
+"#,
+        "679 131100 ('p19', 'k1')\n3 negative one negative two changed\n6 seven updated two\n",
+    );
+}
+
+#[test]
+fn repeated_string_calls_and_dictionary_views_keep_value_semantics() {
+    same_everywhere(
+        r#"def repeat():
+    last = ""
+    for i in range(800):
+        text = "  Row " + str(i // 3) + " ä  "
+        key = text.strip()
+        assert key == "Row " + str(i // 3) + " ä"
+        part = str(i // 2)
+        tokens = "one:two".split(":")
+        assert tokens[0] == "one"
+        tokens[0] = part
+        last = "-".join([part, "aB".upper(), ("BB" + part).replace("B", "k")])
+        assert last == part + "-AB-kk" + part
+    print(last)
+repeat()
+d = {"x": 1, "y": 2}
+pairs, vals = d.items(), d.values()
+d["z"] = 3
+def key(pair):
+    d.clear()
+    return -pair[1]
+print(list(vals), sorted(pairs, key=key), list(pairs))
+"#,
+        r#"399-AB-kk399
+[1, 2, 3] [('z', 3), ('y', 2), ('x', 1)] []
+"#,
+    );
+}
+
+#[test]
+fn sort_preserves_stable_keys_and_handles_mixed_values() {
+    same_everywhere(
+        r#"def check():
+    values = [12, -7, 1, -3, -7, 0, 1]
+    print(sorted(values), sorted(values, reverse=True))
+    rows = [(2, 8, 'a'), (1, -3, 'b'), (2, 8, 'c'), (2, -4, 'd')]
+    print([x[2] for x in sorted(rows, key=lambda x: (x[0], x[1]), reverse=True)])
+    rows.append((1, 1 << 100, 'big'))
+    print([x[2] for x in sorted(rows, key=lambda x: (x[0], x[1]))])
+    labels = [(1, ('é', 'π')), (0, ('b', 'c')), (1, ('é', 'a'))]
+    print(sorted(labels, key=lambda x: (x[0], x[1])))
+    calls = []
+    def key(x):
+        calls.append(x)
+        return (x % 2, -x)
+    print(sorted(values, key=key), calls == values)
+check()
+"#,
+        r#"[-7, -7, -3, 0, 1, 1, 12] [12, 1, 1, 0, -3, -7, -7]
+['a', 'c', 'd', 'b']
+['b', 'big', 'd', 'a', 'c']
+[(0, ('b', 'c')), (1, ('é', 'a')), (1, ('é', 'π'))]
+[12, 0, 1, 1, -3, -7, -7] True
+"#,
+    );
+}
+
+#[test]
+fn plugin_lazy_modules_and_dict_access_survive_switching_fast_paths() {
+    let fixture = Fixture::new(r#"
+import shlex
+
+def count_words(words):
+    counts = {}
+    for word in words:
+        counts[word] = counts.get(word, 0) + 1
+    return counts
+
+counts = count_words(shlex.split("red 'blue sky' red"))
+print(counts["red"], counts["blue sky"], counts.get("green", -1))
+try:
+    print(counts["green"])
+except KeyError:
+    print("missing")
+"#);
+    fs::create_dir_all(fixture.0.join("cache")).unwrap();
+    let run = |no_fast| {
+        let mut env = vec![("ZIPP_CACHE_DIR", "cache"), ("ZIPP_JIT_THRESHOLD", "1")];
+        if no_fast {
+            env.push(("ZIPP_PY_NOFAST", "1"));
+        }
+        let (ok, stdout, stderr) = fixture.run(&env);
+        assert!(ok, "{env:?}: {stderr}");
+        assert_eq!(stdout.replace('\r', ""), "2 1 -1\nmissing\n", "{env:?}");
+    };
+    let modules = || {
+        fs::read_dir(fixture.0.join("cache"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with("module-"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+
+    // Use one cache across processes. A host with Python instructions must
+    // keep its specialized shlex code separate from the helper-only version.
+    run(false);
+    let initial = modules();
+    assert!(!initial.is_empty(), "shlex did not populate the module cache");
+    run(true);
+    let both = modules();
+    #[cfg(feature = "python-ops")]
+    assert!(initial.is_subset(&both) && both.len() > initial.len());
+    run(false);
+    assert_eq!(modules(), both);
+}
+
+#[test]
+fn keyword_entries_follow_rebinding_defaults_and_argument_order() {
+    let fixture = Fixture::new(r#"
+def direct(a, b=7):
+    return a * 10 + b
+
+def swapped(b, a):
+    return a * 10 - b
+
+class Record:
+    def __init__(self, a, b):
+        self.n = a + b
+
+def apply(f):
+    return f(a=2, b=3)
+
+def defaulted(f):
+    return f(a=1)
+
+for i in range(150):
+    apply(direct)
+    defaulted(direct)
+print(apply(direct), apply(swapped), apply(swapped), apply(Record).n)
+print(defaulted(direct))
+direct.__defaults__ = (9,)
+print(defaulted(direct))
+direct.__defaults__ = ()
+try:
+    defaulted(direct)
+except TypeError:
+    print("missing")
+print(apply(direct))
+"#);
+    for env in [
+        &[("ZIPP_PY_NOFAST", "1")][..],
+        &[("ZIPP_PY_CALL", "0")],
+        &[("ZIPP_NOJIT", "1")],
+        &[("ZIPP_JIT_THRESHOLD", "1")],
+    ] {
+        let (ok, stdout, stderr) = fixture.run(env);
+        assert!(ok, "{env:?}: {stderr}");
+        assert_eq!(stdout.replace('\r', ""), "23 17 17 5\n17\n19\nmissing\n23\n", "{env:?}");
+    }
+}
+
+#[test]
+fn method_lookup_precedes_argument_side_effects() {
+    let fixture = Fixture::new(r#"
+class Base:
+    def read(self, value):
+        return self.n + value
+
+class Child(Base):
+    def read(self, value):
+        return super().read(value) + 1
+    def other(self, other):
+        return super().read((self := other).n)
+
+def replace(obj):
+    obj.read = lambda value: value * 10
+    return 3
+
+def probe(obj):
+    return obj.read(replace(obj))
+
+a, b = Child(), Child()
+a.n, b.n = 10, 40
+print(a.read(4), a.other(b))
+print(probe(a), probe(a))
+del a.read
+Base.read = staticmethod(lambda value: value * 2)
+print(a.read(5), probe(a))
+
+class Bad:
+    def __init__(self, value):
+        return value
+
+try:
+    Bad(1)
+except TypeError:
+    print("bad return")
+
+class Explicit:
+    def read(self):
+        return super(Explicit, self).read(2)
+
+def super(*args):
+    return Base()
+
+Base.read = staticmethod(lambda value: value + 3)
+print(Explicit().read())
+"#);
+    for env in [
+        &[("ZIPP_PY_NOFAST", "1")][..],
+        &[("ZIPP_NOJIT", "1")],
+        &[("ZIPP_JIT_THRESHOLD", "1")],
+    ] {
+        let (ok, stdout, stderr) = fixture.run(env);
+        assert!(ok, "{env:?}: {stderr}");
+        assert_eq!(stdout.replace('\r', ""), "15 50\n14 30\n11 7\nbad return\n5\n", "{env:?}");
+    }
+}
+
+#[test]
+fn leaf_writes_are_visible_to_properties_and_nested_methods() {
+    same_everywhere(
+        r#"
+class Meter:
+    bias = 4
+    def __init__(self):
+        self.x = 0
+
+    @property
+    def current(self):
+        return self.x
+
+    def step(self, n):
+        self.x += n
+        self.x += 1
+        return self.x + self.current + self.bias
+
+    def read(self):
+        return self.current
+
+    def advance(self):
+        self.x += 1
+        return self.read()
+
+m = Meter()
+for i in range(200):
+    v = m.step(2)
+print(v, m.advance())
+Meter.current = property(lambda obj: obj.x * 2)
+print(m.step(2), m.advance())
+m.read = lambda: 7
+print(m.advance(), m.x)
+m.bias = 9
+print(m.step(2))
+m.x = 2 ** 66
+print(m.step(2) - 3 * (2 ** 66))
+"#,
+        "1204 601\n1816 1210\n7 606\n1836\n18\n",
+    );
 }
 
 #[test]

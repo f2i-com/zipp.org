@@ -1,10 +1,8 @@
 //! Zero-VM-duplication Rust language plugin (`zipp_lang_rust.dll` / `.so`).
 //!
-//! Links ZERO `zipp-vm` code! Compiles Rust scripts, Cargo projects, `mod` trees,
-//! `macro_rules!`, and `#[test]` suites directly into standard ZIPP register
-//! bytecode (`ZBC`) via shared `zipp-bytecode`, compiles the ZLZ1-compressed
-//! Rust runtime seed once through `host.compile_js_to_zbc`, and runs natively on
-//! core `zipp.exe`'s shared PGO VM + x86-64 JIT via `host.run_zbc_program`.
+//! Compiles Rust scripts, Cargo projects and test suites to ZBC for the shared
+//! host VM and JIT. The default build precompiles the bundled runtime without
+//! linking VM code into the plugin. Smaller builds use the host JS compiler.
 
 #![allow(dead_code, unused_imports, unused_variables, unexpected_cfgs)]
 
@@ -19,6 +17,10 @@ use zipp_plugin_api::abi::{
 };
 
 mod natives;
+
+#[cfg(feature = "precompile-runtime")]
+#[path = "../../precompiled.rs"]
+mod precompiled;
 
 // ---- Shims so `crates/zipp-vm/src/lang/rust/frontend/` compiles unchanged with ZERO `zipp-vm` ----
 
@@ -60,6 +62,10 @@ fn with_host<R>(host: *const ZippHostVtable, f: impl FnOnce() -> R) -> R {
 }
 
 pub(crate) fn compile_only(source: &str, is_module: bool) -> Result<bytecode::Program, String> {
+    #[cfg(feature = "precompile-runtime")]
+    if !is_module && source.trim().is_empty() {
+        return precompiled::load();
+    }
     let real_src = if source.trim().is_empty() {
         runtime_js_text()
     } else {
@@ -82,8 +88,7 @@ pub(crate) fn compile_only(source: &str, is_module: bool) -> Result<bytecode::Pr
     if rc != ZippStatus::Ok as i32 {
         return Err(err.to_string_and_free());
     }
-    let bytes = zbc.to_vec_and_free();
-    zipp_bytecode::codec::decode(&bytes, Some(real_src))
+    zipp_bytecode::codec::decode(zbc.as_bytes(), Some(real_src))
 }
 
 pub(crate) mod bytecode_codec {
@@ -275,6 +280,9 @@ fn compile_rust_zbc_and_ctx(
     stream_stdout: bool,
 ) -> Result<(Vec<u8>, bytecode::RustCtx), String> {
     set_runtime_memo(true);
+    // Only the fallback build needs a disk cache. The embedded runtime has
+    // private placeholder slots that must never be written to a host cache.
+    #[cfg(not(feature = "precompile-runtime"))]
     set_runtime_cache(cache_dir());
     let p = Path::new(file);
     let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -314,9 +322,40 @@ fn compile_rust_zbc_and_ctx(
         });
     // Natives are registered dynamically via ZippNativeDecl on core zipp.exe!
     prog.rust_natives = false;
-    let zbc = zipp_bytecode::codec::encode(&prog, None)
-        .ok_or_else(|| "zipp-lang-rust: failed to encode ZBC".to_owned())?;
+    #[cfg(feature = "precompile-runtime")]
+    let zbc = precompiled::encode(&prog, runtime_js_text());
+    #[cfg(not(feature = "precompile-runtime"))]
+    let zbc = zipp_bytecode::codec::encode(&prog, None);
+    let zbc = zbc.ok_or_else(|| "zipp-lang-rust: failed to encode ZBC".to_owned())?;
     Ok((zbc, ctx))
+}
+
+#[cfg(all(test, feature = "precompile-runtime"))]
+#[test]
+fn embedded_runtime_restores_host_bytecode_for_independent_scripts() {
+    for name in ["double", "twice"] {
+        let src = format!("fn {name}(x: i32) -> i32 {{ x + x }} fn main() {{ {name}(21); }}");
+        // A null compiler host ensures this path uses only the embedded seed.
+        let (bytes, _) =
+            compile_rust_zbc_and_ctx(std::ptr::null(), &src, "test.rs", Vec::new(), "run", false)
+                .unwrap();
+        let program = zipp_bytecode::codec::decode(&bytes, None).unwrap();
+        assert!(!program.rust_natives && program.rust_ctx.is_none());
+        for expected in [
+            "__zipp_rs_run_tests",
+            "__zipp_rs_entry",
+            "__rs_fn_main",
+            &format!("__rs_fn_{name}"),
+        ] {
+            let f = program
+                .functions
+                .iter()
+                .find(|f| f.name == expected)
+                .unwrap();
+            assert!(!f.code.is_empty());
+        }
+        assert!(zipp_bytecode::codec::encode(&program, None).unwrap() == bytes);
+    }
 }
 
 extern "C" fn rust_compile_to_zbc(

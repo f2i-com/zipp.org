@@ -85,6 +85,28 @@ fn check_case_min_php(name: &str, source: &str, expected: &str, min_php_version:
 }
 
 #[test]
+fn recursive_conditional_returns_and_child_bailouts() {
+    check_case(
+        "recursive_conditional_returns",
+        r#"<?php
+function branch(int $n): int {
+    return $n < 2 ? $n : branch($n - 1) + branch($n - 2);
+}
+function step(int $n, int $a): int {
+    return $n > 0 ? step($n - 1, $a + $n) : $a;
+}
+function overflow(int $n): int {
+    // The middle arm exceeds the recursive integer bound. Its caller must
+    // re-evaluate the full PHP expression before selecting a branch.
+    return $n < 1 ? 1073740000 : ($n < 2 ? overflow(0) + 2000 : (overflow(1) > 0 ? 2 : 3));
+}
+echo branch(16), '|', step(7, 12), '|', overflow(1), '|', overflow(2), "\n";
+"#,
+        "987|40|1073742000|2\n",
+    );
+}
+
+#[test]
 fn html_templates_and_echo() {
     check_case(
         "html_templates",
@@ -1267,6 +1289,309 @@ const JSON_UNESCAPED_SLASHES = 777;
 echo OPENSSL_RAW_DATA, '|', \OPENSSL_RAW_DATA, '|', JSON_UNESCAPED_SLASHES, '|', \JSON_UNESCAPED_SLASHES, "\n";
 "#,
         "99|1|777|64\n",
+    );
+}
+
+#[test]
+fn fast_int_bounded_suffixes_and_trim_thresholds() {
+    check_case(
+        "signed suffixes, nested loop caches and length comparisons",
+        r#"<?php
+function suffixes(int $n): int {
+    $dict = [];
+    $steps = 0;
+    for ($i=-22; $i < $n; ++$i) {
+        $key = 'A' . ($i % 9);
+        $other = 'B' . ($i % 9);
+        $dict[$key] = ($dict[$key] ?? 0) + 1;
+        $dict[$other] = ($dict[$other] ?? 0) + 2;
+        for ($j = 0; $j < 3; ++$j) {
+            $sub = 'idx:' . ($j % 2);
+            $steps += strlen($sub);
+        }
+        $mixed = 'A' . (++$steps % 5);
+        $dict[$mixed] = ($dict[$mixed] ?? 0) + 3;
+    }
+    $s = 0;
+    foreach ($dict as $word => $count) {
+        $s += $count * ((int) substr($word, 1) + 9);
+    }
+    return $s + count($dict) + $steps;
+}
+function compareLengths(int $n): int {
+    $score = 0;
+    for ($i=0; $i<$n; $i++) {
+        foreach (explode('|', strtolower("|AAAa|AAaAaaa|AAabcdAA|aBC|abcd|abcdef|xy|xabcd|")) as $word) {
+            if (strlen(trim($word,"a")) >= 4) ++$score;
+            if (strlen(trim($word,"a")) > 4) $score += 2;
+            if (strlen(trim($word,"a")) < 4) $score += 4;
+            if (strlen(trim($word,"a")) <= 4) $score += 8;
+        }
+    }
+    return $score;
+}
+echo suffixes(260), " ", compareLengths(50), "\n";
+"#,
+        "24325 5100\n",
+    );
+}
+
+#[test]
+fn ascii_explode_iteration_snapshots_and_case() {
+    check_case(
+        "ASCII foreach fields, delimiters, casing, control flow and mutation",
+        r#"<?php
+function fields(int $n): int {
+    $value = 0;
+    for ($i = 0; $i < $n; ++$i) {
+        $source = "|a::||:BCD:|";
+        foreach (explode("|", strtolower($source)) as $s) {
+            $source = ".";
+            $value = $value * 10 + strlen(trim($s, ":")) + 1;
+            if (strlen($s) === 0) continue;
+            $value += strlen($s);
+        }
+    }
+    return $value;
+}
+function readCase(int $n): int {
+    $result = 0;
+    foreach (explode("|", strtolower("Aa|Bb|")) as $s) {
+        $result = $result * 10 + strlen(trim($s, "a")) + 1;
+    }
+    foreach (explode("|", strtoupper("Aa|Bb|")) as $t) {
+        $raw = "$t:$t";
+        $result = $result * 10 + strlen(trim($raw, "B"));
+    }
+    foreach (explode("X", strtoupper("AxBxC")) as $v) {
+        $result = $result * 10 + strlen($v);
+    }
+    return $result;
+}
+function fieldsControl(int $n): int {
+    $v = 0;
+    foreach (explode(";", "") as $s) $v++;
+    foreach (explode(";", "ab;c;def;gh") as $t) {
+        foreach (explode(":", "A:BB") as $u) {
+            if (strlen($t) === 1) continue 2;
+            if (strlen($t) >= 3) break 2;
+            $v += strlen($u) + strlen($t);
+        }
+    }
+    return $v;
+}
+function writableFields(int $n): int {
+    $v = 0;
+    $s = "initial";
+    foreach (explode(";", "ab;c;def") as $s) {
+        $s = $s . "-";
+        $v += strlen($s);
+    }
+    return $v + strlen($s);
+}
+echo fields(2), ' ', readCase(2), ' ', fieldsControl(2), ' ', writableFields(2), "\n";
+"#,
+        "1519115191 131511111 8 13\n",
+    );
+}
+
+#[test]
+fn ascii_split_trim_and_first_map_write() {
+    check_case(
+        "ASCII foreach, map coalescing, exact casts and fallback cases",
+        r#"<?php
+function sumParts(int $n): int {
+    $v = 0;
+    for ($i = 0; $i < $n; ++$i) {
+        $text = " ::|.Ab...|:$i:|..|";
+        foreach (explode('|', strtolower($text)) as $part) {
+            $len = strlen(trim($part, ".:"));
+            if ($len === 0) continue;
+            $v += $len;
+            if ($v > 100) break;
+        }
+    }
+    return $v;
+}
+function checkMasks(int $n): int {
+    $x = " \tHi$n \n";
+    $fixed = "abcd";
+    $empty = strlen(trim($fixed, $fixed = "abc"));
+    return $empty + strlen(trim($x)) + strlen(trim($x, "")) + strlen(trim("zzzAzz", "a..z"));
+}
+function aggregate(int $n): int {
+    $counts = [];
+    for ($i=0; $i<$n; $i++) {
+        $key = "tag-" . ($i % 11);
+        $counts[$key] = ($counts[$key] ?? 0) + 2;
+    }
+    $v = 0;
+    foreach ($counts as $key => $count) {
+        $value = (int) substr($key, 4);
+        $v += $count * ($value + 1);
+    }
+    return $v;
+}
+function toIntExact(int $n): int {
+    return (int) substr("x9007199254740993tail", $n);
+}
+function castSnapshot(int $n): int {
+    return (int) $n * ++$n;
+}
+function substrExact(int $n): int {
+    return strlen(substr("ABC", $n));
+}
+echo sumParts(50), " ", checkMasks(-3), " ", aggregate(57), " ", toIntExact(1), "\n";
+echo castSnapshot(2), ' ', substrExact(-2), " ", substrExact(10), " ", substrExact(-200), "\n";
+$arr = ['x' => 5];
+$alias = &$arr['x'];
+$arr['x'] = ($arr['x'] ?? 0) + 3;
+echo $alias, ' ', (-45 % 7), ' ', (12.0 % 5), ' ', (PHP_INT_MIN % -1), "\n";
+foreach (explode("::", "abc::ÄÖß::::HELLO::") as $chunk) {
+    echo strlen(strtolower($chunk)), '/', strlen(strtoupper($chunk)), ',';
+}
+echo "\n";
+foreach (explode(";", str_repeat('x', 65538).';x') as $chunk) {
+    echo strlen(trim($chunk,'x')), ',';
+}
+echo "\n";
+echo implode(",",explode(".", "x.y.z", 0)), ' ', implode(",",explode(".", "x.y.z",-1)), "\n";
+try { foreach (explode('', 'test') as $s) echo 'bad'; }
+catch (ValueError $e) { echo "empty separator\n"; }
+"#,
+        "128 13 666 9007199254740993\n6 2 0 3\n8 -3 2 0\n3/3,6/6,0/0,5/5,0/0,\n0,0,\nx.y.z x,y\nempty separator\n",
+    );
+}
+
+#[test]
+fn php_truthiness_for_ascii_results() {
+    check_case(
+        "the strings zero and empty are false",
+        r#"<?php
+function testLoop(int $n): int {
+    $i = 0;
+    do {
+        if (++$i > $n) break;
+    } while (trim(' 0 '));
+    return $i;
+}
+function negated(int $n): int { return !trim('   ') ? $n : 0; }
+function negatedZero(int $n): int { return !trim(' 0 ') ? $n : 0; }
+echo testLoop(3), ' ', negated(2), ' ', negatedZero(4), "\n";
+"#,
+        "1 2 4\n",
+    );
+}
+
+#[test]
+fn snapshot_ascii_values_before_argument_writes() {
+    check_case(
+        "argument writes do not change previously evaluated expressions",
+        r#"<?php
+function trimAssignment(int $n): int { return strlen(trim($x='xyz', $x='y')); }
+function sliceAssignment(int $n): int { return strlen(substr($x='xyz',strlen($x='y'))); }
+function sliceInterp(int $n): int { $x='abc'; return strlen(substr("$x",strlen($x='y'))); }
+function trimInterp(int $n): int { $x='abc'; return strlen(trim("$x",$x='y')); }
+function trimConcat(int $n): int { return strlen(trim(($x='abc').($x='y'))); }
+echo trimAssignment(1), ' ', sliceAssignment(1), ' ', sliceInterp(1), ' ',
+    trimInterp(1), ' ', trimConcat(1), "\n";
+"#,
+        "3 2 2 3 4\n",
+    );
+}
+
+#[test]
+fn snapshot_recursive_operands_and_map_keys() {
+    check_case(
+        "assignment and preincrement results survive later writes",
+        r#"<?php
+function incRec(int $x): int { return $x>0 ? incRec($x-1) : ++$x + ++$x; }
+function setRec(int $x): int { return $x>0 ? setRec($x-1) : ($x=2) + ($x=3); }
+function passRec(int $x, int $n): int { return $n>0 ? passRec($x, $x=0) : $x; }
+function firstKey(int $n): int {
+    $m = [];
+    $m[$k='abc'] = strlen(trim($k='y'));
+    return $m['abc'] ?? 0;
+}
+function literalKey(int $n): int {
+    $k = 0;
+    $m = [++$k => strlen(trim('xy')) + ($k=3)];
+    return $m[1] ?? 0;
+}
+function lookupKey(int $n): int {
+    $m = [];
+    $k = 0;
+    $m[$k=1] = ($m[$k] ?? 0) + ($k=3);
+    return $m[1] ?? 0;
+}
+function replaceArray(int $n): int {
+    $m = [];
+    $m['x'] = ($m['x'] ?? 0) + 1;
+    $m = ['x' => ($m['x'] ?? 0) + 1];
+    return $m['x'];
+}
+function nestedWrite(int $n): int {
+    $m = [];
+    $m[$m['x']=1] = ($m[1] ?? 0) + 1;
+    $sum = 0;
+    foreach ($m as $k => $v) {
+        if ($k >= 0) $sum += 1;
+    }
+    return $sum;
+}
+echo incRec(1), ' ', setRec(1), ' ', firstKey(1), ' ', literalKey(1), ' ', lookupKey(1), ' ',
+    replaceArray(1), ' ', nestedWrite(1), ' ', passRec(1,1), "\n";
+"#,
+        "3 5 1 5 3 2 2 1\n",
+    );
+}
+
+#[test]
+fn short_circuit_branches_do_not_define_unexecuted_locals() {
+    check_case(
+        "skipped branches cannot establish a local variable",
+        r#"<?php
+function ternaryLocal(int $j): int {
+    $k = $j ? trim("abc") : ($x = "a");
+    return isset($x) ? 1 : 0;
+}
+function defaultLocal(int $j): int {
+    $m = [];
+    $m["k"] = ($m["k"] ?? 1);
+    $k = $m["k"] ?? ($i=5);
+    return isset($i) ? 1 : 0;
+}
+function issetLocal(int $j): int {
+    $m = [];
+    $m["k"] = ($m["k"] ?? 1);
+    $k = isset($m["x"], $m[$i="z"]);
+    return isset($i) ? 1 : 0;
+}
+echo ternaryLocal(1), ' ', ternaryLocal(0), ' ', defaultLocal(1), ' ', issetLocal(1), "\n";
+"#,
+        "0 1 0 0\n",
+    );
+}
+
+#[test]
+fn namespaced_string_functions_override_builtins() {
+    check_case(
+        "namespaced functions take precedence over builtin fast paths",
+        r#"<?php
+namespace Shadow;
+function trim($s, $mask) { return "s"; }
+function explode($s,$text) { return ["AB", "C"]; }
+function strlen($s) { return 70; }
+function test(int $n): int {
+    $a = 0;
+    foreach (explode(",", "hi,there,x") as $s) {
+        $a += strlen(trim($s, 'xy')) + \strlen($s);
+    }
+    return $a + $n;
+}
+echo test(3), "\n";
+"#,
+        "146\n",
     );
 }
 

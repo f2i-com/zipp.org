@@ -119,6 +119,766 @@
         "slower": 1
       }
     ],
+    "runtimes": {
+      "javascript": {
+        "engines": [
+          {
+            "id": "zipp",
+            "name": "ZIPP",
+            "version": "0.0.49"
+          },
+          {
+            "id": "node",
+            "name": "Node.js",
+            "version": "24.19.0"
+          },
+          {
+            "id": "bun",
+            "name": "Bun",
+            "version": "1.3.14"
+          },
+          {
+            "id": "deno",
+            "name": "Deno",
+            "version": "2.6.10"
+          },
+          {
+            "id": "quickjs",
+            "name": "Bellard’s QuickJS",
+            "version": "2026-06-04"
+          }
+        ],
+        "rows": [
+          {
+            "id": "async-promise-chain",
+            "name": "Async / promises",
+            "group": "main",
+            "work": [],
+            "wall": [
+              323.1227,
+              462.3889,
+              490.8077,
+              424.252,
+              6139.4039
+            ]
+          },
+          {
+            "id": "class-prototype-hot",
+            "name": "Class / prototype",
+            "group": "main",
+            "work": [],
+            "wall": [
+              359.3308,
+              413.3348,
+              472.0873,
+              421.9301,
+              5380.3029
+            ]
+          },
+          {
+            "id": "json-large",
+            "name": "JSON",
+            "group": "main",
+            "work": [],
+            "wall": [
+              262.5445,
+              310.1623,
+              207.9841,
+              335.9125,
+              1435.898
+            ]
+          },
+          {
+            "id": "map-set-heavy",
+            "name": "Map / Set",
+            "group": "main",
+            "work": [],
+            "wall": [
+              400.739,
+              615.2189,
+              774.1191,
+              946.0865,
+              1249.403
+            ]
+          },
+          {
+            "id": "markdown-render",
+            "name": "Markdown render",
+            "group": "main",
+            "work": [],
+            "wall": [
+              204.7302,
+              303.3148,
+              239.7038,
+              369.6502,
+              2032.8319
+            ]
+          },
+          {
+            "id": "parse-large-js",
+            "name": "Tokenise source in JS",
+            "group": "main",
+            "work": [],
+            "wall": [
+              303.3581,
+              334.0419,
+              290.6473,
+              331.9003,
+              3443.9406
+            ]
+          },
+          {
+            "id": "polymorphic-objects-v2",
+            "name": "Polymorphic objects v2",
+            "group": "diagnostic",
+            "work": [],
+            "wall": [
+              28.2349,
+              116.9593,
+              106.4375,
+              134.0348,
+              682.3404
+            ]
+          },
+          {
+            "id": "polymorphic-objects",
+            "name": "Polymorphic objects",
+            "group": "main",
+            "work": [],
+            "wall": [
+              224.2982,
+              477.6229,
+              441.2729,
+              457.9947,
+              1193.517
+            ]
+          },
+          {
+            "id": "property-ic-shapes",
+            "name": "Property IC shapes",
+            "group": "diagnostic",
+            "work": [],
+            "wall": [
+              15.3422,
+              466.6013,
+              227.8933,
+              406.6234,
+              2950.4223
+            ]
+          },
+          {
+            "id": "regex-log-scan",
+            "name": "RegExp log scan",
+            "group": "main",
+            "work": [],
+            "wall": [
+              458.2431,
+              650.1203,
+              673.2765,
+              597.4159,
+              4437.4954
+            ]
+          },
+          {
+            "id": "sparse-array-v2",
+            "name": "Sparse array v2",
+            "group": "diagnostic",
+            "work": [],
+            "wall": [
+              127.3355,
+              246.8588,
+              508.7387,
+              223.3802,
+              2250.941
+            ]
+          },
+          {
+            "id": "sparse-array",
+            "name": "Sparse array",
+            "group": "main",
+            "work": [],
+            "wall": [
+              79.687,
+              109.2474,
+              114.4996,
+              124.2371,
+              543.1695
+            ]
+          },
+          {
+            "id": "typedarray-math",
+            "name": "TypedArray math",
+            "group": "main",
+            "work": [],
+            "wall": [
+              203.5549,
+              267.7058,
+              1555.2088,
+              175.9516,
+              6045.3772
+            ]
+          }
+        ],
+        "reps": 5,
+        "date": "2026-12-14"
+      },
+      "php": {
+        "engines": [
+          {
+            "id": "zipp",
+            "name": "ZIPP",
+            "version": "0.0.49"
+          },
+          {
+            "id": "php",
+            "name": "PHP",
+            "version": "8.4.15"
+          }
+        ],
+        "rows": [
+          {
+            "id": "fib",
+            "name": "Recursive Fibonacci (30)",
+            "group": "php",
+            "work": [
+              555.899,
+              112.492
+            ],
+            "wall": [
+              625.80895,
+              154.0185
+            ]
+          },
+          {
+            "id": "inventory",
+            "name": "Group 300,000 orders",
+            "group": "php",
+            "work": [
+              260.224,
+              29.7855
+            ],
+            "wall": [
+              324.6126,
+              72.05405
+            ]
+          },
+          {
+            "id": "loop",
+            "name": "Sum 50 million integers",
+            "group": "php",
+            "work": [
+              32.9425,
+              621.7085
+            ],
+            "wall": [
+              96.66535,
+              653.59205
+            ]
+          },
+          {
+            "id": "words",
+            "name": "Scan 30,000 lines",
+            "group": "php",
+            "work": [
+              275.809,
+              26.7685
+            ],
+            "wall": [
+              345.319,
+              58.2033
+            ]
+          }
+        ],
+        "reps": 6,
+        "date": "2026-12-14"
+      },
+      "python": {
+        "engines": [
+          {
+            "id": "zipp",
+            "name": "ZIPP",
+            "version": "0.0.49"
+          },
+          {
+            "id": "cpython",
+            "name": "CPython",
+            "version": "3.13.14"
+          }
+        ],
+        "rows": [
+          {
+            "id": "fib_recursive",
+            "name": "Recursive Fibonacci (28)",
+            "group": "macro",
+            "work": [
+              101.4525,
+              29.718
+            ],
+            "wall": [
+              299.5566,
+              83.09625
+            ]
+          },
+          {
+            "id": "json_roundtrip",
+            "name": "JSON round trip",
+            "group": "macro",
+            "work": [
+              129.8475,
+              12.4375
+            ],
+            "wall": [
+              333.5501,
+              90.37145
+            ]
+          },
+          {
+            "id": "nbody",
+            "name": "N-body simulation",
+            "group": "macro",
+            "work": [
+              89.6105,
+              13.354
+            ],
+            "wall": [
+              285.10295,
+              74.4995
+            ]
+          },
+          {
+            "id": "oo_simulation",
+            "name": "Account simulation",
+            "group": "macro",
+            "work": [
+              126.0445,
+              17.976
+            ],
+            "wall": [
+              328.4941,
+              76.16485
+            ]
+          },
+          {
+            "id": "sort_heapq",
+            "name": "Sorting and heaps",
+            "group": "macro",
+            "work": [
+              90.689,
+              8.6115
+            ],
+            "wall": [
+              283.55335,
+              68.1888
+            ]
+          },
+          {
+            "id": "word_count",
+            "name": "Word count",
+            "group": "macro",
+            "work": [
+              192.5275,
+              13.7015
+            ],
+            "wall": [
+              395.572,
+              73.5054
+            ]
+          },
+          {
+            "id": "attr_read_write",
+            "name": "Attr read write",
+            "group": "micro",
+            "work": [
+              147.3895,
+              11.5945
+            ],
+            "wall": [
+              357.1334,
+              64.5149
+            ]
+          },
+          {
+            "id": "builtin_isinstance",
+            "name": "Builtin isinstance",
+            "group": "micro",
+            "work": [
+              123.8175,
+              12.5555
+            ],
+            "wall": [
+              326.66585,
+              72.9211
+            ]
+          },
+          {
+            "id": "builtin_len",
+            "name": "Builtin len",
+            "group": "micro",
+            "work": [
+              144.565,
+              16.7155
+            ],
+            "wall": [
+              339.9737,
+              77.59775
+            ]
+          },
+          {
+            "id": "call_defaults",
+            "name": "Call defaults",
+            "group": "micro",
+            "work": [
+              42.85,
+              16.6485
+            ],
+            "wall": [
+              245.2319,
+              73.47395
+            ]
+          },
+          {
+            "id": "call_keywords",
+            "name": "Call keywords",
+            "group": "micro",
+            "work": [
+              247.3625,
+              10.4455
+            ],
+            "wall": [
+              453.7835,
+              71.38765
+            ]
+          },
+          {
+            "id": "call_simple",
+            "name": "Call simple",
+            "group": "micro",
+            "work": [
+              111.5295,
+              50.6225
+            ],
+            "wall": [
+              321.8954,
+              107.99365
+            ]
+          },
+          {
+            "id": "dict_get",
+            "name": "Dict get",
+            "group": "micro",
+            "work": [
+              333.8925,
+              17.884
+            ],
+            "wall": [
+              532.8789,
+              74.73315
+            ]
+          },
+          {
+            "id": "dict_str_key",
+            "name": "Dict str key",
+            "group": "micro",
+            "work": [
+              766.7265,
+              31.6355
+            ],
+            "wall": [
+              1025.58815,
+              90.93395
+            ]
+          },
+          {
+            "id": "float_arith",
+            "name": "Float arith",
+            "group": "micro",
+            "work": [
+              19.754,
+              11.3645
+            ],
+            "wall": [
+              229.44045,
+              78.05275
+            ]
+          },
+          {
+            "id": "for_list",
+            "name": "For list",
+            "group": "micro",
+            "work": [
+              73.831,
+              26.8205
+            ],
+            "wall": [
+              279.2497,
+              89.2767
+            ]
+          },
+          {
+            "id": "fstring",
+            "name": "Fstring",
+            "group": "micro",
+            "work": [
+              42.124,
+              6.021
+            ],
+            "wall": [
+              256.8356,
+              66.065
+            ]
+          },
+          {
+            "id": "generator_iter",
+            "name": "Generator iter",
+            "group": "micro",
+            "work": [
+              158.339,
+              20.7455
+            ],
+            "wall": [
+              364.74045,
+              77.989
+            ]
+          },
+          {
+            "id": "global_read",
+            "name": "Global read",
+            "group": "micro",
+            "work": [
+              257.763,
+              74.308
+            ],
+            "wall": [
+              452.3358,
+              131.13625
+            ]
+          },
+          {
+            "id": "hasattr_miss",
+            "name": "Hasattr miss",
+            "group": "micro",
+            "work": [
+              13.0575,
+              3.722
+            ],
+            "wall": [
+              216.8852,
+              67.12145
+            ]
+          },
+          {
+            "id": "hash_str",
+            "name": "Hash str",
+            "group": "micro",
+            "work": [
+              83.1045,
+              9.537
+            ],
+            "wall": [
+              282.48775,
+              65.35025
+            ]
+          },
+          {
+            "id": "instance_new",
+            "name": "Instance new",
+            "group": "micro",
+            "work": [
+              50.1635,
+              9.5125
+            ],
+            "wall": [
+              253.946,
+              64.6642
+            ]
+          },
+          {
+            "id": "int_arith",
+            "name": "Int arith",
+            "group": "micro",
+            "work": [
+              717.73,
+              200.01
+            ],
+            "wall": [
+              958.64075,
+              252.33385
+            ]
+          },
+          {
+            "id": "list_append",
+            "name": "List append",
+            "group": "micro",
+            "work": [
+              46.1835,
+              8.059
+            ],
+            "wall": [
+              246.0082,
+              66.5554
+            ]
+          },
+          {
+            "id": "list_index",
+            "name": "List index",
+            "group": "micro",
+            "work": [
+              241.9675,
+              36.1215
+            ],
+            "wall": [
+              435.29365,
+              88.1944
+            ]
+          },
+          {
+            "id": "listcomp_small",
+            "name": "Listcomp small",
+            "group": "micro",
+            "work": [
+              176.6805,
+              8.046
+            ],
+            "wall": [
+              373.154,
+              70.748
+            ]
+          },
+          {
+            "id": "math_sqrt",
+            "name": "Math sqrt",
+            "group": "micro",
+            "work": [
+              144.997,
+              11.244
+            ],
+            "wall": [
+              338.3196,
+              63.955
+            ]
+          },
+          {
+            "id": "method_call",
+            "name": "Method call",
+            "group": "micro",
+            "work": [
+              122.009,
+              12.558
+            ],
+            "wall": [
+              335.75845,
+              66.14395
+            ]
+          },
+          {
+            "id": "property_read",
+            "name": "Property read",
+            "group": "micro",
+            "work": [
+              90.1445,
+              14.1295
+            ],
+            "wall": [
+              286.7813,
+              68.78865
+            ]
+          },
+          {
+            "id": "range_loop",
+            "name": "Range loop",
+            "group": "micro",
+            "work": [
+              454.1485,
+              152.0145
+            ],
+            "wall": [
+              653.74375,
+              210.61515
+            ]
+          },
+          {
+            "id": "str_long_len_index",
+            "name": "Str long len index",
+            "group": "micro",
+            "work": [
+              861.737,
+              10.8705
+            ],
+            "wall": [
+              1071.1865,
+              78.87295
+            ]
+          },
+          {
+            "id": "str_methods",
+            "name": "Str methods",
+            "group": "micro",
+            "work": [
+              125.7715,
+              9.0355
+            ],
+            "wall": [
+              350.67565,
+              64.9618
+            ]
+          },
+          {
+            "id": "super_call",
+            "name": "Super call",
+            "group": "micro",
+            "work": [
+              122.656,
+              11.193
+            ],
+            "wall": [
+              328.1438,
+              67.99205
+            ]
+          },
+          {
+            "id": "try_raise_catch",
+            "name": "Try raise catch",
+            "group": "micro",
+            "work": [
+              115.498,
+              12.054
+            ],
+            "wall": [
+              331.81405,
+              72.22975
+            ]
+          },
+          {
+            "id": "tuple_swap",
+            "name": "Tuple swap",
+            "group": "micro",
+            "work": [
+              27.869,
+              3.436
+            ],
+            "wall": [
+              230.77175,
+              67.60045
+            ]
+          },
+          {
+            "id": "tuple_unpack",
+            "name": "Tuple unpack",
+            "group": "micro",
+            "work": [
+              118.4725,
+              15.9465
+            ],
+            "wall": [
+              318.88855,
+              75.65505
+            ]
+          }
+        ],
+        "reps": 6,
+        "date": "2026-12-14"
+      }
+    },
     "wasm": [
       {
         "name": "Full",
@@ -135,6 +895,1009 @@
         "currentBr": 786666
       }
     ]
+  },
+  "preview": {
+    "measuredAt": "2026-12-15",
+    "node": "v24.19.0",
+    "reps": 6,
+    "iters": 100,
+    "apps": [
+      {
+        "id": "linkedom",
+        "name": "LinkeDOM",
+        "first": {
+          "node": 5.7831,
+          "current": 9.637,
+          "vsNode": 66.64
+        },
+        "warm": {
+          "node": 0.7954,
+          "current": 0.9354,
+          "vsNode": 17.6
+        },
+        "wall": {
+          "node": 406.7949,
+          "current": 379.9216,
+          "vsNode": -6.61
+        }
+      },
+      {
+        "id": "defuddle",
+        "name": "Defuddle",
+        "first": {
+          "node": 67.5889,
+          "current": 95.066,
+          "vsNode": 40.65
+        },
+        "warm": {
+          "node": 19.4164,
+          "current": 24.4472,
+          "vsNode": 25.91
+        },
+        "wall": {
+          "node": 2373.5707,
+          "current": 2908.7288,
+          "vsNode": 22.55
+        }
+      },
+      {
+        "id": "webforai",
+        "name": "WebforAI",
+        "first": {
+          "node": 56.8715,
+          "current": 92.7674,
+          "vsNode": 63.12
+        },
+        "warm": {
+          "node": 13.8567,
+          "current": 18.0401,
+          "vsNode": 30.19
+        },
+        "wall": {
+          "node": 1765.2994,
+          "current": 2267.8968,
+          "vsNode": 28.47
+        }
+      }
+    ],
+    "runtimes": {
+      "javascript": {
+        "engines": [
+          {
+            "id": "zipp",
+            "name": "ZIPP",
+            "version": "Preview"
+          },
+          {
+            "id": "node",
+            "name": "Node.js",
+            "version": "24.19.0"
+          },
+          {
+            "id": "bun",
+            "name": "Bun",
+            "version": "1.3.14"
+          },
+          {
+            "id": "deno",
+            "name": "Deno",
+            "version": "2.6.10"
+          },
+          {
+            "id": "quickjs",
+            "name": "Bellard’s QuickJS",
+            "version": "2026-06-04"
+          }
+        ],
+        "rows": [
+          {
+            "id": "async-promise-chain",
+            "name": "Async / promises",
+            "group": "main",
+            "work": [],
+            "wall": [
+              252.1453,
+              323.7021,
+              356.2448,
+              304.5141,
+              4234.8738
+            ]
+          },
+          {
+            "id": "class-prototype-hot",
+            "name": "Class / prototype",
+            "group": "main",
+            "work": [],
+            "wall": [
+              213.8577,
+              303.0056,
+              327.9478,
+              296.1696,
+              4316.2326
+            ]
+          },
+          {
+            "id": "json-large",
+            "name": "JSON",
+            "group": "main",
+            "work": [],
+            "wall": [
+              210.8042,
+              226.3026,
+              167.6904,
+              245.8065,
+              984.9815
+            ]
+          },
+          {
+            "id": "map-set-heavy",
+            "name": "Map / Set",
+            "group": "main",
+            "work": [],
+            "wall": [
+              308.0725,
+              398.2895,
+              504.2943,
+              581.0367,
+              866.4643
+            ]
+          },
+          {
+            "id": "markdown-render",
+            "name": "Markdown render",
+            "group": "main",
+            "work": [],
+            "wall": [
+              140.2243,
+              227.1369,
+              177.4376,
+              236.7628,
+              1448.2621
+            ]
+          },
+          {
+            "id": "parse-large-js",
+            "name": "Tokenise source in JS",
+            "group": "main",
+            "work": [],
+            "wall": [
+              220.44,
+              265.9996,
+              216.7007,
+              245.8206,
+              2586.7306
+            ]
+          },
+          {
+            "id": "polymorphic-objects-v2",
+            "name": "Polymorphic objects v2",
+            "group": "diagnostic",
+            "work": [],
+            "wall": [
+              27.2589,
+              81.447,
+              74.676,
+              91.9577,
+              425.3292
+            ]
+          },
+          {
+            "id": "polymorphic-objects",
+            "name": "Polymorphic objects",
+            "group": "main",
+            "work": [],
+            "wall": [
+              259.3349,
+              333.5519,
+              319.3538,
+              307.9138,
+              839.6582
+            ]
+          },
+          {
+            "id": "property-ic-shapes",
+            "name": "Property IC shapes",
+            "group": "diagnostic",
+            "work": [],
+            "wall": [
+              12.5096,
+              260.5784,
+              144.0318,
+              281.7561,
+              1906.1306
+            ]
+          },
+          {
+            "id": "regex-log-scan",
+            "name": "RegExp log scan",
+            "group": "main",
+            "work": [],
+            "wall": [
+              341.2299,
+              451.6844,
+              493.1354,
+              416.1061,
+              3115.8551
+            ]
+          },
+          {
+            "id": "sparse-array-v2",
+            "name": "Sparse array v2",
+            "group": "diagnostic",
+            "work": [],
+            "wall": [
+              79.5101,
+              173.5761,
+              357.5584,
+              148.9342,
+              1926.2058
+            ]
+          },
+          {
+            "id": "sparse-array",
+            "name": "Sparse array",
+            "group": "main",
+            "work": [],
+            "wall": [
+              52.2697,
+              78.5821,
+              82.5813,
+              89.0487,
+              405.8412
+            ]
+          },
+          {
+            "id": "typedarray-math",
+            "name": "TypedArray math",
+            "group": "main",
+            "work": [],
+            "wall": [
+              143.7166,
+              204.5866,
+              927.5858,
+              135.6491,
+              4328.9561
+            ]
+          }
+        ],
+        "reps": 5,
+        "date": "2026-12-15"
+      },
+      "php": {
+        "engines": [
+          {
+            "id": "zipp",
+            "name": "ZIPP",
+            "version": "Preview"
+          },
+          {
+            "id": "php",
+            "name": "PHP",
+            "version": "8.4.15"
+          }
+        ],
+        "rows": [
+          {
+            "id": "fib",
+            "name": "Recursive Fibonacci (30)",
+            "group": "php",
+            "work": [
+              7.3505,
+              75.437
+            ],
+            "wall": [
+              27.5671,
+              100.45975
+            ]
+          },
+          {
+            "id": "inventory",
+            "name": "Group 300,000 orders",
+            "group": "php",
+            "work": [
+              10.698,
+              22.51
+            ],
+            "wall": [
+              31.46345,
+              46.42605
+            ]
+          },
+          {
+            "id": "loop",
+            "name": "Sum 50 million integers",
+            "group": "php",
+            "work": [
+              23.957,
+              425.477
+            ],
+            "wall": [
+              44.24435,
+              449.987
+            ]
+          },
+          {
+            "id": "words",
+            "name": "Scan 30,000 lines",
+            "group": "php",
+            "work": [
+              9.5895,
+              19.1195
+            ],
+            "wall": [
+              30.7912,
+              42.77395
+            ]
+          }
+        ],
+        "reps": 12,
+        "date": "2026-12-15"
+      },
+      "python": {
+        "engines": [
+          {
+            "id": "zipp",
+            "name": "ZIPP",
+            "version": "Preview"
+          },
+          {
+            "id": "cpython",
+            "name": "CPython",
+            "version": "3.13.14"
+          }
+        ],
+        "rows": [
+          {
+            "id": "fib_recursive",
+            "name": "Recursive Fibonacci (28)",
+            "group": "macro",
+            "work": [
+              1.268,
+              23.405
+            ],
+            "wall": [
+              31.73415,
+              69.30635
+            ]
+          },
+          {
+            "id": "json_roundtrip",
+            "name": "JSON round trip",
+            "group": "macro",
+            "work": [
+              6.985,
+              8.0825
+            ],
+            "wall": [
+              38.1119,
+              62.65095
+            ]
+          },
+          {
+            "id": "nbody",
+            "name": "N-body simulation",
+            "group": "macro",
+            "work": [
+              7.157,
+              9.493
+            ],
+            "wall": [
+              39.1242,
+              57.63135
+            ]
+          },
+          {
+            "id": "oo_simulation",
+            "name": "Account simulation",
+            "group": "macro",
+            "work": [
+              10.735,
+              13.256
+            ],
+            "wall": [
+              43.3865,
+              60.2959
+            ]
+          },
+          {
+            "id": "sort_heapq",
+            "name": "Sorting and heaps",
+            "group": "macro",
+            "work": [
+              5.0905,
+              6.137
+            ],
+            "wall": [
+              37.48025,
+              53.6452
+            ]
+          },
+          {
+            "id": "word_count",
+            "name": "Word count",
+            "group": "macro",
+            "work": [
+              9.357,
+              10.2895
+            ],
+            "wall": [
+              42.57365,
+              57.33255
+            ]
+          },
+          {
+            "id": "attr_read_write",
+            "name": "Attr read write",
+            "group": "micro",
+            "work": [
+              3.179,
+              8.1795
+            ],
+            "wall": [
+              34.697,
+              54.49895
+            ]
+          },
+          {
+            "id": "builtin_isinstance",
+            "name": "Builtin isinstance",
+            "group": "micro",
+            "work": [
+              2.854,
+              9.577
+            ],
+            "wall": [
+              33.4755,
+              55.357
+            ]
+          },
+          {
+            "id": "builtin_len",
+            "name": "Builtin len",
+            "group": "micro",
+            "work": [
+              3.7355,
+              12.029
+            ],
+            "wall": [
+              35.1964,
+              57.9719
+            ]
+          },
+          {
+            "id": "call_defaults",
+            "name": "Call defaults",
+            "group": "micro",
+            "work": [
+              10.48,
+              13.063
+            ],
+            "wall": [
+              41.53475,
+              58.73185
+            ]
+          },
+          {
+            "id": "call_keywords",
+            "name": "Call keywords",
+            "group": "micro",
+            "work": [
+              5.527,
+              8.332
+            ],
+            "wall": [
+              36.25055,
+              53.859
+            ]
+          },
+          {
+            "id": "call_simple",
+            "name": "Call simple",
+            "group": "micro",
+            "work": [
+              21.3455,
+              37.411
+            ],
+            "wall": [
+              52.75795,
+              84.19745
+            ]
+          },
+          {
+            "id": "dict_get",
+            "name": "Dict get",
+            "group": "micro",
+            "work": [
+              4.1435,
+              11.8075
+            ],
+            "wall": [
+              35.39005,
+              58.11435
+            ]
+          },
+          {
+            "id": "dict_str_key",
+            "name": "Dict str key",
+            "group": "micro",
+            "work": [
+              10.2875,
+              20.9905
+            ],
+            "wall": [
+              41.64895,
+              67.91655
+            ]
+          },
+          {
+            "id": "float_arith",
+            "name": "Float arith",
+            "group": "micro",
+            "work": [
+              2.261,
+              9.692
+            ],
+            "wall": [
+              33.04355,
+              55.4962
+            ]
+          },
+          {
+            "id": "for_list",
+            "name": "For list",
+            "group": "micro",
+            "work": [
+              6.331,
+              17.313
+            ],
+            "wall": [
+              37.0027,
+              63.10275
+            ]
+          },
+          {
+            "id": "fstring",
+            "name": "Fstring",
+            "group": "micro",
+            "work": [
+              3.187,
+              3.654
+            ],
+            "wall": [
+              34.3108,
+              49.56215
+            ]
+          },
+          {
+            "id": "generator_iter",
+            "name": "Generator iter",
+            "group": "micro",
+            "work": [
+              13.211,
+              15.2475
+            ],
+            "wall": [
+              44.51145,
+              60.96815
+            ]
+          },
+          {
+            "id": "global_read",
+            "name": "Global read",
+            "group": "micro",
+            "work": [
+              11.163,
+              53.871
+            ],
+            "wall": [
+              41.90405,
+              99.44815
+            ]
+          },
+          {
+            "id": "hasattr_miss",
+            "name": "Hasattr miss",
+            "group": "micro",
+            "work": [
+              1.0885,
+              2.976
+            ],
+            "wall": [
+              31.7289,
+              48.7295
+            ]
+          },
+          {
+            "id": "hash_str",
+            "name": "Hash str",
+            "group": "micro",
+            "work": [
+              4.035,
+              7.991
+            ],
+            "wall": [
+              35.069,
+              53.0536
+            ]
+          },
+          {
+            "id": "instance_new",
+            "name": "Instance new",
+            "group": "micro",
+            "work": [
+              4.165,
+              6.1215
+            ],
+            "wall": [
+              35.7492,
+              52.65705
+            ]
+          },
+          {
+            "id": "int_arith",
+            "name": "Int arith",
+            "group": "micro",
+            "work": [
+              55.795,
+              149.026
+            ],
+            "wall": [
+              87.29045,
+              195.1837
+            ]
+          },
+          {
+            "id": "list_append",
+            "name": "List append",
+            "group": "micro",
+            "work": [
+              4.879,
+              5.5215
+            ],
+            "wall": [
+              35.77055,
+              52.4558
+            ]
+          },
+          {
+            "id": "list_index",
+            "name": "List index",
+            "group": "micro",
+            "work": [
+              8.135,
+              26.987
+            ],
+            "wall": [
+              39.15985,
+              72.83545
+            ]
+          },
+          {
+            "id": "listcomp_small",
+            "name": "Listcomp small",
+            "group": "micro",
+            "work": [
+              6.027,
+              7.5265
+            ],
+            "wall": [
+              38.08185,
+              54.46865
+            ]
+          },
+          {
+            "id": "math_sqrt",
+            "name": "Math sqrt",
+            "group": "micro",
+            "work": [
+              2.735,
+              10.355
+            ],
+            "wall": [
+              34.62435,
+              56.4991
+            ]
+          },
+          {
+            "id": "method_call",
+            "name": "Method call",
+            "group": "micro",
+            "work": [
+              4.2535,
+              8.9655
+            ],
+            "wall": [
+              35.24625,
+              55.5729
+            ]
+          },
+          {
+            "id": "property_read",
+            "name": "Property read",
+            "group": "micro",
+            "work": [
+              1.826,
+              9.361
+            ],
+            "wall": [
+              32.6547,
+              55.20755
+            ]
+          },
+          {
+            "id": "range_loop",
+            "name": "Range loop",
+            "group": "micro",
+            "work": [
+              21.591,
+              105.5525
+            ],
+            "wall": [
+              52.40925,
+              151.45295
+            ]
+          },
+          {
+            "id": "str_long_len_index",
+            "name": "Str long len index",
+            "group": "micro",
+            "work": [
+              2.9645,
+              7.162
+            ],
+            "wall": [
+              33.73615,
+              52.8791
+            ]
+          },
+          {
+            "id": "str_methods",
+            "name": "Str methods",
+            "group": "micro",
+            "work": [
+              6.1665,
+              7.478
+            ],
+            "wall": [
+              38.2073,
+              52.88545
+            ]
+          },
+          {
+            "id": "super_call",
+            "name": "Super call",
+            "group": "micro",
+            "work": [
+              5.515,
+              9.0025
+            ],
+            "wall": [
+              36.9368,
+              56.61145
+            ]
+          },
+          {
+            "id": "try_raise_catch",
+            "name": "Try raise catch",
+            "group": "micro",
+            "work": [
+              1.8265,
+              9.272
+            ],
+            "wall": [
+              32.5691,
+              55.20385
+            ]
+          },
+          {
+            "id": "tuple_swap",
+            "name": "Tuple swap",
+            "group": "micro",
+            "work": [
+              0.8705,
+              3.134
+            ],
+            "wall": [
+              31.96555,
+              49.20535
+            ]
+          },
+          {
+            "id": "tuple_unpack",
+            "name": "Tuple unpack",
+            "group": "micro",
+            "work": [
+              3.748,
+              9.5455
+            ],
+            "wall": [
+              34.7141,
+              56.5818
+            ]
+          }
+        ],
+        "reps": 12,
+        "date": "2026-12-15"
+      }
+    },
+    "rust": {
+      "date": "2026-12-15",
+      "compiler": "rustc 1.92.0",
+      "reps": 20,
+      "startup": {
+        "native": 11.8121,
+        "before": 58.49435,
+        "prior": 29.89705,
+        "preview": 29.9554,
+        "release": 60.02135
+      },
+      "rows": [
+        {
+          "id": "recurrence",
+          "name": "Integer recurrence",
+          "compileMs": 304.0896,
+          "wall": {
+            "native": 14.73795,
+            "before": 90.53325,
+            "prior": 39.4785,
+            "preview": 38.07115,
+            "release": 93.57015
+          },
+          "work": {
+            "native": 2.4221,
+            "before": 29.39695,
+            "prior": 5.49765,
+            "preview": 5.5947,
+            "release": 29.5842
+          }
+        },
+        {
+          "id": "fibonacci",
+          "name": "Fibonacci (30)",
+          "compileMs": 381.0073,
+          "wall": {
+            "native": 13.6738,
+            "before": 69.52365,
+            "prior": 38.85165,
+            "preview": 38.251,
+            "release": 71.46455
+          },
+          "work": {
+            "native": 1.50945,
+            "before": 9.83315,
+            "prior": 5.86775,
+            "preview": 5.84325,
+            "release": 9.42075
+          }
+        },
+        {
+          "id": "mandelbrot",
+          "name": "Mandelbrot",
+          "compileMs": 305.5356,
+          "wall": {
+            "native": 12.94695,
+            "before": 71.1701,
+            "prior": 37.80185,
+            "preview": 38.4633,
+            "release": 71.8971
+          },
+          "work": {
+            "native": 0.4023,
+            "before": 8.6659,
+            "prior": 4.44085,
+            "preview": 4.4729,
+            "release": 8.4062
+          }
+        },
+        {
+          "id": "vectors",
+          "name": "Vector indexing",
+          "compileMs": 324.6549,
+          "wall": {
+            "native": 13.01025,
+            "before": 97.9386,
+            "prior": 40.54485,
+            "preview": 38.65635,
+            "release": 103.01585
+          },
+          "work": {
+            "native": 0.50785,
+            "before": 34.6851,
+            "prior": 6.26985,
+            "preview": 4.91735,
+            "release": 35.77225
+          }
+        },
+        {
+          "id": "sieve",
+          "name": "Prime sieve",
+          "compileMs": 371.3517,
+          "wall": {
+            "native": 12.92645,
+            "before": 71.40855,
+            "prior": 36.9286,
+            "preview": 35.97605,
+            "release": 74.4558
+          },
+          "work": {
+            "native": 0.1075,
+            "before": 11.4006,
+            "prior": 3.12955,
+            "preview": 3.16355,
+            "release": 11.16955
+          }
+        },
+        {
+          "id": "histogram",
+          "name": "Histogram",
+          "compileMs": 407.5512,
+          "wall": {
+            "native": 13.1504,
+            "before": 114.68305,
+            "prior": 54.1885,
+            "preview": 39.96685,
+            "release": 115.5452
+          },
+          "work": {
+            "native": 0.21585,
+            "before": 51.0713,
+            "prior": 15.8009,
+            "preview": 6.4086,
+            "release": 47.2529
+          }
+        },
+        {
+          "id": "words",
+          "name": "Word count",
+          "compileMs": 397.1287,
+          "wall": {
+            "native": 13.8602,
+            "before": 100.6586,
+            "prior": 48.48295,
+            "preview": 41.0536,
+            "release": 102.42395
+          },
+          "work": {
+            "native": 0.2834,
+            "before": 38.1135,
+            "prior": 13.1294,
+            "preview": 5.5294,
+            "release": 35.50795
+          }
+        },
+        {
+          "id": "queue",
+          "name": "Rolling sum",
+          "compileMs": 545.2536,
+          "wall": {
+            "native": 12.5309,
+            "before": 92.3713,
+            "prior": 41.88185,
+            "preview": 35.6333,
+            "release": 95.8788
+          },
+          "work": {
+            "native": 0.0415,
+            "before": 29.04585,
+            "prior": 8.0431,
+            "preview": 2.86415,
+            "release": 29.0636
+          }
+        }
+      ]
+    },
+    "startup": {
+      "php": {
+        "reps": 36,
+        "zipp": 18.8667,
+        "reference": 22.45565
+      },
+      "python": {
+        "reps": 36,
+        "zipp": 29.886000000000003,
+        "reference": 45.355850000000004
+      }
+    }
   },
   "jit": {
     "capturedAt": "2026-11-24",

@@ -180,6 +180,22 @@ function __zipp_py_set_input(json) {
     };
     // The entry: run the main module and surface an uncaught exception as a
     // JS Error the engine reports as `Name: message`.
+    function finishEntry() {
+        rt.flushOut();
+        rt.flushOpenFiles();
+        // The modular CLI owns its VM only for the duration of run_zbc_program.
+        // Other hosts drain the changes themselves through vfsChangedText.
+        if (typeof __zipp_py_project_change === "function") {
+            const changed = rt.vfs.changed();
+            for (const path of changed) {
+                const bytes = rt.vfs.get(path);
+                __zipp_py_project_change(path, bytes === undefined ? undefined : bytes.toBase64());
+            }
+            // Commit only complete transfers. A failure while sending a
+            // rename must never apply its deletion without its write.
+            if (changed.length) __zipp_py_project_change(undefined, undefined);
+        }
+    }
     rt.runEntry = function (body) {
         try {
             // The entry code object follows the Python ABI: `this` is a
@@ -188,17 +204,15 @@ function __zipp_py_set_input(json) {
             // re-entry, which the wasm build allows only one level of).
             const holder = { code: body, globals: new Map(), cells: [] };
             holder.code();
-            rt.flushOut();
-            rt.flushOpenFiles();
-            return null;
         } catch (e) {
-            rt.flushOut();
-            rt.flushOpenFiles();
+            finishEntry();
             const err = hostError(e);
             if (err === null) return null;
             if (err.pyexc !== undefined && exitStatus === null) uncaught = err.pyexc;
             throw err;
         }
+        finishEntry();
+        return null;
     };
 })(__zipp_py);
 // The engine's registry of the runtime (`vm::py_rt`), taken once everything

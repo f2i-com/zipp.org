@@ -513,14 +513,19 @@ jobs:
         run: cargo +stable audit --deny warnings --file crates/zipp-wasm/torch/Cargo.lock
       - name: Audit isolated native-sandbox dependencies
         run: cargo +stable audit --deny warnings --file crates/zipp-sandbox/Cargo.lock
-      - name: Select Node.js for the landing-page lockfile audit
+      - name: Select Node.js for npm lockfile audits
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: landing/package-lock.json
+          cache-dependency-path: |
+            landing/package-lock.json
+            bench/apps/package-lock.json
       - name: Audit landing-page dependencies
         working-directory: landing
+        run: npm audit --audit-level=low
+      - name: Audit application benchmark dependencies
+        working-directory: bench/apps
         run: npm audit --audit-level=low
 
   stable-canary:

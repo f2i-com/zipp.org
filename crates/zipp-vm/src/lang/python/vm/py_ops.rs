@@ -1964,6 +1964,7 @@ impl<'p> Vm<'p> {
 
     /// [`Instr::PyDictLookup`]: `Some(Some(value))`, `Some(None)` for no
     /// entry, `None` for the slow edge (the table's own lookup, `vm::py_table`).
+    #[inline]
     pub(super) fn py_dict_lookup(&mut self, d: Value, k: Value, rt: Value) -> Option<Option<Value>> {
         if !d.is_heap() {
             return None;
@@ -1973,6 +1974,11 @@ impl<'p> Vm<'p> {
         if let Some((_, map, _)) = self.py_dict_rec_fast(d, tdict) {
             return self.py_table_get(map, k);
         }
+        self.py_dict_lookup_other(d, k, tdict)
+    }
+
+    #[inline(never)]
+    fn py_dict_lookup_other(&mut self, d: Value, k: Value, tdict: Value) -> Option<Option<Value>> {
         let cls = self.py_cls_of(d)?;
         let sk = self.py_sub_kind(cls);
         if cls.bits() != tdict.bits()
@@ -3090,11 +3096,27 @@ impl<'p> Vm<'p> {
         if !self.native_kernel_admits(cost, n.saturating_mul(64)) {
             return None;
         }
+        // Immediate integers are immutable and equally valued ones have
+        // identical bits. Sorting these values directly needs neither
+        // decorated keys nor a permutation, even with duplicates.
+        if key == Value::NULL && values.iter().all(|v| v.small_bigint_val().is_some()) {
+            values.sort_unstable_by_key(|v| v.small_bigint_val().unwrap());
+            if reverse {
+                values.reverse();
+            }
+            if self.instr_rec.is_some() {
+                self.charge_steps(i64::try_from(cost).unwrap_or(i64::MAX));
+            }
+            return Some(Value::heap(self.heap.alloc_array_settled(values)));
+        }
         if reverse {
             values.reverse();
         }
-        let mut keys = Vec::with_capacity(n);
+        let mut keys = Vec::new();
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut ordered = false;
         if key == Value::NULL {
+            keys.reserve(n);
             for &v in &values {
                 keys.push(self.py_ord_key_rec(v, 0, tuple, false)?);
             }
@@ -3113,8 +3135,43 @@ impl<'p> Vm<'p> {
             };
             if let Some(tk) = super::py_attr::py_leaf::py_leaf_tuple_key_scan(self.func(fid as usize)) {
                 let mut elems = [Value::UNDEFINED; 4];
+                // Keep pairs with an integer leading key in one contiguous buffer.
+                // At the first other key, promote the prefix to generic keys
+                // without executing any key function twice.
+                let mut pairs = Vec::new();
+                let projection = self.py_tuple_projection(fid, tk);
                 for &v in &values {
-                    let klen = self.py_leaf_exec_tuple_key(fid, key, tk, v, &mut elems)?;
+                    let klen = projection.as_ref()
+                        .and_then(|fields| self.py_project_tuple(v, tuple, &fields[..tk.argc as usize], &mut elems))
+                        .or_else(|| self.py_leaf_exec_tuple_key(fid, key, tk, v, &mut elems))?;
+                    if keys.is_empty() && klen == 2 {
+                        if let Some(a) = elems[0].small_bigint_val() {
+                            if pairs.is_empty() {
+                                pairs.reserve(n);
+                            }
+                            pairs.push((a, elems[1]));
+                            if pairs.len() < n {
+                                continue;
+                            }
+                            if self.py_ord_sort_pairs(&pairs, tuple, &mut order).is_some() {
+                                ordered = true;
+                                break;
+                            }
+                            // Promote only the prefix. The current row is
+                            // still available in elems for the general path.
+                            pairs.pop();
+                        }
+                    }
+                    if keys.is_empty() {
+                        use super::bigint::BigVal;
+                        keys.reserve(n);
+                        for (a, b) in pairs.drain(..) {
+                            keys.push(OrdKey::Seq(vec![
+                                OrdKey::Int(BigVal::Small(a as i128)),
+                                self.py_ord_key_rec(b, 0, tuple, false)?,
+                            ]));
+                        }
+                    }
                     let mut seq = Vec::with_capacity(klen);
                     for &ev in &elems[..klen] {
                         seq.push(self.py_ord_key_rec(ev, 0, tuple, false)?);
@@ -3122,18 +3179,25 @@ impl<'p> Vm<'p> {
                     keys.push(OrdKey::Seq(seq));
                 }
             } else {
-                let info = self.py_leaf_info(fid)?;
-                if !super::py_attr::py_leaf::py_leaf_is_pure_1arg(self.func(fid as usize), info) {
-                    return None;
+                if py_sort_columns_enabled() {
+                    if let Some(field) = self.py_scalar_projection(fid) {
+                        ordered = self.py_ord_sort_field(&values, tuple, field, &mut order).is_some();
+                    }
                 }
-                for &v in &values {
-                    let kv = self.py_leaf_exec_pure_1arg(fid, key, info, v)?;
-                    keys.push(self.py_ord_key_rec(kv, 0, tuple, false)?);
+                if !ordered {
+                    let info = self.py_leaf_info(fid)?;
+                    if !super::py_attr::py_leaf::py_leaf_is_pure_1arg(self.func(fid as usize), info) {
+                        return None;
+                    }
+                    keys.reserve(n);
+                    for &v in &values {
+                        let kv = self.py_leaf_exec_pure_1arg(fid, key, info, v)?;
+                        keys.push(self.py_ord_key_rec(kv, 0, tuple, false)?);
+                    }
                 }
             }
         }
-        let mut order: Vec<usize> = (0..n).collect();
-        if !self.py_ord_sort_columns(&keys, &mut order) {
+        if !ordered && !self.py_ord_sort_columns(&keys, &mut order) {
             let undecided = std::cell::Cell::new(false);
             order.sort_by(|&i, &j| match self.py_ord_cmp(&keys[i], &keys[j]) {
                 Some(o) => o,
@@ -3160,6 +3224,105 @@ impl<'p> Vm<'p> {
             }
         }
         Some(Value::heap(self.heap.alloc_array_settled(out)))
+    }
+
+    /// Lexicographic byte order for short strings is big-endian integer
+    /// order. A trailing NUL could make distinct prefixes compare equal
+    /// after padding, so such strings use ordinary slice comparison.
+    #[inline]
+    fn py_ord_pack(s: &[u8]) -> Option<u64> {
+        if s.len() > 8 || s.last() == Some(&0) {
+            return None;
+        }
+        let mut word = [0; 8];
+        word[..s.len()].copy_from_slice(s);
+        Some(u64::from_be_bytes(word))
+    }
+
+    /// Project one field of each exact tuple straight into a compact column.
+    /// Keep the original order intact until every row has a comparable key.
+    fn py_ord_sort_field(
+        &self, values: &[Value], tuple: Value, field: (usize, bool), order: &mut [usize],
+    ) -> Option<()> {
+        let mut keys = Vec::with_capacity(values.len());
+        let mut elems = [Value::UNDEFINED; 4];
+        let mut ints = false;
+        for &v in values {
+            self.py_project_tuple(v, tuple, &[field], &mut elems)?;
+            let key = elems[0];
+            if keys.is_empty() {
+                ints = key.is_small_bigint();
+            }
+            if ints {
+                // Flip the sign bit to map signed integer order to u64 order.
+                keys.push((key.small_bigint_val()? as u64) ^ (1 << 63));
+            } else {
+                if !key.is_heap() {
+                    return None;
+                }
+                let HeapObj::Str(s) = self.heap.get(key.heap_index()) else { return None };
+                keys.push(Self::py_ord_pack(s.as_bytes())?);
+            }
+        }
+        order.sort_by_key(|&i| keys[i]);
+        Some(())
+    }
+
+    /// Sort (integer, tie-breaker) keys without allocating an OrdKey tree
+    /// for each row. Validate every tie-breaker before changing the order.
+    /// Mixed shapes and strings needing flattening use the generic path.
+    fn py_ord_sort_pairs(&self, pairs: &[(i64, Value)], tuple: Value, order: &mut [usize]) -> Option<()> {
+        if pairs.iter().all(|(_, b)| b.is_small_bigint()) {
+            order.sort_by_key(|&i| (pairs[i].0, pairs[i].1.as_small_bigint()));
+            return Some(());
+        }
+        if !py_sort_columns_enabled() {
+            return None;
+        }
+        let bytes = |v: Value| {
+            if !v.is_heap() {
+                return None;
+            }
+            match self.heap.get(v.heap_index()) {
+                HeapObj::Str(s) => Some(s.as_bytes()),
+                _ => None,
+            }
+        };
+        let strings = bytes(pairs[0].1).is_some();
+        let read = |&(rank, v): &(i64, Value)| {
+            if strings {
+                return Some((rank, bytes(v)?, &[][..]));
+            }
+            let (cls, arr) = self.py_seq_parts(v)?;
+            if cls != tuple || !arr.is_heap() {
+                return None;
+            }
+            let HeapObj::Array(items) = self.heap.get(arr.heap_index()) else { return None };
+            let &[a, b] = items.as_slice() else { return None };
+            Some((rank, bytes(a)?, bytes(b)?))
+        };
+        // Nine ASCII characters fit in a 64-bit comparison key. Keep the
+        // same width across the column, falling back to slice comparisons
+        // for non-ASCII, longer text or an ambiguous zero-padded suffix.
+        let ascii = |s: &[u8]| {
+            const CHARS: usize = u64::BITS as usize / 7;
+            if s.len() > CHARS || s.last() == Some(&0) || !s.is_ascii() {
+                return None;
+            }
+            let bits = s.iter().fold(0u64, |n, &b| (n << 7) | u64::from(b));
+            Some(bits << (7 * (CHARS - s.len())))
+        };
+        let packed: Option<Vec<_>> = pairs.iter().map(|p| {
+            let (rank, a, b) = read(p)?;
+            Some((rank, ascii(a)?, ascii(b)?))
+        }).collect();
+        if let Some(keys) = packed {
+            order.sort_by_key(|&i| keys[i]);
+        } else {
+            let keys: Vec<_> = pairs.iter().map(read).collect::<Option<_>>()?;
+            order.sort_by(|&i, &j| keys[i].cmp(&keys[j]));
+        }
+        Some(())
     }
 
     /// Sort `order` (the identity) by `keys` as [`Vm::py_ord_cmp`] orders
@@ -3272,19 +3435,27 @@ impl<'p> Vm<'p> {
             };
             cols.push(col);
         }
-        order.sort_by(|&i, &j| {
-            for col in &cols {
-                let o = match col {
-                    Col::Int(v) => v[i].cmp(&v[j]),
-                    Col::Float(v) => v[i].partial_cmp(&v[j]).unwrap_or(std::cmp::Ordering::Equal),
-                    Col::Str(v) => v[i].cmp(v[j]),
-                };
-                if o != std::cmp::Ordering::Equal {
-                    return o;
+        // Avoid dispatching on the column type inside every comparison for
+        // scalar keys and the common rank-then-text tuple shapes.
+        match cols.as_slice() {
+            [Col::Str(v)] => order.sort_by_key(|&i| v[i]),
+            [Col::Int(v)] => order.sort_by_key(|&i| v[i]),
+            [Col::Int(a), Col::Str(b)] => order.sort_by_key(|&i| (a[i], b[i])),
+            [Col::Int(a), Col::Str(b), Col::Str(c)] => order.sort_by_key(|&i| (a[i], b[i], c[i])),
+            _ => order.sort_by(|&i, &j| {
+                for col in &cols {
+                    let o = match col {
+                        Col::Int(v) => v[i].cmp(&v[j]),
+                        Col::Float(v) => v[i].partial_cmp(&v[j]).unwrap_or(std::cmp::Ordering::Equal),
+                        Col::Str(v) => v[i].cmp(v[j]),
+                    };
+                    if o != std::cmp::Ordering::Equal {
+                        return o;
+                    }
                 }
-            }
-            std::cmp::Ordering::Equal
-        });
+                std::cmp::Ordering::Equal
+            }),
+        }
         true
     }
 
@@ -3673,6 +3844,35 @@ impl<'p> Vm<'p> {
             usize::try_from(adj).ok().filter(|&i| i < len)?
         };
         Some((items.heap_index(), i))
+    }
+
+    /// Finish a guarded `d[k] = d.get(k, default) + imm` with one native
+    /// probe. The old value and result must both fit the immediate integer
+    /// representation. The unmodified instructions handle any other case.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(super) fn py_dict_add(
+        &mut self, dict: Value, d: Value, key: Value, default: Value, imm: i32,
+    ) -> Option<(Value, Value)> {
+        let (idx, map, size) = self.py_dict_rec_fast(d, dict)?;
+        let mut pair = None;
+        let (len, inserted) = self.py_table_write(map, key, |t, at| {
+            if t.is_set() {
+                return None;
+            }
+            let old = match at {
+                Some(i) => t.value_at(i)?,
+                None => default,
+            };
+            let new = Value::small_bigint(i128::from(old.small_bigint_val()?) + i128::from(imm))?;
+            pair = Some((old, new));
+            Some(new)
+        })?.ok()?;
+        if inserted {
+            if let HeapObj::Object(m) = self.heap.get_mut(idx) {
+                m.set_val_at(size, Value::num(len as f64));
+            }
+        }
+        pair
     }
 
     /// For [`Instr::PyGetItem`] / [`Instr::PySetItem`]: a `dict` record of

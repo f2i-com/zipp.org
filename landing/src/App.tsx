@@ -8,7 +8,8 @@ import { ProjectShowcase } from './Experience'
 import { RepositoryActivity } from './RepositoryActivity'
 import { ProjectPlayground } from './ProjectPlayground'
 import { EmbedSection } from './EmbedSection'
-import { BenchmarkSection, latestResults } from './BenchmarkSection'
+import { BenchmarkSection } from './BenchmarkSection'
+import { jsScripts, jsWins } from './RuntimeChart'
 import { test262Summary } from './repoData'
 
 const GITHUB_URL = 'https://github.com/f2i-com/zipp.org'
@@ -24,9 +25,9 @@ const DOC_LINKS = [
   { href: '/javascript-engine/', title: 'JavaScript engine', text: 'What Zipp is, the language it implements, and how to run it.' },
   { href: '/architecture/', title: 'JavaScript engine architecture', text: 'Modular C-ABI v2 plugin VM, NaN-boxed values, Tier O optimizing JIT and nursery GC.' },
   { href: '/test262/', title: 'Test262 conformance', text: '96,564 executions of the pinned corpus, the one expected failure, and the CI gate.' },
-  { href: '/benchmarks/', title: 'Zipp benchmarks', text: 'Compare released Windows binaries with Node.js and explore earlier interpreter and JIT tests.' },
+  { href: '/benchmarks/', title: 'Zipp benchmarks', text: 'Compare ZIPP with Node.js, Bun, Deno, QuickJS, PHP and CPython on Windows.' },
   { href: '/python/', title: 'Python frontend', text: 'Python 3.13 compiled to the same register bytecode, natively or in the browser.' },
-  { href: '/php/', title: 'PHP 8.x frontend', text: 'PHP 8.x with pure-Rust GD/AES, Laravel/Slim/CakePHP parity, Worker Mode and WASM.' },
+  { href: '/php/', title: 'PHP 8.x frontend', text: 'Run PHP scripts and Composer projects or handle web requests with PhpApp in WebAssembly.' },
   { href: '/rust/', title: 'Rust frontend', text: 'Rust scripts, multi-file Cargo projects, #[test], Axum/SQLx backends and browser WASM.' },
   { href: '/wasm/', title: 'WebAssembly runtime', text: 'The persistent, interpreter-only browser sandbox and every one of its limits.' },
   { href: '/webgpu/', title: 'GPU compute', text: 'Float32 graphs on WebGPU, WebGL2, WASM kernels, or native wgpu via zipp_plugin_gpu.' },
@@ -35,6 +36,7 @@ const DOC_LINKS = [
   { href: SANDBOX_PLAYGROUND_URL, title: 'Sandbox playground', text: 'Run JavaScript in a default-deny sandbox, with a switch for every permission and limit.' },
   { href: '/container-demo/', title: 'Live FormLogic container', text: 'Run real FormLogic SoftN PHP 8 + SQLite apps inside isolated ZIPP WASM Workers.' },
   { href: '/comparisons/', title: 'Compared with QuickJS, Boa and V8', text: 'Where each engine is the better choice, stated fairly.' },
+  { href: '/articles/', title: 'Technical articles', text: 'Read about the implementation of the VM, the JIT and the language frontends.' },
   // A dated snapshot: the figures the /journey/ page itself states (tests/site.test.mjs checks they agree).
   { href: '/journey/', title: 'The Zipp story', text: '3,346 commits in 180 days, to 24 November 2026, told in ten acts with the mistakes left in.' },
   { href: '/journal/', title: 'Engineering journal', text: 'Dated entries with commit links, searchable, with an RSS feed.' },
@@ -602,9 +604,6 @@ function App() {
   }
 
   const closeMenu = () => setMenuOpen(false)
-  const improved = latestResults.apps.filter(app =>
-    [app.first, app.warm, app.wall].every(metric => metric.vsPrevious < 0)
-  ).length
 
   return (
     <div className="site-shell">
@@ -674,16 +673,16 @@ function App() {
 
         <section className="release-strip" aria-label="Release highlights">
           <div className="section-wrap">
-            <a href="#benchmarks"><strong>{improved} of {latestResults.apps.length}</strong><span>Apps faster than v{latestResults.previous}</span></a>
+            <a href="/?bench=javascript&build=release#benchmarks"><strong>{jsWins} of {jsScripts}</strong><span>JS scripts faster than Node.js · v{EMBED_RELEASE}</span></a>
             <a href="#embed"><strong>{formatMegabytes(ENGINES[0].bytes)}</strong><span>JavaScript Wasm</span></a>
             <a href="#embed"><strong>{formatMegabytes(ENGINES[1].bytes)}</strong><span>JavaScript Lite Wasm</span></a>
             <div><ConformanceLink stats={stats} /><span>Test262 conformance</span></div>
           </div>
         </section>
 
-        <ProjectPlayground />
-
         <BenchmarkSection />
+
+        <ProjectPlayground />
 
         <EmbedSection />
 

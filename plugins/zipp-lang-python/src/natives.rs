@@ -1,11 +1,8 @@
 //! Host-VM-backed Python 3.13 natives (`__zipp_py_write`, `__zipp_py_compile`,
 //! `__zipp_py_vfs_read`) + standard-bytecode lowering pass (`lower_py_fast_ops_to_slow`).
 //!
-//! Every one of the 32 `Instr::Py*` opcodes is an optional VM fast path with a
-//! `slow` fallback jump to the Python frontend's already-emitted complete standard
-//! ZIPP bytecode. Rewriting them to `Instr::Jump { target: slow as u32 }` produces
-//! 100% standard ES2025 `ZBC` bytecode that executes natively on core `zipp.exe`'s
-//! shared PGO VM + x86-64 JIT with ZERO VM duplication!
+//! If the host lacks Python opcodes, rewrite each optional `Instr::Py*`
+//! instruction to jump to its existing standard bytecode fallback.
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -281,7 +278,9 @@ extern "C" fn py_compile(
             *out_ret = ZIPP_VAL_UNDEFINED;
             return ZippStatus::Ok as i32;
         }
-        lower_py_fast_ops_to_slow(&mut funcs);
+        if !crate::python_ops(host) {
+            lower_py_fast_ops_to_slow(&mut funcs);
+        }
         let zbc = zipp_bytecode::codec::encode_functions(&funcs);
         (host_ref.vm_eval_zbc_funcs)(vm, zbc.as_ptr(), zbc.len(), out_ret)
     }
@@ -349,5 +348,52 @@ extern "C" fn py_vfs_read(
         (host.vm_root_pop)(vm, d2);
         (host.vm_root_pop)(vm, d1);
         rc2
+    }
+}
+
+/// Registered only by the CLI, with a fresh change log for this invocation.
+pub(crate) fn project_decl(project: &mut super::project::Project) -> ZippNativeDecl {
+    ZippNativeDecl {
+        name: ZippSlice::from_static_str("__zipp_py_project_change"),
+        arity: 2,
+        func: project_change,
+        user_data: std::ptr::from_mut(project).cast(),
+    }
+}
+
+extern "C" fn project_change(
+    host: *const ZippHostVtable,
+    vm: *mut c_void,
+    user_data: *mut c_void,
+    argc: u32,
+    argv: *const ZippVal,
+    out_ret: *mut ZippVal,
+) -> i32 {
+    // SAFETY: run_zbc_program is synchronous, and project_decl's log
+    // remains exclusively available to this callback until it returns.
+    unsafe {
+        let project = user_data.cast::<super::project::Project>();
+        if arg_at(argc, argv, 0) == ZIPP_VAL_UNDEFINED {
+            (*project).complete = true;
+            *out_ret = ZIPP_VAL_UNDEFINED;
+            return ZippStatus::Ok as i32;
+        }
+        let host = &*host;
+        let Ok(path) = to_str(host, vm, arg_at(argc, argv, 0)) else {
+            return ZippStatus::RuntimeError as i32;
+        };
+        let bytes = match arg_at(argc, argv, 1) {
+            ZIPP_VAL_UNDEFINED => None,
+            value => {
+                let Ok(text) = to_str(host, vm, value) else {
+                    return ZippStatus::RuntimeError as i32;
+                };
+                Some(text)
+            }
+        };
+        (*project).complete = false;
+        (*project).changes.push((path, bytes));
+        *out_ret = ZIPP_VAL_UNDEFINED;
+        ZippStatus::Ok as i32
     }
 }

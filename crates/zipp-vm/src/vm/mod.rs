@@ -6331,6 +6331,8 @@ mod py_ops;
 #[cfg(feature = "python")]
 #[path = "../lang/python/vm/py_rt.rs"]
 mod py_rt;
+#[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+pub(crate) use py_rt::py_inst_static_plan;
 #[cfg(feature = "python")]
 #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(unused_imports))]
 pub(crate) use py_rt::py_frame_guard_start;

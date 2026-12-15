@@ -116,6 +116,10 @@ impl<'a> FuncSink<'a> {
                 let mut p = p.borrow_mut();
                 let idx = p.global_names.len() as u32;
                 p.global_names.push(name);
+                // Array caches read their slot before the first write. Seed it
+                // with undefined, then let function hoisting fill self slots.
+                p.global_count = p.global_count.max(idx + 1);
+                p.hoisted_globals.push(idx);
                 Some(idx)
             }
             FuncSink::Dynamic { .. } => None,

@@ -23,6 +23,7 @@
             if (c === T.set || c === T.frozenset) return setList(iterable);
             if (c === T.dict) return rt.dictKeyList(iterable);
             if (c === T.dict_keys) return rt.dictKeyList(iterable.of);
+            if (c === T.dict_items || c === T.dict_values) return rt.dictViewList(iterable.of, c === T.dict_items);
             if (c === T.list_iterator) {
                 const items = iterable.seq.items, i = iterable.i;
                 iterable.i = -1;

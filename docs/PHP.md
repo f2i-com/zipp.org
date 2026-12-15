@@ -36,6 +36,8 @@ with the host's `PhpApp` interface.
 both reject [`examples/php/demo.php`](../examples/php/demo.php) during
 bytecode validation. The error reports `global_names.len() 53 exceeds
 global_count 52`. The inline example and template above work on v0.0.49.
+The [in-tree emitter](../crates/zipp-vm/src/lang/php/frontend/emitter.rs)
+now reserves a slot for each added global, fixing the demo in source builds.
 
 ## Architecture
 

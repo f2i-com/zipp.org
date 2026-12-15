@@ -15,6 +15,39 @@
 use super::*;
 
 impl<'p> Vm<'p> {
+    /// Estimate the remaining allocations in a counted range at OSR entry.
+    /// This is only a nursery scheduling hint. Never specialise the generated
+    /// code or assume that the trip count or the class will stay the same.
+    #[cfg(all(feature = "jit", target_arch = "x86_64", not(feature = "safe-sandbox")))]
+    pub(crate) fn py_hint_constructor_loop(&mut self, fid: u32, base: usize, start: usize, end: usize) {
+        use crate::bytecode::Instr;
+        let body = &self.func(fid as usize).code[start..=end];
+        let sites = body.iter().enumerate().filter(|(i, op)| {
+            matches!(op, Instr::PyNew { .. })
+                && self.py_ic(fid, start + *i).kind == super::py_rt::ic::NEW
+        }).count();
+        if sites == 0 {
+            return;
+        }
+        // The range stepper compares the cursor with its limit, then
+        // advances it in place. For negative steps the operands swap.
+        let Some((a, b)) = body.iter().find_map(|op| match *op {
+            Instr::JumpIfNotLt { a, b, target } if target as usize > end => Some((a, b)),
+            _ => None,
+        }) else { return };
+        let Some(step) = body.iter().find_map(|op| match *op {
+            Instr::AddInt { dst, a: src, imm, upd: true }
+                if dst == src && ((dst == a && imm > 0) || (dst == b && imm < 0)) =>
+                Some(imm.unsigned_abs() as u64),
+            _ => None,
+        }) else { return };
+        let read = |r: u16| self.regs.get(base + r as usize)?.small_bigint_val();
+        if let (Some(lo), Some(hi)) = (read(a), read(b)) {
+            let trips = (hi - lo).max(0) as u64;
+            self.heap.hint_py_attr_run((trips.div_ceil(step) as usize).saturating_mul(sites));
+        }
+    }
+
     /// `jit_py_op(vm, regs, packed)`: run the fused Python instruction at
     /// `packed = (func_id << 32) | ip` over the register window starting at
     /// `regs` (a pointer into the VM's register file), and answer one of the
@@ -1315,11 +1348,19 @@ impl<'p> Vm<'p> {
         let op = (packed as u16) as i32;
         let argc = ((packed >> 16) & 0xFFFF) as usize;
         let at = (packed >> 32) as usize;
-        if op == 20 && argc == 2 {
+        // The common (text, argument) calls, including strip and join,
+        // need only two loads before the poll. Keep the arity known
+        // through the weak string-cache guards.
+        if argc == 2 {
             let a0 = Value::from_bits(unsafe { *argv });
             let a1 = Value::from_bits(unsafe { *argv.add(1) });
             vm.maybe_gc();
-            return match vm.py_fstr_join2(a0, a1) {
+            let result = if op == 20 {
+                vm.py_fstr_join2(a0, a1)
+            } else {
+                vm.py_strm_try_fast_op(Value::from_bits(this), &[a0, a1], at, op)
+            };
+            return match result {
                 Some(v) => v.bits(),
                 None => crate::codegen::PY_SLOW_BITS,
             };
@@ -1361,7 +1402,8 @@ impl<'p> Vm<'p> {
     ) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
         let fid = packed as u32;
-        let main_end = (packed >> 32) as u16;
+        let main_end = (packed >> 32) as u8 as u16;
+        let kernel = (packed >> 40) as u8;
         let reg_slots = (packed >> 48) as u8;
         let argc = ((packed >> 56) & 0xF) as usize;
         let params = ((packed >> 60) & 0xF) as u8;
@@ -1375,6 +1417,7 @@ impl<'p> Vm<'p> {
         };
         let info = super::py_attr::py_leaf::LeafInfo {
             main_end,
+            kernel,
             params,
             reg_slots,
             native_eligible: true,
@@ -1418,56 +1461,55 @@ impl<'p> Vm<'p> {
         argv: *const u64,
     ) -> u64 {
         let vm = unsafe { &mut *(vm as *mut Vm) };
-        let (final_layout, count, arg_idx, plan_idx, inst_shape) = {
-            let Some(p) = vm.py_rt.as_deref_mut() else {
-                return crate::codegen::PY_SLOW_BITS;
-            };
-            let Some(pl) = p.new_fused_plans.get_mut().get(plan_id as usize) else {
-                return crate::codegen::PY_SLOW_BITS;
-            };
-            if cls_bits != pl.cls_bits {
-                return crate::codegen::PY_SLOW_BITS;
-            }
-            let ci = Value::from_bits(cls_bits).heap_index();
-            if vm.heap.version_of(ci) != pl.cls_hver {
-                return crate::codegen::PY_SLOW_BITS;
-            }
-            let cls_ok = match vm.heap.get(ci) {
-                HeapObj::Object(m) => {
-                    m.val_at(pl.ctor_slot as usize).bits() == pl.want_bits
-                        && m.val_at(pl.init_slot as usize).bits() == pl.init_bits
-                        && m.val_at(pl.ver_slot as usize).bits() == pl.cls_ver
-                }
-                _ => false,
-            };
-            if !cls_ok {
-                return crate::codegen::PY_SLOW_BITS;
-            }
-            let init_idx = Value::from_bits(pl.init_bits).heap_index();
-            if vm.heap.version_of(init_idx) != pl.init_hver {
-                return crate::codegen::PY_SLOW_BITS;
-            }
-            let init_ok = match vm.heap.get(init_idx) {
-                HeapObj::Object(m) => m.val_at(pl.init_entry_slot as usize).bits() == pl.entry_bits,
-                _ => false,
-            };
-            if !init_ok || vm.heap.version_of(pl.inst_tmpl.heap_index()) != pl.inst_tmpl_hver {
-                return crate::codegen::PY_SLOW_BITS;
-            }
-            (pl.final_layout, pl.count as usize, pl.arg_idx, pl.plan_idx as usize, pl.inst_shape)
-        };
+        // Poll first so the validated plan can stay borrowed through both
+        // allocations. Neither allocation runs guest code or collects.
         vm.maybe_gc();
-        let mut vals = vm.heap.take_arr_buf(count);
-        for &ai in &arg_idx[..count] {
-            vals.push(Value::from_bits(unsafe { *argv.add(ai as usize - 1) }));
+        let Some(p) = vm.py_rt.as_deref_mut() else {
+            return crate::codegen::PY_SLOW_BITS;
+        };
+        let Some(pl) = p.new_fused_plans.get_mut().get(plan_id as usize) else {
+            return crate::codegen::PY_SLOW_BITS;
+        };
+        if cls_bits != pl.cls_bits {
+            return crate::codegen::PY_SLOW_BITS;
         }
-        let dict = Value::heap(vm.heap.alloc_py_attrs(final_layout, vals));
-        let idx = vm.heap.alloc_finalized_static(
-            crate::vm::py_rt::py_inst_static_plan(),
-            &[Value::from_bits(cls_bits), dict],
-            inst_shape,
-        );
-        let _ = plan_idx;
+        let cls = Value::from_bits(cls_bits);
+        let ci = cls.heap_index();
+        let ii = Value::from_bits(pl.init_bits).heap_index();
+        if vm.heap.version_of(ci) != pl.cls_hver
+            || vm.heap.version_of(ii) != pl.init_hver
+            || vm.heap.version_of(pl.inst_tmpl.heap_index()) != pl.inst_tmpl_hver
+        {
+            return crate::codegen::PY_SLOW_BITS;
+        }
+        let (HeapObj::Object(class), HeapObj::Object(init)) = (vm.heap.get(ci), vm.heap.get(ii)) else {
+            return crate::codegen::PY_SLOW_BITS;
+        };
+        let slots = class.vals_slice();
+        if slots[pl.ctor_slot as usize].bits() != pl.want_bits
+            || slots[pl.init_slot as usize].bits() != pl.init_bits
+            || slots[pl.ver_slot as usize].bits() != pl.cls_ver
+            || init.val_at(pl.init_entry_slot as usize).bits() != pl.entry_bits
+        {
+            return crate::codegen::PY_SLOW_BITS;
+        }
+        let count = pl.count as usize;
+        let offsets = &pl.arg_offsets[..count];
+        // SAFETY: plan generation checked every populated offset against
+        // this site's argument count before converting to zero-based indices.
+        let load = |i: u8| Value::from_bits(unsafe { *argv.add(i as usize) });
+        let dict = Value::heap(vm.heap.alloc_py_attrs(pl.final_layout, count, |vals| {
+            // Fixed copies cover the small attribute pool, including
+            // reordered and repeated constructor arguments.
+            match *offsets {
+                [a] => vals.push(load(a)),
+                [a, b] => vals.extend_from_slice(&[load(a), load(b)]),
+                [a, b, c] => vals.extend_from_slice(&[load(a), load(b), load(c)]),
+                [a, b, c, d] => vals.extend_from_slice(&[load(a), load(b), load(c), load(d)]),
+                _ => vals.extend(offsets.iter().copied().map(load)),
+            }
+        }));
+        let idx = vm.heap.alloc_py_instance_record(cls, dict, pl.inst_shape);
         vm.realm_born(idx, vm.obj_proto);
         Value::heap(idx).bits()
     }
@@ -1481,6 +1523,44 @@ impl<'p> Vm<'p> {
             Some(None) => crate::codegen::PY_ABSENT_BITS,
             None => crate::codegen::PY_SLOW_BITS,
         }
+    }
+
+    /// Use the existing register window, materialising every result that
+    /// the original instructions define. The table operation cannot collect
+    /// or change the register base. A miss leaves all registers untouched.
+    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    pub(crate) extern "win64" fn jit_py_dict_add<const SUBSCRIPT: bool>(
+        vm: *mut core::ffi::c_void, regs: *const u64, packed: u64, imm: i32,
+    ) -> u64 {
+        let vm = unsafe { &mut *(vm as *mut Vm) };
+        let Some(offset) = (regs as usize).checked_sub(vm.regs.as_ptr() as usize) else { return 0 };
+        if offset % 8 != 0 || vm.instr_rec.is_some() {
+            return 0;
+        }
+        let [d, key, input, rt, old, new, list, dict] = packed.to_le_bytes().map(|r| offset / 8 + r as usize);
+        if [d, key, input, rt, old, new, list, dict].iter().any(|&i| i >= vm.regs.len()) {
+            return 0;
+        }
+        let Some(p) = vm.py_rt_for(vm.regs[rt]) else { return 0 };
+        let (tl, td) = (p.t_list, p.t_dict);
+        let default = if SUBSCRIPT {
+            if vm.regs[input].bits() != td.bits() {
+                return 0;
+            }
+            // Missing subscripts must raise KeyError. A non-integer default
+            // declines the update before any mutation or step charge.
+            Value::UNDEFINED
+        } else {
+            vm.regs[input]
+        };
+        let Some((before, after)) = vm.py_dict_add(td, vm.regs[d], vm.regs[key], default, imm) else {
+            return 0;
+        };
+        vm.regs[old] = before;
+        vm.regs[new] = after;
+        vm.regs[list] = tl;
+        vm.regs[dict] = td;
+        1
     }
 
     /// `PyCaught` from compiled code: `py_caught` (never allocates).

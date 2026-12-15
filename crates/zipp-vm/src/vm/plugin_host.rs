@@ -16,7 +16,7 @@ use crate::heap::{HeapObj, JsStr, ObjMap, PropAttr};
 use crate::value::Value;
 use std::ffi::c_void;
 use zipp_plugin_api::abi::{
-    ZippGcTraceFn, ZippHostVtable, ZippNativeDecl, ZippNativeFn, ZippOwnedBuf, ZippStatus, ZippVal,
+    ZippGcTraceFn, ZippHostVtable, ZippHostWithFeatures, ZippNativeDecl, ZippNativeFn, ZippOwnedBuf, ZippStatus, ZippVal,
     ZIPP_PLUGIN_ABI_VERSION, ZIPP_VAL_UNDEFINED,
 };
 
@@ -51,9 +51,15 @@ impl Drop for PluginStateEntry {
     }
 }
 
-/// Return the process-global C-ABI host vtable passed into every dynamic plugin.
+/// The original ABI v2 table, usable by callers that only need the base functions.
 pub fn host_vtable() -> &'static ZippHostVtable {
-    &HOST_VTABLE
+    &HOST_PREFIX
+}
+
+/// Pass this pointer to plugins. Derive it from the whole allocation so a
+/// plugin can access the optional tail after checking the advertised size.
+pub fn host_vtable_ptr() -> *const ZippHostVtable {
+    std::ptr::addr_of!(HOST_VTABLE).cast()
 }
 
 type AutoAttachFn = extern "C" fn(*const ZippHostVtable, *mut c_void) -> i32;
@@ -163,7 +169,7 @@ impl<'p> Vm<'p> {
         let mut out_ret: ZippVal = ZIPP_VAL_UNDEFINED;
         let vm_ptr = self as *mut Vm<'p> as *mut c_void;
         let status = func(
-            &HOST_VTABLE,
+            host_vtable_ptr(),
             vm_ptr,
             user_data,
             args.len() as u32,
@@ -794,7 +800,7 @@ extern "C" fn host_run_zbc_program(
         let gpu_attach = AUTO_GPU_ATTACH.load(std::sync::atomic::Ordering::Acquire);
         if !gpu_attach.is_null() && program.global_names.iter().any(|g| g == "__zipp_ngpu_up") {
             let attach_fn: AutoAttachFn = unsafe { std::mem::transmute(gpu_attach) };
-            let _ = attach_fn(&HOST_VTABLE, (&mut vm as *mut Vm) as *mut c_void);
+            let _ = attach_fn(host_vtable_ptr(), (&mut vm as *mut Vm) as *mut c_void);
         }
         match vm.run() {
             Ok(_) => {
@@ -885,6 +891,8 @@ extern "C" fn host_vm_eval_zbc_funcs(
         }
         let base_id = (vm.main_func_count + vm.eval_funcs.len()) as u32;
         let count = protos.len() as u32;
+        #[cfg(all(feature = "python", feature = "jit", target_arch = "x86_64"))]
+        vm.jit.python_functions_installed(base_id as usize, &protos);
         for f in protos {
             let node = vm.eval_arena.funcs.push(vm.eval_func_tail, f);
             vm.eval_func_tail = Some(node);
@@ -1193,7 +1201,15 @@ extern "C" fn host_vm_typed_array_region(
     }
 }
 
-static HOST_VTABLE: ZippHostVtable = ZippHostVtable {
+static HOST_VTABLE: ZippHostWithFeatures = ZippHostWithFeatures {
+    base: ZippHostVtable {
+        struct_size: ZippHostWithFeatures::STRUCT_SIZE,
+        ..HOST_PREFIX
+    },
+    features: if cfg!(feature = "python") { ZippHostWithFeatures::PYTHON_OPS } else { 0 },
+};
+
+const HOST_PREFIX: ZippHostVtable = ZippHostVtable {
     abi_version: ZIPP_PLUGIN_ABI_VERSION,
     struct_size: ZippHostVtable::STRUCT_SIZE,
     vm_alloc_str: host_vm_alloc_str,
@@ -1253,6 +1269,13 @@ mod tests {
         let vt = host_vtable();
         assert_eq!(vt.abi_version, ZIPP_PLUGIN_ABI_VERSION);
         assert_eq!(vt.struct_size, ZippHostVtable::STRUCT_SIZE);
+        let host = host_vtable_ptr();
+        assert!(unsafe { (*host).is_compatible() });
+        assert_eq!(
+            unsafe { ZippHostWithFeatures::supports(host, ZippHostWithFeatures::PYTHON_OPS) },
+            cfg!(feature = "python")
+        );
+        assert!(!unsafe { ZippHostWithFeatures::supports(vt, ZippHostWithFeatures::PYTHON_OPS) });
         assert!(vt.is_compatible());
     }
 

@@ -271,3 +271,9 @@ pub(crate) fn package_bridge(name: &str) -> Option<PackageCallBridge> {
     let guard = PACKAGE_BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref()?.get(name).cloned()
 }
+
+/// Statically linked and installed modules already carry their text. The CLI
+/// plugin supplies the same interface for on-demand decompression.
+pub(crate) fn module_source(_name: &str, source: &'static str) -> &'static str {
+    source
+}

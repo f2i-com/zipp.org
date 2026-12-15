@@ -227,8 +227,7 @@ impl<'p> Vm<'p> {
     pub(crate) fn py_attrs_new(&mut self, cap: usize) -> Value {
         if self.py_rt.is_some() {
             // A dead instance's buffer when the pool holds one.
-            let vals = self.heap.take_arr_buf(cap);
-            return Value::heap(self.heap.alloc_py_attrs(ROOT, vals));
+            return Value::heap(self.heap.alloc_py_attrs(ROOT, cap, |_| {}));
         }
         let obj = HeapObj::PyTable(Box::new(PyTable::with_kinds(false, PyKinds::default())));
         Value::heap(self.heap.alloc(obj))

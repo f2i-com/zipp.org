@@ -37,7 +37,11 @@ export default defineConfig(({ command }) => ({
   plugins: [
     react(),
     sites(),
-    cloudflare({ viteEnvironment: { name: 'server' } }),
+    cloudflare({
+      viteEnvironment: { name: 'server' },
+      // The Worker is plain JS. Generated types would import the optional cf CLI.
+      types: { generate: false },
+    }),
     // Documentation pages, sitemap, robots.txt, 404 and the journal feed are
     // rendered from site/content.json (see site/README.md).
     staticSite(),

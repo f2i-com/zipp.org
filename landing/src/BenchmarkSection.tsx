@@ -1,5 +1,9 @@
-import { useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import data from './benchmark-data.json'
+import { RuntimeChart, type ChartSettings, type Language } from './RuntimeChart'
+import { RustChart } from './RustChart'
+import appRelease from '../../bench/comparison/0.0.49-apps.json?url&no-inline'
+import appPreview from '../../bench/homepage/preview-2026-12-15/apps.json?url&no-inline'
 import releaseData from './release-comparison.json'
 
 /*
@@ -177,41 +181,36 @@ const READING: Record<Mode, { title: string; copy: string }[]> = {
 
 type Metric = 'first' | 'warm' | 'wall'
 const latest = data.latest
-export { latest as latestResults }
-const engineLabels = [`ZIPP ${latest.version}`, `ZIPP ${latest.previous}`, `Node.js ${latest.node}`]
-const metricDescriptions = {
-  first: 'Time for the first call after all packages have loaded.',
-  warm: `Median time for a single call across ${latest.iters} warm calls per process.`,
-  wall: `Time to start a process, import the packages, run ${latest.iters + 1} calls and exit.`,
-}
-
-function ReleaseChart() {
-  const [metric, setMetric] = useState<Metric>('warm')
-  const [baseline, setBaseline] = useState<'previous' | 'node'>('previous')
-  const comparedWith = engineLabels[baseline === 'previous' ? 1 : 2]
+function AppChart({ build, params, changeSetting }: ChartSettings) {
+  const preview = build === 'preview'
+  const results = preview ? data.preview : latest
+  const measure = params.get('measure')
+  const metric = measure === 'wall' || measure === 'first' ? measure : 'warm'
+  const comparedWith = `Node.js ${results.node}`
+  const engineLabels = { current: preview ? 'ZIPP preview' : `ZIPP ${latest.version}`, node: comparedWith }
+  const metricDescriptions = {
+    first: 'Time for the first call after all packages have loaded.',
+    warm: `Median time for a single call across ${results.iters} warm calls per process.`,
+    wall: `Time to start a process, import the packages, run ${results.iters + 1} calls and exit.`,
+  }
   return (
     <div className="release-bench">
       <div className="chart-settings">
-        <Tabs<Metric> label="Measurement" options={[[ 'first', 'First call' ], ['warm', 'Warm call'], ['wall', 'Whole process']]} value={metric} onChange={setMetric} />
-        <label>Compare with
-          <select value={baseline} onChange={e => setBaseline(e.target.value === 'previous' ? 'previous' : 'node')}>
-            <option value="previous">{engineLabels[1]}</option>
-            <option value="node">{engineLabels[2]}</option>
-          </select>
-        </label>
+        <Tabs<Metric> label="Measurement" options={[[ 'first', 'First call' ], ['warm', 'Warm call'], ['wall', 'Whole process']]} value={metric} onChange={value => changeSetting('measure', value)} />
+        <span className="app-comparison">ZIPP vs {comparedWith}</span>
       </div>
       <p className="chart-note">{metricDescriptions[metric]} Each app has its own scale. Shorter bars mean less time.</p>
       <div className="release-plots" aria-live="polite">
-        {latest.apps.map(app => {
+        {results.apps.map(app => {
           const result = app[metric]
-          const change = baseline === 'previous' ? result.vsPrevious : result.vsNode
-          const max = Math.max(result.current, result[baseline])
+          const change = result.vsNode
+          const max = Math.max(result.current, result.node)
           return (
             <article key={app.id}>
               <h3>{app.name}</h3>
-              {(['current', baseline] as const).map(key =>
+              {(['current', 'node'] as const).map(key =>
                 <div key={key} className={`timing timing-${key}`}>
-                  <div><span>{key === 'current' ? engineLabels[0] : comparedWith}</span>
+                  <div><span>{engineLabels[key]}</span>
                     <strong>{Number(result[key].toFixed(metric === 'wall' ? 2 : 3)).toLocaleString('en-US')} ms</strong></div>
                   <div aria-hidden="true"><i style={{ width: `${100 * result[key] / max}%` }} /></div>
                 </div>
@@ -222,24 +221,64 @@ function ReleaseChart() {
         })}
       </div>
       <div className="bench-method">
-        <p>Published Windows x86-64 binaries · {longDate(latest.measuredAt)} · Ryzen 9 9950X3D. Medians from {latest.reps} runs per app and engine, with output verified.</p>
-        <a href="/benchmarks/">All results &amp; methodology <Arrow /></a>
+        <p>Windows 11 x64 · Ryzen 9 9950X3D · {results.reps} runs per app and engine · Outputs matched</p>
+        <a href={preview ? '/benchmarks/#preview-apps' : '/benchmarks/#v0-0-49'}>Method and results <Arrow /></a>
+        <a href={preview ? appPreview : appRelease} download={`zipp-${preview ? 'preview-' + results.measuredAt : latest.version}-apps.json`}>Raw timings ↓</a>
       </div>
     </div>
   )
 }
 
+type Comparison = Language | 'rust' | 'apps'
 export function BenchmarkSection() {
+  const [params, setParams] = useState(() => new URLSearchParams(window.location.search))
+  const tab = params.get('bench')
+  const view = tab === 'php' || tab === 'python' || tab === 'rust' || tab === 'apps' ? tab : 'javascript'
+  const build = params.get('build') === 'release' ? 'release' : 'preview'
+  const preview = build === 'preview'
+  const measuredAt = view === 'rust' ? data.preview.rust.date : preview ? data.preview.measuredAt : latest.measuredAt
+  // Keep the selected comparison shareable without adding a history entry for every filter.
+  useEffect(() => {
+    const sync = () => setParams(new URLSearchParams(window.location.search))
+    window.addEventListener('popstate', sync)
+    return () => window.removeEventListener('popstate', sync)
+  }, [])
+  const changeSetting: ChartSettings['changeSetting'] = (key, value) => {
+    const url = new URL(window.location.href)
+    const next = url.searchParams
+    if (key === 'bench' && view !== value) {
+      for (const filter of ['workload', 'vs', 'measure']) next.delete(filter)
+    }
+    next.set('bench', view)
+    next.set('build', build)
+    next.set(key, value)
+    url.hash = 'benchmarks'
+    window.history.replaceState(window.history.state, '', url)
+    setParams(next)
+  }
+  const settings: ChartSettings = { build, params, changeSetting }
   const [expanded, setExpanded] = useState(false)
   return (
     <section className="benchmark-section section-wrap" id="benchmarks">
       <div className="benchmark-heading">
         <div>
-          <p className="section-kicker">Performance · v{latest.version}</p>
-          <h2>How fast are real apps?</h2>
+          <p className="section-kicker">Native CLI · {longDate(measuredAt)}</p>
+          <h2>How fast is ZIPP?</h2>
         </div>
+        <Tabs<Comparison> className="runtime-tabs" label="Benchmark suite"
+          options={[[ 'javascript', 'JavaScript' ], ['php', 'PHP'], ['python', 'Python'], ['rust', 'Rust'], ['apps', 'Web apps']]}
+          value={view} onChange={value => changeSetting('bench', value)} />
       </div>
-      <ReleaseChart />
+      <div className="build-choice">
+        <Tabs<ChartSettings['build']> label="ZIPP build" className="build-tabs"
+          options={[[ 'preview', 'Development preview' ], ['release', `Release v${latest.version}`]]}
+          value={build} onChange={value => changeSetting('build', value)} />
+        <p>{preview ? `Unreleased Windows build. Downloads and the playground use v${latest.version}.`
+          : `Published Windows CLI and plugins from v${latest.version}.`}</p>
+      </div>
+      {view === 'apps' ? <AppChart {...settings} /> :
+        view === 'rust' ? <RustChart {...settings} /> :
+        <RuntimeChart key={view} language={view} {...settings} />}
       <details className="bench-archive" onToggle={event => setExpanded(event.currentTarget.open)}>
         <summary>Historical comparisons · JIT, interpreters, Python and bundles</summary>
         {expanded && <HistoricalBenchmarks />}

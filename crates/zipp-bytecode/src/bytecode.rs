@@ -4218,6 +4218,11 @@ pub struct PyLazy {
     /// may be shared with another program that installed the module at the
     /// same `base` (prototypes are immutable, as [`FuncTable`]'s are).
     pub compile: fn(&PyLazy, usize, u32) -> Result<std::sync::Arc<[FuncProto]>, String>,
+    /// Keep dynamic imports behind the same frontend boundary as declared
+    /// imports. A VM running plugin bytecode can then link just the Python
+    /// instruction handlers without pulling in the parser or bundled sources.
+    pub compile_dynamic: fn(&PyLazy, &str, &str, &str, u32) -> Result<Vec<FuncProto>, String>,
+    pub bundled_source: fn(&str) -> Option<(String, String)>,
     /// Every module name of the program by module index (the traceback file
     /// index): `modules` in order, then the eagerly compiled modules.
     pub names: Vec<String>,
