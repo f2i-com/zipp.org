@@ -207,7 +207,7 @@ contents), `pythonCall`, `pythonHas`, `takeUi`, `setPythonInput`,
 
 ### Native plugin execution
 
-In source builds after v0.0.49, the CLI enables `python-ops` by default.
+From v0.0.50, the CLI enables `python-ops` by default.
 The [Python plugin](../../plugins/zipp-lang-python/src/lib.rs) handles
 parsing and imports. When the host advertises [`PYTHON_OPS`](../PLUGIN_ABI_STABILITY.md),
 the shared VM runs guarded Python instructions and supplies native helpers,

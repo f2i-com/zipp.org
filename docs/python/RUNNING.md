@@ -2,7 +2,7 @@
 
 ## Run Python
 
-Install the [v0.0.49 native plugins](../LANGUAGES.md#try-the-native-plugins)
+Install the [v0.0.50 native plugins](../LANGUAGES.md#try-the-native-plugins)
 and run `zipp --strict-plugins plugin info python` to check the version.
 ZIPP's [Python parser](../../crates/zipp-vm/src/lang/python/parser)
 reads Python 3.13 syntax and compiles the supported subset to register
@@ -45,14 +45,20 @@ what CPython 3.13 prints, in the default, no-fast-path and no-JIT modes.
 
 ## Running a project
 
-Give the v0.0.49 Python plugin an entry **file**. For example, this command
+Give the Python plugin an entry **file**. For example, this command
 prints `balls ready: 1`. The sample imports `physics.py` from the same folder.
 
 ```sh
 zipp py examples/python/project/main.py
 ```
 
-The native plugin makes sibling `.py` modules available to the entry
+**File-backed runs can change files on disk.** From v0.0.50, the native
+plugin reads sibling data files on demand and writes project changes back
+when the script finishes, including after an uncaught exception. Changes
+across files are not atomic. Use a dedicated directory for trusted scripts.
+`zipp py -` and `zipp py -c CODE` keep file changes in memory.
+
+The native plugin makes sibling `.py` and `.pyw` modules available to the entry
 script. Additional arguments such as `zipp py lab/train.py --steps 20`
 reach `sys.argv`. Use the [playground](https://www.zipp.org/playground/)
 to open a whole folder with nested packages, data files and the interactive
@@ -61,7 +67,7 @@ for the different host interfaces.
 
 ## Generators
 
-The v0.0.49 plugin can optimise integer range loops inside generators.
+The plugin can optimise integer range loops inside generators.
 Try saving this as `squares.py` and running `zipp py squares.py`.
 
 ```python

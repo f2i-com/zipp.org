@@ -16,6 +16,9 @@ mod sha256;
 mod abi;
 
 fn main() {
+    // The shared tensor kernels also build inside the VM. Only that crate
+    // can enable safe-sandbox, but the cfg is valid in both compilations.
+    println!("cargo:rustc-check-cfg=cfg(feature, values(\"safe-sandbox\"))");
     let vm = Path::new("../../zipp-vm");
     let lib = vm.join("src/lang/python/lib");
     let runtime = vm.join("src/lang/python/runtime");

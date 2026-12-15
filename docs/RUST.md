@@ -1,6 +1,6 @@
 # Rust on ZIPP
 
-The v0.0.49 Rust plugin compiles scripts and supported Cargo projects
+The v0.0.50 Rust plugin compiles scripts and supported Cargo projects
 to ZIPP register bytecode. Install the [matching native plugins](LANGUAGES.md#try-the-native-plugins)
 before running these commands from the repository root.
 
@@ -19,7 +19,7 @@ run the same program. The `--test` commands run the project's tests,
 including async tests, and `--bc` prints register bytecode.
 
 For HTTP applications, let `main()` call `Router::serve`. The native Rust
-plugin in v0.0.49 accepts `--test` and `--bc` before the path. It interprets
+plugin in v0.0.50 accepts `--test` and `--bc` before the path. It interprets
 `--serve` and `-` as filenames. The [backend example](../examples/rust/backend_api/server.rs)
 accepts the address as an argument after its filename.
 
@@ -33,7 +33,7 @@ The [Rust benchmarks](../bench/rust/README.md) compare the development
 plugin and v0.0.49 with optimized native Rust. Each program uses the
 same source and runtime input on all engines.
 
-The development build of `zipp-lang-rust` precompiles the bundled runtime
+The default build of `zipp-lang-rust` precompiles the bundled runtime
 during the Cargo build. At startup the plugin compiles the user's Rust code,
 inserts the entry point and sends ordinary ZBC to the host. This works even
 with `ZIPP_CACHE_DIR` set to an empty string. The compiler used at build time

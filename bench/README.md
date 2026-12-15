@@ -1,6 +1,13 @@
 # ZIPP benchmark guide
 
-## Latest release
+## Measurements before v0.0.50
+
+The [runtime comparisons](homepage/README.md) cover JavaScript, PHP,
+Python and web apps. The [Rust comparison](rust/README.md) includes
+optimised native Rust and v0.0.49. The captures distinguish the development
+builds from the published binaries.
+
+## Published v0.0.49 binaries
 
 The [v0.0.49 report](comparison/0.0.49.md) compares the published Windows
 executables against v0.0.48 and Node.js v24.19.0. It includes exact Wasm

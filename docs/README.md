@@ -1,13 +1,13 @@
 # ZIPP documentation
 
-[Download ZIPP v0.0.49](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49) · [Release notes](releases/0.0.49.md) · [Benchmarks](../bench/comparison/0.0.49.md) · [Playground](https://www.zipp.org/playground/)
+[Download ZIPP v0.0.50](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50) · [Release notes](releases/0.0.50.md) · [Benchmarks](../bench/README.md) · [Playground](https://www.zipp.org/playground/)
 
 ## Start here
 
 - **Run a script.** Follow the [installation guide](../README.md), then run `zipp js examples/hello.js` from the repository root. It prints `hello, world`.
 - **Add another language.** Place the matching archive’s inner `plugins/` directory beside the executable. Run `zipp --strict-plugins plugin list` to inspect the installed plugins. [Try a command for each language](LANGUAGES.md#try-the-native-plugins).
 - **Embed ZIPP in a web app.** [Choose an engine](PROFILES.md#browser-downloads), then follow the [embed kit example](../crates/zipp-wasm/embed-kit/README.md#quick-start). The kit includes the loader. Download the Wasm module separately.
-- **Upgrade from v0.0.48.** Replace the CLI and plugin directory together, or update the browser loader and module URLs together. See the [JavaScript examples](CORRECTNESS.md#javascript-checks-for-v0049) and [published module sizes](PERFORMANCE.md#published-wasm-sizes).
+- **Upgrade from v0.0.49.** Replace the CLI and plugin directory together, or update the browser loader and module URLs together. Review the [Python project file changes](python/RUNNING.md#running-a-project).
 
 ## Guides and reference
 

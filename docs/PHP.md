@@ -1,6 +1,6 @@
 # PHP on ZIPP
 
-The v0.0.49 PHP plugin compiles PHP 8.x to ZIPP register bytecode.
+The v0.0.50 PHP plugin compiles PHP 8.x to ZIPP register bytecode.
 Install the [matching native plugins](LANGUAGES.md#try-the-native-plugins)
 or use the [browser playground](https://www.zipp.org/playground/).
 
@@ -27,17 +27,17 @@ zipp php --bc app.php
 ```
 
 The first two commands render the template. The last prints the compiled
-bytecode. The v0.0.49 native plugin accepts files and inline code. Its
+bytecode. The v0.0.50 native plugin accepts files and inline code. Its
 command parser treats `-S` and `--worker` as filenames. For browser-hosted
 PHP applications, use the [PHP Wasm module](PROFILES.md#browser-downloads)
 with the host's `PhpApp` interface.
 
-**Known issue on Windows x86-64.** The v0.0.48 and v0.0.49 portable CLIs
+**Fixed in v0.0.50 on Windows x86-64.** The v0.0.48 and v0.0.49 portable CLIs
 both reject [`examples/php/demo.php`](../examples/php/demo.php) during
 bytecode validation. The error reports `global_names.len() 53 exceeds
 global_count 52`. The inline example and template above work on v0.0.49.
-The [in-tree emitter](../crates/zipp-vm/src/lang/php/frontend/emitter.rs)
-now reserves a slot for each added global, fixing the demo in source builds.
+The [PHP emitter](../crates/zipp-vm/src/lang/php/frontend/emitter.rs)
+now reserves a slot for each added global, fixing the demo.
 
 ## Architecture
 

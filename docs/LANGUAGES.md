@@ -2,7 +2,7 @@
 
 ## Try the native plugins
 
-Download the [v0.0.49 CLI and plugin archive](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.49)
+Download the [v0.0.50 CLI and plugin archive](https://github.com/f2i-com/zipp.org/releases/tag/v0.0.50)
 for the **same platform and architecture**. Copy the inner `plugins/` directory
 beside the executable, keeping `plugins.sha256` inside it. Run
 `zipp --strict-plugins plugin list` to check discovery, then try these
